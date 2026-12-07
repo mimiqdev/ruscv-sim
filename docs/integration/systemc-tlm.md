@@ -234,9 +234,10 @@ mapped onto one `tlm_utils::simple_initiator_socket` bound to the RAM target.
   off) and is copied at create, so the selection persists across a reset
   (quantum D12). A NULL table selects the native route and cannot select one.
 - With `--fault-keep-offset` the callback reports the full `delay` argument,
-  offset included, as an added delay. That exceeds the declared maximum, which
-  is the `--fault-keep-offset` control's failure and never a normal bridge
-  (quantum §4).
+  offset included, as an added delay, which is never a normal bridge (quantum
+  §4). The smoke runs this control with the default zero maximum, which that
+  delay exceeds; that is the control's failure. A raised `--max-delay-fs` is
+  exceeded only by a larger delay.
 - Suspension (nb D6/D7): `--nb` sets `ruscv_target.suspends_host_time`, which
   the ABI copies at create and keeps across reset. The adapter's flag arrives
   in `ruscv_payload.may_suspend`, and the callback's measured host time returns
@@ -432,10 +433,11 @@ retraction rule.
   only `ruscv_payload.delay_fs`: `host_elapsed_fs` stays zero, `may_suspend`
   stays clear, and neither target waits or advances host time. The declared
   maximum bounds every transaction of the route and also raises the turn's
-  conservative completion bound: the maximum is rounded up to whole Platform
-  ticks and then multiplied by 18 transactions (36 ticks for 1500000 fs at the
-  1 ns tick). A grant's reserve
-  must still fit that bound before it starts, so a maximum too large for a grant's horizon
+  transport-delay bound: the maximum is rounded up to whole Platform ticks and
+  then multiplied by 18 transactions (36 ticks for 1500000 fs at the 1 ns
+  tick). Before it starts a step, a grant reserves two turns, each of that bound
+  plus one execution tick (74 ticks here), because one step can complete a
+  waiting turn and its wake. A reserve that does not fit before the horizon
   blocks the grant and the host stops without a run result; at the smoke's
   1500000 fs the reserve fits.
   A zero annotation at that maximum reproduces the zero-delay host facts
@@ -612,8 +614,8 @@ with one set is a smoke failure:
 
 - `--fault-keep-offset` reports the full `delay` argument as an added delay. The
   run must report `result state=failed`, the failed boundary's `uncertain` flag
-  must be 0, and its diagnostic must name the exceeded declared maximum, which
-  is zero without `--max-delay-fs`.
+  must be 0, and its diagnostic must name the exceeded declared maximum. The
+  smoke runs it with the default zero maximum.
 - `--fault-decrease-delay` makes `RamTarget` lower `delay` below the offset it
   received. The run must report `result state=failed`, the failed boundary's
   `uncertain` flag must be 1, and its diagnostic must name the outcome the
@@ -671,17 +673,15 @@ with one set is a smoke failure:
   `max_delay_fs + 1` fs on its first completed write, before the write is
   applied or recorded as accepted. With `--max-delay-fs 1500000` the run must
   report `result state=failed` with `uncertain` 0 and the overshoot diagnostic
-  naming the declared maximum, and the refused write must be absent from the
-  target's accepted sequence. The smoke runs it once per host window (delay
+  naming the declared maximum, the target must report exactly one write, and
+  that refused write must be absent from the target's accepted sequence. The smoke runs it once per host window (delay
   D8).
 
 All three UART device options are usage errors without `--uart-target host`, and
 with an explicit `--uart-target in-tree`. The same rule holds for the three HTIF
 options and `--htif-target` (htif D8). `--fault-device-delay-above-max` requires
 `--uart-target host` or `--htif-target host` and is a usage error with another
-fault option (delay D8). The smoke selects one window per run. With both host
-targets selected, the first completed write on either window overshoots and ends
-the run, so a run still refuses only one write. The two device wait controls
+fault option (delay D8). The smoke selects one window per run. The two device wait controls
 run again under a non-zero `--device-delay-fs` together with a declared maximum
 that admits it, and must still report the host-elapsed diagnostic, which proves
 that accepting a delay did not accept host time.

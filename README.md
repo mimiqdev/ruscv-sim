@@ -237,7 +237,7 @@ Device Delay Annotation 合同让宿主设备响应可以标注一个建模访�
 窗口代码或错误码。上限是该路由唯一的已声明单事务最大值：C ABI 的 `ruscv_target.max_delay_fs`，Rust 的
 guest-RAM target `BlockingTarget::declared_max_delay`。guest turn 内的 Hart 访问按 Platform tick 逐次向上取整，
 经 guest-RAM 的 turn 账本计费一次，进入 `mtime` 与 `transport_delay_fs`；事件仍在访问内发布，标注不移动
-停止 turn、不选择退出码，也不改 `mcycle`/`minstret`。终止状态（`Ok`、guest 可见故障、`GenericError`）计费一次；
+停止 turn、不选择退出码，也不改 `mcycle`/`minstret`；guest 只能经 `mtime` 与定时器进度观察到它。终止状态（`Ok`、guest 可见故障、`GenericError`）计费一次；
 `Incomplete`、校验失败与 unknown completion 不计费。超过上限是该次访问的 overshoot host failure，不发布事件（与 RAM 响应一样，该延迟仍先记入账本）。
 `DebugInbound`（system-bus）访问仍须标注零；Debug Mode 的 Hart 端口访问只按上限校验、不计时。限制：
 in-tree 设备标注零、in-tree RAM target 声明上限为零，公开 CLI 没有宿主设备选项，所以 CLI 运行不会产生
@@ -296,9 +296,10 @@ target 把标准 console 设备（device 1、command 1、payload 字节）的字
 用法错误，因为 `--nb` 从 `--nb-latency` 取上限。`--device-delay-fs <fs>` 让所选的宿主 UART／HTIF target 在每个
 已完成响应上标注该建模延迟（默认 0）；没有宿主设备 target，或超过已声明上限，都是用法错误。故障选项
 `--fault-device-delay-above-max` 要求宿主设备 target 且只能单独使用：target 在第一个完成写上标注上限 + 1 fs，
-且不应用、不记录该写，运行必须以点名已声明上限的 overshoot 诊断失败。上限同时进入每个 turn 的保守完成
-上界：上限先向上取整为整数个 Platform tick，再乘以 18 个事务（1500000 fs、1 ns tick 时为 36 tick）；
-该上界放不进 grant horizon 时 grant 被阻塞（delay D3/D8）。
+且不应用、不记录该写，运行必须恰好经一次写后以点名已声明上限的 overshoot 诊断失败。上限同时决定每个 turn 的
+传输延迟上界：上限先向上取整为整数个 Platform tick，再乘以 18 个事务（1500000 fs、1 ns tick 时为 36 tick）。
+grant 开始一步前预留两个 turn，每个为该上界加一个执行 tick（此处共 74 tick）；放不进 horizon 时 grant 被阻塞
+（delay D3/D8）。
 
 non-blocking（base protocol）AT 路径由 `--nb` 选择：target 声明自己挂起，`may_suspend` 事务经
 `nb_transport_fw`/`nb_transport_bw` 以单笔未完成事务运行；`--nb-latency <fs>` 设定 λ 与声明的单事务

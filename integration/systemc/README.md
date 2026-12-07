@@ -169,8 +169,8 @@ the kernel commits. A counted sync at a turn boundary ends the grant, so
 `--fault-keep-offset` and `--fault-decrease-delay` are the quantum contract's two
 fault-option controls: each requires `--quantum`, they are taken one at a time,
 and each must fail the run with its own diagnostic. The first reports the offset
-as an added delay, above the declared maximum, which is zero without
-`--max-delay-fs`; the second
+as an added delay; the smoke runs it with the default zero declared maximum,
+which that delay exceeds. The second
 lowers the target's delay below the offset it received. A control that passes is
 a smoke failure.
 
@@ -228,9 +228,10 @@ access. A control that passes is a smoke failure.
 maximum (`ruscv_target.max_delay_fs`, default 0, at most 10^15 fs). It is a
 usage error with `--nb`, which takes the maximum from `--nb-latency`. The
 maximum covers every transaction of the route and enters the turn's conservative
-completion bound: the maximum is rounded up to whole Platform ticks and then
-multiplied by 18 transactions (36 ticks for 1500000 fs at the 1 ns tick). A
-maximum whose bound does not fit a grant's horizon blocks the grant. `--device-delay-fs <fs>` makes each selected host device target
+transport-delay bound: the maximum is rounded up to whole Platform ticks and
+then multiplied by 18 transactions (36 ticks for 1500000 fs at the 1 ns tick).
+A grant starts a step only when two turns, each of that bound plus one execution
+tick (74 ticks here), fit before its horizon. `--device-delay-fs <fs>` makes each selected host device target
 annotate that modeled delay on every completed response (default 0). It is a
 usage error without a host device target or above the declared maximum. The
 target writes only `ruscv_payload.delay_fs` and never waits; the Machine rounds
@@ -241,7 +242,7 @@ each access up to Platform ticks and charges it once to the guest turn
 requires a host device target and is a usage error with another fault option.
 The target annotates `max_delay_fs + 1` fs on its first completed write and
 neither applies nor records that write, so the run must fail with the overshoot
-diagnostic naming the declared maximum. The `--fault-uart-wait` and
+diagnostic naming the declared maximum, after exactly one write. The `--fault-uart-wait` and
 `--fault-htif-wait` controls also run under a non-zero annotation and must still
 fail on host elapsed time.
 
