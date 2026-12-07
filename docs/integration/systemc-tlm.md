@@ -326,7 +326,9 @@ retraction rule.
   under the declared tick period and charges it once through the turn's
   existing delay ledger; a delay above the maximum is the existing overshoot
   host failure of that access, and a `DebugInbound` access must still report
-  zero (delay D3–D6). The declared maximum is the route's one per-transaction
+  zero (delay D3–D6). A delay that cannot be converted to Platform ticks is the
+  existing conversion host failure, not a guest fault (delay D3). The declared
+  maximum is the route's one per-transaction
   maximum, `ruscv_target.max_delay_fs` on the C ABI and the guest-RAM target's
   `BlockingTarget::declared_max_delay` in Rust; no window declares its own. For
   an access inside a guest turn, a terminal status (`Ok`, a guest-visible fault
@@ -430,9 +432,9 @@ retraction rule.
   selected host device target annotate that modeled delay on every completed
   response, default 0; it is a usage error without `--uart-target host` or
   `--htif-target host`, and above the declared maximum, because that case is
-  the separate `--fault-device-delay-above-max` control. Both targets write
-  only `ruscv_payload.delay_fs`: `host_elapsed_fs` stays zero, `may_suspend`
-  stays clear, and neither target waits or advances host time. The declared
+  the separate `--fault-device-delay-above-max` control. The annotation writes
+  only `ruscv_payload.delay_fs`: it leaves `host_elapsed_fs` zero and
+  `may_suspend` clear and involves no wait. The declared
   maximum bounds every transaction of the route and also raises the turn's
   transport-delay bound: the maximum is rounded up to whole Platform ticks and
   then multiplied by 18 transactions (36 ticks for 1500000 fs at the 1 ns
@@ -440,8 +442,8 @@ retraction rule.
   plus one execution tick (74 ticks here), because one step can complete a
   waiting turn and its wake. A step whose reserve does not fit in the room left
   before the horizon is not started, and the grant returns with
-  `deadline_blocked`. This host then starts the next grant with a new horizon;
-  it stops without a run result only when a grant consumed no modeled time.
+  `deadline_blocked`; [Reentrancy and stop behavior](#reentrancy-and-stop-behavior)
+  states when this host stops.
   In the baseline blocking configuration (no `--quantum`, no `--nb`), a zero
   annotation at that maximum reproduces the zero-delay host facts exactly. The
   smoke proves this for that configuration and maximum only.

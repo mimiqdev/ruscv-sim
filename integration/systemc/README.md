@@ -290,7 +290,7 @@ one guest's register set, not a timed serial line: it transmits on the accepted
 THR write and accepts injected bytes only through the ABI's `receive` callback.
 Both host device targets annotate one fixed delay on every completed response,
 under the route's one declared maximum: there is no per-window or per-register
-latency, and no device lets host time pass or suspends. No project guest accesses
+latency, and a device may not let host time pass or suspend. No project guest accesses
 both windows, so the smoke charges one window per pass.
 The host HTIF target answers one endpoint window: its read answer is fixed at
 zero, it renders the standard console device's putchar command and nothing else,
