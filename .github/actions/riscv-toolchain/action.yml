@@ -1,0 +1,35 @@
+name: RISC-V GNU toolchain
+description: Install the bare-metal RISC-V toolchain, reusing cached packages.
+
+runs:
+  using: composite
+  steps:
+    # A slow package mirror once took eleven minutes for these 74 MB, and one
+    # slow shard delays the whole mutation check.
+    - name: Cache the packages
+      # v6.1.0
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ~/riscv-debs
+        key: riscv-debs-${{ runner.os }}-${{ runner.arch }}-v1
+
+    - name: Install
+      shell: bash
+      run: |
+        set -euo pipefail
+        debs="$HOME/riscv-debs"
+        mkdir -p "$debs/partial"
+        if compgen -G "$debs/*.deb" > /dev/null && sudo dpkg -i "$debs"/*.deb; then
+          rmdir "$debs/partial"
+          exit 0
+        fi
+        # No cache, or it no longer fits the runner image.
+        sudo apt-get update
+        sudo apt-get install --yes \
+          -o Dir::Cache::Archives="$debs" \
+          -o APT::Keep-Downloaded-Packages=true \
+          gcc-riscv64-unknown-elf binutils-riscv64-unknown-elf
+        # apt leaves root-owned bookkeeping that the cache step cannot read.
+        sudo rm -f "$debs/lock"
+        sudo rmdir "$debs/partial"
+        sudo chown -R "$(id -u):$(id -g)" "$debs"

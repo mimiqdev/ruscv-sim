@@ -100,11 +100,7 @@ jobs:
 
       # test_add_direct assembles a bare-metal ELF during Rust tests.
       - name: Install RISC-V GNU toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes \
-            gcc-riscv64-unknown-elf \
-            binutils-riscv64-unknown-elf
+        uses: ./.github/actions/riscv-toolchain
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -200,11 +196,7 @@ jobs:
 
       # test_add_direct assembles a bare-metal ELF during Rust tests.
       - name: Install RISC-V GNU toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes \
-            gcc-riscv64-unknown-elf \
-            binutils-riscv64-unknown-elf
+        uses: ./.github/actions/riscv-toolchain
 
       # The runner copies the committed tree to a temporary directory and runs
       # `cargo test --offline` there, so this job owes the registry its own
@@ -397,11 +389,7 @@ jobs:
 
       # test_add_direct assembles a bare-metal ELF during Rust tests.
       - name: Install RISC-V GNU toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes \
-            gcc-riscv64-unknown-elf \
-            binutils-riscv64-unknown-elf
+        uses: ./.github/actions/riscv-toolchain
 
       - name: Install cargo-llvm-cov
         run: cargo install cargo-llvm-cov --locked
