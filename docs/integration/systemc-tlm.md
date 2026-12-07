@@ -354,9 +354,12 @@ retraction rule.
   `Platform::build`: the UART sink pushes `PlatformEvent::UartTransmit(byte)` and
   then calls `config.uart_output(byte)`; the HTIF sink pushes
   `PlatformEvent::HtifWrite(value)` and then calls `config.htif_write(value)`.
-  An accepted THR write, the typed byte write of an in-tree window and a host
-  target's response all publish through that sink before the store retires; a
-  faulted or unknown access publishes nothing.
+  An in-tree window publishes an accepted THR or HTIF write, typed writes
+  included. A host target publishes only an event its response reports, which
+  the adapter accepts only on an accepted write; it goes through the same sink
+  after the delay is charged. A guest store publishes before it retires. A
+  response without an event, a faulted access and an unknown completion publish
+  nothing.
 - Host views. A host-served UART window has no Rust register state, so
   `Platform::uart_inspection` returns `None`, `Platform::receive_uart` calls the
   target's `receive`, and a typed `MemoryInterface` read or write of the window
@@ -419,9 +422,10 @@ retraction rule.
   turn bound and fails. A guest that writes a non-exit value continues and the
   value is still published once.
 - Sink observation. The C ABI has no per-value sink entry for an HTIF write, so
-  this host observes publication through the run stop (the same exit code, exit
-  turn, grant and consumed facts as the matching in-tree pass, with the exit
-  word as the last accepted value), a dropped event through the run that
+  this host observes publication through the run stop (at zero delay, the same
+  exit code, exit turn, grant and consumed facts as the matching in-tree pass,
+  with the exit word as the last accepted value; a charged pass keeps the exit
+  code and exit turn and consumes more time), a dropped event through the run that
   reaches its turn bound with no exit fact, and a refused write through the
   protocol failure and its absence from the target's accepted sequence. The
   sink-level rules for a refused or a non-exit write are Rust-level

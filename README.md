@@ -479,7 +479,7 @@ Stage 4 指令配置把 FENCE.I 改为非法指令异常。Stage 4 基线里，W
 `cycle` 和 `instret` 是只读影子。`mcounteren` 保持 0，所以 S 模式和 U 模式读任一影子都触发非法指令异常。
 失败的 turn 不增加任一计数器。
 
-Stage 5 U1 把 `time`（`0xC01`）做成 `mtime` 的只读影子（特权规范 20250508 §3.2.1），因此这个配置声称 Zicntr。`mcounteren` 仍为 0，所以 S 模式和 U 模式读 `cycle`、`time` 或 `instret` 都触发非法指令异常。对 `time` 的写在 M 模式也是非法指令。原生总线把 SiFive CLINT 放在 `0x0200_0000`（窗口 `0xC000`）。`mtime` 每完成一个 Hart turn 加一，写它不改变 `mcycle` 或 `minstret`，反过来也一样。失败的 turn 不增加 `mtime`。
+Stage 5 U1 把 `time`（`0xC01`）做成 `mtime` 的只读影子（特权规范 20250508 §3.2.1），因此这个配置声称 Zicntr。`mcounteren` 仍为 0，所以 S 模式和 U 模式读 `cycle`、`time` 或 `instret` 都触发非法指令异常。对 `time` 的写在 M 模式也是非法指令。原生总线把 SiFive CLINT 放在 `0x0200_0000`（窗口 `0xC000`）。`mtime` 每完成一个 Hart turn 加一，写它不改变 `mcycle` 或 `minstret`，反过来也一样。失败的 turn 不增加这一个 tick，但它已知的传输延迟仍计入 `mtime`。
 
 Stage 5 U2 让 MSIP 跟随 `msip` 的 bit 0，让 MTIP 跟随无符号比较 `mtime >= mtimecmp`。依据是特权规范 20250508 §3.1.9 和 §3.2.1。这两个比特在 `mip` 里只读。MSIE 和 MTIE 可写，复位为 0。中断在取指前进入 M 模式。条件是对应使能已置位，并且 hart 低于 M 或 MIE 为 1。MSI 优先于 MTI。被打断的指令不退休。
 

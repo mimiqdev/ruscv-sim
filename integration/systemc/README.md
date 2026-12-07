@@ -167,12 +167,12 @@ the kernel commits. A counted sync at a turn boundary ends the grant, so
 `--quantum 1024` needs far fewer grants than `--quantum 1` for the same guest.
 
 `--fault-keep-offset` and `--fault-decrease-delay` are the quantum contract's two
-fault-option controls: each requires `--quantum`, they are taken one at a time,
-and each must fail the run with its own diagnostic. The first reports the offset
-as an added delay; the smoke runs it with the default zero declared maximum,
-which that delay exceeds. The second
-lowers the target's delay below the offset it received. A control that passes is
-a smoke failure.
+fault-option controls: each requires `--quantum`, and they are taken one at a
+time. The first reports the offset as an added delay. With the default zero
+declared maximum, which the smoke uses, that delay exceeds the maximum and the
+run must fail. The second lowers the target's delay below the offset it received,
+and that run must fail too. Each failure has its own diagnostic, and a control
+that passes is a smoke failure.
 
 The five non-blocking fault options are the AT path's controls (nb §4), also
 taken one at a time. `--fault-late-response`, `--fault-uncounted-elapsed` and
