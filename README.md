@@ -298,8 +298,8 @@ target 把标准 console 设备（device 1、command 1、payload 字节）的字
 `--fault-device-delay-above-max` 要求宿主设备 target 且只能单独使用：target 在第一个完成写上标注上限 + 1 fs，
 且不应用、不记录该写，运行必须恰好经一次写后以点名已声明上限的 overshoot 诊断失败。上限同时决定每个 turn 的
 传输延迟上界：上限先向上取整为整数个 Platform tick，再乘以 18 个事务（1500000 fs、1 ns tick 时为 36 tick）。
-grant 开始一步前预留两个 turn，每个为该上界加一个执行 tick（此处共 74 tick）；放不进 horizon 时 grant 被阻塞
-（delay D3/D8）。
+grant 开始一步前预留两个 turn，每个为该上界加一个执行 tick（此处共 74 tick）；horizon 内剩余时间放不下时该步
+不启动，grant 以 `deadline_blocked` 返回（delay D3/D8）。
 
 non-blocking（base protocol）AT 路径由 `--nb` 选择：target 声明自己挂起，`may_suspend` 事务经
 `nb_transport_fw`/`nb_transport_bw` 以单笔未完成事务运行；`--nb-latency <fs>` 设定 λ 与声明的单事务

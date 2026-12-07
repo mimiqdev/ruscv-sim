@@ -437,9 +437,10 @@ retraction rule.
   then multiplied by 18 transactions (36 ticks for 1500000 fs at the 1 ns
   tick). Before it starts a step, a grant reserves two turns, each of that bound
   plus one execution tick (74 ticks here), because one step can complete a
-  waiting turn and its wake. A reserve that does not fit before the horizon
-  blocks the grant and the host stops without a run result; at the smoke's
-  1500000 fs the reserve fits.
+  waiting turn and its wake. A step whose reserve does not fit in the room left
+  before the horizon is not started, and the grant returns with
+  `deadline_blocked`. This host then starts the next grant with a new horizon;
+  it stops without a run result only when a grant consumed no modeled time.
   A zero annotation at that maximum reproduces the zero-delay host facts
   exactly, which is the configuration the smoke proves, not every accepted
   maximum.
