@@ -4,13 +4,13 @@
 
 **Authority:** Normative navigation
 
-**Last reviewed:** 2026-11-08
+**Last reviewed:** 2026-12-07
 
 This index is the entry point for project decisions and technical documentation. Files under `archive/` preserve history but must not drive current implementation.
 
 ## Sources of truth
 
-1. [Milestone plan](dev-plan.md) — the sole Current contract. The approved Device Delay Annotation target replaces Host HTIF Service on this rotation merge; activation is not an implementation claim.
+1. [Milestone plan](dev-plan.md) — the sole Current contract. The current target is Device Delay Annotation; source and tests, not the contract, show what is implemented.
 2. [Target architecture](architecture/README.md) — intended product boundaries and ISS → VP evolution.
 3. [A7-era implementation snapshot](architecture/current-state.md) — historical source-to-target inventory; use current source/tests, the [A8 assessment](verification/a8-closeout-assessment.md) for the atomic route, and the [A9 acceptance assessment](verification/a9-closeout-assessment.md) for Hart facts/Machine integration, separating historical checkpoint and final PR/merge-head evidence.
 4. [Architecture principles](architecture/principles.md) — normative ownership, language, address, and error boundaries.
@@ -33,7 +33,7 @@ Target architecture is not implementation status. Component presence is not end-
 
 ## Current contract and proposal history
 
-- [Device Delay Annotation contract](dev-plan.md) — D1–D10 approved 2026-11-08 under the owner's delegated planning authority, sole Current on this rotation merge. Plans to let a host-served UART or HTIF window annotate a modeled access delay, charged once through the guest-RAM turn ledger, with the in-tree targets staying zero-delay and host elapsed time staying refused, planned for Rust, the C ABI checks and the SystemC smoke. Activation is not an implementation claim.
+- [Device Delay Annotation contract](dev-plan.md) — D1–D10 approved 2026-11-08 under the owner's delegated planning authority, sole Current. U1–U3 (PR #252 through PR #254) let a host-served UART or HTIF window annotate a modeled access delay in `delay_fs`, bounded by the route's declared per-transaction maximum (`ruscv_target.max_delay_fs`, or the Rust guest-RAM target's `declared_max_delay`) and charged once to a Hart access's guest turn; the SystemC host adds `--max-delay-fs`, `--device-delay-fs` and `--fault-device-delay-above-max`. U4 is the documentation and acceptance exit. Limits: the in-tree targets stay zero-delay, the public CLI selects no host device target, a `DebugInbound` access must report zero, and a device may neither let host time pass nor suspend. The [SystemC/TLM boundary](integration/systemc-tlm.md) states the rules.
 - [Approved device delay annotation proposal entry](proposals/post-htif-device-delay.md) — informational pointer to the sole normative contract.
 - [Archived Host HTIF Service contract](archive/milestones/host-htif-service.md) — entire contract, completed 2026-11-08 at PR #246.
 - [Historical host HTIF service proposal entry](proposals/post-devices-host-htif.md) — informational pointer to the archived contract.

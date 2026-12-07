@@ -161,7 +161,7 @@ Commit log 在 Hart 完成指令后消费其事实记录，不重新取指或在
 完整客户退出码仍显示在 `Exit Code` 行。`scripts/run_elf_tests.sh` 仅在进程状态为 0
 且输出中唯一的状态行为 `Status:     SUCCESS` 时判定通过。
 
-## C ABI（blocking TLM U5 / non-blocking U2 / device U3）
+## C ABI（blocking TLM U5 / non-blocking U2 / device U3 / delay U2）
 
 `capi` cargo feature 提供 blocking-transport 宿主的窄 C ABI 与手写头文件
 `include/ruscv_sim.h`。它不改变 crate type，也不给默认或 `--all-features` 构建引入
@@ -218,8 +218,8 @@ TLM-Modeled Devices 合同在同一 ABI 上追加设备表（device D8）：`rus
 `user` 必须活到 `ruscv_machine_destroy`。`ruscv_payload` 末尾新增 `device_event`
 （`RUSCV_DEVICE_EVENT_NONE`／`RUSCV_DEVICE_EVENT_UART_TRANSMIT`／`RUSCV_DEVICE_EVENT_HTIF_WRITE`），
 结构体从 272 字节增至 280 字节而既有 offset 不变，因此宿主必须按新头文件重新编译。设备事务的
-`delay_fs`、`local_offset_fs`、`host_elapsed_fs`、`may_suspend` 与 `dmi_allowed` 必须为零，事件的值取自
-该次访问自身的写数据；非零注记、改动的 request、与窗口不匹配的 tag、或非 `Ok` 状态上的事件都是该次访问的
+`local_offset_fs`、`host_elapsed_fs`、`may_suspend` 与 `dmi_allowed` 必须为零（`delay_fs` 的规则见本节末），事件的值取自
+该次访问自身的写数据；上述字段非零、改动的 request、与窗口不匹配的 tag、或非 `Ok` 状态上的事件都是该次访问的
 协议失败。`RUSCV_DEVICE_HTIF` 窗口的读不发布事件，接受的写上报一个 `RUSCV_DEVICE_EVENT_HTIF_WRITE`，
 其值必须等于请求的八个数据字节（htif D10）；`Read` 上报事件在两个窗口都是该次访问的协议失败。
 `ruscv_machine_attach_device(machine, window, &device)` 的 `window` 是 `RUSCV_DEVICE_UART` 0
@@ -230,9 +230,20 @@ TLM-Modeled Devices 合同在同一 ABI 上追加设备表（device D8）：`rus
 `ruscv_target`（无 TLM 路由）的句柄是 `RUSCV_ERROR_CONFIG`。表在 attach 时复制，回调遵守 RAM target
 的规则：创建线程、不再入、不等待、不让 host 时间流逝，且不以异常穿过边界。布局 pin 见
 `include/ruscv_sim.h`、`src/capi/tests.rs` 与 `tests/capi/smoke.c`；`tests/capi/smoke.c` 以纯 C 覆盖
-attach 拒绝码、一次带 transmit 事件的设备事务与设备表布局。
+attach 拒绝码、一次带 transmit 事件的设备事务、设备表布局，以及一次被接受的设备延迟计费与一次超限失败。
 
-## SystemC 宿主（blocking TLM U6 / non-blocking U3–U5 / device U4 / htif U3–U4）
+Device Delay Annotation 合同让宿主设备响应可以标注一个建模访问延迟（delay D3–D7）。C ABI 用既有的
+`ruscv_payload.delay_fs`，Rust target 用 `BlockingTransaction::set_response_delay`；没有新结构体、字段、入口、
+窗口代码或错误码。上限是该路由唯一的已声明单事务最大值：C ABI 的 `ruscv_target.max_delay_fs`，Rust 的
+guest-RAM target `BlockingTarget::declared_max_delay`。guest turn 内的 Hart 访问按 Platform tick 逐次向上取整，
+经 guest-RAM 的 turn 账本计费一次，进入 `mtime` 与 `transport_delay_fs`；事件仍在访问内发布，标注不移动
+停止 turn、不选择退出码，也不改 `mcycle`/`minstret`。终止状态（`Ok`、guest 可见故障、`GenericError`）计费一次；
+`Incomplete`、校验失败与 unknown completion 不计费。超过上限是该次访问的 overshoot host failure，不发布事件（与 RAM 响应一样，该延迟仍先记入账本）。
+`DebugInbound`（system-bus）访问仍须标注零；Debug Mode 的 Hart 端口访问只按上限校验、不计时。限制：
+in-tree 设备标注零、in-tree RAM target 声明上限为零，公开 CLI 没有宿主设备选项，所以 CLI 运行不会产生
+设备延迟；设备仍不能让 host 时间流逝或挂起；各窗口没有单独的上限。
+
+## SystemC 宿主（blocking TLM U6 / non-blocking U3–U5 / device U4 / htif U3–U4 / delay U3）
 
 `integration/systemc/` 是 pinned SystemC 宿主：Accellera SystemC 3.0.2（commit
 `70b0fc8e4a74acc677b0fc73cea08f940c2115d5`，[归档的 blocking-transport 合同](docs/archive/milestones/blocking-tlm-systemc-transport.md) D9 的选择）以 C++17 构建为静态库，
@@ -281,6 +292,13 @@ target 把标准 console 设备（device 1、command 1、payload 字节）的字
 `--fault-htif-event-on-fault` 用 `RUSCV_TLM_ADDRESS_ERROR` 报退出写的 event（该次访问的协议失败，被拒
 的写不出现在 target 的接受序列里）。
 
+`--max-delay-fs <fs>` 设置阻塞目标表的已声明单事务最大值（默认 0，最大 10^15 fs）；它与 `--nb` 同时使用是
+用法错误，因为 `--nb` 从 `--nb-latency` 取上限。`--device-delay-fs <fs>` 让所选的宿主 UART／HTIF target 在每个
+已完成响应上标注该建模延迟（默认 0）；没有宿主设备 target，或超过已声明上限，都是用法错误。故障选项
+`--fault-device-delay-above-max` 要求宿主设备 target 且只能单独使用：target 在第一个完成写上标注上限 + 1 fs，
+且不应用、不记录该写，运行必须以点名已声明上限的 overshoot 诊断失败。上限同时进入每个 turn 的保守完成
+上界（18 个事务 × 上限），放不进 grant horizon 的上限会阻塞 grant（delay D3/D8）。
+
 non-blocking（base protocol）AT 路径由 `--nb` 选择：target 声明自己挂起，`may_suspend` 事务经
 `nb_transport_fw`/`nb_transport_bw` 以单笔未完成事务运行；`--nb-latency <fs>` 设定 λ 与声明的单事务
 上限（默认 0，最大 10^15 fs），`--nb-path accepted|updated|early|annotated|completed` 选择 target 的
@@ -321,6 +339,11 @@ HTIF 事务必须为零，host 遍的事务数必须非零且等于读加写数�
 重复的 host 遍必须给出相同的值、console、事务、事实与 commit log。两个既有 guest 在 `--htif-target host`
 下必须保持各自事实且 HTIF 事务为零，因为它们不访问端点。三个 HTIF 故障选项各以自己的断言失败，在错误
 模式下是用法错误。
+设备延迟遍让 `hello`（UART 窗口）与 `htif_u3_console`（HTIF 端点）在 baseline、`--quantum 1024` 与
+`--nb --nb-latency 1500000` 下各跑零标注与 `--device-delay-fs 1500000` 两趟：退出码、commit log、退出 turn 与
+输出序列不变，`transport_delay_fs` 与 `consumed_fs` 只增加由观测到的设备事务数算出的计费。
+`--fault-device-delay-above-max` 每个窗口跑一次，`--fault-uart-wait` 与 `--fault-htif-wait` 在非零标注下仍须以
+host-elapsed 诊断失败。没有项目 guest 同时访问两个窗口，两窗口组合只由 Rust 测试覆盖。
 缺少工具链、缺少 SystemC 或任一比较失败都是失败，不是跳过。
 `cargo build`／`cargo test --all-features` 不需要 C++ 工具链或 SystemC。Linux x86-64 only。
 
@@ -347,14 +370,15 @@ elapsed 增量，SystemC 的 `--nb` AT 路径、超时退休、late phase 与 dr
 
 TLM 建模设备已由归档的 devices 合同实现到 U5：UART 窗口（`0x1000_0000`/`0x100`）与 HTIF 端点
 （`0x4000_8000`/8）在 TLM 路由上成为 blocking device target，默认由 in-tree Rust 设备应答，SystemC
-宿主可经 C ABI 的 `ruscv_machine_attach_device` 替换 UART；一次设备访问是一笔零延迟、零 host elapsed 的
-`b_transport` 事务，被接受的 THR 写至多上报一个 `UartTransmit` 事件，且不加任何时间。Rust 侧选择是
+宿主可经 C ABI 的 `ruscv_machine_attach_device` 替换 UART；一次设备访问是一笔零 host elapsed 的
+`b_transport` 事务，被接受的 THR 写至多上报一个 `UartTransmit` 事件。该合同要求设备访问零延迟；宿主设备
+现在可以标注延迟，见下文 Device Delay Annotation。Rust 侧选择是
 `MachineConfig.devices`（默认 `DeviceTargets::none()`，要求 `Transport::Tlm` 与 `PlatformKind::Native`），
 SystemC 侧是 `--uart-target in-tree|host` 与三个设备故障选项。CLINT、PLIC 与 source-1 gateway 仍属
 Platform 状态，`mtime`/`mtimecmp` 与四条中断线不由 target 拥有。实现证据由
 `src/blocking/device_tests.rs`、`src/executor_device_tests.rs`、`src/machine/tests.rs`、
 `src/capi/tests.rs`、`tests/capi/smoke.c`、`scripts/test_systemc_smoke.sh` 与
-`scripts/debug/stage6-mutations`（19 个 `device-u1-*`／`device-u2-*`／`device-u3-*` 控制）提供；端到端
+`scripts/debug/stage6-mutations`（18 个 `device-u1-*`／`device-u2-*`／`device-u3-*` 控制）提供；端到端
 支持仅限于这些测试展示的范围。规范映射与开放项见 [SystemC/TLM 边界](docs/integration/systemc-tlm.md)。
 该合同于 2026-11-08 在 PR #236 完成，已归档为 [devices 合同](docs/archive/milestones/tlm-modeled-devices.md)。
 
@@ -374,11 +398,14 @@ Rust 测试证明；`HtifTarget` 的读应答固定为零、只渲染标准 cons
 fromhost 或 host-to-guest 输入。规范映射、运行停止规则与限制见
 [SystemC/TLM 边界](docs/integration/systemc-tlm.md)。
 
-当前合同是 2026-11-08 批准的 [设备延迟标注合同](docs/dev-plan.md)（Device Delay Annotation）：
-它计划让宿主提供的 UART 与 HTIF 窗口上报一个有界的设备访问延迟，按既有 guest-RAM turn 账本在
-guest turn 内对 Hart 访问计费一次；in-tree target 保持零延迟，host elapsed time、挂起与所有 debug
-访问仍不计费，也不改动任何 ABI struct。该合同尚未实现任何单元，因此不构成运行时支持声明。
-SystemC 建模中断线、设备 host 时间与挂起、多笔未完成事务与 HTIF fromhost/console 输入仍属后续合同。
+当前合同是 2026-11-08 批准的 [设备延迟标注合同](docs/dev-plan.md)（Device Delay Annotation）。U1–U3 交付
+Rust 计费、C ABI 与 SystemC 宿主（PR #252–#254），U4 是文档与验收收尾，不改变运行时行为。规则、选项与限制见
+上文 C ABI 与 SystemC 两节和 [SystemC/TLM 边界](docs/integration/systemc-tlm.md)。实现证据由
+`src/blocking/device_tests.rs`、`src/executor_device_tests.rs`、`src/machine/tests.rs`、`src/capi/tests.rs`、
+`tests/capi/smoke.c`、`scripts/test_systemc_smoke.sh` 与 `scripts/debug/stage6-mutations`（`delay-u1-charge`、
+`delay-u1-in-tree`、`delay-u1-debug-zero` 与 `delay-u2-abi`）提供；端到端支持仅限于这些测试展示的范围。
+延迟只是建模的 Platform 时间，不构成任何 wall-clock 性能声明。SystemC 建模中断线、设备 host 时间与挂起、
+多笔未完成事务与 HTIF fromhost/console 输入仍属后续合同。
 
 ## N=1 Machine 与公共 facade（A9 T2/T3）
 

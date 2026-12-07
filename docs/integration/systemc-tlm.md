@@ -5,10 +5,9 @@ memory, the quantum selection, the non-blocking AT path, its retirement rules,
 the fault-option controls (U3/U4), the blocking device targets of the UART and
 HTIF windows (device D2–D9), the host-served HTIF window (htif D1–D10) and the
 charged device delay annotation of those two host-served windows (delay D8).
-The U4 exit of the [archived host HTIF contract](../archive/milestones/host-htif-service.md)
-added documentation and acceptance mapping, not behavior. This page records the
-device-delay options and their limits; the remaining normative wording is the
-current contract's U4 exit.
+The U4 exits of the [archived host HTIF contract](../archive/milestones/host-htif-service.md)
+and of the [current contract](../dev-plan.md) added documentation and
+acceptance mapping, not behavior.
 
 **Authority:** Normative for the selected blocking-transport mapping, FFI
 ownership and threads, error mapping, the time unit, re-entrancy and stop
@@ -33,14 +32,14 @@ mapping, the event rule, host views, reset and the attach entry; this page's
 and D9 make this page normative for the host HTIF mapping, its event and
 run-stop rules and its fault options; this page's `htif D<n>` citations name
 that contract. The [current contract](../dev-plan.md)'s
-D8 and D10 make this page normative for the device-delay options, the declared
-maximum and the smoke passes, and this page's `delay D<n>` citations name that
-contract. Bounded by
+D8 and D10 make this page normative for the device-delay mapping, the declared
+maximum, the `--max-delay-fs` and `--device-delay-fs` options and the smoke
+passes, and this page's `delay D<n>` citations name that contract. Bounded by
 ADR-0002, ADR-0003 and ADR-0004 with their amendments, and by
 [`docs/dev-plan.md`](../dev-plan.md), which governs where this page disagrees
 with them.
 
-**Last reviewed:** 2026-11-09
+**Last reviewed:** 2026-12-07
 
 The repository implements one SystemC/TLM transport integration: a C ABI facade
 ([`src/capi`](../../src/capi), [`include/ruscv_sim.h`](../../include/ruscv_sim.h))
@@ -326,7 +325,16 @@ retraction rule.
   under the declared tick period and charges it once through the turn's
   existing delay ledger; a delay above the maximum is the existing overshoot
   host failure of that access, and a `DebugInbound` access must still report
-  zero (delay D3–D6). The outcome-unknown classification runs first, so
+  zero (delay D3–D6). The declared maximum is the route's one per-transaction
+  maximum, `ruscv_target.max_delay_fs` on the C ABI and the guest-RAM target's
+  `BlockingTarget::declared_max_delay` in Rust; no window declares its own. A
+  terminal status (`Ok`, a guest-visible fault or `GenericError`) is charged
+  once; an `Incomplete` response, a validation failure and an unknown
+  completion are charged nothing; an overshoot publishes no event, and its
+  delay is still accumulated before the failure, as for RAM. A Debug Mode
+  Hart-port access runs outside a guest turn, so its delay is validated against
+  the maximum and not charged. The in-tree targets annotate zero. The
+  outcome-unknown classification runs first, so
   an unknown completion that carries a valid event publishes nothing. A device
   transaction adds nothing to `host_elapsed_femtoseconds`, `mcycle`,
   `minstret`, the turn completion bound or a grant's horizon: a charged delay
@@ -495,8 +503,9 @@ the host waits exactly `consumed_fs`; with suspending transactions it waits
 callback. Either way it checks after the wait that the kernel clock equals
 `committed_end_fs`, and a mismatch ends the run as a host failure. A grant whose
 host elapsed exceeds its consumed amount commits nothing more and is a host
-failure unless the run has already failed (nb D5). This blocking target adds no
-transport delay, so a run stays time-equivalent to native; every AT transaction
+failure unless the run has already failed (nb D5). This blocking RAM target adds
+no transport delay, so a run stays time-equivalent to native unless a host device
+target annotates one (delay D8); every AT transaction
 reports `d = e = lambda`, whose charge is rounded once through the existing
 delay path (ADR-0004 §4.4, §5.3; nb D4/D5/D10).
 
@@ -602,7 +611,7 @@ with one set is a smoke failure:
 - `--fault-keep-offset` reports the full `delay` argument as an added delay. The
   run must report `result state=failed`, the failed boundary's `uncertain` flag
   must be 0, and its diagnostic must name the exceeded declared maximum, which
-  is zero for this target.
+  is zero without `--max-delay-fs`.
 - `--fault-decrease-delay` makes `RamTarget` lower `delay` below the offset it
   received. The run must report `result state=failed`, the failed boundary's
   `uncertain` flag must be 1, and its diagnostic must name the outcome the
@@ -898,12 +907,13 @@ contract adds none.)
   passes, the five `--nb` return paths at both latencies, the `--dmi` AT
   passes, the `--uart-target` passes with their console and transaction
   assertions, the `--htif-target` passes with their value, console and parity
-  assertions, the `--nb --quantum` refusal, the usage errors, the two quantum
-  and five non-blocking fault-option controls, the three UART and three HTIF
-  device fault-option controls and the early-`sc_stop` control.
+  assertions, the device-delay passes, the `--nb --quantum` refusal, the usage
+  errors, the two quantum and five non-blocking fault-option controls, the three
+  UART and three HTIF device fault-option controls,
+  `--fault-device-delay-above-max` and the early-`sc_stop` control.
 - [`scripts/test_capi_smoke.sh`](../../scripts/test_capi_smoke.sh): the plain-C
-  compile-and-link smoke of the same ABI, including its direct-memory and
-  device-attach cases.
+  compile-and-link smoke of the same ABI, including its direct-memory,
+  device-attach and device-delay cases.
 - [`src/blocking/device.rs`](../../src/blocking/device.rs) and
   [`src/blocking/in_tree.rs`](../../src/blocking/in_tree.rs): the device target
   vocabulary, the adapter's validation and the in-tree UART and HTIF targets,

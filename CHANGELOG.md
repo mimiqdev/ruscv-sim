@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Device Delay Annotation U4: 文档与验收收尾（issue #251）**
+  - `README.md`、`docs/README.md`、`docs/verification/README.md`、`docs/integration/systemc-tlm.md` 与
+    `integration/systemc/README.md` 记录已接受的设备延迟标注：宿主 UART／HTIF 响应的 `delay_fs` 以路由唯一的
+    已声明单事务最大值（`ruscv_target.max_delay_fs`／`BlockingTarget::declared_max_delay`）为界，在 Hart 访问的
+    guest turn 内计费一次；`--max-delay-fs`、`--device-delay-fs`、`--fault-device-delay-above-max`；以及限制：
+    in-tree target 保持零延迟，公开 CLI 不选择宿主设备，`DebugInbound` 须标注零，设备不能让 host 时间流逝或挂起
+  - mutation runner 共 184 个单元：四个 `delay-u1-*`／`delay-u2-*` 控制已登记，`device-u2-zero-delay` 已退役
+  - 本单元不改变运行时行为、C ABI、A10 oracle 或认证 deferral
+
 - **Device Delay Annotation U3: SystemC 宿主与 smoke（issue #250）**
   - `integration/systemc` 新增两个选项（delay D8）：`--max-delay-fs <fs>` 设置阻塞目标表的已声明
     每事务上限（默认 0，与 `--nb-latency` 相同的 10^15 fs 上限）；它与 `--nb` 同时使用是用法错误，
@@ -1053,6 +1062,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Debug abstract-memory operations now participate in Machine admission. An unresolved physical completion blocks reset, resume, and further abstract commands while keeping DMI error inspection available.
 - Hart 0 halt requests survive Hart reconstruction and selection changes. Explicit request clear and Debug Module reset cancel the persistent request.
+- `tests/s4_no_simulator_failure.rs` 用 `slice::fill` 代替按下标循环：Rust 1.100 stable 的
+  `needless_range_loop` 让 `Quality and tests` 在 clippy 步骤失败
 
 ### Removed
 
