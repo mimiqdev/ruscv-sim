@@ -296,7 +296,8 @@ target 把标准 console 设备（device 1、command 1、payload 字节）的字
 用法错误，因为 `--nb` 从 `--nb-latency` 取上限。`--device-delay-fs <fs>` 让所选的宿主 UART／HTIF target 在每个
 已完成响应上标注该建模延迟（默认 0）；没有宿主设备 target，或超过已声明上限，都是用法错误。故障选项
 `--fault-device-delay-above-max` 要求恰好一个宿主设备 target，且不能与其它故障选项同用：target 在第一个完成写上标注上限 + 1 fs，
-且不应用、不记录该写，运行必须恰好经一次写后以点名已声明上限的 overshoot 诊断失败。上限同时决定每个 turn 的
+且不应用、不记录该写，Machine 以点名已声明上限的 overshoot 诊断拒绝该次访问；从不写该窗口的 guest 不会触发它。
+smoke 要求它的两个设备 guest 各在恰好一次写后以该诊断失败。上限同时决定每个 turn 的
 传输延迟上界：上限先向上取整为整数个 Platform tick，再乘以 18 个事务（1500000 fs、1 ns tick 时为 36 tick）。
 grant 开始一步前预留两个 turn，每个为该上界加一个执行 tick（此处共 74 tick）；horizon 内剩余时间放不下时该步
 不启动，grant 以 `deadline_blocked` 返回（delay D3/D8）。

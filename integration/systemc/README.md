@@ -244,8 +244,10 @@ only checked against the maximum, and a system-bus access must report zero
 requires exactly one host device target and is a usage error with another fault
 option.
 The target annotates `max_delay_fs + 1` fs on its first completed write and
-neither applies nor records that write, so the run must fail with the overshoot
-diagnostic naming the declared maximum, after exactly one write. The `--fault-uart-wait` and
+neither applies nor records that write, so the Machine refuses that access with
+the overshoot diagnostic naming the declared maximum. A guest that never writes
+the window never triggers the control. The smoke requires that failure after
+exactly one write from each of its two device guests. The `--fault-uart-wait` and
 `--fault-htif-wait` controls also run under a non-zero annotation and must still
 fail on host elapsed time.
 

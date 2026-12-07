@@ -346,7 +346,10 @@ retraction rule.
   a guest-RAM response's delay does. A Hart device access still flushes the
   local offset under the bus lock before the target sees it (quantum F1), so
   the target observes committed Platform time and can neither read nor move the
-  offset.
+  offset. Under a quantum, that flush commits the offset accrued before the
+  access, the charge then joins the turn's advance, and the turn-end sync commits
+  it before the boundary returns, so before the run loop classifies an exit
+  (delay D5).
 - Events. Each window has one publication sink, installed once by
   `Platform::build`: the UART sink pushes `PlatformEvent::UartTransmit(byte)` and
   then calls `config.uart_output(byte)`; the HTIF sink pushes
@@ -512,8 +515,7 @@ callback. Either way it checks after the wait that the kernel clock equals
 `committed_end_fs`, and a mismatch ends the run as a host failure. A grant whose
 host elapsed exceeds its consumed amount commits nothing more and is a host
 failure unless the run has already failed (nb D5). This blocking RAM target adds
-no transport delay, so a run stays time-equivalent to native unless a host device
-target annotates one (delay D8); every AT transaction
+no transport delay of its own; every AT transaction
 reports `d = e = lambda`, whose charge is rounded once through the existing
 delay path (ADR-0004 §4.4, §5.3; nb D4/D5/D10).
 
@@ -676,11 +678,12 @@ with one set is a smoke failure:
   write must be absent from the target's accepted sequence.
 - `--fault-device-delay-above-max` makes `UartTarget` or `HtifTarget` annotate
   `max_delay_fs + 1` fs on its first completed write, before the write is
-  applied or recorded as accepted. With `--max-delay-fs 1500000` the run must
-  report `result state=failed` with `uncertain` 0 and the overshoot diagnostic
-  naming the declared maximum, the target must report exactly one write, and
-  that refused write must be absent from the target's accepted sequence. The smoke runs it once per host window (delay
-  D8).
+  applied or recorded as accepted; a guest that never writes the window never
+  triggers it. The smoke runs it once per host window with
+  `--max-delay-fs 1500000` (delay D8), where the run must report
+  `result state=failed` with `uncertain` 0 and the overshoot diagnostic naming
+  the declared maximum, the target must report exactly one write, and that
+  refused write must be absent from the target's accepted sequence.
 
 All three UART device options are usage errors without `--uart-target host`, and
 with an explicit `--uart-target in-tree`. The same rule holds for the three HTIF
