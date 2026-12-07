@@ -412,15 +412,16 @@ retraction rule.
   host-to-guest direction (htif D3), and `transport_reset` discards the window's
   own state.
 - HTIF run stop. The published value is the response's eight write bytes, the
-  sink is the existing `config.htif_write`, and the run stop is the existing
-  `try_extract_exit_code` decode of that value (htif D4/D5). When an accepted
-  write publishes its event, the sink runs once during the device access, the
-  store then retires, and the run loop classifies `PlatformExit` from the turn's
-  events on that turn, exactly as for the in-tree endpoint. The host cannot stop the
-  run, choose the exit code, clear the signal or suppress the retired store; a
-  host that omits the event leaves no exit fact, so the run continues to its
-  turn bound and fails. A guest that writes a non-exit value continues, and a
-  published non-exit value is published once.
+  sink is the existing `config.htif_write`, and the stop decision is the existing
+  `try_extract_exit_code` decode of that value (htif D4/D5). An event's value
+  must equal the request's eight data bytes (htif D10), so a host target cannot
+  publish a different value. When an accepted write publishes its event, the sink
+  runs once during the device access and the store then retires. The run loop
+  classifies `PlatformExit` on that turn only if the turn does not fail and the
+  value decodes to a recognized exit code other than `u32::MAX`, as for the
+  in-tree endpoint; any other published value does not stop the run. A host that
+  omits the event from an accepted write leaves no exit fact from that write: the
+  store still retires and the run goes on.
 - Sink observation. The C ABI has no per-value sink entry for an HTIF write, so
   this host observes publication through the run stop (at zero delay, the same
   exit code, exit turn, grant and consumed facts as the matching in-tree pass,
