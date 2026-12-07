@@ -200,6 +200,12 @@ impl TlmRamAdapter {
         }
     }
 
+    /// The open turn's pending ticks, read without consuming them.
+    #[cfg(test)]
+    pub(crate) fn pending_ticks(&self) -> u64 {
+        self.state.lock().unwrap().pending.ticks
+    }
+
     /// delay D4: charges one device response's annotated delay.
     ///
     /// This is the one crate-internal entry the device path uses, so a device

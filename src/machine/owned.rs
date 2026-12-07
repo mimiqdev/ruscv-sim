@@ -1113,6 +1113,14 @@ impl OwnedMachine {
         self.domain().platform.seed_local_offset(offset)
     }
 
+    /// delay D5: the time facts recorded around each device charge.
+    #[cfg(test)]
+    pub(crate) fn test_take_device_times(
+        &self,
+    ) -> Result<Vec<crate::executor::DeviceTimes>, MachineError> {
+        self.domain().platform.take_device_times()
+    }
+
     /// Current Platform `mtime` of the installed domain.
     #[cfg(any(test, feature = "capi"))]
     pub(crate) fn platform_mtime(&self) -> Result<u64, MachineError> {
