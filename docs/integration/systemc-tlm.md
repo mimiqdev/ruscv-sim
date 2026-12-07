@@ -357,9 +357,9 @@ retraction rule.
   An in-tree window publishes an accepted THR or HTIF write, typed writes
   included. A host target publishes only an event its response reports, which
   the adapter accepts only on an accepted write; it goes through the same sink
-  after the delay is charged. A guest store publishes before it retires. A
-  response without an event, a faulted access and an unknown completion publish
-  nothing.
+  after the delay is charged. When a guest store publishes an event, the sink
+  runs before the store retires. A response without an event, a faulted access
+  and an unknown completion publish nothing.
 - Host views. A host-served UART window has no Rust register state, so
   `Platform::uart_inspection` returns `None`, `Platform::receive_uart` calls the
   target's `receive`, and a typed `MemoryInterface` read or write of the window
@@ -413,14 +413,14 @@ retraction rule.
   own state.
 - HTIF run stop. The published value is the response's eight write bytes, the
   sink is the existing `config.htif_write`, and the run stop is the existing
-  `try_extract_exit_code` decode of that value (htif D4/D5). An accepted write
-  publishes through the sink once during the device access, the store then
-  retires, and the run loop classifies `PlatformExit` from the turn's events on
-  that turn, exactly as for the in-tree endpoint. The host cannot stop the
+  `try_extract_exit_code` decode of that value (htif D4/D5). When an accepted
+  write publishes its event, the sink runs once during the device access, the
+  store then retires, and the run loop classifies `PlatformExit` from the turn's
+  events on that turn, exactly as for the in-tree endpoint. The host cannot stop the
   run, choose the exit code, clear the signal or suppress the retired store; a
   host that omits the event leaves no exit fact, so the run continues to its
-  turn bound and fails. A guest that writes a non-exit value continues and the
-  value is still published once.
+  turn bound and fails. A guest that writes a non-exit value continues, and a
+  published non-exit value is published once.
 - Sink observation. The C ABI has no per-value sink entry for an HTIF write, so
   this host observes publication through the run stop (at zero delay, the same
   exit code, exit turn, grant and consumed facts as the matching in-tree pass,
