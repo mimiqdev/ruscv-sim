@@ -5,10 +5,9 @@ memory, the quantum selection, the non-blocking AT path, its retirement rules,
 the fault-option controls (U3/U4), the blocking device targets of the UART and
 HTIF windows (device D2–D9), the host-served HTIF window (htif D1–D10) and the
 charged device delay annotation of those two host-served windows (delay D8).
-The U4 exit of the [archived host HTIF contract](../archive/milestones/host-htif-service.md)
-added documentation and acceptance mapping, not behavior. This page records the
-device-delay options and their limits; the remaining normative wording is the
-current contract's U4 exit.
+The U4 exits of the [archived host HTIF contract](../archive/milestones/host-htif-service.md)
+and of the [current contract](../dev-plan.md) added documentation and
+acceptance mapping, not simulator behavior.
 
 **Authority:** Normative for the selected blocking-transport mapping, FFI
 ownership and threads, error mapping, the time unit, re-entrancy and stop
@@ -33,14 +32,14 @@ mapping, the event rule, host views, reset and the attach entry; this page's
 and D9 make this page normative for the host HTIF mapping, its event and
 run-stop rules and its fault options; this page's `htif D<n>` citations name
 that contract. The [current contract](../dev-plan.md)'s
-D8 and D10 make this page normative for the device-delay options, the declared
-maximum and the smoke passes, and this page's `delay D<n>` citations name that
-contract. Bounded by
+D8 and D10 make this page normative for the device-delay mapping, the declared
+maximum, the `--max-delay-fs` and `--device-delay-fs` options and the smoke
+passes, and this page's `delay D<n>` citations name that contract. Bounded by
 ADR-0002, ADR-0003 and ADR-0004 with their amendments, and by
 [`docs/dev-plan.md`](../dev-plan.md), which governs where this page disagrees
 with them.
 
-**Last reviewed:** 2026-11-09
+**Last reviewed:** 2026-12-07
 
 The repository implements one SystemC/TLM transport integration: a C ABI facade
 ([`src/capi`](../../src/capi), [`include/ruscv_sim.h`](../../include/ruscv_sim.h))
@@ -235,9 +234,10 @@ mapped onto one `tlm_utils::simple_initiator_socket` bound to the RAM target.
   off) and is copied at create, so the selection persists across a reset
   (quantum D12). A NULL table selects the native route and cannot select one.
 - With `--fault-keep-offset` the callback reports the full `delay` argument,
-  offset included, as an added delay. That exceeds the declared maximum, which
-  is the `--fault-keep-offset` control's failure and never a normal bridge
-  (quantum §4).
+  offset included, as an added delay, which is never a normal bridge (quantum
+  §4). The smoke runs this control with the default zero maximum, which that
+  delay exceeds; that is the control's failure. A raised `--max-delay-fs` is
+  exceeded only by a larger delay.
 - Suspension (nb D6/D7): `--nb` sets `ruscv_target.suspends_host_time`, which
   the ABI copies at create and keeps across reset. The adapter's flag arrives
   in `ruscv_payload.may_suspend`, and the callback's measured host time returns
@@ -326,7 +326,19 @@ retraction rule.
   under the declared tick period and charges it once through the turn's
   existing delay ledger; a delay above the maximum is the existing overshoot
   host failure of that access, and a `DebugInbound` access must still report
-  zero (delay D3–D6). The outcome-unknown classification runs first, so
+  zero (delay D3–D6). A delay that cannot be converted to Platform ticks is the
+  existing conversion host failure, not a guest fault (delay D3). The declared
+  maximum is the route's one per-transaction
+  maximum, `ruscv_target.max_delay_fs` on the C ABI and the guest-RAM target's
+  `BlockingTarget::declared_max_delay` in Rust; no window declares its own. For
+  an access inside a guest turn, a terminal status (`Ok`, a guest-visible fault
+  or `GenericError`) is charged once, and an overshoot's delay is still
+  accumulated before the failure, as for RAM. An `Incomplete` response, a
+  validation failure and an unknown completion are charged nothing, and an
+  overshoot publishes no event. A Debug Mode
+  Hart-port access runs outside a guest turn, so its delay is validated against
+  the maximum and not charged. The in-tree targets annotate zero. The
+  outcome-unknown classification runs first, so
   an unknown completion that carries a valid event publishes nothing. A device
   transaction adds nothing to `host_elapsed_femtoseconds`, `mcycle`,
   `minstret`, the turn completion bound or a grant's horizon: a charged delay
@@ -334,14 +346,20 @@ retraction rule.
   a guest-RAM response's delay does. A Hart device access still flushes the
   local offset under the bus lock before the target sees it (quantum F1), so
   the target observes committed Platform time and can neither read nor move the
-  offset.
+  offset. Under a quantum, that flush commits the offset accrued before the
+  access, the charge then joins the turn's advance, and the turn-end sync commits
+  it before the boundary returns, so before the run loop classifies an exit
+  (delay D5).
 - Events. Each window has one publication sink, installed once by
   `Platform::build`: the UART sink pushes `PlatformEvent::UartTransmit(byte)` and
   then calls `config.uart_output(byte)`; the HTIF sink pushes
   `PlatformEvent::HtifWrite(value)` and then calls `config.htif_write(value)`.
-  An accepted THR write, the typed byte write of an in-tree window and a host
-  target's response all publish through that sink before the store retires; a
-  faulted or unknown access publishes nothing.
+  An in-tree window publishes an accepted THR or HTIF write, typed writes
+  included. A host target publishes only an event its response reports, which
+  the adapter accepts only on an accepted write; it goes through the same sink
+  after the delay is charged. When a guest store publishes an event, the sink
+  runs before the store retires. A response without an event, a faulted access
+  and an unknown completion publish nothing.
 - Host views. A host-served UART window has no Rust register state, so
   `Platform::uart_inspection` returns `None`, `Platform::receive_uart` calls the
   target's `receive`, and a typed `MemoryInterface` read or write of the window
@@ -394,19 +412,21 @@ retraction rule.
   host-to-guest direction (htif D3), and `transport_reset` discards the window's
   own state.
 - HTIF run stop. The published value is the response's eight write bytes, the
-  sink is the existing `config.htif_write`, and the run stop is the existing
-  `try_extract_exit_code` decode of that value (htif D4/D5). An accepted write
-  publishes through the sink once during the device access, the store then
-  retires, and the run loop classifies `PlatformExit` from the turn's events on
-  that turn, exactly as for the in-tree endpoint. The host cannot stop the
-  run, choose the exit code, clear the signal or suppress the retired store; a
-  host that omits the event leaves no exit fact, so the run continues to its
-  turn bound and fails. A guest that writes a non-exit value continues and the
-  value is still published once.
+  sink is the existing `config.htif_write`, and the stop decision is the existing
+  `try_extract_exit_code` decode of that value (htif D4/D5). An event's value
+  must equal the request's eight data bytes (htif D10), so a host target cannot
+  publish a different value. When an accepted write publishes its event, the sink
+  runs once during the device access and the store then retires. The run loop
+  classifies `PlatformExit` on that turn only if the turn does not fail and the
+  value decodes to a recognized exit code other than `u32::MAX`, as for the
+  in-tree endpoint; any other published value does not stop the run. A host that
+  omits the event from an accepted write leaves no exit fact from that write: the
+  store still retires and the run goes on.
 - Sink observation. The C ABI has no per-value sink entry for an HTIF write, so
-  this host observes publication through the run stop (the same exit code, exit
-  turn, grant and consumed facts as the matching in-tree pass, with the exit
-  word as the last accepted value), a dropped event through the run that
+  this host observes publication through the run stop (at zero delay, the same
+  exit code, exit turn, grant and consumed facts as the matching in-tree pass,
+  with the exit word as the last accepted value; a charged pass keeps the exit
+  code and exit turn and consumes more time), a dropped event through the run that
   reaches its turn bound with no exit fact, and a refused write through the
   protocol failure and its absence from the target's accepted sequence. The
   sink-level rules for a refused or a non-exit write are Rust-level
@@ -420,17 +440,21 @@ retraction rule.
   selected host device target annotate that modeled delay on every completed
   response, default 0; it is a usage error without `--uart-target host` or
   `--htif-target host`, and above the declared maximum, because that case is
-  the separate `--fault-device-delay-above-max` control. Both targets write
-  only `ruscv_payload.delay_fs`: `host_elapsed_fs` stays zero, `may_suspend`
-  stays clear, and neither target waits or advances host time. The declared
+  the separate `--fault-device-delay-above-max` control. The annotation writes
+  only `ruscv_payload.delay_fs`: it leaves `host_elapsed_fs` zero and
+  `may_suspend` clear and involves no wait. The declared
   maximum bounds every transaction of the route and also raises the turn's
-  conservative completion bound (`18 x maximum` ticks), which a grant's reserve
-  must still fit before it starts, so a maximum too large for a grant's horizon
-  blocks the grant and the host stops without a run result; at the smoke's
-  1500000 fs the reserve fits.
-  A zero annotation at that maximum reproduces the zero-delay host facts
-  exactly, which is the configuration the smoke proves, not every accepted
-  maximum.
+  transport-delay bound: the maximum is rounded up to whole Platform ticks and
+  then multiplied by 18 transactions (36 ticks for 1500000 fs at the 1 ns
+  tick). Before it starts a step, a grant reserves two turns, each of that bound
+  plus one execution tick (74 ticks here), because one step can complete a
+  waiting turn and its wake. A step whose reserve does not fit in the room left
+  before the horizon is not started, and the grant returns with
+  `deadline_blocked`; [Reentrancy and stop behavior](#reentrancy-and-stop-behavior)
+  states when this host stops.
+  In the baseline blocking configuration (no `--quantum`, no `--nb`), a zero
+  annotation at that maximum reproduces the zero-delay host facts exactly. The
+  smoke proves this for that configuration and maximum only.
 - Delay passes. `scripts/test_systemc_smoke.sh` runs `hello` (UART window) and
   `htif_u3_console` (HTIF endpoint) at the baseline, under `--quantum 1024` and
   under `--nb --nb-latency 1500000`, each beside its own
@@ -495,8 +519,8 @@ the host waits exactly `consumed_fs`; with suspending transactions it waits
 callback. Either way it checks after the wait that the kernel clock equals
 `committed_end_fs`, and a mismatch ends the run as a host failure. A grant whose
 host elapsed exceeds its consumed amount commits nothing more and is a host
-failure unless the run has already failed (nb D5). This blocking target adds no
-transport delay, so a run stays time-equivalent to native; every AT transaction
+failure unless the run has already failed (nb D5). This blocking RAM target adds
+no transport delay of its own; every AT transaction
 reports `d = e = lambda`, whose charge is rounded once through the existing
 delay path (ADR-0004 §4.4, §5.3; nb D4/D5/D10).
 
@@ -593,16 +617,17 @@ requires `--quantum`, the non-blocking trio (`--fault-late-response`,
 blocking pair (`--fault-wait-blocking`, `--fault-wait-debug`) is a usage error
 with `--nb`, the UART device trio requires `--uart-target host` (device D9), the
 HTIF trio requires `--htif-target host` (htif D8) and
-`--fault-device-delay-above-max` requires either host device target (delay D8).
+`--fault-device-delay-above-max` requires exactly one host device target (delay
+D8).
 Exactly one fault option may be selected in a run. They exist because the
 mutation runner builds only Rust, so a C++ fault cannot be a control row there
 (quantum D14, nb D11, device D10). None is a normal host, and a run that passes
 with one set is a smoke failure:
 
 - `--fault-keep-offset` reports the full `delay` argument as an added delay. The
+  smoke runs it under `--quantum 1024` with the default zero maximum, where the
   run must report `result state=failed`, the failed boundary's `uncertain` flag
-  must be 0, and its diagnostic must name the exceeded declared maximum, which
-  is zero for this target.
+  must be 0, and its diagnostic must name the exceeded declared maximum.
 - `--fault-decrease-delay` makes `RamTarget` lower `delay` below the offset it
   received. The run must report `result state=failed`, the failed boundary's
   `uncertain` flag must be 1, and its diagnostic must name the outcome the
@@ -658,17 +683,19 @@ with one set is a smoke failure:
   write must be absent from the target's accepted sequence.
 - `--fault-device-delay-above-max` makes `UartTarget` or `HtifTarget` annotate
   `max_delay_fs + 1` fs on its first completed write, before the write is
-  applied or recorded as accepted. With `--max-delay-fs 1500000` the run must
-  report `result state=failed` with `uncertain` 0 and the overshoot diagnostic
-  naming the declared maximum, and the refused write must be absent from the
-  target's accepted sequence. The smoke runs it once per host window (delay
-  D8).
+  applied or recorded as accepted; a guest that never writes the window never
+  triggers it. The smoke runs it once per host window with
+  `--max-delay-fs 1500000` (delay D8), where the run must report
+  `result state=failed` with `uncertain` 0 and the overshoot diagnostic naming
+  the declared maximum, the target must report exactly one write, and that
+  refused write must be absent from the target's accepted sequence.
 
 All three UART device options are usage errors without `--uart-target host`, and
 with an explicit `--uart-target in-tree`. The same rule holds for the three HTIF
-options and `--htif-target` (htif D8). `--fault-device-delay-above-max` requires
-`--uart-target host` or `--htif-target host`, takes one window per run and is a
-usage error with another fault option (delay D8). The two device wait controls
+options and `--htif-target` (htif D8). `--fault-device-delay-above-max` takes
+one window per run: it requires `--uart-target host` or `--htif-target host`, is
+a usage error with both, and is a usage error with another fault option (delay
+D8). The two device wait controls
 run again under a non-zero `--device-delay-fs` together with a declared maximum
 that admits it, and must still report the host-elapsed diagnostic, which proves
 that accepting a delay did not accept host time.
@@ -898,12 +925,13 @@ contract adds none.)
   passes, the five `--nb` return paths at both latencies, the `--dmi` AT
   passes, the `--uart-target` passes with their console and transaction
   assertions, the `--htif-target` passes with their value, console and parity
-  assertions, the `--nb --quantum` refusal, the usage errors, the two quantum
-  and five non-blocking fault-option controls, the three UART and three HTIF
-  device fault-option controls and the early-`sc_stop` control.
+  assertions, the device-delay passes, the `--nb --quantum` refusal, the usage
+  errors, the two quantum and five non-blocking fault-option controls, the three
+  UART and three HTIF device fault-option controls,
+  `--fault-device-delay-above-max` and the early-`sc_stop` control.
 - [`scripts/test_capi_smoke.sh`](../../scripts/test_capi_smoke.sh): the plain-C
-  compile-and-link smoke of the same ABI, including its direct-memory and
-  device-attach cases.
+  compile-and-link smoke of the same ABI, including its direct-memory,
+  device-attach and device-delay cases.
 - [`src/blocking/device.rs`](../../src/blocking/device.rs) and
   [`src/blocking/in_tree.rs`](../../src/blocking/in_tree.rs): the device target
   vocabulary, the adapter's validation and the in-tree UART and HTIF targets,

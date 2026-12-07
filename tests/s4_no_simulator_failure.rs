@@ -66,9 +66,8 @@ impl Sweep {
         for mode in MODES {
             self.core.reset(BASE + CODE, BASE);
             let state = self.core.state_mut();
-            for register in 1..32 {
-                state.regs[register] = DATA;
-            }
+            // x0 stays zero.
+            state.regs[1..32].fill(DATA);
             state.privilege = mode;
             state.csr.set_privilege(mode);
             let outcome = self.core.step_outcome();

@@ -203,6 +203,15 @@ impl RamSlot {
         }
     }
 
+    /// The open turn's pending ticks, read without consuming them.
+    #[cfg(test)]
+    pub(crate) fn pending_transport_ticks(&self) -> u64 {
+        match &self.inner.kind {
+            RamKind::Native(_) => 0,
+            RamKind::Tlm(adapter) => adapter.pending_ticks(),
+        }
+    }
+
     /// Drops debug-work delay after validation without charging Platform time.
     pub(crate) fn discard_transport_turn_delay(&self) {
         if let RamKind::Tlm(adapter) = &self.inner.kind {

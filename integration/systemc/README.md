@@ -1,7 +1,7 @@
 # SystemC host integration
 
 This CMake project is the pinned SystemC host for the transport smoke
-(dev-plan D9; nb D7/D8; device D9; htif D8). It builds one executable,
+(dev-plan D9; nb D7/D8; device D9; htif D8; delay D8). It builds one executable,
 `systemc_smoke`, which hosts one ruscv-sim Machine through the C ABI and
 supplies the guest-RAM target and, under `--uart-target host` and
 `--htif-target host`, the UART and HTIF device windows:
@@ -54,6 +54,9 @@ supplies the guest-RAM target and, under `--uart-target host` and
   console device's byte (device 1, command 1, payload byte) as one
   `htif-console:` line, and counts transactions, reads, writes, values and
   `receive` calls.
+- `device_delay.h`: the delay annotation both device targets share
+  (`--device-delay-fs`, delay D8): the modeled delay of every completed
+  response, and the overshoot control's one-time `max_delay_fs + 1`.
 - `main.cpp`: the `SC_THREAD` grant loop that starts each grant at
   `sc_time_stamp()`, waits `consumed_fs - host_elapsed_fs`, and stops the kernel
   after a terminal `ruscv_machine_result` or a host-classified failure. It
@@ -66,8 +69,10 @@ supplies the guest-RAM target and, under `--uart-target host` and
   `--fault-keep-offset` and `--fault-decrease-delay` are the quantum contract's
   two fault-option controls, the five non-blocking options are the same kind of
   control for the AT path (nb §4), `--uart-target` with the three device
-  options selects and breaks the host UART (device §4), and `--htif-target`
-  with the three HTIF options does the same for the endpoint (htif §4).
+  options selects and breaks the host UART (device §4), `--htif-target`
+  with the three HTIF options does the same for the endpoint (htif §4), and
+  `--fault-device-delay-above-max` breaks either host window's annotation
+  (delay §4).
 
 See [`docs/integration/systemc-tlm.md`](../../docs/integration/systemc-tlm.md)
 for the mapping, ownership and time rules.
@@ -107,6 +112,7 @@ usage: systemc_smoke <elf> [--isa rv64ima|rv64imac|rv64imafd|rv64imafdc]
        [--dmi] [--dmi-invalidate-every <grants>] [--quantum <ticks>]
        [--uart-target in-tree|host]
        [--htif-target in-tree|host]
+       [--max-delay-fs <femtoseconds>] [--device-delay-fs <femtoseconds>]
        [--nb] [--nb-latency <femtoseconds>]
        [--nb-path accepted|updated|early|annotated|completed]
        [--grant-trace <path>]
@@ -117,6 +123,7 @@ usage: systemc_smoke <elf> [--isa rv64ima|rv64imac|rv64imafd|rv64imafdc]
        [--fault-uart-event-on-fault]
        [--fault-htif-drop-event] [--fault-htif-wait]
        [--fault-htif-event-on-fault]
+       [--fault-device-delay-above-max]
 ```
 
 The exit status is the guest exit code for a terminal exited run and 1 for a
@@ -160,11 +167,13 @@ the kernel commits. A counted sync at a turn boundary ends the grant, so
 `--quantum 1024` needs far fewer grants than `--quantum 1` for the same guest.
 
 `--fault-keep-offset` and `--fault-decrease-delay` are the quantum contract's two
-fault-option controls: each requires `--quantum`, they are taken one at a time,
-and each must fail the run with its own diagnostic. The first reports the offset
-as an added delay, above this target's declared maximum of zero; the second
-lowers the target's delay below the offset it received. A control that passes is
-a smoke failure.
+fault-option controls: each requires `--quantum`, and they are taken one at a
+time. Both act only on a RAM `b_transport` that carries a non-zero local offset,
+which the smoke's `--quantum 1024` runs reach. The first reports the offset as an
+added delay. With the default zero declared maximum, which the smoke uses, that
+delay exceeds the maximum and the run must fail. The second lowers the target's
+delay below the offset it received, and that run must fail too. Each failure has
+its own diagnostic, and a control that passes in the smoke is a smoke failure.
 
 The five non-blocking fault options are the AT path's controls (nb §4), also
 taken one at a time. `--fault-late-response`, `--fault-uncounted-elapsed` and
@@ -181,7 +190,8 @@ default `in-tree` keeps the Rust `Uart16550`; `host` creates a `UartTarget` and
 attaches it through `ruscv_machine_attach_device` after create and before the
 first load, so the Machine reads the window through the C ABI's device table.
 The host target serves one device transaction per validated register access with
-zero delay and zero host elapsed time. Any other value is a usage error.
+zero host elapsed time, and annotates zero delay unless `--device-delay-fs` sets
+one. Any other value is a usage error.
 
 The three device fault options are the device contract's §4 controls. Each
 requires `--uart-target host` and is a usage error with the in-tree selection.
@@ -215,6 +225,33 @@ fails the access; `--fault-htif-event-on-fault` reports the exit write's event
 with `RUSCV_TLM_ADDRESS_ERROR`, which fails as a protocol failure of that
 access. A control that passes is a smoke failure.
 
+`--max-delay-fs <fs>` sets the blocking target table's declared per-transaction
+maximum (`ruscv_target.max_delay_fs`, default 0, at most 10^15 fs). It is a
+usage error with `--nb`, which takes the maximum from `--nb-latency`. The
+maximum covers every transaction of the route and enters the turn's conservative
+transport-delay bound: the maximum is rounded up to whole Platform ticks and
+then multiplied by 18 transactions (36 ticks for 1500000 fs at the 1 ns tick).
+A grant starts a step only when two turns, each of that bound plus one execution
+tick (74 ticks here), fit before its horizon. `--device-delay-fs <fs>` makes each selected host device target
+annotate that modeled delay on every completed response (default 0). It is a
+usage error without a host device target or above the declared maximum. The
+annotation is `ruscv_payload.delay_fs`, and annotating it involves no wait. For
+each Hart access inside a guest turn, the Machine rounds the annotation up to
+Platform ticks and charges it once to that turn. A Debug Mode Hart-port delay is
+only checked against the maximum, and a system-bus access must report zero
+(delay D3/D6/D8).
+
+`--fault-device-delay-above-max` is the device-delay contract's §4 control. It
+requires exactly one host device target and is a usage error with another fault
+option.
+The target annotates `max_delay_fs + 1` fs on its first completed write and
+neither applies nor records that write, so the Machine refuses that access with
+the overshoot diagnostic naming the declared maximum. A guest that never writes
+the window never triggers the control. The smoke requires that failure after
+exactly one write from each of its two device guests. The `--fault-uart-wait` and
+`--fault-htif-wait` controls also run under a non-zero annotation and must still
+fail on host elapsed time.
+
 At exit the host reports the initiator's late-phase count, its retirement count,
 the forward `END_RESP` phases its drain sent with the host time of the one it
 sent, and whether the target still holds a transaction. A normal `--nb` pass
@@ -237,7 +274,12 @@ under `--htif-target host` with the matching in-tree pass's grant, consumed and
 turn facts,
 zero host HTIF transactions for the in-tree selection and for the existing
 guests under the host selection, and each of the six device fault options to
-fail with its own assertion.
+fail with its own assertion. Its device-delay passes run both device guests at
+the baseline, under `--quantum 1024` and under `--nb`, and require a charged
+pass to keep the zero-annotation pass's exit turn, commit log and output. Per
+device transaction, `transport_delay_fs` grows by the exact 1500000 fs annotation
+and `consumed_fs` by that annotation rounded up to two ticks (2000000 fs). The
+overshoot control runs once per host window.
 
 ## Limits
 
@@ -249,6 +291,10 @@ transaction is drained at every stop, and one fault option at a time exercises
 the retirement, late-phase, drain and fault paths. The host UART target models
 one guest's register set, not a timed serial line: it transmits on the accepted
 THR write and accepts injected bytes only through the ABI's `receive` callback.
+Both host device targets annotate one fixed delay on every completed response,
+under the route's one declared maximum: there is no per-window or per-register
+latency, and a device may not let host time pass or suspend. No project guest accesses
+both windows, so the smoke charges one window per pass.
 The host HTIF target answers one endpoint window: its read answer is fixed at
 zero, it renders the standard console device's putchar command and nothing else,
 and it exposes no fromhost register or host-to-guest input. The C ABI exposes

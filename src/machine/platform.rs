@@ -413,6 +413,20 @@ impl Platform {
         Ok(None)
     }
 
+    /// delay D5: the time facts recorded around each device charge.
+    #[cfg(test)]
+    pub(super) fn take_device_times(
+        &self,
+    ) -> Result<Vec<crate::executor::DeviceTimes>, MachineError> {
+        match &self.bus {
+            Some(bus) => Ok(bus
+                .lock()
+                .map_err(|_| MachineError::Poisoned)?
+                .take_device_times()),
+            None => Ok(Vec::new()),
+        }
+    }
+
     /// quantum F1: flush the pending offset exactly as a Hart device access
     /// does, for the flush-only boundary state a test cannot otherwise reach
     /// without an unknown completion behind a translation walk.

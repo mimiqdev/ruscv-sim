@@ -3140,6 +3140,53 @@ fn a_host_uart_that_annotates_a_delay_charges_it_once() {
     );
 }
 
+/// delay D5: under a quantum the device charge comes after the F1 flush, stays
+/// pending for the rest of the access and is committed by the turn-end sync.
+#[test]
+fn a_device_delay_under_a_quantum_lands_after_the_flush_and_commits_at_turn_end() {
+    // Distinct amounts: three accrued ticks, a two-tick charge, one turn tick.
+    const ACCRUED: u64 = 3;
+    const CHARGE: u64 = 2;
+    let code = host_uart_quantum_parity_guest();
+    let target = HostUart::new(HOST_UART_BASE);
+    target.set_delay(CHARGE * ONE_TICK_FS);
+    let ram = delay_target(CHARGE * ONE_TICK_FS, 0);
+    let (mut owned, _output) = host_uart_machine_with_ram(ram, &target, 1024, &code);
+
+    let (_, failure) = run_device_delay(&mut owned, code.len() - 1);
+    assert!(failure.is_none(), "the lead-in turns failed: {failure:?}");
+    assert_eq!(
+        (
+            owned.platform_mtime().unwrap(),
+            owned.platform_local_offset().unwrap()
+        ),
+        (0, ACCRUED),
+        "the lead-in turns did not leave their ticks uncommitted"
+    );
+
+    let (_, failure) = run_device_delay(&mut owned, 1);
+    assert!(failure.is_none(), "the device turn failed: {failure:?}");
+    let flushed = |pending_ticks| crate::executor::DeviceTimes {
+        committed: ACCRUED,
+        local_offset: 0,
+        pending_ticks,
+    };
+    assert_eq!(
+        owned.test_take_device_times().unwrap(),
+        [flushed(0), flushed(CHARGE)],
+        "the charge did not join the pending amount after the F1 flush"
+    );
+    assert_eq!(
+        (
+            owned.platform_mtime().unwrap(),
+            owned.platform_local_offset().unwrap(),
+            owned.platform_quantum_syncs().unwrap()
+        ),
+        (ACCRUED + CHARGE + 1, 0, 1),
+        "the turn-end sync did not commit the charge with the turn"
+    );
+}
+
 /// delay D4: a terminal status is charged exactly once, so a guest-visible
 /// fault consumes the annotation and publishes nothing while `GenericError`
 /// fails the run as a host failure after the same charge.

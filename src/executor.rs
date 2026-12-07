@@ -308,6 +308,22 @@ pub struct SystemBus {
     /// A store re-anchors `E` and rebases the contract's in-crate ledger.
     #[cfg(test)]
     mtime_store: Option<u64>,
+    /// delay D5: the time facts around each device charge. A device target runs
+    /// under the bus lock, so a test cannot read them from outside.
+    #[cfg(test)]
+    device_times: Vec<DeviceTimes>,
+}
+
+/// delay D5: the Platform's time at one point of a device completion.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeviceTimes {
+    /// Committed `mtime`.
+    pub(crate) committed: u64,
+    /// The quantum's uncommitted local offset.
+    pub(crate) local_offset: u64,
+    /// The open turn's pending transport ticks.
+    pub(crate) pending_ticks: u64,
 }
 
 impl SystemBus {
@@ -360,6 +376,8 @@ impl SystemBus {
             flush_moved: false,
             #[cfg(test)]
             mtime_store: None,
+            #[cfg(test)]
+            device_times: Vec::new(),
             // clock_freq is the unused TLM crystal. The public clock is
             // advance_mtime, one tick per completed Hart turn.
             clint: Clint::new(SYSTEM_BUS_CLINT_BASE, 1, 0),
@@ -646,14 +664,32 @@ impl SystemBus {
             event,
             delay,
         } = outcome;
+        #[cfg(test)]
+        self.record_device_times();
         self.ram
             .charge_device_delay(address, delay, initiator == BlockingInitiator::Hart)?;
+        #[cfg(test)]
+        self.record_device_times();
         match event {
             Some(BlockingDeviceEvent::UartTransmit(byte)) => self.publish_uart(byte),
             Some(BlockingDeviceEvent::HtifWrite(value)) => self.publish_htif_write(value),
             None => {}
         }
         response
+    }
+
+    #[cfg(test)]
+    fn record_device_times(&mut self) {
+        self.device_times.push(DeviceTimes {
+            committed: self.clint.read_mtime(),
+            local_offset: self.local_offset,
+            pending_ticks: self.ram.pending_transport_ticks(),
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_device_times(&mut self) -> Vec<DeviceTimes> {
+        std::mem::take(&mut self.device_times)
     }
 
     /// Returns the HTIF endpoint's committed-write version.

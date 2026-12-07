@@ -1595,6 +1595,9 @@ check_usage_error "--fault-device-delay-above-max with an in-tree device target"
 check_usage_error "--fault-device-delay-above-max with another fault option" \
     "taken one at a time" --uart-target host --max-delay-fs 1500000 \
     --fault-device-delay-above-max --fault-uart-wait
+check_usage_error "--fault-device-delay-above-max with both host windows" \
+    "takes one window per run" --uart-target host --htif-target host \
+    --max-delay-fs 1500000 --fault-device-delay-above-max
 
 # ---- HTIF U3: the SystemC HTIF target (htif D8) ----
 #
@@ -2158,7 +2161,9 @@ done
 # declared maximum on the first completed write, before the target applies or
 # records it. The run must fail with the overshoot diagnostic naming the
 # declared maximum, keep a known outcome, and leave the refused write absent
-# from the target's accepted sequence. One pass per host window.
+# from the target's accepted sequence. Both guests read their window before they
+# write it, so the target must also report exactly one write: an overshoot on a
+# read would satisfy every other check. One pass per host window.
 echo -e "${YELLOW}== --fault-device-delay-above-max (must not pass)${NC}"
 for window in uart htif; do
     label="--fault-device-delay-above-max on the ${window} window"
@@ -2190,6 +2195,12 @@ for window in uart htif; do
         printf '%s\n' "${above_max_output}"
         fail "${label} did not keep a known outcome (uncertain=0)"
     fi
+    case "${window}" in
+        uart) above_max_writes="$(uart_field "${above_max_output}" writes)" ;;
+        htif) above_max_writes="$(htif_field "${above_max_output}" writes)" ;;
+    esac
+    [ "${above_max_writes}" = "1" ] \
+        || fail "${label} reached ${above_max_writes:-no reported} device write(s), not the one refused first write"
     case "${window}" in
         uart)
             above_max_transmitted="$(uart_field "${above_max_output}" transmitted)"
