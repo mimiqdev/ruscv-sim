@@ -7,7 +7,7 @@ HTIF windows (device D2–D9), the host-served HTIF window (htif D1–D10) and t
 charged device delay annotation of those two host-served windows (delay D8).
 The U4 exits of the [archived host HTIF contract](../archive/milestones/host-htif-service.md)
 and of the [current contract](../dev-plan.md) added documentation and
-acceptance mapping, not behavior.
+acceptance mapping, not simulator behavior.
 
 **Authority:** Normative for the selected blocking-transport mapping, FFI
 ownership and threads, error mapping, the time unit, re-entrancy and stop
@@ -328,11 +328,12 @@ retraction rule.
   host failure of that access, and a `DebugInbound` access must still report
   zero (delay D3–D6). The declared maximum is the route's one per-transaction
   maximum, `ruscv_target.max_delay_fs` on the C ABI and the guest-RAM target's
-  `BlockingTarget::declared_max_delay` in Rust; no window declares its own. A
-  terminal status (`Ok`, a guest-visible fault or `GenericError`) is charged
-  once; an `Incomplete` response, a validation failure and an unknown
-  completion are charged nothing; an overshoot publishes no event, and its
-  delay is still accumulated before the failure, as for RAM. A Debug Mode
+  `BlockingTarget::declared_max_delay` in Rust; no window declares its own. For
+  an access inside a guest turn, a terminal status (`Ok`, a guest-visible fault
+  or `GenericError`) is charged once, and an overshoot's delay is still
+  accumulated before the failure, as for RAM. An `Incomplete` response, a
+  validation failure and an unknown completion are charged nothing, and an
+  overshoot publishes no event. A Debug Mode
   Hart-port access runs outside a guest turn, so its delay is validated against
   the maximum and not charged. The in-tree targets annotate zero. The
   outcome-unknown classification runs first, so
@@ -607,7 +608,8 @@ requires `--quantum`, the non-blocking trio (`--fault-late-response`,
 blocking pair (`--fault-wait-blocking`, `--fault-wait-debug`) is a usage error
 with `--nb`, the UART device trio requires `--uart-target host` (device D9), the
 HTIF trio requires `--htif-target host` (htif D8) and
-`--fault-device-delay-above-max` requires either host device target (delay D8).
+`--fault-device-delay-above-max` requires exactly one host device target (delay
+D8).
 Exactly one fault option may be selected in a run. They exist because the
 mutation runner builds only Rust, so a C++ fault cannot be a control row there
 (quantum D14, nb D11, device D10). None is a normal host, and a run that passes
@@ -680,9 +682,10 @@ with one set is a smoke failure:
 
 All three UART device options are usage errors without `--uart-target host`, and
 with an explicit `--uart-target in-tree`. The same rule holds for the three HTIF
-options and `--htif-target` (htif D8). `--fault-device-delay-above-max` requires
-`--uart-target host` or `--htif-target host` and is a usage error with another
-fault option (delay D8). The smoke selects one window per run. The two device wait controls
+options and `--htif-target` (htif D8). `--fault-device-delay-above-max` takes
+one window per run: it requires `--uart-target host` or `--htif-target host`, is
+a usage error with both, and is a usage error with another fault option (delay
+D8). The two device wait controls
 run again under a non-zero `--device-delay-fs` together with a declared maximum
 that admits it, and must still report the host-elapsed diagnostic, which proves
 that accepting a delay did not accept host time.

@@ -234,12 +234,13 @@ A grant starts a step only when two turns, each of that bound plus one execution
 tick (74 ticks here), fit before its horizon. `--device-delay-fs <fs>` makes each selected host device target
 annotate that modeled delay on every completed response (default 0). It is a
 usage error without a host device target or above the declared maximum. The
-target writes only `ruscv_payload.delay_fs` and never waits; the Machine rounds
-each access up to Platform ticks and charges it once to the guest turn
-(delay D3/D8).
+annotation is `ruscv_payload.delay_fs`, and annotating it involves no wait; the
+Machine rounds each access up to Platform ticks and charges it once to the guest
+turn (delay D3/D8).
 
 `--fault-device-delay-above-max` is the device-delay contract's §4 control. It
-requires a host device target and is a usage error with another fault option.
+requires exactly one host device target and is a usage error with another fault
+option.
 The target annotates `max_delay_fs + 1` fs on its first completed write and
 neither applies nor records that write, so the run must fail with the overshoot
 diagnostic naming the declared maximum, after exactly one write. The `--fault-uart-wait` and
@@ -270,9 +271,10 @@ zero host HTIF transactions for the in-tree selection and for the existing
 guests under the host selection, and each of the six device fault options to
 fail with its own assertion. Its device-delay passes run both device guests at
 the baseline, under `--quantum 1024` and under `--nb`, and require a charged
-pass to keep the zero-annotation pass's exit turn, commit log and output while
-`transport_delay_fs` and `consumed_fs` grow by exactly the charge; the overshoot
-control runs once per host window.
+pass to keep the zero-annotation pass's exit turn, commit log and output. Per
+device transaction, `transport_delay_fs` grows by the exact 1500000 fs annotation
+and `consumed_fs` by that annotation rounded up to two ticks (2000000 fs). The
+overshoot control runs once per host window.
 
 ## Limits
 

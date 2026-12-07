@@ -276,8 +276,8 @@ void print_usage(const char* program) {
         "--fault-device-delay-above-max makes the selected host device target\n"
         "annotate max_delay_fs + 1 fs on its first completed write, before the\n"
         "write is applied or recorded: the run must fail with the overshoot\n"
-        "diagnostic. It requires a host device target and is a usage error with\n"
-        "another fault option.\n",
+        "diagnostic. It requires exactly one host device target and is a usage\n"
+        "error with another fault option.\n",
         program);
 }
 
@@ -583,6 +583,13 @@ bool parse_options(int argc, char** argv, Options& options) {
         std::fprintf(stderr,
                      "systemc-smoke: --fault-device-delay-above-max requires --uart-target "
                      "host or --htif-target host\n");
+        return false;
+    }
+    if (options.fault_device_delay_above_max && options.uart_host && options.htif_host) {
+        // delay D8: the control takes one window per run, so the run names the
+        // window whose write it refuses.
+        std::fprintf(stderr,
+                     "systemc-smoke: --fault-device-delay-above-max takes one window per run\n");
         return false;
     }
     if (options.direct_mem_invalidate_every != 0 && !options.direct_mem) {

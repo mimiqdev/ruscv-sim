@@ -1595,6 +1595,9 @@ check_usage_error "--fault-device-delay-above-max with an in-tree device target"
 check_usage_error "--fault-device-delay-above-max with another fault option" \
     "taken one at a time" --uart-target host --max-delay-fs 1500000 \
     --fault-device-delay-above-max --fault-uart-wait
+check_usage_error "--fault-device-delay-above-max with both host windows" \
+    "takes one window per run" --uart-target host --htif-target host \
+    --max-delay-fs 1500000 --fault-device-delay-above-max
 
 # ---- HTIF U3: the SystemC HTIF target (htif D8) ----
 #

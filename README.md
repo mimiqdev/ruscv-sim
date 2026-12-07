@@ -237,8 +237,8 @@ Device Delay Annotation 合同让宿主设备响应可以标注一个建模访�
 窗口代码或错误码。上限是该路由唯一的已声明单事务最大值：C ABI 的 `ruscv_target.max_delay_fs`，Rust 的
 guest-RAM target `BlockingTarget::declared_max_delay`。guest turn 内的 Hart 访问按 Platform tick 逐次向上取整，
 经 guest-RAM 的 turn 账本计费一次，进入 `mtime` 与 `transport_delay_fs`；事件仍在访问内发布，标注不移动
-停止 turn、不选择退出码，也不改 `mcycle`/`minstret`；guest 只能经 `mtime` 与定时器进度观察到它。终止状态（`Ok`、guest 可见故障、`GenericError`）计费一次；
-`Incomplete`、校验失败与 unknown completion 不计费。超过上限是该次访问的 overshoot host failure，不发布事件（与 RAM 响应一样，该延迟仍先记入账本）。
+停止 turn、不选择退出码，也不改 `mcycle`/`minstret`；guest 只能经 `mtime` 与定时器进度观察到它。这类访问的终止状态（`Ok`、guest 可见故障、`GenericError`）计费一次；
+`Incomplete`、校验失败与 unknown completion 不计费。超过上限是该次访问的 overshoot host failure，不发布事件；guest turn 内的访问与 RAM 响应一样，该延迟仍先记入账本。
 `DebugInbound`（system-bus）访问仍须标注零；Debug Mode 的 Hart 端口访问只按上限校验、不计时。限制：
 in-tree 设备标注零、in-tree RAM target 声明上限为零，公开 CLI 没有宿主设备选项，所以 CLI 运行不会产生
 设备延迟；设备仍不能让 host 时间流逝或挂起；各窗口没有单独的上限。
@@ -295,7 +295,7 @@ target 把标准 console 设备（device 1、command 1、payload 字节）的字
 `--max-delay-fs <fs>` 设置阻塞目标表的已声明单事务最大值（默认 0，最大 10^15 fs）；它与 `--nb` 同时使用是
 用法错误，因为 `--nb` 从 `--nb-latency` 取上限。`--device-delay-fs <fs>` 让所选的宿主 UART／HTIF target 在每个
 已完成响应上标注该建模延迟（默认 0）；没有宿主设备 target，或超过已声明上限，都是用法错误。故障选项
-`--fault-device-delay-above-max` 要求宿主设备 target 且只能单独使用：target 在第一个完成写上标注上限 + 1 fs，
+`--fault-device-delay-above-max` 要求恰好一个宿主设备 target，且不能与其它故障选项同用：target 在第一个完成写上标注上限 + 1 fs，
 且不应用、不记录该写，运行必须恰好经一次写后以点名已声明上限的 overshoot 诊断失败。上限同时决定每个 turn 的
 传输延迟上界：上限先向上取整为整数个 Platform tick，再乘以 18 个事务（1500000 fs、1 ns tick 时为 36 tick）。
 grant 开始一步前预留两个 turn，每个为该上界加一个执行 tick（此处共 74 tick）；horizon 内剩余时间放不下时该步
@@ -343,7 +343,8 @@ HTIF 事务必须为零，host 遍的事务数必须非零且等于读加写数�
 模式下是用法错误。
 设备延迟遍让 `hello`（UART 窗口）与 `htif_u3_console`（HTIF 端点）在 baseline、`--quantum 1024` 与
 `--nb --nb-latency 1500000` 下各跑零标注与 `--device-delay-fs 1500000` 两趟：退出码、commit log、退出 turn 与
-输出序列不变，`transport_delay_fs` 与 `consumed_fs` 只增加由观测到的设备事务数算出的计费。
+输出序列不变；每个设备事务让 `transport_delay_fs` 增加精确的 1500000 fs，让 `consumed_fs` 增加向上取整后的
+2 个 tick（2000000 fs）。
 `--fault-device-delay-above-max` 每个窗口跑一次，`--fault-uart-wait` 与 `--fault-htif-wait` 在非零标注下仍须以
 host-elapsed 诊断失败。没有项目 guest 同时访问两个窗口，两窗口组合只由 Rust 测试覆盖。
 缺少工具链、缺少 SystemC 或任一比较失败都是失败，不是跳过。
@@ -401,7 +402,7 @@ fromhost 或 host-to-guest 输入。规范映射、运行停止规则与限制�
 [SystemC/TLM 边界](docs/integration/systemc-tlm.md)。
 
 当前合同是 2026-11-08 批准的 [设备延迟标注合同](docs/dev-plan.md)（Device Delay Annotation）。U1–U3 交付
-Rust 计费、C ABI 与 SystemC 宿主（PR #252–#254），U4 是文档与验收收尾，不改变运行时行为。规则、选项与限制见
+Rust 计费、C ABI 与 SystemC 宿主（PR #252–#254），U4 是文档与验收收尾，不改变模拟器运行时行为。规则、选项与限制见
 上文 C ABI 与 SystemC 两节和 [SystemC/TLM 边界](docs/integration/systemc-tlm.md)。实现证据由
 `src/blocking/device_tests.rs`、`src/executor_device_tests.rs`、`src/machine/tests.rs`、`src/capi/tests.rs`、
 `tests/capi/smoke.c`、`scripts/test_systemc_smoke.sh` 与 `scripts/debug/stage6-mutations`（`delay-u1-charge`、
