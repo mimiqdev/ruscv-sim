@@ -432,8 +432,10 @@ retraction rule.
   only `ruscv_payload.delay_fs`: `host_elapsed_fs` stays zero, `may_suspend`
   stays clear, and neither target waits or advances host time. The declared
   maximum bounds every transaction of the route and also raises the turn's
-  conservative completion bound (`18 x maximum` ticks), which a grant's reserve
-  must still fit before it starts, so a maximum too large for a grant's horizon
+  conservative completion bound: the maximum is rounded up to whole Platform
+  ticks and then multiplied by 18 transactions (36 ticks for 1500000 fs at the
+  1 ns tick). A grant's reserve
+  must still fit that bound before it starts, so a maximum too large for a grant's horizon
   blocks the grant and the host stops without a run result; at the smoke's
   1500000 fs the reserve fits.
   A zero annotation at that maximum reproduces the zero-delay host facts
@@ -676,8 +678,10 @@ with one set is a smoke failure:
 All three UART device options are usage errors without `--uart-target host`, and
 with an explicit `--uart-target in-tree`. The same rule holds for the three HTIF
 options and `--htif-target` (htif D8). `--fault-device-delay-above-max` requires
-`--uart-target host` or `--htif-target host`, takes one window per run and is a
-usage error with another fault option (delay D8). The two device wait controls
+`--uart-target host` or `--htif-target host` and is a usage error with another
+fault option (delay D8). The smoke selects one window per run. With both host
+targets selected, the first completed write on either window overshoots and ends
+the run, so a run still refuses only one write. The two device wait controls
 run again under a non-zero `--device-delay-fs` together with a declared maximum
 that admits it, and must still report the host-elapsed diagnostic, which proves
 that accepting a delay did not accept host time.

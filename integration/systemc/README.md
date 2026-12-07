@@ -228,8 +228,9 @@ access. A control that passes is a smoke failure.
 maximum (`ruscv_target.max_delay_fs`, default 0, at most 10^15 fs). It is a
 usage error with `--nb`, which takes the maximum from `--nb-latency`. The
 maximum covers every transaction of the route and enters the turn's conservative
-completion bound (`18 x maximum`), so a maximum too large for a grant's horizon
-blocks the grant. `--device-delay-fs <fs>` makes each selected host device target
+completion bound: the maximum is rounded up to whole Platform ticks and then
+multiplied by 18 transactions (36 ticks for 1500000 fs at the 1 ns tick). A
+maximum whose bound does not fit a grant's horizon blocks the grant. `--device-delay-fs <fs>` makes each selected host device target
 annotate that modeled delay on every completed response (default 0). It is a
 usage error without a host device target or above the declared maximum. The
 target writes only `ruscv_payload.delay_fs` and never waits; the Machine rounds

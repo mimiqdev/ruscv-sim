@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     guest turn 内计费一次；`--max-delay-fs`、`--device-delay-fs`、`--fault-device-delay-above-max`；以及限制：
     in-tree target 保持零延迟，公开 CLI 不选择宿主设备，`DebugInbound` 须标注零，设备不能让 host 时间流逝或挂起
   - mutation runner 共 184 个单元：四个 `delay-u1-*`／`delay-u2-*` 控制已登记，`device-u2-zero-delay` 已退役
+  - smoke 的 `--fault-device-delay-above-max` 检查另要求被选 target 恰好收到一次写：两个 guest 都先读后写，
+    原有断言无法区分超限发生在读上还是第一个写上
   - 本单元不改变运行时行为、C ABI、A10 oracle 或认证 deferral
 
 - **Device Delay Annotation U3: SystemC 宿主与 smoke（issue #250）**
