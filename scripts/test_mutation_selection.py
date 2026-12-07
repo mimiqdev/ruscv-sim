@@ -16,8 +16,11 @@ class Selection(unittest.TestCase):
     def test_markdown_selects_nothing(self):
         self.assertEqual(self.select("README.md", "docs/dev-plan.md"), [])
 
-    def test_build_inputs_select_everything(self):
-        for path in runner.RUN_ALL:
+    def test_untraceable_inputs_select_everything(self):
+        for path in ("Cargo.toml", "Cargo.lock", ".github/workflows/ci.yml",
+                     "scripts/verify_stage6_mutations.py", "tests/common/public_elf.rs",
+                     "tools/zca/zca-reference-v1.tsv", "tools/a10/public-v1.json",
+                     "tests/bare-metal-riscv-test/linker-s4.ld"):
             self.assertEqual(self.select(path), CASES, path)
 
     def test_source_patch_and_test_file_select_their_control(self):

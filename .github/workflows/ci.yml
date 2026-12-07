@@ -7,7 +7,7 @@
 # Pull-request scope is reduced for speed:
 #   - a pull request that changes only Markdown skips every heavy job;
 #   - mutation controls run only where a control's source, patch, test file or
-#     registration changed.
+#     registration changed; see TRACEABLE in the runner for what runs them all.
 # A push to main that changes code, and a manual run, execute every control, so
 # check main after a merge.  `Debug mutation controls` stays one required check
 # that summarizes the shards.  Coverage stays manual.

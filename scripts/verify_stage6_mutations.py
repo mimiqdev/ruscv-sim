@@ -54,10 +54,11 @@ def run_unit(source: Path, unit: dict, environment: dict) -> None:
     print(f"{unit['unit']}: original passes, intended defect fails, restored source passes", flush=True)
 
 
-# A change to any of these can alter every control.
-RUN_ALL = {"Cargo.toml", "Cargo.lock", "build.rs", ".github/workflows/ci.yml",
-           "scripts/verify_stage6_mutations.py"}
-SHARED_TEST_DIRS = ("tests/common/", "tests/s6_u2_support/")
+# Changes that can be traced to particular controls, or to none.  Anything else
+# (manifests, this runner, the workflow, shared test helpers, test data, guest
+# sources, tools) may feed any control, so it selects all of them.
+TRACEABLE = re.compile(r"src/.*\.rs|tests/[^/]+\.rs|.*\.md|integration/.*"
+                       r"|scripts/debug/stage6-mutations/(cases\.json|[^/]+\.patch)")
 UNITS_PER_SHARD = 12
 MAX_SHARDS = 10
 
@@ -87,9 +88,8 @@ def affected(cases: list, changed: set, previous: list) -> list:
     This is a heuristic: a change elsewhere can still stop a control from
     failing.  Pushes to main run every control and catch that after the merge.
     """
-    if changed & RUN_ALL:
+    if any(not TRACEABLE.fullmatch(path) for path in changed):
         return cases
-    shared = any(path.startswith(SHARED_TEST_DIRS) for path in changed)
     support = any("test_support" in path for path in changed)
     prefix = "scripts/debug/stage6-mutations/"
     return [
@@ -98,7 +98,6 @@ def affected(cases: list, changed: set, previous: list) -> list:
         or unit["source"] in changed
         or prefix + unit["patch"] in changed
         or any(test_files(case) & changed for case in unit["tests"])
-        or (shared and any(case["target"][0] == "--test" for case in unit["tests"]))
         or (support and any(case["target"][0] == "--lib" for case in unit["tests"]))
     ]
 
