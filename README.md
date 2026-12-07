@@ -262,7 +262,7 @@ in-tree 设备标注零、in-tree RAM target 声明上限为零，公开 CLI 没
 选量子内领先内核时钟一段本地偏移，`b_transport` 的 `delay` 实参携带该偏移，RAM target 不添加任何延迟，
 initiator 只上报 `delay - offset`；一次被计数的 turn 边界 sync 会结束 grant，且每次 grant 返回先同步，所以
 `wait()` 之后内核时钟仍等于 `committed_end_fs`。合同 §4 的两个故障选项 `--fault-keep-offset` 与
-`--fault-decrease-delay` 要求 `--quantum`，各自必须以具名诊断失败。
+`--fault-decrease-delay` 要求 `--quantum`；smoke 在 `--quantum 1024` 与默认零上限下运行它们，各自必须以具名诊断失败。
 
 `--uart-target in-tree|host` 选择 UART 窗口的 target（device D9）：默认 `in-tree` 保留 Rust
 `Uart16550`，`host` 在 create 之后、首次 load 之前经 `ruscv_machine_attach_device` 挂上宿主

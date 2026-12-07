@@ -442,9 +442,9 @@ retraction rule.
   before the horizon is not started, and the grant returns with
   `deadline_blocked`. This host then starts the next grant with a new horizon;
   it stops without a run result only when a grant consumed no modeled time.
-  A zero annotation at that maximum reproduces the zero-delay host facts
-  exactly, which is the configuration the smoke proves, not every accepted
-  maximum.
+  In the baseline blocking configuration (no `--quantum`, no `--nb`), a zero
+  annotation at that maximum reproduces the zero-delay host facts exactly. The
+  smoke proves this for that configuration and maximum only.
 - Delay passes. `scripts/test_systemc_smoke.sh` runs `hello` (UART window) and
   `htif_u3_console` (HTIF endpoint) at the baseline, under `--quantum 1024` and
   under `--nb --nb-latency 1500000`, each beside its own
@@ -616,9 +616,9 @@ mutation runner builds only Rust, so a C++ fault cannot be a control row there
 with one set is a smoke failure:
 
 - `--fault-keep-offset` reports the full `delay` argument as an added delay. The
+  smoke runs it under `--quantum 1024` with the default zero maximum, where the
   run must report `result state=failed`, the failed boundary's `uncertain` flag
-  must be 0, and its diagnostic must name the exceeded declared maximum. The
-  smoke runs it with the default zero maximum.
+  must be 0, and its diagnostic must name the exceeded declared maximum.
 - `--fault-decrease-delay` makes `RamTarget` lower `delay` below the offset it
   received. The run must report `result state=failed`, the failed boundary's
   `uncertain` flag must be 1, and its diagnostic must name the outcome the

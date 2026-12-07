@@ -234,9 +234,11 @@ A grant starts a step only when two turns, each of that bound plus one execution
 tick (74 ticks here), fit before its horizon. `--device-delay-fs <fs>` makes each selected host device target
 annotate that modeled delay on every completed response (default 0). It is a
 usage error without a host device target or above the declared maximum. The
-annotation is `ruscv_payload.delay_fs`, and annotating it involves no wait; the
-Machine rounds each access up to Platform ticks and charges it once to the guest
-turn (delay D3/D8).
+annotation is `ruscv_payload.delay_fs`, and annotating it involves no wait. For
+each Hart access inside a guest turn, the Machine rounds the annotation up to
+Platform ticks and charges it once to that turn. A Debug Mode Hart-port delay is
+only checked against the maximum, and a system-bus access must report zero
+(delay D3/D6/D8).
 
 `--fault-device-delay-above-max` is the device-delay contract's §4 control. It
 requires exactly one host device target and is a usage error with another fault
