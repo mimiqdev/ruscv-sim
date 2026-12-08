@@ -2,7 +2,9 @@
 
 use crate::blocking::{BlockingDeviceEvent, BlockingInitiator, DeviceOutcome, DevicePath};
 use crate::memory::{contains_range, MemoryError, MemoryInterface, SimpleMemory};
-use crate::peripherals::{Clint, Plic, Uart16550, CLINT_SIZE, PLIC_SIZE};
+use crate::peripherals::{
+    Clint, Plic, Uart16550, VirtioDma, VirtioMmioBlk, CLINT_SIZE, PLIC_SIZE, VIRTIO_MMIO_SIZE,
+};
 use crate::physical::{
     AtomicAccessKind, AtomicBackend, AtomicBackendResult, AtomicRequest, AtomicResponse,
     NativeAtomicTarget, NativePhysicalTarget, PhysicalAccessKind, PhysicalBackend,
@@ -43,6 +45,12 @@ pub const SYSTEM_BUS_PLIC_GATEWAY: u64 = 0x4000_0000;
 pub const SYSTEM_BUS_PLIC_NUM_SOURCES: u32 = 32;
 /// PLIC interrupt source ID wired to the in-tree native UART16550 (`QEMU virt` convention).
 pub const SYSTEM_BUS_PLIC_UART_SOURCE: u32 = 10;
+/// VirtIO-MMIO v2 block device (`virtio-blk`) base address (`QEMU virt` slot 0).
+pub const SYSTEM_BUS_VIRTIO_BLK_BASE: u64 = 0x1000_1000;
+/// Byte length of [`SYSTEM_BUS_VIRTIO_BLK_BASE`].
+pub const SYSTEM_BUS_VIRTIO_BLK_SIZE: usize = VIRTIO_MMIO_SIZE;
+/// PLIC interrupt source ID wired to the optional in-tree VirtIO-MMIO block device.
+pub const SYSTEM_BUS_PLIC_VIRTIO_BLK_SOURCE: u32 = 8;
 /// SiFive Test Finisher (`sifive,test1`) syscon window base address (`QEMU virt` convention).
 pub const SYSTEM_BUS_SYSCON_BASE: u64 = 0x0010_0000;
 /// Byte length of [`SYSTEM_BUS_SYSCON_BASE`].
@@ -117,6 +125,8 @@ pub struct SystemBus {
     htif_write_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     /// Callback for SiFive Test Finisher syscon poweroff/reset writes
     syscon_callback: Option<Arc<dyn Fn(SysconAction) + Send + Sync>>,
+    /// Optional in-tree VirtIO-MMIO v2 block device mapped at `0x1000_1000`
+    virtio_blk: Option<VirtioMmioBlk>,
     /// device D4: the UART window's one publication sink, installed once by
     /// [`crate::machine::Platform::build`].  A transmitted byte reaches the
     /// window's `PlatformEvent` queue and the host output callback only
@@ -225,6 +235,7 @@ impl SystemBus {
             htif_size: HTIF_SIZE,
             htif_write_callback: None,
             syscon_callback: None,
+            virtio_blk: None,
             uart_sink: None,
             devices,
             htif_committed_writes: 0,
@@ -490,6 +501,13 @@ impl SystemBus {
         self.syscon_callback = Some(Arc::new(callback));
     }
 
+    /// Attaches an in-tree VirtIO-MMIO block device at [`SYSTEM_BUS_VIRTIO_BLK_BASE`]
+    /// wired to PLIC source [`SYSTEM_BUS_PLIC_VIRTIO_BLK_SOURCE`].
+    pub fn set_virtio_blk(&mut self, device: VirtioMmioBlk) {
+        self.virtio_blk = Some(device);
+        self.reconcile_plic_source(SYSTEM_BUS_PLIC_VIRTIO_BLK_SOURCE);
+    }
+
     /// Installs the UART window's one publication sink (device D4).
     ///
     /// Every path that transmits a byte calls it: the native branch's raw
@@ -629,8 +647,19 @@ impl SystemBus {
             || self.in_plic(addr, width)
             || self.in_gateway(addr, width)
             || self.in_syscon(addr, width)
+            || self.in_virtio_blk(addr, width)
             || self.in_uart(addr, width)
             || self.in_htif(addr, width)
+    }
+
+    fn in_virtio_blk(&self, addr: u64, width: usize) -> bool {
+        self.virtio_blk.is_some()
+            && contains_range(
+                SYSTEM_BUS_VIRTIO_BLK_BASE,
+                SYSTEM_BUS_VIRTIO_BLK_SIZE,
+                addr,
+                width,
+            )
     }
 
     fn in_syscon(&self, addr: u64, width: usize) -> bool {
@@ -661,6 +690,12 @@ impl SystemBus {
         if source_id == SYSTEM_BUS_PLIC_UART_SOURCE && !self.uart_typed_access_refused() {
             let uart_irq = self.uart.lock().is_ok_and(|uart| uart.interrupt_pending());
             host_or_gw || uart_irq
+        } else if source_id == SYSTEM_BUS_PLIC_VIRTIO_BLK_SOURCE {
+            let virtio_irq = self
+                .virtio_blk
+                .as_ref()
+                .is_some_and(VirtioMmioBlk::interrupt_pending);
+            host_or_gw || virtio_irq
         } else {
             host_or_gw
         }
@@ -978,6 +1013,152 @@ impl SystemBus {
         }
     }
 
+    /// Optional VirtIO-MMIO v2 block device (`virtio-blk`) at `0x1000_1000`.
+    ///
+    /// Control registers (`0x000..0x100`) require 4-byte aligned word accesses;
+    /// device configuration space (`0x100..0x200`) supports naturally aligned
+    /// 1-, 2-, 4-, and 8-byte accesses per VirtIO 1.2 §4.2.2.
+    fn transact_virtio_blk(&mut self, request: &PhysicalRequest<'_>) -> PhysicalBackendResult {
+        struct RamSlotDma<'a> {
+            ram: &'a RamSlot,
+            ram_base: u64,
+            ram_size: usize,
+        }
+        impl VirtioDma for RamSlotDma<'_> {
+            fn read_guest(&self, paddr: u64, len: usize) -> Result<Vec<u8>, MemoryError> {
+                if len == 0 {
+                    return Ok(Vec::new());
+                }
+                if !contains_range(self.ram_base, self.ram_size, paddr, len) {
+                    return Err(MemoryError::InvalidAddress(paddr));
+                }
+                self.ram.host_read(paddr - self.ram_base, len)
+            }
+            fn write_guest(&self, paddr: u64, bytes: &[u8]) -> Result<(), MemoryError> {
+                if bytes.is_empty() {
+                    return Ok(());
+                }
+                if !contains_range(self.ram_base, self.ram_size, paddr, bytes.len()) {
+                    return Err(MemoryError::InvalidAddress(paddr));
+                }
+                self.ram.host_write(paddr - self.ram_base, bytes)
+            }
+        }
+
+        let descriptor = request.descriptor();
+        if descriptor.category == PhysicalAccessKind::Fetch {
+            return Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::UnsupportedCategory,
+                "virtio-blk does not support instruction fetches",
+            ));
+        }
+        let offset = descriptor.paddr - SYSTEM_BUS_VIRTIO_BLK_BASE;
+        let width = descriptor.width.bytes();
+        let config_base = crate::peripherals::virtio_blk::reg_offset::CONFIG_BASE;
+        let config_end = crate::peripherals::virtio_blk::reg_offset::CONFIG_END;
+
+        if (config_base..config_end).contains(&offset) {
+            if !offset.is_multiple_of(width as u64) {
+                return Err(PhysicalBackendError::target(
+                    PhysicalTargetRejectionReason::TargetError,
+                    "virtio-blk config access is not naturally aligned",
+                ));
+            }
+            if offset + (width as u64) > config_end {
+                return Err(PhysicalBackendError::target(
+                    PhysicalTargetRejectionReason::Unmapped,
+                    "virtio-blk config access crosses config space boundary",
+                ));
+            }
+            return match descriptor.category {
+                PhysicalAccessKind::DataRead => {
+                    let dev = self
+                        .virtio_blk
+                        .as_ref()
+                        .expect("virtio-blk presence checked by in_virtio_blk");
+                    let bytes = dev.read_config(offset, width);
+                    Ok(PhysicalResponse::new(
+                        descriptor,
+                        PhysicalResponseCompletion::Read(PhysicalResponseBytes::from_slice(&bytes)),
+                    ))
+                }
+                PhysicalAccessKind::DataWrite => Ok(PhysicalResponse::new(
+                    descriptor,
+                    PhysicalResponseCompletion::WriteAcknowledgement,
+                )),
+                PhysicalAccessKind::Fetch => unreachable!(),
+            };
+        }
+
+        if descriptor.width != PhysicalWidth::Word {
+            return Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::UnsupportedWidth,
+                "virtio-blk control accesses are 4-byte words",
+            ));
+        }
+        if !offset.is_multiple_of(4) {
+            return Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::TargetError,
+                "virtio-blk control access is not 4-byte aligned",
+            ));
+        }
+        if offset >= config_end {
+            return match descriptor.category {
+                PhysicalAccessKind::DataRead => Ok(PhysicalResponse::new(
+                    descriptor,
+                    PhysicalResponseCompletion::Read(PhysicalResponseBytes::from_slice(&[0; 4])),
+                )),
+                PhysicalAccessKind::DataWrite => Ok(PhysicalResponse::new(
+                    descriptor,
+                    PhysicalResponseCompletion::WriteAcknowledgement,
+                )),
+                PhysicalAccessKind::Fetch => unreachable!(),
+            };
+        }
+
+        match descriptor.category {
+            PhysicalAccessKind::DataRead => {
+                let dev = self
+                    .virtio_blk
+                    .as_ref()
+                    .expect("virtio-blk presence checked by in_virtio_blk");
+                let bytes = dev.read_control_u32(offset).to_le_bytes();
+                Ok(PhysicalResponse::new(
+                    descriptor,
+                    PhysicalResponseCompletion::Read(PhysicalResponseBytes::from_slice(&bytes)),
+                ))
+            }
+            PhysicalAccessKind::DataWrite => {
+                let payload = request.write_payload().ok_or_else(|| {
+                    PhysicalBackendError::protocol(
+                        "validated native virtio-blk write was missing its payload",
+                    )
+                })?;
+                let mut raw = [0u8; 4];
+                raw.copy_from_slice(payload);
+                let value = u32::from_le_bytes(raw);
+                let dma = RamSlotDma {
+                    ram: &self.ram,
+                    ram_base: self.ram_base,
+                    ram_size: self.ram_size,
+                };
+                let dev = self
+                    .virtio_blk
+                    .as_mut()
+                    .expect("virtio-blk presence checked by in_virtio_blk");
+                dev.write_control_u32(offset, value, &dma).map_err(|err| {
+                    PhysicalBackendError::host(format!("virtio-blk DMA failed: {err}"))
+                })?;
+                self.reconcile_plic_source(SYSTEM_BUS_PLIC_VIRTIO_BLK_SOURCE);
+                Ok(PhysicalResponse::new(
+                    descriptor,
+                    PhysicalResponseCompletion::WriteAcknowledgement,
+                ))
+            }
+            PhysicalAccessKind::Fetch => unreachable!(),
+        }
+    }
+
     /// Creates a validated raw native backend view over this exact bus.
     ///
     /// The caller supplies the shared bus handle used by the legacy typed
@@ -1080,6 +1261,10 @@ impl SystemBus {
 
         if self.in_syscon(descriptor.paddr, descriptor.width.bytes()) {
             return self.transact_syscon(request);
+        }
+
+        if self.in_virtio_blk(descriptor.paddr, descriptor.width.bytes()) {
+            return self.transact_virtio_blk(request);
         }
 
         // The native UART keeps the historical 0x100-byte SystemBus window,
@@ -1314,6 +1499,13 @@ impl SystemBus {
             return Err(PhysicalBackendError::target(
                 PhysicalTargetRejectionReason::UnsupportedCategory,
                 "syscon window accepts plain loads and stores only",
+            ));
+        }
+
+        if self.in_virtio_blk(descriptor.paddr, descriptor.width.bytes()) {
+            return Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::UnsupportedCategory,
+                "virtio-blk window accepts plain loads and stores only",
             ));
         }
 

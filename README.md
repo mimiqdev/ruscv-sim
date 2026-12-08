@@ -100,6 +100,7 @@ cargo run -- run path/to/program.elf --max-cycles 100000
 | `--kernel <FILE>` / `--kernel-addr <ADDR>` | 将原始内核/载荷镜像装载到 Guest RAM（默认 `ram_base + 0x200000`） |
 | `--initrd <FILE>` / `--initrd-addr <ADDR>` | 将 `initrd`/`initramfs` 镜像装载到 Guest RAM（默认位于 DTB 之下 4 KiB 对齐） |
 | `--console` | 将宿主 `stdin`/`stdout` 连接到 UART 16550A（实时刷新 TX，并将 `stdin` 字节经 `receive_uart` 注入 RX，在 `WFI` 时等待输入唤醒） |
+| `--disk <FILE>` / `--disk-ro` | 将原始磁盘镜像文件作为 VirtIO-MMIO v2 块设备挂载到 `0x1000_1000`（PLIC 源 `8`，镜像大小须为 512 字节的非零整数倍）；`--disk-ro` 以只读模式挂载（`VIRTIO_BLK_F_RO`，需搭配 `--disk`） |
 
 `--transport tlm --dmi` 启用 TLM Direct Memory Interface：target 可以在完成的非原子事务上设置 `dmi_allowed`
 提示，适配器据此按该访问的方向查询一次 `get_direct_mem_ptr`，并把合法 grant 保存在适配器内部的有界 region

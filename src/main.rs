@@ -4,7 +4,9 @@
 
 use clap::{Parser, Subcommand};
 use ruscv_sim::elf::LoadImage;
-use ruscv_sim::machine::{BootBlob, BootRegs, MachineConfig, PlatformKind};
+use ruscv_sim::machine::{
+    BootBlob, BootRegs, MachineConfig, PlatformKind, VirtioBlkBackend, VirtioBlkConfig,
+};
 use ruscv_sim::{
     load_and_run_file_with_debug_isa, load_and_run_file_with_isa,
     load_and_run_image_with_config_and_rx, ExecutionResult, IsaProfile, RemoteBitbangConfig,
@@ -165,6 +167,15 @@ enum Commands {
         /// Load and entry address for `--raw` (default: `0x80000000`).
         #[arg(long, value_name = "ADDR", value_parser = parse_addr)]
         load_addr: Option<u64>,
+
+        /// Attach a raw disk image file as a VirtIO-MMIO v2 block device at
+        /// `0x1000_1000` (PLIC source `8`). Size must be a non-zero multiple of 512 bytes.
+        #[arg(long, value_name = "FILE")]
+        disk: Option<PathBuf>,
+
+        /// Mount `--disk` read-only (`VIRTIO_BLK_F_RO`). Requires `--disk`.
+        #[arg(long)]
+        disk_ro: bool,
     },
 }
 
@@ -229,7 +240,13 @@ fn main() {
             console,
             raw,
             load_addr,
+            disk,
+            disk_ro,
         } => {
+            if disk_ro && disk.is_none() {
+                eprintln!("error: --disk-ro requires --disk");
+                std::process::exit(2);
+            }
             if dtb_addr.is_some() && dtb.is_none() {
                 eprintln!("error: --dtb-addr requires --dtb");
                 std::process::exit(2);
@@ -307,6 +324,8 @@ fn main() {
                     console,
                     raw,
                     load_addr,
+                    disk,
+                    disk_ro,
                 },
             ) {
                 Ok(result) => {
@@ -345,6 +364,8 @@ struct RunOptions {
     console: bool,
     raw: bool,
     load_addr: Option<u64>,
+    disk: Option<PathBuf>,
+    disk_ro: bool,
 }
 
 /// Computes a 4 KiB-aligned high-RAM placement address for a boot blob of
@@ -362,7 +383,8 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
         || options.kernel.is_some()
         || options.initrd.is_some()
         || options.console
-        || options.raw;
+        || options.raw
+        || options.disk.is_some();
 
     if options.transport == TransportArg::Native && !has_boot_options {
         return match options.rbb_port {
@@ -404,6 +426,19 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
         config.transport = Transport::tlm(Arc::new(ZeroDelayRam::new()));
         config.dmi = options.direct_mem;
         config.quantum = options.quantum;
+    }
+    if let Some(disk_path) = options.disk {
+        if options.verbose {
+            eprintln!(
+                "[DEBUG] Attaching virtio-blk disk '{}' (read_only={})",
+                disk_path.display(),
+                options.disk_ro
+            );
+        }
+        config.virtio_blk = Some(VirtioBlkConfig {
+            backend: VirtioBlkBackend::File(disk_path),
+            read_only: options.disk_ro,
+        });
     }
 
     let file_bytes =

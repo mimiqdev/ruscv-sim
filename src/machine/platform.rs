@@ -178,6 +178,30 @@ impl Platform {
                 validated_blobs.push((blob_start, blob_end));
             }
         }
+        // Validate and open any configured VirtIO-MMIO block device before RAM
+        // allocation or shared target resets so a rejected install cannot
+        // disturb a live generation.
+        let virtio_blk = match &config.virtio_blk {
+            Some(blk_cfg) => {
+                if config.platform != PlatformKind::Native {
+                    return Err(MachineError::UnsupportedTransport);
+                }
+                let dev = match &blk_cfg.backend {
+                    super::VirtioBlkBackend::Memory(bytes) => {
+                        crate::peripherals::VirtioMmioBlk::from_memory(
+                            bytes.clone(),
+                            blk_cfg.read_only,
+                        )
+                    }
+                    super::VirtioBlkBackend::File(path) => {
+                        crate::peripherals::VirtioMmioBlk::from_file(path, blk_cfg.read_only)
+                    }
+                }
+                .map_err(MachineError::Placement)?;
+                Some(dev)
+            }
+            None => None,
+        };
         // quantum D2: a non-zero quantum is a TLM-route selection. The native
         // route has no local offset to bound, and a flat Platform has no TLM
         // route at all.
@@ -333,6 +357,9 @@ impl Platform {
                 )));
                 {
                     let mut bus = bus.lock().map_err(|_| MachineError::Poisoned)?;
+                    if let Some(dev) = virtio_blk {
+                        bus.set_virtio_blk(dev);
+                    }
                     let queue = events.clone();
                     bus.set_syscon_callback(move |action| {
                         let event = match action {
