@@ -29,6 +29,8 @@ pub const VIRTIO_VENDOR_ID: u32 = 0x5253_4356;
 pub const QUEUE_NUM_MAX: u32 = 128;
 /// Default MMIO aperture size (4 KiB).
 pub const VIRTIO_MMIO_SIZE: usize = 0x1000;
+/// Maximum host bounce buffer size per DMA/disk streaming chunk (64 KiB, multiple of 512 B).
+const DMA_CHUNK_BYTES: usize = 64 * 1024;
 
 /// VirtIO-MMIO register byte offsets (VirtIO 1.2 §4.2.2).
 pub mod reg_offset {
@@ -54,6 +56,11 @@ pub mod reg_offset {
     pub const QUEUE_DRIVER_HIGH: u64 = 0x094;
     pub const QUEUE_DEVICE_LOW: u64 = 0x0A0;
     pub const QUEUE_DEVICE_HIGH: u64 = 0x0A4;
+    pub const SHM_SEL: u64 = 0x0AC;
+    pub const SHM_LEN_LOW: u64 = 0x0B0;
+    pub const SHM_LEN_HIGH: u64 = 0x0B4;
+    pub const SHM_BASE_LOW: u64 = 0x0B8;
+    pub const SHM_BASE_HIGH: u64 = 0x0BC;
     pub const CONFIG_GENERATION: u64 = 0x0FC;
     pub const CONFIG_BASE: u64 = 0x100;
     pub const CONFIG_END: u64 = 0x200;
@@ -118,13 +125,93 @@ pub trait VirtioDma {
     fn read_guest(&self, paddr: u64, len: usize) -> Result<Vec<u8>, MemoryError>;
     /// Writes `bytes` to guest physical address `paddr`.
     fn write_guest(&self, paddr: u64, bytes: &[u8]) -> Result<(), MemoryError>;
+    /// Validates that `[paddr, paddr + len)` is readable before any disk write side effect.
+    ///
+    /// Implementations with O(1) guest-RAM bounds knowledge should override this to avoid
+    /// probing the range in bounded chunks.
+    fn check_readable(&self, paddr: u64, len: usize) -> Result<(), MemoryError> {
+        let mut cur = paddr;
+        let mut rem = len;
+        while rem > 0 {
+            let chunk = rem.min(DMA_CHUNK_BYTES);
+            let bytes = self.read_guest(cur, chunk)?;
+            if bytes.len() != chunk {
+                return Err(MemoryError::InvalidAddress(cur));
+            }
+            cur = cur
+                .checked_add(chunk as u64)
+                .ok_or(MemoryError::InvalidAddress(cur))?;
+            rem -= chunk;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn unix_nonblock_flag() -> Option<i32> {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ))]
+    {
+        Some(0x800)
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        Some(0x0004)
+    }
+    #[cfg(not(any(
+        all(
+            any(target_os = "linux", target_os = "android"),
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            ))
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        None
+    }
+}
+
+#[cfg(test)]
+trait MockBlockBackend: std::fmt::Debug + Send + Sync {
+    fn len(&self) -> u64;
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), std::io::Error>;
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), std::io::Error>;
+    fn flush(&mut self) -> Result<(), std::io::Error>;
 }
 
 /// Backing storage for [`VirtioMmioBlk`].
 #[derive(Debug)]
 enum VirtioBlkStorage {
     Memory(Vec<u8>),
-    File { file: File, len: u64 },
+    File {
+        file: File,
+        len: u64,
+    },
+    #[cfg(test)]
+    Mock(Box<dyn MockBlockBackend>),
 }
 
 impl VirtioBlkStorage {
@@ -134,9 +221,27 @@ impl VirtioBlkStorage {
     }
 
     fn from_file(path: &Path, read_only: bool) -> Result<Self, String> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(!read_only)
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(!read_only);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if let Some(nonblock) = unix_nonblock_flag() {
+                // Avoid blocking indefinitely when opening a FIFO read-only with no writer.
+                opts.custom_flags(nonblock);
+            } else {
+                let pre_meta = std::fs::metadata(path).map_err(|err| {
+                    format!("failed to stat virtio-blk disk '{}': {err}", path.display())
+                })?;
+                if !pre_meta.is_file() {
+                    return Err(format!(
+                        "virtio-blk disk '{}' is not a regular file",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        let file = opts
             .open(path)
             .map_err(|err| format!("failed to open virtio-blk disk '{}': {err}", path.display()))?;
         let meta = file
@@ -157,6 +262,8 @@ impl VirtioBlkStorage {
         match self {
             Self::Memory(buf) => buf.len() as u64,
             Self::File { len, .. } => *len,
+            #[cfg(test)]
+            Self::Mock(backend) => backend.len(),
         }
     }
 
@@ -172,6 +279,8 @@ impl VirtioBlkStorage {
                 file.seek(SeekFrom::Start(offset))?;
                 file.read_exact(buf)
             }
+            #[cfg(test)]
+            Self::Mock(backend) => backend.read_at(offset, buf),
         }
     }
 
@@ -187,6 +296,8 @@ impl VirtioBlkStorage {
                 file.seek(SeekFrom::Start(offset))?;
                 file.write_all(buf)
             }
+            #[cfg(test)]
+            Self::Mock(backend) => backend.write_at(offset, buf),
         }
     }
 
@@ -194,6 +305,8 @@ impl VirtioBlkStorage {
         match self {
             Self::Memory(_) => Ok(()),
             Self::File { file, .. } => file.sync_data(),
+            #[cfg(test)]
+            Self::Mock(backend) => backend.flush(),
         }
     }
 }
@@ -219,6 +332,7 @@ pub struct VirtioMmioBlk {
     device_features_sel: u32,
     driver_features_sel: u32,
     driver_features: u64,
+    features_accepted: bool,
     queue_sel: u32,
     queue_num: u32,
     queue_ready: bool,
@@ -244,6 +358,15 @@ impl VirtioMmioBlk {
         Ok(Self::from_storage(storage, read_only))
     }
 
+    #[cfg(test)]
+    fn from_mock(backend: Box<dyn MockBlockBackend>, read_only: bool) -> Result<Self, String> {
+        validate_disk_len(backend.len())?;
+        Ok(Self::from_storage(
+            VirtioBlkStorage::Mock(backend),
+            read_only,
+        ))
+    }
+
     fn from_storage(storage: VirtioBlkStorage, read_only: bool) -> Self {
         Self {
             storage,
@@ -251,6 +374,7 @@ impl VirtioMmioBlk {
             device_features_sel: 0,
             driver_features_sel: 0,
             driver_features: 0,
+            features_accepted: false,
             queue_sel: 0,
             queue_num: 0,
             queue_ready: false,
@@ -269,6 +393,7 @@ impl VirtioMmioBlk {
         self.device_features_sel = 0;
         self.driver_features_sel = 0;
         self.driver_features = 0;
+        self.features_accepted = false;
         self.queue_sel = 0;
         self.queue_num = 0;
         self.queue_ready = false;
@@ -279,6 +404,18 @@ impl VirtioMmioBlk {
         self.used_idx = 0;
         self.status = 0;
         self.interrupt_status = 0;
+    }
+
+    /// Transitions the device into `DEVICE_NEEDS_RESET` per VirtIO 1.2 §2.1.2.
+    ///
+    /// If `DRIVER_OK` is set, asserts `CONFIG_CHANGE_NOTIFICATION` independently
+    /// of `VIRTQ_AVAIL_F_NO_INTERRUPT` so the driver can observe the failure.
+    fn enter_needs_reset(&mut self) {
+        let driver_ok = (self.status & status_bits::DRIVER_OK) != 0;
+        self.status |= status_bits::DEVICE_NEEDS_RESET;
+        if driver_ok {
+            self.interrupt_status |= irq_bits::CONFIG_CHANGE_NOTIFICATION;
+        }
     }
 
     /// Returns whether the level-sensitive VirtIO interrupt line is asserted.
@@ -330,6 +467,11 @@ impl VirtioMmioBlk {
             }
             reg_offset::INTERRUPT_STATUS => self.interrupt_status,
             reg_offset::STATUS => self.status,
+            // VirtIO 1.2 §4.2.2: absent shared-memory regions read as all ones (~0).
+            reg_offset::SHM_LEN_LOW
+            | reg_offset::SHM_LEN_HIGH
+            | reg_offset::SHM_BASE_LOW
+            | reg_offset::SHM_BASE_HIGH => u32::MAX,
             reg_offset::CONFIG_GENERATION => 0,
             _ => 0,
         }
@@ -348,17 +490,20 @@ impl VirtioMmioBlk {
         match offset {
             reg_offset::DEVICE_FEATURES_SEL => self.device_features_sel = value,
             reg_offset::DRIVER_FEATURES => {
-                let supported = self.device_features();
-                match self.driver_features_sel {
-                    0 => {
-                        let low = u64::from(value) & (supported & 0xFFFF_FFFF);
-                        self.driver_features = (self.driver_features & !0xFFFF_FFFF) | low;
+                // VirtIO 1.2 §3.1.1: freeze accepted feature bits once FEATURES_OK succeeds.
+                if !self.features_accepted {
+                    let supported = self.device_features();
+                    match self.driver_features_sel {
+                        0 => {
+                            let low = u64::from(value) & (supported & 0xFFFF_FFFF);
+                            self.driver_features = (self.driver_features & !0xFFFF_FFFF) | low;
+                        }
+                        1 => {
+                            let high = (u64::from(value) << 32) & (supported & !0xFFFF_FFFF);
+                            self.driver_features = (self.driver_features & 0xFFFF_FFFF) | high;
+                        }
+                        _ => {}
                     }
-                    1 => {
-                        let high = (u64::from(value) << 32) & (supported & !0xFFFF_FFFF);
-                        self.driver_features = (self.driver_features & 0xFFFF_FFFF) | high;
-                    }
-                    _ => {}
                 }
             }
             reg_offset::DRIVER_FEATURES_SEL => self.driver_features_sel = value,
@@ -380,6 +525,8 @@ impl VirtioMmioBlk {
             reg_offset::QUEUE_NOTIFY => {
                 if value == 0
                     && self.queue_ready
+                    && self.features_accepted
+                    && (self.status & status_bits::FEATURES_OK) != 0
                     && (self.status & status_bits::DRIVER_OK) != 0
                     && (self.status & status_bits::DEVICE_NEEDS_RESET) == 0
                 {
@@ -393,13 +540,17 @@ impl VirtioMmioBlk {
                 if value == 0 {
                     self.reset();
                 } else {
-                    let mut next = value;
+                    // DEVICE_NEEDS_RESET is device-owned and persists until reset (STATUS = 0).
+                    let needs_reset = self.status & status_bits::DEVICE_NEEDS_RESET;
+                    let mut next = (value & !status_bits::DEVICE_NEEDS_RESET) | needs_reset;
                     // VirtIO 1.2 §3.1.1: a modern v2 device must not accept
                     // FEATURES_OK unless VIRTIO_F_VERSION_1 was negotiated.
-                    if (next & status_bits::FEATURES_OK) != 0
-                        && (self.driver_features & feature_bits::VIRTIO_F_VERSION_1) == 0
-                    {
-                        next &= !status_bits::FEATURES_OK;
+                    if (next & status_bits::FEATURES_OK) != 0 {
+                        if (self.driver_features & feature_bits::VIRTIO_F_VERSION_1) != 0 {
+                            self.features_accepted = true;
+                        } else {
+                            next &= !status_bits::FEATURES_OK;
+                        }
                     }
                     self.status = next;
                 }
@@ -422,6 +573,7 @@ impl VirtioMmioBlk {
             reg_offset::QUEUE_DEVICE_HIGH if self.queue_sel == 0 => {
                 self.queue_device = (self.queue_device & 0xFFFF_FFFF) | (u64::from(value) << 32);
             }
+            reg_offset::SHM_SEL => {}
             _ => {}
         }
         Ok(())
@@ -452,9 +604,9 @@ impl VirtioMmioBlk {
         }
         // Read virtq_avail header: flags (u16), idx (u16)
         let avail_hdr = match dma.read_guest(self.queue_driver, 4) {
-            Ok(bytes) => bytes,
-            Err(MemoryError::InvalidAddress(_)) => {
-                self.status |= status_bits::DEVICE_NEEDS_RESET;
+            Ok(bytes) if bytes.len() == 4 => bytes,
+            Ok(_) | Err(MemoryError::InvalidAddress(_)) => {
+                self.enter_needs_reset();
                 return Ok(());
             }
             Err(other) => return Err(other),
@@ -462,26 +614,32 @@ impl VirtioMmioBlk {
         let avail_flags = u16::from_le_bytes([avail_hdr[0], avail_hdr[1]]);
         let avail_idx = u16::from_le_bytes([avail_hdr[2], avail_hdr[3]]);
 
-        let mut processed = 0usize;
+        // Guard against an invalid available-index overrun (> queue depth)
+        // before consuming any ring entries so stale slots can never be replayed.
+        let pending = avail_idx.wrapping_sub(self.last_avail_idx) as usize;
+        if pending > qnum {
+            self.enter_needs_reset();
+            return Ok(());
+        }
+
         let mut any_used = false;
-        while self.last_avail_idx != avail_idx && processed < qnum {
+        for _ in 0..pending {
             let ring_slot = (self.last_avail_idx as usize) % qnum;
             let Some(avail_entry_addr) = self.queue_driver.checked_add(4 + (ring_slot as u64) * 2)
             else {
-                self.status |= status_bits::DEVICE_NEEDS_RESET;
+                self.enter_needs_reset();
                 return Ok(());
             };
             let entry_bytes = match dma.read_guest(avail_entry_addr, 2) {
-                Ok(bytes) => bytes,
-                Err(MemoryError::InvalidAddress(_)) => {
-                    self.status |= status_bits::DEVICE_NEEDS_RESET;
+                Ok(bytes) if bytes.len() == 2 => bytes,
+                Ok(_) | Err(MemoryError::InvalidAddress(_)) => {
+                    self.enter_needs_reset();
                     return Ok(());
                 }
                 Err(other) => return Err(other),
             };
             let head_idx = u16::from_le_bytes([entry_bytes[0], entry_bytes[1]]);
             self.last_avail_idx = self.last_avail_idx.wrapping_add(1);
-            processed += 1;
 
             let written_len = self.execute_request_chain(head_idx, dma)?;
 
@@ -489,7 +647,7 @@ impl VirtioMmioBlk {
             let used_slot = (self.used_idx as usize) % qnum;
             let Some(used_elem_addr) = self.queue_device.checked_add(4 + (used_slot as u64) * 8)
             else {
-                self.status |= status_bits::DEVICE_NEEDS_RESET;
+                self.enter_needs_reset();
                 return Ok(());
             };
             let mut elem = [0u8; 8];
@@ -498,7 +656,7 @@ impl VirtioMmioBlk {
             match dma.write_guest(used_elem_addr, &elem) {
                 Ok(()) => {}
                 Err(MemoryError::InvalidAddress(_)) => {
-                    self.status |= status_bits::DEVICE_NEEDS_RESET;
+                    self.enter_needs_reset();
                     return Ok(());
                 }
                 Err(other) => return Err(other),
@@ -509,13 +667,13 @@ impl VirtioMmioBlk {
 
         if any_used {
             let Some(used_idx_addr) = self.queue_device.checked_add(2) else {
-                self.status |= status_bits::DEVICE_NEEDS_RESET;
+                self.enter_needs_reset();
                 return Ok(());
             };
             match dma.write_guest(used_idx_addr, &self.used_idx.to_le_bytes()) {
                 Ok(()) => {}
                 Err(MemoryError::InvalidAddress(_)) => {
-                    self.status |= status_bits::DEVICE_NEEDS_RESET;
+                    self.enter_needs_reset();
                     return Ok(());
                 }
                 Err(other) => return Err(other),
@@ -534,8 +692,8 @@ impl VirtioMmioBlk {
         dma: &dyn VirtioDma,
     ) -> Result<u32, MemoryError> {
         let qnum = self.queue_num as usize;
-        let mut readable: Vec<(u64, usize)> = Vec::new();
-        let mut writable: Vec<(u64, usize)> = Vec::new();
+        let mut readable: Vec<(u64, u32)> = Vec::new();
+        let mut writable: Vec<(u64, u32)> = Vec::new();
 
         let mut curr = head_idx;
         let mut steps = 0usize;
@@ -551,19 +709,23 @@ impl VirtioMmioBlk {
                 break;
             };
             let desc = match dma.read_guest(desc_addr, 16) {
-                Ok(bytes) => bytes,
-                Err(MemoryError::InvalidAddress(_)) => {
+                Ok(bytes) if bytes.len() == 16 => bytes,
+                Ok(_) | Err(MemoryError::InvalidAddress(_)) => {
                     chain_malformed = true;
                     break;
                 }
                 Err(other) => return Err(other),
             };
             let addr = u64::from_le_bytes(desc[0..8].try_into().unwrap());
-            let len = u32::from_le_bytes(desc[8..12].try_into().unwrap()) as usize;
+            let len = u32::from_le_bytes(desc[8..12].try_into().unwrap());
             let flags = u16::from_le_bytes(desc[12..14].try_into().unwrap());
             let next = u16::from_le_bytes(desc[14..16].try_into().unwrap());
 
             if (flags & desc_flags::INDIRECT) != 0 {
+                chain_malformed = true;
+                break;
+            }
+            if len > 0 && addr.checked_add(u64::from(len)).is_none() {
                 chain_malformed = true;
                 break;
             }
@@ -585,125 +747,366 @@ impl VirtioMmioBlk {
         let Some(status_addr) = find_trailing_status_addr(&mut writable) else {
             return Ok(0);
         };
+        let Some(writable_data_len) = writable
+            .iter()
+            .try_fold(0u64, |acc, &(_, l)| acc.checked_add(u64::from(l)))
+        else {
+            return write_status_and_return(dma, status_addr, req_status::IOERR, 0, u64::MAX);
+        };
 
         if chain_malformed {
-            return write_status_and_return(dma, status_addr, req_status::IOERR, 0);
+            return write_status_and_return(
+                dma,
+                status_addr,
+                req_status::IOERR,
+                0,
+                writable_data_len,
+            );
         }
 
-        // Gather all device-readable bytes (16-byte header + optional OUT payload).
-        let total_readable: usize = readable.iter().map(|&(_, l)| l).sum();
+        // Validate total readable length with checked arithmetic, then read ONLY the
+        // fixed 16-byte request header before validating or allocating any payload.
+        let Some(total_readable) = readable
+            .iter()
+            .try_fold(0u64, |acc, &(_, l)| acc.checked_add(u64::from(l)))
+        else {
+            return write_status_and_return(
+                dma,
+                status_addr,
+                req_status::IOERR,
+                0,
+                writable_data_len,
+            );
+        };
         if total_readable < 16 {
-            return write_status_and_return(dma, status_addr, req_status::IOERR, 0);
+            return write_status_and_return(
+                dma,
+                status_addr,
+                req_status::IOERR,
+                0,
+                writable_data_len,
+            );
         }
-        let mut read_buf = Vec::with_capacity(total_readable);
+
+        let mut hdr = [0u8; 16];
+        let mut filled = 0usize;
         for &(addr, len) in &readable {
+            if filled == hdr.len() {
+                break;
+            }
             if len == 0 {
                 continue;
             }
-            match dma.read_guest(addr, len) {
-                Ok(chunk) => read_buf.extend_from_slice(&chunk),
-                Err(MemoryError::InvalidAddress(_)) => {
-                    return write_status_and_return(dma, status_addr, req_status::IOERR, 0);
+            let take = (u64::from(len)).min((hdr.len() - filled) as u64) as usize;
+            match dma.read_guest(addr, take) {
+                Ok(chunk) if chunk.len() == take => {
+                    hdr[filled..filled + take].copy_from_slice(&chunk);
+                    filled += take;
+                }
+                Ok(_) | Err(MemoryError::InvalidAddress(_)) => {
+                    return write_status_and_return(
+                        dma,
+                        status_addr,
+                        req_status::IOERR,
+                        0,
+                        writable_data_len,
+                    );
                 }
                 Err(other) => return Err(other),
             }
         }
 
-        let rtype = u32::from_le_bytes(read_buf[0..4].try_into().unwrap());
-        let sector = u64::from_le_bytes(read_buf[8..16].try_into().unwrap());
-        let out_payload = &read_buf[16..];
+        let rtype = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+        let sector = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
 
         match rtype {
             req_type::IN => {
-                let data_len: usize = writable.iter().map(|&(_, l)| l).sum();
-                if data_len == 0 || !data_len.is_multiple_of(SECTOR_SIZE) {
-                    return write_status_and_return(dma, status_addr, req_status::IOERR, 0);
+                if writable_data_len == 0 || !writable_data_len.is_multiple_of(SECTOR_SIZE as u64) {
+                    return write_status_and_return(
+                        dma,
+                        status_addr,
+                        req_status::IOERR,
+                        0,
+                        writable_data_len,
+                    );
                 }
                 let Some(byte_offset) = sector.checked_mul(SECTOR_SIZE as u64) else {
-                    return write_status_and_return(dma, status_addr, req_status::IOERR, 0);
+                    return write_status_and_return(
+                        dma,
+                        status_addr,
+                        req_status::IOERR,
+                        0,
+                        writable_data_len,
+                    );
                 };
-                let Some(byte_end) = byte_offset.checked_add(data_len as u64) else {
-                    return write_status_and_return(dma, status_addr, req_status::IOERR, 0);
+                let Some(byte_end) = byte_offset.checked_add(writable_data_len) else {
+                    return write_status_and_return(
+                        dma,
+                        status_addr,
+                        req_status::IOERR,
+                        0,
+                        writable_data_len,
+                    );
                 };
                 if byte_end > self.storage.len() {
-                    return write_status_and_return(dma, status_addr, req_status::IOERR, 0);
+                    return write_status_and_return(
+                        dma,
+                        status_addr,
+                        req_status::IOERR,
+                        0,
+                        writable_data_len,
+                    );
                 }
-                let mut disk_buf = vec![0u8; data_len];
-                if self.storage.read_at(byte_offset, &mut disk_buf).is_err() {
-                    return write_status_and_return(dma, status_addr, req_status::IOERR, 0);
-                }
-                let mut cursor = 0usize;
+
+                // Stream disk -> guest RAM in bounded chunks so guest descriptors
+                // never trigger an unbounded host allocation.
+                let buf_cap = writable_data_len.min(DMA_CHUNK_BYTES as u64) as usize;
+                let mut chunk_buf = vec![0u8; buf_cap];
+                let mut disk_pos = byte_offset;
+                let mut written_prefix = 0u64;
                 for &(addr, len) in &writable {
-                    if len == 0 {
-                        continue;
-                    }
-                    match dma.write_guest(addr, &disk_buf[cursor..cursor + len]) {
-                        Ok(()) => cursor += len,
-                        Err(MemoryError::InvalidAddress(_)) => {
-                            return write_status_and_return(dma, status_addr, req_status::IOERR, 0);
+                    let mut seg_addr = addr;
+                    let mut seg_rem = u64::from(len);
+                    while seg_rem > 0 {
+                        let take = seg_rem.min(chunk_buf.len() as u64) as usize;
+                        if self
+                            .storage
+                            .read_at(disk_pos, &mut chunk_buf[..take])
+                            .is_err()
+                        {
+                            return write_status_and_return(
+                                dma,
+                                status_addr,
+                                req_status::IOERR,
+                                written_prefix,
+                                writable_data_len,
+                            );
                         }
-                        Err(other) => return Err(other),
+                        match dma.write_guest(seg_addr, &chunk_buf[..take]) {
+                            Ok(()) => {
+                                disk_pos += take as u64;
+                                seg_addr += take as u64;
+                                seg_rem -= take as u64;
+                                written_prefix += take as u64;
+                            }
+                            Err(MemoryError::InvalidAddress(_)) => {
+                                return write_status_and_return(
+                                    dma,
+                                    status_addr,
+                                    req_status::IOERR,
+                                    written_prefix,
+                                    writable_data_len,
+                                );
+                            }
+                            Err(other) => return Err(other),
+                        }
                     }
                 }
-                write_status_and_return(dma, status_addr, req_status::OK, data_len as u32)
+                write_status_and_return(
+                    dma,
+                    status_addr,
+                    req_status::OK,
+                    written_prefix,
+                    writable_data_len,
+                )
             }
             req_type::OUT => {
                 if self.read_only {
-                    return write_status_and_return(dma, status_addr, req_status::IOERR, 0);
+                    return write_status_and_return(
+                        dma,
+                        status_addr,
+                        req_status::IOERR,
+                        0,
+                        writable_data_len,
+                    );
                 }
-                let data_len = out_payload.len();
-                if data_len == 0 || !data_len.is_multiple_of(SECTOR_SIZE) {
-                    return write_status_and_return(dma, status_addr, req_status::IOERR, 0);
+                let data_len = total_readable - 16;
+                if data_len == 0 || !data_len.is_multiple_of(SECTOR_SIZE as u64) {
+                    return write_status_and_return(
+                        dma,
+                        status_addr,
+                        req_status::IOERR,
+                        0,
+                        writable_data_len,
+                    );
                 }
                 let Some(byte_offset) = sector.checked_mul(SECTOR_SIZE as u64) else {
-                    return write_status_and_return(dma, status_addr, req_status::IOERR, 0);
+                    return write_status_and_return(
+                        dma,
+                        status_addr,
+                        req_status::IOERR,
+                        0,
+                        writable_data_len,
+                    );
                 };
-                let Some(byte_end) = byte_offset.checked_add(data_len as u64) else {
-                    return write_status_and_return(dma, status_addr, req_status::IOERR, 0);
+                let Some(byte_end) = byte_offset.checked_add(data_len) else {
+                    return write_status_and_return(
+                        dma,
+                        status_addr,
+                        req_status::IOERR,
+                        0,
+                        writable_data_len,
+                    );
                 };
                 if byte_end > self.storage.len() {
-                    return write_status_and_return(dma, status_addr, req_status::IOERR, 0);
+                    return write_status_and_return(
+                        dma,
+                        status_addr,
+                        req_status::IOERR,
+                        0,
+                        writable_data_len,
+                    );
                 }
-                if self.storage.write_at(byte_offset, out_payload).is_err() {
-                    return write_status_and_return(dma, status_addr, req_status::IOERR, 0);
+
+                // Validate all payload DMA spans before mutating backing storage.
+                let mut skip = 16u64;
+                for &(addr, len) in &readable {
+                    let seg_len = u64::from(len);
+                    if skip >= seg_len {
+                        skip -= seg_len;
+                        continue;
+                    }
+                    let mut seg_addr = addr + skip;
+                    let mut seg_rem = seg_len - skip;
+                    skip = 0;
+                    while seg_rem > 0 {
+                        let check_len = seg_rem.min(usize::MAX as u64) as usize;
+                        match dma.check_readable(seg_addr, check_len) {
+                            Ok(()) => {
+                                seg_addr += check_len as u64;
+                                seg_rem -= check_len as u64;
+                            }
+                            Err(MemoryError::InvalidAddress(_)) => {
+                                return write_status_and_return(
+                                    dma,
+                                    status_addr,
+                                    req_status::IOERR,
+                                    0,
+                                    writable_data_len,
+                                );
+                            }
+                            Err(other) => return Err(other),
+                        }
+                    }
                 }
-                write_status_and_return(dma, status_addr, req_status::OK, 0)
+
+                // Stream guest RAM -> disk in bounded chunks.
+                let mut disk_pos = byte_offset;
+                let mut skip = 16u64;
+                for &(addr, len) in &readable {
+                    let seg_len = u64::from(len);
+                    if skip >= seg_len {
+                        skip -= seg_len;
+                        continue;
+                    }
+                    let mut seg_addr = addr + skip;
+                    let mut seg_rem = seg_len - skip;
+                    skip = 0;
+                    while seg_rem > 0 {
+                        let take = seg_rem.min(DMA_CHUNK_BYTES as u64) as usize;
+                        let chunk = match dma.read_guest(seg_addr, take) {
+                            Ok(bytes) if bytes.len() == take => bytes,
+                            Ok(_) | Err(MemoryError::InvalidAddress(_)) => {
+                                return write_status_and_return(
+                                    dma,
+                                    status_addr,
+                                    req_status::IOERR,
+                                    0,
+                                    writable_data_len,
+                                );
+                            }
+                            Err(other) => return Err(other),
+                        };
+                        if self.storage.write_at(disk_pos, &chunk).is_err() {
+                            return write_status_and_return(
+                                dma,
+                                status_addr,
+                                req_status::IOERR,
+                                0,
+                                writable_data_len,
+                            );
+                        }
+                        disk_pos += take as u64;
+                        seg_addr += take as u64;
+                        seg_rem -= take as u64;
+                    }
+                }
+
+                // VirtIO 1.2 §5.2.6.2: when VIRTIO_BLK_F_FLUSH is not negotiated
+                // (and CONFIG_WCE is not offered), completed writes must be durable.
+                if (self.driver_features & feature_bits::VIRTIO_BLK_F_FLUSH) == 0
+                    && self.storage.flush().is_err()
+                {
+                    return write_status_and_return(
+                        dma,
+                        status_addr,
+                        req_status::IOERR,
+                        0,
+                        writable_data_len,
+                    );
+                }
+
+                write_status_and_return(dma, status_addr, req_status::OK, 0, writable_data_len)
             }
             req_type::FLUSH => {
                 if self.storage.flush().is_err() {
-                    return write_status_and_return(dma, status_addr, req_status::IOERR, 0);
+                    return write_status_and_return(
+                        dma,
+                        status_addr,
+                        req_status::IOERR,
+                        0,
+                        writable_data_len,
+                    );
                 }
-                write_status_and_return(dma, status_addr, req_status::OK, 0)
+                write_status_and_return(dma, status_addr, req_status::OK, 0, writable_data_len)
             }
             req_type::GET_ID => {
                 let mut cursor = 0usize;
                 for &(addr, len) in &writable {
-                    if cursor >= DEVICE_SERIAL_ID.len() || len == 0 {
+                    if cursor >= DEVICE_SERIAL_ID.len() {
                         break;
                     }
-                    let take = len.min(DEVICE_SERIAL_ID.len() - cursor);
+                    if len == 0 {
+                        continue;
+                    }
+                    let take =
+                        (u64::from(len)).min((DEVICE_SERIAL_ID.len() - cursor) as u64) as usize;
                     match dma.write_guest(addr, &DEVICE_SERIAL_ID[cursor..cursor + take]) {
                         Ok(()) => cursor += take,
                         Err(MemoryError::InvalidAddress(_)) => {
-                            return write_status_and_return(dma, status_addr, req_status::IOERR, 0);
+                            return write_status_and_return(
+                                dma,
+                                status_addr,
+                                req_status::IOERR,
+                                cursor as u64,
+                                writable_data_len,
+                            );
                         }
                         Err(other) => return Err(other),
                     }
                 }
-                write_status_and_return(dma, status_addr, req_status::OK, cursor as u32)
+                write_status_and_return(
+                    dma,
+                    status_addr,
+                    req_status::OK,
+                    cursor as u64,
+                    writable_data_len,
+                )
             }
-            _ => write_status_and_return(dma, status_addr, req_status::UNSUPP, 0),
+            _ => {
+                write_status_and_return(dma, status_addr, req_status::UNSUPP, 0, writable_data_len)
+            }
         }
     }
 }
 
 /// Carves the trailing 1-byte status address off the end of `writable`.
-fn find_trailing_status_addr(writable: &mut Vec<(u64, usize)>) -> Option<u64> {
+fn find_trailing_status_addr(writable: &mut Vec<(u64, u32)>) -> Option<u64> {
     while let Some((addr, len)) = writable.pop() {
         if len == 0 {
             continue;
         }
-        let status_addr = addr.checked_add((len - 1) as u64)?;
+        let status_addr = addr.checked_add(u64::from(len - 1))?;
         if len > 1 {
             writable.push((addr, len - 1));
         }
@@ -712,15 +1115,28 @@ fn find_trailing_status_addr(writable: &mut Vec<(u64, usize)>) -> Option<u64> {
     None
 }
 
+/// Writes the trailing request status byte and returns the contiguous initialized
+/// prefix length for `virtq_used_elem.len` per VirtIO 1.2 §2.7.8.2.
+///
+/// The trailing status byte is included in `used.len` only when it succeeded and
+/// immediately follows `written_prefix` (i.e. `written_prefix == writable_data_len`).
 fn write_status_and_return(
     dma: &dyn VirtioDma,
     status_addr: u64,
     status: u8,
-    data_written: u32,
+    written_prefix: u64,
+    writable_data_len: u64,
 ) -> Result<u32, MemoryError> {
+    let prefix_u32 = u32::try_from(written_prefix).unwrap_or(u32::MAX);
     match dma.write_guest(status_addr, &[status]) {
-        Ok(()) => Ok(data_written.saturating_add(1)),
-        Err(MemoryError::InvalidAddress(_)) => Ok(0),
+        Ok(()) => {
+            if written_prefix == writable_data_len {
+                Ok(prefix_u32.saturating_add(1))
+            } else {
+                Ok(prefix_u32)
+            }
+        }
+        Err(MemoryError::InvalidAddress(_)) => Ok(prefix_u32),
         Err(other) => Err(other),
     }
 }
@@ -816,7 +1232,7 @@ mod tests {
     const AVAIL_BASE: u64 = RAM_BASE + 0x2000;
     const USED_BASE: u64 = RAM_BASE + 0x3000;
 
-    fn init_device(dev: &mut VirtioMmioBlk, dma: &VecDma) {
+    fn init_device_with_features(dev: &mut VirtioMmioBlk, dma: &dyn VirtioDma, features: u64) {
         dev.write_control_u32(reg_offset::STATUS, 0, dma).unwrap();
         dev.write_control_u32(reg_offset::STATUS, status_bits::ACKNOWLEDGE, dma)
             .unwrap();
@@ -826,10 +1242,13 @@ mod tests {
             dma,
         )
         .unwrap();
-        // Negotiate VIRTIO_F_VERSION_1 (bit 32)
+        dev.write_control_u32(reg_offset::DRIVER_FEATURES_SEL, 0, dma)
+            .unwrap();
+        dev.write_control_u32(reg_offset::DRIVER_FEATURES, features as u32, dma)
+            .unwrap();
         dev.write_control_u32(reg_offset::DRIVER_FEATURES_SEL, 1, dma)
             .unwrap();
-        dev.write_control_u32(reg_offset::DRIVER_FEATURES, 1, dma)
+        dev.write_control_u32(reg_offset::DRIVER_FEATURES, (features >> 32) as u32, dma)
             .unwrap();
         dev.write_control_u32(
             reg_offset::STATUS,
@@ -874,6 +1293,10 @@ mod tests {
         .unwrap();
     }
 
+    fn init_device(dev: &mut VirtioMmioBlk, dma: &dyn VirtioDma) {
+        init_device_with_features(dev, dma, feature_bits::VIRTIO_F_VERSION_1);
+    }
+
     #[test]
     fn validates_disk_sizes_and_modern_version_1_feature_gating() {
         assert!(VirtioMmioBlk::from_memory(vec![], false).is_err());
@@ -899,17 +1322,121 @@ mod tests {
                 & (feature_bits::VIRTIO_BLK_F_RO as u32),
             0
         );
-        // Reject FEATURES_OK if VIRTIO_F_VERSION_1 was not negotiated
-        dev.write_control_u32(
-            reg_offset::STATUS,
-            status_bits::ACKNOWLEDGE | status_bits::DRIVER | status_bits::FEATURES_OK,
-            &dma,
-        )
-        .unwrap();
+        // Reject FEATURES_OK if VIRTIO_F_VERSION_1 was not negotiated, and refuse
+        // QueueNotify even if DRIVER_OK was written alongside FEATURES_OK.
+        let mut rw_disk = vec![0u8; SECTOR_SIZE];
+        rw_disk[..4].copy_from_slice(b"SAFE");
+        let mut rw_dev = VirtioMmioBlk::from_memory(rw_disk, false).unwrap();
+        rw_dev
+            .write_control_u32(reg_offset::QUEUE_SEL, 0, &dma)
+            .unwrap();
+        rw_dev
+            .write_control_u32(reg_offset::QUEUE_NUM, 16, &dma)
+            .unwrap();
+        rw_dev
+            .write_control_u32(reg_offset::QUEUE_DESC_LOW, DESC_BASE as u32, &dma)
+            .unwrap();
+        rw_dev
+            .write_control_u32(reg_offset::QUEUE_DESC_HIGH, (DESC_BASE >> 32) as u32, &dma)
+            .unwrap();
+        rw_dev
+            .write_control_u32(reg_offset::QUEUE_DRIVER_LOW, AVAIL_BASE as u32, &dma)
+            .unwrap();
+        rw_dev
+            .write_control_u32(
+                reg_offset::QUEUE_DRIVER_HIGH,
+                (AVAIL_BASE >> 32) as u32,
+                &dma,
+            )
+            .unwrap();
+        rw_dev
+            .write_control_u32(reg_offset::QUEUE_DEVICE_LOW, USED_BASE as u32, &dma)
+            .unwrap();
+        rw_dev
+            .write_control_u32(
+                reg_offset::QUEUE_DEVICE_HIGH,
+                (USED_BASE >> 32) as u32,
+                &dma,
+            )
+            .unwrap();
+        rw_dev
+            .write_control_u32(reg_offset::QUEUE_READY, 1, &dma)
+            .unwrap();
+
+        let hdr_addr = RAM_BASE + 0x4000;
+        let payload = RAM_BASE + 0x5000;
+        let st_addr = RAM_BASE + 0x6000;
+        dma.write_guest(payload, b"EVIL").unwrap();
+        dma.write_guest(st_addr, &[0xEE]).unwrap();
+        dma.write_u32(hdr_addr, req_type::OUT);
+        dma.write_u64(hdr_addr + 8, 0);
+        dma.write_desc(DESC_BASE, 0, hdr_addr, 16, desc_flags::NEXT, 1);
+        dma.write_desc(DESC_BASE, 1, payload, 512, desc_flags::NEXT, 2);
+        dma.write_desc(DESC_BASE, 2, st_addr, 1, desc_flags::WRITE, 0);
+        dma.write_u16(AVAIL_BASE + 4, 0);
+        dma.write_u16(AVAIL_BASE + 2, 1);
+
+        rw_dev
+            .write_control_u32(
+                reg_offset::STATUS,
+                status_bits::ACKNOWLEDGE
+                    | status_bits::DRIVER
+                    | status_bits::FEATURES_OK
+                    | status_bits::DRIVER_OK,
+                &dma,
+            )
+            .unwrap();
         assert_eq!(
-            dev.read_control_u32(reg_offset::STATUS) & status_bits::FEATURES_OK,
+            rw_dev.read_control_u32(reg_offset::STATUS) & status_bits::FEATURES_OK,
             0
         );
+        rw_dev
+            .write_control_u32(reg_offset::QUEUE_NOTIFY, 0, &dma)
+            .unwrap();
+        assert_eq!(dma.read_u16(USED_BASE + 2), 0);
+        assert_eq!(dma.read_guest(st_addr, 1).unwrap()[0], 0xEE);
+        assert!(!rw_dev.interrupt_pending());
+
+        // Reset, negotiate VERSION_1 properly, verify disk stayed "SAFE" and features freeze.
+        init_device(&mut rw_dev, &dma);
+        // Attempt to mutate DRIVER_FEATURES after FEATURES_OK -> must be ignored.
+        rw_dev
+            .write_control_u32(reg_offset::DRIVER_FEATURES_SEL, 0, &dma)
+            .unwrap();
+        rw_dev
+            .write_control_u32(
+                reg_offset::DRIVER_FEATURES,
+                feature_bits::VIRTIO_BLK_F_FLUSH as u32,
+                &dma,
+            )
+            .unwrap();
+        rw_dev
+            .write_control_u32(reg_offset::DRIVER_FEATURES_SEL, 1, &dma)
+            .unwrap();
+        rw_dev
+            .write_control_u32(reg_offset::DRIVER_FEATURES, 0, &dma)
+            .unwrap();
+        assert_eq!(rw_dev.driver_features, feature_bits::VIRTIO_F_VERSION_1);
+
+        // Read sector 0 to confirm rejected handshake never modified the disk.
+        dma.write_u32(hdr_addr, req_type::IN);
+        dma.write_desc(DESC_BASE, 0, hdr_addr, 16, desc_flags::NEXT, 1);
+        dma.write_desc(
+            DESC_BASE,
+            1,
+            payload,
+            512,
+            desc_flags::WRITE | desc_flags::NEXT,
+            2,
+        );
+        dma.write_desc(DESC_BASE, 2, st_addr, 1, desc_flags::WRITE, 0);
+        dma.write_u16(AVAIL_BASE + 4, 0);
+        dma.write_u16(AVAIL_BASE + 2, 1);
+        rw_dev
+            .write_control_u32(reg_offset::QUEUE_NOTIFY, 0, &dma)
+            .unwrap();
+        assert_eq!(dma.read_guest(st_addr, 1).unwrap()[0], req_status::OK);
+        assert_eq!(&dma.read_guest(payload, 4).unwrap(), b"SAFE");
     }
 
     #[test]
@@ -1011,7 +1538,9 @@ mod tests {
             .unwrap();
         assert_eq!(dma.read_guest(st_addr, 1).unwrap()[0], req_status::UNSUPP);
 
-        // 5. Out-of-bounds sector -> IOERR
+        // 5. Out-of-bounds sector -> IOERR, data buffer untouched, used.len == 0
+        dma.write_guest(buf1, &[0xA5; 512]).unwrap();
+        dma.write_guest(st_addr, &[0xFF]).unwrap();
         dma.write_u32(hdr_addr, req_type::IN);
         dma.write_u64(hdr_addr + 8, 99);
         dma.write_desc(DESC_BASE, 12, hdr_addr, 16, desc_flags::NEXT, 13);
@@ -1028,9 +1557,18 @@ mod tests {
         dma.write_u16(AVAIL_BASE + 2, 5);
         dev.write_control_u32(reg_offset::QUEUE_NOTIFY, 0, &dma)
             .unwrap();
+        assert_eq!(dma.read_u16(USED_BASE + 2), 5);
+        assert_eq!(dma.read_u32(USED_BASE + 4 + 4 * 8), 12);
+        assert_eq!(dma.read_u32(USED_BASE + 4 + 4 * 8 + 4), 0);
         assert_eq!(dma.read_guest(st_addr, 1).unwrap()[0], req_status::IOERR);
+        assert!(dma
+            .read_guest(buf1, 512)
+            .unwrap()
+            .iter()
+            .all(|&b| b == 0xA5));
 
-        // 6. Circular descriptor chain terminates cleanly with IOERR
+        // 6. Circular descriptor chain terminates cleanly with IOERR and advances used.idx
+        dma.write_guest(st_addr, &[0xFF]).unwrap();
         dma.write_desc(
             DESC_BASE,
             15,
@@ -1043,6 +1581,11 @@ mod tests {
         dma.write_u16(AVAIL_BASE + 2, 6);
         dev.write_control_u32(reg_offset::QUEUE_NOTIFY, 0, &dma)
             .unwrap();
+        assert_eq!(dma.read_u16(USED_BASE + 2), 6);
+        assert_eq!(dma.read_u32(USED_BASE + 4 + 5 * 8), 15);
+        // The loop pushed 16 writable 1-byte entries before halting; only the trailing
+        // status byte was written, so the contiguous initialized prefix length is 0.
+        assert_eq!(dma.read_u32(USED_BASE + 4 + 5 * 8 + 4), 0);
         assert_eq!(dma.read_guest(st_addr, 1).unwrap()[0], req_status::IOERR);
     }
 
@@ -1087,5 +1630,570 @@ mod tests {
             .unwrap();
         assert_eq!(dma.read_guest(st_addr, 1).unwrap()[0], req_status::OK);
         assert_eq!(&dma.read_guest(payload, 5).unwrap(), b"CONST");
+    }
+
+    #[derive(Debug)]
+    struct RecordingBackendState {
+        data: Vec<u8>,
+        write_calls: usize,
+        flush_calls: usize,
+        fail_flush: bool,
+    }
+
+    #[derive(Debug, Clone)]
+    struct RecordingBackend {
+        state: std::sync::Arc<std::sync::Mutex<RecordingBackendState>>,
+    }
+
+    impl RecordingBackend {
+        fn new(size: usize) -> Self {
+            Self {
+                state: std::sync::Arc::new(std::sync::Mutex::new(RecordingBackendState {
+                    data: vec![0u8; size],
+                    write_calls: 0,
+                    flush_calls: 0,
+                    fail_flush: false,
+                })),
+            }
+        }
+    }
+
+    impl MockBlockBackend for RecordingBackend {
+        fn len(&self) -> u64 {
+            self.state.lock().unwrap().data.len() as u64
+        }
+
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), std::io::Error> {
+            let st = self.state.lock().unwrap();
+            let start = offset as usize;
+            buf.copy_from_slice(&st.data[start..start + buf.len()]);
+            Ok(())
+        }
+
+        fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), std::io::Error> {
+            let mut st = self.state.lock().unwrap();
+            st.write_calls += 1;
+            let start = offset as usize;
+            st.data[start..start + buf.len()].copy_from_slice(buf);
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), std::io::Error> {
+            let mut st = self.state.lock().unwrap();
+            st.flush_calls += 1;
+            if st.fail_flush {
+                return Err(std::io::Error::other("injected sync_data error"));
+            }
+            Ok(())
+        }
+    }
+
+    struct RecordingDma {
+        inner: VecDma,
+        max_read_len: RefCell<usize>,
+        max_write_len: RefCell<usize>,
+    }
+
+    impl RecordingDma {
+        fn new(base: u64, size: usize) -> Self {
+            Self {
+                inner: VecDma::new(base, size),
+                max_read_len: RefCell::new(0),
+                max_write_len: RefCell::new(0),
+            }
+        }
+
+        fn reset_stats(&self) {
+            *self.max_read_len.borrow_mut() = 0;
+            *self.max_write_len.borrow_mut() = 0;
+        }
+    }
+
+    impl VirtioDma for RecordingDma {
+        fn read_guest(&self, paddr: u64, len: usize) -> Result<Vec<u8>, MemoryError> {
+            let mut max = self.max_read_len.borrow_mut();
+            if len > *max {
+                *max = len;
+            }
+            self.inner.read_guest(paddr, len)
+        }
+
+        fn write_guest(&self, paddr: u64, bytes: &[u8]) -> Result<(), MemoryError> {
+            let mut max = self.max_write_len.borrow_mut();
+            if bytes.len() > *max {
+                *max = bytes.len();
+            }
+            self.inner.write_guest(paddr, bytes)
+        }
+    }
+
+    #[test]
+    fn out_syncs_when_flush_not_negotiated_and_reports_sync_failure() {
+        let dma = VecDma::new(RAM_BASE, 0x10000);
+        let hdr_addr = RAM_BASE + 0x4000;
+        let payload = RAM_BASE + 0x5000;
+        let st_addr = RAM_BASE + 0x6000;
+
+        // Mode 1: Driver declines VIRTIO_BLK_F_FLUSH -> OUT must sync before OK,
+        // and sync failure must complete with IOERR.
+        let backend = RecordingBackend::new(2 * SECTOR_SIZE);
+        let state = backend.state.clone();
+        let mut dev = VirtioMmioBlk::from_mock(Box::new(backend), false).unwrap();
+        init_device_with_features(&mut dev, &dma, feature_bits::VIRTIO_F_VERSION_1);
+
+        dma.write_guest(payload, b"SYNCED").unwrap();
+        dma.write_u32(hdr_addr, req_type::OUT);
+        dma.write_u64(hdr_addr + 8, 0);
+        dma.write_desc(DESC_BASE, 0, hdr_addr, 16, desc_flags::NEXT, 1);
+        dma.write_desc(DESC_BASE, 1, payload, 512, desc_flags::NEXT, 2);
+        dma.write_desc(DESC_BASE, 2, st_addr, 1, desc_flags::WRITE, 0);
+        dma.write_u16(AVAIL_BASE + 4, 0);
+        dma.write_u16(AVAIL_BASE + 2, 1);
+        dev.write_control_u32(reg_offset::QUEUE_NOTIFY, 0, &dma)
+            .unwrap();
+        assert_eq!(dma.read_guest(st_addr, 1).unwrap()[0], req_status::OK);
+        assert_eq!(state.lock().unwrap().flush_calls, 1);
+
+        state.lock().unwrap().fail_flush = true;
+        dma.write_u16(AVAIL_BASE + 4 + 2, 0);
+        dma.write_u16(AVAIL_BASE + 2, 2);
+        dev.write_control_u32(reg_offset::QUEUE_NOTIFY, 0, &dma)
+            .unwrap();
+        assert_eq!(dma.read_guest(st_addr, 1).unwrap()[0], req_status::IOERR);
+        assert_eq!(state.lock().unwrap().flush_calls, 2);
+
+        // Mode 2: Driver negotiates VIRTIO_BLK_F_FLUSH -> OUT does not sync,
+        // explicit FLUSH does.
+        let backend2 = RecordingBackend::new(2 * SECTOR_SIZE);
+        let state2 = backend2.state.clone();
+        let mut dev2 = VirtioMmioBlk::from_mock(Box::new(backend2), false).unwrap();
+        init_device_with_features(
+            &mut dev2,
+            &dma,
+            feature_bits::VIRTIO_F_VERSION_1 | feature_bits::VIRTIO_BLK_F_FLUSH,
+        );
+        dma.write_u16(AVAIL_BASE + 2, 0);
+        dma.write_u16(USED_BASE + 2, 0);
+        dma.write_u16(AVAIL_BASE + 4, 0);
+        dma.write_u16(AVAIL_BASE + 2, 1);
+        dev2.write_control_u32(reg_offset::QUEUE_NOTIFY, 0, &dma)
+            .unwrap();
+        assert_eq!(dma.read_guest(st_addr, 1).unwrap()[0], req_status::OK);
+        assert_eq!(state2.lock().unwrap().write_calls, 1);
+        assert_eq!(state2.lock().unwrap().flush_calls, 0);
+
+        dma.write_u32(hdr_addr, req_type::FLUSH);
+        dma.write_desc(DESC_BASE, 3, hdr_addr, 16, desc_flags::NEXT, 4);
+        dma.write_desc(DESC_BASE, 4, st_addr, 1, desc_flags::WRITE, 0);
+        dma.write_u16(AVAIL_BASE + 4 + 2, 3);
+        dma.write_u16(AVAIL_BASE + 2, 2);
+        dev2.write_control_u32(reg_offset::QUEUE_NOTIFY, 0, &dma)
+            .unwrap();
+        assert_eq!(dma.read_guest(st_addr, 1).unwrap()[0], req_status::OK);
+        assert_eq!(state2.lock().unwrap().flush_calls, 1);
+    }
+
+    #[test]
+    fn oversized_or_invalid_requests_avoid_payload_allocation_and_disk_mutation() {
+        let dma = RecordingDma::new(RAM_BASE, 0x40000);
+        let backend = RecordingBackend::new(4 * SECTOR_SIZE);
+        let state = backend.state.clone();
+        let mut dev = VirtioMmioBlk::from_mock(Box::new(backend), false).unwrap();
+        init_device(&mut dev, &dma);
+
+        let hdr_addr = RAM_BASE + 0x4000;
+        let data_addr = RAM_BASE + 0x5000;
+        let st_addr = RAM_BASE + 0x6000;
+
+        // 1. Oversized OUT: 14 repeated references to a 1 MiB descriptor (> disk size).
+        dma.inner.write_u32(hdr_addr, req_type::OUT);
+        dma.inner.write_u64(hdr_addr + 8, 0);
+        dma.inner
+            .write_desc(DESC_BASE, 0, hdr_addr, 16, desc_flags::NEXT, 1);
+        for idx in 1..15u16 {
+            dma.inner.write_desc(
+                DESC_BASE,
+                idx,
+                data_addr,
+                1024 * 1024,
+                desc_flags::NEXT,
+                idx + 1,
+            );
+        }
+        dma.inner
+            .write_desc(DESC_BASE, 15, st_addr, 1, desc_flags::WRITE, 0);
+        dma.inner.write_u16(AVAIL_BASE + 4, 0);
+        dma.inner.write_u16(AVAIL_BASE + 2, 1);
+        dma.reset_stats();
+        dev.write_control_u32(reg_offset::QUEUE_NOTIFY, 0, &dma)
+            .unwrap();
+        assert_eq!(
+            dma.inner.read_guest(st_addr, 1).unwrap()[0],
+            req_status::IOERR
+        );
+        assert_eq!(state.lock().unwrap().write_calls, 0);
+        assert!(
+            *dma.max_read_len.borrow() <= 16,
+            "oversized OUT must not read payload before validation"
+        );
+
+        // 2. Oversized IN: 1 MiB writable descriptor on a 2 KiB disk.
+        dma.inner.write_u32(hdr_addr, req_type::IN);
+        dma.inner.write_u64(hdr_addr + 8, 0);
+        dma.inner
+            .write_desc(DESC_BASE, 0, hdr_addr, 16, desc_flags::NEXT, 1);
+        dma.inner.write_desc(
+            DESC_BASE,
+            1,
+            data_addr,
+            1024 * 1024,
+            desc_flags::WRITE | desc_flags::NEXT,
+            2,
+        );
+        dma.inner
+            .write_desc(DESC_BASE, 2, st_addr, 1, desc_flags::WRITE, 0);
+        dma.inner.write_u16(AVAIL_BASE + 4 + 2, 0);
+        dma.inner.write_u16(AVAIL_BASE + 2, 2);
+        dma.reset_stats();
+        dev.write_control_u32(reg_offset::QUEUE_NOTIFY, 0, &dma)
+            .unwrap();
+        assert_eq!(
+            dma.inner.read_guest(st_addr, 1).unwrap()[0],
+            req_status::IOERR
+        );
+        assert_eq!(dma.inner.read_u32(USED_BASE + 4 + 8 + 4), 0);
+        assert!(
+            *dma.max_write_len.borrow() <= 8,
+            "oversized IN must not allocate or write payload"
+        );
+
+        // 3. Valid-sized 2-sector OUT where second scatter segment is unmapped:
+        //    must reject before mutating disk!
+        dma.inner.write_u32(hdr_addr, req_type::OUT);
+        dma.inner.write_u64(hdr_addr + 8, 0);
+        dma.inner
+            .write_desc(DESC_BASE, 0, hdr_addr, 16, desc_flags::NEXT, 1);
+        dma.inner
+            .write_desc(DESC_BASE, 1, data_addr, 512, desc_flags::NEXT, 2);
+        dma.inner.write_desc(
+            DESC_BASE,
+            2,
+            RAM_BASE + 0x9000_0000,
+            512,
+            desc_flags::NEXT,
+            3,
+        );
+        dma.inner
+            .write_desc(DESC_BASE, 3, st_addr, 1, desc_flags::WRITE, 0);
+        dma.inner.write_u16(AVAIL_BASE + 4 + 4, 0);
+        dma.inner.write_u16(AVAIL_BASE + 2, 3);
+        dev.write_control_u32(reg_offset::QUEUE_NOTIFY, 0, &dma)
+            .unwrap();
+        assert_eq!(
+            dma.inner.read_guest(st_addr, 1).unwrap()[0],
+            req_status::IOERR
+        );
+        assert_eq!(
+            state.lock().unwrap().write_calls,
+            0,
+            "OUT with invalid second segment must not partially mutate disk"
+        );
+
+        // 4. Valid 128 KiB OUT and IN stream in chunks <= DMA_CHUNK_BYTES (64 KiB).
+        let big_backend = RecordingBackend::new(128 * 1024);
+        let mut big_dev = VirtioMmioBlk::from_mock(Box::new(big_backend), false).unwrap();
+        init_device(&mut big_dev, &dma);
+        dma.inner.write_u16(AVAIL_BASE + 2, 0);
+        dma.inner.write_u16(USED_BASE + 2, 0);
+        let big_buf = RAM_BASE + 0x10000;
+        dma.inner.write_guest(big_buf, b"CHUNK_START").unwrap();
+        dma.inner
+            .write_guest(big_buf + 128 * 1024 - 9, b"CHUNK_END")
+            .unwrap();
+        dma.inner.write_u32(hdr_addr, req_type::OUT);
+        dma.inner.write_u64(hdr_addr + 8, 0);
+        dma.inner
+            .write_desc(DESC_BASE, 0, hdr_addr, 16, desc_flags::NEXT, 1);
+        dma.inner
+            .write_desc(DESC_BASE, 1, big_buf, 128 * 1024, desc_flags::NEXT, 2);
+        dma.inner
+            .write_desc(DESC_BASE, 2, st_addr, 1, desc_flags::WRITE, 0);
+        dma.inner.write_u16(AVAIL_BASE + 4, 0);
+        dma.inner.write_u16(AVAIL_BASE + 2, 1);
+        dma.reset_stats();
+        big_dev
+            .write_control_u32(reg_offset::QUEUE_NOTIFY, 0, &dma)
+            .unwrap();
+        assert_eq!(dma.inner.read_guest(st_addr, 1).unwrap()[0], req_status::OK);
+        assert!(*dma.max_read_len.borrow() <= DMA_CHUNK_BYTES);
+
+        dma.inner.write_guest(big_buf, &[0u8; 16]).unwrap();
+        dma.inner.write_u32(hdr_addr, req_type::IN);
+        dma.inner.write_desc(
+            DESC_BASE,
+            1,
+            big_buf,
+            128 * 1024,
+            desc_flags::WRITE | desc_flags::NEXT,
+            2,
+        );
+        dma.inner.write_u16(AVAIL_BASE + 4 + 2, 0);
+        dma.inner.write_u16(AVAIL_BASE + 2, 2);
+        dma.reset_stats();
+        big_dev
+            .write_control_u32(reg_offset::QUEUE_NOTIFY, 0, &dma)
+            .unwrap();
+        assert_eq!(dma.inner.read_guest(st_addr, 1).unwrap()[0], req_status::OK);
+        assert_eq!(dma.inner.read_u32(USED_BASE + 4 + 8 + 4), (128 * 1024) + 1);
+        assert!(*dma.max_write_len.borrow() <= DMA_CHUNK_BYTES);
+        assert_eq!(&dma.inner.read_guest(big_buf, 11).unwrap(), b"CHUNK_START");
+        assert_eq!(
+            &dma.inner.read_guest(big_buf + 128 * 1024 - 9, 9).unwrap(),
+            b"CHUNK_END"
+        );
+    }
+
+    #[test]
+    fn failed_in_second_scatter_segment_reports_contiguous_prefix_len() {
+        let mut disk = vec![0u8; 2 * SECTOR_SIZE];
+        disk[..8].copy_from_slice(b"FIRSTSEG");
+        let dma = VecDma::new(RAM_BASE, 0x10000);
+        let mut dev = VirtioMmioBlk::from_memory(disk, false).unwrap();
+        init_device(&mut dev, &dma);
+
+        let hdr_addr = RAM_BASE + 0x4000;
+        let seg1 = RAM_BASE + 0x5000;
+        let st_addr = RAM_BASE + 0x6000;
+        dma.write_guest(st_addr, &[0xFF]).unwrap();
+        dma.write_u32(hdr_addr, req_type::IN);
+        dma.write_u64(hdr_addr + 8, 0);
+        dma.write_desc(DESC_BASE, 0, hdr_addr, 16, desc_flags::NEXT, 1);
+        dma.write_desc(
+            DESC_BASE,
+            1,
+            seg1,
+            512,
+            desc_flags::WRITE | desc_flags::NEXT,
+            2,
+        );
+        dma.write_desc(
+            DESC_BASE,
+            2,
+            RAM_BASE + 0x9000_0000, // unmapped second scatter segment
+            512,
+            desc_flags::WRITE | desc_flags::NEXT,
+            3,
+        );
+        dma.write_desc(DESC_BASE, 3, st_addr, 1, desc_flags::WRITE, 0);
+        dma.write_u16(AVAIL_BASE + 4, 0);
+        dma.write_u16(AVAIL_BASE + 2, 1);
+        dev.write_control_u32(reg_offset::QUEUE_NOTIFY, 0, &dma)
+            .unwrap();
+        assert_eq!(dma.read_u16(USED_BASE + 2), 1);
+        assert_eq!(dma.read_guest(st_addr, 1).unwrap()[0], req_status::IOERR);
+        assert_eq!(&dma.read_guest(seg1, 8).unwrap(), b"FIRSTSEG");
+        assert_eq!(
+            dma.read_u32(USED_BASE + 8),
+            512,
+            "used.len must report only the contiguous initialized prefix (excluding unmapped gap and trailing status)"
+        );
+    }
+
+    #[test]
+    fn queue_error_sets_device_needs_reset_and_config_change_irq_ignoring_no_interrupt() {
+        let dma = VecDma::new(RAM_BASE, 0x10000);
+        let mut dev = VirtioMmioBlk::from_memory(vec![0u8; SECTOR_SIZE], false).unwrap();
+        init_device(&mut dev, &dma);
+
+        // Suppress used-buffer notifications via VIRTQ_AVAIL_F_NO_INTERRUPT (bit 0).
+        dma.write_u16(AVAIL_BASE, 1);
+        // Point used ring at an unmapped address so completing the request fails at ring write.
+        dev.write_control_u32(reg_offset::QUEUE_SEL, 0, &dma)
+            .unwrap();
+        dev.write_control_u32(
+            reg_offset::QUEUE_DEVICE_LOW,
+            (RAM_BASE + 0x9000_0000) as u32,
+            &dma,
+        )
+        .unwrap();
+        dev.write_control_u32(
+            reg_offset::QUEUE_DEVICE_HIGH,
+            ((RAM_BASE + 0x9000_0000) >> 32) as u32,
+            &dma,
+        )
+        .unwrap();
+
+        let hdr_addr = RAM_BASE + 0x4000;
+        let st_addr = RAM_BASE + 0x6000;
+        dma.write_u32(hdr_addr, req_type::FLUSH);
+        dma.write_desc(DESC_BASE, 0, hdr_addr, 16, desc_flags::NEXT, 1);
+        dma.write_desc(DESC_BASE, 1, st_addr, 1, desc_flags::WRITE, 0);
+        dma.write_u16(AVAIL_BASE + 4, 0);
+        dma.write_u16(AVAIL_BASE + 2, 1);
+        dev.write_control_u32(reg_offset::QUEUE_NOTIFY, 0, &dma)
+            .unwrap();
+
+        assert_ne!(
+            dev.read_control_u32(reg_offset::STATUS) & status_bits::DEVICE_NEEDS_RESET,
+            0
+        );
+        assert_eq!(
+            dev.read_control_u32(reg_offset::INTERRUPT_STATUS),
+            irq_bits::CONFIG_CHANGE_NOTIFICATION
+        );
+        assert!(dev.interrupt_pending());
+
+        // Non-zero STATUS write must not clear DEVICE_NEEDS_RESET.
+        dev.write_control_u32(
+            reg_offset::STATUS,
+            status_bits::ACKNOWLEDGE
+                | status_bits::DRIVER
+                | status_bits::FEATURES_OK
+                | status_bits::DRIVER_OK,
+            &dma,
+        )
+        .unwrap();
+        assert_ne!(
+            dev.read_control_u32(reg_offset::STATUS) & status_bits::DEVICE_NEEDS_RESET,
+            0
+        );
+
+        // Ack config-change IRQ clears interrupt line while DEVICE_NEEDS_RESET stays set.
+        dev.write_control_u32(
+            reg_offset::INTERRUPT_ACK,
+            irq_bits::CONFIG_CHANGE_NOTIFICATION,
+            &dma,
+        )
+        .unwrap();
+        assert!(!dev.interrupt_pending());
+        assert_ne!(
+            dev.read_control_u32(reg_offset::STATUS) & status_bits::DEVICE_NEEDS_RESET,
+            0
+        );
+
+        // STATUS = 0 resets the device and clears DEVICE_NEEDS_RESET.
+        dev.write_control_u32(reg_offset::STATUS, 0, &dma).unwrap();
+        assert_eq!(dev.read_control_u32(reg_offset::STATUS), 0);
+    }
+
+    #[test]
+    fn avail_idx_overrun_errors_without_side_effects_and_valid_u16_wrap_succeeds() {
+        let dma = VecDma::new(RAM_BASE, 0x10000);
+        let backend = RecordingBackend::new(SECTOR_SIZE);
+        let state = backend.state.clone();
+        let mut dev = VirtioMmioBlk::from_mock(Box::new(backend), false).unwrap();
+        init_device(&mut dev, &dma);
+
+        let hdr_addr = RAM_BASE + 0x4000;
+        let payload = RAM_BASE + 0x5000;
+        let st_addr = RAM_BASE + 0x6000;
+        dma.write_guest(payload, b"OVER").unwrap();
+        dma.write_u32(hdr_addr, req_type::OUT);
+        dma.write_u64(hdr_addr + 8, 0);
+        dma.write_desc(DESC_BASE, 0, hdr_addr, 16, desc_flags::NEXT, 1);
+        dma.write_desc(DESC_BASE, 1, payload, 512, desc_flags::NEXT, 2);
+        dma.write_desc(DESC_BASE, 2, st_addr, 1, desc_flags::WRITE, 0);
+        dma.write_u16(AVAIL_BASE + 4, 0);
+        // Queue depth is 16; advancing avail.idx by 17 must enter DEVICE_NEEDS_RESET
+        // without consuming slot 0 or mutating the disk.
+        dma.write_u16(AVAIL_BASE + 2, 17);
+        dev.write_control_u32(reg_offset::QUEUE_NOTIFY, 0, &dma)
+            .unwrap();
+        assert_ne!(
+            dev.read_control_u32(reg_offset::STATUS) & status_bits::DEVICE_NEEDS_RESET,
+            0
+        );
+        assert_eq!(
+            dev.read_control_u32(reg_offset::INTERRUPT_STATUS),
+            irq_bits::CONFIG_CHANGE_NOTIFICATION
+        );
+        assert_eq!(dma.read_u16(USED_BASE + 2), 0);
+        assert_eq!(state.lock().unwrap().write_calls, 0);
+
+        // Reset and test a legitimate u16 wrap across 0xFFFF -> 0x0004.
+        init_device(&mut dev, &dma);
+        dma.write_u16(AVAIL_BASE, 1); // suppress IRQ during bulk wrap loop
+        dma.write_u32(hdr_addr, req_type::FLUSH);
+        dma.write_desc(DESC_BASE, 0, hdr_addr, 16, desc_flags::NEXT, 1);
+        dma.write_desc(DESC_BASE, 1, st_addr, 1, desc_flags::WRITE, 0);
+        for slot in 0..16u64 {
+            dma.write_u16(AVAIL_BASE + 4 + slot * 2, 0);
+        }
+        let mut avail: u16 = 0;
+        for _ in 0..4096 {
+            avail = avail.wrapping_add(16);
+            dma.write_u16(AVAIL_BASE + 2, avail);
+            dev.write_control_u32(reg_offset::QUEUE_NOTIFY, 0, &dma)
+                .unwrap();
+        }
+        // Now avail wrapped cleanly back to 0 after 65536 completions; submit 4 more.
+        assert_eq!(avail, 0);
+        assert_eq!(dma.read_u16(USED_BASE + 2), 0);
+        assert_eq!(
+            dev.read_control_u32(reg_offset::STATUS) & status_bits::DEVICE_NEEDS_RESET,
+            0
+        );
+        dma.write_u16(AVAIL_BASE + 2, 4);
+        dev.write_control_u32(reg_offset::QUEUE_NOTIFY, 0, &dma)
+            .unwrap();
+        assert_eq!(dma.read_u16(USED_BASE + 2), 4);
+        assert_eq!(dma.read_guest(st_addr, 1).unwrap()[0], req_status::OK);
+    }
+
+    #[test]
+    fn get_id_skips_empty_scatter_segments() {
+        let dma = VecDma::new(RAM_BASE, 0x10000);
+        let mut dev = VirtioMmioBlk::from_memory(vec![0u8; SECTOR_SIZE], false).unwrap();
+        init_device(&mut dev, &dma);
+
+        let hdr_addr = RAM_BASE + 0x4000;
+        let part_a = RAM_BASE + 0x5000;
+        let part_b = RAM_BASE + 0x5100;
+        let st_addr = RAM_BASE + 0x6000;
+        dma.write_u32(hdr_addr, req_type::GET_ID);
+        dma.write_u64(hdr_addr + 8, 0);
+        dma.write_desc(DESC_BASE, 0, hdr_addr, 16, desc_flags::NEXT, 1);
+        dma.write_desc(
+            DESC_BASE,
+            1,
+            part_a,
+            8,
+            desc_flags::WRITE | desc_flags::NEXT,
+            2,
+        );
+        // Empty segment in the middle must be skipped, not terminate copy.
+        dma.write_desc(DESC_BASE, 2, 0, 0, desc_flags::WRITE | desc_flags::NEXT, 3);
+        dma.write_desc(
+            DESC_BASE,
+            3,
+            part_b,
+            12,
+            desc_flags::WRITE | desc_flags::NEXT,
+            4,
+        );
+        dma.write_desc(DESC_BASE, 4, st_addr, 1, desc_flags::WRITE, 0);
+        dma.write_u16(AVAIL_BASE + 4, 0);
+        dma.write_u16(AVAIL_BASE + 2, 1);
+        dev.write_control_u32(reg_offset::QUEUE_NOTIFY, 0, &dma)
+            .unwrap();
+        assert_eq!(dma.read_guest(st_addr, 1).unwrap()[0], req_status::OK);
+        assert_eq!(dma.read_u32(USED_BASE + 8), 21);
+        let mut got = dma.read_guest(part_a, 8).unwrap();
+        got.extend_from_slice(&dma.read_guest(part_b, 12).unwrap());
+        assert_eq!(got.as_slice(), DEVICE_SERIAL_ID);
+    }
+
+    #[test]
+    fn shm_registers_return_absent_sentinel_for_all_selectors() {
+        let dma = VecDma::new(RAM_BASE, 0x10000);
+        let mut dev = VirtioMmioBlk::from_memory(vec![0u8; SECTOR_SIZE], false).unwrap();
+        for sel in [0u32, 1, 7, u32::MAX] {
+            dev.write_control_u32(reg_offset::SHM_SEL, sel, &dma)
+                .unwrap();
+            assert_eq!(dev.read_control_u32(reg_offset::SHM_LEN_LOW), u32::MAX);
+            assert_eq!(dev.read_control_u32(reg_offset::SHM_LEN_HIGH), u32::MAX);
+            assert_eq!(dev.read_control_u32(reg_offset::SHM_BASE_LOW), u32::MAX);
+            assert_eq!(dev.read_control_u32(reg_offset::SHM_BASE_HIGH), u32::MAX);
+        }
     }
 }

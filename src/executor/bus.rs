@@ -1043,6 +1043,15 @@ impl SystemBus {
                 }
                 self.ram.host_write(paddr - self.ram_base, bytes)
             }
+            fn check_readable(&self, paddr: u64, len: usize) -> Result<(), MemoryError> {
+                if len == 0 {
+                    return Ok(());
+                }
+                if !contains_range(self.ram_base, self.ram_size, paddr, len) {
+                    return Err(MemoryError::InvalidAddress(paddr));
+                }
+                Ok(())
+            }
         }
 
         let descriptor = request.descriptor();
