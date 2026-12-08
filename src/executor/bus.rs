@@ -1142,11 +1142,7 @@ impl SystemBus {
                     // device D4: the register helper reports the transmitted
                     // byte, and the window's sink publishes it once.  The
                     // UART lock is not held across the host callback.
-                    // Loopback writes route internally to RBR and do not emit.
-                    let loopback = uart.loopback_enabled();
-                    let transmitted = uart
-                        .write_reg_reporting(offset, payload[0])
-                        .filter(|_| !loopback);
+                    let transmitted = uart.write_reg_reporting(offset, payload[0]);
                     drop(uart);
                     self.reconcile_in_tree_uart_irq();
                     if let Some(byte) = transmitted {
@@ -1408,17 +1404,6 @@ impl SystemBus {
             if self.uart_typed_access_refused() {
                 return Err(MemoryError::InvalidAddress(addr));
             }
-            // Loopback writes route internally to RBR without publishing.
-            {
-                let mut uart = self
-                    .uart
-                    .lock()
-                    .map_err(|_| MemoryError::Backend("UART lock poisoned".into()))?;
-                if uart.loopback_enabled() {
-                    uart.write_reg(addr - self.uart_base, value);
-                    return Ok(());
-                }
-            }
             let offset = addr - self.uart_base;
             // device D4: the typed byte write publishes through the UART sink,
             // exactly as the raw and device paths do.
@@ -1621,5 +1606,28 @@ impl PhysicalBackend for InboundSystemBusBackend {
 impl AtomicBackend for SystemBus {
     fn transact_atomic(&mut self, request: &AtomicRequest<'_>) -> AtomicBackendResult {
         self.native_transact_atomic(request)
+    }
+}
+
+#[cfg(test)]
+mod loopback_typed_tests {
+    use super::*;
+
+    #[test]
+    fn typed_write_byte_loopback_routes_to_rbr_and_suppresses_uart_sink() {
+        let ram = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+        let uart = Arc::new(Mutex::new(Uart16550::new(SYSTEM_BUS_UART_BASE)));
+        let mut bus = SystemBus::new(ram, uart, 0x8000_0000, 0x4000);
+        let published = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = published.clone();
+        bus.set_uart_sink(move |b| sink.lock().unwrap().push(b));
+
+        bus.write_byte(SYSTEM_BUS_UART_BASE + 4, 0x10).unwrap(); // MCR.LOOP
+        bus.write_byte(SYSTEM_BUS_UART_BASE, b'K').unwrap(); // THR under loopback
+        assert_eq!(bus.read_byte(SYSTEM_BUS_UART_BASE).unwrap(), b'K');
+        assert!(
+            published.lock().unwrap().is_empty(),
+            "typed write_byte under MCR.LOOP must not publish to UART sink"
+        );
     }
 }

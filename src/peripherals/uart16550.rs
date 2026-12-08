@@ -308,21 +308,26 @@ impl Uart16550 {
             self.lsr &= !lsr_bits::DR;
         }
 
-        // 发送器空位 / 发送保持寄存器空位
-        if self.instant_tx_ready {
-            self.lsr |= lsr_bits::THRE | lsr_bits::TEMT;
-        } else {
-            if self.tx_fifo.is_empty() {
-                self.lsr |= lsr_bits::TEMT;
-            } else {
-                self.lsr &= !lsr_bits::TEMT;
-            }
+        let prev_thre = (self.lsr & lsr_bits::THRE) != 0;
 
-            if self.tx_fifo.len() < FIFO_DEPTH {
-                self.lsr |= lsr_bits::THRE;
-            } else {
-                self.lsr &= !lsr_bits::THRE;
-            }
+        // 发送器空位 / 发送保持寄存器空位
+        if self.tx_fifo.is_empty() || (self.instant_tx_ready && self.fifo_enabled()) {
+            self.lsr |= lsr_bits::TEMT;
+        } else {
+            self.lsr &= !lsr_bits::TEMT;
+        }
+
+        if self.instant_tx_ready || self.tx_fifo.len() < FIFO_DEPTH {
+            self.lsr |= lsr_bits::THRE;
+        } else {
+            self.lsr &= !lsr_bits::THRE;
+        }
+
+        // Re-arm the NS16550A THRE interrupt latch on a 0 -> 1 THRE edge
+        // (e.g., when a full TX FIFO drains via `clear_tx_fifo` or FCR reset).
+        let next_thre = (self.lsr & lsr_bits::THRE) != 0;
+        if !prev_thre && next_thre {
+            self.thre_ip = true;
         }
     }
 
@@ -508,6 +513,7 @@ impl Uart16550 {
     pub fn clear_tx_fifo(&mut self) {
         self.tx_fifo.clear();
         self.update_lsr();
+        self.check_interrupt();
     }
 
     /// 读取寄存器
@@ -604,12 +610,12 @@ impl Uart16550 {
                 // 处理 FIFO 复位
                 if value & fcr_bits::RCVR_FIFO_RESET != 0 {
                     self.rx_fifo.clear();
-                    self.update_lsr();
                 }
                 if value & fcr_bits::XMIT_FIFO_RESET != 0 {
                     self.tx_fifo.clear();
-                    self.update_lsr();
                 }
+                self.update_lsr();
+                self.check_interrupt();
 
                 // 接收触发级别
                 let trigger =
@@ -652,7 +658,9 @@ impl Uart16550 {
     /// branch and the in-tree device target both publish it.  A write that
     /// lands in the divisor latch returns `None`.
     pub(crate) fn write_reg_reporting(&mut self, offset: u64, value: u8) -> Option<u8> {
-        let transmitted = (offset == reg_offset::RBR_THR && !self.dlab()).then_some(value);
+        let transmitted =
+            (offset == reg_offset::RBR_THR && !self.dlab() && (self.mcr & mcr_bits::LOOP) == 0)
+                .then_some(value);
         self.write_reg(offset, value);
         transmitted
     }
@@ -1330,5 +1338,40 @@ mod tests {
         // 应该有字符超时中断或接收数据中断
         let iir = uart.interrupt_id();
         assert!((iir & iir_bits::NO_INT) == 0); // 有中断
+    }
+
+    #[test]
+    fn test_uart_thre_rearms_on_full_to_empty_transition() {
+        // Standalone UART (instant_tx_ready = false): filling TX FIFO clears
+        // THRE and thre_ip; draining via clear_tx_fifo() or FCR XMIT_FIFO_RESET
+        // must restore LSR.THRE and re-arm the THRE interrupt.
+        for use_fcr_reset in [false, true] {
+            let mut uart = Uart16550::new(0x1000_0000);
+            uart.write_reg(reg_offset::MCR, mcr_bits::OUT2);
+            uart.write_reg(reg_offset::IER, ier_bits::ETBEI);
+            // Fill TX FIFO to capacity -> LSR.THRE clears, no THRE IRQ pending.
+            for _ in 0..FIFO_DEPTH {
+                uart.write_reg(reg_offset::RBR_THR, b'A');
+            }
+            assert_eq!(uart.read_reg(reg_offset::LSR) & lsr_bits::THRE, 0);
+            assert!(!uart.interrupt_pending());
+            // Drain TX FIFO -> rising THRE edge must re-arm THRE interrupt.
+            if use_fcr_reset {
+                uart.write_reg(
+                    reg_offset::IIR_FCR,
+                    fcr_bits::FIFO_ENABLE | fcr_bits::XMIT_FIFO_RESET,
+                );
+            } else {
+                uart.clear_tx_fifo();
+            }
+            assert_ne!(uart.read_reg(reg_offset::LSR) & lsr_bits::THRE, 0);
+            assert!(
+                uart.interrupt_pending(),
+                "THRE interrupt must re-arm after TX FIFO drain (use_fcr_reset={use_fcr_reset})"
+            );
+            let iir = uart.read_reg(reg_offset::IIR_FCR);
+            assert_eq!(iir & iir_bits::NO_INT, 0);
+            assert_eq!(iir & iir_bits::ID_MASK, iir_bits::TRANSMIT_EMPTY);
+        }
     }
 }

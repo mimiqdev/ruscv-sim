@@ -54,11 +54,8 @@ impl BlockingDeviceTarget for InTreeUart {
                 };
                 // device D4: the one publication site reports the byte the
                 // register helper accepted, including a write the full
-                // transmit FIFO could not queue. Loopback writes stay internal.
-                let loopback = uart.loopback_enabled();
-                if let Some(transmitted) =
-                    uart.write_reg_reporting(offset, byte).filter(|_| !loopback)
-                {
+                // transmit FIFO could not queue.
+                if let Some(transmitted) = uart.write_reg_reporting(offset, byte) {
                     transaction.report_device_event(BlockingDeviceEvent::UartTransmit(transmitted));
                 }
             }

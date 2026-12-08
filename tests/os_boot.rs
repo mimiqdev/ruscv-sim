@@ -1753,6 +1753,23 @@ fn uart_loopback_routes_to_rbr_without_emitting_host_output_or_events() {
             tx_events
         );
     }
+
+    // Also verify the direct typed `MemoryInterface::write_byte` path on SystemBus
+    // suppresses UART output callback under MCR.LOOP while routing to RBR.
+    {
+        let ram = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+        let uart = Arc::new(Mutex::new(Uart16550::new(SYSTEM_BUS_UART_BASE)));
+        let typed_out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = typed_out.clone();
+        uart.lock()
+            .unwrap()
+            .set_output_callback(move |b| sink.lock().unwrap().push(b));
+        let mut bus = SystemBus::new(ram, uart, BASE, 0x4000);
+        bus.write_byte(SYSTEM_BUS_UART_BASE + 4, 0x10).unwrap(); // MCR.LOOP
+        bus.write_byte(SYSTEM_BUS_UART_BASE, b'K').unwrap(); // THR in loopback
+        assert_eq!(bus.read_byte(SYSTEM_BUS_UART_BASE).unwrap(), b'K');
+        assert!(typed_out.lock().unwrap().is_empty());
+    }
 }
 
 #[test]
@@ -1906,6 +1923,8 @@ fn console_wfi_with_debugger_handles_halt_disconnect_and_stdin_eof() {
     let image = Arc::new(LoadImage::from_raw_binary(BASE, BASE, &wfi_raw).unwrap());
 
     // Case 1: Disconnect (`Q`) while waiting in console WFI.
+    // Uses a bounded completion wait and drops `tx` on timeout so a regression
+    // produces a clean failure instead of hanging the test suite.
     {
         let bound = Arc::new(AtomicU16::new(0));
         let dbg_cfg = RemoteBitbangConfig {
@@ -1913,12 +1932,13 @@ fn console_wfi_with_debugger_handles_halt_disconnect_and_stdin_eof() {
             halted: false,
             bound_port: Some(bound.clone()),
         };
-        let (_tx, rx) = std::sync::mpsc::channel::<u8>(); // held open (no stdin data)
+        let (tx, rx) = std::sync::mpsc::channel::<u8>(); // held open (no stdin data)
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
         let img = image.clone();
         let runner = std::thread::spawn(move || {
             let mut cfg = MachineConfig::new(PlatformKind::Native);
             cfg.ram_size_override = Some(0x10000);
-            load_and_run_image_with_config_and_rx(
+            let res = load_and_run_image_with_config_and_rx(
                 img,
                 cfg,
                 Some(100_000),
@@ -1927,12 +1947,22 @@ fn console_wfi_with_debugger_handles_halt_disconnect_and_stdin_eof() {
                 false,
                 Some(dbg_cfg),
                 Some(rx),
-            )
+            );
+            let _ = done_tx.send(res);
         });
         let client = MiniRbb::connect(&bound);
         std::thread::sleep(Duration::from_millis(20));
         client.quit();
-        let res = runner.join().unwrap().unwrap();
+        let res = match done_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(res) => res.unwrap(),
+            Err(_) => {
+                drop(tx);
+                let _ = runner.join();
+                panic!("runner hung after debugger disconnect while waiting in console WFI");
+            }
+        };
+        let _ = runner.join();
+        drop(tx);
         assert_eq!(res.error.as_deref(), Some("remote_bitbang closed"));
     }
 
@@ -1944,12 +1974,13 @@ fn console_wfi_with_debugger_handles_halt_disconnect_and_stdin_eof() {
             halted: false,
             bound_port: Some(bound.clone()),
         };
-        let (_tx, rx) = std::sync::mpsc::channel::<u8>(); // held open (no stdin data)
+        let (tx, rx) = std::sync::mpsc::channel::<u8>(); // held open (no stdin data)
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
         let img = image.clone();
         let runner = std::thread::spawn(move || {
             let mut cfg = MachineConfig::new(PlatformKind::Native);
             cfg.ram_size_override = Some(0x10000);
-            load_and_run_image_with_config_and_rx(
+            let res = load_and_run_image_with_config_and_rx(
                 img,
                 cfg,
                 Some(100_000),
@@ -1958,7 +1989,8 @@ fn console_wfi_with_debugger_handles_halt_disconnect_and_stdin_eof() {
                 false,
                 Some(dbg_cfg),
                 Some(rx),
-            )
+            );
+            let _ = done_tx.send(res);
         });
         let mut client = MiniRbb::connect(&bound);
         std::thread::sleep(Duration::from_millis(20));
@@ -1979,7 +2011,16 @@ fn console_wfi_with_debugger_handles_halt_disconnect_and_stdin_eof() {
             "debugger HALTREQ must halt hart parked in console WFI"
         );
         client.quit();
-        let res = runner.join().unwrap().unwrap();
+        let res = match done_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(res) => res.unwrap(),
+            Err(_) => {
+                drop(tx);
+                let _ = runner.join();
+                panic!("runner hung after debugger HALTREQ+quit while waiting in console WFI");
+            }
+        };
+        let _ = runner.join();
+        drop(tx);
         assert_eq!(res.error.as_deref(), Some("remote_bitbang closed"));
     }
 
@@ -1993,11 +2034,12 @@ fn console_wfi_with_debugger_handles_halt_disconnect_and_stdin_eof() {
             bound_port: Some(bound.clone()),
         };
         let (tx, rx) = std::sync::mpsc::channel::<u8>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
         let img = image.clone();
         let runner = std::thread::spawn(move || {
             let mut cfg = MachineConfig::new(PlatformKind::Native);
             cfg.ram_size_override = Some(0x10000);
-            load_and_run_image_with_config_and_rx(
+            let res = load_and_run_image_with_config_and_rx(
                 img,
                 cfg,
                 Some(100_000),
@@ -2006,7 +2048,8 @@ fn console_wfi_with_debugger_handles_halt_disconnect_and_stdin_eof() {
                 false,
                 Some(dbg_cfg),
                 Some(rx),
-            )
+            );
+            let _ = done_tx.send(res);
         });
         let mut client = MiniRbb::connect(&bound);
         std::thread::sleep(Duration::from_millis(20));
@@ -2030,7 +2073,11 @@ fn console_wfi_with_debugger_handles_halt_disconnect_and_stdin_eof() {
             "stdin EOF must leave debugger attached and able to halt waiting hart"
         );
         client.quit();
-        let res = runner.join().unwrap().unwrap();
+        let res = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("runner hung after stdin EOF + debugger quit")
+            .unwrap();
+        let _ = runner.join();
         assert_eq!(res.error.as_deref(), Some("remote_bitbang closed"));
     }
 }

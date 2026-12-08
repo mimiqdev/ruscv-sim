@@ -773,7 +773,7 @@ mod tests {
 
     #[test]
     fn try_new_rejects_unallocatable_size_without_panicking() {
-        assert!(SimpleMemory::try_new(0x8000_0000_0000_0000usize).is_err());
+        assert!(SimpleMemory::try_new((isize::MAX as usize) + 1).is_err());
     }
 
     #[test]
