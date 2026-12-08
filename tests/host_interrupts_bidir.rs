@@ -480,9 +480,16 @@ fn plic_multi_source_level_gateway_m_mode_wfi_repend_and_reset() {
     machine.fresh_reset().expect("fresh_reset");
     machine.resume().expect("resume after reset");
     step_until_waiting(&machine, 64);
+    assert_eq!(
+        machine.inspect().unwrap().hart.regs[20],
+        0,
+        "reset must not deliver a stale pending source-5 interrupt before WFI"
+    );
     // Still waiting (no leaked IRQ from previous generation).
     let turn = machine.step(false).expect("step after reset");
     assert!(matches!(turn.hart().outcome, StepOutcome::Waiting));
+    drop(turn);
+    assert_eq!(machine.inspect().unwrap().hart.regs[20], 0);
 }
 
 #[test]
@@ -1201,9 +1208,19 @@ fn read_fromhost_pins_generation_and_blocks_drain_until_complete() {
     let reader = std::thread::spawn(move || reader_machine.read_fromhost());
 
     entered.wait();
-    // While read_fromhost is in flight: step must return Busy, and quiesce + try_drain
-    // MUST return Busy (reset cannot acknowledge drain across an in-flight read).
+    // While read_fromhost is in flight: step, concurrent boundary host inputs,
+    // and quiesce + try_drain MUST return Busy (reset cannot acknowledge drain
+    // and no other host-boundary input can race an active mailbox transfer).
     assert!(matches!(machine.step(false), Err(MachineError::Busy)));
+    assert!(matches!(
+        machine.set_external_irq(1, true),
+        Err(MachineError::Busy)
+    ));
+    assert!(matches!(
+        machine.receive_uart(b'A'),
+        Err(MachineError::Busy)
+    ));
+    assert!(matches!(machine.write_fromhost(1), Err(MachineError::Busy)));
     machine.request_quiesce().expect("request_quiesce");
     assert!(matches!(machine.try_drain(), Err(MachineError::Busy)));
     assert!(matches!(machine.fresh_reset(), Err(MachineError::Busy)));
@@ -1369,7 +1386,8 @@ fn build_elf_with_fromhost_section(
 fn native_fromhost_validates_bus_address_alignment_for_unaligned_segment_base() {
     // Load segment starts at 0x8000_0004 (non-8-byte-aligned base).
     // Guest mailbox at 0x8000_0100 is 8-byte aligned in bus address space (storage offset 0xfc):
-    // MUST be accepted and round-trip on both Native and TLM RAM, and guest `ld` must observe it!
+    // MUST be accepted and round-trip on both Native and TLM RAM, and guest `lw` reads of
+    // both 32-bit halves at 0x8000_0100 / 0x8000_0104 must observe the exact written bytes.
     const UNALIGNED_BASE: u64 = 0x8000_0004;
     const ALIGNED_BUS_FH: u64 = 0x8000_0100; // offset = 0xfc (not % 8)
     const UNALIGNED_BUS_FH: u64 = 0x8000_00fc; // offset = 0xf8 (% 8 == 0, but bus addr not % 8!)

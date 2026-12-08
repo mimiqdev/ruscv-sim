@@ -123,7 +123,7 @@ impl Lease {
         if state.lifecycle == Lifecycle::TornDown {
             return Err(MachineError::TornDown);
         }
-        if state.work.hart != 0 || state.work.boundary != 0 {
+        if state.work.hart != 0 || state.work.boundary != 0 || state.host_exclusive != 0 {
             return Err(MachineError::Busy);
         }
         let owner = state.owner.upgrade().ok_or(MachineError::TornDown)?;
@@ -175,7 +175,7 @@ impl Lease {
             return Ok(None);
         }
         state.running()?;
-        if state.work.hart != 0 || state.work.boundary != 0 {
+        if state.work.hart != 0 || state.work.boundary != 0 || state.host_exclusive != 0 {
             return Err(MachineError::Busy);
         }
         let owner = state.owner.upgrade().ok_or(MachineError::TornDown)?;
@@ -188,10 +188,15 @@ impl Lease {
             _owner: owner,
         }))
     }
-    /// Marks this lease as ending with an unknown completion so dropping it
-    /// atomically quarantines Machine admission (`uncertain = true, failed = true`).
+    /// Immediately publishes unknown-completion quarantine into Machine
+    /// admission (`uncertain = true, failed = true`) and marks the lease
+    /// unfinished so dropping it keeps quarantine published atomically.
     pub fn mark_unknown(&mut self) {
         self.finished = false;
+        if let Ok(mut state) = self.gate.lock() {
+            state.uncertain = true;
+            state.failed = true;
+        }
     }
     pub fn boundary(
         mut self,
