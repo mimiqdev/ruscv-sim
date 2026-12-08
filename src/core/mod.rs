@@ -4,6 +4,7 @@
 
 pub mod commits;
 mod debug_mode;
+pub(crate) mod fast;
 pub mod observation;
 mod observed_memory;
 mod translation;
@@ -180,6 +181,57 @@ pub enum DebugMemFault {
 /// Descriptive aliases for callers that name the boundary after the Hart/core.
 pub type HartStepOutcome = StepOutcome;
 pub type CoreStepOutcome = StepOutcome;
+
+/// Zero-cost sentinel memory view for instructions that never access memory.
+struct NoMemory;
+
+impl MemoryInterface for NoMemory {
+    fn read_dword(&self, addr: u64) -> Result<u64, MemoryError> {
+        Err(MemoryError::InvalidAddress(addr))
+    }
+    fn read_word(&self, addr: u64) -> Result<u32, MemoryError> {
+        Err(MemoryError::InvalidAddress(addr))
+    }
+    fn read_half(&self, addr: u64) -> Result<u16, MemoryError> {
+        Err(MemoryError::InvalidAddress(addr))
+    }
+    fn read_byte(&self, addr: u64) -> Result<u8, MemoryError> {
+        Err(MemoryError::InvalidAddress(addr))
+    }
+    fn read_word_zext(&self, addr: u64) -> Result<u64, MemoryError> {
+        Err(MemoryError::InvalidAddress(addr))
+    }
+    fn read_half_zext(&self, addr: u64) -> Result<u64, MemoryError> {
+        Err(MemoryError::InvalidAddress(addr))
+    }
+    fn read_byte_zext(&self, addr: u64) -> Result<u64, MemoryError> {
+        Err(MemoryError::InvalidAddress(addr))
+    }
+    fn read_word_sext(&self, addr: u64) -> Result<u64, MemoryError> {
+        Err(MemoryError::InvalidAddress(addr))
+    }
+    fn read_half_sext(&self, addr: u64) -> Result<u64, MemoryError> {
+        Err(MemoryError::InvalidAddress(addr))
+    }
+    fn read_byte_sext(&self, addr: u64) -> Result<u64, MemoryError> {
+        Err(MemoryError::InvalidAddress(addr))
+    }
+    fn write_dword(&mut self, addr: u64, _value: u64) -> Result<(), MemoryError> {
+        Err(MemoryError::InvalidAddress(addr))
+    }
+    fn write_word(&mut self, addr: u64, _value: u32) -> Result<(), MemoryError> {
+        Err(MemoryError::InvalidAddress(addr))
+    }
+    fn write_half(&mut self, addr: u64, _value: u16) -> Result<(), MemoryError> {
+        Err(MemoryError::InvalidAddress(addr))
+    }
+    fn write_byte(&mut self, addr: u64, _value: u8) -> Result<(), MemoryError> {
+        Err(MemoryError::InvalidAddress(addr))
+    }
+    fn size(&self) -> usize {
+        0
+    }
+}
 
 /// RISC-V core state (RV64I)
 #[derive(Debug, Clone)]
@@ -439,6 +491,8 @@ pub struct RiscvCore {
     /// Length of the instruction executing this step, in bytes: 2 for a
     /// compressed instruction, otherwise 4. Links and fall-through add it.
     current_instruction_length: u8,
+    /// Lazy direct-mapped cache of pre-decoded basic blocks for the fast path.
+    fast_cache: Option<Box<fast::FastBlockCache>>,
 }
 
 /// Memory adapter for virtual to physical address translation
@@ -998,6 +1052,7 @@ impl RiscvCore {
             // the explicit assignment is what makes the selection explicit.
             isa: crate::machine::IsaProfile::Rv64ima,
             current_instruction_length: 4,
+            fast_cache: None,
         };
         core.set_isa_profile(crate::machine::IsaProfile::Rv64ima);
         core
@@ -1012,6 +1067,7 @@ impl RiscvCore {
         self.isa = isa;
         self.debug.compressed = isa.allows_compressed();
         self.state.csr.set_isa(isa);
+        self.invalidate_fast_cache();
     }
 
     pub(crate) fn verbose(&self) -> bool {
@@ -1908,7 +1964,8 @@ impl RiscvCore {
         // is called (D6), so a misaligned load/store/AMO produces no physical
         // transaction, no walk, and no leaked destination or store side
         // effect.
-        if let Some((is_store, address, width)) = Self::data_access(&decoded, &self.state) {
+        let data_access = Self::data_access(&decoded, &self.state);
+        if let Some((is_store, address, width)) = data_access {
             if address % width != 0 {
                 return self.enter_trap(
                     Trap::Exception(if is_store {
@@ -1934,7 +1991,7 @@ impl RiscvCore {
         // base, and rs2 keeps the architectural store/AMO operand even when
         // rs2 == rs1.
         let mut translation_delta: Option<u64> = None;
-        if let Some((is_store, address, _)) = Self::data_access(&decoded, &self.state) {
+        if let Some((is_store, address, _)) = data_access {
             let kind = if is_store {
                 translation::AccessKind::Store
             } else {
@@ -1965,6 +2022,117 @@ impl RiscvCore {
             }
         }
 
+        // Fast in-place execution for integer/branch/jump/load/store/fence
+        // instructions when observation is off: none of these opcodes can
+        // mutate `CoreState` before returning an error, so cloning `CoreState`
+        // is unnecessary.
+        let in_place_safe = !self.observation_demand
+            && self.debug_word.is_none()
+            && matches!(
+                decoded.opcode,
+                Opcode::Lui
+                    | Opcode::Auipc
+                    | Opcode::Jal
+                    | Opcode::Jalr
+                    | Opcode::Branch
+                    | Opcode::Load
+                    | Opcode::Store
+                    | Opcode::OpImm
+                    | Opcode::Op
+                    | Opcode::OpImm32
+                    | Opcode::Op32
+                    | Opcode::MiscMem
+            );
+
+        if in_place_safe {
+            let prev_len = self.state.instruction_length;
+            self.state.instruction_length = instruction_length;
+            let execution_result = if Self::uses_non_atomic_access(&decoded) {
+                if let Some(access) = self.data_access.clone() {
+                    let mut port = match access.lock() {
+                        Ok(port) => port,
+                        Err(_) => {
+                            self.state.instruction_length = prev_len;
+                            return self.simulator_failure(
+                                pc_before,
+                                SimulatorFailureKind::HostBackend,
+                                "failed to lock physical data access",
+                            );
+                        }
+                    };
+                    let mut physical_view = self.physical_adapter(&mut *port, translation_delta);
+                    self.executor
+                        .execute_transition(&decoded, &mut self.state, &mut physical_view)
+                } else {
+                    let mut mem = match self.data_mem.lock() {
+                        Ok(mem) => mem,
+                        Err(_) => {
+                            self.state.instruction_length = prev_len;
+                            return self.simulator_failure(
+                                pc_before,
+                                SimulatorFailureKind::HostBackend,
+                                "failed to lock data memory",
+                            );
+                        }
+                    };
+                    let mut legacy_view = LegacyTypedMemoryAdapter::new(&mut *mem, self.base_addr);
+                    self.executor
+                        .execute_transition(&decoded, &mut self.state, &mut legacy_view)
+                }
+            } else {
+                let mut no_mem = NoMemory;
+                self.executor
+                    .execute_transition(&decoded, &mut self.state, &mut no_mem)
+            };
+
+            let (_, destination) = match execution_result {
+                Ok(access) => access,
+                Err(error) => {
+                    self.state.instruction_length = prev_len;
+                    return self.classify_execute_error(error, &decoded, pc_before, instruction);
+                }
+            };
+
+            if decoded.opcode == Opcode::MiscMem
+                && decoded.funct3 == Some(crate::decode::Funct3::Sll)
+            {
+                self.invalidate_fast_cache();
+            }
+
+            if !self.state.branch_taken {
+                self.state.pc = self.state.pc.wrapping_add(u64::from(instruction_length));
+            }
+            self.state.regs[0] = 0;
+
+            let minstret = self.state.csr.increment_minstret();
+            self.state.csr.increment_mcycle();
+            self.gpr_destination = destination;
+            let privilege = self.state.privilege;
+            let next_pc = self.state.pc;
+
+            if self.verbose {
+                eprintln!(
+                    "[STEP] PC: {:#010x} -> {:#010x}, branch_taken={}, instr={:#010x}",
+                    pc_before, next_pc, self.state.branch_taken, instruction
+                );
+                eprintln!(
+                    "[REGS] a0(x10)={:#x}, t0(x5)={:#x}, t1(x6)={:#x}, t2(x7)={:#x}",
+                    self.state.regs[10], self.state.regs[5], self.state.regs[6], self.state.regs[7]
+                );
+            }
+
+            return StepOutcome::InstructionRetired(InstructionRetired {
+                pc: pc_before,
+                next_pc,
+                instruction,
+                instruction_length,
+                privilege,
+                next_privilege: privilege,
+                minstret,
+                explicit_minstret_write: false,
+            });
+        }
+
         // Execute against a staged architectural state.  The memory backend is
         // deliberately not cloned: successful MMIO is a committed physical
         // transaction, while all current faulting data operations return before
@@ -1973,9 +2141,11 @@ impl RiscvCore {
         // rollback-able.
         let mut staged = self.state.clone();
         staged.instruction_length = instruction_length;
-        staged.csr.begin_observation(self.observation_demand);
-        staged.csr.begin_fp_csr_observation(self.observation_demand);
-        staged.fpr.begin_observation(self.observation_demand);
+        if self.observation_demand {
+            staged.csr.begin_observation(true);
+            staged.csr.begin_fp_csr_observation(true);
+            staged.fpr.begin_observation(true);
+        }
         let physical_access = self.data_access.clone();
         let execution_result = if let (Opcode::Amo, Some(access)) =
             (decoded.opcode, &physical_access)
@@ -1999,6 +2169,10 @@ impl RiscvCore {
             let mut atomic_view = self.physical_atomic_adapter(&mut *port, translation_delta);
             crate::isa::rv64a::execute_amo_port(&decoded, &mut staged, &mut atomic_view)
                 .map(|()| (None, decoded.rd))
+        } else if !Self::uses_non_atomic_access(&decoded) && decoded.opcode != Opcode::Amo {
+            let mut no_mem = NoMemory;
+            self.executor
+                .execute_transition(&decoded, &mut staged, &mut no_mem)
         } else {
             match (Self::uses_non_atomic_access(&decoded), physical_access) {
                 (true, Some(access)) => {
@@ -2627,6 +2801,7 @@ impl RiscvCore {
             ..debug_mode::HartDebug::default()
         };
         self.trap_handler = TrapHandler::new();
+        self.invalidate_fast_cache();
     }
 
     /// Run until the core budget is exhausted.  This compatibility method

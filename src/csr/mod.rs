@@ -7,7 +7,6 @@
 
 use crate::core::observation::{FpCsrAlias, FpCsrWrite};
 use crate::core::PrivilegeMode;
-use std::collections::HashMap;
 use thiserror::Error;
 
 /// CSR access error types
@@ -240,11 +239,104 @@ impl CsrAccess {
     }
 }
 
+/// Inline storage for the 24 backed CSRs in this profile (zero heap allocation).
+#[derive(Debug, Clone, Copy)]
+struct CsrStorage {
+    mhartid: u64,
+    mstatus: u64,
+    misa: u64,
+    medeleg: u64,
+    mideleg: u64,
+    mie: u64,
+    mtvec: u64,
+    mcounteren: u64,
+    menvcfg: u64,
+    mcycle: u64,
+    minstret: u64,
+    mscratch: u64,
+    mepc: u64,
+    mcause: u64,
+    mtval: u64,
+    mip: u64,
+    stvec: u64,
+    scounteren: u64,
+    senvcfg: u64,
+    sscratch: u64,
+    sepc: u64,
+    scause: u64,
+    stval: u64,
+    satp: u64,
+}
+
+impl CsrStorage {
+    #[inline]
+    fn get(&self, addr: u16) -> Option<u64> {
+        Some(match addr {
+            machine::MHARTID => self.mhartid,
+            machine::MSTATUS => self.mstatus,
+            machine::MISA => self.misa,
+            machine::MEDELEG => self.medeleg,
+            machine::MIDELEG => self.mideleg,
+            machine::MIE => self.mie,
+            machine::MTVEC => self.mtvec,
+            machine::MCOUNTEREN => self.mcounteren,
+            machine::MENVCFG => self.menvcfg,
+            machine::MCYCLE => self.mcycle,
+            machine::MINSTRET => self.minstret,
+            machine::MSCRATCH => self.mscratch,
+            machine::MEPC => self.mepc,
+            machine::MCAUSE => self.mcause,
+            machine::MTVAL => self.mtval,
+            machine::MIP => self.mip,
+            supervisor::STVEC => self.stvec,
+            supervisor::SCOUNTEREN => self.scounteren,
+            supervisor::SENVCFG => self.senvcfg,
+            supervisor::SSCRATCH => self.sscratch,
+            supervisor::SEPC => self.sepc,
+            supervisor::SCAUSE => self.scause,
+            supervisor::STVAL => self.stval,
+            supervisor::SATP => self.satp,
+            _ => return None,
+        })
+    }
+
+    #[inline]
+    fn set(&mut self, addr: u16, value: u64) {
+        match addr {
+            machine::MHARTID => self.mhartid = value,
+            machine::MSTATUS => self.mstatus = value,
+            machine::MISA => self.misa = value,
+            machine::MEDELEG => self.medeleg = value,
+            machine::MIDELEG => self.mideleg = value,
+            machine::MIE => self.mie = value,
+            machine::MTVEC => self.mtvec = value,
+            machine::MCOUNTEREN => self.mcounteren = value,
+            machine::MENVCFG => self.menvcfg = value,
+            machine::MCYCLE => self.mcycle = value,
+            machine::MINSTRET => self.minstret = value,
+            machine::MSCRATCH => self.mscratch = value,
+            machine::MEPC => self.mepc = value,
+            machine::MCAUSE => self.mcause = value,
+            machine::MTVAL => self.mtval = value,
+            machine::MIP => self.mip = value,
+            supervisor::STVEC => self.stvec = value,
+            supervisor::SCOUNTEREN => self.scounteren = value,
+            supervisor::SENVCFG => self.senvcfg = value,
+            supervisor::SSCRATCH => self.sscratch = value,
+            supervisor::SEPC => self.sepc = value,
+            supervisor::SCAUSE => self.scause = value,
+            supervisor::STVAL => self.stval = value,
+            supervisor::SATP => self.satp = value,
+            _ => {}
+        }
+    }
+}
+
 /// Control and Status Register File
 #[derive(Debug, Clone)]
 pub struct CsrFile {
     /// CSR storage (64-bit for RV64)
-    csrs: HashMap<u16, u64>,
+    csrs: CsrStorage,
     /// Internal subscribed transition journal; absent during ordinary execution.
     observed_writes: Option<Vec<CsrAccess>>,
     /// Aliased `fflags`/`frm` writes of the current instruction, collected
@@ -271,35 +363,34 @@ pub struct CsrFile {
 impl CsrFile {
     /// Create a new CSR file
     pub fn new(hart_id: u64) -> Self {
-        let mut csrs = HashMap::new();
-
         // Stored registers.  Views (`sstatus`, `sie`, `sip`) and the
         // read-only-zero sets (PMP, identity, HPM) have no storage entry.
-        csrs.insert(machine::MHARTID, hart_id);
-        csrs.insert(machine::MSTATUS, mstatus::RESET);
-        csrs.insert(machine::MISA, MISA_VALUE);
-        csrs.insert(machine::MEDELEG, 0);
-        csrs.insert(machine::MIDELEG, 0);
-        csrs.insert(machine::MIE, 0);
-        csrs.insert(machine::MTVEC, 0);
-        csrs.insert(machine::MCOUNTEREN, 0);
-        csrs.insert(machine::MENVCFG, 0);
-        csrs.insert(machine::MCYCLE, 0);
-        csrs.insert(machine::MINSTRET, 0);
-        csrs.insert(machine::MSCRATCH, 0);
-        csrs.insert(machine::MEPC, 0);
-        csrs.insert(machine::MCAUSE, 0);
-        csrs.insert(machine::MTVAL, 0);
-        csrs.insert(machine::MIP, 0);
-
-        csrs.insert(supervisor::STVEC, 0);
-        csrs.insert(supervisor::SCOUNTEREN, 0);
-        csrs.insert(supervisor::SENVCFG, 0);
-        csrs.insert(supervisor::SSCRATCH, 0);
-        csrs.insert(supervisor::SEPC, 0);
-        csrs.insert(supervisor::SCAUSE, 0);
-        csrs.insert(supervisor::STVAL, 0);
-        csrs.insert(supervisor::SATP, 0);
+        let csrs = CsrStorage {
+            mhartid: hart_id,
+            mstatus: mstatus::RESET,
+            misa: MISA_VALUE,
+            medeleg: 0,
+            mideleg: 0,
+            mie: 0,
+            mtvec: 0,
+            mcounteren: 0,
+            menvcfg: 0,
+            mcycle: 0,
+            minstret: 0,
+            mscratch: 0,
+            mepc: 0,
+            mcause: 0,
+            mtval: 0,
+            mip: 0,
+            stvec: 0,
+            scounteren: 0,
+            senvcfg: 0,
+            sscratch: 0,
+            sepc: 0,
+            scause: 0,
+            stval: 0,
+            satp: 0,
+        };
 
         Self {
             csrs,
@@ -322,13 +413,12 @@ impl CsrFile {
     pub(crate) fn set_isa(&mut self, isa: crate::machine::IsaProfile) {
         self.epc_ialign32 = !isa.allows_compressed();
         self.fp_enabled = isa.has_fp();
-        self.csrs.insert(machine::MISA, isa.misa_value());
+        self.csrs.misa = isa.misa_value();
         // A profile installed on live state (a fresh Hart, or a test helper
         // that rebuilds the profile) must not keep `FS`/`SD` bits the new
         // profile does not implement (contract D6).
-        let status = self.stored(machine::MSTATUS);
-        self.csrs
-            .insert(machine::MSTATUS, self.legal_mstatus(status, status));
+        let status = self.csrs.mstatus;
+        self.csrs.mstatus = self.legal_mstatus(status, status);
     }
 
     /// True when the selected profile has architectural floating-point state.
@@ -368,11 +458,10 @@ impl CsrFile {
         self.time = mtime;
     }
 
+    #[inline]
     pub(crate) fn set_machine_interrupt_lines(&mut self, msip: bool, mtip: bool, meip: bool) {
-        let old = self.stored(machine::MIP);
         let lines = (u64::from(msip) << 3) | (u64::from(mtip) << 7) | (u64::from(meip) << 11);
-        self.csrs
-            .insert(machine::MIP, (old & !MACHINE_LINE_BITS) | lines);
+        self.csrs.mip = (self.csrs.mip & !MACHINE_LINE_BITS) | lines;
     }
 
     /// Publish the supervisor context's presented line. A later `mip` read ORs
@@ -400,25 +489,26 @@ impl CsrFile {
                 | machine::MCONFIGPTR)
     }
 
+    #[inline]
     fn stored(&self, addr: u16) -> u64 {
-        self.csrs.get(&addr).copied().unwrap_or(0)
+        self.csrs.get(addr).unwrap_or(0)
     }
 
     /// Architectural value at `addr`, or `None` when the address does not
     /// exist.  This applies no privilege check.
     fn view(&self, addr: u16) -> Option<u64> {
         match addr {
-            supervisor::SSTATUS => Some(self.stored(machine::MSTATUS) & mstatus::SSTATUS_VIEW),
-            supervisor::SIE => Some(self.stored(machine::MIE) & self.stored(machine::MIDELEG)),
+            supervisor::SSTATUS => Some(self.csrs.mstatus & mstatus::SSTATUS_VIEW),
+            supervisor::SIE => Some(self.csrs.mie & self.csrs.mideleg),
             // The external SEIP line is part of `mip`. A future writable
             // `mideleg` must show it in `sip` only when bit 9 is delegated.
-            supervisor::SIP => Some(self.mip() & self.stored(machine::MIDELEG)),
+            supervisor::SIP => Some(self.mip() & self.csrs.mideleg),
             machine::MIP => Some(self.mip()),
-            unprivileged::CYCLE => Some(self.stored(machine::MCYCLE)),
+            unprivileged::CYCLE => Some(self.csrs.mcycle),
             unprivileged::TIME => Some(self.time),
-            unprivileged::INSTRET => Some(self.stored(machine::MINSTRET)),
+            unprivileged::INSTRET => Some(self.csrs.minstret),
             _ if Self::is_read_only_zero(addr) => Some(0),
-            _ => self.csrs.get(&addr).copied(),
+            _ => self.csrs.get(addr),
         }
     }
 
@@ -555,38 +645,47 @@ impl CsrFile {
     ///
     /// The Hart reads TVM, TSR, TW, and the trap-return fields through this
     /// path because those checks apply in modes that cannot read `mstatus`.
+    #[inline]
     pub(crate) fn mstatus(&self) -> u64 {
-        self.stored(machine::MSTATUS)
+        self.csrs.mstatus
     }
 
     /// The whole `mip` register, independent of the current privilege.
     ///
     /// Interrupt sampling runs in S and U, which cannot read `mip`.
+    #[inline]
     pub(crate) fn mip(&self) -> u64 {
-        self.stored(machine::MIP) | (u64::from(self.seip_external) << 9)
+        self.csrs.mip | (u64::from(self.seip_external) << 9)
     }
 
     /// Value a CSRRS or CSRRC merges. `mip` merges the stored software bit,
     /// not the SEIP value a read returns (privileged §3.1.9).
     fn rmw_base(&self, addr: u16, observed: u64) -> u64 {
         if addr == machine::MIP {
-            self.stored(machine::MIP)
+            self.csrs.mip
         } else {
             observed
         }
     }
 
     /// The whole `mie` register, independent of the current privilege.
+    #[inline]
     pub(crate) fn mie(&self) -> u64 {
-        self.stored(machine::MIE)
+        self.csrs.mie
+    }
+
+    /// The whole `satp` register, independent of the current privilege.
+    #[inline]
+    pub(crate) fn satp(&self) -> u64 {
+        self.csrs.satp
     }
 
     /// Write `mstatus` as a Hart-owned transition (trap entry or return),
     /// applying the field rules but not the current privilege view.
     pub(crate) fn set_mstatus(&mut self, value: u64) {
-        let old_value = self.stored(machine::MSTATUS);
+        let old_value = self.csrs.mstatus;
         let new_value = self.legal_mstatus(old_value, value);
-        self.csrs.insert(machine::MSTATUS, new_value);
+        self.csrs.mstatus = new_value;
         if let Some(writes) = &mut self.observed_writes {
             writes.push(CsrAccess {
                 addr: machine::MSTATUS,
@@ -639,7 +738,7 @@ impl CsrFile {
 
         if !Self::is_read_only_zero(addr) {
             let (target, legal) = self.legalize(addr, value);
-            self.csrs.insert(target, legal);
+            self.csrs.set(target, legal);
         }
 
         let new_value = self.view(addr).unwrap_or(0);
@@ -696,35 +795,52 @@ impl CsrFile {
     /// it cannot read or write the Machine CSR through a CSR instruction, so
     /// the core uses this narrow internal inspection path rather than changing
     /// the CSR privilege view around a retirement update.
+    #[inline]
     pub(crate) fn minstret_value(&self) -> u64 {
-        self.stored(machine::MINSTRET)
-    }
-
-    /// Increment one Machine counter by one, wrapping at 64 bits.
-    fn increment_stored(&mut self, addr: u16) -> u64 {
-        let value = self.csrs.entry(addr).or_insert(0);
-        let old_value = *value;
-        *value = value.wrapping_add(1);
-        if let Some(writes) = &mut self.observed_writes {
-            writes.push(CsrAccess {
-                addr,
-                old_value,
-                new_value: *value,
-                wrote: true,
-            });
-        }
-        *value
+        self.csrs.minstret
     }
 
     /// Increment `mcycle` for one completed Hart turn.
+    #[inline]
     pub(crate) fn increment_mcycle(&mut self) -> u64 {
-        self.increment_stored(machine::MCYCLE)
+        let old_value = self.csrs.mcycle;
+        let new_value = old_value.wrapping_add(1);
+        self.csrs.mcycle = new_value;
+        if let Some(writes) = &mut self.observed_writes {
+            writes.push(CsrAccess {
+                addr: machine::MCYCLE,
+                old_value,
+                new_value,
+                wrote: true,
+            });
+        }
+        new_value
     }
 
     /// Increment the single authoritative `minstret` storage for one retired
     /// instruction.
+    #[inline]
     pub(crate) fn increment_minstret(&mut self) -> u64 {
-        self.increment_stored(machine::MINSTRET)
+        let old_value = self.csrs.minstret;
+        let new_value = old_value.wrapping_add(1);
+        self.csrs.minstret = new_value;
+        if let Some(writes) = &mut self.observed_writes {
+            writes.push(CsrAccess {
+                addr: machine::MINSTRET,
+                old_value,
+                new_value,
+                wrote: true,
+            });
+        }
+        new_value
+    }
+
+    /// Advance `mcycle` and `minstret` by `delta` retired instructions in a
+    /// fast-path batch (no observation subscriber active).
+    #[inline]
+    pub(crate) fn add_retired_counters(&mut self, delta: u64) {
+        self.csrs.mcycle = self.csrs.mcycle.wrapping_add(delta);
+        self.csrs.minstret = self.csrs.minstret.wrapping_add(delta);
     }
 
     /// Write a CSR and return the old/new values plus explicit-write fact.
@@ -839,11 +955,11 @@ mod tests {
         csr.set_privilege(PrivilegeMode::Machine);
         csr.set_seip_external(true);
         assert_eq!(csr.read(supervisor::SIP).unwrap(), 0);
-        csr.csrs.insert(machine::MIDELEG, 1 << 9);
+        csr.csrs.mideleg = 1 << 9;
         assert_eq!(csr.read(supervisor::SIP).unwrap(), 1 << 9);
         csr.set_seip_external(false);
         assert_eq!(csr.read(supervisor::SIP).unwrap(), 0);
-        csr.csrs.insert(machine::MIP, 1 << 9);
+        csr.csrs.mip = 1 << 9;
         assert_eq!(csr.read(supervisor::SIP).unwrap(), 1 << 9);
     }
 

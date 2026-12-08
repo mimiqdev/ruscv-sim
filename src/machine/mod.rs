@@ -344,6 +344,11 @@ impl TimeLedger {
         self.completed_turns + self.delay_ticks + self.jump_ticks
     }
 
+    /// Charge a zero-delay native fast batch of `turns` completed turns.
+    fn charge_fast_turns(&mut self, turns: u64) {
+        self.completed_turns += turns;
+    }
+
     /// The committed time this ledger's identity requires.
     pub(crate) fn expected_mtime(&self) -> u64 {
         self.base.wrapping_add(self.charged())
@@ -587,6 +592,139 @@ impl Installed {
         ledger.rebase(committed);
         self.ledger.set(ledger);
     }
+    /// Quick pre-check before acquiring a Hart admission lease for a fast batch.
+    fn fast_batch_configured(&self) -> bool {
+        #[cfg(test)]
+        if self.before_turn.is_some() || self.after_turn_start.is_some() {
+            return false;
+        }
+        self.quantum == 0
+            && self.platform.native_bus().is_some()
+            && self.platform.native_ram().is_some()
+            && self.core.can_run_fast_batch()
+    }
+
+    /// Fast batched execution over native RAM when observation, debug,
+    /// quantum, and hooks are inactive. Returns `executed == 0` when the
+    /// current state is ineligible, falling back to `turn()`.
+    fn run_fast_batch(
+        &mut self,
+        max_steps: u64,
+        tohost_pa: u64,
+    ) -> Result<crate::core::fast::FastBatchOutcome, MachineError> {
+        use crate::core::fast::FastBatchOutcome;
+        const ZERO: FastBatchOutcome = FastBatchOutcome {
+            executed: 0,
+            hit_tohost: false,
+            wrote_ram: false,
+        };
+        #[cfg(test)]
+        if self.before_turn.is_some() || self.after_turn_start.is_some() {
+            return Ok(ZERO);
+        }
+        if max_steps == 0 || self.quantum != 0 {
+            return Ok(ZERO);
+        }
+        let (Some(bus_arc), Some(ram_arc)) =
+            (self.platform.native_bus(), self.platform.native_ram())
+        else {
+            return Ok(ZERO);
+        };
+        if !self.platform.events_empty()? {
+            return Ok(ZERO);
+        }
+
+        let mut bus = bus_arc.lock().map_err(|_| MachineError::Poisoned)?;
+        let mtime = bus.mtime();
+        let lines = bus.machine_interrupt_lines();
+        self.core.state_mut().csr.set_time(mtime);
+        self.core
+            .state_mut()
+            .csr
+            .set_machine_interrupt_lines(lines.msip, lines.mtip, lines.meip);
+        self.core.state_mut().csr.set_seip_external(lines.seip);
+
+        if !self.core.can_run_fast_batch() {
+            return Ok(ZERO);
+        }
+
+        let mut limit = max_steps.min(4096);
+        let state = self.core.state();
+        let mtip_enabled = (state.privilege != crate::core::PrivilegeMode::Machine
+            || (state.csr.mstatus() & crate::csr::mstatus::MIE) != 0)
+            && (state.csr.mie() & (1 << 7)) != 0;
+        if mtip_enabled {
+            if let Some(mtimecmp) = bus.mtimecmp() {
+                if mtime >= mtimecmp {
+                    return Ok(ZERO);
+                }
+                limit = limit.min(mtimecmp - mtime);
+            }
+        }
+        // Keep `mtime + executed` from wrapping past `u64::MAX` inside a batch.
+        if mtime.checked_add(limit).is_none() {
+            limit = u64::MAX - mtime;
+        }
+        if limit == 0 {
+            return Ok(ZERO);
+        }
+
+        let (ram_base, ram_size) = bus.ram_window();
+        let ram_tohost_offset = tohost_pa
+            .checked_sub(ram_base)
+            .filter(|&off| crate::memory::contains_range(0, ram_size, off, 8));
+
+        let ram = ram_arc.lock().map_err(|_| MachineError::Poisoned)?;
+        let core = &mut self.core;
+        let outcome = ram.with_fast_slice(|slice, track_writes, write_gen, record_write| {
+            // If RAM `tohost` already holds an exit command (e.g. from an
+            // external host write or pre-populated image), stop before
+            // executing so single-step observes it immediately. Non-command
+            // values are left untouched by single-step and must not disable
+            // batching indefinitely.
+            if let Some(off) = ram_tohost_offset {
+                let o = off as usize;
+                let existing = u64::from_le_bytes(slice[o..o + 8].try_into().unwrap());
+                if crate::executor::try_extract_exit_code(existing).is_some() {
+                    return (ZERO, false);
+                }
+            }
+            let out = core.run_fast_batch_on_ram(
+                crate::core::fast::FastRamSlice {
+                    bytes: slice,
+                    base: ram_base,
+                    write_gen,
+                    tohost_offset: ram_tohost_offset,
+                    track_writes,
+                },
+                limit,
+                record_write,
+            );
+            (out, out.wrote_ram)
+        });
+        drop(ram);
+
+        if outcome.executed > 0 {
+            bus.advance_mtime_by_wrapping(outcome.executed);
+            let next_mtime = bus.mtime();
+            let next_lines = bus.machine_interrupt_lines();
+            self.core.state_mut().csr.set_time(next_mtime);
+            self.core.state_mut().csr.set_machine_interrupt_lines(
+                next_lines.msip,
+                next_lines.mtip,
+                next_lines.meip,
+            );
+            self.core.state_mut().csr.set_seip_external(next_lines.seip);
+            #[cfg(test)]
+            {
+                let mut ledger = self.ledger.get();
+                ledger.charge_fast_turns(outcome.executed);
+                self.ledger.set(ledger);
+            }
+        }
+        Ok(outcome)
+    }
+
     /// Sole Machine-to-Hart invocation used by shared controls and facades.
     fn turn(
         &mut self,
