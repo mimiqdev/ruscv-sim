@@ -651,9 +651,11 @@ impl Uart16550 {
     /// Applies one register write and reports a transmitted byte (device D4).
     ///
     /// The write has exactly the effect of [`Self::write_reg`].  When it
-    /// reaches the transmit holding register with DLAB clear, the written byte
-    /// is returned so the Platform's one UART publication site can report it as
-    /// a `PlatformEvent::UartTransmit`.  The transmit FIFO's own capacity does
+    /// reaches the transmit holding register with DLAB clear and internal
+    /// loopback (`MCR.LOOP`) disabled, the written byte is returned so the
+    /// Platform's one UART publication site can report it as a
+    /// `PlatformEvent::UartTransmit` (under loopback the byte routes to RBR
+    /// and `None` is returned).  The transmit FIFO's own capacity does
     /// not change that: the byte left the guest either way, and the native
     /// branch and the in-tree device target both publish it.  A write that
     /// lands in the divisor latch returns `None`.

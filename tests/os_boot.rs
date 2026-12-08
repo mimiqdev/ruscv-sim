@@ -1957,7 +1957,6 @@ fn console_wfi_with_debugger_handles_halt_disconnect_and_stdin_eof() {
             Ok(res) => res.unwrap(),
             Err(_) => {
                 drop(tx);
-                let _ = runner.join();
                 panic!("runner hung after debugger disconnect while waiting in console WFI");
             }
         };
@@ -2015,7 +2014,6 @@ fn console_wfi_with_debugger_handles_halt_disconnect_and_stdin_eof() {
             Ok(res) => res.unwrap(),
             Err(_) => {
                 drop(tx);
-                let _ = runner.join();
                 panic!("runner hung after debugger HALTREQ+quit while waiting in console WFI");
             }
         };
