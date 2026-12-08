@@ -54,10 +54,77 @@ def run_unit(source: Path, unit: dict, environment: dict) -> None:
     print(f"{unit['unit']}: original passes, intended defect fails, restored source passes", flush=True)
 
 
+# Changes that can be traced to particular controls, or to none.  Anything else
+# (manifests, this runner, the workflow, shared test helpers, test data, guest
+# sources, tools) may feed any control, so it selects all of them.
+TRACEABLE = re.compile(r"src/.*\.rs|tests/[^/]+\.rs|.*\.md|integration/.*"
+                       r"|scripts/debug/stage6-mutations/(cases\.json|[^/]+\.patch)")
+UNITS_PER_SHARD = 12
+MAX_SHARDS = 10
+
+
+def test_files(case: dict) -> set:
+    """Files that may hold one control's test."""
+    if case["target"][0] == "--test":
+        return {f"tests/{case['target'][1]}.rs"}
+    if case["target"][0] == "--bin":
+        return {"src/main.rs"}
+    modules = case["test"].split("::")[:-1]
+    files = {"src/lib.rs"}
+    for end in range(1, len(modules) + 1):
+        path = "/".join(modules[:end])
+        files |= {f"src/{path}.rs", f"src/{path}/mod.rs",
+                  f"src/{'_'.join(modules[:end])}.rs"}
+        if end > 1:
+            # For example machine::inbound::tests in src/machine/inbound_tests.rs.
+            parent = "".join(f"{part}/" for part in modules[:end - 2])
+            files.add(f"src/{parent}{modules[end - 2]}_{modules[end - 1]}.rs")
+    return files
+
+
+def affected(cases: list, changed: set, previous: list) -> list:
+    """Controls whose source, patch, test file or registration changed.
+
+    This is a heuristic: a change elsewhere can still stop a control from
+    failing.  Pushes to main run every control and catch that after the merge.
+    """
+    if any(not TRACEABLE.fullmatch(path) for path in changed):
+        return cases
+    support = any("test_support" in path for path in changed)
+    prefix = "scripts/debug/stage6-mutations/"
+    return [
+        unit for unit in cases
+        if unit not in previous
+        or unit["source"] in changed
+        or prefix + unit["patch"] in changed
+        or any(test_files(case) & changed for case in unit["tests"])
+        or (support and any(case["target"][0] == "--lib" for case in unit["tests"]))
+    ]
+
+
+def changed_since(cases: list, base: str, commit: str) -> list:
+    git = ["git", "-C", str(ROOT)]
+    changed = set(subprocess.check_output(
+        [*git, "diff", "--name-only", "--no-renames", f"{base}...{commit}"],
+        text=True).splitlines())
+    previous = json.loads(subprocess.check_output(
+        [*git, "show", f"{base}:scripts/debug/stage6-mutations/cases.json"], text=True))
+    return affected(cases, changed, previous)
+
+
+def shard_count(units: int) -> int:
+    return min(MAX_SHARDS, -(-units // UNITS_PER_SHARD))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--unit", action="append")
     parser.add_argument("--source-ref", default="HEAD")
+    parser.add_argument("--changed-since", metavar="BASE",
+                        help="run only the controls affected since BASE")
+    parser.add_argument("--shard", metavar="I/N", help="run part I of N, counting from 1")
+    parser.add_argument("--plan", action="store_true",
+                        help="print the shard numbers needed as JSON and exit")
     args = parser.parse_args()
     cases = json.loads((CASES / "cases.json").read_text())
     units = {case["unit"] for case in cases}
@@ -67,7 +134,21 @@ def main() -> None:
     commit = subprocess.check_output(
         ["git", "-C", str(ROOT), "rev-parse", "--verify", "--end-of-options",
          f"{args.source_ref}^{{commit}}"], text=True).strip()
-    print(f"Mutation source: {commit}", flush=True)
+    if args.unit:
+        cases = [unit for unit in cases if unit["unit"] in args.unit]
+    if args.changed_since:
+        cases = changed_since(cases, args.changed_since, commit)
+    if args.plan:
+        print(json.dumps(list(range(1, shard_count(len(cases)) + 1))))
+        return
+    if args.shard:
+        index, total = (int(part) for part in args.shard.split("/"))
+        if not 1 <= index <= total:
+            parser.error("--shard needs 1 <= I <= N")
+        cases = cases[index - 1::total]
+    print(f"Mutation source: {commit} ({len(cases)} controls)", flush=True)
+    if not cases:
+        return
     with tempfile.TemporaryDirectory(prefix="ruscv-debug-mutations-") as temporary:
         work = Path(temporary)
         source = work / "source"
@@ -82,8 +163,7 @@ def main() -> None:
         for key in ["RUSCV_S6_DMSTATUS_VERSION", "RUSCV_S6_DATACOUNT"]:
             environment.pop(key, None)
         for unit in cases:
-            if args.unit is None or unit["unit"] in args.unit:
-                run_unit(source, unit, environment)
+            run_unit(source, unit, environment)
 
 
 if __name__ == "__main__":

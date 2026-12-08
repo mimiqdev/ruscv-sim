@@ -1,15 +1,16 @@
 # RISC-V ISS Simulator CI
 # ========================
 # Pull requests run the Rust quality job, the debug mutation controls, the
-# OpenOCD debug-attach job and the SystemC transport smoke.
-# The quality job includes the release binary and the project ELF suite, so a
-# green `Quality and tests` check is the repository quality gate.  The mutation
-# controls are one test build per control, which took over an hour next to that
-# job's own steps, so they run as their own job on the same triggers with the
-# same toolchain.  D14 of the Quantum contract makes `Debug mutation controls` a
-# required status check beside `Quality and tests`; the `Protect main` ruleset
-# lists the checks a merge must pass, and its entry for this job is the owner's
-# repository-settings change.  Coverage stays manual.
+# OpenOCD debug-attach job and the SystemC transport smoke.  The quality job
+# includes the release binary and the project ELF suite.
+#
+# Pull-request scope is reduced for speed:
+#   - a pull request that changes only Markdown skips every heavy job;
+#   - mutation controls run only where a control's source, patch, test file or
+#     registration changed; see TRACEABLE in the runner for what runs them all.
+# A push to main that changes code, and a manual run, execute every control, so
+# check main after a merge.  `Debug mutation controls` stays one required check
+# that summarizes the shards.  Coverage stays manual.
 # debug-attach builds the development image from the Dockerfile and runs
 # scripts/debug_attach.sh --require-spike inside it.
 # systemc-smoke builds the same image, whose SystemC layer pins Accellera
@@ -34,14 +35,54 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_BUILD_JOBS: 2
+  CARGO_BUILD_JOBS: 4
   CARGO_TARGET_DIR: target/ci-cargo
   RISCV_REQUIRE_RISCV_TOOLCHAIN: "1"
   RISCV_TEST_OUTDIR: target/ci-riscv-elves
 
 jobs:
+  changes:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      code: ${{ steps.plan.outputs.code }}
+      shards: ${{ steps.plan.outputs.shards }}
+
+    steps:
+      - name: Checkout repository
+        # v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+
+      - name: Test the mutation selection
+        run: python3 -B -m unittest discover -s scripts -p 'test_mutation_selection.py'
+
+      - name: Plan the jobs
+        id: plan
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          code=true
+          scope=()
+          if [ -n "$BASE" ]; then
+            changed=$(git diff --name-only --no-renames "$BASE...HEAD")
+            grep -qv '\.md$' <<<"$changed" || code=false
+            scope=(--changed-since "$BASE")
+          fi
+          shards=$(python3 scripts/verify_stage6_mutations.py --plan "${scope[@]}")
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "shards=$shards" >> "$GITHUB_OUTPUT"
+          echo "code=$code shards=$shards"
+
+  # A skipped job satisfies a required check.  A failed plan leaves `code`
+  # empty, so the heavy jobs then run.
   quality:
     name: Quality and tests
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
@@ -59,11 +100,7 @@ jobs:
 
       # test_add_direct assembles a bare-metal ELF during Rust tests.
       - name: Install RISC-V GNU toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes \
-            gcc-riscv64-unknown-elf \
-            binutils-riscv64-unknown-elf
+        uses: ./.github/actions/riscv-toolchain
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -82,7 +119,11 @@ jobs:
       - name: Run clippy
         run: cargo clippy --all-features --all-targets -- -D warnings
 
+      # Several tests spend their time inside the simulator, so a light
+      # optimization pays for its compile time.  Debug assertions stay on.
       - name: Run tests
+        env:
+          CARGO_PROFILE_DEV_OPT_LEVEL: "1"
         run: cargo test --all-features
 
       - name: Run the C ABI compile-and-link smoke
@@ -125,23 +166,27 @@ jobs:
           RISCV_TEST_SKIP_BUILD: "1"
         run: ./scripts/run_elf_tests.sh
 
-  # Every registered negative control runs one `cargo test --all-features` build
-  # against a mutated copy of the committed source, so this job is CPU-bound and
-  # long.  It sits beside the quality job rather than inside it because that
-  # job's 90-minute budget was being spent here.  D14 makes this job a required
-  # status check beside `Quality and tests`; the `Protect main` ruleset lists it
-  # through the owner's repository-settings change, so this workflow claims
-  # exactly what D14 and that ruleset give it.  The runner assembles bare-metal
-  # ELFs, so it needs the same RISC-V toolchain the Rust tests do.
-  mutation-controls:
-    name: Debug mutation controls
+  # Every negative control runs `cargo test --all-features` builds against a
+  # mutated copy of the committed source, so the work is split across shards.
+  # The runner assembles bare-metal ELFs, so it needs the same RISC-V toolchain
+  # the Rust tests do.
+  mutation-shards:
+    name: Mutation shard
+    needs: changes
+    if: ${{ needs.changes.outputs.shards != '[]' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.changes.outputs.shards) }}
 
     steps:
       - name: Checkout repository
         # v4.2.2
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
 
       - name: Setup Rust
         # stable
@@ -151,11 +196,7 @@ jobs:
 
       # test_add_direct assembles a bare-metal ELF during Rust tests.
       - name: Install RISC-V GNU toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes \
-            gcc-riscv64-unknown-elf \
-            binutils-riscv64-unknown-elf
+        uses: ./.github/actions/riscv-toolchain
 
       # The runner copies the committed tree to a temporary directory and runs
       # `cargo test --offline` there, so this job owes the registry its own
@@ -163,8 +204,41 @@ jobs:
       - name: Fetch dependencies
         run: cargo fetch --locked
 
+      # Each control rebuilds one changed file, so incremental builds without
+      # debug information matter here.
       - name: Run debug mutation controls
-        run: python3 scripts/verify_stage6_mutations.py --source-ref HEAD
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ needs.changes.outputs.shards }}
+          CARGO_INCREMENTAL: "1"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          total=$(jq length <<<"$SHARDS")
+          python3 scripts/verify_stage6_mutations.py --source-ref HEAD \
+            ${BASE:+--changed-since "$BASE"} --shard "$SHARD/$total"
+
+  mutation-controls:
+    name: Debug mutation controls
+    needs: [changes, mutation-shards]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Require every planned shard to pass
+        env:
+          PLAN: ${{ needs.changes.result }}
+          SHARDS: ${{ needs.changes.outputs.shards }}
+          RESULT: ${{ needs.mutation-shards.result }}
+        run: |
+          test "$PLAN" = success
+          if [ "$SHARDS" = "[]" ]; then
+            test "$RESULT" = skipped
+          else
+            test "$RESULT" = success
+          fi
 
   # Stage 6 U5. Build ruscv-sim-dev:ci from this checkout's Dockerfile, using
   # the same inputs as the development-container workflow, and run the attach
@@ -177,6 +251,8 @@ jobs:
   # Dockerfile so the comparison uses the U5 pin. Pull requests do not publish.
   debug-attach:
     name: Debug attach
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
@@ -238,6 +314,8 @@ jobs:
   # layers for the unchanged part of the image.
   systemc-smoke:
     name: SystemC transport smoke
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -311,11 +389,7 @@ jobs:
 
       # test_add_direct assembles a bare-metal ELF during Rust tests.
       - name: Install RISC-V GNU toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes \
-            gcc-riscv64-unknown-elf \
-            binutils-riscv64-unknown-elf
+        uses: ./.github/actions/riscv-toolchain
 
       - name: Install cargo-llvm-cov
         run: cargo install cargo-llvm-cov --locked

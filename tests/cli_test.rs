@@ -71,6 +71,8 @@ fn test_cli_run_verbose_flag() {
         .arg("run")
         .arg(&elf_file)
         .arg("--verbose")
+        .arg("--max-cycles")
+        .arg("100")
         .output();
 }
 
@@ -107,6 +109,8 @@ fn test_cli_run_with_tohost() {
         .arg(&elf_file)
         .arg("--tohost")
         .arg("0x40008000")
+        .arg("--max-cycles")
+        .arg("100")
         .output();
 }
 
@@ -126,6 +130,8 @@ fn test_cli_run_with_log_commits() {
         .arg(&elf_file)
         .arg("--log-commits")
         .arg(&log_file)
+        .arg("--max-cycles")
+        .arg("100")
         .output();
 }
 
@@ -195,6 +201,8 @@ fn test_cli_run_hex_tohost() {
         .arg(&elf_file)
         .arg("--tohost")
         .arg("0xffffffff40008000")
+        .arg("--max-cycles")
+        .arg("100")
         .output();
 }
 
@@ -213,6 +221,8 @@ fn test_cli_run_decimal_tohost() {
         .arg(&elf_file)
         .arg("--tohost")
         .arg("1076917864448")
+        .arg("--max-cycles")
+        .arg("100")
         .output();
 }
 
@@ -229,6 +239,8 @@ fn test_cli_run_processes_command() {
     let output = cargo_bin_cmd!("ruscv-sim")
         .arg("run")
         .arg(&elf_file)
+        .arg("--max-cycles")
+        .arg("100")
         .output()
         .unwrap();
 
