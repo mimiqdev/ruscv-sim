@@ -158,6 +158,23 @@ pub struct BootRegs {
     pub a1: u64,
 }
 
+/// Backing storage for an optional VirtIO-MMIO block device (`virtio-blk`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VirtioBlkBackend {
+    /// In-memory disk image bytes (restored to initial contents on `fresh_reset`).
+    Memory(Vec<u8>),
+    /// Persistent host disk image file path (flushed on `VIRTIO_BLK_T_FLUSH`).
+    File(std::path::PathBuf),
+}
+
+/// Configuration for the optional native Platform VirtIO-MMIO block device
+/// mapped at `0x1000_1000` (PLIC source `8`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtioBlkConfig {
+    pub backend: VirtioBlkBackend,
+    pub read_only: bool,
+}
+
 /// Static topology is restricted to the existing native bus or flat RAM.
 /// Callbacks are synchronous host connections, not asynchronous transports.
 #[derive(Clone)]
@@ -223,6 +240,8 @@ pub struct MachineConfig {
     pub boot_blobs: Vec<BootBlob>,
     /// Optional RISC-V boot handoff registers (`a0`, `a1`) applied on install/reset.
     pub boot_regs: Option<BootRegs>,
+    /// Optional VirtIO-MMIO block device attached at `0x1000_1000` (PLIC source `8`).
+    pub virtio_blk: Option<VirtioBlkConfig>,
 }
 impl MachineConfig {
     pub fn new(platform: PlatformKind) -> Self {
@@ -243,6 +262,7 @@ impl MachineConfig {
             ram_size_override: None,
             boot_blobs: Vec::new(),
             boot_regs: None,
+            virtio_blk: None,
         }
     }
 }

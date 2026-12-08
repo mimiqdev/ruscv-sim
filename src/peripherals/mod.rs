@@ -29,11 +29,16 @@
 pub mod clint;
 pub mod plic;
 pub mod uart16550;
+pub mod virtio_blk;
 
 // 公开导出
 pub use clint::{Clint, CLINT_SIZE};
 pub use plic::{Plic, MAX_INTERRUPT_SOURCES, MAX_PRIORITY, PLIC_SIZE};
 pub use uart16550::{Uart16550, FIFO_DEPTH, UART_SIZE};
+pub use virtio_blk::{
+    VirtioDma, VirtioMmioBlk, QUEUE_NUM_MAX as VIRTIO_QUEUE_NUM_MAX,
+    SECTOR_SIZE as VIRTIO_SECTOR_SIZE, VIRTIO_MMIO_SIZE,
+};
 
 /// 外设错误类型
 #[derive(Debug, Clone, PartialEq, Eq)]

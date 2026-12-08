@@ -813,3 +813,13 @@ The OS Boot (OpenSBI & Linux Shell) contract's D1–D4 scope was approved by the
 4. **UART 16550A console readiness:** The in-tree native Platform UART retains `FIFO_EN` (`0xC0`) in `IIR` whenever FIFO mode is enabled (including `NO_INT`), implements NS16550A `THRE` interrupt latching/clearing on `IIR` read and `MCR.LOOP` -> `MSR` loopback, and keeps `LSR.THRE | LSR.TEMT` ready across arbitrarily long host-published output streams while preserving `UartInspection::tx_fifo` semantics for existing lifecycle tests.
 
 `virtio-mmio`, host-served CLINT/PLIC targets, device host-time suspension, multi-Hart, and C ABI struct changes remain excluded.
+
+## 2026-12-08 amendment: VirtIO-MMIO block device (`virtio-blk`)
+
+The VirtIO-MMIO Block Device (`virtio-blk`) contract's D1–D4 scope was approved by the owner on 2026-12-08. It narrows the OS Boot amendment's exclusion of `virtio-mmio` for block storage while preserving Platform, Machine, and Runner ownership boundaries:
+
+1. **Optional VirtIO-MMIO v2 slot (`0x1000_1000`, size `0x1000`):** When `MachineConfig::virtio_blk` is configured (CLI `--disk <PATH>` with optional `--disk-ro`), the native `SystemBus` maps an in-tree VirtIO 1.2 modern (`version = 2`) block device (`DeviceID = 2`) at `SYSTEM_BUS_VIRTIO_BLK_BASE = 0x1000_1000` and wires its level-sensitive interrupt line to PLIC source `SYSTEM_BUS_PLIC_VIRTIO_BLK_SOURCE = 8` (OR'd with host external-IRQ assertion on source `8` without disturbing source `1` or UART source `10`). When `MachineConfig::virtio_blk` is `None`, `0x1000_1000..0x1000_2000` remains unmapped.
+2. **Coherent Platform-owned DMA:** Split-virtqueue DMA executes synchronously on `QueueNotify` through the Platform's selected guest-RAM `RamSlot` (`host_read` / `host_write`) without bypassing Platform bounds checks, Native/TLM routing, LR/SC committed-write bookkeeping, or Hart software-TLB/block-cache generation invalidation. No guest Hart instruction fetch or trap semantics move into the device.
+3. **Backing storage and reset isolation:** Image configuration (non-empty, 512-byte sector multiple, readable/writable open) is validated in `Platform::build` before RAM allocation or target resets so a rejected install cannot disturb a live generation. `VirtioBlkBackend::Memory` resets to its initial image bytes on `fresh_reset`; `VirtioBlkBackend::File` resets MMIO/virtqueue state while persisting guest writes to the configured host file across runs and flushing on `VIRTIO_BLK_T_FLUSH`.
+
+Additional VirtIO devices (`virtio-net`, `virtio-rng`, `virtio-console`), VirtIO-PCI, host-served CLINT/PLIC targets, device host-time suspension, multi-Hart, and C ABI struct changes remain excluded.

@@ -10145,3 +10145,323 @@ fn fast_batch_yields_immediately_for_host_external_irq_and_observes_fromhost() {
     drop(b3);
     assert_eq!(owned.state().regs[11], 0x42);
 }
+
+#[test]
+fn virtio_blk_dma_pte_update_hits_then_invalidates_sv39_software_tlb() {
+    use crate::peripherals::virtio_blk::{desc_flags, reg_offset, status_bits, SECTOR_SIZE};
+    use crate::SYSTEM_BUS_VIRTIO_BLK_BASE;
+
+    const BASE: u64 = 0x8000_0000;
+    const RAM_SIZE: usize = 0x20000;
+    const DESC: u64 = BASE + 0x2000;
+    const AVAIL: u64 = BASE + 0x3000;
+    const USED: u64 = BASE + 0x4000;
+    const HDR: u64 = BASE + 0x5000;
+    const ST: u64 = BASE + 0x6000;
+
+    const L2_PA: u64 = BASE + 0x10000;
+    const L1_PA: u64 = BASE + 0x11000;
+    const L0_PA: u64 = BASE + 0x12000;
+    const PAGE_A_PA: u64 = BASE + 0x13000;
+    const PAGE_B_PA: u64 = BASE + 0x14000;
+    const ALIAS_VA: u64 = BASE + 0x20000;
+    const VAL_A: u64 = 0x1111_2222_3333_4444;
+    const VAL_B: u64 = 0xAAAA_BBBB_CCCC_DDDD;
+
+    const PTE_V: u64 = 1 << 0;
+    const PTE_RWAD: u64 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 6) | (1 << 7);
+    const PTE_RWXAD: u64 = PTE_RWAD | (1 << 3);
+    let make_pte = |pa: u64, flags: u64| -> u64 { ((pa >> 12) << 10) | flags };
+
+    let lui = |rd: u32, imm20: u32| -> u32 { ((imm20 & 0xf_ffff) << 12) | (rd << 7) | 0x37 };
+    let addi = |rd: u32, rs1: u32, imm: i32| -> u32 {
+        (((imm as u32) & 0xfff) << 20) | (rs1 << 15) | (rd << 7) | 0x13
+    };
+    let slli = |rd: u32, rs1: u32, shamt: u32| -> u32 {
+        ((shamt & 0x3f) << 20) | (rs1 << 15) | (0b001 << 12) | (rd << 7) | 0x13
+    };
+    let srli = |rd: u32, rs1: u32, shamt: u32| -> u32 {
+        ((shamt & 0x3f) << 20) | (rs1 << 15) | (0b101 << 12) | (rd << 7) | 0x13
+    };
+    let or_r = |rd: u32, rs1: u32, rs2: u32| -> u32 {
+        (rs2 << 20) | (rs1 << 15) | (0b110 << 12) | (rd << 7) | 0x33
+    };
+    let ld = |rd: u32, rs1: u32, imm: i32| -> u32 {
+        (((imm as u32) & 0xfff) << 20) | (rs1 << 15) | (0b011 << 12) | (rd << 7) | 0x03
+    };
+    let lhu = |rd: u32, rs1: u32, imm: i32| -> u32 {
+        (((imm as u32) & 0xfff) << 20) | (rs1 << 15) | (0b101 << 12) | (rd << 7) | 0x03
+    };
+    let sh = |rs2: u32, rs1: u32, imm: i32| -> u32 {
+        let u = (imm as u32) & 0xfff;
+        ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (0b001 << 12) | ((u & 0x1f) << 7) | 0x23
+    };
+    let sw = |rs2: u32, rs1: u32, imm: i32| -> u32 {
+        let u = (imm as u32) & 0xfff;
+        ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (0b010 << 12) | ((u & 0x1f) << 7) | 0x23
+    };
+    let sd = |rs2: u32, rs1: u32, imm: i32| -> u32 {
+        let u = (imm as u32) & 0xfff;
+        ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (0b011 << 12) | ((u & 0x1f) << 7) | 0x23
+    };
+    let beq = |rs1: u32, rs2: u32, imm: i32| -> u32 {
+        let u = imm as u32;
+        (((u >> 12) & 1) << 31)
+            | (((u >> 5) & 0x3f) << 25)
+            | (rs2 << 20)
+            | (rs1 << 15)
+            | (((u >> 1) & 0xf) << 8)
+            | (((u >> 11) & 1) << 7)
+            | 0x63
+    };
+    let csrrw = |rd: u32, csr: u32, rs1: u32| -> u32 {
+        (csr << 20) | (rs1 << 15) | (0b001 << 12) | (rd << 7) | 0x73
+    };
+    let load_u32 = |out: &mut Vec<u32>, rd: u32, value: u64| {
+        let val = value as u32;
+        let upper = val.wrapping_add(0x800) >> 12;
+        let lower = ((val & 0xfff) as i32) << 20 >> 20;
+        out.push(lui(rd, upper & 0xf_ffff));
+        if lower != 0 {
+            out.push(addi(rd, rd, lower));
+        }
+        if val >= 0x8000_0000 {
+            out.push(slli(rd, rd, 32));
+            out.push(srli(rd, rd, 32));
+        }
+    };
+    let load_u64 = |out: &mut Vec<u32>, rd: u32, tmp: u32, value: u64| {
+        load_u32(out, rd, value >> 32);
+        out.push(slli(rd, rd, 32));
+        load_u32(out, tmp, value & 0xFFFF_FFFF);
+        out.push(or_r(rd, rd, tmp));
+    };
+
+    // Disk sector 0 holds the updated L0[0..64] with L0[32] (ALIAS_VA) -> PAGE_B.
+    let mut disk = vec![0u8; SECTOR_SIZE];
+    for idx in 0..32u64 {
+        let pte = make_pte(BASE + idx * 0x1000, PTE_RWXAD);
+        let off = (idx as usize) * 8;
+        disk[off..off + 8].copy_from_slice(&pte.to_le_bytes());
+    }
+    let pte_b = make_pte(PAGE_B_PA, PTE_RWAD);
+    disk[32 * 8..33 * 8].copy_from_slice(&pte_b.to_le_bytes());
+
+    let mut code = Vec::new();
+    // Switch from M-mode into S-mode with Sv39 enabled.
+    load_u64(&mut code, 5, 6, (8u64 << 60) | (L2_PA >> 12));
+    code.push(csrrw(0, 0x180, 5)); // satp
+    code.push(0x1200_0073); // sfence.vma
+    load_u32(&mut code, 5, 0x800); // mstatus.MPP = S
+    code.push(csrrw(0, 0x300, 5));
+    let mepc_patch = code.len();
+    code.extend_from_slice(&[0; 4]);
+    code.push(csrrw(0, 0x341, 5)); // mepc
+    code.push(0x3020_0073); // mret
+
+    let s_entry = BASE + (code.len() as u64) * 4;
+    let mut patch = Vec::new();
+    load_u32(&mut patch, 5, s_entry);
+    for (i, &insn) in patch.iter().enumerate() {
+        code[mepc_patch + i] = insn;
+    }
+    for i in patch.len()..4 {
+        code[mepc_patch + i] = addi(0, 0, 0);
+    }
+
+    // S-mode: initialize VirtIO-blk and prepare the IN descriptor targeting L0_PA BEFORE
+    // warming ALIAS_VA so the alias-specific TLB hit happens immediately before QueueNotify.
+    load_u32(&mut code, 10, SYSTEM_BUS_VIRTIO_BLK_BASE);
+    code.push(sw(0, 10, reg_offset::STATUS as i32));
+    code.push(addi(11, 0, status_bits::ACKNOWLEDGE as i32));
+    code.push(sw(11, 10, reg_offset::STATUS as i32));
+    code.push(addi(
+        11,
+        0,
+        (status_bits::ACKNOWLEDGE | status_bits::DRIVER) as i32,
+    ));
+    code.push(sw(11, 10, reg_offset::STATUS as i32));
+    code.push(addi(11, 0, 1));
+    code.push(sw(11, 10, reg_offset::DRIVER_FEATURES_SEL as i32));
+    code.push(sw(11, 10, reg_offset::DRIVER_FEATURES as i32));
+    code.push(addi(
+        11,
+        0,
+        (status_bits::ACKNOWLEDGE | status_bits::DRIVER | status_bits::FEATURES_OK) as i32,
+    ));
+    code.push(sw(11, 10, reg_offset::STATUS as i32));
+    code.push(sw(0, 10, reg_offset::QUEUE_SEL as i32));
+    code.push(addi(11, 0, 16));
+    code.push(sw(11, 10, reg_offset::QUEUE_NUM as i32));
+    load_u32(&mut code, 11, DESC);
+    code.push(sw(11, 10, reg_offset::QUEUE_DESC_LOW as i32));
+    code.push(sw(0, 10, reg_offset::QUEUE_DESC_HIGH as i32));
+    load_u32(&mut code, 11, AVAIL);
+    code.push(sw(11, 10, reg_offset::QUEUE_DRIVER_LOW as i32));
+    code.push(sw(0, 10, reg_offset::QUEUE_DRIVER_HIGH as i32));
+    load_u32(&mut code, 11, USED);
+    code.push(sw(11, 10, reg_offset::QUEUE_DEVICE_LOW as i32));
+    code.push(sw(0, 10, reg_offset::QUEUE_DEVICE_HIGH as i32));
+    code.push(addi(11, 0, 1));
+    code.push(sw(11, 10, reg_offset::QUEUE_READY as i32));
+    code.push(addi(
+        11,
+        0,
+        (status_bits::ACKNOWLEDGE
+            | status_bits::DRIVER
+            | status_bits::FEATURES_OK
+            | status_bits::DRIVER_OK) as i32,
+    ));
+    code.push(sw(11, 10, reg_offset::STATUS as i32));
+
+    // Request header & descriptors (IN sector 0 -> L0_PA)
+    load_u32(&mut code, 5, HDR);
+    code.push(sw(0, 5, 0));
+    code.push(sw(0, 5, 4));
+    code.push(sd(0, 5, 8));
+    // desc 0: header
+    load_u32(&mut code, 5, DESC);
+    load_u32(&mut code, 6, HDR);
+    code.push(sd(6, 5, 0));
+    code.push(addi(6, 0, 16));
+    code.push(sw(6, 5, 8));
+    code.push(addi(6, 0, i32::from(desc_flags::NEXT)));
+    code.push(sh(6, 5, 12));
+    code.push(addi(6, 0, 1));
+    code.push(sh(6, 5, 14));
+    // desc 1: L0_PA (512 bytes)
+    load_u32(&mut code, 6, L0_PA);
+    code.push(sd(6, 5, 16));
+    code.push(addi(6, 0, SECTOR_SIZE as i32));
+    code.push(sw(6, 5, 24));
+    code.push(addi(6, 0, i32::from(desc_flags::WRITE | desc_flags::NEXT)));
+    code.push(sh(6, 5, 28));
+    code.push(addi(6, 0, 2));
+    code.push(sh(6, 5, 30));
+    // desc 2: status byte
+    load_u32(&mut code, 6, ST);
+    code.push(sd(6, 5, 32));
+    code.push(addi(6, 0, 1));
+    code.push(sw(6, 5, 40));
+    code.push(addi(6, 0, i32::from(desc_flags::WRITE)));
+    code.push(sh(6, 5, 44));
+    code.push(sh(0, 5, 46));
+    // avail ring
+    load_u32(&mut code, 5, AVAIL);
+    code.push(sh(0, 5, 4));
+    code.push(addi(6, 0, 1));
+    code.push(sh(6, 5, 2));
+
+    // Warm ALIAS_VA in the Sv39 software TLB -> x21 = VAL_A
+    load_u32(&mut code, 15, ALIAS_VA);
+    code.push(ld(21, 15, 0));
+    // Second load of ALIAS_VA immediately before QueueNotify -> MUST be a warm TLB hit!
+    let second_alias_load_pc = BASE + (code.len() as u64) * 4;
+    code.push(ld(23, 15, 0));
+    // Trigger QueueNotify -> DMA overwrites L0[32] with PTE -> PAGE_B!
+    code.push(sw(0, 10, reg_offset::QUEUE_NOTIFY as i32));
+    load_u32(&mut code, 5, USED);
+    code.push(lhu(6, 5, 2));
+    code.push(beq(6, 0, -4));
+    // Re-read ALIAS_VA WITHOUT sfence.vma -> MUST observe VAL_B!
+    code.push(ld(22, 15, 0));
+    let done_pc = BASE + (code.len() as u64) * 4;
+    code.push(addi(0, 0, 0));
+
+    let raw_bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let image = Arc::new(LoadImage::from_raw_binary(BASE, BASE, &raw_bytes).unwrap());
+
+    let mut cfg = MachineConfig::new(PlatformKind::Native);
+    cfg.ram_size_override = Some(RAM_SIZE);
+    cfg.virtio_blk = Some(VirtioBlkConfig {
+        backend: VirtioBlkBackend::Memory(disk),
+        read_only: false,
+    });
+    let mut owned = OwnedMachine::new(cfg, image).unwrap();
+    assert!(
+        owned.test_software_tlb_enabled(),
+        "Native OwnedMachine must have software TLB enabled"
+    );
+
+    // Populate initial Sv39 page tables and PAGE_A / PAGE_B data in guest RAM.
+    {
+        let mut r = owned.memory().lock().unwrap();
+        r.write_dword(L2_PA - BASE, make_pte(0, PTE_RWAD)).unwrap();
+        r.write_dword((L2_PA - BASE) + 2 * 8, make_pte(L1_PA, PTE_V))
+            .unwrap();
+        r.write_dword(L1_PA - BASE, make_pte(L0_PA, PTE_V)).unwrap();
+        for idx in 0..32u64 {
+            r.write_dword(
+                (L0_PA - BASE) + idx * 8,
+                make_pte(BASE + idx * 0x1000, PTE_RWXAD),
+            )
+            .unwrap();
+        }
+        r.write_dword((L0_PA - BASE) + 32 * 8, make_pte(PAGE_A_PA, PTE_RWAD))
+            .unwrap();
+        r.write_dword(PAGE_A_PA - BASE, VAL_A).unwrap();
+        r.write_dword(PAGE_B_PA - BASE, VAL_B).unwrap();
+    }
+
+    // Step until right BEFORE the second ALIAS_VA load (after request setup & warm load).
+    for _ in 0..2_000 {
+        if owned.state().pc == second_alias_load_pc {
+            break;
+        }
+        let turn = owned.step(false).unwrap();
+        assert!(matches!(
+            turn.hart.outcome,
+            StepOutcome::InstructionRetired(_)
+        ));
+    }
+    assert_eq!(owned.state().pc, second_alias_load_pc);
+    assert_eq!(owned.state().regs[21], VAL_A);
+
+    // Single-step `ld x23, 0(ALIAS_VA)`: prove an alias-specific warm software-TLB hit
+    // (zero misses, >= 2 hits covering fetch + alias data load, zero invalidations).
+    let stats_before_hit = owned.test_software_tlb_stats().unwrap();
+    let hit_turn = owned.step(false).unwrap();
+    assert!(matches!(
+        hit_turn.hart.outcome,
+        StepOutcome::InstructionRetired(_)
+    ));
+    drop(hit_turn);
+    let stats_after_hit = owned.test_software_tlb_stats().unwrap();
+    assert_eq!(owned.state().regs[23], VAL_A);
+    assert_eq!(
+        stats_after_hit.misses, stats_before_hit.misses,
+        "second ALIAS_VA load right before QueueNotify must not miss in Sv39 software TLB"
+    );
+    assert!(
+        stats_after_hit.hits >= stats_before_hit.hits + 2,
+        "second ALIAS_VA load must hit software TLB for both fetch and alias data translation"
+    );
+    assert_eq!(
+        stats_after_hit.invalidations, stats_before_hit.invalidations,
+        "alias load must not invalidate software TLB"
+    );
+
+    // Step through QueueNotify (DMA writes L0[32]) + post-DMA load WITHOUT sfence.vma.
+    let inv_before_dma = stats_after_hit.invalidations;
+    for _ in 0..2_000 {
+        if owned.state().pc == done_pc {
+            break;
+        }
+        let turn = owned.step(false).unwrap();
+        assert!(matches!(
+            turn.hart.outcome,
+            StepOutcome::InstructionRetired(_)
+        ));
+    }
+    assert_eq!(owned.state().pc, done_pc);
+    let stats_after_dma = owned.test_software_tlb_stats().unwrap();
+    assert!(
+        stats_after_dma.invalidations > inv_before_dma,
+        "VirtIO DMA PTE write must invalidate the warmed Sv39 software TLB"
+    );
+    assert_eq!(
+        owned.state().regs[22],
+        VAL_B,
+        "post-DMA load without sfence.vma must observe remapped PAGE_B"
+    );
+}

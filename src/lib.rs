@@ -53,13 +53,14 @@ pub use executor::{
     SysconAction, SYSCON_FINISHER_FAIL, SYSCON_FINISHER_PASS, SYSCON_FINISHER_RESET,
     SYSTEM_BUS_CLINT_BASE, SYSTEM_BUS_CLINT_SIZE, SYSTEM_BUS_HTIF_BASE, SYSTEM_BUS_HTIF_SIZE,
     SYSTEM_BUS_PLIC_BASE, SYSTEM_BUS_PLIC_GATEWAY, SYSTEM_BUS_PLIC_NUM_SOURCES,
-    SYSTEM_BUS_PLIC_SIZE, SYSTEM_BUS_PLIC_UART_SOURCE, SYSTEM_BUS_SYSCON_BASE,
-    SYSTEM_BUS_SYSCON_SIZE, SYSTEM_BUS_UART_BASE, SYSTEM_BUS_UART_WINDOW,
+    SYSTEM_BUS_PLIC_SIZE, SYSTEM_BUS_PLIC_UART_SOURCE, SYSTEM_BUS_PLIC_VIRTIO_BLK_SOURCE,
+    SYSTEM_BUS_SYSCON_BASE, SYSTEM_BUS_SYSCON_SIZE, SYSTEM_BUS_UART_BASE, SYSTEM_BUS_UART_WINDOW,
+    SYSTEM_BUS_VIRTIO_BLK_BASE, SYSTEM_BUS_VIRTIO_BLK_SIZE,
 };
 pub use fpu::{Fcsr, Fpr, FpuRegisterFile};
 pub use hart_amods::{AmoArithmeticError, AmoOperation};
 pub use jtag::{BitbangReply, DmiBus, DmiFault, JtagDtm, RemoteBitbangConfig, TapState};
-pub use machine::{BootBlob, BootRegs, DebugPort, IsaProfile};
+pub use machine::{BootBlob, BootRegs, DebugPort, IsaProfile, VirtioBlkBackend, VirtioBlkConfig};
 pub use memory::{MemoryError, MemoryInterface, SimpleMemory};
 pub use mmu::{
     AccessType, Mmu, MmuConfig, MmuError, Satp, Tlb, TlbEntry, TlbStats, TranslationMode,

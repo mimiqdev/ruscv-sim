@@ -780,6 +780,7 @@ dependencies = [
  "clap",
  "criterion",
  "env_logger",
+ "libc",
  "log",
  "num_enum",
  "once_cell",
