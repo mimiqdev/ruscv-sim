@@ -7,6 +7,12 @@ set -e  # Exit on error
 PROJECT_ROOT="$(git rev-parse --show-toplevel)"
 cd "$PROJECT_ROOT"
 
+# Work happens on a branch; main only moves through reviewed merges.
+if [ "$(git symbolic-ref --short -q HEAD)" = "main" ]; then
+    echo "pre-commit: refusing to commit on main; create a branch first." >&2
+    exit 1
+fi
+
 # 添加 cargo 到 PATH
 export PATH="$HOME/.cargo/bin:$PATH"
 

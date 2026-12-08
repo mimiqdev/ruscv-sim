@@ -23,7 +23,7 @@ physical addresses to RAM, ROM, MMIO, or an external model. That boundary must a
 serve instruction fetches and page-table walks; otherwise the ISS and Virtual Platform
 can acquire different memory and fault behavior.
 
-The [current implementation inventory](../current-state.md) shows why a semantic boundary is needed:
+The current implementation inventory shows why a semantic boundary is needed:
 
 - `MemoryInterface` combines typed storage operations with RISC-V sign- and
   zero-extension helpers.
@@ -387,7 +387,7 @@ When an implementation is introduced, verification should establish:
   below the port.
 
 The existing MMU, A/D, AMO/LR/SC, native-bus, and TLM tests cited by
-[`current-state.md`](../current-state.md) are component-level evidence to preserve
+`current-state.md` are component-level evidence to preserve
 when implementation begins. Acceptance of this semantic contract does not certify
 those components' integration; no implementation, public API, or simulator
 behavior is part of this documentation change.

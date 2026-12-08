@@ -29,11 +29,11 @@
 
 The product must provide a standalone instruction set simulator (ISS) now and a
 composable Virtual Platform (VP) later without implementing RISC-V architectural
-semantics twice. The [target architecture](../README.md) and
-[architecture principles](../principles.md) establish one Hart, Hart-owned
+semantics twice. The target architecture and
+architecture principles establish one Hart, Hart-owned
 architectural semantics, Platform-owned physical routing, Machine-owned
 composition, and Runner-owned application orchestration. The
-[current implementation inventory](../current-state.md) records that the public
+current implementation inventory records that the public
 path does not yet have those boundaries.
 
 Today, [`src/executor.rs`](../../../src/executor.rs) concentrates ELF loading,
@@ -42,7 +42,7 @@ signature extraction, tohost polling, and `ExecutionResult` construction in
 `load_and_run`; its `SystemBus` is a concrete RAM/UART/HTIF switch. The CLI in
 [`src/main.rs`](../../../src/main.rs) calls `load_and_run_file`, while
 `RiscVSimulator` exposes a second flat-memory loop with different address/device
-behavior. See the [current implementation inventory](../current-state.md) for
+behavior. See the current implementation inventory for
 wiring and test status; these are evidence for this decision, not target
 execution engines.
 
@@ -356,7 +356,7 @@ The ELF/image loader and the Machine/Platform have separate responsibilities.
 The loader produces a `LoadImage` metadata description containing segments,
 zero-fill, entry, and signature/tohost metadata. Runner orchestrates image
 loading; Machine coordinates installation; Platform performs physical writes and
-routing. [Architecture principles](../principles.md#address-ownership) state the
+routing. Architecture principles state the
 same accepted metadata/installation split. Host-side placement is not a Hart
 instruction or execution-time virtual-to-physical translation.
 
@@ -553,7 +553,7 @@ deprecation, or replacement are not selected here.
 These are the observable invariants required by this ADR for later
 implementation; they do not freeze target internals, address maps, buses, Rust
 APIs, or transport.
-This ADR changes no behavior; see the [current implementation inventory](../current-state.md)
+This ADR changes no behavior; see the current implementation inventory
 for current wiring and test status.
 
 #### CLI and ELF
@@ -592,8 +592,8 @@ constructors, and migration remain outside this ADR.
 
 ### 10. Current source and test pointer
 
-For as-is wiring and the full source/test inventory, see the [current
-implementation inventory](../current-state.md). The ownership split is evidenced
+For as-is wiring and the full source/test inventory, see the current
+implementation inventory. The ownership split is evidenced
 by [`src/executor.rs`](../../../src/executor.rs), [`src/main.rs`](../../../src/main.rs),
 [`src/elf.rs`](../../../src/elf.rs), and [`src/core/mod.rs`](../../../src/core/mod.rs);
 focused tests cited there remain regression evidence, not proof of end-to-end VP

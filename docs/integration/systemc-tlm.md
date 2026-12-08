@@ -1,34 +1,34 @@
 # SystemC/TLM Boundary
 
-**Status:** Implemented for the selected blocking-transport mapping, direct
+**Status:** Current — implemented for the selected blocking-transport mapping, direct
 memory, the quantum selection, the non-blocking AT path, its retirement rules,
 the fault-option controls (U3/U4), the blocking device targets of the UART and
 HTIF windows (device D2–D9), the host-served HTIF window (htif D1–D10) and the
 charged device delay annotation of those two host-served windows (delay D8).
-The U4 exits of the [archived host HTIF contract](../archive/milestones/host-htif-service.md)
+The U4 exits of the archived host HTIF contract
 and of the [current contract](../dev-plan.md) added documentation and
 acceptance mapping, not simulator behavior.
 
 **Authority:** Normative for the selected blocking-transport mapping, FFI
 ownership and threads, error mapping, the time unit, re-entrancy and stop
 behavior, and the build and version pins (D12 of the
-[archived blocking-transport contract](../archive/milestones/blocking-tlm-systemc-transport.md),
+archived blocking-transport contract,
 to which this page's `dev-plan` D numbers refer), and for direct memory: grant,
 permission, latency, invalidation, lifetime, version-clock persistence across
 reset and the FFI rules (direct-memory D3–D10, D12 and D13 of the
-[archived direct-memory contract](../archive/milestones/tlm-direct-memory-interface.md);
+archived direct-memory contract;
 this page's `direct-memory D<n>` citations name that contract). Quantum D14 makes
 this page normative for the local offset, the grant return, the sync and the
 bound rules on this host, and this page's `quantum D<n>` citations name the
-[archived quantum contract](../archive/milestones/quantum-temporal-decoupling.md).
-The [archived non-blocking contract](../archive/milestones/non-blocking-tlm-transport.md)'s D7–D10 make this page normative for
+archived quantum contract.
+The archived non-blocking contract's D7–D10 make this page normative for
 suspension, the non-blocking base-protocol mapping, the commit rule, retirement
 and the AT target mode; this page's `nb D<n>` citations name that contract. The
-[archived devices contract](../archive/milestones/tlm-modeled-devices.md)'s
+archived devices contract's
 D5–D9 make this page normative for the device-target
 mapping, the event rule, host views, reset and the attach entry; this page's
 `device D<n>` citations name that contract. The
-[archived host HTIF contract](../archive/milestones/host-htif-service.md)'s D8
+archived host HTIF contract's D8
 and D9 make this page normative for the host HTIF mapping, its event and
 run-stop rules and its fault options; this page's `htif D<n>` citations name
 that contract. The [current contract](../dev-plan.md)'s
@@ -49,7 +49,7 @@ rules, its error and time mapping, its stop behavior, and its build pins. It
 records the SystemC halves of the direct-memory contract's grant,
 permission, latency, invalidation, lifetime and version-clock obligations and
 its FFI rules, normative where they are not already covered by the
-[archived contract](../archive/milestones/tlm-direct-memory-interface.md) and the
+archived contract and the
 header's direct-memory obligations. It also records the SystemC halves of the
 quantum contract: the local offset as the `b_transport` delay argument, the
 grant return as the only quantum keeper, the sync and commit rule, and the two
@@ -824,7 +824,7 @@ This section states the SystemC host's rules for the direct-memory topics
 D14 makes normative here — grant, permission, latency, invalidation,
 lifetime, version-clock persistence across reset, and the FFI rules — under
 the direct-memory contract. The Rust-side rules live in
-[its D3–D10](../archive/milestones/tlm-direct-memory-interface.md) and in the header's direct-memory
+its D3–D10 and in the header's direct-memory
 obligations; this section binds the host of
 [`integration/systemc`](../../integration/systemc) to them and states what only
 this host can state.

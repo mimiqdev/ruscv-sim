@@ -2,11 +2,11 @@
 
 **Current milestone on rotation merge:** Device Delay Annotation
 
-**Status:** Current approved target, activated by this contract-rotation merge. Until that merge, `main` retains Host HTIF Service as Current. On merge this is the sole Current contract and the [entire Host HTIF Service contract](archive/milestones/host-htif-service.md) becomes historical. Activation changes no simulator behavior and makes no implementation-completeness claim.
+**Status:** Current approved target, activated by this contract-rotation merge. Until that merge, `main` retains Host HTIF Service as Current. On merge this is the sole Current contract and the entire Host HTIF Service contract becomes historical. Activation changes no simulator behavior and makes no implementation-completeness claim.
 
 **Authority:** Normative milestone contract, constrained by accepted ADR-0001–0004 and their 2026-11-08 device-delay amendments to ADR-0002, ADR-0003 and ADR-0004. Source code and behavioral tests establish implemented behavior; CI and PR history retain check and review outcomes.
 
-**Approved:** 2026-11-08. After the host HTIF contract completed, the owner selected device delay annotation, the first retained direction of the host HTIF contract §5 ("device delay and host-time annotation with the turn bound and grant horizon extended to match"). The maintaining agent selected the D1–D10 scope under the owner's delegation of full planning authority. The [proposal entry](proposals/post-htif-device-delay.md) is informational, not another current contract.
+**Approved:** 2026-11-08. After the host HTIF contract completed, the owner selected device delay annotation, the first retained direction of the host HTIF contract §5 ("device delay and host-time annotation with the turn bound and grant horizon extended to match"). The maintaining agent selected the D1–D10 scope under the owner's delegation of full planning authority. The proposal entry is informational, not another current contract.
 
 ## 1. Objective and inherited profile
 
@@ -124,7 +124,7 @@ This documentation-only rotation archives the host HTIF contract, applies the bo
 ## References
 
 - [ADR-0001](architecture/decisions/0001-hart-execution-outcome-and-observation.md), [ADR-0002](architecture/decisions/0002-physical-access-transaction-and-fault.md), [ADR-0003](architecture/decisions/0003-runner-machine-and-platform-ownership.md), [ADR-0004](architecture/decisions/0004-interrupt-time-scheduling-and-stop-boundaries.md).
-- [Archived host HTIF contract](archive/milestones/host-htif-service.md), [archived devices contract](archive/milestones/tlm-modeled-devices.md), [archived non-blocking contract](archive/milestones/non-blocking-tlm-transport.md), [archived quantum contract](archive/milestones/quantum-temporal-decoupling.md), [archived direct-memory contract](archive/milestones/tlm-direct-memory-interface.md), [archived blocking-transport contract](archive/milestones/blocking-tlm-systemc-transport.md).
-- [Post-A7 roadmap](proposals/post-a7-roadmap.md) Stage 7, [SystemC/TLM boundary](integration/systemc-tlm.md) and [device delay proposal entry](proposals/post-htif-device-delay.md).
+- Archived host HTIF contract, archived devices contract, archived non-blocking contract, archived quantum contract, archived direct-memory contract, archived blocking-transport contract.
+- Post-A7 roadmap Stage 7, [SystemC/TLM boundary](integration/systemc-tlm.md) and device delay proposal entry.
 - Delay and bound evidence: `src/blocking/adapter.rs`, `src/blocking/mod.rs`, `src/machine/platform.rs`, `src/machine/mod.rs` and `src/capi/host.rs`.
 - Device and ABI evidence: `src/blocking/device.rs`, `src/blocking/in_tree.rs`, `src/executor.rs`, `src/capi/target.rs`, `include/ruscv_sim.h`, `src/machine/tests.rs`, `tests/capi/smoke.c` and `scripts/test_systemc_smoke.sh`.

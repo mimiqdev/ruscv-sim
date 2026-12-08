@@ -6,9 +6,7 @@
 //! singleton are gone.  These fixtures assert the characterized *new*
 //! behavior of the formerly legacy rows: exactly-one-envelope dispatch,
 //! committed-write-aware SC outcomes, per-Hart reservation clearing on
-//! reset/reload, and the approved HTIF atomic (D-c) policy.  The ledger
-//! `docs/verification/a8-fixture-reclassification.md` lists which rows
-//! flipped and which harnesses retired.
+//! reset/reload, and the approved HTIF atomic (D-c) policy.
 
 #[allow(dead_code)]
 mod common;
