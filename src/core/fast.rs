@@ -368,6 +368,13 @@ pub(crate) struct FastBlockCache {
     ram_size: usize,
     ram_write_gen: u64,
     isa: IsaProfile,
+    /// Latches true once an FP instruction is encountered with `mstatus.FS != Off`,
+    /// routing subsequent batches directly into the FP-capable executor while keeping
+    /// pure-integer workloads (even with `FS != Off`) on the spill-free integer loop.
+    fp_hint: bool,
+    /// Set for one immediate retry when a cold batch started on an FP op (`executed == 0`)
+    /// so the caller transitions straight into the FP-capable loop on that same call.
+    fp_retry: bool,
 }
 
 impl FastBlockCache {
@@ -385,6 +392,8 @@ impl FastBlockCache {
             ram_size,
             ram_write_gen,
             isa,
+            fp_hint: false,
+            fp_retry: false,
         }
     }
 
@@ -406,6 +415,8 @@ impl FastBlockCache {
             block.tag_pa = EMPTY_TAG;
         }
         self.cached_pages.fill(0);
+        self.fp_hint = false;
+        self.fp_retry = false;
     }
 
     #[inline]
@@ -530,6 +541,16 @@ impl FastBlockCache {
             let Some(op) = lower_decoded(&decoded, instr_len, byte_off as u8) else {
                 break;
             };
+            if matches!(
+                op.kind,
+                FastOpKind::Flw
+                    | FastOpKind::Fld
+                    | FastOpKind::Fsw
+                    | FastOpKind::Fsd
+                    | FastOpKind::FpCompute
+            ) {
+                self.fp_hint = true;
+            }
             ops[count] = op;
             count += 1;
             byte_off += instr_len as usize;
@@ -1251,6 +1272,15 @@ impl RiscvCore {
         }
     }
 
+    /// Consumes the one-shot FP retry latch set when the integer fast loop hit
+    /// an FP instruction at `executed == 0` with `mstatus.FS != Off`.
+    #[inline]
+    pub(crate) fn take_fast_fp_retry(&mut self) -> bool {
+        self.fast_cache
+            .as_deref_mut()
+            .is_some_and(|cache| std::mem::take(&mut cache.fp_retry))
+    }
+
     /// Executes up to `max_steps` instructions directly over the locked RAM
     /// byte slice using the 4096-slot direct-mapped physical-address
     /// pre-decoded basic-block cache and (when Sv39 is active) the Hart-owned
@@ -1281,8 +1311,13 @@ impl RiscvCore {
         let data_translated = self.translation_active(data_priv);
         let fp_enabled =
             self.state.csr.has_fp() && (self.state.csr.mstatus() & mstatus::FS != mstatus::FS_OFF);
+        let use_fp_loop = fp_enabled
+            && self
+                .fast_cache
+                .as_deref()
+                .is_some_and(|cache| cache.fp_hint);
 
-        match (fetch_translated, data_translated, fp_enabled) {
+        match (fetch_translated, data_translated, use_fp_loop) {
             (false, false, false) => self.run_fast_batch_bare_int(ctx, max_steps, record_write),
             (false, false, true) => self.run_fast_batch_bare_fp(ctx, max_steps, record_write),
             (true, true, false) => self.run_fast_batch_paged::<true, true, false, _>(
@@ -1316,7 +1351,7 @@ impl RiscvCore {
             // In RISC-V Sv39, `translation_privilege(Fetch)` is only below M
             // when `privilege != Machine`, in which case data translation is
             // equally active.
-            _ => FastBatchOutcome::ZERO,
+            (true, false, _) => FastBatchOutcome::ZERO,
         }
     }
 
@@ -1356,7 +1391,7 @@ impl RiscvCore {
     fn run_fast_batch_paged<
         const FETCH_TRANSLATED: bool,
         const DATA_TRANSLATED: bool,
-        const FP_ENABLED: bool,
+        const FP_CAPABLE: bool,
         F: FnMut(u64, usize),
     >(
         &mut self,
@@ -1366,7 +1401,7 @@ impl RiscvCore {
         data_priv: PrivilegeMode,
         record_write: F,
     ) -> FastBatchOutcome {
-        self.run_fast_batch_impl::<FETCH_TRANSLATED, DATA_TRANSLATED, FP_ENABLED, _>(
+        self.run_fast_batch_impl::<FETCH_TRANSLATED, DATA_TRANSLATED, FP_CAPABLE, _>(
             ctx,
             max_steps,
             fetch_priv,
@@ -1379,7 +1414,7 @@ impl RiscvCore {
     fn run_fast_batch_impl<
         const FETCH_TRANSLATED: bool,
         const DATA_TRANSLATED: bool,
-        const FP_ENABLED: bool,
+        const FP_CAPABLE: bool,
         F: FnMut(u64, usize),
     >(
         &mut self,
@@ -2085,10 +2120,16 @@ impl RiscvCore {
                         ram[off as usize] = regs[op.rs2 as usize] as u8;
                         finish_store!(i, op, off, 1, pt_write);
                     }
+                    FastOpKind::Flw
+                    | FastOpKind::Fld
+                    | FastOpKind::Fsw
+                    | FastOpKind::Fsd
+                    | FastOpKind::FpCompute
+                        if !FP_CAPABLE =>
+                    {
+                        bail_before_op!(i, op);
+                    }
                     FastOpKind::Flw => {
-                        if !FP_ENABLED {
-                            bail_before_op!(i, op);
-                        }
                         let off = load_ram_off!(i, op, 3, ram_max_4);
                         let o = off as usize;
                         let v = u32::from_le_bytes(ram[o..o + 4].try_into().unwrap());
@@ -2096,9 +2137,6 @@ impl RiscvCore {
                         fs_dirty = true;
                     }
                     FastOpKind::Fld => {
-                        if !FP_ENABLED {
-                            bail_before_op!(i, op);
-                        }
                         let off = load_ram_off!(i, op, 7, ram_max_8);
                         let o = off as usize;
                         let v = u64::from_le_bytes(ram[o..o + 8].try_into().unwrap());
@@ -2106,9 +2144,6 @@ impl RiscvCore {
                         fs_dirty = true;
                     }
                     FastOpKind::Fsw => {
-                        if !FP_ENABLED {
-                            bail_before_op!(i, op);
-                        }
                         let (off, pt_write) = store_ram_off!(i, op, 3, ram_max_4);
                         let o = off as usize;
                         let v = fpr.read_raw_u32(op.rs2 as usize);
@@ -2116,9 +2151,6 @@ impl RiscvCore {
                         finish_store!(i, op, off, 4, pt_write);
                     }
                     FastOpKind::Fsd => {
-                        if !FP_ENABLED {
-                            bail_before_op!(i, op);
-                        }
                         let (off, pt_write) = store_ram_off!(i, op, 7, ram_max_8);
                         let o = off as usize;
                         let v = fpr.read(op.rs2 as usize).bits();
@@ -2126,7 +2158,7 @@ impl RiscvCore {
                         finish_store!(i, op, off, 8, pt_write);
                     }
                     FastOpKind::FpCompute => {
-                        if !FP_ENABLED || !exec_fp_compute(op, regs, fpr, fcsr, &mut fs_dirty) {
+                        if !exec_fp_compute(op, regs, fpr, fcsr, &mut fs_dirty) {
                             bail_before_op!(i, op);
                         }
                     }
@@ -2220,6 +2252,14 @@ impl RiscvCore {
         if wrote_ram {
             cache.ram_write_gen = ram_write_gen.wrapping_add(1);
         }
+        if !FP_CAPABLE
+            && executed == 0
+            && cache.fp_hint
+            && self.state.csr.has_fp()
+            && (self.state.csr.mstatus() & mstatus::FS != mstatus::FS_OFF)
+        {
+            cache.fp_retry = true;
+        }
         self.fast_cache = Some(cache);
         if let Some(tlb) = tlb {
             self.software_tlb = Some(tlb);
@@ -2231,7 +2271,7 @@ impl RiscvCore {
             self.state.instruction_length = last_len;
             self.state.regs[0] = 0;
             self.state.csr.add_retired_counters(executed);
-            if FP_ENABLED && fs_dirty {
+            if FP_CAPABLE && fs_dirty {
                 self.state.mark_fs_dirty();
             }
         }

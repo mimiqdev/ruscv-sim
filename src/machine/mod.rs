@@ -690,7 +690,7 @@ impl Installed {
 
         let ram = ram_arc.lock().map_err(|_| MachineError::Poisoned)?;
         let core = &mut self.core;
-        let (outcome, pre_write_gen) =
+        let (mut outcome, mut pre_write_gen) =
             ram.with_fast_slice(|slice, track_writes, write_gen, record_write| {
                 // If RAM `tohost` already holds an exit command (e.g. from an
                 // external host write or pre-populated image), stop before
@@ -718,6 +718,15 @@ impl Installed {
                 ((out, write_gen), out.wrote_ram)
             });
         drop(ram);
+        if outcome.executed == 0 && self.core.take_fast_fp_retry() {
+            (outcome, pre_write_gen) = Self::retry_fast_batch_fp(
+                &mut self.core,
+                &ram_arc,
+                ram_base,
+                ram_tohost_offset,
+                limit,
+            )?;
+        }
 
         // When the batch ran under the synced software TLB and verified that no
         // RAM store touched a tracked page-table page, advance the TLB's tracked
@@ -747,6 +756,34 @@ impl Installed {
             }
         }
         Ok(outcome)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn retry_fast_batch_fp(
+        core: &mut RiscvCore,
+        ram_arc: &Arc<Mutex<crate::memory::SimpleMemory>>,
+        ram_base: u64,
+        ram_tohost_offset: Option<u64>,
+        limit: u64,
+    ) -> Result<(crate::core::fast::FastBatchOutcome, u64), MachineError> {
+        let ram = ram_arc.lock().map_err(|_| MachineError::Poisoned)?;
+        Ok(
+            ram.with_fast_slice(|slice, track_writes, write_gen, record_write| {
+                let out = core.run_fast_batch_on_ram(
+                    crate::core::fast::FastRamSlice {
+                        bytes: slice,
+                        base: ram_base,
+                        write_gen,
+                        tohost_offset: ram_tohost_offset,
+                        track_writes,
+                    },
+                    limit,
+                    record_write,
+                );
+                ((out, write_gen), out.wrote_ram)
+            }),
+        )
     }
 
     /// Sole Machine-to-Hart invocation used by shared controls and facades.

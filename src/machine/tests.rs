@@ -9680,6 +9680,10 @@ fn fd_fast_batch_executes_bare_and_sv39_fp_loops_and_tracks_fs_dirty() {
                 .unwrap();
         }
         mem.write_dword(DATA_PA - BASE, 2.0f64.to_bits()).unwrap();
+        // Distinct aligned sentinel at DATA_PA + 8 for cached FS=Off guard test
+        // (seeded up front so Part 3 never bumps RAM write_generation).
+        mem.write_dword(DATA_PA - BASE + 8, 99.0f64.to_bits())
+            .unwrap();
     }
 
     // Part 1: Run 50 iterations (250 instructions) in ONE bare-metal fast batch!
@@ -9747,8 +9751,13 @@ fn fd_fast_batch_executes_bare_and_sv39_fp_loops_and_tracks_fs_dirty() {
     );
     drop(batch2);
 
-    // Part 3: Cache CACHED_FS_PA + 4 while FS == Dirty, then clear FS = FS_OFF and
-    // re-enter the SAME cached block with unaligned x8 = DATA_PA + 1!
+    // Part 3: Cache CACHED_FS_PA + 4 while FS == Dirty (`f1` loads 2.0d from DATA_PA),
+    // then clear FS = FS_OFF and re-enter the SAME cached block:
+    //   3a) With ALIGNED, READABLE x8 = DATA_PA + 8 (holding 99.0d): must retire
+    //       only `addi`, bail before `fld`, leave `f1` at 2.0d (NOT 99.0d), and
+    //       trap IllegalInstruction (mcause == 2)!
+    //   3b) With UNALIGNED x8 = DATA_PA + 1: must retire only `addi` and trap
+    //       IllegalInstruction (mcause == 2, NOT LoadAddressMisaligned == 4)!
     {
         let state = owned.state_mut();
         state
@@ -9766,8 +9775,56 @@ fn fd_fast_batch_executes_bare_and_sv39_fp_loops_and_tracks_fs_dirty() {
     let warm_fs = owned.run_fast_batch(10, TOHOST).unwrap();
     assert_eq!(warm_fs.outcome.executed, 2);
     assert_eq!(owned.state().regs[12], 5);
+    assert_eq!(owned.state().fpr.read(1).bits(), 27.0f64.to_bits());
     drop(warm_fs);
 
+    // Part 3a: Aligned, readable address DATA_PA + 8 (holds 99.0d, distinct from f1 == 27.0d).
+    {
+        let state = owned.state_mut();
+        state.csr.write(machine::MSTATUS, mstatus::FS_OFF).unwrap();
+        state.pc = CACHED_FS_PA;
+        state.regs[8] = DATA_PA + 8; // aligned, readable, distinct sentinel 99.0d!
+    }
+    assert!(matches!(
+        owned.step(false).unwrap().hart.outcome,
+        StepOutcome::InstructionRetired(_)
+    ));
+    let fs_off_aligned = owned.run_fast_batch(10, TOHOST).unwrap();
+    assert_eq!(
+        fs_off_aligned.outcome.executed, 1,
+        "cached block must retire leading integer op and bail before aligned fld when FS == Off"
+    );
+    assert_eq!(owned.state().regs[12], 10);
+    assert_eq!(owned.state().pc, CACHED_FS_PA + 8);
+    assert_eq!(
+        owned.state().fpr.read(1).bits(),
+        27.0f64.to_bits(),
+        "aligned fld under FS == Off must not overwrite destination FPR"
+    );
+    drop(fs_off_aligned);
+
+    let trap_aligned = owned.step(false).unwrap();
+    assert!(matches!(
+        trap_aligned.hart.outcome,
+        StepOutcome::TrapEntered(_)
+    ));
+    assert_eq!(
+        owned.state().csr.read(machine::MCAUSE).unwrap(),
+        2,
+        "aligned fld under FS == Off must trap IllegalInstruction (2)"
+    );
+    assert_eq!(
+        owned.state().csr.read(machine::MEPC).unwrap(),
+        CACHED_FS_PA + 8
+    );
+    assert_eq!(
+        owned.state().fpr.read(1).bits(),
+        27.0f64.to_bits(),
+        "trapping aligned fld must leave f1 unchanged"
+    );
+    drop(trap_aligned);
+
+    // Part 3b: Unaligned address DATA_PA + 1 (illegal-over-misaligned priority).
     {
         let state = owned.state_mut();
         state.csr.write(machine::MSTATUS, mstatus::FS_OFF).unwrap();
@@ -9778,18 +9835,18 @@ fn fd_fast_batch_executes_bare_and_sv39_fp_loops_and_tracks_fs_dirty() {
         owned.step(false).unwrap().hart.outcome,
         StepOutcome::InstructionRetired(_)
     ));
-    let fs_off_batch = owned.run_fast_batch(10, TOHOST).unwrap();
+    let fs_off_unaligned = owned.run_fast_batch(10, TOHOST).unwrap();
     assert_eq!(
-        fs_off_batch.outcome.executed, 1,
-        "cached block must retire leading integer op and bail before fld when FS == Off"
+        fs_off_unaligned.outcome.executed, 1,
+        "cached block must retire leading integer op and bail before unaligned fld when FS == Off"
     );
-    assert_eq!(owned.state().regs[12], 10);
+    assert_eq!(owned.state().regs[12], 15);
     assert_eq!(owned.state().pc, CACHED_FS_PA + 8);
-    drop(fs_off_batch);
+    drop(fs_off_unaligned);
 
-    let trap_turn = owned.step(false).unwrap();
+    let trap_unaligned = owned.step(false).unwrap();
     assert!(matches!(
-        trap_turn.hart.outcome,
+        trap_unaligned.hart.outcome,
         StepOutcome::TrapEntered(_)
     ));
     assert_eq!(
@@ -9801,7 +9858,7 @@ fn fd_fast_batch_executes_bare_and_sv39_fp_loops_and_tracks_fs_dirty() {
         owned.state().csr.read(machine::MEPC).unwrap(),
         CACHED_FS_PA + 8
     );
-    drop(trap_turn);
+    drop(trap_unaligned);
 
     // Part 4: Sv39 S-mode FP loop + warm TOHOST_VA `fsd` exit inside fast batches!
     const ROOT_PPN: u64 = 0x80010;
