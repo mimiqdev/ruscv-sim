@@ -9553,3 +9553,379 @@ fn u3_sv39_fast_batch_warm_tlb_virtual_alias_smc_and_tohost() {
     assert_eq!(owned.state().regs[11], 76);
     drop(tohost_batch);
 }
+
+#[test]
+fn fd_fast_batch_executes_bare_and_sv39_fp_loops_and_tracks_fs_dirty() {
+    use crate::core::PrivilegeMode;
+    use crate::csr::{mstatus, supervisor, SATP_MODE_SV39};
+    use crate::mmu::pte::flags;
+
+    const BASE: u64 = 0x8000_0000;
+    const RAM_SIZE: usize = 0x2_0000;
+    const TOHOST: u64 = BASE + 0x1_F000;
+    const DATA_PA: u64 = BASE + 0x0_4000;
+    const NON_MUT_PA: u64 = BASE + 0x0_5000;
+    const CACHED_FS_PA: u64 = BASE + 0x0_6000;
+    const MTVEC_PA: u64 = BASE + 0x0_7000;
+
+    let enc_i = |imm: i32, rs1: u32, funct3: u32, rd: u32, opcode: u32| -> u32 {
+        (((imm as u32) & 0xfff) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode
+    };
+    let enc_s = |imm: i32, rs2: u32, rs1: u32, funct3: u32, opcode: u32| -> u32 {
+        let u = (imm as u32) & 0xfff;
+        (((u >> 5) & 0x7f) << 25)
+            | (rs2 << 20)
+            | (rs1 << 15)
+            | (funct3 << 12)
+            | ((u & 0x1f) << 7)
+            | opcode
+    };
+    let enc_r = |funct7: u32, rs2: u32, rs1: u32, funct3: u32, rd: u32, opcode: u32| -> u32 {
+        (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode
+    };
+    let enc_r4 = |rs3: u32, fmt: u32, rs2: u32, rs1: u32, rm: u32, rd: u32, opcode: u32| -> u32 {
+        (rs3 << 27) | (fmt << 25) | (rs2 << 20) | (rs1 << 15) | (rm << 12) | (rd << 7) | opcode
+    };
+    let enc_bne = |off: i32, rs2: u32, rs1: u32| -> u32 {
+        let u = (off as u32) & 0x1fff;
+        let b12 = (u >> 12) & 1;
+        let b11 = (u >> 11) & 1;
+        let b10_5 = (u >> 5) & 0x3f;
+        let b4_1 = (u >> 1) & 0xf;
+        (b12 << 31)
+            | (b10_5 << 25)
+            | (rs2 << 20)
+            | (rs1 << 15)
+            | (1 << 12)
+            | (b4_1 << 8)
+            | (b11 << 7)
+            | 0x63
+    };
+    let enc_fld = |fd: u32, rs1: u32, imm: i32| enc_i(imm, rs1, 3, fd, 0x07);
+    let enc_fsw = |fs2: u32, rs1: u32, imm: i32| enc_s(imm, fs2, rs1, 2, 0x27);
+    let enc_fsd = |fs2: u32, rs1: u32, imm: i32| enc_s(imm, fs2, rs1, 3, 0x27);
+    let enc_c_fld = |rd_p: u16, rs1_p: u16, uimm: u16| -> u16 {
+        (0b001 << 13)
+            | (((uimm >> 3) & 0b111) << 10)
+            | ((rs1_p & 0b111) << 7)
+            | (((uimm >> 6) & 0b11) << 5)
+            | ((rd_p & 0b111) << 2)
+    };
+    let enc_c_fsd = |rs2_p: u16, rs1_p: u16, uimm: u16| -> u16 {
+        (0b101 << 13)
+            | (((uimm >> 3) & 0b111) << 10)
+            | ((rs1_p & 0b111) << 7)
+            | (((uimm >> 6) & 0b11) << 5)
+            | ((rs2_p & 0b111) << 2)
+    };
+
+    let raw = elf::elf_with_signature(&[elf::nop()], 0, BASE, None, None, RAM_SIZE);
+    let image = Arc::new(LoadImage::parse(&raw).expect("parse FP fast-batch image"));
+    let mut config = MachineConfig::new(PlatformKind::Native);
+    config.isa = crate::machine::IsaProfile::Rv64imafdc;
+    let mut owned = OwnedMachine::new(config, image).unwrap();
+
+    // 1) Bare-metal FP + Zcd loop at BASE (leading nop commits state_mut edit):
+    //    0x00: nop                       (4B) -> single-stepped to clear `edited`
+    //    0x04: c.fld f8, 0(x8)           (2B)
+    //    0x06: fmadd.d f8, f8, f9, f10   (4B): f8 = f8 * 1.0 + 0.5
+    //    0x0a: c.fsd f8, 0(x8)           (2B)
+    //    0x0c: addi x5, x5, -1           (4B)
+    //    0x10: bne x5, x0, -12           (4B)
+    //    0x14: ecall                     (4B) -> stops batch cleanly
+    let mut bare_loop = Vec::new();
+    bare_loop.extend_from_slice(&elf::nop().to_le_bytes());
+    bare_loop.extend_from_slice(&enc_c_fld(0, 0, 0).to_le_bytes());
+    bare_loop.extend_from_slice(&enc_r4(10, 1, 9, 8, 0, 8, 0x43).to_le_bytes());
+    bare_loop.extend_from_slice(&enc_c_fsd(0, 0, 0).to_le_bytes());
+    bare_loop.extend_from_slice(&elf::addi(5, 5, -1).to_le_bytes());
+    bare_loop.extend_from_slice(&enc_bne(-12, 0, 5).to_le_bytes());
+    bare_loop.extend_from_slice(&0x0000_0073u32.to_le_bytes());
+
+    // 2) Non-mutating FP block at NON_MUT_PA (must keep mstatus.FS == Clean):
+    //    nop; fsw f8, 16(x8); fsd f8, 24(x8); fclass.d x6, f8; fmv.x.d x7, f8; feq.d x11, f8, f8; ecall
+    let non_mut_code: [u32; 7] = [
+        elf::nop(),
+        enc_fsw(8, 8, 16),
+        enc_fsd(8, 8, 24),
+        enc_r(0x71, 0, 8, 1, 6, 0x53),  // fclass.d
+        enc_r(0x71, 0, 8, 0, 7, 0x53),  // fmv.x.d
+        enc_r(0x51, 8, 8, 2, 11, 0x53), // feq.d (zero flags)
+        0x0000_0073,                    // ecall
+    ];
+
+    // 3) Cached FS-off block at CACHED_FS_PA:
+    //    0x00: nop                 (single-stepped to clear `edited` before entering cached block at +4)
+    //    0x04: addi x12, x12, 5    (cached block start!)
+    //    0x08: fld f1, 0(x8)
+    //    0x0c: ecall
+    let cached_fs_code: [u32; 4] = [
+        elf::nop(),
+        elf::addi(12, 12, 5),
+        enc_fld(1, 8, 0),
+        0x0000_0073,
+    ];
+
+    {
+        let mut mem = owned.memory().lock().unwrap();
+        for (i, &b) in bare_loop.iter().enumerate() {
+            mem.write_byte(i as u64, b).unwrap();
+        }
+        for (i, &w) in non_mut_code.iter().enumerate() {
+            mem.write_word(NON_MUT_PA - BASE + (i as u64) * 4, w)
+                .unwrap();
+        }
+        for (i, &w) in cached_fs_code.iter().enumerate() {
+            mem.write_word(CACHED_FS_PA - BASE + (i as u64) * 4, w)
+                .unwrap();
+        }
+        mem.write_dword(DATA_PA - BASE, 2.0f64.to_bits()).unwrap();
+    }
+
+    // Part 1: Run 50 iterations (250 instructions) in ONE bare-metal fast batch!
+    {
+        let state = owned.state_mut();
+        state.csr.set_privilege(PrivilegeMode::Machine);
+        state
+            .csr
+            .write(machine::MSTATUS, mstatus::FS_INITIAL)
+            .unwrap();
+        state.csr.write(machine::MTVEC, MTVEC_PA).unwrap();
+        state.pc = BASE;
+        state.regs[5] = 50;
+        state.regs[8] = DATA_PA;
+        state
+            .fpr
+            .write(9, crate::fpu::Fpr::from_bits(1.0f64.to_bits()));
+        state
+            .fpr
+            .write(10, crate::fpu::Fpr::from_bits(0.5f64.to_bits()));
+    }
+    assert!(matches!(
+        owned.step(false).unwrap().hart.outcome,
+        StepOutcome::InstructionRetired(_)
+    ));
+    let batch1 = owned.run_fast_batch(500, TOHOST).unwrap();
+    assert_eq!(
+        batch1.outcome.executed, 250,
+        "all 50 iterations (5 ops/iter including c.fld, fmadd.d, c.fsd) must retire inside one bare-metal fast batch"
+    );
+    assert!(batch1.outcome.wrote_ram);
+    assert_eq!(owned.state().pc, BASE + 0x14);
+    assert_eq!(
+        owned.state().fpr.read(8).bits(),
+        27.0f64.to_bits(),
+        "2.0 + 50 * 0.5 == 27.0"
+    );
+    assert_eq!(
+        owned.state().csr.mstatus() & mstatus::FS,
+        mstatus::FS_DIRTY,
+        "FP writes inside fast batch must mark mstatus.FS Dirty"
+    );
+    drop(batch1);
+
+    // Part 2: Non-mutating FP batch starting with mstatus.FS = Clean must stay Clean.
+    {
+        let state = owned.state_mut();
+        state
+            .csr
+            .write(machine::MSTATUS, mstatus::FS_CLEAN)
+            .unwrap();
+        state.pc = NON_MUT_PA;
+    }
+    assert!(matches!(
+        owned.step(false).unwrap().hart.outcome,
+        StepOutcome::InstructionRetired(_)
+    ));
+    let batch2 = owned.run_fast_batch(20, TOHOST).unwrap();
+    assert_eq!(batch2.outcome.executed, 5);
+    assert_eq!(owned.state().regs[11], 1);
+    assert_eq!(
+        owned.state().csr.mstatus() & mstatus::FS,
+        mstatus::FS_CLEAN,
+        "fsw/fsd/fclass/fmv.x.d/exact feq.d must NOT dirty mstatus.FS"
+    );
+    drop(batch2);
+
+    // Part 3: Cache CACHED_FS_PA + 4 while FS == Dirty, then clear FS = FS_OFF and
+    // re-enter the SAME cached block with unaligned x8 = DATA_PA + 1!
+    {
+        let state = owned.state_mut();
+        state
+            .csr
+            .write(machine::MSTATUS, mstatus::FS_DIRTY)
+            .unwrap();
+        state.pc = CACHED_FS_PA;
+        state.regs[8] = DATA_PA;
+        state.regs[12] = 0;
+    }
+    assert!(matches!(
+        owned.step(false).unwrap().hart.outcome,
+        StepOutcome::InstructionRetired(_)
+    ));
+    let warm_fs = owned.run_fast_batch(10, TOHOST).unwrap();
+    assert_eq!(warm_fs.outcome.executed, 2);
+    assert_eq!(owned.state().regs[12], 5);
+    drop(warm_fs);
+
+    {
+        let state = owned.state_mut();
+        state.csr.write(machine::MSTATUS, mstatus::FS_OFF).unwrap();
+        state.pc = CACHED_FS_PA;
+        state.regs[8] = DATA_PA + 1; // unaligned!
+    }
+    assert!(matches!(
+        owned.step(false).unwrap().hart.outcome,
+        StepOutcome::InstructionRetired(_)
+    ));
+    let fs_off_batch = owned.run_fast_batch(10, TOHOST).unwrap();
+    assert_eq!(
+        fs_off_batch.outcome.executed, 1,
+        "cached block must retire leading integer op and bail before fld when FS == Off"
+    );
+    assert_eq!(owned.state().regs[12], 10);
+    assert_eq!(owned.state().pc, CACHED_FS_PA + 8);
+    drop(fs_off_batch);
+
+    let trap_turn = owned.step(false).unwrap();
+    assert!(matches!(
+        trap_turn.hart.outcome,
+        StepOutcome::TrapEntered(_)
+    ));
+    assert_eq!(
+        owned.state().csr.read(machine::MCAUSE).unwrap(),
+        2,
+        "FS == Off must trap IllegalInstruction (2), NOT LoadAddressMisaligned (4)"
+    );
+    assert_eq!(
+        owned.state().csr.read(machine::MEPC).unwrap(),
+        CACHED_FS_PA + 8
+    );
+    drop(trap_turn);
+
+    // Part 4: Sv39 S-mode FP loop + warm TOHOST_VA `fsd` exit inside fast batches!
+    const ROOT_PPN: u64 = 0x80010;
+    const MID_PPN: u64 = 0x80011;
+    const LEAF_PPN: u64 = 0x80012;
+    const S_CODE_PA: u64 = BASE + 0x1_3000;
+    const S_DATA_PA: u64 = BASE + 0x1_4000;
+    const S_CODE_VA: u64 = 0x1000;
+    const S_DATA_VA: u64 = 0x2000;
+    const S_TOHOST_VA: u64 = 0x3000;
+
+    // S-mode code @ S_CODE_VA:
+    //   0x00: fld f1, 0(x8)
+    //   0x04: fmadd.d f1, f1, f9, f10
+    //   0x08: fsd f1, 0(x8)
+    //   0x0c: addi x5, x5, -1
+    //   0x10: bne x5, x0, -16
+    //   0x14: fsd f11, 0(x15)   (non-command warm store to TOHOST_VA)
+    //   0x18: fsd f12, 0(x15)   (exit command via warm TOHOST_VA!)
+    //   0x1c: addi x12, x12, 99 (sentinel: must not run)
+    let s_code: [u32; 8] = [
+        enc_fld(1, 8, 0),
+        enc_r4(10, 1, 9, 1, 0, 1, 0x43),
+        enc_fsd(1, 8, 0),
+        elf::addi(5, 5, -1),
+        enc_bne(-16, 0, 5),
+        enc_fsd(11, 15, 0),
+        enc_fsd(12, 15, 0),
+        elf::addi(12, 12, 99),
+    ];
+
+    {
+        let mut mem = owned.memory().lock().unwrap();
+        mem.write_dword(0x1_0000, (MID_PPN << 10) | flags::V)
+            .unwrap();
+        mem.write_dword(0x1_1000, (LEAF_PPN << 10) | flags::V)
+            .unwrap();
+        mem.write_dword(
+            0x1_2000 + 8,
+            ((S_CODE_PA >> 12) << 10) | flags::R | flags::X | flags::A | flags::V,
+        )
+        .unwrap();
+        mem.write_dword(
+            0x1_2000 + 16,
+            ((S_DATA_PA >> 12) << 10) | flags::R | flags::W | flags::A | flags::D | flags::V,
+        )
+        .unwrap();
+        mem.write_dword(
+            0x1_2000 + 24,
+            ((TOHOST >> 12) << 10) | flags::R | flags::W | flags::A | flags::D | flags::V,
+        )
+        .unwrap();
+        for (i, &w) in s_code.iter().enumerate() {
+            mem.write_word(S_CODE_PA - BASE + (i as u64) * 4, w)
+                .unwrap();
+        }
+        mem.write_dword(S_DATA_PA - BASE, 1.0f64.to_bits()).unwrap();
+    }
+
+    {
+        let state = owned.state_mut();
+        state.csr.set_privilege(PrivilegeMode::Machine);
+        state
+            .csr
+            .write(machine::MSTATUS, mstatus::FS_INITIAL)
+            .unwrap();
+        state
+            .csr
+            .write(supervisor::SATP, (SATP_MODE_SV39 << 60) | ROOT_PPN)
+            .unwrap();
+        state.privilege = PrivilegeMode::Supervisor;
+        state.csr.set_privilege(PrivilegeMode::Supervisor);
+        state.pc = S_CODE_VA;
+        state.regs[5] = 40;
+        state.regs[8] = S_DATA_VA;
+        state.regs[12] = 0;
+        state.regs[15] = S_TOHOST_VA;
+        state.fpr.write(11, crate::fpu::Fpr::from_bits(0x1234));
+        state
+            .fpr
+            .write(12, crate::fpu::Fpr::from_bits((1u64 << 63) | 55));
+    }
+
+    // Warm S_CODE_VA fetch + S_DATA_VA load/store TLB with first 5 instructions (1 iteration).
+    for _ in 0..5 {
+        let t = owned.step(false).unwrap();
+        assert!(matches!(t.hart.outcome, StepOutcome::InstructionRetired(_)));
+    }
+    assert_eq!(owned.state().pc, S_CODE_VA);
+    assert_eq!(owned.state().regs[5], 39);
+
+    // Remaining 39 iterations (195 ops) MUST run in ONE Sv39 fast batch, stopping
+    // right before the cold `fsd f11, 0(TOHOST_VA)`!
+    let sv39_fp = owned.run_fast_batch(500, TOHOST).unwrap();
+    assert_eq!(
+        sv39_fp.outcome.executed, 195,
+        "all 39 remaining Sv39 FP loop iterations must retire in one fast batch"
+    );
+    assert!(sv39_fp.outcome.wrote_ram);
+    assert!(sv39_fp.outcome.preserve_tlb_write_gen);
+    assert_eq!(owned.state().pc, S_CODE_VA + 0x14);
+    assert_eq!(
+        owned.state().fpr.read(1).bits(),
+        21.0f64.to_bits(),
+        "1.0 + 40 * 0.5 == 21.0"
+    );
+    drop(sv39_fp);
+
+    // Single-step non-command `fsd f11, 0(TOHOST_VA)` to warm TOHOST_VA Store TLB,
+    // then run `fsd f12, 0(TOHOST_VA)` inside a fast batch!
+    let warm_th = owned.step(false).unwrap();
+    assert!(matches!(
+        warm_th.hart.outcome,
+        StepOutcome::InstructionRetired(_)
+    ));
+    drop(warm_th);
+
+    let th_batch = owned.run_fast_batch(10, TOHOST).unwrap();
+    assert_eq!(th_batch.outcome.executed, 1);
+    assert!(
+        th_batch.outcome.hit_tohost,
+        "warm TOHOST_VA FSD exit store must retire inside fast batch and set hit_tohost"
+    );
+    assert_eq!(owned.state().pc, S_CODE_VA + 0x1c);
+    assert_eq!(owned.state().regs[12], 0);
+    drop(th_batch);
+}
