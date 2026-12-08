@@ -9357,3 +9357,199 @@ fn u3_sv39_fast_batch_executes_preserves_tlb_on_data_store_and_stops_on_pt_write
     assert_eq!(owned.state().regs[5], 350); // 300 + 50
     drop(mprv_batch);
 }
+
+#[test]
+fn u3_sv39_fast_batch_warm_tlb_virtual_alias_smc_and_tohost() {
+    use crate::core::PrivilegeMode;
+    use crate::csr::{supervisor, SATP_MODE_SV39};
+    use crate::mmu::pte::flags;
+
+    const BASE: u64 = 0x8000_0000;
+    const RAM_SIZE: usize = 0x2_0000;
+    const TOHOST: u64 = BASE + 0x1_F000;
+    const ROOT_PPN: u64 = 0x80000;
+    const MID_PPN: u64 = 0x80001;
+    const LEAF_PPN: u64 = 0x80002;
+    const MAIN_PA: u64 = BASE + 0x1_0000;
+    const HELPER_PA: u64 = BASE + 0x1_1000;
+    const MAIN_VA: u64 = 0x1000;
+    const VA1: u64 = 0x2000;
+    const VA2: u64 = 0x4000;
+    const TOHOST_VA: u64 = 0x5000;
+
+    let enc_sw = |rs2: u32, rs1: u32, imm: i32| -> u32 {
+        let u = (imm as u32) & 0xfff;
+        (((u >> 5) & 0x7f) << 25) | (rs2 << 20) | (rs1 << 15) | (2 << 12) | ((u & 0x1f) << 7) | 0x23
+    };
+    let enc_jalr = |rd: u32, rs1: u32, imm: i32| -> u32 {
+        (((imm as u32) & 0xfff) << 20) | (rs1 << 15) | (rd << 7) | 0x67
+    };
+
+    let raw = elf::elf_with_signature(&[elf::nop()], 0, BASE, None, None, RAM_SIZE);
+    let image = Arc::new(LoadImage::parse(&raw).expect("parse Sv39 SMC/tohost image"));
+    let mut owned = OwnedMachine::new(MachineConfig::new(PlatformKind::Native), image).unwrap();
+
+    // Helper at HELPER_PA (aliased by VA1 RWX and VA2 RX):
+    //   0x00: addi x11, x11, 10   (patched via VA1 to `addi x11, x11, 55`)
+    //   0x04: jalr x0, 0(x1)
+    let helper_code: [u32; 2] = [elf::addi(11, 11, 10), enc_jalr(0, 1, 0)];
+    let patched_insn = elf::addi(11, 11, 55);
+
+    // Main at MAIN_PA (mapped at MAIN_VA):
+    //   0x00: sw   x0, 0x100(x12)   -> warms VA1 Store TLB (non-code offset)
+    //   0x04: jalr x1, 0(x13)       -> call 1 via VA2 (single-stepped to warm VA2 Fetch TLB)
+    //   0x08: jalr x1, 0(x13)       -> call 2 via VA2 (runs in fast batch -> caches HELPER_PA!)
+    //   0x0c: sw   x14, 0(x12)      -> patches HELPER_PA+0 via warm VA1 Store inside fast batch!
+    //   0x10: jalr x1, 0(x13)       -> call 3 via VA2 (must see patched +55!)
+    //   0x14: sd   x16, 0(x15)      -> non-command 0x1234 write (warms TOHOST_VA Store TLB)
+    //   0x18: addi x11, x11, 1      -> fast op before exit command
+    //   0x1c: sd   x17, 0(x15)      -> exit command via warm TOHOST_VA inside fast batch!
+    //   0x20: addi x11, x11, 99     -> sentinel that must NOT execute
+    let main_code: [u32; 9] = [
+        enc_sw(0, 12, 0x100),
+        enc_jalr(1, 13, 0),
+        enc_jalr(1, 13, 0),
+        enc_sw(14, 12, 0),
+        enc_jalr(1, 13, 0),
+        elf::sd(16, 15, 0),
+        elf::addi(11, 11, 1),
+        elf::sd(17, 15, 0),
+        elf::addi(11, 11, 99),
+    ];
+
+    {
+        let mut mem = owned.memory().lock().unwrap();
+        mem.write_dword(0, (MID_PPN << 10) | flags::V).unwrap();
+        mem.write_dword(0x1000, (LEAF_PPN << 10) | flags::V)
+            .unwrap();
+        // L0[1] = MAIN_VA -> MAIN_PA (RXA)
+        mem.write_dword(
+            0x2000 + 8,
+            ((MAIN_PA >> 12) << 10) | flags::R | flags::X | flags::A | flags::V,
+        )
+        .unwrap();
+        // L0[2] = VA1 -> HELPER_PA (RWXAD)
+        mem.write_dword(
+            0x2000 + 16,
+            ((HELPER_PA >> 12) << 10)
+                | flags::R
+                | flags::W
+                | flags::X
+                | flags::A
+                | flags::D
+                | flags::V,
+        )
+        .unwrap();
+        // L0[4] = VA2 -> HELPER_PA (RXA)
+        mem.write_dword(
+            0x2000 + 32,
+            ((HELPER_PA >> 12) << 10) | flags::R | flags::X | flags::A | flags::V,
+        )
+        .unwrap();
+        // L0[5] = TOHOST_VA -> TOHOST (RWAD)
+        mem.write_dword(
+            0x2000 + 40,
+            ((TOHOST >> 12) << 10) | flags::R | flags::W | flags::A | flags::D | flags::V,
+        )
+        .unwrap();
+        for (idx, &word) in main_code.iter().enumerate() {
+            mem.write_word(MAIN_PA - BASE + (idx as u64) * 4, word)
+                .unwrap();
+        }
+        for (idx, &word) in helper_code.iter().enumerate() {
+            mem.write_word(HELPER_PA - BASE + (idx as u64) * 4, word)
+                .unwrap();
+        }
+    }
+
+    {
+        let state = owned.state_mut();
+        state.csr.set_privilege(PrivilegeMode::Machine);
+        state
+            .csr
+            .write(supervisor::SATP, (SATP_MODE_SV39 << 60) | ROOT_PPN)
+            .unwrap();
+        state.privilege = PrivilegeMode::Supervisor;
+        state.csr.set_privilege(PrivilegeMode::Supervisor);
+        state.pc = MAIN_VA;
+        state.regs[11] = 0;
+        state.regs[12] = VA1;
+        state.regs[13] = VA2;
+        state.regs[14] = u64::from(patched_insn);
+        state.regs[15] = TOHOST_VA;
+        state.regs[16] = 0x1234; // non-command value
+        state.regs[17] = (1u64 << 63) | 73; // exit code 73
+    }
+
+    // Single-step 4 instructions:
+    //   0: `sw x0, 0x100(VA1)` (warms MAIN_VA Fetch + VA1 Store)
+    //   1: `jalr x1, 0(VA2)`   (enters VA2)
+    //   2: `addi x11, x11, 10` (warms VA2 Fetch; x11 = 10)
+    //   3: `jalr x0, 0(x1)`    (returns to MAIN_VA + 0x08)
+    for _ in 0..4 {
+        let turn = owned.step(false).unwrap();
+        assert!(matches!(
+            turn.hart.outcome,
+            StepOutcome::InstructionRetired(_)
+        ));
+    }
+    assert_eq!(owned.state().pc, MAIN_VA + 0x08);
+    assert_eq!(owned.state().regs[11], 10);
+
+    // Part A: Run a single fast batch across call 2 via VA2 (caches HELPER_PA
+    // in FastBlockCache!) AND the patching store `sw x14, 0(VA1)` (hits the warm
+    // VA1 Store TLB!). The batch must retire exactly 4 instructions (`jalr`,
+    // `addi +10`, `jalr`, `sw`), detect virtual-alias SMC on HELPER_PA's cached
+    // code page, invalidate FastBlockCache, and stop cleanly at MAIN_VA + 0x10.
+    let smc_batch = owned.run_fast_batch(20, TOHOST).unwrap();
+    assert_eq!(
+        smc_batch.outcome.executed, 4,
+        "virtual-alias SMC store through warm VA1 TLB must retire inside fast batch and stop immediately"
+    );
+    assert!(smc_batch.outcome.wrote_ram);
+    assert!(!smc_batch.outcome.hit_tohost);
+    assert!(smc_batch.outcome.preserve_tlb_write_gen);
+    assert_eq!(owned.state().pc, MAIN_VA + 0x10);
+    assert_eq!(owned.state().regs[11], 20);
+    drop(smc_batch);
+
+    // Next fast batch calls VA2 again: must observe the patched `+55` (x11 = 75)
+    // and stop right BEFORE `sd x16, 0(TOHOST_VA)` (cold TOHOST_VA Store miss).
+    let post_smc_batch = owned.run_fast_batch(20, TOHOST).unwrap();
+    assert_eq!(post_smc_batch.outcome.executed, 3);
+    assert_eq!(owned.state().pc, MAIN_VA + 0x14);
+    assert_eq!(
+        owned.state().regs[11],
+        75,
+        "VA2 must execute the patched instruction after virtual-alias SMC invalidation"
+    );
+    drop(post_smc_batch);
+
+    // Part B: Single-step `sd x16, 0(TOHOST_VA)` (non-command 0x1234) to warm
+    // TOHOST_VA's Store TLB entry.
+    let warm_tohost = owned.step(false).unwrap();
+    assert!(matches!(
+        warm_tohost.hart.outcome,
+        StepOutcome::InstructionRetired(_)
+    ));
+    drop(warm_tohost);
+    assert_eq!(owned.state().pc, MAIN_VA + 0x18);
+
+    // Now run `addi x11, x11, 1` + `sd x17, 0(TOHOST_VA)` INSIDE a fast batch!
+    // Must retire both (2 instructions), set `hit_tohost == true`, leave `pc`
+    // immediately after the store (`MAIN_VA + 0x20`), and NOT execute the
+    // sentinel `addi x11, x11, 99`.
+    let tohost_batch = owned.run_fast_batch(10, TOHOST).unwrap();
+    assert_eq!(
+        tohost_batch.outcome.executed, 2,
+        "warm TOHOST_VA exit store must retire inside fast batch and stop immediately"
+    );
+    assert!(
+        tohost_batch.outcome.hit_tohost,
+        "virtual-alias store to physical tohost must set outcome.hit_tohost"
+    );
+    assert!(tohost_batch.outcome.wrote_ram);
+    assert_eq!(owned.state().pc, MAIN_VA + 0x20);
+    assert_eq!(owned.state().regs[11], 76);
+    drop(tohost_batch);
+}

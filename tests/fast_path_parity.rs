@@ -1263,9 +1263,12 @@ fn fast_path_sv39_32bit_instruction_straddling_4k_page_boundary_parity() {
 fn fast_path_sv39_virtual_alias_smc_and_auipc_jal_parity() {
     // Two distinct virtual pages VA1 (RWX) and VA2 (RX) map to the SAME physical
     // helper page `HELPER_PA`:
+    //   0) Store a harmless word at VA1 + 0x100 BEFORE caching VA2 so `VA1`'s
+    //      Store TLB entry is already warm when the SMC patch runs later!
     //   1) Call helper via VA2 -> caches PA-tagged block, checks AUIPC == VA2, adds 10.
     //   2) Call helper via VA1 -> hits SAME PA-tagged block, checks AUIPC == VA1, adds 10.
-    //   3) Store patched `addi x11, x11, 55` through VA1 (virtual-alias SMC!).
+    //   3) Store patched `addi x11, x11, 55` through VA1 (hits warm Store TLB
+    //      INSIDE the fast batch -> virtual-alias SMC invalidates block cache!).
     //   4) Call helper via VA2 again -> must observe patched +55 (not stale +10)!
     // Final x11 = 10 + 10 + 55 = 75 (plus 1 if both AUIPC checks passed = 76).
     const ROOT_PA: u64 = BASE + 0x1_0000;
@@ -1339,6 +1342,11 @@ fn fast_path_sv39_virtual_alias_smc_and_auipc_jal_parity() {
     emit_li64(&mut main, 12, VA1);
     emit_li64(&mut main, 13, VA2);
     emit_li64(&mut main, 14, patched_insn as u64);
+
+    // 0) Warm VA1's Store TLB entry on an unused word of the same 4 KiB page
+    //    BEFORE executing/caching the helper via VA2, so step 3's patching store
+    //    hits the warm D-TLB and runs inside the fast batch itself!
+    main.push(enc_s(0x100, 0, 12, 2, 0x23)); // sw x0, 0x100(VA1)
 
     // 1) Call VA2; verify x20 == VA2.
     main.push(enc_i(0, 13, 0, 1, 0x67)); // jalr x1, 0(x13)
@@ -1449,7 +1457,9 @@ fn fast_path_sv39_pt_page_write_inside_batch_parity() {
 #[test]
 fn fast_path_sv39_tohost_exit_via_virtual_alias_parity() {
     // S-mode maps `TOHOST_VA = 0x5_0000` -> physical `TOHOST` (0x8000_2000),
-    // runs a fast loop, and writes `(1 << 63) | 73` directly to `TOHOST_VA`.
+    // warms `TOHOST_VA`'s Store TLB entry with a non-command value (`0x1234`),
+    // runs a fast loop, and writes `(1 << 63) | 73` directly to `TOHOST_VA`
+    // inside the fast batch.
     const ROOT_PA: u64 = BASE + 0x1_0000;
     const MID_PA: u64 = BASE + 0x1_1000;
     const LEAF_PA: u64 = BASE + 0x1_2000;
@@ -1487,13 +1497,18 @@ fn fast_path_sv39_tohost_exit_via_virtual_alias_parity() {
     img.write_words(BASE, &boot);
 
     let mut w = Vec::new();
+    // Warm `TOHOST_VA`'s Store TLB entry with a non-command non-zero value
+    // (`0x1234`) so the exit store below hits the D-TLB inside the fast batch!
+    emit_li64(&mut w, 28, TOHOST_VA);
+    emit_li64(&mut w, 29, 0x1234);
+    w.push(enc_s(0, 29, 28, 3, 0x23)); // sd 0x1234, 0(TOHOST_VA)
     w.push(enc_i(300, 0, 0, 5, 0x13));
     w.push(enc_i(0, 0, 0, 11, 0x13));
     let lp = w.len();
     w.push(enc_i(1, 11, 0, 11, 0x13));
     w.push(enc_i(-1, 5, 0, 5, 0x13));
     w.push(enc_b(-(((w.len() - lp) * 4) as i32), 0, 5, 1));
-    // Exit directly from S-mode via virtual alias TOHOST_VA with (300 - 227) = 73!
+    // Exit directly from S-mode via warm virtual alias TOHOST_VA with (300 - 227) = 73!
     w.push(enc_i(-227, 11, 0, 11, 0x13));
     emit_tohost_exit_addr(&mut w, TOHOST_VA, 11);
     // Sentinel after exit that must NOT execute:
