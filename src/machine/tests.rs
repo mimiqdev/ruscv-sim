@@ -9031,3 +9031,116 @@ fn quantum_timer_spin_recognizes_mtip_within_the_bound() {
         "the parity ledger's D9 identity diverged from committed time"
     );
 }
+
+#[test]
+fn native_public_machine_hits_software_tlb_after_host_port_attach() {
+    use crate::core::PrivilegeMode;
+    use crate::csr::{supervisor, SATP_MODE_SV39};
+    use crate::mmu::pte::flags;
+
+    const BASE: u64 = 0x8000_0000;
+    const RAM_SIZE: usize = 0x2_0000;
+    const ROOT_PPN: u64 = 0x80000;
+    const MID_PPN: u64 = 0x80001;
+    const LEAF_PPN: u64 = 0x80002;
+    const PROG_PA: u64 = 0x8001_0000;
+    const DATA_PA: u64 = 0x8001_1000;
+    const PROG_VA: u64 = 0x1000;
+    const DATA_VA: u64 = 0x2000;
+
+    let build_sv39_image = || {
+        let raw = elf::elf_with_signature(&[elf::nop()], 0, BASE, None, None, RAM_SIZE);
+        Arc::new(LoadImage::parse(&raw).expect("parse Sv39 test image"))
+    };
+
+    let populate_and_enter_sv39 = |owned: &mut OwnedMachine| {
+        {
+            let mut mem = owned.memory().lock().unwrap();
+            // L2[0] -> MID_PPN, L1[0] -> LEAF_PPN, L0[1] -> PROG_PA, L0[2] -> DATA_PA.
+            mem.write_dword(0, (MID_PPN << 10) | flags::V).unwrap();
+            mem.write_dword(0x1000, (LEAF_PPN << 10) | flags::V)
+                .unwrap();
+            mem.write_dword(
+                0x2000 + 8,
+                ((PROG_PA >> 12) << 10) | flags::R | flags::X | flags::A | flags::V,
+            )
+            .unwrap();
+            mem.write_dword(
+                0x2000 + 16,
+                ((DATA_PA >> 12) << 10) | flags::R | flags::W | flags::A | flags::D | flags::V,
+            )
+            .unwrap();
+            // Code: three consecutive loads from DATA_VA.
+            mem.write_word(PROG_PA - BASE, elf::ld(5, 1, 0)).unwrap();
+            mem.write_word(PROG_PA - BASE + 4, elf::ld(6, 1, 0))
+                .unwrap();
+            mem.write_word(PROG_PA - BASE + 8, elf::ld(7, 1, 0))
+                .unwrap();
+            mem.write_dword(DATA_PA - BASE, 0xCAFE_1234).unwrap();
+        }
+
+        let state = owned.state_mut();
+        state.csr.set_privilege(PrivilegeMode::Machine);
+        state
+            .csr
+            .write(supervisor::SATP, (SATP_MODE_SV39 << 60) | ROOT_PPN)
+            .unwrap();
+        state.privilege = PrivilegeMode::Supervisor;
+        state.csr.set_privilege(PrivilegeMode::Supervisor);
+        state.pc = PROG_VA;
+        state.regs[1] = DATA_VA;
+    };
+
+    // Both Native and Flat platforms on Transport::Native must retain the
+    // software TLB after `Machine::publish` / `host_port::attach` and record
+    // real TLB hits on repeated unobserved Sv39 accesses.
+    for kind in [PlatformKind::Native, PlatformKind::Flat] {
+        let mut owned = OwnedMachine::new(MachineConfig::new(kind), build_sv39_image()).unwrap();
+        assert!(
+            owned.test_software_tlb_enabled(),
+            "{kind:?}: software TLB must remain enabled after host_port::attach"
+        );
+        populate_and_enter_sv39(&mut owned);
+
+        for _ in 0..3 {
+            let turn = owned.step(false).unwrap();
+            assert!(matches!(
+                turn.hart.outcome,
+                StepOutcome::InstructionRetired(_)
+            ));
+        }
+        assert_eq!(owned.state().regs[5], 0xCAFE_1234);
+        assert_eq!(owned.state().regs[6], 0xCAFE_1234);
+        assert_eq!(owned.state().regs[7], 0xCAFE_1234);
+
+        let stats = owned
+            .test_software_tlb_stats()
+            .expect("native route must carry SoftwareTlb");
+        assert!(
+            stats.admissions >= 2,
+            "{kind:?}: expected fetch + load admissions, got {stats:?}"
+        );
+        assert!(
+            stats.hits >= 4,
+            "{kind:?}: repeated Sv39 fetches and loads must hit software TLB, got {stats:?}"
+        );
+
+        // Replacing the data port via `test_replace_data` must disable the TLB.
+        let replacement = owned.test_data();
+        owned.test_replace_data(replacement);
+        assert!(
+            !owned.test_software_tlb_enabled(),
+            "{kind:?}: replacing port must disable software TLB"
+        );
+    }
+
+    // TLM route must NEVER enable the software TLB even after `host_port::attach`.
+    let target = Arc::new(crate::blocking::ZeroDelayRam::new());
+    let mut tlm_cfg = MachineConfig::new(PlatformKind::Native);
+    tlm_cfg.transport = Transport::Tlm(target);
+    let owned_tlm = OwnedMachine::new(tlm_cfg, build_sv39_image()).unwrap();
+    assert!(
+        !owned_tlm.test_software_tlb_enabled(),
+        "TLM route must never enable software TLB"
+    );
+}

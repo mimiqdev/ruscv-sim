@@ -168,6 +168,9 @@ pub mod mstatus {
     pub const SSTATUS_WRITABLE: u64 = SIE | SPIE | SPP | SUM | MXR;
     /// [`SSTATUS_WRITABLE`] plus the floating-point state field (contract D6).
     pub const SSTATUS_WRITABLE_FP: u64 = SSTATUS_WRITABLE | FS;
+    /// Translation-control fields (`SUM`, `MXR`, `MPRV`, `MPP`) whose writes
+    /// invalidate cached software-TLB translations (dev-plan D2).
+    pub const TRANSLATION_CONTROL_MASK: u64 = SUM | MXR | MPRV | MPP;
     /// Reset value: everything 0 except the read-only SXL and UXL.
     pub const RESET: u64 = XLEN_FIELDS;
 }
@@ -195,6 +198,8 @@ pub const SATP_MODE_BARE: u64 = 0;
 pub const SATP_MODE_SV39: u64 = 8;
 /// `satp` ASID field (bits 59:44), read-only zero because ASIDLEN is 0.
 const SATP_ASID_MASK: u64 = 0xFFFF << 44;
+/// Implemented ASID bit mask in `satp` and `SFENCE.VMA` `rs2` (0 for ASIDLEN = 0).
+pub(crate) const SATP_ASID_IMPLEMENTED_MASK: u64 = 0;
 
 /// CSR access permission based on address encoding
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,6 +363,11 @@ pub struct CsrFile {
     /// It makes `mstatus.FS` writable and derives the read-only `SD` from it
     /// (contract D6).
     fp_enabled: bool,
+    /// Monotonic counter bumped on `satp` writes and on `mstatus`/`sstatus`
+    /// writes that change any translation-control bit (`SUM`, `MXR`, `MPRV`,
+    /// `MPP`). Consumed by the Hart's software TLB for deterministic
+    /// invalidation.
+    translation_epoch: u64,
 }
 
 impl CsrFile {
@@ -402,6 +412,7 @@ impl CsrFile {
             seip_external: false,
             epc_ialign32: true,
             fp_enabled: false,
+            translation_epoch: 0,
         }
     }
 
@@ -680,11 +691,21 @@ impl CsrFile {
         self.csrs.satp
     }
 
+    /// Monotonic translation-control CSR epoch, incremented on `satp` writes
+    /// and on `mstatus`/`sstatus` changes to `SUM`, `MXR`, `MPRV`, or `MPP`.
+    #[inline]
+    pub(crate) fn translation_epoch(&self) -> u64 {
+        self.translation_epoch
+    }
+
     /// Write `mstatus` as a Hart-owned transition (trap entry or return),
     /// applying the field rules but not the current privilege view.
     pub(crate) fn set_mstatus(&mut self, value: u64) {
         let old_value = self.csrs.mstatus;
         let new_value = self.legal_mstatus(old_value, value);
+        if (old_value ^ new_value) & mstatus::TRANSLATION_CONTROL_MASK != 0 {
+            self.translation_epoch = self.translation_epoch.wrapping_add(1);
+        }
         self.csrs.mstatus = new_value;
         if let Some(writes) = &mut self.observed_writes {
             writes.push(CsrAccess {
@@ -738,6 +759,12 @@ impl CsrFile {
 
         if !Self::is_read_only_zero(addr) {
             let (target, legal) = self.legalize(addr, value);
+            if target == supervisor::SATP
+                || (target == machine::MSTATUS
+                    && (self.csrs.mstatus ^ legal) & mstatus::TRANSLATION_CONTROL_MASK != 0)
+            {
+                self.translation_epoch = self.translation_epoch.wrapping_add(1);
+            }
             self.csrs.set(target, legal);
         }
 

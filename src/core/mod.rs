@@ -8,6 +8,8 @@ pub(crate) mod fast;
 pub mod observation;
 mod observed_memory;
 mod translation;
+#[cfg(test)]
+pub(crate) use translation::SoftwareTlbStats;
 pub mod trap;
 use crate::csr::{machine, mstatus, CsrFile};
 use crate::decode::{DecodeError, DecodedInstruction, InstructionDecoder, Opcode};
@@ -493,6 +495,13 @@ pub struct RiscvCore {
     current_instruction_length: u8,
     /// Lazy direct-mapped cache of pre-decoded basic blocks for the fast path.
     fast_cache: Option<Box<fast::FastBlockCache>>,
+    /// Native RAM committed-write generation and physical window binding,
+    /// present only when the Hart is connected to the native `SimpleMemory`
+    /// route (dev-plan D2). Absent on TLM and custom physical-port routes so
+    /// those never bypass walks.
+    native_ram_tlb: Option<translation::NativeRamTlbBinding>,
+    /// Hart-owned software TLB for unobserved native RAM execution (dev-plan D2).
+    software_tlb: Option<Box<translation::SoftwareTlb>>,
 }
 
 /// Memory adapter for virtual to physical address translation
@@ -1053,9 +1062,42 @@ impl RiscvCore {
             isa: crate::machine::IsaProfile::Rv64ima,
             current_instruction_length: 4,
             fast_cache: None,
+            native_ram_tlb: None,
+            software_tlb: None,
         };
         core.set_isa_profile(crate::machine::IsaProfile::Rv64ima);
         core
+    }
+
+    /// Attaches the native RAM committed-write generation handle and
+    /// guest-physical RAM window `(ram_base, ram_size)` so the Hart enables
+    /// its software TLB on unobserved native RAM turns (dev-plan D2).
+    pub(crate) fn enable_native_ram_tlb(
+        &mut self,
+        ram_write_gen: Arc<std::sync::atomic::AtomicU64>,
+        ram_base: u64,
+        ram_size: usize,
+    ) {
+        let write_gen = ram_write_gen.load(std::sync::atomic::Ordering::Acquire);
+        let csr_epoch = self.state.csr.translation_epoch();
+        let satp = self.state.csr.satp();
+        let mstatus_ctrl = self.state.csr.mstatus() & mstatus::TRANSLATION_CONTROL_MASK;
+        self.native_ram_tlb = Some(translation::NativeRamTlbBinding {
+            write_gen: ram_write_gen,
+            ram_base,
+            ram_size,
+        });
+        self.software_tlb = Some(Box::new(translation::SoftwareTlb::with_epochs(
+            write_gen,
+            csr_epoch,
+            satp,
+            mstatus_ctrl,
+        )));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn software_tlb_stats(&self) -> Option<translation::SoftwareTlbStats> {
+        self.software_tlb.as_deref().map(|tlb| tlb.stats())
     }
 
     /// Install the Machine-selected ISA profile (contract D3).
@@ -1129,6 +1171,8 @@ impl RiscvCore {
     ) {
         self.instruction_access = Some(instruction_access);
         self.data_access = Some(data_access);
+        self.native_ram_tlb = None;
+        self.software_tlb = None;
     }
 
     /// Preserve the legacy typed alignment rule for one native RAM mapping.
@@ -1385,7 +1429,12 @@ impl RiscvCore {
             Self::debug_sized_access(&mut adapter, addr, size, store)
         };
         match result {
-            Ok(value) => Ok(value),
+            Ok(value) => {
+                if store.is_some() {
+                    self.invalidate_tlb();
+                }
+                Ok(value)
+            }
             Err(error) => Err(self.debug_mem_fault(error)),
         }
     }
@@ -1991,6 +2040,7 @@ impl RiscvCore {
         // base, and rs2 keeps the architectural store/AMO operand even when
         // rs2 == rs1.
         let mut translation_delta: Option<u64> = None;
+        let mut translated_data_pa: Option<u64> = None;
         if let Some((is_store, address, _)) = data_access {
             let kind = if is_store {
                 translation::AccessKind::Store
@@ -2002,6 +2052,7 @@ impl RiscvCore {
                 Ok(paddr) => {
                     // A data access exists only for a decoded instruction
                     // with an rs1 field; `Self::data_access` already read it.
+                    translated_data_pa = Some(paddr);
                     translation_delta = Some(paddr.wrapping_sub(address));
                 }
             }
@@ -2045,6 +2096,7 @@ impl RiscvCore {
             );
 
         if in_place_safe {
+            let pre_store_gen = self.begin_hart_store_tlb_tracking(data_access);
             let prev_len = self.state.instruction_length;
             self.state.instruction_length = instruction_length;
             let execution_result = if Self::uses_non_atomic_access(&decoded) {
@@ -2092,6 +2144,14 @@ impl RiscvCore {
                     return self.classify_execute_error(error, &decoded, pc_before, instruction);
                 }
             };
+            let committed_port_store =
+                self.data_access.is_some() && matches!(data_access, Some((true, _, _)));
+            self.finish_hart_store_tlb_tracking(
+                pre_store_gen,
+                translated_data_pa,
+                data_access,
+                committed_port_store,
+            );
 
             if decoded.opcode == Opcode::MiscMem
                 && decoded.funct3 == Some(crate::decode::Funct3::Sll)
@@ -2139,6 +2199,7 @@ impl RiscvCore {
         // any architectural destination/store effect.  This prevents partial
         // GPR/CSR/PC/privilege effects without pretending that external MMIO is
         // rollback-able.
+        let pre_store_gen = self.begin_hart_store_tlb_tracking(data_access);
         let mut staged = self.state.clone();
         staged.instruction_length = instruction_length;
         if self.observation_demand {
@@ -2147,6 +2208,7 @@ impl RiscvCore {
             staged.fpr.begin_observation(true);
         }
         let physical_access = self.data_access.clone();
+        let mut committed_port_store = false;
         let execution_result = if let (Opcode::Amo, Some(access)) =
             (decoded.opcode, &physical_access)
         {
@@ -2167,8 +2229,12 @@ impl RiscvCore {
                 }
             };
             let mut atomic_view = self.physical_atomic_adapter(&mut *port, translation_delta);
-            crate::isa::rv64a::execute_amo_port(&decoded, &mut staged, &mut atomic_view)
-                .map(|()| (None, decoded.rd))
+            crate::isa::rv64a::execute_amo_port(&decoded, &mut staged, &mut atomic_view).map(
+                |committed| {
+                    committed_port_store = committed;
+                    (None, decoded.rd)
+                },
+            )
         } else if !Self::uses_non_atomic_access(&decoded) && decoded.opcode != Opcode::Amo {
             let mut no_mem = NoMemory;
             self.executor
@@ -2193,6 +2259,7 @@ impl RiscvCore {
                         self.base_addr,
                         translation_delta.unwrap_or(0),
                     );
+                    committed_port_store = matches!(data_access, Some((true, _, _)));
                     self.executor
                         .execute_transition(&decoded, &mut staged, &mut memory)
                 }
@@ -2234,6 +2301,12 @@ impl RiscvCore {
                 return self.classify_execute_error(error, &decoded, pc_before, instruction);
             }
         };
+        self.finish_hart_store_tlb_tracking(
+            pre_store_gen,
+            translated_data_pa,
+            data_access,
+            committed_port_store,
+        );
 
         if decoded.opcode == Opcode::Amo && self.data_access.is_none() {
             if let Some(journal) = &self.memory_journal {
@@ -2269,6 +2342,19 @@ impl RiscvCore {
         let next_privilege = staged.privilege;
         let next_pc = staged.pc;
         self.state = staged;
+
+        if Self::is_sfence_vma(instruction) {
+            let rs1 = ((instruction >> 15) & 0x1F) as usize;
+            let rs2 = ((instruction >> 20) & 0x1F) as usize;
+            let vaddr = self.state.regs[rs1];
+            let asid = (self.state.regs[rs2] & crate::csr::SATP_ASID_IMPLEMENTED_MASK) as u16;
+            match (rs1 != 0, rs2 != 0) {
+                (false, false) => self.invalidate_tlb(),
+                (false, true) => self.invalidate_tlb_asid(asid),
+                (true, false) => self.invalidate_tlb_va(vaddr),
+                (true, true) => self.invalidate_tlb_va_asid(vaddr, asid),
+            }
+        }
 
         if self.verbose {
             eprintln!(
@@ -2802,6 +2888,59 @@ impl RiscvCore {
         };
         self.trap_handler = TrapHandler::new();
         self.invalidate_fast_cache();
+        self.invalidate_tlb();
+    }
+
+    /// Snapshots `SimpleMemory::write_generation` before a Hart-originated
+    /// store on the unobserved native RAM route so non-page-table data stores
+    /// preserve cached TLB entries while page-table stores invalidate them.
+    #[inline]
+    fn begin_hart_store_tlb_tracking(
+        &mut self,
+        data_access: Option<(bool, u64, u64)>,
+    ) -> Option<u64> {
+        if !self.software_tlb_enabled() {
+            return None;
+        }
+        if !matches!(data_access, Some((true, _, _))) {
+            return None;
+        }
+        self.sync_software_tlb();
+        self.native_ram_tlb
+            .as_ref()
+            .map(|binding| binding.write_gen.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    #[inline]
+    fn finish_hart_store_tlb_tracking(
+        &mut self,
+        pre_gen: Option<u64>,
+        translated_pa: Option<u64>,
+        data_access: Option<(bool, u64, u64)>,
+        committed_port_store: bool,
+    ) {
+        if !committed_port_store {
+            return;
+        }
+        let (Some(pre_gen), Some(paddr), Some((true, _, width))) =
+            (pre_gen, translated_pa, data_access)
+        else {
+            return;
+        };
+        let Some(binding) = self.native_ram_tlb.as_ref() else {
+            return;
+        };
+        // Only a store whose span lies wholly inside native RAM actually
+        // committed a native-RAM write; MMIO/device stores never bump
+        // `SimpleMemory::write_generation` and must never mask a concurrent
+        // host PTE write.
+        if !binding.contains_span(paddr, width as usize) {
+            return;
+        }
+        let post_gen = binding.write_gen.load(std::sync::atomic::Ordering::Acquire);
+        if let Some(tlb) = self.software_tlb.as_deref_mut() {
+            tlb.note_hart_ram_write(paddr, width, pre_gen, post_gen);
+        }
     }
 
     /// Run until the core budget is exhausted.  This compatibility method
