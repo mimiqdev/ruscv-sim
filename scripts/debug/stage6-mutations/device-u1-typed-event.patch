@@ -1,8 +1,7 @@
-diff --git a/src/executor.rs b/src/executor.rs
-index 7aa6608..c25bca2 100644
---- a/src/executor.rs
-+++ b/src/executor.rs
-@@ -1419,14 +1419,10 @@ impl MemoryInterface for SystemBus {
+diff --git a/src/executor/bus.rs b/src/executor/bus.rs
+--- a/src/executor/bus.rs
++++ b/src/executor/bus.rs
+@@ -1327,14 +1327,10 @@
              let offset = addr - self.uart_base;
              // device D4: the typed byte write publishes through the UART sink,
              // exactly as the raw and device paths do.

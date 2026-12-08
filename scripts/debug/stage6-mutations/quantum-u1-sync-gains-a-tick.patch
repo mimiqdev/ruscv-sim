@@ -1,8 +1,7 @@
-diff --git i/src/executor.rs w/src/executor.rs
-index 1ccd3dd..9e68290 100644
---- i/src/executor.rs
-+++ w/src/executor.rs
-@@ -519,7 +519,11 @@ impl SystemBus {
+diff --git a/src/executor/bus.rs b/src/executor/bus.rs
+--- a/src/executor/bus.rs
++++ b/src/executor/bus.rs
+@@ -405,7 +405,11 @@
      pub(crate) fn commit_local_time(&mut self, count: bool) -> bool {
          let moved = self.local_offset != 0;
          if moved {

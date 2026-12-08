@@ -404,7 +404,17 @@ fn standard_facades_route_admitted_atomics_only_through_one_validated_envelope()
     // unported constructor's typed path remains an explicit compatibility
     // adapter, not a facade route.
     let core = std::fs::read_to_string("src/core/mod.rs").unwrap();
-    let executor = std::fs::read_to_string("src/executor.rs").unwrap();
+    let native = std::fs::read_to_string("src/executor/native.rs").unwrap();
+    // Every non-test executor source file, so the construction count below
+    // covers the whole module.
+    let mut executor = std::fs::read_to_string("src/executor.rs").unwrap();
+    for entry in std::fs::read_dir("src/executor").unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if name != "tests.rs" && !name.ends_with("_tests.rs") {
+            executor.push_str(&std::fs::read_to_string(path).unwrap());
+        }
+    }
     let amo_start = core
         .find("let execution_result = if let (Opcode::Amo, Some(access))")
         .expect("AMO route in Hart step");
@@ -417,7 +427,7 @@ fn standard_facades_route_admitted_atomics_only_through_one_validated_envelope()
     assert!(!amo_route.contains("LegacyTypedMemoryAdapter"));
     assert!(!amo_route.contains("read_dword") && !amo_route.contains("write_dword"));
     assert!(core.contains("labeled non-conforming adapter"));
-    let native_runner = executor
+    let native_runner = native
         .split("pub fn load_and_run(")
         .nth(1)
         .unwrap()

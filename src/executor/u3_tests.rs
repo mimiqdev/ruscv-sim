@@ -239,10 +239,9 @@ fn native_attached_wfi_waits_for_dmi() {
 /// would wait forever, which the watchdog reports.
 #[test]
 fn silent_bitbang_socket_does_not_block_a_busy_program_buffer_command() {
-    use super::{
-        hold_for_debugger, BitbangSession, MachineConfig, OwnedMachine, PlatformKind,
-        RemoteBitbangConfig, RunControl,
-    };
+    use super::{hold_for_debugger, RunControl};
+    use crate::jtag::{BitbangSession, RemoteBitbangConfig};
+    use crate::machine::{MachineConfig, OwnedMachine, PlatformKind};
     use std::net::TcpStream;
     use std::sync::atomic::{AtomicU16, Ordering};
     use std::sync::Arc;

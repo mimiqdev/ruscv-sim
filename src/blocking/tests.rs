@@ -1026,7 +1026,18 @@ fn begin_transport_turn_has_one_guest_turn_call_site() {
     // `Installed::turn` opens the window, `Platform` forwards it to the slot and
     // the bus, and the host views and the debug paths must stay outside, because
     // every holder shares the same adapter state.
-    for (file, source, expected) in [
+    for (file, source, expected) in guest_turn_window_audit() {
+        assert_eq!(
+            source.matches(".begin_transport_turn()").count(),
+            expected,
+            "{file} changed its guest-turn window call sites"
+        );
+    }
+}
+
+/// Each audited file with its expected `.begin_transport_turn()` count.
+fn guest_turn_window_audit() -> Vec<(&'static str, &'static str, usize)> {
+    vec![
         ("machine/mod.rs", include_str!("../machine/mod.rs"), 1),
         (
             "machine/platform.rs",
@@ -1040,11 +1051,58 @@ fn begin_transport_turn_has_one_guest_turn_call_site() {
             0,
         ),
         ("executor.rs", include_str!("../executor.rs"), 0),
-    ] {
-        assert_eq!(
-            source.matches(".begin_transport_turn()").count(),
-            expected,
-            "{file} changed its guest-turn window call sites"
+        ("executor/bus.rs", include_str!("../executor/bus.rs"), 0),
+        ("executor/debug.rs", include_str!("../executor/debug.rs"), 0),
+        ("executor/flat.rs", include_str!("../executor/flat.rs"), 0),
+        ("executor/htif.rs", include_str!("../executor/htif.rs"), 0),
+        (
+            "executor/native.rs",
+            include_str!("../executor/native.rs"),
+            0,
+        ),
+        (
+            "executor/placement.rs",
+            include_str!("../executor/placement.rs"),
+            0,
+        ),
+        (
+            "executor/result.rs",
+            include_str!("../executor/result.rs"),
+            0,
+        ),
+        (
+            "executor/run_control.rs",
+            include_str!("../executor/run_control.rs"),
+            0,
+        ),
+    ]
+}
+
+#[test]
+fn begin_transport_turn_audit_lists_every_executor_product_file() {
+    // The audit table names each executor file because `include_str!` cannot
+    // read a directory; this keeps the table complete when a file is added.
+    let audited: Vec<&str> = guest_turn_window_audit()
+        .into_iter()
+        .map(|(file, _, _)| file)
+        .collect();
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/executor");
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // A subdirectory would hide its files from the flat table below.
+        // `fs::metadata` follows symlinks, so a symlinked directory counts too.
+        assert!(
+            !std::fs::metadata(entry.path()).unwrap().is_dir(),
+            "src/executor/{name}/ is a directory; extend guest_turn_window_audit and this guard"
+        );
+        if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") {
+            continue;
+        }
+        let file = format!("executor/{name}");
+        assert!(
+            audited.contains(&file.as_str()),
+            "add {file} to guest_turn_window_audit"
         );
     }
 }

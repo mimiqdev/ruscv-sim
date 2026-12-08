@@ -395,7 +395,7 @@ fn a_host_served_uart_window_refuses_the_typed_view() {
         uart,
         RAM_BASE,
         RAM_SIZE,
-        Some(super::DevicePath::with_host_uart(
+        Some(DevicePath::with_host_uart(
             target.clone(),
             Arc::new(InTreeHtif::new()),
         )),
@@ -673,7 +673,7 @@ fn run_with_log(
 ) -> (super::ExecutionResult, String) {
     let bytes = elf::elf_with_code(code, 0, true, false, 0x4000);
     let log = Arc::new(Mutex::new(Vec::new()));
-    let logger = super::CommitLogger::for_test(Box::new(CapturedLog(log.clone())));
+    let logger = crate::core::commits::CommitLogger::for_test(Box::new(CapturedLog(log.clone())));
     let hooks = super::NativeHooks {
         config: Some(config),
         ..super::NativeHooks::default()

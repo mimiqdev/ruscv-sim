@@ -1,8 +1,7 @@
-diff --git i/src/executor.rs w/src/executor.rs
-index 8c83251..a47cb3b 100644
---- i/src/executor.rs
-+++ w/src/executor.rs
-@@ -382,7 +382,7 @@ impl SystemBus {
+diff --git a/src/executor/bus.rs b/src/executor/bus.rs
+--- a/src/executor/bus.rs
++++ b/src/executor/bus.rs
+@@ -371,7 +371,7 @@
          advance: u64,
          checked: bool,
      ) -> Result<(), String> {
