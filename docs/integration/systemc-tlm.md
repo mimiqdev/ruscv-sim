@@ -802,19 +802,54 @@ to fail with its own assertion. It passes the
 same turn bound as the CLI's `--max-cycles` and wraps every run in a wall-clock
 `timeout`, so neither a guest loop nor a host defect can hang CI.
 
+## Host interrupts and bidirectional input
+
+The Host Interrupts and Bidirectional Devices contract (2026-12-08 amendments to
+ADR-0003 and ADR-0004) extends the same C ABI with four append-only entry points
+and no struct-layout changes:
+
+- `ruscv_machine_set_external_irq(machine, source_id, level)` asserts
+  (`level != 0`) or deasserts (`level == 0`) one PLIC external interrupt source
+  (`1 <= source_id < RUSCV_PLIC_NUM_SOURCES`, where `RUSCV_PLIC_NUM_SOURCES` is
+  `32`). The native Platform retains ownership of the PLIC, its per-source
+  PLIC 1.0.0 level gateways, and the presented `MEIP`/`SEIP` lines. Source `1`
+  remains aliased to the simulator-only level word at `0x4000_0000`, and source
+  `RUSCV_PLIC_UART_SOURCE` (`10`) is wired to the in-tree `Uart16550` interrupt
+  line when no host target serves `RUSCV_DEVICE_UART` (and left solely to host
+  `ruscv_machine_set_external_irq` when a host UART target is attached).
+- `ruscv_machine_uart_receive(machine, byte)` delivers one host-to-guest byte
+  into the UART window between grants: into the in-tree `Uart16550` RX FIFO
+  (reconciling PLIC source `10`) when in-tree, or to `ruscv_device.receive`
+  under the non-reentrant callback guard when `RUSCV_DEVICE_UART` is
+  host-served.
+- `ruscv_machine_htif_fromhost(machine, value)` and
+  `ruscv_machine_htif_read_fromhost(machine, out)` write and read the installed
+  image's RAM-resident `fromhost` doubleword (parsed from the ELF `.fromhost`
+  section or `fromhost` symbol) through the selected RAM slot's debug transport
+  (`transport_dbg` on the TLM route), leaving the fixed `0x4000_8000` eight-byte
+  HTIF MMIO window unchanged.
+
+All four entries run strictly between grants on the creating thread (never
+re-entrantly from inside any target callback, where they return
+`RUSCV_ERROR_REENTRANT`), always execute at zero quantum local offset, and reset
+cleanly on `ruscv_machine_reset` or `ruscv_machine_load_elf` so no interrupt
+level, buffered RX byte, or `fromhost` value crosses a generation. Presented
+`MEIP`/`SEIP` lines are sampled at the start of the next grant and wake a
+WFI-waiting Hart through its existing `mip & mie` predicate.
+
 ## Open items
 
-- SystemC-modeled interrupt lines, which need their own contract.
+- Host-served CLINT and PLIC TLM device targets (CLINT and PLIC remain native
+  Platform devices).
 - Device host time and suspension: a device target that lets host time pass and
   reports it as host elapsed time, which needs a per-window suspension
   declaration and must compose with the quantum or refuse it. The modeled delay
   half is implemented here: the annotation is charged inside the existing
   reserve, so the turn bound and the grant horizon keep their values (delay D8).
-- HTIF fromhost, console input and syscall proxying: the endpoint has no
-  host-to-guest direction, the ABI has no entry that publishes a fromhost word,
-  and the crate decodes no HTIF device code (htif D3/D5). These are retained
-  directions of the [current contract](../dev-plan.md) §5 and need their own
-  contract.
+- Fixed-window HTIF console decoding and syscall proxying: RAM-resident
+  `fromhost` write/read is now supported through `Machine` and the C ABI, while
+  the fixed `0x4000_8000` eight-byte MMIO endpoint remains `tohost`-only and the
+  crate decodes no HTIF console or syscall payloads.
 - More than one outstanding transaction, on the non-blocking path or a device
   window, and pipelining.
 

@@ -9986,3 +9986,162 @@ fn fd_fast_batch_executes_bare_and_sv39_fp_loops_and_tracks_fs_dirty() {
     assert_eq!(owned.state().regs[12], 0);
     drop(th_batch);
 }
+
+#[test]
+fn fast_batch_yields_immediately_for_host_external_irq_and_observes_fromhost() {
+    // Prove unobserved native fast batches observe host-injected PLIC IRQs
+    // immediately (zero deferred instructions) and observe `write_fromhost`
+    // writes into RAM without stale cache/TLB state.
+    const TOHOST: u64 = elf::TOHOST;
+    const FROMHOST: u64 = elf::TOHOST + 8;
+    const PLIC_BASE: u64 = crate::executor::SYSTEM_BUS_PLIC_BASE;
+    const SRC: u32 = 7;
+
+    let mut code = Vec::new();
+    // Configure PLIC source 7 priority=2, enable ctx0 bit 7, threshold=0
+    let load32 = |out: &mut Vec<u32>, rd: u8, val: u64| {
+        let low = (val & 0xfff) as i32;
+        let (hi, lo) = if low >= 0x800 {
+            (((val >> 12).wrapping_add(1)) as u32, low - 0x1000)
+        } else {
+            ((val >> 12) as u32, low)
+        };
+        out.push(elf::lui(rd, hi & 0xfffff));
+        if lo != 0 {
+            out.push(elf::addi(rd, rd, lo));
+        }
+        if (val & 0x8000_0000) != 0 {
+            out.push(elf::slli(rd, rd, 32));
+            out.push(
+                (32u32 << 20) | ((rd as u32) << 15) | (0b101 << 12) | ((rd as u32) << 7) | 0x13,
+            );
+        }
+    };
+    let sw = |rs2: u32, rs1: u32, imm: i32| -> u32 {
+        let imm = imm as u32;
+        ((imm & 0xfe0) << 20)
+            | (rs2 << 20)
+            | (rs1 << 15)
+            | (0b010 << 12)
+            | ((imm & 0x1f) << 7)
+            | 0x23
+    };
+    let lw = |rd: u32, rs1: u32, imm: i32| -> u32 {
+        (((imm as u32) & 0xfff) << 20) | (rs1 << 15) | (0b010 << 12) | (rd << 7) | 0x03
+    };
+    let csrrw = |rd: u32, csr: u32, rs1: u32| -> u32 {
+        (csr << 20) | (rs1 << 15) | (0b001 << 12) | (rd << 7) | 0x73
+    };
+    let csrrs = |rd: u32, csr: u32, rs1: u32| -> u32 {
+        (csr << 20) | (rs1 << 15) | (0b010 << 12) | (rd << 7) | 0x73
+    };
+
+    load32(&mut code, 5, PLIC_BASE + (SRC as u64) * 4);
+    code.push(elf::addi(6, 0, 2));
+    code.push(sw(6, 5, 0));
+    load32(&mut code, 5, PLIC_BASE + 0x2000);
+    code.push(elf::addi(6, 0, 1 << SRC));
+    code.push(sw(6, 5, 0));
+    load32(&mut code, 5, PLIC_BASE + 0x20_0000);
+    code.push(sw(0, 5, 0));
+    load32(&mut code, 22, PLIC_BASE + 0x20_0004);
+    load32(&mut code, 27, FROMHOST);
+
+    let mtvec_idx = code.len();
+    code.extend_from_slice(&[0; 4]);
+    code.push(csrrw(0, 0x305, 5)); // mtvec
+
+    // Enable MEIE (bit 11) + mstatus.MIE (bit 3)
+    code.push(elf::addi(5, 0, 1));
+    code.push(elf::slli(5, 5, 11));
+    code.push(csrrw(0, 0x304, 5));
+    code.push(elf::addi(5, 0, 8));
+    code.push(csrrs(0, 0x300, 5));
+
+    // Tight RAM polling loop on `fromhost` (runs inside fast batch!)
+    let loop_pc = elf::BASE + (code.len() * 4) as u64;
+    code.push(elf::ld(10, 27, 0));
+    code.push(elf::beq(10, 0, -4));
+    // Once fromhost != 0, store to x11 and spin
+    code.push(elf::addi(11, 10, 0));
+    code.push(elf::beq(0, 0, 0));
+
+    // Trap handler: claim & complete PLIC, record IRQ in x21, increment x20, mret
+    let handler_pc = elf::BASE + (code.len() * 4) as u64;
+    {
+        let low = (handler_pc & 0xfff) as i32;
+        let (hi, lo) = if low >= 0x800 {
+            (((handler_pc >> 12).wrapping_add(1)) as u32, low - 0x1000)
+        } else {
+            ((handler_pc >> 12) as u32, low)
+        };
+        code[mtvec_idx] = elf::lui(5, hi & 0xfffff);
+        code[mtvec_idx + 1] = elf::addi(5, 5, lo);
+        code[mtvec_idx + 2] = elf::slli(5, 5, 32);
+        code[mtvec_idx + 3] = (32u32 << 20) | (5 << 15) | (0b101 << 12) | (5 << 7) | 0x13;
+    }
+    code.push(lw(21, 22, 0));
+    code.push(sw(21, 22, 0));
+    code.push(elf::addi(20, 20, 1));
+    code.push(0x3020_0073); // mret
+
+    let image =
+        Arc::new(LoadImage::parse(&elf::elf_with_code(&code, 0, true, false, 0x4000)).unwrap());
+    let mut config = MachineConfig::new(PlatformKind::Native);
+    config.fromhost_override = Some(FROMHOST);
+    let mut owned = OwnedMachine::new(config, image).unwrap();
+
+    // Step through setup until we enter the `fromhost` polling loop.
+    for _ in 0..64 {
+        if owned.state().pc == loop_pc {
+            break;
+        }
+        let _ = owned.step(false).unwrap();
+    }
+    assert_eq!(owned.state().pc, loop_pc);
+
+    // Confirm the polling loop runs inside `run_fast_batch`.
+    let b1 = owned.run_fast_batch(20, TOHOST).unwrap();
+    assert_eq!(
+        b1.outcome.executed, 20,
+        "polling loop must run in fast batch"
+    );
+    drop(b1);
+
+    // Inject host external IRQ source 7 (then deassert so it fires once):
+    // `run_fast_batch` MUST yield immediately with executed == 0 (zero deferred insns)!
+    owned.set_external_irq(SRC, true).unwrap();
+    owned.set_external_irq(SRC, false).unwrap();
+    let b2 = owned.run_fast_batch(20, TOHOST).unwrap();
+    assert_eq!(
+        b2.outcome.executed, 0,
+        "fast batch must yield immediately when a takeable external IRQ is pending"
+    );
+    drop(b2);
+
+    // Single-step enters the trap handler on the very next turn and returns to loop.
+    let trap_turn = owned.step(false).unwrap();
+    assert!(matches!(
+        trap_turn.hart.outcome,
+        StepOutcome::TrapEntered(_)
+    ));
+    assert_eq!(owned.state().pc, handler_pc);
+    drop(trap_turn);
+    for _ in 0..8 {
+        let _ = owned.step(false).unwrap();
+        if owned.state().regs[20] == 1 && owned.state().pc == loop_pc {
+            break;
+        }
+    }
+    assert_eq!(owned.state().regs[20], 1);
+    assert_eq!(owned.state().regs[21], SRC as u64);
+
+    // Now push a `fromhost` value from the host and resume in `run_fast_batch`:
+    // the fast batch MUST immediately observe the written RAM doubleword!
+    owned.write_fromhost(0x42).unwrap();
+    assert_eq!(owned.read_fromhost().unwrap(), 0x42);
+    let b3 = owned.run_fast_batch(10, TOHOST).unwrap();
+    assert!(b3.outcome.executed > 0);
+    drop(b3);
+    assert_eq!(owned.state().regs[11], 0x42);
+}

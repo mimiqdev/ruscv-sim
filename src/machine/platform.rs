@@ -42,6 +42,7 @@ pub(super) struct Platform {
     pub placement: ImagePlacement,
     pub selected_tohost: u64,
     pub ram_tohost_offset: Option<u64>,
+    pub ram_fromhost_offset: Option<u64>,
     /// The in-tree UART register file, or `None` when a host target serves the
     /// window or the Platform is flat (device D5).
     uart: Option<Arc<Mutex<Uart16550>>>,
@@ -312,6 +313,22 @@ impl Platform {
         };
         let ram_tohost_offset = offset
             .filter(|offset| crate::memory::contains_range(0, image.memory_size(), *offset, 8));
+        let declared_fromhost = image.fromhost();
+        let ram_fromhost_offset = match config.platform {
+            PlatformKind::Native => config
+                .fromhost_override
+                .or(declared_fromhost)
+                // Validate eight-byte alignment in the native bus address space
+                // before converting to a storage offset (segments may start at
+                // non-8-byte-aligned addresses).
+                .filter(|addr| addr.is_multiple_of(8))
+                .and_then(|addr| addr.checked_sub(image.base_addr())),
+            PlatformKind::Flat => declared_fromhost
+                .and_then(|addr| addr.checked_sub(image.base_addr()))
+                .or(config.fromhost_override)
+                .filter(|offset| offset.is_multiple_of(8)),
+        }
+        .filter(|offset| crate::memory::contains_range(0, image.memory_size(), *offset, 8));
         Ok(Self {
             ram,
             typed,
@@ -322,6 +339,7 @@ impl Platform {
             placement,
             selected_tohost,
             ram_tohost_offset,
+            ram_fromhost_offset,
             uart,
             host_uart,
             events,
@@ -694,20 +712,58 @@ impl Platform {
     /// Injects one byte into the UART window's receive direction (device D5).
     ///
     /// A host-served window receives through the target's `receive`; an in-tree
-    /// window keeps its register file.  A Platform without a UART window has
-    /// nothing to receive through, which is [`MachineError::NoUart`].
+    /// window pushes into `Uart16550` and reconciles PLIC source 10. A Platform
+    /// without a UART window has nothing to receive through, which is
+    /// [`MachineError::NoUart`].
     pub fn receive_uart(&self, byte: u8) -> Result<(), MachineError> {
         if let Some(target) = &self.host_uart {
             target.receive(byte);
             return Ok(());
         }
-        self.uart
-            .as_ref()
-            .ok_or(MachineError::NoUart)?
-            .lock()
-            .map_err(|_| MachineError::Poisoned)?
-            .receive_byte(byte);
+        if let Some(bus) = &self.bus {
+            return bus
+                .lock()
+                .map_err(|_| MachineError::Poisoned)?
+                .receive_in_tree_uart(byte)
+                .map_err(|_| MachineError::Poisoned);
+        }
+        Err(MachineError::NoUart)
+    }
+
+    /// Asserts or deasserts one PLIC external interrupt source level
+    /// (`1..SYSTEM_BUS_PLIC_NUM_SOURCES`) on the native Platform.
+    pub fn set_external_irq(&self, source_id: u32, level: bool) -> Result<(), MachineError> {
+        let bus = self.bus.as_ref().ok_or(MachineError::NoPlic)?;
+        let mut bus = bus.lock().map_err(|_| MachineError::Poisoned)?;
+        if !bus.set_plic_source_level(source_id, level) {
+            return Err(MachineError::InvalidExternalIrq(source_id));
+        }
         Ok(())
+    }
+
+    /// Writes one 64-bit host-to-guest value to the RAM-resident `fromhost`
+    /// mailbox via byte-span transfer (supporting non-8-byte-aligned segment
+    /// bases while preserving bus-address alignment).
+    pub fn write_fromhost(&self, value: u64) -> Result<(), MachineError> {
+        let offset = self
+            .ram_fromhost_offset
+            .ok_or(MachineError::NoRamFromhost)?;
+        self.ram.host_write(offset, &value.to_le_bytes())?;
+        Ok(())
+    }
+
+    /// Reads the RAM-resident `fromhost` mailbox via byte-span transfer.
+    pub fn read_fromhost(&self) -> Result<u64, MachineError> {
+        let offset = self
+            .ram_fromhost_offset
+            .ok_or(MachineError::NoRamFromhost)?;
+        let bytes = self.ram.host_read(offset, 8)?;
+        let raw: [u8; 8] = bytes.try_into().map_err(|_| {
+            MachineError::Memory(crate::memory::MemoryError::Backend(
+                "short fromhost read".into(),
+            ))
+        })?;
+        Ok(u64::from_le_bytes(raw))
     }
     pub fn signature(&self, image: &LoadImage) -> Option<Result<Vec<u8>, String>> {
         image.signature().map(|info| {

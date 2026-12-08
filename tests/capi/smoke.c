@@ -2303,6 +2303,352 @@ static void quantum_config_case(const char *guest)
     free(target);
 }
 
+/* Write a guest ELF with both `.tohost` (TOHOST) and `.fromhost` (TOHOST + 8). */
+static int write_bidir_guest(const char *path, const uint32_t *instructions, size_t count)
+{
+    size_t code_size = count * sizeof(instructions[0]);
+    size_t file_data_size = FILE_DATA_SIZE;
+    size_t section_table = (SEGMENT_OFFSET + file_data_size + 7u) & ~(size_t)7u;
+    const char names[] = "\0.tohost\0.fromhost\0.shstrtab\0";
+    size_t names_size = sizeof(names);
+    size_t string_table = section_table + 4u * 64u;
+    size_t elf_size = string_table + names_size;
+    uint8_t *elf;
+    uint8_t *segment;
+    FILE *file;
+    size_t i;
+
+    if (code_size > file_data_size) {
+        return -1;
+    }
+    elf = calloc(1, elf_size);
+    if (elf == NULL) {
+        return -1;
+    }
+    memcpy(elf, "\x7f" "ELF", 4);
+    elf[4] = 2;
+    elf[5] = 1;
+    elf[6] = 1;
+    put_u16(elf, 16, 2);
+    put_u16(elf, 18, 243);
+    put_u32(elf, 20, 1);
+    put_u64(elf, 24, BASE);
+    put_u64(elf, 32, 64);
+    put_u64(elf, 40, section_table);
+    put_u16(elf, 52, 64);
+    put_u16(elf, 54, 56);
+    put_u16(elf, 56, 1);
+    put_u16(elf, 58, 64);
+    put_u16(elf, 60, 4);
+    put_u16(elf, 62, 3);
+
+    put_u32(elf, 64, 1);
+    put_u32(elf, 68, 7);
+    put_u64(elf, 72, SEGMENT_OFFSET);
+    put_u64(elf, 80, BASE);
+    put_u64(elf, 88, BASE);
+    put_u64(elf, 96, file_data_size);
+    put_u64(elf, 104, MEMORY_SIZE);
+    put_u64(elf, 112, 0x1000);
+
+    segment = elf + SEGMENT_OFFSET;
+    for (i = 0; i < count; i += 1) {
+        put_u32(segment, i * 4, instructions[i]);
+    }
+
+    put_section(elf, section_table + 64, 1, 1, 3, TOHOST,
+                SEGMENT_OFFSET + TOHOST_OFFSET, 8, 8);
+    put_section(elf, section_table + 128, 9, 1, 3, TOHOST + 8u,
+                SEGMENT_OFFSET + TOHOST_OFFSET + 8u, 8, 8);
+    put_section(elf, section_table + 192, 19, 3, 0, 0, string_table,
+                names_size, 1);
+    memcpy(elf + string_table, names, names_size);
+
+    file = fopen(path, "wb");
+    if (file == NULL) {
+        free(elf);
+        return -1;
+    }
+    if (fwrite(elf, 1, elf_size, file) != elf_size) {
+        fclose(file);
+        free(elf);
+        return -1;
+    }
+    fclose(file);
+    free(elf);
+    return 0;
+}
+
+/* Additional RV64I helpers for the host-interrupt & bidirectional-device smoke guest. */
+static uint32_t enc_sw(int rs2, int rs1, int imm)
+{
+    uint32_t u = (uint32_t)imm;
+    return ((u & 0xfe0u) << 20) | ((uint32_t)rs2 << 20) | ((uint32_t)rs1 << 15) |
+           (2u << 12) | ((u & 0x1fu) << 7) | 0x23u;
+}
+static uint32_t enc_add(int rd, int rs1, int rs2)
+{
+    return ((uint32_t)rs2 << 20) | ((uint32_t)rs1 << 15) | ((uint32_t)rd << 7) | 0x33u;
+}
+static uint32_t enc_srli(int rd, int rs1, int shamt)
+{
+    return (((uint32_t)shamt & 0x3fu) << 20) | ((uint32_t)rs1 << 15) |
+           (5u << 12) | ((uint32_t)rd << 7) | 0x13u;
+}
+static uint32_t enc_csrrw(int rd, uint32_t csr, int rs1)
+{
+    return (csr << 20) | ((uint32_t)rs1 << 15) | (1u << 12) | ((uint32_t)rd << 7) | 0x73u;
+}
+
+static int build_bidir_irq_guest(const char *path)
+{
+    /* Guest enables UART MCR.OUT2 + IER.ERBFI, enables PLIC source 10 (UART) and
+     * source 3 (external IRQ) on ctx 0, enables MEIE (mstatus.MIE=0), waits in WFI,
+     * claims+completes PLIC, reads UART RBR, reads+clears `.fromhost`, and exits
+     * with (irq_id + rbr + fromhost_low). */
+    const uint32_t instructions[] = {
+        /* x18 = 0x1000_0000 (UART) */
+        enc_lui(18, 0x10000u),
+        enc_addi(5, 0, 0x08),
+        enc_sb(5, 18, 4), /* MCR = OUT2 */
+        enc_addi(5, 0, 0x01),
+        enc_sb(5, 18, 1), /* IER = ERBFI */
+        /* PLIC source 3 & 10 priority = 2 */
+        enc_lui(5, 0x0c000u),
+        enc_addi(6, 0, 2),
+        enc_sw(6, 5, 3 * 4),
+        enc_sw(6, 5, (int)(RUSCV_PLIC_UART_SOURCE * 4u)),
+        /* PLIC enable ctx 0: bits 3 and 10 */
+        enc_lui(5, 0x0c002u),
+        enc_addi(6, 0, (1 << 3) | (1 << RUSCV_PLIC_UART_SOURCE)),
+        enc_sw(6, 5, 0),
+        /* PLIC threshold ctx 0 = 0; x22 = claim/complete ctx 0 */
+        enc_lui(5, 0x0c200u),
+        enc_sw(0, 5, 0),
+        enc_addi(22, 5, 4),
+        /* mie = MEIE (1 << 11) */
+        enc_addi(5, 0, 1),
+        enc_slli(5, 5, 11),
+        enc_csrrw(0, 0x304u, 5),
+        /* WFI until host asserts source 3 or pushes UART RX byte */
+        0x10500073u,
+        enc_lw(21, 22, 0),     /* claim */
+        enc_lbu(19, 18, 0),    /* RBR */
+        enc_sw(21, 22, 0),     /* complete */
+        /* x28 = TOHOST (0x8000_1000 zero-extended), x27 = FROMHOST (+8) */
+        enc_lui(28, 0x80001u),
+        enc_slli(28, 28, 32),
+        enc_srli(28, 28, 32),
+        enc_ld(20, 28, 8),     /* read fromhost */
+        enc_sd(0, 28, 8),      /* clear fromhost */
+        enc_add(29, 21, 19),
+        enc_add(29, 29, 20),
+        enc_addi(30, 0, 1),
+        enc_slli(30, 30, 63),
+        enc_add(29, 29, 30),
+        enc_sd(29, 28, 0),     /* write tohost */
+        0x0000006fu,           /* j . */
+    };
+    return write_bidir_guest(path, instructions,
+                             sizeof(instructions) / sizeof(instructions[0]));
+}
+
+typedef struct {
+    ruscv_machine *handle;
+    int received_count;
+    uint8_t last_byte;
+    int reentry_irq_status;
+} bidir_uart_state;
+
+static void bidir_uart_b_transport(void *user, ruscv_payload *payload)
+{
+    (void)user;
+    payload->status = RUSCV_TLM_OK;
+}
+
+static void bidir_uart_receive_cb(void *user, uint8_t byte)
+{
+    bidir_uart_state *st = (bidir_uart_state *)user;
+    st->received_count += 1;
+    st->last_byte = byte;
+    st->reentry_irq_status = ruscv_machine_set_external_irq(st->handle, 3u, 1);
+}
+
+static int32_t bidir_uart_reset_cb(void *user)
+{
+    (void)user;
+    return 1;
+}
+
+typedef struct {
+    ruscv_machine *handle;
+    int32_t irq_status;
+    int32_t rx_status;
+    int32_t fh_write_status;
+    int32_t fh_read_status;
+} foreign_bidir_call;
+
+static void *foreign_bidir_thread(void *arg)
+{
+    foreign_bidir_call *call = (foreign_bidir_call *)arg;
+    uint64_t val = 0u;
+    call->irq_status = ruscv_machine_set_external_irq(call->handle, 3u, 1);
+    call->rx_status = ruscv_machine_uart_receive(call->handle, 'X');
+    call->fh_write_status = ruscv_machine_htif_fromhost(call->handle, 1u);
+    call->fh_read_status = ruscv_machine_htif_read_fromhost(call->handle, &val);
+    return NULL;
+}
+
+static void host_interrupts_and_bidir_case(const char *bidir_guest, const char *plain_guest)
+{
+    ruscv_machine *handle = NULL;
+    ruscv_grant g1, g2;
+    ruscv_result res;
+    uint64_t fh = 99u;
+    int status;
+
+    check(RUSCV_PLIC_NUM_SOURCES == 32u && RUSCV_PLIC_UART_SOURCE == 10u,
+          "PLIC source constants match the header contract");
+    check(ruscv_machine_set_external_irq(NULL, 1u, 1) == RUSCV_ERROR_INVALID_ARGUMENT &&
+              ruscv_machine_uart_receive(NULL, 'A') == RUSCV_ERROR_INVALID_ARGUMENT &&
+              ruscv_machine_htif_fromhost(NULL, 1u) == RUSCV_ERROR_INVALID_ARGUMENT &&
+              ruscv_machine_htif_read_fromhost(NULL, &fh) == RUSCV_ERROR_INVALID_ARGUMENT &&
+              ruscv_machine_htif_read_fromhost(NULL, NULL) == RUSCV_ERROR_INVALID_ARGUMENT,
+          "host input entries reject NULL handles and NULL outputs");
+
+    /* 1. Native handle: foreign-thread refusal, sensitive reset isolation,
+     *    in-tree UART RX -> PLIC 10 + `.fromhost` round-trip, and panic poison. */
+    handle = create_machine(NULL, RUSCV_ISA_RV64IMAFDC, TICK_FS, &status);
+    check(status == RUSCV_OK && handle != NULL, "create native handle for bidir smoke");
+    if (handle != NULL) {
+        pthread_t thread;
+        foreign_bidir_call foreign;
+
+        check(ruscv_machine_set_external_irq(handle, 1u, 1) == RUSCV_ERROR_NO_IMAGE &&
+                  ruscv_machine_uart_receive(handle, 'A') == RUSCV_ERROR_NO_IMAGE &&
+                  ruscv_machine_htif_fromhost(handle, 1u) == RUSCV_ERROR_NO_IMAGE &&
+                  ruscv_machine_htif_read_fromhost(handle, &fh) == RUSCV_ERROR_NO_IMAGE,
+              "host input entries reject calls before load");
+
+        check(ruscv_machine_load_elf(handle, plain_guest) == RUSCV_OK,
+              "load plain guest without .fromhost");
+        check(ruscv_machine_htif_fromhost(handle, 1u) == RUSCV_ERROR_CONFIG &&
+                  ruscv_machine_htif_read_fromhost(handle, &fh) == RUSCV_ERROR_CONFIG,
+              "fromhost entries return CONFIG when the ELF declares no fromhost");
+
+        check(ruscv_machine_load_elf(handle, bidir_guest) == RUSCV_OK,
+              "load bidir IRQ guest with .fromhost");
+        check(ruscv_machine_set_external_irq(handle, 0u, 1) == RUSCV_ERROR_INVALID_ARGUMENT &&
+                  ruscv_machine_set_external_irq(handle, RUSCV_PLIC_NUM_SOURCES, 1) ==
+                      RUSCV_ERROR_INVALID_ARGUMENT,
+              "set_external_irq rejects source 0 and source 32");
+
+        /* Foreign thread must be rejected for all four new entries. */
+        memset(&foreign, 0, sizeof(foreign));
+        foreign.handle = handle;
+        check(pthread_create(&thread, NULL, foreign_bidir_thread, &foreign) == 0 &&
+                  pthread_join(thread, NULL) == 0 &&
+                  foreign.irq_status == RUSCV_ERROR_NOT_CREATOR_THREAD &&
+                  foreign.rx_status == RUSCV_ERROR_NOT_CREATOR_THREAD &&
+                  foreign.fh_write_status == RUSCV_ERROR_NOT_CREATOR_THREAD &&
+                  foreign.fh_read_status == RUSCV_ERROR_NOT_CREATOR_THREAD,
+              "all four host input entries reject calls from a foreign thread");
+
+        /* Sensitive reset isolation: leave source 3 asserted, a byte queued in UART RX,
+         * and `.fromhost` non-zero WITHOUT letting the guest consume them, then reset
+         * and verify none of them leak into the new generation. */
+        status = grant(handle, 0, 100u * TICK_FS, RUSCV_TURNS_UNBOUNDED, &g1);
+        check(status == RUSCV_OK && g1.facts.waiting == 1 && g1.facts.deadline_reached == 1,
+              "bidir guest parks in WFI across grant 1");
+        check(ruscv_machine_set_external_irq(handle, 3u, 1) == RUSCV_OK &&
+                  ruscv_machine_uart_receive(handle, 0x77u) == RUSCV_OK &&
+                  ruscv_machine_htif_fromhost(handle, 0x55u) == RUSCV_OK,
+              "seed unconsumed external IRQ, UART RX byte, and .fromhost before reset");
+        check(ruscv_machine_reset(handle) == RUSCV_OK, "reset with pending host inputs");
+        check(ruscv_machine_htif_read_fromhost(handle, &fh) == RUSCV_OK && fh == 0u,
+              "reset cleared unconsumed .fromhost to zero");
+        status = grant(handle, 0, 100u * TICK_FS, RUSCV_TURNS_UNBOUNDED, &g1);
+        check(status == RUSCV_OK && g1.facts.waiting == 1 && g1.facts.deadline_reached == 1,
+              "reset cleared unconsumed source 3 and UART RX so new generation stays in WFI");
+
+        /* Push `.fromhost` value 0x11 and UART RX byte 0x22 -> wakes via PLIC source 10. */
+        check(ruscv_machine_htif_read_fromhost(handle, &fh) == RUSCV_OK && fh == 0u,
+              "initial .fromhost reads zero");
+        check(ruscv_machine_htif_fromhost(handle, 0x11u) == RUSCV_OK &&
+                  ruscv_machine_htif_read_fromhost(handle, &fh) == RUSCV_OK && fh == 0x11u,
+              "fromhost write and read-back succeed");
+        check(ruscv_machine_uart_receive(handle, 0x22u) == RUSCV_OK,
+              "in-tree uart_receive injects RX byte");
+
+        status = grant(handle, g1.committed_end_fs, g1.committed_end_fs + 200u * TICK_FS,
+                       RUSCV_TURNS_UNBOUNDED, &g2);
+        res = result_of(handle);
+        check(status == RUSCV_OK && res.state == RUSCV_RUN_EXITED &&
+                  res.exit_code == (RUSCV_PLIC_UART_SOURCE + 0x22u + 0x11u),
+              "in-tree UART RX wakes WFI via PLIC 10 and guest reads .fromhost");
+        check(ruscv_machine_set_external_irq(handle, 3u, 1) == RUSCV_ERROR_MACHINE &&
+                  ruscv_machine_uart_receive(handle, 1u) == RUSCV_ERROR_MACHINE &&
+                  ruscv_machine_htif_fromhost(handle, 1u) == RUSCV_ERROR_MACHINE &&
+                  ruscv_machine_htif_read_fromhost(handle, &fh) == RUSCV_ERROR_MACHINE,
+              "terminal exited run refuses all four host input entries");
+
+        /* Reset and wake using external IRQ source 3 directly (with pre-claim deassert). */
+        check(ruscv_machine_reset(handle) == RUSCV_OK, "reset bidir handle");
+        status = grant(handle, 0, 100u * TICK_FS, RUSCV_TURNS_UNBOUNDED, &g1);
+        check(status == RUSCV_OK && g1.facts.waiting == 1,
+              "post-reset guest parks in WFI");
+        check(ruscv_machine_set_external_irq(handle, 3u, 1) == RUSCV_OK &&
+                  ruscv_machine_set_external_irq(handle, 3u, 0) == RUSCV_OK,
+              "assert and deassert PLIC source 3 between grants");
+        status = grant(handle, g1.committed_end_fs, g1.committed_end_fs + 200u * TICK_FS,
+                       RUSCV_TURNS_UNBOUNDED, &g2);
+        res = result_of(handle);
+        check(status == RUSCV_OK && res.state == RUSCV_RUN_EXITED && res.exit_code == 3u,
+              "host-injected PLIC source 3 wakes WFI and survives pre-claim deassert");
+
+        /* Panic-poisoned handle rejects all four new entries with POISONED. */
+        check(ruscv_machine_self_test_panic(handle) == RUSCV_ERROR_PANIC &&
+                  ruscv_machine_set_external_irq(handle, 3u, 1) == RUSCV_ERROR_POISONED &&
+                  ruscv_machine_uart_receive(handle, 1u) == RUSCV_ERROR_POISONED &&
+                  ruscv_machine_htif_fromhost(handle, 1u) == RUSCV_ERROR_POISONED &&
+                  ruscv_machine_htif_read_fromhost(handle, &fh) == RUSCV_ERROR_POISONED,
+              "panic-poisoned handle rejects all four host input entries");
+        ruscv_machine_destroy(handle);
+    }
+
+    /* 2. TLM handle with host-served UART: uart_receive invokes callback and blocks re-entry. */
+    {
+        test_target *target = calloc(1, sizeof(test_target));
+        ruscv_target table;
+        ruscv_device dev;
+        bidir_uart_state uart_st;
+        init_target(target, NULL, 0);
+        table = target_table(target, 0);
+        handle = create_machine(&table, RUSCV_ISA_RV64IMAFDC, TICK_FS, &status);
+        check(status == RUSCV_OK && handle != NULL, "create TLM handle for host UART receive");
+        if (handle != NULL) {
+            memset(&uart_st, 0, sizeof(uart_st));
+            uart_st.handle = handle;
+            memset(&dev, 0, sizeof(dev));
+            dev.window_base = 0x10000000ull;
+            dev.window_size = 0x100ull;
+            dev.user = &uart_st;
+            dev.b_transport = bidir_uart_b_transport;
+            dev.receive = bidir_uart_receive_cb;
+            dev.transport_reset = bidir_uart_reset_cb;
+            check(ruscv_machine_attach_device(handle, RUSCV_DEVICE_UART, &dev) == RUSCV_OK &&
+                      ruscv_machine_load_elf(handle, bidir_guest) == RUSCV_OK,
+                  "attach host UART and load bidir guest on TLM handle");
+            check(ruscv_machine_uart_receive(handle, 0x5au) == RUSCV_OK &&
+                      uart_st.received_count == 1 && uart_st.last_byte == 0x5au &&
+                      uart_st.reentry_irq_status == RUSCV_ERROR_REENTRANT,
+                  "host UART receive callback gets byte and rejects re-entrant IRQ call");
+            ruscv_machine_destroy(handle);
+        }
+        free(target);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *work = argc > 1 ? argv[1] : ".";
@@ -2313,6 +2659,7 @@ int main(int argc, char **argv)
     char uart_guest[4096];
     char htif_guest[4096];
     char write_first_guest[4096];
+    char bidir_guest[4096];
     char log_path[4096];
     ruscv_machine *handle = NULL;
     int status;
@@ -2332,6 +2679,9 @@ int main(int argc, char **argv)
         snprintf(write_first_guest, sizeof(write_first_guest),
                  "%s/capi-smoke-htif-write-guest.elf", work) >=
             (int)sizeof(write_first_guest) ||
+        snprintf(bidir_guest, sizeof(bidir_guest),
+                 "%s/capi-smoke-bidir-guest.elf", work) >=
+            (int)sizeof(bidir_guest) ||
         snprintf(log_path, sizeof(log_path), "%s/capi-smoke-commits.log", work) >=
             (int)sizeof(log_path)) {
         fprintf(stderr, "work path too long\n");
@@ -2342,7 +2692,8 @@ int main(int argc, char **argv)
         build_device_read_guest(device_guest, 2) != 0 ||
         build_uart_guest(uart_guest, 2) != 0 ||
         build_htif_guest(htif_guest, 2) != 0 ||
-        build_htif_write_first_guest(write_first_guest, 2) != 0) {
+        build_htif_write_first_guest(write_first_guest, 2) != 0 ||
+        build_bidir_irq_guest(bidir_guest) != 0) {
         fprintf(stderr, "cannot write the guest fixture\n");
         return 2;
     }
@@ -2369,6 +2720,7 @@ int main(int argc, char **argv)
     device_case(uart_guest);
     htif_device_case(htif_guest);
     device_delay_case(uart_guest, htif_guest, write_first_guest);
+    host_interrupts_and_bidir_case(bidir_guest, guest);
 
     /* The wrong-thread rejection needs a live handle of its own. */
     handle = create_machine(NULL, RUSCV_ISA_RV64IMA, TICK_FS, &status);

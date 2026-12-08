@@ -39,6 +39,10 @@ pub const SYSTEM_BUS_PLIC_SIZE: usize = PLIC_SIZE;
 /// Simulator-only level word for PLIC source 1. Bit 0. Not a PLIC register.
 /// Offset `0x400000` in the architectural map is context 512's threshold.
 pub const SYSTEM_BUS_PLIC_GATEWAY: u64 = 0x4000_0000;
+/// Total number of PLIC interrupt source IDs in the native Platform (`1..32` valid; `0` reserved).
+pub const SYSTEM_BUS_PLIC_NUM_SOURCES: u32 = 32;
+/// PLIC interrupt source ID wired to the in-tree native UART16550 (`QEMU virt` convention).
+pub const SYSTEM_BUS_PLIC_UART_SOURCE: u32 = 10;
 
 /// Lines the platform presents to hart 0 at an instruction boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,9 +113,11 @@ pub struct SystemBus {
     plic_base: u64,
     plic_size: usize,
     gateway_base: u64,
-    /// PLIC source 1 level. Pending is set only while this is high and the
-    /// source is not in service (PLIC specification 1.0.0, level gateway).
-    gateway_level: bool,
+    /// Host/gateway level bitmask for PLIC sources `1..32` (bit `id` = source
+    /// `id`). Pending is set only while a source's effective level is high and
+    /// the source is not in service (PLIC specification 1.0.0, level gateway).
+    /// Bit 1 also backs the simulator-only level word at `0x4000_0000`.
+    plic_source_levels: u32,
     /// Committed-write bookkeeping for the HTIF endpoint (dev-plan §5.6 D-c).
     ///
     /// The endpoint is one eight-byte block, so its exact committed-write
@@ -221,7 +227,7 @@ impl SystemBus {
             plic_base: SYSTEM_BUS_PLIC_BASE,
             plic_size: SYSTEM_BUS_PLIC_SIZE,
             gateway_base: SYSTEM_BUS_PLIC_GATEWAY,
-            gateway_level: false,
+            plic_source_levels: 0,
         }
     }
 
@@ -522,6 +528,9 @@ impl SystemBus {
             Some(BlockingDeviceEvent::HtifWrite(value)) => self.publish_htif_write(value),
             None => {}
         }
+        if response.is_ok() && self.is_uart(address) && !self.uart_typed_access_refused() {
+            self.reconcile_in_tree_uart_irq();
+        }
         response
     }
 
@@ -605,18 +614,82 @@ impl SystemBus {
         contains_range(self.gateway_base, 4, addr, width)
     }
 
-    fn source1_in_service(&self) -> bool {
-        (0..2).any(|context| self.plic.get_claimed(context) == Some(1))
+    fn plic_source_in_service(&self, source_id: u32) -> bool {
+        self.plic.is_in_service(source_id)
     }
 
-    /// Forward source 1 once while its level is high and it is not in service.
-    /// A forwarded request stays pending until claim. The gateway cannot
-    /// retract it (PLIC specification 1.0.0, Interrupt Gateways).
-    fn reconcile_source1(&mut self) {
-        if self.source1_in_service() || !self.gateway_level || self.plic.is_pending(1) {
+    fn plic_source_effective_level(&self, source_id: u32) -> bool {
+        if source_id == 0 || source_id >= self.plic.num_sources() {
+            return false;
+        }
+        let host_or_gw = (self.plic_source_levels >> source_id) & 1 != 0;
+        if source_id == SYSTEM_BUS_PLIC_UART_SOURCE && !self.uart_typed_access_refused() {
+            let uart_irq = self.uart.lock().is_ok_and(|uart| uart.interrupt_pending());
+            host_or_gw || uart_irq
+        } else {
+            host_or_gw
+        }
+    }
+
+    /// Forward `source_id` once while its effective level is high and it is not
+    /// in service. A forwarded request stays pending until claim. The gateway
+    /// cannot retract it (PLIC specification 1.0.0, Interrupt Gateways).
+    fn reconcile_plic_source(&mut self, source_id: u32) {
+        if source_id == 0 || source_id >= self.plic.num_sources() {
             return;
         }
-        self.plic.trigger_interrupt(1);
+        if self.plic_source_in_service(source_id)
+            || !self.plic_source_effective_level(source_id)
+            || self.plic.is_pending(source_id)
+        {
+            return;
+        }
+        self.plic.trigger_interrupt(source_id);
+    }
+
+    fn reconcile_all_plic_sources(&mut self) {
+        for source_id in 1..self.plic.num_sources() {
+            self.reconcile_plic_source(source_id);
+        }
+    }
+
+    /// Sets the host/gateway level for PLIC external interrupt `source_id`
+    /// (`1..SYSTEM_BUS_PLIC_NUM_SOURCES`) and reconciles its level gateway.
+    /// Returns `false` when `source_id` is out of range (`0` or `>= 32`).
+    pub fn set_plic_source_level(&mut self, source_id: u32, level: bool) -> bool {
+        if source_id == 0 || source_id >= self.plic.num_sources() {
+            return false;
+        }
+        if level {
+            self.plic_source_levels |= 1u32 << source_id;
+        } else {
+            self.plic_source_levels &= !(1u32 << source_id);
+        }
+        self.reconcile_plic_source(source_id);
+        true
+    }
+
+    /// Effective level currently seen by the PLIC gateway for `source_id`.
+    pub fn plic_source_level(&self, source_id: u32) -> bool {
+        self.plic_source_effective_level(source_id)
+    }
+
+    fn reconcile_in_tree_uart_irq(&mut self) {
+        self.reconcile_plic_source(SYSTEM_BUS_PLIC_UART_SOURCE);
+    }
+
+    /// Delivers one host-to-guest byte to the in-tree UART RX FIFO and
+    /// reconciles PLIC source [`SYSTEM_BUS_PLIC_UART_SOURCE`].
+    pub(crate) fn receive_in_tree_uart(&mut self, byte: u8) -> Result<(), MemoryError> {
+        {
+            let mut uart = self
+                .uart
+                .lock()
+                .map_err(|_| MemoryError::Backend("UART lock poisoned".into()))?;
+            uart.receive_byte(byte);
+        }
+        self.reconcile_in_tree_uart_irq();
+        Ok(())
     }
 
     /// Plain 4-byte and 8-byte CLINT accesses. `mtime` is the dword at
@@ -743,7 +816,7 @@ impl SystemBus {
                 let mut raw = [0u8; 4];
                 raw.copy_from_slice(payload);
                 if self.plic.write_guest_word(offset, u32::from_le_bytes(raw)) {
-                    self.reconcile_source1();
+                    self.reconcile_all_plic_sources();
                 }
                 Ok(PhysicalResponse::new(
                     descriptor,
@@ -779,7 +852,7 @@ impl SystemBus {
         }
         match descriptor.category {
             PhysicalAccessKind::DataRead => {
-                let value = u32::from(self.gateway_level);
+                let value = u32::from((self.plic_source_levels >> 1) & 1 != 0);
                 let bytes = value.to_le_bytes();
                 Ok(PhysicalResponse::new(
                     descriptor,
@@ -794,8 +867,7 @@ impl SystemBus {
                 })?;
                 let mut raw = [0u8; 4];
                 raw.copy_from_slice(payload);
-                self.gateway_level = u32::from_le_bytes(raw) & 1 != 0;
-                self.reconcile_source1();
+                self.set_plic_source_level(1, u32::from_le_bytes(raw) & 1 != 0);
                 Ok(PhysicalResponse::new(
                     descriptor,
                     PhysicalResponseCompletion::WriteAcknowledgement,
@@ -949,6 +1021,8 @@ impl SystemBus {
             return match descriptor.category {
                 PhysicalAccessKind::DataRead => {
                     let byte = uart.read_reg(offset);
+                    drop(uart);
+                    self.reconcile_in_tree_uart_irq();
                     Ok(PhysicalResponse::new(
                         descriptor,
                         PhysicalResponseCompletion::Read(PhysicalResponseBytes::from_slice(&[
@@ -967,6 +1041,7 @@ impl SystemBus {
                     // UART lock is not held across the host callback.
                     let transmitted = uart.write_reg_reporting(offset, payload[0]);
                     drop(uart);
+                    self.reconcile_in_tree_uart_irq();
                     if let Some(byte) = transmitted {
                         self.publish_uart(byte);
                     }
@@ -1208,6 +1283,32 @@ impl SystemBus {
             ),
         ))
     }
+    /// Inner typed byte write (kept separate from PLIC reconciliation so
+    /// stage6 mutation patches on the UART publication block stay intact).
+    fn write_byte_inner(&mut self, addr: u64, value: u8) -> Result<(), MemoryError> {
+        if self.is_ram(addr) {
+            return self.ram.write_byte(addr - self.ram_base, value);
+        }
+        if self.is_uart(addr) {
+            // device D5: a host-served window has no register state to mutate.
+            if self.uart_typed_access_refused() {
+                return Err(MemoryError::InvalidAddress(addr));
+            }
+            let offset = addr - self.uart_base;
+            // device D4: the typed byte write publishes through the UART sink,
+            // exactly as the raw and device paths do.
+            let transmitted = self
+                .uart
+                .lock()
+                .map_err(|_| MemoryError::Backend("UART lock poisoned".into()))?
+                .write_reg_reporting(offset, value);
+            if let Some(byte) = transmitted {
+                self.publish_uart(byte);
+            }
+            return Ok(());
+        }
+        Err(MemoryError::InvalidAddress(addr))
+    }
 }
 
 impl MemoryInterface for SystemBus {
@@ -1329,28 +1430,11 @@ impl MemoryInterface for SystemBus {
     }
 
     fn write_byte(&mut self, addr: u64, value: u8) -> Result<(), MemoryError> {
-        if self.is_ram(addr) {
-            return self.ram.write_byte(addr - self.ram_base, value);
+        let result = self.write_byte_inner(addr, value);
+        if result.is_ok() && self.is_uart(addr) && !self.uart_typed_access_refused() {
+            self.reconcile_in_tree_uart_irq();
         }
-        if self.is_uart(addr) {
-            // device D5: a host-served window has no register state to mutate.
-            if self.uart_typed_access_refused() {
-                return Err(MemoryError::InvalidAddress(addr));
-            }
-            let offset = addr - self.uart_base;
-            // device D4: the typed byte write publishes through the UART sink,
-            // exactly as the raw and device paths do.
-            let transmitted = self
-                .uart
-                .lock()
-                .map_err(|_| MemoryError::Backend("UART lock poisoned".into()))?
-                .write_reg_reporting(offset, value);
-            if let Some(byte) = transmitted {
-                self.publish_uart(byte);
-            }
-            return Ok(());
-        }
-        Err(MemoryError::InvalidAddress(addr))
+        result
     }
 
     fn size(&self) -> usize {

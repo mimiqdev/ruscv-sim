@@ -354,6 +354,21 @@ impl RamSlot {
         }
     }
 
+    /// Raw host-view byte write over the selected slot (no storage-offset
+    /// alignment check; callers validate guest-address alignment separately).
+    pub(crate) fn host_write(&self, offset: u64, bytes: &[u8]) -> Result<(), MemoryError> {
+        self.check_span(offset, bytes.len())?;
+        match &self.inner.kind {
+            RamKind::Native(memory) => memory
+                .lock()
+                .map_err(|_| MemoryError::Backend("RAM lock poisoned".into()))?
+                .write_bytes(offset, bytes),
+            RamKind::Tlm(adapter) => adapter
+                .debug_write(self.inner.base + offset, bytes)
+                .map_err(memory_error),
+        }
+    }
+
     fn typed_read(&self, offset: u64, width: usize) -> Result<Vec<u8>, MemoryError> {
         self.check_typed(offset, width)?;
         match &self.inner.kind {

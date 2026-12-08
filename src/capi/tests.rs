@@ -5152,3 +5152,564 @@ fn a_device_delay_keeps_a_grant_inside_its_horizon() {
         "the host target did not accept the charged byte before the wait"
     );
 }
+
+#[test]
+fn host_interrupts_uart_rx_and_fromhost_capi_end_to_end_and_refusals() {
+    use super::{
+        ruscv_machine_attach_device, ruscv_machine_create, ruscv_machine_destroy,
+        ruscv_machine_htif_fromhost, ruscv_machine_htif_read_fromhost, ruscv_machine_load_elf,
+        ruscv_machine_reset, ruscv_machine_run_grant, ruscv_machine_self_test_panic,
+        ruscv_machine_set_external_irq, ruscv_machine_uart_receive, CDevice, CGrant, Status,
+    };
+    use std::ffi::CString;
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    // Helper: build an ELF with `.tohost` and `.symtab` naming `fromhost` at `TOHOST + 8`.
+    fn elf_with_fromhost(instructions: &[u32], include_fromhost: bool) -> Vec<u8> {
+        const SEG_OFF: usize = 0x1000;
+        const FILE_DATA_SIZE: usize = 0x2000;
+        const MEM_SIZE: usize = 0x4000;
+        const BASE: u64 = elf::BASE;
+        const TOHOST: u64 = elf::TOHOST;
+        const FROMHOST: u64 = TOHOST + 8;
+
+        let mut shstrtab = vec![0u8];
+        let sh_text = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".text\0");
+        let sh_tohost = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".tohost\0");
+        let sh_symtab = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".symtab\0");
+        let sh_strtab = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".strtab\0");
+        let sh_shstrtab = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".shstrtab\0");
+
+        let mut strtab = vec![0u8];
+        let sym_tohost = strtab.len() as u32;
+        strtab.extend_from_slice(b"tohost\0");
+        let sym_fromhost = strtab.len() as u32;
+        strtab.extend_from_slice(b"fromhost\0");
+
+        let mut symtab = vec![0u8; 24];
+        let push_sym = |buf: &mut Vec<u8>, name: u32, shndx: u16, val: u64| {
+            buf.extend_from_slice(&name.to_le_bytes());
+            buf.push(0x11);
+            buf.push(0);
+            buf.extend_from_slice(&shndx.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+            buf.extend_from_slice(&8u64.to_le_bytes());
+        };
+        push_sym(&mut symtab, sym_tohost, 2, TOHOST);
+        if include_fromhost {
+            push_sym(&mut symtab, sym_fromhost, 2, FROMHOST);
+        }
+
+        let symtab_off = SEG_OFF + FILE_DATA_SIZE;
+        let strtab_off = symtab_off + symtab.len();
+        let shstrtab_off = strtab_off + strtab.len();
+        let shoff = (shstrtab_off + shstrtab.len() + 7) & !7;
+        let mut out = vec![0u8; shoff + 6 * 64];
+        let put16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        let put32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let put64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        out[0..4].copy_from_slice(b"\x7fELF");
+        out[4] = 2;
+        out[5] = 1;
+        out[6] = 1;
+        put16(&mut out, 16, 2);
+        put16(&mut out, 18, 243);
+        put32(&mut out, 20, 1);
+        put64(&mut out, 24, BASE);
+        put64(&mut out, 32, 64);
+        put64(&mut out, 40, shoff as u64);
+        put16(&mut out, 52, 64);
+        put16(&mut out, 54, 56);
+        put16(&mut out, 56, 1);
+        put16(&mut out, 58, 64);
+        put16(&mut out, 60, 6);
+        put16(&mut out, 62, 5);
+        put32(&mut out, 64, 1);
+        put32(&mut out, 68, 7);
+        put64(&mut out, 72, SEG_OFF as u64);
+        put64(&mut out, 80, BASE);
+        put64(&mut out, 88, BASE);
+        put64(&mut out, 96, FILE_DATA_SIZE as u64);
+        put64(&mut out, 104, MEM_SIZE as u64);
+        put64(&mut out, 112, 0x1000);
+        for (i, &w) in instructions.iter().enumerate() {
+            put32(&mut out, SEG_OFF + i * 4, w);
+        }
+        out[symtab_off..symtab_off + symtab.len()].copy_from_slice(&symtab);
+        out[strtab_off..strtab_off + strtab.len()].copy_from_slice(&strtab);
+        out[shstrtab_off..shstrtab_off + shstrtab.len()].copy_from_slice(&shstrtab);
+        let sh = |b: &mut [u8],
+                  i: usize,
+                  name: u32,
+                  ty: u32,
+                  fl: u64,
+                  addr: u64,
+                  off: usize,
+                  sz: usize,
+                  link: u32,
+                  ent: u64| {
+            let o = shoff + i * 64;
+            put32(b, o, name);
+            put32(b, o + 4, ty);
+            put64(b, o + 8, fl);
+            put64(b, o + 16, addr);
+            put64(b, o + 24, off as u64);
+            put64(b, o + 32, sz as u64);
+            put32(b, o + 40, link);
+            put64(b, o + 48, 8);
+            put64(b, o + 56, ent);
+        };
+        sh(
+            &mut out,
+            1,
+            sh_text,
+            1,
+            6,
+            BASE,
+            SEG_OFF,
+            instructions.len() * 4,
+            0,
+            0,
+        );
+        sh(
+            &mut out,
+            2,
+            sh_tohost,
+            1,
+            3,
+            TOHOST,
+            SEG_OFF + 0x1000,
+            16,
+            0,
+            0,
+        );
+        sh(
+            &mut out,
+            3,
+            sh_symtab,
+            2,
+            0,
+            0,
+            symtab_off,
+            symtab.len(),
+            4,
+            24,
+        );
+        sh(
+            &mut out,
+            4,
+            sh_strtab,
+            3,
+            0,
+            0,
+            strtab_off,
+            strtab.len(),
+            0,
+            0,
+        );
+        sh(
+            &mut out,
+            5,
+            sh_shstrtab,
+            3,
+            0,
+            0,
+            shstrtab_off,
+            shstrtab.len(),
+            0,
+            0,
+        );
+        out
+    }
+
+    let load32 = |out: &mut Vec<u32>, rd: u8, val: u64| {
+        let low = (val & 0xfff) as i32;
+        let (hi, lo) = if low >= 0x800 {
+            (((val >> 12).wrapping_add(1)) as u32, low - 0x1000)
+        } else {
+            ((val >> 12) as u32, low)
+        };
+        out.push(elf::lui(rd, hi & 0xfffff));
+        if lo != 0 {
+            out.push(elf::addi(rd, rd, lo));
+        }
+        if (val & 0x8000_0000) != 0 {
+            out.push(elf::slli(rd, rd, 32));
+            out.push(
+                (32u32 << 20) | ((rd as u32) << 15) | (0b101 << 12) | ((rd as u32) << 7) | 0x13,
+            );
+        }
+    };
+    let sw = |rs2: u32, rs1: u32, imm: i32| -> u32 {
+        let imm = imm as u32;
+        ((imm & 0xfe0) << 20)
+            | (rs2 << 20)
+            | (rs1 << 15)
+            | (0b010 << 12)
+            | ((imm & 0x1f) << 7)
+            | 0x23
+    };
+    let lw = |rd: u32, rs1: u32, imm: i32| -> u32 {
+        (((imm as u32) & 0xfff) << 20) | (rs1 << 15) | (0b010 << 12) | (rd << 7) | 0x03
+    };
+    let csrrw = |rd: u32, csr: u32, rs1: u32| -> u32 {
+        (csr << 20) | (rs1 << 15) | (0b001 << 12) | (rd << 7) | 0x73
+    };
+
+    // Guest: enable UART MCR.OUT2 + IER.ERBFI, enable PLIC source 10 on ctx 0, enable MEIE
+    // (mstatus.MIE = 0 so WFI wakes inline), wait in WFI, claim+complete PLIC, read UART RBR,
+    // read RAM `fromhost`, clear `fromhost`, exit via TOHOST with (irq_id + rbr + fromhost_low).
+    const PLIC: u64 = crate::executor::SYSTEM_BUS_PLIC_BASE;
+    const UART: u64 = crate::executor::SYSTEM_BUS_UART_BASE;
+    const FROMHOST: u64 = elf::TOHOST + 8;
+    let mut code = Vec::new();
+    load32(&mut code, 18, UART);
+    code.push(elf::addi(5, 0, 0x08));
+    code.push(elf::sb(5, 18, 4)); // MCR = OUT2
+    code.push(elf::addi(5, 0, 0x01));
+    code.push(elf::sb(5, 18, 1)); // IER = ERBFI
+    load32(&mut code, 5, PLIC + 10 * 4);
+    code.push(elf::addi(6, 0, 2));
+    code.push(sw(6, 5, 0));
+    load32(&mut code, 5, PLIC + 0x2000);
+    code.push(elf::addi(6, 0, 1 << 10));
+    code.push(sw(6, 5, 0));
+    load32(&mut code, 5, PLIC + 0x20_0000);
+    code.push(sw(0, 5, 0));
+    load32(&mut code, 22, PLIC + 0x20_0004);
+    code.push(elf::addi(5, 0, 1));
+    code.push(elf::slli(5, 5, 11));
+    code.push(csrrw(0, 0x304, 5)); // mie = MEIE
+    code.push(0x1050_0073); // wfi
+    code.push(lw(21, 22, 0)); // claim
+    code.push(elf::lbu(19, 18, 0)); // RBR
+    code.push(sw(21, 22, 0)); // complete
+    load32(&mut code, 27, FROMHOST);
+    code.push(elf::ld(20, 27, 0));
+    code.push(elf::sd(0, 27, 0));
+    // exit = (1 << 63) | (x21 + x19 + x20)
+    code.push((19 << 20) | (21 << 15) | (29 << 7) | 0x33); // add x29, x21, x19
+    code.push((20 << 20) | (29 << 15) | (29 << 7) | 0x33); // add x29, x29, x20
+    code.push(elf::addi(30, 0, 1));
+    code.push(elf::slli(30, 30, 63));
+    code.push((30 << 20) | (29 << 15) | (29 << 7) | 0x33);
+    load32(&mut code, 28, elf::TOHOST);
+    code.push(elf::sd(29, 28, 0));
+    code.push(elf::beq(0, 0, 0));
+
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let elf_with_fh = dir.join(format!("ruscv-capi-host-irq-fh-{pid}.elf"));
+    let elf_no_fh = dir.join(format!("ruscv-capi-host-irq-nofh-{pid}.elf"));
+    std::fs::write(&elf_with_fh, elf_with_fromhost(&code, true)).unwrap();
+    std::fs::write(&elf_no_fh, elf_with_fromhost(&code, false)).unwrap();
+    let fh_path = CString::new(elf_with_fh.to_str().unwrap()).unwrap();
+    let nofh_path = CString::new(elf_no_fh.to_str().unwrap()).unwrap();
+
+    // 1. Null-handle & null-out checks.
+    let mut fh_val = 99u64;
+    unsafe {
+        assert_eq!(
+            ruscv_machine_set_external_irq(std::ptr::null_mut(), 1, 1),
+            Status::InvalidArgument as i32
+        );
+        assert_eq!(
+            ruscv_machine_uart_receive(std::ptr::null_mut(), b'A'),
+            Status::InvalidArgument as i32
+        );
+        assert_eq!(
+            ruscv_machine_htif_fromhost(std::ptr::null_mut(), 1),
+            Status::InvalidArgument as i32
+        );
+        assert_eq!(
+            ruscv_machine_htif_read_fromhost(std::ptr::null_mut(), &mut fh_val),
+            Status::InvalidArgument as i32
+        );
+        assert_eq!(
+            ruscv_machine_htif_read_fromhost(std::ptr::null_mut(), std::ptr::null_mut()),
+            Status::InvalidArgument as i32
+        );
+    }
+
+    // 2. Native handle: before load -> NO_IMAGE; after load without fromhost -> CONFIG;
+    //    after load with fromhost -> WFI waits across grant, UART RX wakes PLIC 10 + fromhost round-trip!
+    let mut handle = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            ruscv_machine_create(
+                std::ptr::null(),
+                IsaProfile::Rv64imafdc as i32,
+                TICK_FS,
+                &mut handle
+            ),
+            Status::Ok as i32
+        );
+        assert_eq!(
+            ruscv_machine_set_external_irq(handle, 1, 1),
+            Status::NoImage as i32
+        );
+        assert_eq!(
+            ruscv_machine_uart_receive(handle, b'A'),
+            Status::NoImage as i32
+        );
+        assert_eq!(
+            ruscv_machine_htif_fromhost(handle, 1),
+            Status::NoImage as i32
+        );
+        assert_eq!(
+            ruscv_machine_htif_read_fromhost(handle, &mut fh_val),
+            Status::NoImage as i32
+        );
+
+        // Load ELF without fromhost -> htif_fromhost/read_fromhost return CONFIG.
+        assert_eq!(
+            ruscv_machine_load_elf(handle, nofh_path.as_ptr()),
+            Status::Ok as i32
+        );
+        assert_eq!(
+            ruscv_machine_htif_fromhost(handle, 7),
+            Status::Config as i32
+        );
+        assert_eq!(
+            ruscv_machine_htif_read_fromhost(handle, &mut fh_val),
+            Status::Config as i32
+        );
+        assert_eq!(
+            ruscv_machine_htif_read_fromhost(handle, std::ptr::null_mut()),
+            Status::InvalidArgument as i32
+        );
+
+        // Load ELF with fromhost.
+        assert_eq!(
+            ruscv_machine_load_elf(handle, fh_path.as_ptr()),
+            Status::Ok as i32
+        );
+        // Invalid source IDs 0 and 32 -> InvalidArgument.
+        assert_eq!(
+            ruscv_machine_set_external_irq(handle, 0, 1),
+            Status::InvalidArgument as i32
+        );
+        assert_eq!(
+            ruscv_machine_set_external_irq(handle, 32, 1),
+            Status::InvalidArgument as i32
+        );
+
+        // Wrong thread rejection for all 4 entries.
+        let addr = handle as usize;
+        let thread_results = std::thread::spawn(move || {
+            let h = addr as *mut super::RuscvMachine;
+            let mut out = 0u64;
+            (
+                ruscv_machine_set_external_irq(h, 1, 1),
+                ruscv_machine_uart_receive(h, b'A'),
+                ruscv_machine_htif_fromhost(h, 1),
+                ruscv_machine_htif_read_fromhost(h, &mut out),
+            )
+        })
+        .join()
+        .unwrap();
+        assert_eq!(thread_results.0, Status::NotCreatorThread as i32);
+        assert_eq!(thread_results.1, Status::NotCreatorThread as i32);
+        assert_eq!(thread_results.2, Status::NotCreatorThread as i32);
+        assert_eq!(thread_results.3, Status::NotCreatorThread as i32);
+
+        // Grant 1: guest executes setup and enters WFI, advancing to horizon (waiting=1).
+        let mut g1 = CGrant::default();
+        assert_eq!(
+            ruscv_machine_run_grant(handle, 0, 100 * TICK_FS, super::UNBOUNDED_TURNS, &mut g1),
+            Status::Ok as i32
+        );
+        assert_eq!(g1.facts.waiting, 1);
+        assert_eq!(g1.facts.deadline_reached, 1);
+
+        // Between grants: read fromhost (0), write fromhost (0x15), push UART RX byte 0x20.
+        assert_eq!(
+            ruscv_machine_htif_read_fromhost(handle, &mut fh_val),
+            Status::Ok as i32
+        );
+        assert_eq!(fh_val, 0);
+        assert_eq!(ruscv_machine_htif_fromhost(handle, 0x15), Status::Ok as i32);
+        assert_eq!(
+            ruscv_machine_htif_read_fromhost(handle, &mut fh_val),
+            Status::Ok as i32
+        );
+        assert_eq!(fh_val, 0x15);
+        assert_eq!(ruscv_machine_uart_receive(handle, 0x20), Status::Ok as i32);
+
+        // Grant 2: wakes WFI via PLIC 10, claims 10, reads RBR 0x20, reads+clears fromhost 0x15, exits!
+        let mut g2 = CGrant::default();
+        assert_eq!(
+            ruscv_machine_run_grant(
+                handle,
+                g1.committed_end_fs,
+                g1.committed_end_fs + 200 * TICK_FS,
+                super::UNBOUNDED_TURNS,
+                &mut g2
+            ),
+            Status::Ok as i32
+        );
+        let mut res = super::CResult::default();
+        assert_eq!(ruscv_machine_result(handle, &mut res), Status::Ok as i32);
+        assert_eq!(res.state, RunState::Exited.code());
+        assert_eq!(res.exit_code, 10 + 0x20 + 0x15);
+
+        // Terminal run refuses all 4 entries with Status::Machine.
+        assert_eq!(
+            ruscv_machine_set_external_irq(handle, 1, 1),
+            Status::Machine as i32
+        );
+        assert_eq!(
+            ruscv_machine_uart_receive(handle, b'X'),
+            Status::Machine as i32
+        );
+        assert_eq!(
+            ruscv_machine_htif_fromhost(handle, 1),
+            Status::Machine as i32
+        );
+        assert_eq!(
+            ruscv_machine_htif_read_fromhost(handle, &mut fh_val),
+            Status::Machine as i32
+        );
+
+        // Reset restores clean generation (fromhost=0, UART RX empty, IRQ cleared).
+        assert_eq!(ruscv_machine_reset(handle), Status::Ok as i32);
+        assert_eq!(
+            ruscv_machine_htif_read_fromhost(handle, &mut fh_val),
+            Status::Ok as i32
+        );
+        assert_eq!(fh_val, 0);
+        let mut g3 = CGrant::default();
+        assert_eq!(
+            ruscv_machine_run_grant(handle, 0, 100 * TICK_FS, super::UNBOUNDED_TURNS, &mut g3),
+            Status::Ok as i32
+        );
+        assert_eq!(
+            g3.facts.waiting, 1,
+            "reset cleared prior UART RX / PLIC IRQ"
+        );
+
+        // Panic poisoning refuses all 4 entries with Status::Poisoned.
+        assert_eq!(ruscv_machine_self_test_panic(handle), Status::Panic as i32);
+        assert_eq!(
+            ruscv_machine_set_external_irq(handle, 1, 1),
+            Status::Poisoned as i32
+        );
+        assert_eq!(
+            ruscv_machine_uart_receive(handle, b'X'),
+            Status::Poisoned as i32
+        );
+        assert_eq!(
+            ruscv_machine_htif_fromhost(handle, 1),
+            Status::Poisoned as i32
+        );
+        assert_eq!(
+            ruscv_machine_htif_read_fromhost(handle, &mut fh_val),
+            Status::Poisoned as i32
+        );
+        assert_eq!(ruscv_machine_destroy(handle), Status::Ok as i32);
+    }
+
+    // 3. Host-served UART `receive` callback receives byte and rejects re-entrant C ABI calls.
+    struct ReentryUart {
+        handle: *mut super::RuscvMachine,
+        received: AtomicI32,
+        reentry_irq: AtomicI32,
+        reentry_rx: AtomicI32,
+        reentry_fh: AtomicI32,
+    }
+    unsafe extern "C" fn uart_b_transport(_user: *mut c_void, payload: *mut CPayload) {
+        unsafe { (*payload).status = super::target::status::OK };
+    }
+    unsafe extern "C" fn uart_receive_cb(user: *mut c_void, byte: u8) {
+        let state = unsafe { &*(user as *const ReentryUart) };
+        state.received.store(i32::from(byte), Ordering::SeqCst);
+        state.reentry_irq.store(
+            unsafe { ruscv_machine_set_external_irq(state.handle, 10, 1) },
+            Ordering::SeqCst,
+        );
+        state.reentry_rx.store(
+            unsafe { ruscv_machine_uart_receive(state.handle, 0) },
+            Ordering::SeqCst,
+        );
+        state.reentry_fh.store(
+            unsafe { ruscv_machine_htif_fromhost(state.handle, 1) },
+            Ordering::SeqCst,
+        );
+    }
+    unsafe extern "C" fn uart_reset_cb(_user: *mut c_void) -> i32 {
+        1
+    }
+
+    let mut ram = Box::new(TestTarget::new(elf::BASE, 0x10000));
+    let mut handle = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            ruscv_machine_create(
+                &ram.table(0),
+                IsaProfile::Rv64imafdc as i32,
+                TICK_FS,
+                &mut handle
+            ),
+            Status::Ok as i32
+        );
+    }
+    let uart_state = Box::new(ReentryUart {
+        handle,
+        received: AtomicI32::new(-1),
+        reentry_irq: AtomicI32::new(0),
+        reentry_rx: AtomicI32::new(0),
+        reentry_fh: AtomicI32::new(0),
+    });
+    let dev = CDevice {
+        window_base: crate::executor::SYSTEM_BUS_UART_BASE,
+        window_size: crate::executor::SYSTEM_BUS_UART_WINDOW as u64,
+        user: (&*uart_state as *const ReentryUart).cast_mut().cast(),
+        b_transport: Some(uart_b_transport),
+        receive: Some(uart_receive_cb),
+        transport_reset: Some(uart_reset_cb),
+    };
+    unsafe {
+        assert_eq!(
+            ruscv_machine_attach_device(handle, device_window::UART, &dev),
+            Status::Ok as i32
+        );
+        assert_eq!(
+            ruscv_machine_load_elf(handle, fh_path.as_ptr()),
+            Status::Ok as i32
+        );
+        assert_eq!(ruscv_machine_uart_receive(handle, b'M'), Status::Ok as i32);
+        assert_eq!(uart_state.received.load(Ordering::SeqCst), i32::from(b'M'));
+        assert_eq!(
+            uart_state.reentry_irq.load(Ordering::SeqCst),
+            Status::Reentrant as i32
+        );
+        assert_eq!(
+            uart_state.reentry_rx.load(Ordering::SeqCst),
+            Status::Reentrant as i32
+        );
+        assert_eq!(
+            uart_state.reentry_fh.load(Ordering::SeqCst),
+            Status::Reentrant as i32
+        );
+        // Host also exercises TLM `fromhost` write/read + external IRQ source 10.
+        assert_eq!(ruscv_machine_htif_fromhost(handle, 0x33), Status::Ok as i32);
+        assert_eq!(
+            ruscv_machine_htif_read_fromhost(handle, &mut fh_val),
+            Status::Ok as i32
+        );
+        assert_eq!(fh_val, 0x33);
+        assert_eq!(
+            ruscv_machine_set_external_irq(handle, 10, 1),
+            Status::Ok as i32
+        );
+        assert_eq!(ruscv_machine_destroy(handle), Status::Ok as i32);
+    }
+
+    let _ = std::fs::remove_file(elf_with_fh);
+    let _ = std::fs::remove_file(elf_no_fh);
+}
