@@ -1091,8 +1091,9 @@ fn begin_transport_turn_audit_lists_every_executor_product_file() {
         let entry = entry.unwrap();
         let name = entry.file_name().to_string_lossy().into_owned();
         // A subdirectory would hide its files from the flat table below.
+        // `fs::metadata` follows symlinks, so a symlinked directory counts too.
         assert!(
-            !entry.file_type().unwrap().is_dir(),
+            !std::fs::metadata(entry.path()).unwrap().is_dir(),
             "src/executor/{name}/ is a directory; extend guest_turn_window_audit and this guard"
         );
         if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") {
