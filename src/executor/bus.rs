@@ -1050,7 +1050,31 @@ impl SystemBus {
                 if !contains_range(self.ram_base, self.ram_size, paddr, len) {
                     return Err(MemoryError::InvalidAddress(paddr));
                 }
+                if self.ram.native_memory().is_some() {
+                    return Ok(());
+                }
+                // On TLM targets, verify the selected RAM target actually serves the
+                // complete span before any disk mutation occurs.
+                let mut cur = paddr;
+                let mut rem = len;
+                while rem > 0 {
+                    let chunk = rem.min(crate::peripherals::virtio_blk::DMA_CHUNK_BYTES);
+                    let bytes = self.ram.host_read(cur - self.ram_base, chunk)?;
+                    if bytes.len() != chunk {
+                        return Err(MemoryError::Backend(format!(
+                            "TLM target returned short debug read ({} of {chunk} bytes) at {cur:#018x}",
+                            bytes.len()
+                        )));
+                    }
+                    cur = cur
+                        .checked_add(chunk as u64)
+                        .ok_or(MemoryError::InvalidAddress(cur))?;
+                    rem -= chunk;
+                }
                 Ok(())
+            }
+            fn check_writable(&self, paddr: u64, len: usize) -> Result<(), MemoryError> {
+                self.check_readable(paddr, len)
             }
         }
 
@@ -1155,9 +1179,19 @@ impl SystemBus {
                     .virtio_blk
                     .as_mut()
                     .expect("virtio-blk presence checked by in_virtio_blk");
-                dev.write_control_u32(offset, value, &dma).map_err(|err| {
-                    PhysicalBackendError::host(format!("virtio-blk DMA failed: {err}"))
-                })?;
+                dev.write_control_u32(offset, value, &dma)
+                    .map_err(|err| match err {
+                        MemoryError::Backend(ctx) => {
+                            PhysicalBackendError::host(format!("virtio-blk DMA failed: {ctx}"))
+                        }
+                        MemoryError::Protocol(ctx) => {
+                            PhysicalBackendError::protocol(format!("virtio-blk DMA failed: {ctx}"))
+                        }
+                        MemoryError::Unknown(ctx) => {
+                            PhysicalBackendError::unknown(format!("virtio-blk DMA failed: {ctx}"))
+                        }
+                        other => crate::physical::map_native_memory_error(other),
+                    })?;
                 self.reconcile_plic_source(SYSTEM_BUS_PLIC_VIRTIO_BLK_SOURCE);
                 Ok(PhysicalResponse::new(
                     descriptor,

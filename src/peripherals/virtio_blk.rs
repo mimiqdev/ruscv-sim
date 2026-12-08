@@ -30,7 +30,7 @@ pub const QUEUE_NUM_MAX: u32 = 128;
 /// Default MMIO aperture size (4 KiB).
 pub const VIRTIO_MMIO_SIZE: usize = 0x1000;
 /// Maximum host bounce buffer size per DMA/disk streaming chunk (64 KiB, multiple of 512 B).
-const DMA_CHUNK_BYTES: usize = 64 * 1024;
+pub(crate) const DMA_CHUNK_BYTES: usize = 64 * 1024;
 
 /// VirtIO-MMIO register byte offsets (VirtIO 1.2 §4.2.2).
 pub mod reg_offset {
@@ -127,8 +127,8 @@ pub trait VirtioDma {
     fn write_guest(&self, paddr: u64, bytes: &[u8]) -> Result<(), MemoryError>;
     /// Validates that `[paddr, paddr + len)` is readable before any disk write side effect.
     ///
-    /// Implementations with O(1) guest-RAM bounds knowledge should override this to avoid
-    /// probing the range in bounded chunks.
+    /// Implementations with O(1) guest-RAM bounds knowledge (such as native RAM) may
+    /// override this to avoid probing the range in bounded chunks.
     fn check_readable(&self, paddr: u64, len: usize) -> Result<(), MemoryError> {
         let mut cur = paddr;
         let mut rem = len;
@@ -145,10 +145,30 @@ pub trait VirtioDma {
         }
         Ok(())
     }
+
+    /// Validates that `[paddr, paddr + len)` is writable before committing disk mutations
+    /// whose completion status must be delivered back to the guest.
+    fn check_writable(&self, paddr: u64, len: usize) -> Result<(), MemoryError> {
+        self.check_readable(paddr, len)
+    }
 }
 
 #[cfg(unix)]
-fn unix_nonblock_flag() -> Option<i32> {
+const UNIX_O_NONBLOCK: i32 = {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "mips", target_arch = "mips64")
+    ))]
+    {
+        0x0080
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        0x4000
+    }
     #[cfg(all(
         any(target_os = "linux", target_os = "android"),
         not(any(
@@ -159,40 +179,40 @@ fn unix_nonblock_flag() -> Option<i32> {
         ))
     ))]
     {
-        Some(0x800)
+        0x0800
     }
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
         target_os = "freebsd",
         target_os = "openbsd",
         target_os = "netbsd",
-        target_os = "dragonfly"
+        target_os = "dragonfly",
+        target_os = "aix"
     ))]
     {
-        Some(0x0004)
+        0x0004
     }
-    #[cfg(not(any(
-        all(
-            any(target_os = "linux", target_os = "android"),
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_arch = "sparc",
-                target_arch = "sparc64"
-            ))
-        ),
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
+    #[cfg(any(target_os = "solaris", target_os = "illumos", target_os = "haiku"))]
     {
-        None
+        0x0080
     }
-}
+    #[cfg(target_os = "hurd")]
+    {
+        0x0008
+    }
+    #[cfg(target_os = "fuchsia")]
+    {
+        0x0001_0000
+    }
+    #[cfg(target_os = "redox")]
+    {
+        0x0004_0000
+    }
+};
 
 #[cfg(test)]
 trait MockBlockBackend: std::fmt::Debug + Send + Sync {
@@ -226,20 +246,9 @@ impl VirtioBlkStorage {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            if let Some(nonblock) = unix_nonblock_flag() {
-                // Avoid blocking indefinitely when opening a FIFO read-only with no writer.
-                opts.custom_flags(nonblock);
-            } else {
-                let pre_meta = std::fs::metadata(path).map_err(|err| {
-                    format!("failed to stat virtio-blk disk '{}': {err}", path.display())
-                })?;
-                if !pre_meta.is_file() {
-                    return Err(format!(
-                        "virtio-blk disk '{}' is not a regular file",
-                        path.display()
-                    ));
-                }
-            }
+            // Always open with O_NONBLOCK on Unix so opening a FIFO read-only with no
+            // writer returns immediately before the opened-descriptor metadata check.
+            opts.custom_flags(UNIX_O_NONBLOCK);
         }
         let file = opts
             .open(path)
@@ -958,7 +967,13 @@ impl VirtioMmioBlk {
                     );
                 }
 
-                // Validate all payload DMA spans before mutating backing storage.
+                // Validate status destination and all payload DMA spans before mutating
+                // or syncing backing storage.
+                match dma.check_writable(status_addr, 1) {
+                    Ok(()) => {}
+                    Err(MemoryError::InvalidAddress(_)) => return Ok(0),
+                    Err(other) => return Err(other),
+                }
                 let mut skip = 16u64;
                 for &(addr, len) in &readable {
                     let seg_len = u64::from(len);
@@ -1899,7 +1914,40 @@ mod tests {
             "OUT with invalid second segment must not partially mutate disk"
         );
 
-        // 4. Valid 128 KiB OUT and IN stream in chunks <= DMA_CHUNK_BYTES (64 KiB).
+        // 4. Valid-sized OUT whose trailing status byte lies outside guest RAM:
+        //    must reject BEFORE writing or syncing backing storage!
+        dma.inner.write_u32(hdr_addr, req_type::OUT);
+        dma.inner.write_u64(hdr_addr + 8, 0);
+        dma.inner
+            .write_desc(DESC_BASE, 0, hdr_addr, 16, desc_flags::NEXT, 1);
+        dma.inner
+            .write_desc(DESC_BASE, 1, data_addr, 512, desc_flags::NEXT, 2);
+        dma.inner.write_desc(
+            DESC_BASE,
+            2,
+            RAM_BASE + 0x9000_0000, // unmapped status destination
+            1,
+            desc_flags::WRITE,
+            0,
+        );
+        dma.inner.write_u16(AVAIL_BASE + 4 + 6, 0);
+        dma.inner.write_u16(AVAIL_BASE + 2, 4);
+        dev.write_control_u32(reg_offset::QUEUE_NOTIFY, 0, &dma)
+            .unwrap();
+        assert_eq!(dma.inner.read_u16(USED_BASE + 2), 4);
+        assert_eq!(dma.inner.read_u32(USED_BASE + 4 + 3 * 8 + 4), 0);
+        assert_eq!(
+            state.lock().unwrap().write_calls,
+            0,
+            "OUT with unmapped status destination must not mutate disk"
+        );
+        assert_eq!(
+            state.lock().unwrap().flush_calls,
+            0,
+            "OUT with unmapped status destination must not sync disk"
+        );
+
+        // 5. Valid 128 KiB OUT and IN stream in chunks <= DMA_CHUNK_BYTES (64 KiB).
         let big_backend = RecordingBackend::new(128 * 1024);
         let mut big_dev = VirtioMmioBlk::from_mock(Box::new(big_backend), false).unwrap();
         init_device(&mut big_dev, &dma);
@@ -1927,7 +1975,11 @@ mod tests {
         assert_eq!(dma.inner.read_guest(st_addr, 1).unwrap()[0], req_status::OK);
         assert!(*dma.max_read_len.borrow() <= DMA_CHUNK_BYTES);
 
-        dma.inner.write_guest(big_buf, &[0u8; 16]).unwrap();
+        // Poison the entire 128 KiB destination buffer before IN so neither head nor tail
+        // marker can pass from stale RAM.
+        dma.inner
+            .write_guest(big_buf, &vec![0x55u8; 128 * 1024])
+            .unwrap();
         dma.inner.write_u32(hdr_addr, req_type::IN);
         dma.inner.write_desc(
             DESC_BASE,

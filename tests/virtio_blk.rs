@@ -1577,3 +1577,256 @@ fn virtio_blk_dma_pte_update_invalidates_sv39_tlb() {
         "post-DMA Sv39 load must observe updated PTE pointing to PAGE_B"
     );
 }
+
+struct ShortDebugReadRamTarget {
+    inner: ZeroDelayRam,
+    fail_read_addr: u64,
+}
+
+impl ShortDebugReadRamTarget {
+    fn new(fail_read_addr: u64) -> Self {
+        Self {
+            inner: ZeroDelayRam::new(),
+            fail_read_addr,
+        }
+    }
+}
+
+impl BlockingTarget for ShortDebugReadRamTarget {
+    fn declared_max_delay(&self) -> Femtoseconds {
+        self.inner.declared_max_delay()
+    }
+
+    fn b_transport(&self, transaction: &mut BlockingTransaction<'_>) {
+        self.inner.b_transport(transaction);
+    }
+
+    fn transport_dbg(&self, transaction: &mut BlockingDebug<'_>) -> usize {
+        if transaction.command() == BlockingCommand::Read
+            && transaction.address() == self.fail_read_addr
+        {
+            // Simulate a TLM target returning a short debug read for an in-aperture span.
+            return 0;
+        }
+        self.inner.transport_dbg(transaction)
+    }
+
+    fn transport_reset(&self) -> bool {
+        self.inner.transport_reset()
+    }
+}
+
+#[test]
+fn virtio_blk_tlm_short_second_segment_read_leaves_disk_unchanged() {
+    const DESC: u64 = BASE + 0x2000;
+    const AVAIL: u64 = BASE + 0x3000;
+    const USED: u64 = BASE + 0x4000;
+    const HDR: u64 = BASE + 0x5000;
+    const ST: u64 = BASE + 0x6000;
+    const SEG1: u64 = BASE + 0x7000;
+    const SEG2: u64 = BASE + 0x8000;
+
+    let pid = std::process::id();
+    let disk_path = std::env::temp_dir().join(format!("ruscv-virtio-tlm-short-{pid}.img"));
+    let initial = vec![0xA5u8; 2 * SECTOR_SIZE];
+    std::fs::write(&disk_path, &initial).unwrap();
+
+    let mut code = Vec::new();
+    emit_virtio_init(&mut code, DESC, AVAIL, USED);
+    // Write distinct marker into SEG1 so any partial disk write would be visible.
+    load_u32(&mut code, 5, SEG1);
+    load_u32(&mut code, 6, 0xDEAD_BEEF);
+    code.push(sw(6, 5, 0));
+    load_u32(&mut code, 5, HDR);
+    code.push(addi(6, 0, req_type::OUT as i32));
+    code.push(sw(6, 5, 0));
+    code.push(sw(0, 5, 4));
+    code.push(sd(0, 5, 8));
+    emit_write_desc(&mut code, DESC, 0, HDR, 16, desc_flags::NEXT, 1);
+    emit_write_desc(
+        &mut code,
+        DESC,
+        1,
+        SEG1,
+        SECTOR_SIZE as u32,
+        desc_flags::NEXT,
+        2,
+    );
+    emit_write_desc(
+        &mut code,
+        DESC,
+        2,
+        SEG2,
+        SECTOR_SIZE as u32,
+        desc_flags::NEXT,
+        3,
+    );
+    emit_write_desc(&mut code, DESC, 3, ST, 1, desc_flags::WRITE, 0);
+    load_u32(&mut code, 5, AVAIL);
+    code.push(sh(0, 5, 4));
+    code.push(addi(6, 0, 1));
+    code.push(sh(6, 5, 2));
+    code.push(sw(0, 10, reg_offset::QUEUE_NOTIFY as i32));
+    emit_exit(&mut code, 0);
+
+    let elf_bytes = elf::elf_with_code(&code, 0, true, false, 0x10000);
+    let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
+
+    let target = Arc::new(ShortDebugReadRamTarget::new(SEG2));
+    let mut cfg = MachineConfig::new(PlatformKind::Native);
+    cfg.transport = Transport::tlm(target);
+    cfg.ram_size_override = Some(0x10000);
+    cfg.virtio_blk = Some(VirtioBlkConfig {
+        backend: VirtioBlkBackend::File(disk_path.clone()),
+        read_only: false,
+    });
+
+    let machine = Machine::new(cfg);
+    machine.install(image).unwrap();
+    machine.resume().unwrap();
+
+    let mut saw_failed = false;
+    for _ in 0..5_000 {
+        let turn = machine.step(false).unwrap();
+        let failed = matches!(
+            turn.hart().outcome,
+            ruscv_sim::core::StepOutcome::SimulatorFailure(_)
+        );
+        let exited = matches!(turn.tohost().map(|s| &s.value), Some(Ok(v)) if (*v & 1) != 0);
+        drop(turn);
+        if failed {
+            saw_failed = true;
+            break;
+        }
+        assert!(
+            !exited,
+            "short TLM debug read must fail the step, not exit cleanly"
+        );
+    }
+    assert!(
+        saw_failed,
+        "short TLM debug read on second scatter segment must report a step failure"
+    );
+    let status = machine.status().unwrap();
+    assert!(status.failed);
+    assert!(!status.uncertain);
+
+    let after = std::fs::read(&disk_path).unwrap();
+    let _ = std::fs::remove_file(&disk_path);
+    assert_eq!(
+        after, initial,
+        "TLM preflight must reject short second-segment debug read before mutating disk"
+    );
+}
+
+struct PanickingDebugRamTarget {
+    inner: ZeroDelayRam,
+    panic_read_addr: u64,
+}
+
+impl PanickingDebugRamTarget {
+    fn new(panic_read_addr: u64) -> Self {
+        Self {
+            inner: ZeroDelayRam::new(),
+            panic_read_addr,
+        }
+    }
+}
+
+impl BlockingTarget for PanickingDebugRamTarget {
+    fn declared_max_delay(&self) -> Femtoseconds {
+        self.inner.declared_max_delay()
+    }
+
+    fn b_transport(&self, transaction: &mut BlockingTransaction<'_>) {
+        self.inner.b_transport(transaction);
+    }
+
+    fn transport_dbg(&self, transaction: &mut BlockingDebug<'_>) -> usize {
+        if transaction.command() == BlockingCommand::Read
+            && transaction.address() == self.panic_read_addr
+        {
+            panic!("simulated TLM target panic during virtio-blk DMA debug read");
+        }
+        self.inner.transport_dbg(transaction)
+    }
+
+    fn transport_reset(&self) -> bool {
+        self.inner.transport_reset()
+    }
+}
+
+#[test]
+fn virtio_blk_tlm_debug_panic_preserves_unknown_completion() {
+    const DESC: u64 = BASE + 0x2000;
+    const AVAIL: u64 = BASE + 0x3000;
+    const USED: u64 = BASE + 0x4000;
+    const HDR: u64 = BASE + 0x5000;
+    const ST: u64 = BASE + 0x6000;
+
+    let mut code = Vec::new();
+    emit_virtio_init(&mut code, DESC, AVAIL, USED);
+    load_u32(&mut code, 5, HDR);
+    code.push(addi(6, 0, req_type::FLUSH as i32));
+    code.push(sw(6, 5, 0));
+    emit_write_desc(&mut code, DESC, 0, HDR, 16, desc_flags::NEXT, 1);
+    emit_write_desc(&mut code, DESC, 1, ST, 1, desc_flags::WRITE, 0);
+    load_u32(&mut code, 5, AVAIL);
+    code.push(sh(0, 5, 4));
+    code.push(addi(6, 0, 1));
+    code.push(sh(6, 5, 2));
+    code.push(sw(0, 10, reg_offset::QUEUE_NOTIFY as i32));
+    emit_exit(&mut code, 0);
+
+    let elf_bytes = elf::elf_with_code(&code, 0, true, false, 0x10000);
+    let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
+
+    let target = Arc::new(PanickingDebugRamTarget::new(AVAIL));
+    let mut cfg = MachineConfig::new(PlatformKind::Native);
+    cfg.transport = Transport::tlm(target);
+    cfg.ram_size_override = Some(0x10000);
+    cfg.virtio_blk = Some(VirtioBlkConfig {
+        backend: VirtioBlkBackend::Memory(vec![0u8; SECTOR_SIZE]),
+        read_only: false,
+    });
+
+    let machine = Machine::new(cfg);
+    machine.install(image).unwrap();
+    machine.resume().unwrap();
+
+    let mut saw_uncertain = false;
+    for _ in 0..5_000 {
+        let turn = machine.step(false).unwrap();
+        let uncertain = turn.boundary().uncertain;
+        let outcome = turn.hart().outcome.clone();
+        drop(turn);
+        if uncertain {
+            assert!(
+                matches!(
+                    outcome,
+                    ruscv_sim::core::StepOutcome::SimulatorFailure(_)
+                ),
+                "TLM debug panic during QueueNotify must report SimulatorFailure with uncertain=true, got {outcome:?}"
+            );
+            saw_uncertain = true;
+            break;
+        }
+        assert!(
+            !matches!(
+                outcome,
+                ruscv_sim::core::StepOutcome::SimulatorFailure(_)
+            ),
+            "TLM debug panic must mark generation uncertain (Unknown completion), not ordinary Host failure: {outcome:?}"
+        );
+    }
+    assert!(
+        saw_uncertain,
+        "TLM debug panic during QueueNotify must mark the Machine generation uncertain"
+    );
+    let status = machine.status().unwrap();
+    assert!(status.uncertain);
+    assert!(matches!(
+        machine.inspect(),
+        Err(MachineError::UnknownCompletion)
+    ));
+}
