@@ -17,6 +17,9 @@ mode = os.environ.get("A5_SELECTION", "smoke")
 PROFILES = {
     "proposal": ("ruscv-rv64i-smoke", ["I"]),
     "smoke": ("ruscv-rv64i-smoke", ["I"]),
+    "m": ("ruscv-rv64im", ["I", "M"]),
+    "a": ("ruscv-rv64ia", ["I", "Zaamo", "Zalrsc"]),
+    "priv": ("ruscv-rv64i-sv39", ["I", "S", "Sm", "Sv39", "U", "Zicsr"]),
     "zca": ("ruscv-rv64imac-zca", ["I", "Zca"]),
     # F formally requires Zicsr in UDB, so the FP configurations name it. It
     # is already part of the inherited rv64ima profile and of every selection
@@ -43,7 +46,9 @@ config_name, expected = PROFILES[mode]
 extensions = (root / f".a5/work/{config_name}/extensions.txt").read_text().splitlines()
 assert sorted(extensions) == expected, extensions  # MXLEN must not imply Sm.
 
-for name, marker in (("ruscv-rv64i-smoke", "i"), ("ruscv-rv64imac-zca", "zca"),
+for name, marker in (("ruscv-rv64i-smoke", "i"), ("ruscv-rv64im", "m"),
+                     ("ruscv-rv64ia", "a"), ("ruscv-rv64i-sv39", "priv"),
+                     ("ruscv-rv64imac-zca", "zca"),
                      ("ruscv-rv64imafd", "fd"), ("ruscv-rv64imafdc-zcd", "zcd")):
     config = root / f".a5/config/{name}.yaml"
     if config.is_file():

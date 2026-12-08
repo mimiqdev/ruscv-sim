@@ -27,10 +27,8 @@ FP profile 提供 32 个普通 64-bit FPR、`fflags`/`frm`/`fcsr`，以及可写
 `rv64imac`/`rv64imafd` 下它们仍按非法指令陷入。
 页表翻译和 TLM 外设总线还没有全部接到这条路径。
 
-外部验证已有 A7 有界能力证据：
-A7 时项目自建 ELF 和 ACT4 选择集各自有 51 个用例；A8 新增七个项目原子 guest，
-项目自建用例现为 58 个，ACT4 冻结选择仍是独立的 51 个 RV64I 非陷阱用例。
-它们不代表完整 ISA、原子扩展认证、特权/MMU、中断或 OS 支持。A7 的普通取指和
+外部验证（ACT4 4.0.0 固定基线 `a7c9930` 与项目自建裸机 ELF 套件）：
+`scripts/a5/` 与 `.github/workflows/a5-feasibility.yml` 在 fail-closed 记账与链接指令审计下覆盖七个冻结选择集——`proposal`（51 个 RV64I 非陷阱用例）、`m`（13 个 RV64M 用例）、`a`（20 个 RV64A Zaamo/Zalrsc 用例，另显式排除 2 个依赖 Sail 0.10 实现定义保留集策略的 `Zalrsc-sc.{w,d}`）、`zca`（32 个 Zca 用例）、`fd`（82 个 F + 114 个 D 共 196 个用例）、`zcd`（4 个 Zcd 用例）与 `priv`（32 个 Svbare/Sv39 特权与陷阱用例，另显式排除 5 个上游 `NORUN` 与 1 个 `ASIDLEN=0` vs Sail `ASIDLEN=16` 的 `satp` 测例）。项目自建裸机 ELF 套件（`scripts/run_elf_tests.sh`）现包含 107 个用例，覆盖 RV64I/M/A/F/D/C、陷阱、特权与 Sv39。A7 的普通取指和
 整数/浮点 load/store 当时已接入验证过的 raw physical boundary。
 `rv64ima`/`rv64imac` 下公开 Hart 上的浮点指令仍全部触发非法指令异常，不产生数据访问或
 FPR/FCSR 效果。FP profile 下 F/D 指令通过 `src/fpu/arith` 的 U2 算术核心执行（U3a）：

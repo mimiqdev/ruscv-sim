@@ -10,12 +10,22 @@ from excluded neighbours: C.ADDI4SPN, C.LW, C.SW, C.LD and C.SD share quadrant
 the FP compressed loads/stores share quadrants 0 and 2. A 4-digit word whose
 quadrant is 3 is not a parcel at all and is reported unsupported.
 
-Floating-point encodings are likewise opt-in. `allowed_fp` extends the
-32-bit opcode set with LOAD-FP, STORE-FP, OP-FP and R4, and the mnemonic set
-with exactly the F and D instruction names plus the six Zicsr CSR forms. A
-SYSTEM word additionally has to name one of the four CSRs these selections use
-(`mstatus`, `fcsr`, `fflags`, `frm`), so a stray CSR access still fails closed.
-The default rejects all of them, so the RV64I smoke and Zca audits are
+Floating-point, multiply/divide, atomic, and privileged encodings are likewise
+opt-in:
+- `allowed_fp` extends the 32-bit opcode set with LOAD-FP, STORE-FP, OP-FP and
+  R4, and the mnemonic set with exactly the F and D instruction names plus the
+  six Zicsr CSR forms restricted to (`mstatus`, `fcsr`, `fflags`, `frm`).
+- `allowed_m` extends the mnemonic set with exactly the 13 RV64M multiply and
+  divide instructions (sharing OP `0x33` and OP-32 `0x3b`).
+- `allowed_a` extends the opcode set with AMO (`0x2f`) and the mnemonic set
+  with exactly the 22 RV64A (Zaamo + Zalrsc) instructions and their optional
+  `.aq`/`.rl`/`.aqrl` ordering suffixes (rejecting Zabha and Zacas).
+- `allowed_priv` extends the opcode set with SYSTEM (`0x73`) and the mnemonic
+  set with the six Zicsr forms plus `ecall`, `ebreak`, `mret`, `sret`, and
+  `sfence.vma`, restricting CSR accesses to the exact M/S trap and Sv39 CSR
+  set used by the privileged selection.
+
+The defaults reject all of them, so the RV64I smoke and Zca audits are
 unchanged.
 """
 import bisect
@@ -25,12 +35,56 @@ import subprocess
 
 # LOAD-FP, STORE-FP, MADD/MSUB/NMSUB/NMADD and OP-FP.
 FP_OPCODES = {0x07, 0x27, 0x43, 0x47, 0x4b, 0x4f, 0x53}
+# AMO (Zalrsc + Zaamo).
+AMO_OPCODE = 0x2f
 # SYSTEM, restricted below to the six Zicsr CSR instruction mnemonics and the
-# four CSRs the F/D and Zcd selections actually address: mstatus for the
-# FS-enable sequence, and fcsr/fflags/frm for flag and rounding control.
+# profile-specific CSR set (plus trap/translation instructions under priv).
 SYSTEM_OPCODE = 0x73
 CSR_MNEMONICS = {"csrrw", "csrrs", "csrrc", "csrrwi", "csrrsi", "csrrci"}
 FP_CSRS = {"mstatus", "fcsr", "fflags", "frm", "0x300", "0x003", "0x001", "0x002"}
+# CSRs addressed by the privileged / Sv39 selection and ACT4's trap handler.
+# `vsatp` (`0x280`) appears only inside the mstatus.MPV==1 guard in upstream
+# `rvtest_trap_handler.h` (never executed without H).
+PRIV_CSRS = {
+    "mstatus", "misa", "medeleg", "mideleg", "mie", "mtvec", "menvcfg",
+    "mscratch", "mepc", "mcause", "mtval", "mip",
+    "sstatus", "sie", "stvec", "sscratch", "sepc", "scause", "stval", "sip",
+    "satp", "vsatp",
+    "0x300", "0x301", "0x302", "0x303", "0x304", "0x305", "0x30a",
+    "0x340", "0x341", "0x342", "0x343", "0x344",
+    "0x100", "0x104", "0x105", "0x140", "0x141", "0x142", "0x143", "0x144",
+    "0x180", "0x280",
+}
+PRIV_NON_CSR_MNEMONICS = frozenset({"ecall", "ebreak", "mret", "sret", "sfence.vma"})
+
+
+def m_mnemonics():
+    """Every RV64M instruction name, enumerated explicitly."""
+    return frozenset({
+        "mul", "mulh", "mulhsu", "mulhu", "div", "divu", "rem", "remu",
+        "mulw", "divw", "divuw", "remw", "remuw",
+    })
+
+
+def a_mnemonics():
+    """Every RV64A (Zaamo + Zalrsc) instruction name with ordering suffixes.
+
+    Zabha (`.b`/`.h`) and Zacas (`amocas.*`) stay excluded by name.
+    """
+    bases = (
+        "lr.w", "sc.w", "lr.d", "sc.d",
+        "amoswap.w", "amoadd.w", "amoxor.w", "amoand.w", "amoor.w",
+        "amomin.w", "amomax.w", "amominu.w", "amomaxu.w",
+        "amoswap.d", "amoadd.d", "amoxor.d", "amoand.d", "amoor.d",
+        "amomin.d", "amomax.d", "amominu.d", "amomaxu.d",
+    )
+    suffixes = ("", ".aq", ".rl", ".aqrl")
+    return frozenset(f"{base}{suffix}" for base in bases for suffix in suffixes)
+
+
+def priv_mnemonics():
+    """Every privileged / Sv39 SYSTEM instruction name admitted by the priv gate."""
+    return frozenset(CSR_MNEMONICS | PRIV_NON_CSR_MNEMONICS)
 
 
 def csr_operand(operands):
@@ -60,7 +114,8 @@ def fp_mnemonics():
     return frozenset(names | CSR_MNEMONICS)
 
 
-def audit(elf, evidence, *, allowed_compressed=None, allowed_fp=False):
+def audit(elf, evidence, *, allowed_compressed=None, allowed_fp=False,
+          allowed_m=False, allowed_a=False, allowed_priv=False):
     evidence.mkdir(parents=True, exist_ok=True)
     objdump = subprocess.check_output(
         ["riscv64-unknown-elf-objdump", "-d", "-M", "no-aliases", str(elf)], text=True)
@@ -77,9 +132,20 @@ addi slti sltiu xori ori andi slli srli srai
 add sub sll slt sltu xor srl sra or and
 addiw slliw srliw sraiw addw subw sllw srlw sraw fence fence.tso""".split())
     allowed = {0x03, 0x0f, 0x13, 0x17, 0x1b, 0x23, 0x33, 0x37, 0x3b, 0x63, 0x67, 0x6f}
+    allowed_csrs = set()
     if allowed_fp:
         mnemonics |= fp_mnemonics()
         allowed |= FP_OPCODES | {SYSTEM_OPCODE}
+        allowed_csrs |= FP_CSRS
+    if allowed_m:
+        mnemonics |= m_mnemonics()
+    if allowed_a:
+        mnemonics |= a_mnemonics()
+        allowed.add(AMO_OPCODE)
+    if allowed_priv:
+        mnemonics |= priv_mnemonics()
+        allowed.add(SYSTEM_OPCODE)
+        allowed_csrs |= PRIV_CSRS
     compressed = allowed_compressed or {}
     instructions, inline_data = [], []
     parcels = 0
@@ -97,11 +163,12 @@ addiw slliw srliw sraiw addw subw sllw srlw sraw fence fence.tso""".split())
     unsupported = [(word, op) for word, op, _ in instructions if len(word) not in (4, 8)]
     unsupported += [(word, op) for word, op, _ in instructions
                     if len(word) == 8 and (int(word, 16) & 0x7f not in allowed or op not in mnemonics)]
-    if allowed_fp:
-        # The FP gate admits SYSTEM only for the floating-point CSRs.
+    if allowed_fp or allowed_priv:
+        # SYSTEM CSR instructions are restricted to the selected profile's CSR set.
         unsupported += [(word, op) for word, op, operands in instructions
                         if len(word) == 8 and int(word, 16) & 0x7f == SYSTEM_OPCODE
-                        and csr_operand(operands) not in FP_CSRS]
+                        and op in CSR_MNEMONICS
+                        and csr_operand(operands) not in allowed_csrs]
     for word, op, _ in instructions:
         if len(word) == 4:
             parcel = int(word, 16)

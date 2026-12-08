@@ -1,0 +1,234 @@
+{
+  "schema_version": 1,
+  "status": "approved-frozen",
+  "act4_commit": "a7c99303516f4e668f7488f172043392e23b9dfd",
+  "scope": "all tracked tests/rv64i/M/**/*.S at the pinned revision",
+  "profile": "a5-rv64im-nontrapping-proposal-v1",
+  "profile_document": "docs/verification/a5-m-source-inventory.json",
+  "counts": {
+    "required-m": 13
+  },
+  "sources": [
+    {
+      "source": "tests/rv64i/M/M-div-00.S",
+      "sha256": "c80c73e8bad9806102c7002858771459f6349d7b889eb06c6df3f0ed7eb022d8",
+      "required_extensions": [
+        "I",
+        "M"
+      ],
+      "purpose": "M: M-div-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64im_zicsr",
+      "disposition": "include",
+      "reason": "required-m",
+      "coverage_consequence": "Nontrapping RV64M integer multiply/divide coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/M/M-divu-00.S",
+      "sha256": "1bfb213892de3f5769577036bea28ddd846a93c3302d43275113d6f427898bef",
+      "required_extensions": [
+        "I",
+        "M"
+      ],
+      "purpose": "M: M-divu-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64im_zicsr",
+      "disposition": "include",
+      "reason": "required-m",
+      "coverage_consequence": "Nontrapping RV64M integer multiply/divide coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/M/M-divuw-00.S",
+      "sha256": "36bf14338bf91c5b8aa98d7657aac845b138b1a07628a4c23c47a7926d50d34f",
+      "required_extensions": [
+        "I",
+        "M"
+      ],
+      "purpose": "M: M-divuw-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64im_zicsr",
+      "disposition": "include",
+      "reason": "required-m",
+      "coverage_consequence": "Nontrapping RV64M integer multiply/divide coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/M/M-divw-00.S",
+      "sha256": "a8d74de5d8f4ad8f8a77aa068d8a51ee1eb63cc478c7f57a1c5522b332fb3e6a",
+      "required_extensions": [
+        "I",
+        "M"
+      ],
+      "purpose": "M: M-divw-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64im_zicsr",
+      "disposition": "include",
+      "reason": "required-m",
+      "coverage_consequence": "Nontrapping RV64M integer multiply/divide coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/M/M-mul-00.S",
+      "sha256": "f057f7223bd98a22e767a419875e8f1cb51428d22fd19429893a665f737bab29",
+      "required_extensions": [
+        "I",
+        "M"
+      ],
+      "purpose": "M: M-mul-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64im_zicsr",
+      "disposition": "include",
+      "reason": "required-m",
+      "coverage_consequence": "Nontrapping RV64M integer multiply/divide coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/M/M-mulh-00.S",
+      "sha256": "ebb8a6e70cb7e62fff77006ca1e45b2b6ddb235d166740484c58bd39b953c02e",
+      "required_extensions": [
+        "I",
+        "M"
+      ],
+      "purpose": "M: M-mulh-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64im_zicsr",
+      "disposition": "include",
+      "reason": "required-m",
+      "coverage_consequence": "Nontrapping RV64M integer multiply/divide coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/M/M-mulhsu-00.S",
+      "sha256": "58c49be64c023c2200827f706ca099aa7f0ff8b899de1d765465d2a89ab8a38e",
+      "required_extensions": [
+        "I",
+        "M"
+      ],
+      "purpose": "M: M-mulhsu-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64im_zicsr",
+      "disposition": "include",
+      "reason": "required-m",
+      "coverage_consequence": "Nontrapping RV64M integer multiply/divide coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/M/M-mulhu-00.S",
+      "sha256": "f64ecf6f65ba381b2a6d6c9d14bdd37a4ecb93047037cf6e9b6b3cc5d6436d9c",
+      "required_extensions": [
+        "I",
+        "M"
+      ],
+      "purpose": "M: M-mulhu-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64im_zicsr",
+      "disposition": "include",
+      "reason": "required-m",
+      "coverage_consequence": "Nontrapping RV64M integer multiply/divide coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/M/M-mulw-00.S",
+      "sha256": "6ca2a90cbb01c8c59513907d5f867caaba4e86dca4343df2228e243c3ff27482",
+      "required_extensions": [
+        "I",
+        "M"
+      ],
+      "purpose": "M: M-mulw-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64im_zicsr",
+      "disposition": "include",
+      "reason": "required-m",
+      "coverage_consequence": "Nontrapping RV64M integer multiply/divide coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/M/M-rem-00.S",
+      "sha256": "935c89e9393b79a85c2bfa3801ed7752d4681574815533bd1917e1259fc0e23d",
+      "required_extensions": [
+        "I",
+        "M"
+      ],
+      "purpose": "M: M-rem-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64im_zicsr",
+      "disposition": "include",
+      "reason": "required-m",
+      "coverage_consequence": "Nontrapping RV64M integer multiply/divide coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/M/M-remu-00.S",
+      "sha256": "5acd402a76ebf8e6624dfd03e527a03b3142cee05cbf35a03115f1e9d00cae3b",
+      "required_extensions": [
+        "I",
+        "M"
+      ],
+      "purpose": "M: M-remu-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64im_zicsr",
+      "disposition": "include",
+      "reason": "required-m",
+      "coverage_consequence": "Nontrapping RV64M integer multiply/divide coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/M/M-remuw-00.S",
+      "sha256": "2da135dfb217e3114c5d455da92f7119559465463a50ecdfcaf4842b1fedf4de",
+      "required_extensions": [
+        "I",
+        "M"
+      ],
+      "purpose": "M: M-remuw-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64im_zicsr",
+      "disposition": "include",
+      "reason": "required-m",
+      "coverage_consequence": "Nontrapping RV64M integer multiply/divide coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/M/M-remw-00.S",
+      "sha256": "21540e7224682a93044cc9966e719d2383378e7827ccfeff8a5fb1cd679550a3",
+      "required_extensions": [
+        "I",
+        "M"
+      ],
+      "purpose": "M: M-remw-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64im_zicsr",
+      "disposition": "include",
+      "reason": "required-m",
+      "coverage_consequence": "Nontrapping RV64M integer multiply/divide coverage under --isa rv64ima; failure remains a blocker."
+    }
+  ],
+  "environment_headers": {
+    "tests/env/check_defines.h": "57f089a930a52c906eddf538bce0ad6f8ddc8392ee9a443dfa2200770020beb5",
+    "tests/env/encoding.h": "a1047813971b83fcce4b6701b244a0d9552287e53a21774defc1aa96e31820dc",
+    "tests/env/failure_code.h": "416d42f3d6129015025454e909f7182ecd2503a8efbbe59c60616a09644e453c",
+    "tests/env/riscv_arch_test.h": "deead01d29e9216cbe3d92f2c686d49dd2d3663566292a3d17cc81e1961d3cca",
+    "tests/env/rvtest_macros.h": "c007f14d1e5df88ff3efe70600aa4d9eea7a8a3c3f71790b3506c310ee8777b4",
+    "tests/env/rvtest_macros_vector.h": "240878019e1e47c46811ff03fd3236654c4a71dd6cec3ce366cbfc092d03e125",
+    "tests/env/rvtest_setup.h": "6b9f163d7e8741c43a98553061ba7ea1eab689501879913f3740c6c7ed8b4739",
+    "tests/env/rvtest_trap_handler.h": "6dc137ba404caeccc65fbcbb852c93f70d247941bf960820b4210521a4cf012f",
+    "tests/env/sail_macros.h": "90ccc71bce5a5c17f2d4bd163e90b0cbd007bdf24d4e0e7cdae19a9b3f66d796",
+    "tests/env/signature.h": "d76ab68bc1a13bd2bf1f845ef93cb0869f3ec39ffdd4efb488b3db2bb98891b9",
+    "tests/env/utils.h": "46771e8bce240d0bc85ef238df5d44d01eb7be35fbb2d3b1fd0c3563e6a94a81"
+  }
+}

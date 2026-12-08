@@ -1,0 +1,567 @@
+{
+  "schema_version": 1,
+  "status": "approved-frozen",
+  "act4_commit": "a7c99303516f4e668f7488f172043392e23b9dfd",
+  "scope": "all tracked tests/priv/Svbare and RV64/S tests/priv/Sv **/*.S at the pinned revision",
+  "profile": "a5-rv64i-sv39-privileged-proposal-v1",
+  "profile_document": "docs/verification/a5-priv-source-inventory.json",
+  "counts": {
+    "required-s-tvm": 1,
+    "required-sv39": 28,
+    "required-svbare": 3,
+    "sail-asid-width-mismatch": 1,
+    "upstream-norun-sail-0.10": 5
+  },
+  "sources": [
+    {
+      "source": "tests/priv/Sv/sv39_VA_all_ones_Smode.S",
+      "sha256": "a1baf40d2cc3950c6afd51be6eaabe7f68c63b9c0802aec6a9760280e061e0a9",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_VA_all_ones_Smode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_VA_all_zeros_Smode.S",
+      "sha256": "e0b75e1c522099be6bcbe11b76c227a8c741726b11dedbfe17a46e43fec57027",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_VA_all_zeros_Smode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_canonical_Smode.S",
+      "sha256": "56484dd286952caf0684906c7a9eefdbce757d3af8d1ca4ac6a10d99d7a5230e",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_canonical_Smode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_canonical_Umode.S",
+      "sha256": "eb8d068cecfb4cf6568a3df04dc1dd41b248060267166639fd786d380aa4d6ef",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_canonical_Umode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_global_pte_Smode.S",
+      "sha256": "ad3afe8dc1ce2b041b2c7276f1b09f03773c57a8daf4e466bfd716b2547c6947",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_global_pte_Smode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_global_pte_Umode.S",
+      "sha256": "4bcb12ad86a90d64dcfd8d9e77062c2df7acca85f07fb6493ab64cb4ab0d9145",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_global_pte_Umode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_invalid_pte_Smode.S",
+      "sha256": "4da03d5e0077232f02e83ace02cac1f5363a8437e17bf59eb1b060784acc413a",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_invalid_pte_Smode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_invalid_pte_Umode.S",
+      "sha256": "edc3d2ab38db34a2cff80f08b26a5844421f613573891ab2747e3f0310ba7e32",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_invalid_pte_Umode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_misaligned_page_Smode.S",
+      "sha256": "5421d4b79014bc45add2380714b7419f68f2e63191c986838cb2c1ee9b15b01c",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_misaligned_page_Smode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_misaligned_page_Umode.S",
+      "sha256": "2c093455f390ee3f73bf6a3313ed5e77f3f01746f71152bfd88e9e183c736f4a",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_misaligned_page_Umode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_mstatus_mprv_Smode.S",
+      "sha256": "009a2e16791bb840be52e6403737a6278d0130f354b26d3a74e41eda25c8d94d",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_mstatus_mprv_Smode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_mstatus_mprv_Umode.S",
+      "sha256": "8898d1d5d76f5130d7a97ce2aa6f956cf20ff9c5ff6493519fccf50d0e28ac75",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_mstatus_mprv_Umode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_mstatus_mxr_Smode.S",
+      "sha256": "87e7c8cefba137ef2df94c1049e4fc536eeb905d657d74ed99aa067a46efc6c7",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_mstatus_mxr_Smode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_mstatus_mxr_Umode.S",
+      "sha256": "d472d360881e1e39e2b764015ebcf1116959c2c5547ac704f65aa454f1c1357a",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_mstatus_mxr_Umode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_mstatus_sbe_and_sum_set_Smode.S",
+      "sha256": "e121fd2e3f8d9312dc7e58f5511db0d6564e817b35852d70f0efe974abb392de",
+      "required_extensions": [
+        "I",
+        "NORUN",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_mstatus_sbe_and_sum_set_Smode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "exclude",
+      "reason": "upstream-norun-sail-0.10",
+      "coverage_consequence": "Marked NORUN in pinned ACT4 4.0.0 pending Sail 0.11; excluded from ACT4 generation rather than patched."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_mstatus_sbe_set_Smode.S",
+      "sha256": "9738338899d72f7215881114f058d03482f90bd9febb3480e197eb4f43232101",
+      "required_extensions": [
+        "I",
+        "NORUN",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_mstatus_sbe_set_Smode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "exclude",
+      "reason": "upstream-norun-sail-0.10",
+      "coverage_consequence": "Marked NORUN in pinned ACT4 4.0.0 pending Sail 0.11; excluded from ACT4 generation rather than patched."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_nleaf_pte_DAU_Smode.S",
+      "sha256": "32e83740e54d2d956591eef936243895a04ded436a04d341f1ee7f06c5dbe1a3",
+      "required_extensions": [
+        "I",
+        "NORUN",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_nleaf_pte_DAU_Smode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "exclude",
+      "reason": "upstream-norun-sail-0.10",
+      "coverage_consequence": "Marked NORUN in pinned ACT4 4.0.0 pending Sail 0.11; excluded from ACT4 generation rather than patched."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_nleaf_pte_DAU_Umode.S",
+      "sha256": "8fa08dcd8e9436ba09ea07e4db1d10662828a1230d4477eead7dde2230ed02eb",
+      "required_extensions": [
+        "I",
+        "NORUN",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_nleaf_pte_DAU_Umode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "exclude",
+      "reason": "upstream-norun-sail-0.10",
+      "coverage_consequence": "Marked NORUN in pinned ACT4 4.0.0 pending Sail 0.11; excluded from ACT4 generation rather than patched."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_nleaf_pte_level0_Smode.S",
+      "sha256": "56103f0fdc0ffb56e7728eda8516e6d43f0195af7195469a4e038c31a8c9e43c",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_nleaf_pte_level0_Smode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_nleaf_pte_level0_Umode.S",
+      "sha256": "8960d476842f8d0f2139f14692ce01207162258cba89b02174fb41a503b6f9c5",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_nleaf_pte_level0_Umode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_pte_reserved_field_Smode.S",
+      "sha256": "43ba5b41ecec68664231d83dc38793dc46027ff0e0cdd6ebf2876334f0c4eea5",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_pte_reserved_field_Smode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_pte_reserved_rwx_Smode.S",
+      "sha256": "5b8a3a548500315812d5e63950dfd959358187572ac73fa75c078c2e448b0b73",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_pte_reserved_rwx_Smode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_pte_reserved_rwx_Umode.S",
+      "sha256": "af0f0e1f353c5d8ffaa109949f953e77997974a1a9e58de1d9eef65490fe10d4",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_pte_reserved_rwx_Umode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_pte_rsw_Smode.S",
+      "sha256": "ff5830b5fcda84afa75dd9a8b134d19f2a4f418a0c2460d7e10ab118599e3bd5",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_pte_rsw_Smode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_pte_rsw_Umode.S",
+      "sha256": "198ea7fc3faf6d34ec0e1789a42b8eefee63255f41c2a64780d58738ce03dfe6",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_pte_rsw_Umode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_satp_access_test.S",
+      "sha256": "62a8f1ac7cf47464769db8cd3f60975faa703c073340a7a142e335be6ee39e21",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_satp_access_test",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "exclude",
+      "reason": "sail-asid-width-mismatch",
+      "coverage_consequence": "Sail 0.10 hardcodes ASIDLEN=16 while ruscv-sim implements ASIDLEN=0; satp access and WARL policy are verified by tests/bare-metal-riscv-test/rv64i/s4_csr_policy.S."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_spage_access_Umode.S",
+      "sha256": "b21307788c0d78c3b34351dead5cfbc6f8f13b93d0a7da2803246e44dbf82046",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_spage_access_Umode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_spage_mstatus_sum_set_Smode.S",
+      "sha256": "fbd18922171a0e51703c09d24944b6cd764244a3db07acf126c58b5d173f5d5b",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_spage_mstatus_sum_set_Smode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_svnapot_not_supported_Smode.S",
+      "sha256": "17a53470d230a013a6af59646d6e9fc1846775af58854533fedd3ab840434030",
+      "required_extensions": [
+        "I",
+        "NORUN",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_svnapot_not_supported_Smode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "exclude",
+      "reason": "upstream-norun-sail-0.10",
+      "coverage_consequence": "Marked NORUN in pinned ACT4 4.0.0 pending Sail 0.11; excluded from ACT4 generation rather than patched."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_svpbmt_disabled_Smode.S",
+      "sha256": "d39bdcc93f1bfd66496c1df3633c89d84b76949862355e9109b11d81f61fb3b1",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_svpbmt_disabled_Smode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_upage_mprv_set_sum_set_Smode.S",
+      "sha256": "228bfc5db2192638772d238736787ee95f41e8156b6a39736a70045ff1de1837",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_upage_mprv_set_sum_set_Smode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_upage_mprv_set_sum_unset_Smode.S",
+      "sha256": "c5462644a895d39de3673ca7478cc3f9ae55d17d1a299fec54e2ffcf146acfa6",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_upage_mprv_set_sum_unset_Smode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_upage_mstatus_sum_set_Smode.S",
+      "sha256": "2fa2ead6daa954b9582863ecb30eb7dca6d26dd847c6fb093f5ebe21a6426237",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_upage_mstatus_sum_set_Smode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv39_upage_mstatus_sum_unset_Smode.S",
+      "sha256": "04deb9d399a789cfa4152152eac564e95670b1a3df036813a1434682100f7ead",
+      "required_extensions": [
+        "I",
+        "Sv39"
+      ],
+      "purpose": "Sv: sv39_upage_mstatus_sum_unset_Smode",
+      "params": {},
+      "march": "rv64i_zicsr",
+      "disposition": "include",
+      "reason": "required-sv39",
+      "coverage_consequence": "Privileged RV64 Sv39 translation, permission, superpage, SUM/MXR/MPRV, and trap-handling coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Sv/sv_mstatus_tvm_test.S",
+      "sha256": "0b4e44c8bb8b4faf7f64cbab137657a5a6482188654de752677545b21bfb9544",
+      "required_extensions": [
+        "I",
+        "S"
+      ],
+      "purpose": "Sv: sv_mstatus_tvm_test",
+      "params": {},
+      "march": "rv${XLEN}i_zicsr",
+      "disposition": "include",
+      "reason": "required-s-tvm",
+      "coverage_consequence": "Privileged RV64 mstatus.TVM trapping on satp and sfence.vma under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Svbare/Svbare_Smode.S",
+      "sha256": "6fed9c4836584afb607a06836ef1ae9082036b7d386c89eb1120fccad2afdc96",
+      "required_extensions": [
+        "I",
+        "S"
+      ],
+      "purpose": "Svbare: Svbare_Smode",
+      "params": {},
+      "march": "rv${XLEN}i_zicsr",
+      "disposition": "include",
+      "reason": "required-svbare",
+      "coverage_consequence": "Privileged RV64 Svbare (M/S/U transitions, MPRV, trap handling) coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Svbare/Svbare_Umode.S",
+      "sha256": "c642192d7dfd2569d664296accd86f1e3a31e2f9b8985d10253f391373c3a9ca",
+      "required_extensions": [
+        "I",
+        "S"
+      ],
+      "purpose": "Svbare: Svbare_Umode",
+      "params": {},
+      "march": "rv${XLEN}i_zicsr",
+      "disposition": "include",
+      "reason": "required-svbare",
+      "coverage_consequence": "Privileged RV64 Svbare (M/S/U transitions, MPRV, trap handling) coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/priv/Svbare/Svbare_mstatus_mprv.S",
+      "sha256": "74ef906bda0f7ee2af83c8c835c50d084776f7fe9abb5e2cc765dab84815c3c7",
+      "required_extensions": [
+        "I",
+        "S"
+      ],
+      "purpose": "Svbare: Svbare_mstatus_mprv",
+      "params": {},
+      "march": "rv${XLEN}i_zicsr",
+      "disposition": "include",
+      "reason": "required-svbare",
+      "coverage_consequence": "Privileged RV64 Svbare (M/S/U transitions, MPRV, trap handling) coverage under --isa rv64ima; failure remains a blocker."
+    }
+  ],
+  "environment_headers": {
+    "tests/env/check_defines.h": "57f089a930a52c906eddf538bce0ad6f8ddc8392ee9a443dfa2200770020beb5",
+    "tests/env/encoding.h": "a1047813971b83fcce4b6701b244a0d9552287e53a21774defc1aa96e31820dc",
+    "tests/env/failure_code.h": "416d42f3d6129015025454e909f7182ecd2503a8efbbe59c60616a09644e453c",
+    "tests/env/riscv_arch_test.h": "deead01d29e9216cbe3d92f2c686d49dd2d3663566292a3d17cc81e1961d3cca",
+    "tests/env/rvtest_macros.h": "c007f14d1e5df88ff3efe70600aa4d9eea7a8a3c3f71790b3506c310ee8777b4",
+    "tests/env/rvtest_macros_vector.h": "240878019e1e47c46811ff03fd3236654c4a71dd6cec3ce366cbfc092d03e125",
+    "tests/env/rvtest_setup.h": "6b9f163d7e8741c43a98553061ba7ea1eab689501879913f3740c6c7ed8b4739",
+    "tests/env/rvtest_trap_handler.h": "6dc137ba404caeccc65fbcbb852c93f70d247941bf960820b4210521a4cf012f",
+    "tests/env/sail_macros.h": "90ccc71bce5a5c17f2d4bd163e90b0cbd007bdf24d4e0e7cdae19a9b3f66d796",
+    "tests/env/signature.h": "d76ab68bc1a13bd2bf1f845ef93cb0869f3ec39ffdd4efb488b3db2bb98891b9",
+    "tests/env/utils.h": "46771e8bce240d0bc85ef238df5d44d01eb7be35fbb2d3b1fd0c3563e6a94a81"
+  }
+}

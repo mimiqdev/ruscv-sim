@@ -4,12 +4,14 @@ Expected variants are derived BEFORE generation from the pinned build_plan.py:
 one signature ELF and one self-check ELF per selected source, XLEN=64.
 The signature ELF is oracle input, never a DUT result.
 
-The frozen 51-case RV64I selection, the frozen 32-source Zca selection, the
-frozen 196-source F/D selection and the frozen 4-source Zcd selection use the
-same accounting with different configuration: an A5_CONFIG environment
-variable selects the UDB config stem (build directory name under .a5/work),
-A5_MANIFEST selects the checked-in inventory, and A5_PLAN selects the plan
-file name. Defaults keep the RV64I behavior identical.
+The frozen 51-case RV64I selection, the 13-source RV64M selection, the
+20-included RV64A (Zaamo + Zalrsc) selection, the 32-source Zca selection,
+the 196-source F/D selection, the 4-source Zcd selection, and the 32-included
+privileged / Sv39 selection use the same accounting with different
+configuration: an A5_CONFIG environment variable selects the UDB config stem
+(build directory name under .a5/work), A5_MANIFEST selects the checked-in
+inventory, and A5_PLAN selects the plan file name. Defaults keep the RV64I
+behavior identical.
 """
 import argparse
 import json
@@ -88,11 +90,25 @@ def a5_allowed_compressed():
 def a5_allowed_fp():
     """True when the linked audit may accept F and D instructions.
 
-    Only the two FP selections authorize them; the RV64I and Zca audits keep
-    rejecting every LOAD-FP, STORE-FP, OP-FP, R4 and SYSTEM encoding exactly
-    as before.
+    Only the two FP selections authorize them; the RV64I, M, A, Zca and priv
+    audits keep rejecting every LOAD-FP, STORE-FP, OP-FP and R4 encoding.
     """
     return config_name() in ("ruscv-rv64imafd", "ruscv-rv64imafdc-zcd")
+
+
+def a5_allowed_m():
+    """True when the linked audit may accept RV64M multiply/divide instructions."""
+    return config_name() == "ruscv-rv64im"
+
+
+def a5_allowed_a():
+    """True when the linked audit may accept RV64A (Zaamo + Zalrsc) instructions."""
+    return config_name() == "ruscv-rv64ia"
+
+
+def a5_allowed_priv():
+    """True when the linked audit may accept privileged / Sv39 SYSTEM instructions."""
+    return config_name() == "ruscv-rv64i-sv39"
 
 
 def sha256_local(path):
@@ -247,7 +263,10 @@ def main():
     evidence.mkdir(parents=True, exist_ok=True)
     if args.action == "prepare":
         from inventory import build
+        from inventory_a import build_a
         from inventory_fd import build_fd
+        from inventory_m import build_m
+        from inventory_priv import build_priv
         from inventory_zca import build_zca
         from inventory_zcd import build_zcd
 
@@ -255,6 +274,9 @@ def main():
         # Each selection derives from the same pinned tree but has its own
         # frozen manifest and profile; every profile checks its own builder.
         builders = {
+            "ruscv-rv64im": build_m,
+            "ruscv-rv64ia": build_a,
+            "ruscv-rv64i-sv39": build_priv,
             "ruscv-rv64imac-zca": build_zca,
             "ruscv-rv64imafd": build_fd,
             "ruscv-rv64imafdc-zcd": build_zcd,
@@ -283,7 +305,11 @@ def main():
             continue
         try:
             audit(work / variant["elf"], evidence / "audit" / variant["elf"],
-                  allowed_compressed=a5_allowed_compressed(), allowed_fp=a5_allowed_fp())
+                  allowed_compressed=a5_allowed_compressed(),
+                  allowed_fp=a5_allowed_fp(),
+                  allowed_m=a5_allowed_m(),
+                  allowed_a=a5_allowed_a(),
+                  allowed_priv=a5_allowed_priv())
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             generated["errors"].append(f"linked audit failed for {variant['elf']}: {error}")
         # Even an audit failure remains enumerated and runs through the public
