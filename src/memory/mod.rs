@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use thiserror::Error;
 
 /// Memory errors
@@ -242,7 +242,7 @@ pub struct SimpleMemory {
     /// Before that, ordinary stores skip `BTreeMap` interval bookkeeping.
     reservations_tracked: AtomicBool,
     /// Monotonic counter bumped on every committed write to this storage.
-    write_generation: AtomicU64,
+    write_generation: Arc<AtomicU64>,
 }
 
 /// Tests a nonempty span without constructing an exclusive endpoint.
@@ -272,7 +272,7 @@ impl SimpleMemory {
             }),
             size,
             reservations_tracked: AtomicBool::new(false),
-            write_generation: AtomicU64::new(0),
+            write_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -286,8 +286,14 @@ impl SimpleMemory {
             }),
             size,
             reservations_tracked: AtomicBool::new(false),
-            write_generation: AtomicU64::new(0),
+            write_generation: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Returns a shared handle to the monotonic committed-write generation
+    /// counter for lock-free coherence checks (e.g., Hart software TLB).
+    pub(crate) fn write_generation_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.write_generation)
     }
 
     /// Runs `f` with exclusive access to the raw backing slice and a

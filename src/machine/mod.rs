@@ -555,6 +555,16 @@ impl Installed {
         }
         core.set_verbose(config.verbose);
         core.reset(image.entry_point(), platform.form.core_translation_base());
+        // Enable the Hart-owned software TLB exclusively on the native RAM
+        // route (dev-plan D2). TLM routes leave `native_ram()` as `None`,
+        // keeping every physical page-table walk transaction explicit.
+        if let Some(ram) = platform.native_ram() {
+            let write_gen = ram
+                .lock()
+                .map_err(|_| MachineError::Poisoned)?
+                .write_generation_counter();
+            core.enable_native_ram_tlb(write_gen);
+        }
         Ok(Self {
             core,
             platform,
@@ -1478,11 +1488,9 @@ impl Machine {
             .lock()
             .map_err(|_| MachineError::Poisoned)?;
         state.reservation = None;
-        *domain
-            .as_mut()
-            .ok_or(MachineError::NoImage)?
-            .core
-            .state_mut() = state;
+        let core = &mut domain.as_mut().ok_or(MachineError::NoImage)?.core;
+        *core.state_mut() = state;
+        core.invalidate_tlb();
         Ok(())
     }
     /// Cloneable storage-offset RAM view, including the native image RAM. It

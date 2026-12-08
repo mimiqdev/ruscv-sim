@@ -102,9 +102,8 @@ pub fn exec_system_with_csr_access(
                     }
                 }
                 imm if imm >> 5 == 0b000_1001 => {
-                    // SFENCE.VMA.  No translation is cached on the public
-                    // path, so every form is an ordering no-op.  Illegal in
-                    // U, and in S when TVM = 1.
+                    // SFENCE.VMA.  Illegal in U, and in S when TVM = 1.
+                    // The Hart applies software-TLB invalidation upon retirement.
                     match state.privilege {
                         PrivilegeMode::User => Err(ExecuteError::IllegalInstruction),
                         PrivilegeMode::Supervisor if state.csr.mstatus() & mstatus::TVM != 0 => {
