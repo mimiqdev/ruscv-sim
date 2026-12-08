@@ -433,6 +433,19 @@ impl SystemBus {
         self.anchor = self.clint.read_mtime();
     }
 
+    /// Advance committed `mtime` by `ticks` (wrapping) for a native zero-delay
+    /// fast-path batch, keeping `anchor` synchronized.
+    pub(crate) fn advance_mtime_by_wrapping(&mut self, ticks: u64) {
+        let next = self.clint.read_mtime().wrapping_add(ticks);
+        self.clint.write_mtime(next);
+        self.anchor = next;
+    }
+
+    /// Configured guest-RAM physical base address and byte size.
+    pub(crate) fn ram_window(&self) -> (u64, usize) {
+        (self.ram_base, self.ram_size)
+    }
+
     /// Set callback for HTIF write events
     pub fn set_htif_write_callback<F>(&mut self, callback: F)
     where

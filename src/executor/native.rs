@@ -335,6 +335,84 @@ pub(super) fn run_native_inner(
             }
             DebugHold::Run => {}
         }
+
+        // Phase 2 fast path: when no observer, boundary hook, debugger, or
+        // verbose trace is active, execute batches directly over native RAM
+        // using the pre-decoded basic-block cache.
+        if commit_logger.is_none()
+            && hooks.observer.is_none()
+            && hooks.boundary.is_none()
+            && bitbang.is_none()
+            && !verbose
+            && !machine.debugger_attached()
+        {
+            let remaining = control.remaining_slots();
+            let requested = remaining.min(4096);
+            if requested > 0 {
+                match machine.run_fast_batch(requested, tohost_pa) {
+                    Ok(batch) if batch.executed > 0 => {
+                        control.advance_fast_batch(batch.executed);
+                        if batch.hit_tohost {
+                            match machine.read_and_clear_tohost_if_exit(tohost_pa, verbose) {
+                                Ok(Some(code)) => {
+                                    return Ok(cli_result(
+                                        &machine,
+                                        &placement,
+                                        code,
+                                        control.cycles(),
+                                        machine.state().pc,
+                                        false,
+                                        None,
+                                    ));
+                                }
+                                Ok(None) => {}
+                                Err(err) if is_host_view_failure(&err) => {
+                                    return Ok(cli_result(
+                                        &machine,
+                                        &placement,
+                                        1,
+                                        control.cycles(),
+                                        machine.state().pc,
+                                        false,
+                                        Some(format!("tohost read failed: {err}")),
+                                    ));
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        if !control.may_execute() {
+                            break;
+                        }
+                        if batch.executed == requested || batch.hit_tohost {
+                            continue;
+                        }
+                        // Stopped early at a non-fast-path instruction (e.g.
+                        // MMIO, CSR, trap, AMO, WFI): fall directly into the
+                        // exact single-step engine below for that instruction.
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        let current_pc = machine.state().pc;
+                        let detail = machine
+                            .failure()
+                            .map(format_failure)
+                            .unwrap_or_else(|| error.to_string());
+                        return Ok(cli_result(
+                            &machine,
+                            &placement,
+                            1,
+                            control.cycles(),
+                            current_pc,
+                            false,
+                            Some(format!(
+                                "Execution error at PC 0x{current_pc:016x}: {detail}"
+                            )),
+                        ));
+                    }
+                }
+            }
+        }
+
         // Reserve the slot before invoking the Hart.  A host failure in this
         // slot therefore cannot be retried even when it is the final budget
         // slot.

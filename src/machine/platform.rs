@@ -351,6 +351,25 @@ impl Platform {
         Ok(self.flat_mtime)
     }
 
+    /// Direct handle to the native `SimpleMemory` slot, when on the native route.
+    pub(super) fn native_ram(&self) -> Option<Arc<Mutex<SimpleMemory>>> {
+        self.ram.native_memory()
+    }
+
+    /// Direct handle to the native `SystemBus`, when on the native platform.
+    pub(super) fn native_bus(&self) -> Option<&Arc<Mutex<crate::executor::SystemBus>>> {
+        self.bus.as_ref()
+    }
+
+    /// True when the queued Platform events buffer is empty.
+    pub(super) fn events_empty(&self) -> Result<bool, MachineError> {
+        Ok(self
+            .events
+            .lock()
+            .map_err(|_| MachineError::Poisoned)?
+            .is_empty())
+    }
+
     /// Exact total charged blocking-transport delay in this Platform's RAM
     /// slot, including a Hart device access's charged annotation (delay D4).
     /// Zero on native and for a run that annotates no delay, and unchanged by

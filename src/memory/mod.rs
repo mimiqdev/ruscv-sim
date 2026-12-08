@@ -6,6 +6,7 @@
 //! and §5.5 (approved P2a-precise).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::RwLock;
 use thiserror::Error;
 
@@ -237,6 +238,11 @@ pub struct SimpleMemory {
     storage: RwLock<MemoryStorage>,
     /// Memory size
     size: usize,
+    /// True once any load-reserved snapshot has been taken from this storage.
+    /// Before that, ordinary stores skip `BTreeMap` interval bookkeeping.
+    reservations_tracked: AtomicBool,
+    /// Monotonic counter bumped on every committed write to this storage.
+    write_generation: AtomicU64,
 }
 
 /// Tests a nonempty span without constructing an exclusive endpoint.
@@ -265,6 +271,8 @@ impl SimpleMemory {
                 bookkeeping: CommittedWriteBookkeeping::default(),
             }),
             size,
+            reservations_tracked: AtomicBool::new(false),
+            write_generation: AtomicU64::new(0),
         }
     }
 
@@ -277,6 +285,41 @@ impl SimpleMemory {
                 bookkeeping: CommittedWriteBookkeeping::default(),
             }),
             size,
+            reservations_tracked: AtomicBool::new(false),
+            write_generation: AtomicU64::new(0),
+        }
+    }
+
+    /// Runs `f` with exclusive access to the raw backing slice and a
+    /// bookkeeping commit hook for fast-path batched execution.
+    ///
+    /// `f` returns `(result, wrote_ram)`. When `wrote_ram` is true, the
+    /// storage's `write_generation` is incremented by exactly 1.
+    pub(crate) fn with_fast_slice<R>(
+        &self,
+        f: impl FnOnce(&mut [u8], bool, u64, &mut dyn FnMut(u64, usize)) -> (R, bool),
+    ) -> R {
+        let mut storage = self.storage.write().unwrap();
+        let track = self.reservations_tracked.load(Ordering::Acquire);
+        let write_gen = self.write_generation.load(Ordering::Acquire);
+        let MemoryStorage { data, bookkeeping } = &mut *storage;
+        let mut record_write = |offset: u64, len: usize| {
+            if track {
+                bookkeeping.commit(offset, len);
+            }
+        };
+        let (result, wrote_ram) = f(data, track, write_gen, &mut record_write);
+        if wrote_ram {
+            self.write_generation.fetch_add(1, Ordering::Release);
+        }
+        result
+    }
+
+    #[inline]
+    fn record_commit(&self, storage: &mut MemoryStorage, offset: u64, len: usize) {
+        self.write_generation.fetch_add(1, Ordering::Release);
+        if self.reservations_tracked.load(Ordering::Acquire) {
+            storage.bookkeeping.commit(offset, len);
         }
     }
 
@@ -314,7 +357,7 @@ impl SimpleMemory {
             }
         }
         let committed = data.len().min(self.size);
-        storage.bookkeeping.commit(0, committed);
+        self.record_commit(&mut storage, 0, committed);
     }
 
     /// Read one contiguous raw byte span without applying typed-access
@@ -365,7 +408,7 @@ impl SimpleMemory {
             .ok_or(MemoryError::InvalidAddress(addr))?;
         let mut storage = self.storage.write().unwrap();
         storage.data[index..end].copy_from_slice(bytes);
-        storage.bookkeeping.commit(index as u64, bytes.len());
+        self.record_commit(&mut storage, index as u64, bytes.len());
         Ok(())
     }
 
@@ -413,7 +456,7 @@ impl SimpleMemory {
         old[..width].copy_from_slice(&storage.data[index..end]);
         let new = transform(&old[..width], operand);
         storage.data[index..end].copy_from_slice(&new[..width]);
-        storage.bookkeeping.commit(offset, width);
+        self.record_commit(&mut storage, offset, width);
         Ok(old)
     }
 
@@ -444,6 +487,7 @@ impl SimpleMemory {
             .ok_or(MemoryError::InvalidAddress(offset))?;
 
         let storage = self.storage.read().unwrap();
+        self.reservations_tracked.store(true, Ordering::Release);
         let mut old = [0u8; 8];
         old[..width].copy_from_slice(&storage.data[index..end]);
         let snapshot = storage.bookkeeping.snapshot(offset, width);
@@ -514,7 +558,7 @@ impl SimpleMemory {
             return Ok(false);
         }
         storage.data[index..end].copy_from_slice(payload);
-        storage.bookkeeping.commit(offset, width);
+        self.record_commit(&mut storage, offset, width);
         Ok(true)
     }
 
@@ -607,7 +651,7 @@ impl MemoryInterface for SimpleMemory {
         let mut storage = self.storage.write().unwrap();
         let bytes = value.to_le_bytes();
         storage.data[addr..addr + 8].copy_from_slice(&bytes);
-        storage.bookkeeping.commit(addr as u64, 8);
+        self.record_commit(&mut storage, addr as u64, 8);
         Ok(())
     }
 
@@ -617,7 +661,7 @@ impl MemoryInterface for SimpleMemory {
         let mut storage = self.storage.write().unwrap();
         let bytes = value.to_le_bytes();
         storage.data[addr..addr + 4].copy_from_slice(&bytes);
-        storage.bookkeeping.commit(addr as u64, 4);
+        self.record_commit(&mut storage, addr as u64, 4);
         Ok(())
     }
 
@@ -627,7 +671,7 @@ impl MemoryInterface for SimpleMemory {
         let mut storage = self.storage.write().unwrap();
         let bytes = value.to_le_bytes();
         storage.data[addr..addr + 2].copy_from_slice(&bytes);
-        storage.bookkeeping.commit(addr as u64, 2);
+        self.record_commit(&mut storage, addr as u64, 2);
         Ok(())
     }
 
@@ -635,7 +679,7 @@ impl MemoryInterface for SimpleMemory {
         let addr = self.checked_index(addr, 1)?;
         let mut storage = self.storage.write().unwrap();
         storage.data[addr] = value;
-        storage.bookkeeping.commit(addr as u64, 1);
+        self.record_commit(&mut storage, addr as u64, 1);
         Ok(())
     }
 

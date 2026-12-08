@@ -105,8 +105,7 @@ impl RiscvCore {
     /// mode (`satp` MODE 0) and M-mode effective privilege keep the
     /// untranslated guest address (D2, D9).
     fn translation_active(&self, privilege: PrivilegeMode) -> bool {
-        privilege != PrivilegeMode::Machine
-            && self.state.csr.architectural_value(supervisor::SATP) >> 60 == SATP_MODE_SV39
+        privilege != PrivilegeMode::Machine && self.state.csr.satp() >> 60 == SATP_MODE_SV39
     }
 
     /// Translates one virtual address, or completes the architectural failure

@@ -723,9 +723,10 @@ fn allocator_spy_disabled_turn_allocates_only_existing_state_staging() {
     }
     let (off_allocations, plain) = measured(false);
     assert!(plain.observation.is_none());
-    // Existing CoreState staging clones the CSR HashMap once. There is no
-    // before-state observation clone, journal allocation or materialized record.
-    assert_eq!(off_allocations, 1);
+    // With inline CSR storage and in-place integer execution, a disabled turn
+    // performs zero heap allocations (no before-state observation clone,
+    // journal allocation, CSR map clone, or materialized record).
+    assert_eq!(off_allocations, 0);
     let (on_allocations, recorded) = measured(true);
     assert!(recorded.observation.is_some());
     assert_eq!(recorded.control, plain.control);

@@ -51,6 +51,18 @@ impl RunControl {
         self.started_slots < self.max_cycles
     }
 
+    /// Remaining execution slots in the budget.
+    pub(crate) fn remaining_slots(&self) -> u64 {
+        self.max_cycles.saturating_sub(self.started_slots)
+    }
+
+    /// Account for `count` retired instructions executed in a fast batch.
+    pub(crate) fn advance_fast_batch(&mut self, count: u64) {
+        debug_assert!(count <= self.remaining_slots());
+        self.started_slots += count;
+        self.cycles += count;
+    }
+
     /// Reserve one started slot.  A slot is consumed before the Hart is
     /// called, so a host/backend failure in the last slot cannot be retried.
     pub(crate) fn start_slot(&mut self) {

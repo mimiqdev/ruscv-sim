@@ -49,6 +49,8 @@ pub(crate) struct OwnedMachine {
     before_drain: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     signal_hooks: SignalHooks,
+    #[cfg(test)]
+    data_replaced: bool,
 }
 impl OwnedMachine {
     pub(crate) fn new(config: MachineConfig, image: Arc<LoadImage>) -> Result<Self, MachineError> {
@@ -74,6 +76,8 @@ impl OwnedMachine {
             before_drain: None,
             #[cfg(test)]
             signal_hooks: SignalHooks::default(),
+            #[cfg(test)]
+            data_replaced: false,
         })
     }
     fn domain(&self) -> &Installed {
@@ -154,6 +158,85 @@ impl OwnedMachine {
     }
     pub(crate) fn step(&mut self, observe: bool) -> Result<MachineTurn, MachineError> {
         self.step_request(observe, true, false)
+    }
+
+    /// Batched native-RAM fast execution for observation-off, debugger-free
+    /// runs. Admits one Hart lease across the batch and returns the exact
+    /// count of retired instructions.
+    pub(crate) fn run_fast_batch(
+        &mut self,
+        max_steps: u64,
+        tohost_pa: u64,
+    ) -> Result<crate::core::fast::FastBatchOutcome, MachineError> {
+        let zero = crate::core::fast::FastBatchOutcome {
+            executed: 0,
+            hit_tohost: false,
+            wrote_ram: false,
+        };
+        if self.edited || max_steps == 0 {
+            return Ok(zero);
+        }
+        #[cfg(test)]
+        if self.data_replaced
+            || self.before_drain.is_some()
+            || self.signal_hooks.before.is_some()
+            || self.signal_hooks.probe.is_some()
+            || self.signal_hooks.after_clear.is_some()
+        {
+            return Ok(zero);
+        }
+        self.admit()?;
+        let inner = Arc::clone(&self.control.inner);
+        let _instruction = super::debug_hub::InInstruction::enter(&inner.debug.in_instruction);
+        let lease = Lease::hart(&self.control.inner.gate)?;
+        let outcome = self.domain_mut().run_fast_batch(max_steps, tohost_pa)?;
+        let _receipt = lease.boundary(false, None)?;
+        Ok(outcome)
+    }
+
+    /// Reads and clears a RAM `tohost` exit signal after a fast batch that
+    /// stored to the `tohost` span.
+    pub(crate) fn read_and_clear_tohost_if_exit(
+        &self,
+        address: u64,
+        verbose: bool,
+    ) -> Result<Option<u32>, MemoryError> {
+        let value = self
+            .signal_memory()
+            .lock()
+            .map_err(|_| MemoryError::Backend("poisoned Platform".into()))?
+            .read_dword(address)?;
+        let (code, clear_error) = crate::executor::RunControl::take_ram_exit(value, || {
+            let mut memory = self
+                .domain()
+                .platform
+                .typed
+                .lock()
+                .map_err(|_| MemoryError::Backend("poisoned Platform".into()))?;
+            let mut first_error = None;
+            for i in 0..8 {
+                let res = address
+                    .checked_add(i)
+                    .ok_or(MemoryError::InvalidAddress(address))
+                    .and_then(|addr| memory.write_byte(addr, 0));
+                if let Err(err) = res {
+                    if verbose {
+                        eprintln!("[WARN] Failed to clear tohost byte {}: {}", i, err);
+                    }
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+            match first_error {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        });
+        if let Some(err) = clear_error {
+            return Err(err);
+        }
+        Ok(code)
     }
     pub(crate) fn step_request(
         &mut self,
@@ -298,6 +381,7 @@ impl OwnedMachine {
     }
     #[cfg(test)]
     pub(super) fn test_replace_platform_data(&mut self, data: crate::core::SharedDataAccess) {
+        self.data_replaced = true;
         self.domain_mut().platform.data = data;
     }
     #[cfg(test)]
@@ -310,6 +394,7 @@ impl OwnedMachine {
     }
     #[cfg(test)]
     pub(crate) fn test_replace_data(&mut self, data: crate::core::SharedDataAccess) {
+        self.data_replaced = true;
         let fetch = self.domain().platform.fetch.clone();
         self.domain_mut().core.set_physical_access(fetch, data);
     }
