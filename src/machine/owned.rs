@@ -32,6 +32,16 @@ struct SbaService {
     uncertain: bool,
 }
 
+/// Completed fast-path batch bound to its live boundary admission receipt.
+///
+/// Keeping `_receipt` alive until `tohost` sampling and clearing finish
+/// ensures concurrent `request_quiesce`/`try_drain` cannot observe zero
+/// boundary work while a post-batch signal clear is still pending.
+pub(crate) struct FastBatchTurn {
+    pub(crate) outcome: crate::core::fast::FastBatchOutcome,
+    _receipt: Option<Lease>,
+}
+
 pub(crate) struct OwnedMachine {
     control: Machine,
     installed: Option<Installed>,
@@ -161,17 +171,21 @@ impl OwnedMachine {
     }
 
     /// Batched native-RAM fast execution for observation-off, debugger-free
-    /// runs. Admits one Hart lease across the batch and returns the exact
-    /// count of retired instructions.
+    /// runs. Admits one Hart lease across the batch and returns a receipt-
+    /// bearing [`FastBatchTurn`] that keeps boundary work live until the
+    /// caller finishes post-batch signal handling and drops it.
     pub(crate) fn run_fast_batch(
         &mut self,
         max_steps: u64,
         tohost_pa: u64,
-    ) -> Result<crate::core::fast::FastBatchOutcome, MachineError> {
-        let zero = crate::core::fast::FastBatchOutcome {
-            executed: 0,
-            hit_tohost: false,
-            wrote_ram: false,
+    ) -> Result<FastBatchTurn, MachineError> {
+        let zero = FastBatchTurn {
+            outcome: crate::core::fast::FastBatchOutcome {
+                executed: 0,
+                hit_tohost: false,
+                wrote_ram: false,
+            },
+            _receipt: None,
         };
         if self.edited || max_steps == 0 || !self.domain().fast_batch_configured() {
             return Ok(zero);
@@ -190,15 +204,19 @@ impl OwnedMachine {
         let _instruction = super::debug_hub::InInstruction::enter(&inner.debug.in_instruction);
         let lease = Lease::hart(&self.control.inner.gate)?;
         let outcome = self.domain_mut().run_fast_batch(max_steps, tohost_pa)?;
-        let _receipt = lease.boundary(false, None)?;
-        Ok(outcome)
+        let receipt = lease.boundary(false, None)?;
+        Ok(FastBatchTurn {
+            outcome,
+            _receipt: (outcome.executed > 0).then_some(receipt),
+        })
     }
 
-    /// Reads and clears a RAM `tohost` exit signal after a fast batch that
-    /// stored to the `tohost` span, retaining any decoded exit code even if
+    /// Reads and clears a RAM `tohost` exit signal while the fast batch's
+    /// boundary receipt is held, retaining any decoded exit code even if
     /// clearing reports a failure.
     pub(crate) fn read_and_clear_tohost_if_exit(
         &self,
+        _turn: &FastBatchTurn,
         address: u64,
         verbose: bool,
     ) -> (Option<u32>, Option<MemoryError>) {
@@ -1265,5 +1283,97 @@ impl Drop for OwnedMachine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *slot = self.installed.take();
+    }
+}
+
+#[cfg(test)]
+mod fast_batch_receipt_tests {
+    use super::*;
+
+    fn build_tohost_exit_elf() -> Vec<u8> {
+        const BASE: u64 = 0x8000_0000;
+        let words: [u32; 6] = [
+            0x0000_2e17, // auipc x28, 2 -> 0x8000_2000
+            0x0010_0e93, // addi x29, x0, 1
+            0x03fe_9e93, // slli x29, x29, 63
+            0x007e_ee93, // ori x29, x29, 7
+            0x01de_3023, // sd x29, 0(x28)
+            0x0000_0013, // nop
+        ];
+        let mut code = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut ehdr = Vec::with_capacity(64);
+        ehdr.extend_from_slice(b"\x7fELF\x02\x01\x01");
+        ehdr.extend_from_slice(&[0u8; 9]);
+        ehdr.extend_from_slice(&2u16.to_le_bytes());
+        ehdr.extend_from_slice(&243u16.to_le_bytes());
+        ehdr.extend_from_slice(&1u32.to_le_bytes());
+        ehdr.extend_from_slice(&BASE.to_le_bytes());
+        ehdr.extend_from_slice(&64u64.to_le_bytes());
+        ehdr.extend_from_slice(&0u64.to_le_bytes());
+        ehdr.extend_from_slice(&0u32.to_le_bytes());
+        ehdr.extend_from_slice(&64u16.to_le_bytes());
+        ehdr.extend_from_slice(&56u16.to_le_bytes());
+        ehdr.extend_from_slice(&1u16.to_le_bytes());
+        ehdr.extend_from_slice(&0u16.to_le_bytes());
+        ehdr.extend_from_slice(&0u16.to_le_bytes());
+        ehdr.extend_from_slice(&0u16.to_le_bytes());
+
+        let mut phdr = Vec::with_capacity(56);
+        phdr.extend_from_slice(&1u32.to_le_bytes());
+        phdr.extend_from_slice(&7u32.to_le_bytes());
+        phdr.extend_from_slice(&0x1000u64.to_le_bytes());
+        phdr.extend_from_slice(&BASE.to_le_bytes());
+        phdr.extend_from_slice(&BASE.to_le_bytes());
+        phdr.extend_from_slice(&(code.len() as u64).to_le_bytes());
+        phdr.extend_from_slice(&0x10000u64.to_le_bytes());
+        phdr.extend_from_slice(&0x1000u64.to_le_bytes());
+
+        let mut elf = Vec::with_capacity(0x1000 + code.len());
+        elf.extend_from_slice(&ehdr);
+        elf.extend_from_slice(&phdr);
+        elf.resize(0x1000, 0);
+        elf.extend_from_slice(&code);
+        elf
+    }
+
+    #[test]
+    fn fast_batch_keeps_boundary_receipt_busy_through_tohost_clear() {
+        const TOHOST: u64 = 0x8000_2000;
+        let image = Arc::new(LoadImage::parse(&build_tohost_exit_elf()).expect("valid ELF"));
+        let mut config = MachineConfig::new(PlatformKind::Native);
+        config.tohost_override = Some(TOHOST);
+        let mut machine = OwnedMachine::new(config, image).expect("owned machine");
+        let control = machine.test_control();
+
+        let batch = machine
+            .run_fast_batch(64, TOHOST)
+            .expect("fast batch executes");
+        assert_eq!(batch.outcome.executed, 5);
+        assert!(batch.outcome.hit_tohost);
+
+        // Concurrent quiesce/drain MUST see outstanding boundary work while
+        // the fast batch's receipt is held across tohost read and clear.
+        control.request_quiesce().expect("request quiesce");
+        assert!(
+            matches!(control.try_drain(), Err(MachineError::Busy)),
+            "drain must stay Busy until tohost clear completes and receipt drops"
+        );
+
+        let (code, err) = machine.read_and_clear_tohost_if_exit(&batch, TOHOST, false);
+        assert_eq!(code, Some(7));
+        assert!(err.is_none());
+        assert!(
+            matches!(control.try_drain(), Err(MachineError::Busy)),
+            "drain stays Busy until boundary receipt is dropped"
+        );
+
+        drop(batch);
+        assert!(
+            control.try_drain().is_ok(),
+            "drain succeeds once receipt is dropped after tohost clear"
+        );
     }
 }

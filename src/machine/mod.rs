@@ -677,13 +677,15 @@ impl Installed {
         let ram = ram_arc.lock().map_err(|_| MachineError::Poisoned)?;
         let core = &mut self.core;
         let outcome = ram.with_fast_slice(|slice, track_writes, write_gen, record_write| {
-            // If RAM `tohost` already holds a non-zero value (e.g. from an
-            // external host write), stop before executing so single-step
-            // observes it immediately.
+            // If RAM `tohost` already holds an exit command (e.g. from an
+            // external host write or pre-populated image), stop before
+            // executing so single-step observes it immediately. Non-command
+            // values are left untouched by single-step and must not disable
+            // batching indefinitely.
             if let Some(off) = ram_tohost_offset {
                 let o = off as usize;
                 let existing = u64::from_le_bytes(slice[o..o + 8].try_into().unwrap());
-                if existing != 0 {
+                if crate::executor::try_extract_exit_code(existing).is_some() {
                     return (ZERO, false);
                 }
             }

@@ -350,11 +350,14 @@ pub(super) fn run_native_inner(
             let requested = remaining.min(4096);
             if requested > 0 {
                 match machine.run_fast_batch(requested, tohost_pa) {
-                    Ok(batch) if batch.executed > 0 => {
-                        control.advance_fast_batch(batch.executed);
-                        if batch.hit_tohost {
+                    Ok(batch) if batch.outcome.executed > 0 => {
+                        let executed = batch.outcome.executed;
+                        let hit_tohost = batch.outcome.hit_tohost;
+                        control.advance_fast_batch(executed);
+                        if hit_tohost {
                             let (exit_code, tohost_err) =
-                                machine.read_and_clear_tohost_if_exit(tohost_pa, verbose);
+                                machine.read_and_clear_tohost_if_exit(&batch, tohost_pa, verbose);
+                            drop(batch);
                             let host_err = tohost_err.filter(is_host_view_failure);
                             if let Some(err) = host_err {
                                 let (code, context) = match exit_code {
@@ -385,11 +388,13 @@ pub(super) fn run_native_inner(
                                     None,
                                 ));
                             }
+                        } else {
+                            drop(batch);
                         }
                         if !control.may_execute() {
                             break;
                         }
-                        if batch.executed == requested || batch.hit_tohost {
+                        if executed == requested || hit_tohost {
                             continue;
                         }
                         // Stopped early at a non-fast-path instruction (e.g.

@@ -193,34 +193,31 @@ fn fast_path_matches_single_step_on_rv64im_alu_and_memory_loop() {
 
 #[test]
 fn fast_path_invalidates_cached_block_on_self_modifying_code() {
-    let mut w = Vec::new();
-    // Execute a helper block twice; on iteration 1 it adds 10, then we patch
-    // that exact instruction in our own 4 KiB code page to add 55, and execute
-    // it again. Expected final sum = 10 + 55 = 65.
-    // 0x00: auipc x10, 0           # x10 = BASE
-    // 0x04: addi x11, x0, 0        # sum = 0
-    // 0x08: addi x12, x0, 2        # iterations = 2
-    // 0x0c: addi x11, x11, 10      # PATCH TARGET (offset 0x0c)
-    // 0x10: addi x12, x12, -1
-    // 0x14: beq  x12, x0, +20      # done -> 0x28
-    // 0x18: lw   x13, 0x24(x10)    # load patched word from 0x24? Wait: put data after exit!
-    // Better: compute patched instruction word `addi x11, x11, 55` in register via LUI+ADDI!
+    // Call a helper at BASE + 0x40 via `jal` so `FastBlockCache` caches a
+    // block tagged specifically at `BASE + 0x40`. Then overwrite `BASE + 0x40`
+    // (`addi x11, x11, 10` -> `addi x11, x11, 55`) and call `BASE + 0x40`
+    // again. Without code-page invalidation, the second call hits the stale
+    // cached entry and exits with 20 instead of 65.
     let patched_insn = enc_i(55, 11, 0, 11, 0x13);
     let upper = ((patched_insn.wrapping_add(0x800)) >> 12) & 0xfffff;
     let lower = (patched_insn as i32) - ((upper as i32) << 12);
 
-    w.push(enc_u(0, 10, 0x17)); // 0x00: auipc x10, 0
-    w.push(enc_i(0, 0, 0, 11, 0x13)); // 0x04: addi x11, x0, 0
-    w.push(enc_i(2, 0, 0, 12, 0x13)); // 0x08: addi x12, x0, 2
-    w.push(enc_i(10, 11, 0, 11, 0x13)); // 0x0c: addi x11, x11, 10 (will be patched!)
-    w.push(enc_i(-1, 12, 0, 12, 0x13)); // 0x10: addi x12, x12, -1
-    w.push(enc_b(20, 0, 12, 0)); // 0x14: beq x12, x0, +20 -> 0x28
-    w.push(enc_u(upper, 13, 0x37)); // 0x18: lui x13, upper
-    w.push(enc_i(lower, 13, 0, 13, 0x13)); // 0x1c: addi x13, x13, lower
-    w.push(enc_s(0x0c, 13, 10, 2, 0x23)); // 0x20: sw x13, 0x0c(x10)  (self-modifying store!)
-    w.push(enc_j(-24, 0)); // 0x24: jal x0, -24 -> 0x0c
-                           // 0x28: exit with x11 (must be 65, not 20!)
-    emit_tohost_exit(&mut w, 11);
+    let mut w = vec![
+        enc_u(0, 10, 0x17),            // 0x00: auipc x10, 0 -> BASE
+        enc_i(0, 0, 0, 11, 0x13),      // 0x04: addi x11, x0, 0
+        enc_j(0x38, 1), // 0x08: jal x1, +0x38 -> BASE + 0x40 (caches tag BASE + 0x40)
+        enc_u(upper, 13, 0x37), // 0x0c: lui x13, upper
+        enc_i(lower, 13, 0, 13, 0x13), // 0x10: addi x13, x13, lower
+        enc_s(0x40, 13, 10, 2, 0x23), // 0x14: sw x13, 0x40(x10) (patches cached block!)
+        enc_j(0x28, 1), // 0x18: jal x1, +0x28 -> BASE + 0x40 (revisits cached tag!)
+    ];
+    emit_tohost_exit(&mut w, 11); // 0x1c..0x34
+    while w.len() * 4 < 0x40 {
+        w.push(0x0000_0013);
+    }
+    // 0x40: helper block (tag_pc = BASE + 0x40)
+    w.push(enc_i(10, 11, 0, 11, 0x13)); // 0x40: addi x11, x11, 10 (patched to +55)
+    w.push(enc_i(0, 1, 0, 0, 0x67)); // 0x44: jalr x0, 0(x1)
 
     let elf = build_elf_bytes(&words_to_bytes(&w));
     assert_parity(&elf, IsaProfile::Rv64imafdc, 10_000, Some(65));
@@ -230,7 +227,8 @@ fn fast_path_invalidates_cached_block_on_self_modifying_code() {
 fn fast_path_honors_exact_clint_timer_interrupt_boundary() {
     // Install trap handler at offset 0x40 (BASE + 0x40), set mtimecmp = 40,
     // enable MTIE (bit 7) and MIE (bit 3), then spin in a tight ALU loop.
-    // Handler writes x5 (loop count when interrupted) to tohost.
+    // `mtime` reaches 40 after the 15th `addi x5, x5, 1`, so the handler exits
+    // with 15.
     let mut w = vec![
         enc_u(0, 10, 0x17),           // 0x00: auipc x10, 0
         enc_i(0x40, 10, 0, 10, 0x13), // 0x04: addi x10, x10, 0x40
@@ -253,7 +251,7 @@ fn fast_path_honors_exact_clint_timer_interrupt_boundary() {
     emit_tohost_exit(&mut w, 5);
 
     let elf = build_elf_bytes(&words_to_bytes(&w));
-    assert_parity(&elf, IsaProfile::Rv64imafdc, 1_000, None);
+    assert_parity(&elf, IsaProfile::Rv64imafdc, 1_000, Some(15));
 }
 
 #[test]
@@ -335,20 +333,150 @@ fn fast_path_matches_single_step_on_exact_budget_timeout() {
 
 #[test]
 fn fast_path_rejects_misaligned_ram_storage_offset_on_fetch() {
-    // Regression: when ELF base_addr is misaligned relative to the profile's
-    // fetch width (e.g. base = 0x8000_0002, entry = 0x8000_0004 under rv64ima;
-    // or base = 0x8000_0001, entry = 0x8000_0002 under rv64imafdc), the
-    // storage-offset alignment rule must reject the fetch identically to
-    // single-step instead of executing from RAM.
-    let mut code = vec![0u8; 4];
-    code.extend_from_slice(&enc_i(1, 5, 0, 5, 0x13).to_le_bytes());
-    code.extend_from_slice(&enc_j(-4, 0).to_le_bytes());
+    // Regression: place a VALID fast instruction right at each misaligned
+    // storage offset (offset 2 under rv64ima with base=0x8000_0002; offset 1
+    // under rv64imafdc with base=0x8000_0001). Without the storage-offset
+    // alignment guard in `build_block`, fast-path would retire the instruction
+    // and advance PC past entry instead of trapping to `mtvec == 0`.
+    let mut code_ima = vec![0u8; 2];
+    code_ima.extend_from_slice(&enc_i(1, 5, 0, 5, 0x13).to_le_bytes()); // offset 2: addi x5, x5, 1
+    let elf_ima = build_elf_at(0x8000_0002, 0x8000_0004, 0x1000, &code_ima);
+    let fast_ima = load_and_run_with_isa(
+        &elf_ima,
+        Some(1),
+        Some(0x8000_0800),
+        None,
+        false,
+        IsaProfile::Rv64ima,
+    )
+    .expect("rv64ima run");
+    assert_eq!(
+        fast_ima.final_pc, 0,
+        "misaligned storage fetch must trap to mtvec"
+    );
+    assert_parity_tohost(&elf_ima, IsaProfile::Rv64ima, 0x8000_0800, 1, None);
 
-    let elf_ima = build_elf_at(0x8000_0002, 0x8000_0004, 0x1000, &code);
-    assert_parity_tohost(&elf_ima, IsaProfile::Rv64ima, 0x8000_0800, 10, None);
+    let mut code_imafdc = vec![0u8; 1];
+    let c_addi_x5_1: u16 = (5 << 7) | (1 << 2) | 0b01; // valid compressed c.addi x5, 1
+    code_imafdc.extend_from_slice(&c_addi_x5_1.to_le_bytes()); // offset 1
+    let elf_imafdc = build_elf_at(0x8000_0001, 0x8000_0002, 0x1000, &code_imafdc);
+    let fast_imafdc = load_and_run_with_isa(
+        &elf_imafdc,
+        Some(1),
+        Some(0x8000_0800),
+        None,
+        false,
+        IsaProfile::Rv64imafdc,
+    )
+    .expect("rv64imafdc run");
+    assert_eq!(
+        fast_imafdc.final_pc, 0,
+        "odd storage fetch must trap to mtvec"
+    );
+    assert_parity_tohost(&elf_imafdc, IsaProfile::Rv64imafdc, 0x8000_0800, 1, None);
+}
 
-    let elf_imafdc = build_elf_at(0x8000_0001, 0x8000_0002, 0x1000, &code);
-    assert_parity_tohost(&elf_imafdc, IsaProfile::Rv64imafdc, 0x8000_0800, 10, None);
+#[test]
+fn fast_path_preserves_mcycle_and_minstret_parity() {
+    // Run a 50-iteration fast-batch loop, then read both `mcycle` and
+    // `minstret`. With zero traps, `mcycle` at the first CSR read equals
+    // `minstret` at the second CSR read minus 1 (1 + 50*2 = 101 before first
+    // csrr). Encode the delta check + counter into the exit code.
+    let mut w = vec![
+        enc_i(50, 0, 0, 5, 0x13),      // 0x00: addi x5, x0, 50  (1)
+        enc_i(-1, 5, 0, 5, 0x13),      // 0x04: addi x5, x5, -1  (50x)
+        enc_b(-4, 0, 5, 1),            // 0x08: bne x5, x0, -4   (50x)
+        enc_csr(0xb00, 0, 2, 6),       // 0x0c: csrr x6, mcycle  -> reads 101
+        enc_csr(0xb02, 0, 2, 7),       // 0x10: csrr x7, minstret -> reads 102
+        enc_r(0x20, 6, 7, 0, 8, 0x33), // 0x14: sub x8, x7, x6  -> must be 1
+        enc_r(0x00, 8, 6, 0, 9, 0x33), // 0x18: add x9, x6, x8  -> must be 102
+    ];
+    emit_tohost_exit(&mut w, 9);
+
+    let elf = build_elf_bytes(&words_to_bytes(&w));
+    assert_parity(&elf, IsaProfile::Rv64imafdc, 1_000, Some(102));
+}
+
+#[test]
+fn fast_path_preserves_sv39_translation_transition_parity() {
+    // M-mode fast path populates an Sv39 root page table at BASE + 0x3000 with
+    // two 1 GiB leaf gigapages:
+    //   - VPN[2]=2 (VA 0x8000_0000) -> PA 0x8000_0000 (identity for code/RAM)
+    //   - VPN[2]=1 (VA 0x4000_0000) -> PA 0x8000_0000 (aliased data view)
+    // M-mode stores 42 at PA 0x8000_1000, enables Sv39, drops to S-mode via
+    // `mret`, loads 42 from VA 0x4000_1000 (proving Sv39 actually ran instead
+    // of bare fast-path!), adds 7 (=49), `ecall`s back to M-mode, adds 1 (=50)
+    // in M-mode fast-path, and exits via tohost.
+    let mut w = vec![
+        // x10 = BASE (0x8000_0000)
+        enc_u(0, 10, 0x17), // 0x00: auipc x10, 0
+        // Store 42 at PA BASE + 0x1000
+        enc_u(1, 11, 0x17),         // 0x04: auipc x11, 1 -> BASE + 0x1004
+        enc_i(-4, 11, 0, 11, 0x13), // 0x08: addi x11, x11, -4 -> BASE + 0x1000
+        enc_i(42, 0, 0, 12, 0x13),  // 0x0c: addi x12, x0, 42
+        enc_s(0, 12, 11, 3, 0x23),  // 0x10: sd x12, 0(x11)
+        // Build gigapage PTE = ((0x8000_0000 >> 12) << 10) | 0xCF = 0x2000_00CF
+        enc_u(0x20000, 13, 0x37), // 0x14: lui x13, 0x20000 -> 0x2000_0000
+        enc_i(0xcf, 13, 6, 13, 0x13), // 0x18: ori x13, x13, 0xcf
+        // x14 = BASE + 0x3000 (root page table)
+        enc_u(3, 14, 0x17),            // 0x1c: auipc x14, 3 -> BASE + 0x301c
+        enc_i(-0x1c, 14, 0, 14, 0x13), // 0x20: addi x14, x14, -0x1c -> BASE + 0x3000
+        enc_s(8, 13, 14, 3, 0x23),     // 0x24: sd x13, 8(x14)  (VPN[2]=1 -> PA 0x8000_0000)
+        enc_s(16, 13, 14, 3, 0x23),    // 0x28: sd x13, 16(x14) (VPN[2]=2 -> PA 0x8000_0000)
+        // satp = (8 << 60) | (x14 >> 12)
+        enc_i(12, 14, 5, 15, 0x13),    // 0x2c: srli x15, x14, 12
+        enc_i(8, 0, 0, 16, 0x13),      // 0x30: addi x16, x0, 8
+        enc_i(60, 16, 1, 16, 0x13),    // 0x34: slli x16, x16, 60
+        enc_r(0, 16, 15, 6, 15, 0x33), // 0x38: or x15, x15, x16
+        enc_csr(0x180, 15, 1, 0),      // 0x3c: csrw satp, x15
+        // mtvec = BASE + 0x80
+        enc_i(0x80, 10, 0, 17, 0x13), // 0x40: addi x17, x10, 0x80
+        enc_csr(0x305, 17, 1, 0),     // 0x44: csrw mtvec, x17
+        // mepc = BASE + 0x60
+        enc_i(0x60, 10, 0, 17, 0x13), // 0x48: addi x17, x10, 0x60
+        enc_csr(0x341, 17, 1, 0),     // 0x4c: csrw mepc, x17
+        // mstatus.MPP = Supervisor (1 << 11 = 0x800)
+        enc_u(1, 17, 0x37),        // 0x50: lui x17, 1 (0x1000)
+        enc_i(1, 17, 5, 17, 0x13), // 0x54: srli x17, x17, 1 (0x800)
+        enc_csr(0x300, 17, 1, 0),  // 0x58: csrw mstatus, x17
+        0x3020_0073,               // 0x5c: mret -> enters S-mode at BASE + 0x60!
+        // 0x60 (S-mode, Sv39 active): load VA 0x4000_1000 -> PA 0x8000_1000 (42)
+        enc_u(0x40001, 18, 0x37),  // 0x60: lui x18, 0x40001 -> 0x4000_1000
+        enc_i(0, 18, 3, 19, 0x03), // 0x64: ld x19, 0(x18) -> reads 42 via Sv39!
+        enc_i(7, 19, 0, 19, 0x13), // 0x68: addi x19, x19, 7 -> 49
+        0x0000_0073,               // 0x6c: ecall -> traps to M-mode handler at BASE + 0x80
+    ];
+    while w.len() * 4 < 0x80 {
+        w.push(0x0000_0013);
+    }
+    // 0x80 (M-mode): add 1 (=50) and exit
+    w.push(enc_i(1, 19, 0, 19, 0x13));
+    emit_tohost_exit(&mut w, 19);
+
+    let elf = build_elf_bytes(&words_to_bytes(&w));
+    assert_parity(&elf, IsaProfile::Rv64imafdc, 10_000, Some(50));
+}
+
+#[test]
+fn fast_path_keeps_batching_with_non_command_tohost_value() {
+    // Store a non-command non-zero value (0x1234) into `tohost`, run a loop,
+    // verify `tohost` was left untouched (not cleared), then write exit code 77.
+    let mut w = vec![
+        enc_u(2, 10, 0x17),               // 0x00: auipc x10, 2 -> TOHOST
+        enc_u(1, 11, 0x37),               // 0x04: lui x11, 1 (0x1000)
+        enc_i(0x234, 11, 0, 11, 0x13),    // 0x08: addi x11, x11, 0x234 -> 0x1234
+        enc_s(0, 11, 10, 3, 0x23),        // 0x0c: sd x11, 0(x10) (non-command tohost)
+        enc_i(100, 0, 0, 5, 0x13),        // 0x10: addi x5, x0, 100
+        enc_i(-1, 5, 0, 5, 0x13),         // 0x14: addi x5, x5, -1
+        enc_b(-4, 0, 5, 1),               // 0x18: bne x5, x0, -4
+        enc_i(0, 10, 3, 12, 0x03),        // 0x1c: ld x12, 0(x10) -> must still be 0x1234
+        enc_r(0x20, 11, 12, 0, 12, 0x33), // 0x20: sub x12, x12, x11 -> 0
+        enc_i(77, 12, 0, 12, 0x13),       // 0x24: addi x12, x12, 77 -> 77
+    ];
+    emit_tohost_exit(&mut w, 12);
+
+    let elf = build_elf_bytes(&words_to_bytes(&w));
+    assert_parity(&elf, IsaProfile::Rv64imafdc, 5_000, Some(77));
 }
 
 #[test]
