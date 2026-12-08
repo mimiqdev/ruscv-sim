@@ -3,12 +3,15 @@ on:
   workflow_dispatch:
     inputs:
       selection:
-        description: "Frozen selection: proposal (51-case RV64I), zca (32-source rv64i/Zca), fd (82-source rv64i/F + 114-source rv64i/D) or zcd (4-source rv64i/Zcd)"
+        description: "Frozen selection: proposal (51 RV64I), m (13 RV64M), a (20 RV64A Zaamo/Zalrsc), priv (32 Svbare/Sv39), zca (32 Zca), fd (196 F/D) or zcd (4 Zcd)"
         required: false
         default: proposal
         type: choice
         options:
           - proposal
+          - m
+          - a
+          - priv
           - zca
           - fd
           - zcd

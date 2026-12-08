@@ -20,6 +20,8 @@ source = gem / ".data/spec/std/isa/param/MXLEN.yaml"
 original = source.read_bytes()
 expected = {
     "ruscv-rv64i-smoke": "2de45bf488b72952ab339ba335bf8a95f760918840d776b1f30e6df0bfadc368",
+    "ruscv-rv64im": "2de45bf488b72952ab339ba335bf8a95f760918840d776b1f30e6df0bfadc368",
+    "ruscv-rv64ia": "2de45bf488b72952ab339ba335bf8a95f760918840d776b1f30e6df0bfadc368",
     "ruscv-rv64imac-zca": "2de45bf488b72952ab339ba335bf8a95f760918840d776b1f30e6df0bfadc368",
     "ruscv-rv64imafd": "2de45bf488b72952ab339ba335bf8a95f760918840d776b1f30e6df0bfadc368",
     "ruscv-rv64imafdc-zcd": "2de45bf488b72952ab339ba335bf8a95f760918840d776b1f30e6df0bfadc368",

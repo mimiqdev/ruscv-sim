@@ -1,0 +1,380 @@
+{
+  "schema_version": 1,
+  "status": "approved-frozen",
+  "act4_commit": "a7c99303516f4e668f7488f172043392e23b9dfd",
+  "scope": "all tracked tests/rv64i/Zaamo and tests/rv64i/Zalrsc **/*.S at the pinned revision",
+  "profile": "a5-rv64ia-nontrapping-proposal-v1",
+  "profile_document": "docs/verification/a5-a-source-inventory.json",
+  "counts": {
+    "required-zaamo": 18,
+    "required-zalrsc": 2,
+    "sail-lrsc-reservation-policy": 2
+  },
+  "sources": [
+    {
+      "source": "tests/rv64i/Zaamo/Zaamo-amoadd.d-00.S",
+      "sha256": "108d157624efceb5a71c6867eb436ee7d8501bfe73ab18f8ed613ea193798a9b",
+      "required_extensions": [
+        "I",
+        "Zaamo"
+      ],
+      "purpose": "Zaamo: Zaamo-amoadd.d-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64i_zicsr_zaamo",
+      "disposition": "include",
+      "reason": "required-zaamo",
+      "coverage_consequence": "Nontrapping RV64A (Zaamo/Zalrsc) atomic instruction coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/Zaamo/Zaamo-amoadd.w-00.S",
+      "sha256": "b1e78fd8c58a3b4486a41fcb68f21effbcedc04ada5db1d089fcf6111b26e423",
+      "required_extensions": [
+        "I",
+        "Zaamo"
+      ],
+      "purpose": "Zaamo: Zaamo-amoadd.w-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64i_zicsr_zaamo",
+      "disposition": "include",
+      "reason": "required-zaamo",
+      "coverage_consequence": "Nontrapping RV64A (Zaamo/Zalrsc) atomic instruction coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/Zaamo/Zaamo-amoand.d-00.S",
+      "sha256": "0d16e92b6d5a8fcc64addec56bd753114a7194d8b31e9aa8bc1cac34b2c98be0",
+      "required_extensions": [
+        "I",
+        "Zaamo"
+      ],
+      "purpose": "Zaamo: Zaamo-amoand.d-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64i_zicsr_zaamo",
+      "disposition": "include",
+      "reason": "required-zaamo",
+      "coverage_consequence": "Nontrapping RV64A (Zaamo/Zalrsc) atomic instruction coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/Zaamo/Zaamo-amoand.w-00.S",
+      "sha256": "adc9584fd4ee5e8fce3628f4230e3f64bc578228bb5b24e48262c949a7cc6d06",
+      "required_extensions": [
+        "I",
+        "Zaamo"
+      ],
+      "purpose": "Zaamo: Zaamo-amoand.w-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64i_zicsr_zaamo",
+      "disposition": "include",
+      "reason": "required-zaamo",
+      "coverage_consequence": "Nontrapping RV64A (Zaamo/Zalrsc) atomic instruction coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/Zaamo/Zaamo-amomax.d-00.S",
+      "sha256": "f831e6e76b3c1ccdd25d912d1768ffb2426873848f61d17a10ea029dc84d1bd7",
+      "required_extensions": [
+        "I",
+        "Zaamo"
+      ],
+      "purpose": "Zaamo: Zaamo-amomax.d-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64i_zicsr_zaamo",
+      "disposition": "include",
+      "reason": "required-zaamo",
+      "coverage_consequence": "Nontrapping RV64A (Zaamo/Zalrsc) atomic instruction coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/Zaamo/Zaamo-amomax.w-00.S",
+      "sha256": "6f91beaa94a6620d6eae486b833dc490d1179410c60361d2130a20bd9226a43b",
+      "required_extensions": [
+        "I",
+        "Zaamo"
+      ],
+      "purpose": "Zaamo: Zaamo-amomax.w-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64i_zicsr_zaamo",
+      "disposition": "include",
+      "reason": "required-zaamo",
+      "coverage_consequence": "Nontrapping RV64A (Zaamo/Zalrsc) atomic instruction coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/Zaamo/Zaamo-amomaxu.d-00.S",
+      "sha256": "8b08f14fa563312f4fdd07aea4d6d92e343ca7e5498be9da7d33c2276a7b38e0",
+      "required_extensions": [
+        "I",
+        "Zaamo"
+      ],
+      "purpose": "Zaamo: Zaamo-amomaxu.d-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64i_zicsr_zaamo",
+      "disposition": "include",
+      "reason": "required-zaamo",
+      "coverage_consequence": "Nontrapping RV64A (Zaamo/Zalrsc) atomic instruction coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/Zaamo/Zaamo-amomaxu.w-00.S",
+      "sha256": "e062f395fe07ef27517dbeff580a909bd91a0335cc4e80566dce04df857edb8b",
+      "required_extensions": [
+        "I",
+        "Zaamo"
+      ],
+      "purpose": "Zaamo: Zaamo-amomaxu.w-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64i_zicsr_zaamo",
+      "disposition": "include",
+      "reason": "required-zaamo",
+      "coverage_consequence": "Nontrapping RV64A (Zaamo/Zalrsc) atomic instruction coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/Zaamo/Zaamo-amomin.d-00.S",
+      "sha256": "f98253b83a4896c32eee0bcd911c644b595d07c2a2d0b48a5a6e10f542f820ad",
+      "required_extensions": [
+        "I",
+        "Zaamo"
+      ],
+      "purpose": "Zaamo: Zaamo-amomin.d-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64i_zicsr_zaamo",
+      "disposition": "include",
+      "reason": "required-zaamo",
+      "coverage_consequence": "Nontrapping RV64A (Zaamo/Zalrsc) atomic instruction coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/Zaamo/Zaamo-amomin.w-00.S",
+      "sha256": "eb67caa7a599433d22787ca014baa7f97331cb2253107f1a418786f52ac9046c",
+      "required_extensions": [
+        "I",
+        "Zaamo"
+      ],
+      "purpose": "Zaamo: Zaamo-amomin.w-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64i_zicsr_zaamo",
+      "disposition": "include",
+      "reason": "required-zaamo",
+      "coverage_consequence": "Nontrapping RV64A (Zaamo/Zalrsc) atomic instruction coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/Zaamo/Zaamo-amominu.d-00.S",
+      "sha256": "855bb1e6e562561efc4beaf7e2f6592b28b7c888b326ffb27e691b4078c5b81d",
+      "required_extensions": [
+        "I",
+        "Zaamo"
+      ],
+      "purpose": "Zaamo: Zaamo-amominu.d-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64i_zicsr_zaamo",
+      "disposition": "include",
+      "reason": "required-zaamo",
+      "coverage_consequence": "Nontrapping RV64A (Zaamo/Zalrsc) atomic instruction coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/Zaamo/Zaamo-amominu.w-00.S",
+      "sha256": "50d36841667069ac968ee55e5dad3308d94b46cc4f5579ce027a7e92d2e282c7",
+      "required_extensions": [
+        "I",
+        "Zaamo"
+      ],
+      "purpose": "Zaamo: Zaamo-amominu.w-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64i_zicsr_zaamo",
+      "disposition": "include",
+      "reason": "required-zaamo",
+      "coverage_consequence": "Nontrapping RV64A (Zaamo/Zalrsc) atomic instruction coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/Zaamo/Zaamo-amoor.d-00.S",
+      "sha256": "36f77bfeb14b536622b975f5002169f0f29ee598af0866210d368bef5d966327",
+      "required_extensions": [
+        "I",
+        "Zaamo"
+      ],
+      "purpose": "Zaamo: Zaamo-amoor.d-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64i_zicsr_zaamo",
+      "disposition": "include",
+      "reason": "required-zaamo",
+      "coverage_consequence": "Nontrapping RV64A (Zaamo/Zalrsc) atomic instruction coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/Zaamo/Zaamo-amoor.w-00.S",
+      "sha256": "5d36498f73b40a6b83bb95c08d979b601b1f50ffe0050fc295f20d49db08081b",
+      "required_extensions": [
+        "I",
+        "Zaamo"
+      ],
+      "purpose": "Zaamo: Zaamo-amoor.w-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64i_zicsr_zaamo",
+      "disposition": "include",
+      "reason": "required-zaamo",
+      "coverage_consequence": "Nontrapping RV64A (Zaamo/Zalrsc) atomic instruction coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/Zaamo/Zaamo-amoswap.d-00.S",
+      "sha256": "f1c7aa7f9f1e5f3e0b729c6ed1674ed0bbd373fb73c6bf11d734d1e3bd8914af",
+      "required_extensions": [
+        "I",
+        "Zaamo"
+      ],
+      "purpose": "Zaamo: Zaamo-amoswap.d-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64i_zicsr_zaamo",
+      "disposition": "include",
+      "reason": "required-zaamo",
+      "coverage_consequence": "Nontrapping RV64A (Zaamo/Zalrsc) atomic instruction coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/Zaamo/Zaamo-amoswap.w-00.S",
+      "sha256": "269aba995e92f0feff1c7a20b04a345ad55a2e31dfccae08551142d1882b9073",
+      "required_extensions": [
+        "I",
+        "Zaamo"
+      ],
+      "purpose": "Zaamo: Zaamo-amoswap.w-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64i_zicsr_zaamo",
+      "disposition": "include",
+      "reason": "required-zaamo",
+      "coverage_consequence": "Nontrapping RV64A (Zaamo/Zalrsc) atomic instruction coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/Zaamo/Zaamo-amoxor.d-00.S",
+      "sha256": "1dbaabab1ccdadb047a728ef41c8f66498201e73afe7279e3ee8781b43f08b35",
+      "required_extensions": [
+        "I",
+        "Zaamo"
+      ],
+      "purpose": "Zaamo: Zaamo-amoxor.d-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64i_zicsr_zaamo",
+      "disposition": "include",
+      "reason": "required-zaamo",
+      "coverage_consequence": "Nontrapping RV64A (Zaamo/Zalrsc) atomic instruction coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/Zaamo/Zaamo-amoxor.w-00.S",
+      "sha256": "4d5fe5c154c82388a28640c30bff87e27f2de1832bb6b84af09e3acd77ceaddb",
+      "required_extensions": [
+        "I",
+        "Zaamo"
+      ],
+      "purpose": "Zaamo: Zaamo-amoxor.w-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64i_zicsr_zaamo",
+      "disposition": "include",
+      "reason": "required-zaamo",
+      "coverage_consequence": "Nontrapping RV64A (Zaamo/Zalrsc) atomic instruction coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/Zalrsc/Zalrsc-lr.d-00.S",
+      "sha256": "cc2b101bf52db4f5482d7453aae15b8c6e653c279bfbe38971698e297727cd82",
+      "required_extensions": [
+        "I",
+        "Zalrsc"
+      ],
+      "purpose": "Zalrsc: Zalrsc-lr.d-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64i_zicsr_zalrsc",
+      "disposition": "include",
+      "reason": "required-zalrsc",
+      "coverage_consequence": "Nontrapping RV64A (Zaamo/Zalrsc) atomic instruction coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/Zalrsc/Zalrsc-lr.w-00.S",
+      "sha256": "dac327cce6be40cebbf9634c62e04af42b23ecf701b3fcf7d683af106a5a5aab",
+      "required_extensions": [
+        "I",
+        "Zalrsc"
+      ],
+      "purpose": "Zalrsc: Zalrsc-lr.w-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64i_zicsr_zalrsc",
+      "disposition": "include",
+      "reason": "required-zalrsc",
+      "coverage_consequence": "Nontrapping RV64A (Zaamo/Zalrsc) atomic instruction coverage under --isa rv64ima; failure remains a blocker."
+    },
+    {
+      "source": "tests/rv64i/Zalrsc/Zalrsc-sc.d-00.S",
+      "sha256": "efe80853f916748496f0dbcfefa3d5b55dc4745823a304d2741ad73308f94810",
+      "required_extensions": [
+        "I",
+        "Zalrsc"
+      ],
+      "purpose": "Zalrsc: Zalrsc-sc.d-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64i_zicsr_zalrsc",
+      "disposition": "exclude",
+      "reason": "sail-lrsc-reservation-policy",
+      "coverage_consequence": "ACT4 4.0.0 self-check expects Sail 0.10's implementation-defined LR/SC policy (succeeding on same-hart intervening stores and lr.w/sc.d width mismatch); ruscv-sim enforces ADR-0002 reservation invalidation and width coverage, verified by tests/bare-metal-riscv-test/rv64a/ instead."
+    },
+    {
+      "source": "tests/rv64i/Zalrsc/Zalrsc-sc.w-00.S",
+      "sha256": "c6a84626e52f814498db6fe884522cffdd5cb16f0fffd2f28351037e05006c77",
+      "required_extensions": [
+        "I",
+        "Zalrsc"
+      ],
+      "purpose": "Zalrsc: Zalrsc-sc.w-00",
+      "params": {
+        "MXLEN": 64
+      },
+      "march": "rv64i_zicsr_zalrsc",
+      "disposition": "exclude",
+      "reason": "sail-lrsc-reservation-policy",
+      "coverage_consequence": "ACT4 4.0.0 self-check expects Sail 0.10's implementation-defined LR/SC policy (succeeding on same-hart intervening stores and lr.w/sc.d width mismatch); ruscv-sim enforces ADR-0002 reservation invalidation and width coverage, verified by tests/bare-metal-riscv-test/rv64a/ instead."
+    }
+  ],
+  "environment_headers": {
+    "tests/env/check_defines.h": "57f089a930a52c906eddf538bce0ad6f8ddc8392ee9a443dfa2200770020beb5",
+    "tests/env/encoding.h": "a1047813971b83fcce4b6701b244a0d9552287e53a21774defc1aa96e31820dc",
+    "tests/env/failure_code.h": "416d42f3d6129015025454e909f7182ecd2503a8efbbe59c60616a09644e453c",
+    "tests/env/riscv_arch_test.h": "deead01d29e9216cbe3d92f2c686d49dd2d3663566292a3d17cc81e1961d3cca",
+    "tests/env/rvtest_macros.h": "c007f14d1e5df88ff3efe70600aa4d9eea7a8a3c3f71790b3506c310ee8777b4",
+    "tests/env/rvtest_macros_vector.h": "240878019e1e47c46811ff03fd3236654c4a71dd6cec3ce366cbfc092d03e125",
+    "tests/env/rvtest_setup.h": "6b9f163d7e8741c43a98553061ba7ea1eab689501879913f3740c6c7ed8b4739",
+    "tests/env/rvtest_trap_handler.h": "6dc137ba404caeccc65fbcbb852c93f70d247941bf960820b4210521a4cf012f",
+    "tests/env/sail_macros.h": "90ccc71bce5a5c17f2d4bd163e90b0cbd007bdf24d4e0e7cdae19a9b3f66d796",
+    "tests/env/signature.h": "d76ab68bc1a13bd2bf1f845ef93cb0869f3ec39ffdd4efb488b3db2bb98891b9",
+    "tests/env/utils.h": "46771e8bce240d0bc85ef238df5d44d01eb7be35fbb2d3b1fd0c3563e6a94a81"
+  }
+}

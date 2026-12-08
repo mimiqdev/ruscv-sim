@@ -115,11 +115,18 @@ const RV64I_GUESTS: [&str; 40] = [
     "htif_u3_console",
 ];
 
+/// Required `rv64m` suite members.
+const RV64M_GUESTS: [&str; 9] = [
+    "div", "divu", "mul", "mulh", "mulhsu", "mulhu", "rem", "remu", "word_ops",
+];
+
 /// Required `rv64a` suite members.
-const RV64A_GUESTS: [&str; 7] = [
+const RV64A_GUESTS: [&str; 9] = [
     "lrsc_loop",
+    "lrsc_w",
     "amo_w",
     "amo_d",
+    "amo_logic_u",
     "aq_rl_set",
     "sc_after_store_failure",
     "atomic_near_ram_end",
@@ -377,17 +384,18 @@ fn run_guest_suite_with_report(
     for guest in RV64I_GUESTS {
         write_fixture(&outdir.join("rv64i").join(format!("{guest}.elf")));
     }
+    for guest in RV64M_GUESTS {
+        write_fixture(&outdir.join("rv64m").join(format!("{guest}.elf")));
+    }
     for guest in RV64A_GUESTS {
         write_fixture(&outdir.join("rv64a").join(format!("{guest}.elf")));
     }
     for guest in RV64IFD_GUESTS {
         write_fixture(&outdir.join("rv64ifd").join(format!("{guest}.elf")));
     }
-    // A non-required rv64m guest exercises the third discovery directory.
-    write_fixture(&outdir.join("rv64m").join("mul.elf"));
     fs::write(
         outdir.join("manifest.txt"),
-        "source_head=test\nsource_count=54\ncompiled_count=54\n",
+        "source_head=test\nsource_count=67\ncompiled_count=67\n",
     )
     .expect("write manifest");
 
@@ -443,10 +451,9 @@ fn diagnostic(output: &Output) -> String {
 
 fn expected_guests() -> Vec<String> {
     let mut names: Vec<String> = RV64I_GUESTS.iter().map(|name| name.to_string()).collect();
+    names.extend(RV64M_GUESTS.iter().map(|name| name.to_string()));
     names.extend(RV64A_GUESTS.iter().map(|name| name.to_string()));
     names.extend(RV64IFD_GUESTS.iter().map(|name| name.to_string()));
-    // A non-required rv64m guest exercises the third discovery directory.
-    names.push("mul".to_string());
     names
 }
 

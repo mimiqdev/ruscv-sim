@@ -1,0 +1,10 @@
+$schema: config_schema.json#
+kind: architecture configuration
+type: fully configured
+name: ruscv-rv64im
+description: Nontrapping RV64I+M selection only; not a complete machine capability claim.
+implemented_extensions:
+  - { name: I, version: "= 2.1.0" }
+  - { name: M, version: "= 2.0.0" }
+params:
+  MXLEN: 64

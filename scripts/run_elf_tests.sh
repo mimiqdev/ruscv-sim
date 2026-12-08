@@ -207,7 +207,14 @@ for required in trap_ecall trap_illegal trap_ebreak trap_vectored trap_mret_priv
     fi
 done
 
-for required in lrsc_loop amo_w amo_d aq_rl_set sc_after_store_failure atomic_near_ram_end atomic_tohost_exit; do
+for required in div divu mul mulh mulhsu mulhu rem remu word_ops; do
+    if [ ! -f "${OUTDIR}/rv64m/${required}.elf" ]; then
+        echo -e "${RED}Error: required RV64M guest missing: ${required}.elf${NC}" >&2
+        exit 2
+    fi
+done
+
+for required in lrsc_loop lrsc_w amo_w amo_d amo_logic_u aq_rl_set sc_after_store_failure atomic_near_ram_end atomic_tohost_exit; do
     if [ ! -f "${OUTDIR}/rv64a/${required}.elf" ]; then
         echo -e "${RED}Error: required A8 atomic guest missing: ${required}.elf${NC}" >&2
         exit 2

@@ -40,6 +40,9 @@ tests/bare-metal-riscv-test/
 | Zcd 缺失对照 | `rv64ifd/fd_zcd_absent.elf` | `rv64imafd` 下四个 Zcd 编码仍触发 `mcause=2` | 退出码 0 (`--isa rv64imafd`) |
 | Zcd 传输 | `rv64ifd/zcd_transfer.elf` | 四个 Zcd parcel 的缩放偏移传输与 NaN 载荷保留 | 退出码 0 (`--isa rv64imafdc`) |
 | F/D 调试会话 | `rv64ifd/fdc_u6_attach.elf` | 未连接调试器时校验复位 FP 状态；连接时校验调试器写入的 `f0`–`f31`/`fcsr`，并配合 FLD/FADD.D/FSW 单步与 FS 检查 | 退出码 0 (`--isa rv64imafdc`) |
+| RV64M 字宽运算 | `rv64m/word_ops.elf` | `MULW`/`DIVW`/`DIVUW`/`REMW`/`REMUW` 符号扩展、除零与 `INT32_MIN/-1` 溢出 | 退出码 0 |
+| RV64A 逻辑与无符号原子 | `rv64a/amo_logic_u.elf` | `AMOAND`/`AMOOR`/`AMOXOR`/`AMOMINU`/`AMOMAXU`（`.w`/`.d`） | 退出码 0 |
+| RV64A 字宽 LR/SC | `rv64a/lrsc_w.elf` | `LR.W`/`SC.W` 符号扩展、邻字保留、`LR.W`→`SC.D` 宽度不匹配失败与重叠 `SB` 失效 | 退出码 0 |
 
 ## 快速开始
 
