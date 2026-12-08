@@ -555,16 +555,6 @@ impl Installed {
         }
         core.set_verbose(config.verbose);
         core.reset(image.entry_point(), platform.form.core_translation_base());
-        // Enable the Hart-owned software TLB exclusively on the native RAM
-        // route (dev-plan D2). TLM routes leave `native_ram()` as `None`,
-        // keeping every physical page-table walk transaction explicit.
-        if let Some(ram) = platform.native_ram() {
-            let write_gen = ram
-                .lock()
-                .map_err(|_| MachineError::Poisoned)?
-                .write_generation_counter();
-            core.enable_native_ram_tlb(write_gen);
-        }
         Ok(Self {
             core,
             platform,
@@ -579,6 +569,25 @@ impl Installed {
             ledger: std::cell::Cell::new(TimeLedger::default()),
         })
     }
+    /// Attaches the Hart-owned software TLB after `host_port::attach` installs
+    /// the standard physical-port wrappers (dev-plan D2). Only active on the
+    /// native RAM route (`platform.native_ram()` is `Some`); TLM routes keep
+    /// explicit physical page-table walks with zero bypass.
+    fn attach_native_ram_tlb(&mut self) -> Result<(), MachineError> {
+        if let Some(ram) = self.platform.native_ram() {
+            let write_gen = ram
+                .lock()
+                .map_err(|_| MachineError::Poisoned)?
+                .write_generation_counter();
+            self.core.enable_native_ram_tlb(
+                write_gen,
+                self.image.base_addr(),
+                self.image.memory_size(),
+            );
+        }
+        Ok(())
+    }
+
     /// quantum D9: the generation's conservation ledger, for an in-crate check
     /// against `C` (`OwnedMachine::platform_mtime`).
     #[cfg(test)]
@@ -1267,6 +1276,7 @@ impl Machine {
             view.memory.clone(),
             self.inner.config.platform,
         );
+        installed.attach_native_ram_tlb()?;
         // Acquire all publishing locks before changing any state.
         let mut domain = self
             .inner

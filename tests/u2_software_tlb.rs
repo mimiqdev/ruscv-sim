@@ -692,3 +692,98 @@ fn machine_external_write_mem_set_hart_state_and_fresh_reset_invalidate_tlb() {
         "set_hart_state must invalidate TLB"
     );
 }
+
+#[test]
+fn native_machine_does_not_cache_mmio_backed_pte_in_clint_mtimecmp() {
+    // Must-Fix #3 regression:
+    // CLINT `mtimecmp` (0x0200_4000, PPN 0x02004) accepts 8-byte reads/writes
+    // on the native bus and never bumps `SimpleMemory::write_generation`.
+    // Pointing L1[0] at PPN 0x02004 places the leaf PTE for VA 0x0000 inside
+    // `mtimecmp`. The walk must succeed normally without admitting that
+    // MMIO-backed translation into the software TLB, so rewriting `mtimecmp`
+    // immediately changes subsequent loads without `SFENCE.VMA`.
+    const CLINT_MTIMECMP_PA: u64 = ruscv_sim::SYSTEM_BUS_CLINT_BASE + 0x4000;
+    const CLINT_MTIMECMP_PPN: u64 = CLINT_MTIMECMP_PA >> 12;
+    const MMIO_PTE_VA: u64 = 0x0000; // VPN[2]=0, VPN[1]=0, VPN[0]=0 -> reads mtimecmp!
+
+    let mut ram = vec![0u8; RAM_SIZE];
+    // Root L2[0] -> MID_PPN.
+    write_u64(&mut ram, ROOT_PPN * PAGE, (MID_PPN << 10) | flags::V);
+    // L1[0] -> CLINT_MTIMECMP_PPN (so VA 0x0000 walks through CLINT mtimecmp!).
+    // Place S-mode code and the CLINT mapping in VPN[1]=1 backed by normal RAM LEAF_PPN.
+    const S_PROG_VA: u64 = 0x0020_1000;
+    const S_CLINT_VA: u64 = 0x0020_6000;
+    write_u64(
+        &mut ram,
+        MID_PPN * PAGE,
+        (CLINT_MTIMECMP_PPN << 10) | flags::V,
+    );
+    install_4k(
+        &mut ram,
+        ROOT_PPN,
+        MID_PPN,
+        LEAF_PPN,
+        S_PROG_VA,
+        PROG_PA,
+        flags::R | flags::X | flags::A,
+    );
+    install_4k(
+        &mut ram,
+        ROOT_PPN,
+        MID_PPN,
+        LEAF_PPN,
+        S_CLINT_VA,
+        CLINT_MTIMECMP_PA,
+        flags::R | flags::W | flags::A | flags::D,
+    );
+
+    write_u64(&mut ram, DATA_A_PA, 0xAAAA_1111);
+    write_u64(&mut ram, DATA_B_PA, 0xBBBB_2222);
+
+    let pte_a = ((DATA_A_PA >> 12) << 10) | flags::R | flags::W | flags::A | flags::D | flags::V;
+    let pte_b = ((DATA_B_PA >> 12) << 10) | flags::R | flags::W | flags::A | flags::D | flags::V;
+
+    // Guest code in S-mode:
+    // 0: sd x10, 0(x2)  -> write pte_a into CLINT mtimecmp
+    // 1: ld x5,  0(x1)  -> translate VA 0x0000 via mtimecmp -> DATA_A_PA (0xAAAA_1111)
+    // 2: sd x11, 0(x2)  -> rewrite CLINT mtimecmp to pte_b (NO SFENCE.VMA, NO RAM write!)
+    // 3: ld x6,  0(x1)  -> translate VA 0x0000 via mtimecmp -> MUST observe DATA_B_PA (0xBBBB_2222)!
+    let code = [sd(10, 2, 0), ld(5, 1, 0), sd(11, 2, 0), ld(6, 1, 0)];
+    let code_bytes = encode_words(&code);
+    let prog_off = (PROG_PA - BASE) as usize;
+    ram[prog_off..prog_off + code_bytes.len()].copy_from_slice(&code_bytes);
+
+    let machine = Machine::new(MachineConfig::new(PlatformKind::Native));
+    machine.install(blank_test_image()).unwrap();
+    let mut state = machine.inspect().unwrap().hart;
+    state.privilege = PrivilegeMode::Supervisor;
+    state.csr.set_privilege(PrivilegeMode::Machine);
+    state
+        .csr
+        .write(supervisor::SATP, satp_sv39(ROOT_PPN))
+        .unwrap();
+    state.csr.set_privilege(PrivilegeMode::Supervisor);
+    state.pc = S_PROG_VA;
+    state.regs[1] = MMIO_PTE_VA;
+    state.regs[2] = S_CLINT_VA;
+    state.regs[10] = pte_a;
+    state.regs[11] = pte_b;
+    machine.set_hart_state(state).unwrap();
+    machine.resume().unwrap();
+    populate_machine_ram(&machine, &ram);
+
+    for step in 0..4 {
+        let turn = machine.step(false).unwrap();
+        assert!(
+            matches!(turn.hart().outcome, StepOutcome::InstructionRetired(_)),
+            "step {step} failed: {:?}",
+            turn.hart().outcome
+        );
+    }
+    let final_hart = machine.inspect().unwrap().hart;
+    assert_eq!(final_hart.regs[5], 0xAAAA_1111);
+    assert_eq!(
+        final_hart.regs[6], 0xBBBB_2222,
+        "MMIO-backed leaf PTE in CLINT mtimecmp must never be cached in software TLB"
+    );
+}

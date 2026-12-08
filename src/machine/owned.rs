@@ -418,6 +418,14 @@ impl OwnedMachine {
         self.domain_mut().core.set_physical_access(fetch, data);
     }
     #[cfg(test)]
+    pub(crate) fn test_software_tlb_enabled(&self) -> bool {
+        self.domain().core.software_tlb_enabled()
+    }
+    #[cfg(test)]
+    pub(crate) fn test_software_tlb_stats(&self) -> Option<crate::core::SoftwareTlbStats> {
+        self.domain().core.software_tlb_stats()
+    }
+    #[cfg(test)]
     pub(crate) fn test_before_turn(&mut self, hook: Arc<dyn Fn() + Send + Sync>) {
         self.domain_mut().before_turn = Some(hook);
     }

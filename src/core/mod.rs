@@ -8,6 +8,8 @@ pub(crate) mod fast;
 pub mod observation;
 mod observed_memory;
 mod translation;
+#[cfg(test)]
+pub(crate) use translation::SoftwareTlbStats;
 pub mod trap;
 use crate::csr::{machine, mstatus, CsrFile};
 use crate::decode::{DecodeError, DecodedInstruction, InstructionDecoder, Opcode};
@@ -493,10 +495,11 @@ pub struct RiscvCore {
     current_instruction_length: u8,
     /// Lazy direct-mapped cache of pre-decoded basic blocks for the fast path.
     fast_cache: Option<Box<fast::FastBlockCache>>,
-    /// Shared native-RAM committed-write generation counter, present only when
-    /// the Hart is connected to the native `SimpleMemory` route (dev-plan D2).
-    /// Absent on TLM and custom physical-port routes so those never bypass walks.
-    native_ram_write_gen: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// Native RAM committed-write generation and physical window binding,
+    /// present only when the Hart is connected to the native `SimpleMemory`
+    /// route (dev-plan D2). Absent on TLM and custom physical-port routes so
+    /// those never bypass walks.
+    native_ram_tlb: Option<translation::NativeRamTlbBinding>,
     /// Hart-owned software TLB for unobserved native RAM execution (dev-plan D2).
     software_tlb: Option<Box<translation::SoftwareTlb>>,
 }
@@ -1059,24 +1062,31 @@ impl RiscvCore {
             isa: crate::machine::IsaProfile::Rv64ima,
             current_instruction_length: 4,
             fast_cache: None,
-            native_ram_write_gen: None,
+            native_ram_tlb: None,
             software_tlb: None,
         };
         core.set_isa_profile(crate::machine::IsaProfile::Rv64ima);
         core
     }
 
-    /// Attaches the native RAM committed-write generation handle so the Hart
-    /// enables its software TLB on unobserved native RAM turns (dev-plan D2).
+    /// Attaches the native RAM committed-write generation handle and
+    /// guest-physical RAM window `(ram_base, ram_size)` so the Hart enables
+    /// its software TLB on unobserved native RAM turns (dev-plan D2).
     pub(crate) fn enable_native_ram_tlb(
         &mut self,
         ram_write_gen: Arc<std::sync::atomic::AtomicU64>,
+        ram_base: u64,
+        ram_size: usize,
     ) {
         let write_gen = ram_write_gen.load(std::sync::atomic::Ordering::Acquire);
         let csr_epoch = self.state.csr.translation_epoch();
         let satp = self.state.csr.satp();
         let mstatus_ctrl = self.state.csr.mstatus() & mstatus::TRANSLATION_CONTROL_MASK;
-        self.native_ram_write_gen = Some(ram_write_gen);
+        self.native_ram_tlb = Some(translation::NativeRamTlbBinding {
+            write_gen: ram_write_gen,
+            ram_base,
+            ram_size,
+        });
         self.software_tlb = Some(Box::new(translation::SoftwareTlb::with_epochs(
             write_gen,
             csr_epoch,
@@ -1161,7 +1171,7 @@ impl RiscvCore {
     ) {
         self.instruction_access = Some(instruction_access);
         self.data_access = Some(data_access);
-        self.native_ram_write_gen = None;
+        self.native_ram_tlb = None;
         self.software_tlb = None;
     }
 
@@ -2134,7 +2144,14 @@ impl RiscvCore {
                     return self.classify_execute_error(error, &decoded, pc_before, instruction);
                 }
             };
-            self.finish_hart_store_tlb_tracking(pre_store_gen, translated_data_pa, data_access);
+            let committed_port_store =
+                self.data_access.is_some() && matches!(data_access, Some((true, _, _)));
+            self.finish_hart_store_tlb_tracking(
+                pre_store_gen,
+                translated_data_pa,
+                data_access,
+                committed_port_store,
+            );
 
             if decoded.opcode == Opcode::MiscMem
                 && decoded.funct3 == Some(crate::decode::Funct3::Sll)
@@ -2191,6 +2208,7 @@ impl RiscvCore {
             staged.fpr.begin_observation(true);
         }
         let physical_access = self.data_access.clone();
+        let mut committed_port_store = false;
         let execution_result = if let (Opcode::Amo, Some(access)) =
             (decoded.opcode, &physical_access)
         {
@@ -2211,8 +2229,12 @@ impl RiscvCore {
                 }
             };
             let mut atomic_view = self.physical_atomic_adapter(&mut *port, translation_delta);
-            crate::isa::rv64a::execute_amo_port(&decoded, &mut staged, &mut atomic_view)
-                .map(|()| (None, decoded.rd))
+            crate::isa::rv64a::execute_amo_port(&decoded, &mut staged, &mut atomic_view).map(
+                |committed| {
+                    committed_port_store = committed;
+                    (None, decoded.rd)
+                },
+            )
         } else if !Self::uses_non_atomic_access(&decoded) && decoded.opcode != Opcode::Amo {
             let mut no_mem = NoMemory;
             self.executor
@@ -2237,6 +2259,7 @@ impl RiscvCore {
                         self.base_addr,
                         translation_delta.unwrap_or(0),
                     );
+                    committed_port_store = matches!(data_access, Some((true, _, _)));
                     self.executor
                         .execute_transition(&decoded, &mut staged, &mut memory)
                 }
@@ -2278,7 +2301,12 @@ impl RiscvCore {
                 return self.classify_execute_error(error, &decoded, pc_before, instruction);
             }
         };
-        self.finish_hart_store_tlb_tracking(pre_store_gen, translated_data_pa, data_access);
+        self.finish_hart_store_tlb_tracking(
+            pre_store_gen,
+            translated_data_pa,
+            data_access,
+            committed_port_store,
+        );
 
         if decoded.opcode == Opcode::Amo && self.data_access.is_none() {
             if let Some(journal) = &self.memory_journal {
@@ -2878,9 +2906,9 @@ impl RiscvCore {
             return None;
         }
         self.sync_software_tlb();
-        self.native_ram_write_gen
+        self.native_ram_tlb
             .as_ref()
-            .map(|counter| counter.load(std::sync::atomic::Ordering::Acquire))
+            .map(|binding| binding.write_gen.load(std::sync::atomic::Ordering::Acquire))
     }
 
     #[inline]
@@ -2889,19 +2917,27 @@ impl RiscvCore {
         pre_gen: Option<u64>,
         translated_pa: Option<u64>,
         data_access: Option<(bool, u64, u64)>,
+        committed_port_store: bool,
     ) {
+        if !committed_port_store {
+            return;
+        }
         let (Some(pre_gen), Some(paddr), Some((true, _, width))) =
             (pre_gen, translated_pa, data_access)
         else {
             return;
         };
-        let Some(post_gen) = self
-            .native_ram_write_gen
-            .as_ref()
-            .map(|counter| counter.load(std::sync::atomic::Ordering::Acquire))
-        else {
+        let Some(binding) = self.native_ram_tlb.as_ref() else {
             return;
         };
+        // Only a store whose span lies wholly inside native RAM actually
+        // committed a native-RAM write; MMIO/device stores never bump
+        // `SimpleMemory::write_generation` and must never mask a concurrent
+        // host PTE write.
+        if !binding.contains_span(paddr, width as usize) {
+            return;
+        }
+        let post_gen = binding.write_gen.load(std::sync::atomic::Ordering::Acquire);
         if let Some(tlb) = self.software_tlb.as_deref_mut() {
             tlb.note_hart_ram_write(paddr, width, pre_gen, post_gen);
         }

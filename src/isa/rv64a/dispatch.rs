@@ -200,11 +200,14 @@ fn old_value(width: AmoWidth, old: &[u8]) -> u64 {
 /// uncovered reservation state becomes conditional failure. Target rejections
 /// map to load/store-AMO access faults (causes 5/7) with the original guest
 /// address.
+/// Returns `Ok(true)` when the operation committed a write to the target
+/// (RMW or successful SC) and `Ok(false)` when it wrote nothing (LR or
+/// conditionally failed SC).
 pub(crate) fn execute_amo_port(
     instr: &DecodedInstruction,
     state: &mut CoreState,
     adapter: &mut PhysicalAtomicAdapter<'_>,
-) -> Result<(), ExecuteError> {
+) -> Result<bool, ExecuteError> {
     let decoded = decode_amo(instr)?;
     let ea = state.regs[decoded.rs1];
     let width = decoded.width;
@@ -239,7 +242,7 @@ pub(crate) fn execute_amo_port(
             if decoded.rd != 0 {
                 state.regs[decoded.rd] = old_value(width, old);
             }
-            Ok(())
+            Ok(false)
         }
         AmoKind::StoreConditional => {
             // The SC is a store-class access even when reservation status
@@ -291,7 +294,7 @@ pub(crate) fn execute_amo_port(
                     ConditionalStatus::Failure => 1,
                 };
             }
-            Ok(())
+            Ok(status == ConditionalStatus::Success)
         }
         AmoKind::Rmw(operation) => {
             let paddr = adapter
@@ -317,7 +320,7 @@ pub(crate) fn execute_amo_port(
             if decoded.rd != 0 {
                 state.regs[decoded.rd] = old_value(width, old);
             }
-            Ok(())
+            Ok(true)
         }
     }
 }

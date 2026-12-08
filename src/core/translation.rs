@@ -35,7 +35,28 @@ use crate::physical::{
     AtomicAccessError, AtomicOrdering, AtomicRequest, AtomicReservationContext, ConditionalStatus,
     PhysicalAccessError, PhysicalDataAccess, PhysicalRequest, PhysicalWidth,
 };
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+/// Native RAM attachment metadata for the Hart-owned software TLB.
+///
+/// Present only when the Hart is bound to the native `SimpleMemory` route
+/// (dev-plan D2). Carries the shared committed-write generation counter plus
+/// the guest-physical native RAM window `(ram_base, ram_size)` so walks
+/// through non-RAM targets (e.g., MMIO) are never admitted and non-RAM stores
+/// never advance the tracked RAM write generation.
+pub(super) struct NativeRamTlbBinding {
+    pub(super) write_gen: Arc<AtomicU64>,
+    pub(super) ram_base: u64,
+    pub(super) ram_size: usize,
+}
+
+impl NativeRamTlbBinding {
+    #[inline]
+    pub(super) fn contains_span(&self, paddr: u64, width: usize) -> bool {
+        crate::memory::contains_range(self.ram_base, self.ram_size, paddr, width)
+    }
+}
 
 const LEVELS: usize = 3;
 
@@ -262,6 +283,22 @@ impl SoftwareTlb {
         }
     }
 
+    /// True when the TLB's tracked RAM write generation and CSR translation
+    /// epochs already match the supplied current values.
+    #[inline]
+    pub(crate) fn is_synced_with(
+        &self,
+        ram_write_gen: u64,
+        csr_epoch: u64,
+        satp: u64,
+        mstatus_ctrl: u64,
+    ) -> bool {
+        self.ram_write_gen == ram_write_gen
+            && self.csr_epoch == csr_epoch
+            && self.satp == satp
+            && self.mstatus_ctrl == mstatus_ctrl
+    }
+
     /// Synchronizes the TLB against the current RAM write generation and
     /// translation-control CSR state, invalidating all entries if any
     /// tracked epoch or control value changed.
@@ -273,11 +310,7 @@ impl SoftwareTlb {
         satp: u64,
         mstatus_ctrl: u64,
     ) {
-        if self.ram_write_gen != ram_write_gen
-            || self.csr_epoch != csr_epoch
-            || self.satp != satp
-            || self.mstatus_ctrl != mstatus_ctrl
-        {
+        if !self.is_synced_with(ram_write_gen, csr_epoch, satp, mstatus_ctrl) {
             self.invalidate_all();
             self.ram_write_gen = ram_write_gen;
             self.csr_epoch = csr_epoch;
@@ -287,6 +320,13 @@ impl SoftwareTlb {
     }
 
     /// Looks up `(va, asid, privilege, sum, mxr, access_kind)`.
+    ///
+    /// Conservative Global (`G`) policy: cached entries always require an exact
+    /// `asid` match (including entries whose leaf PTE had `G=1`), and
+    /// ASID-selective `SFENCE.VMA` invalidations conservatively evict matching
+    /// entries regardless of `G`. Over-fencing is architecturally permitted by
+    /// the RISC-V Privileged Specification and has no hit-rate cost under the
+    /// current `ASIDLEN = 0` profile.
     #[inline]
     pub(crate) fn lookup(
         &mut self,
@@ -517,12 +557,22 @@ impl SoftwareTlb {
         self.ram_write_gen = post_gen;
     }
 
-    /// Advances the tracked RAM write generation (used by U3 batched fast paths
-    /// that have already verified no store touched a tracked page-table page).
+    /// Checked RAM write-generation transition for U3 batched fast paths that
+    /// have already verified no store in the batch touched a tracked page-table
+    /// page. Advances `ram_write_gen` from `expected_prev_gen` to `new_gen`
+    /// only when `self.ram_write_gen == expected_prev_gen`; on any mismatch,
+    /// conservatively invalidates all entries and returns `false`.
     #[allow(dead_code)] // Consumed by U3 Sv39 paged fast path (`src/core/fast.rs`).
     #[inline]
-    pub(crate) fn advance_ram_write_gen(&mut self, new_gen: u64) {
-        self.ram_write_gen = new_gen;
+    pub(crate) fn advance_ram_write_gen(&mut self, expected_prev_gen: u64, new_gen: u64) -> bool {
+        if self.ram_write_gen == expected_prev_gen {
+            self.ram_write_gen = new_gen;
+            true
+        } else {
+            self.invalidate_all();
+            self.ram_write_gen = new_gen;
+            false
+        }
     }
 
     /// Invalidates all entries (global `SFENCE.VMA`, reset, CSR/RAM epoch change).
@@ -543,6 +593,10 @@ impl SoftwareTlb {
     }
 
     /// Invalidates all entries belonging to `asid` (`SFENCE.VMA x0, rs2`).
+    ///
+    /// Conservatively evicts matching entries even when their leaf PTE had
+    /// `G=1` (architecturally permitted over-fencing; under `ASIDLEN = 0`,
+    /// every entry carries `asid = 0`).
     pub(crate) fn invalidate_asid(&mut self, asid: u16) {
         for slot in &mut self.entries_4k {
             if slot.valid && slot.key.asid == asid {
@@ -594,6 +648,9 @@ impl SoftwareTlb {
 
     /// Invalidates all entries covering virtual address `va` in `asid`
     /// (`SFENCE.VMA rs1, rs2`).
+    ///
+    /// Conservatively evicts matching entries regardless of the leaf PTE `G`
+    /// bit (architecturally permitted over-fencing).
     pub(crate) fn invalidate_va_asid(&mut self, va: u64, asid: u16) {
         let vpn = va >> 12;
         for kind in [AccessKind::Fetch, AccessKind::Load, AccessKind::Store] {
@@ -637,10 +694,9 @@ struct WalkTranslation {
     /// True when the leaf PTE already had its architectural A/D bits set
     /// before step 9 (no atomic A/D update was performed).
     ad_already_satisfied: bool,
-    /// Guest-physical 4 KiB page numbers (`pte_addr >> 12`) visited during
-    /// this walk.
-    pt_pages: [u64; LEVELS],
-    pt_page_count: usize,
+    /// Guest-physical 8-byte PTE addresses visited during this walk (L2..leaf).
+    pte_addrs: [u64; LEVELS],
+    pte_count: usize,
 }
 
 /// One walk's outcome before Hart-level classification.
@@ -697,20 +753,27 @@ impl RiscvCore {
 
     /// True when the Hart may consult and populate its software TLB:
     /// native RAM route attached, observation disabled (`observe == false`),
-    /// and not executing a Debug Mode program-buffer instruction (dev-plan D2).
+    /// and not halted in Debug Mode or executing a program-buffer instruction
+    /// (dev-plan D2).
     #[inline]
     pub(crate) fn software_tlb_enabled(&self) -> bool {
-        self.native_ram_write_gen.is_some() && !self.observation_demand && self.debug_word.is_none()
+        self.native_ram_tlb.is_some()
+            && !self.observation_demand
+            && !self.debug.halted
+            && self.debug_word.is_none()
     }
 
     /// Synchronizes the software TLB against the attached native RAM write
     /// generation and translation-control CSR epochs.
     #[inline]
     pub(crate) fn sync_software_tlb(&mut self) {
-        let Some(ram_gen_arc) = self.native_ram_write_gen.as_ref() else {
+        let Some(ram_gen) = self
+            .native_ram_tlb
+            .as_ref()
+            .map(|binding| binding.write_gen.load(Ordering::Acquire))
+        else {
             return;
         };
-        let ram_gen = ram_gen_arc.load(Ordering::Acquire);
         self.sync_software_tlb_with_ram_gen(ram_gen);
     }
 
@@ -747,8 +810,10 @@ impl RiscvCore {
         self.lookup_software_tlb_synced_at(va, access, privilege)
     }
 
-    /// Fast-path TLB lookup for U3 callers that have already verified
-    /// `software_tlb_enabled()` and synchronized epochs at batch entry.
+    /// Checked fast-path TLB lookup for U3 callers that synchronized epochs at
+    /// batch entry. Refuses (`None`) whenever observation or Debug Mode is
+    /// active, the TLB is detached, translation is inactive, or the live RAM
+    /// write generation / CSR translation epochs have diverged from the TLB.
     #[allow(dead_code)] // Consumed by U3 Sv39 paged fast path (`src/core/fast.rs`).
     #[inline]
     pub(crate) fn lookup_software_tlb_synced(
@@ -756,6 +821,25 @@ impl RiscvCore {
         va: u64,
         access: AccessKind,
     ) -> Option<SoftwareTlbLookup> {
+        if !self.software_tlb_enabled() {
+            return None;
+        }
+        let live_ram_gen = self
+            .native_ram_tlb
+            .as_ref()?
+            .write_gen
+            .load(Ordering::Acquire);
+        let csr_epoch = self.state.csr.translation_epoch();
+        let satp = self.state.csr.satp();
+        let mstatus_ctrl = self.state.csr.mstatus() & mstatus::TRANSLATION_CONTROL_MASK;
+        if !self.software_tlb.as_deref()?.is_synced_with(
+            live_ram_gen,
+            csr_epoch,
+            satp,
+            mstatus_ctrl,
+        ) {
+            return None;
+        }
         let privilege = self.translation_privilege(access);
         if !self.translation_active(privilege) {
             return None;
@@ -823,14 +907,20 @@ impl RiscvCore {
             .is_some_and(|tlb| tlb.is_page_table_page(ppn))
     }
 
-    /// Advances the software TLB's tracked RAM write generation (for U3 fast
-    /// batches that have already checked stores against tracked PT pages).
+    /// Checked RAM write-generation advance for U3 fast batches that have
+    /// already verified no store in the batch touched a tracked PT page.
+    /// Returns `true` when the TLB was synced at `expected_prev_gen` and
+    /// advanced cleanly; otherwise invalidates all entries and returns `false`.
     #[allow(dead_code)] // Consumed by U3 Sv39 paged fast path (`src/core/fast.rs`).
     #[inline]
-    pub(crate) fn tlb_advance_ram_write_gen(&mut self, new_gen: u64) {
-        if let Some(tlb) = self.software_tlb.as_deref_mut() {
-            tlb.advance_ram_write_gen(new_gen);
-        }
+    pub(crate) fn tlb_advance_ram_write_gen(
+        &mut self,
+        expected_prev_gen: u64,
+        new_gen: u64,
+    ) -> bool {
+        self.software_tlb
+            .as_deref_mut()
+            .is_some_and(|tlb| tlb.advance_ram_write_gen(expected_prev_gen, new_gen))
     }
 
     /// Translates one virtual address, or completes the architectural failure
@@ -850,9 +940,9 @@ impl RiscvCore {
         let use_tlb = self.software_tlb_enabled();
         let walk_start_ram_gen = if use_tlb {
             let ram_gen = self
-                .native_ram_write_gen
+                .native_ram_tlb
                 .as_ref()
-                .map_or(0, |counter| counter.load(Ordering::Acquire));
+                .map_or(0, |binding| binding.write_gen.load(Ordering::Acquire));
             self.sync_software_tlb_with_ram_gen(ram_gen);
             if let Some(hit) = self.lookup_software_tlb_synced_at(address, access, privilege) {
                 return Ok(hit.paddr);
@@ -864,17 +954,26 @@ impl RiscvCore {
         match self.walk(address, access, privilege) {
             Walk::Translated(result) => {
                 if use_tlb && result.ad_already_satisfied {
-                    let ram_gen_now = self
-                        .native_ram_write_gen
-                        .as_ref()
-                        .map_or(0, |counter| counter.load(Ordering::Acquire));
-                    if ram_gen_now == walk_start_ram_gen {
+                    let can_admit = self.native_ram_tlb.as_ref().is_some_and(|binding| {
+                        binding.write_gen.load(Ordering::Acquire) == walk_start_ram_gen
+                            && result.pte_addrs[..result.pte_count]
+                                .iter()
+                                .all(|&pte_addr| binding.contains_span(pte_addr, 8))
+                    });
+                    if can_admit {
                         let satp = self.state.csr.satp();
                         let asid = ((satp >> 44) & 0xFFFF) as u16;
                         let status = self.state.csr.mstatus();
                         let sum = status & mstatus::SUM != 0;
                         let mxr = status & mstatus::MXR != 0;
                         let page_shift = 12 + (result.level as u8) * 9;
+                        let mut pt_pages = [0u64; LEVELS];
+                        for (slot, &pte_addr) in pt_pages
+                            .iter_mut()
+                            .zip(&result.pte_addrs[..result.pte_count])
+                        {
+                            *slot = pte_addr >> 12;
+                        }
                         if let Some(tlb) = self.software_tlb.as_deref_mut() {
                             tlb.admit(
                                 address,
@@ -885,7 +984,7 @@ impl RiscvCore {
                                 access,
                                 result.pte,
                                 page_shift,
-                                &result.pt_pages[..result.pt_page_count],
+                                &pt_pages[..result.pte_count],
                             );
                         }
                     }
@@ -938,11 +1037,11 @@ impl RiscvCore {
         let vpns = va.vpns();
         let mut table_ppn = satp & ((1 << 44) - 1);
         let mut level = LEVELS - 1;
-        let mut pt_pages = [0u64; LEVELS];
-        let mut pt_page_count = 0usize;
+        let mut pte_addrs = [0u64; LEVELS];
+        let mut pte_count = 0usize;
         let first_pte_addr = Sv39::pte_address(table_ppn, vpns[level]);
-        pt_pages[pt_page_count] = first_pte_addr >> 12;
-        pt_page_count += 1;
+        pte_addrs[pte_count] = first_pte_addr;
+        pte_count += 1;
         let mut pte_value = match self.walk_read(&mut *port, first_pte_addr) {
             Ok(value) => value,
             Err(walk) => return walk,
@@ -961,9 +1060,9 @@ impl RiscvCore {
                 table_ppn = pte.ppn();
                 level -= 1;
                 let next_pte_addr = Sv39::pte_address(table_ppn, vpns[level]);
-                if pt_page_count < LEVELS {
-                    pt_pages[pt_page_count] = next_pte_addr >> 12;
-                    pt_page_count += 1;
+                if pte_count < LEVELS {
+                    pte_addrs[pte_count] = next_pte_addr;
+                    pte_count += 1;
                 }
                 pte_value = match self.walk_read(&mut *port, next_pte_addr) {
                     Ok(value) => value,
@@ -989,8 +1088,8 @@ impl RiscvCore {
                     pte,
                     level,
                     ad_already_satisfied: true,
-                    pt_pages,
-                    pt_page_count,
+                    pte_addrs,
+                    pte_count,
                 });
             }
             let pte_addr = Sv39::pte_address(table_ppn, vpns[level]);
@@ -1001,8 +1100,8 @@ impl RiscvCore {
                         pte: PageTableEntry::from_raw(updated),
                         level,
                         ad_already_satisfied: false,
-                        pt_pages,
-                        pt_page_count,
+                        pte_addrs,
+                        pte_count,
                     });
                 }
                 AdUpdate::Retry { pte } => {
@@ -1311,6 +1410,16 @@ mod tests {
         (0b000_1001u32 << 25) | (u32::from(rs2) << 20) | (u32::from(rs1) << 15) | 0x73
     }
 
+    /// `sc.d rd, rs2, (rs1)`: funct5 = 00011, funct3 = 011 (D), opcode = 0x2f.
+    fn sc_d(rd: u8, rs2: u8, rs1: u8) -> u32 {
+        (0b00011u32 << 27)
+            | (u32::from(rs2) << 20)
+            | (u32::from(rs1) << 15)
+            | (3 << 12)
+            | (u32::from(rd) << 7)
+            | 0x2f
+    }
+
     #[derive(Debug, Default, Clone)]
     struct PortLog {
         data_reads: Vec<u64>,
@@ -1318,9 +1427,17 @@ mod tests {
         atomics: usize,
     }
 
+    /// Guest-physical MMIO address outside `[BASE, BASE + RAM_SIZE)` served
+    /// directly by `CountingBackend` for non-RAM store regression tests.
+    const MOCK_MMIO_PA: u64 = BASE + (RAM_SIZE as u64) + 0x1000;
+
+    type CompetingHook = Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>;
+
     struct CountingBackend {
         inner: NativeRamBackend,
         log: Arc<Mutex<PortLog>>,
+        on_mmio_write: CompetingHook,
+        on_sc: CompetingHook,
     }
 
     impl PhysicalBackend for CountingBackend {
@@ -1332,6 +1449,15 @@ mod tests {
                 }
                 PhysicalAccessKind::DataWrite => {
                     self.log.lock().unwrap().data_writes.push(desc.paddr);
+                    if desc.paddr == MOCK_MMIO_PA - BASE {
+                        if let Some(hook) = self.on_mmio_write.lock().unwrap().as_mut() {
+                            hook();
+                        }
+                        return Ok(crate::physical::PhysicalResponse::new(
+                            desc,
+                            crate::physical::PhysicalResponseCompletion::WriteAcknowledgement,
+                        ));
+                    }
                 }
                 PhysicalAccessKind::Fetch => {}
             }
@@ -1342,7 +1468,13 @@ mod tests {
     impl AtomicBackend for CountingBackend {
         fn transact_atomic(&mut self, request: &AtomicRequest<'_>) -> AtomicBackendResult {
             self.log.lock().unwrap().atomics += 1;
-            self.inner.transact_atomic(request)
+            let result = self.inner.transact_atomic(request);
+            if request.kind() == crate::physical::AtomicAccessKind::StoreConditional {
+                if let Some(hook) = self.on_sc.lock().unwrap().as_mut() {
+                    hook();
+                }
+            }
+            result
         }
     }
 
@@ -1350,12 +1482,16 @@ mod tests {
         core: RiscvCore,
         ram: Arc<Mutex<SimpleMemory>>,
         log: Arc<Mutex<PortLog>>,
+        on_mmio_write: CompetingHook,
+        on_sc: CompetingHook,
     }
 
     impl Harness {
         fn new(enable_tlb: bool) -> Self {
             let ram = Arc::new(Mutex::new(SimpleMemory::new(RAM_SIZE)));
             let log = Arc::new(Mutex::new(PortLog::default()));
+            let on_mmio_write: CompetingHook = Arc::new(Mutex::new(None));
+            let on_sc: CompetingHook = Arc::new(Mutex::new(None));
             let typed: Arc<Mutex<dyn MemoryInterface + Send + Sync>> = ram.clone();
             let fetch = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
                 NativeRamBackend::new(ram.clone(), 0, RAM_SIZE),
@@ -1363,15 +1499,23 @@ mod tests {
             let data = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(CountingBackend {
                 inner: NativeRamBackend::new(ram.clone(), 0, RAM_SIZE),
                 log: log.clone(),
+                on_mmio_write: on_mmio_write.clone(),
+                on_sc: on_sc.clone(),
             })));
             let mut core = RiscvCore::new_with_physical_ports(typed.clone(), typed, fetch, data);
             core.reset(0, BASE);
             core.state_mut().csr.write(machine::MTVEC, MTVEC).unwrap();
             if enable_tlb {
                 let gen = ram.lock().unwrap().write_generation_counter();
-                core.enable_native_ram_tlb(gen);
+                core.enable_native_ram_tlb(gen, BASE, RAM_SIZE);
             }
-            Self { core, ram, log }
+            Self {
+                core,
+                ram,
+                log,
+                on_mmio_write,
+                on_sc,
+            }
         }
 
         fn gp_write(&self, guest: u64, value: u64) {
@@ -2180,14 +2324,60 @@ mod tests {
         assert!(stats.hits >= 10);
         assert!(stats.admissions >= 5);
 
-        // Exercise U3 generation-advance helper.
+        // Exercise U3 coherence-bound hooks (Should-Fix #5):
+        // 1. Checked generation advance succeeds when `expected_prev` matches.
         let cur_gen = h
             .ram
             .lock()
             .unwrap()
             .write_generation_counter()
             .load(Ordering::Acquire);
-        h.core.tlb_advance_ram_write_gen(cur_gen);
+        assert!(h.core.tlb_advance_ram_write_gen(cur_gen, cur_gen));
+        assert!(h
+            .core
+            .lookup_software_tlb_synced(DATA_VA + 0x20, AccessKind::Store)
+            .is_some());
+
+        // 2. Observation active or Debug Mode active forces `lookup_software_tlb_synced` -> None.
+        h.core.observation_demand = true;
+        assert!(h
+            .core
+            .lookup_software_tlb_synced(DATA_VA + 0x20, AccessKind::Store)
+            .is_none());
+        h.core.observation_demand = false;
+        h.core.debug.halted = true;
+        assert!(h
+            .core
+            .lookup_software_tlb_synced(DATA_VA + 0x20, AccessKind::Store)
+            .is_none());
+        h.core.debug.halted = false;
+
+        // 3. An intervening RAM write without resync forces `lookup_software_tlb_synced` -> None,
+        //    and a mismatched `tlb_advance_ram_write_gen` flushes and returns false.
+        h.gp_write(DATA_PA + 64, 0x1234);
+        assert!(
+            h.core
+                .lookup_software_tlb_synced(DATA_VA + 0x20, AccessKind::Store)
+                .is_none(),
+            "intervening RAM write must force lookup_software_tlb_synced to miss"
+        );
+        let new_gen = h
+            .ram
+            .lock()
+            .unwrap()
+            .write_generation_counter()
+            .load(Ordering::Acquire);
+        assert!(
+            !h.core
+                .tlb_advance_ram_write_gen(cur_gen.wrapping_add(99), new_gen),
+            "mismatched expected_prev_gen must flush and return false"
+        );
+        assert!(
+            h.core
+                .lookup_software_tlb_synced(DATA_VA + 0x20, AccessKind::Store)
+                .is_none(),
+            "mismatched advance must have invalidated cached entries"
+        );
     }
 
     #[test]
@@ -2676,7 +2866,8 @@ mod tests {
         );
         assert_eq!(h.core.state().regs[7], 0xABCD);
 
-        // 2. Debug Mode program-buffer execution must NEVER bypass physical walks even when TLB is hot!
+        // 2. Debug Mode program-buffer execution must NEVER bypass physical walks even when
+        //    controls are unchanged across repeated executions (Should-Fix #4).
         h.core.set_haltreq(true);
         assert!(matches!(
             h.core.step_outcome(),
@@ -2688,38 +2879,210 @@ mod tests {
             .csr
             .write(machine::MSTATUS, mstatus::MPRV | (1 << mstatus::MPP_SHIFT))
             .unwrap();
-        h.clear_log();
-        assert_eq!(
-            h.core.debug_execute(ld(8, 1, 0)),
-            DebugExecOutcome::Completed
-        );
-        assert_eq!(
-            h.walk_reads(),
-            3,
-            "debug_execute must never bypass page-table walks"
-        );
-        assert_eq!(h.core.state().regs[8], 0xABCD);
+        for attempt in 0..2 {
+            h.clear_log();
+            assert_eq!(
+                h.core.debug_execute(ld(8, 1, 0)),
+                DebugExecOutcome::Completed
+            );
+            assert_eq!(
+                h.walk_reads(),
+                3,
+                "debug_execute attempt {attempt} must never bypass page-table walks"
+            );
+            assert_eq!(h.core.state().regs[8], 0xABCD);
+        }
 
-        // 3. A core without native RAM TLB attached (custom / TLM port) must NEVER bypass walks!
-        let mut unattached = Harness::new(false);
-        unattached.install_4k(PROG_VA, PROG_PA, flags::R | flags::X | flags::A);
-        unattached.install_4k(DATA_VA, DATA_PA, flags::R | flags::W | flags::A | flags::D);
-        unattached.gp_write(DATA_PA, 0xDEAD);
-        unattached.store_code(PROG_PA, &[ld(5, 1, 0), ld(6, 1, 0)]);
-        unattached.core.state_mut().regs[1] = DATA_VA;
-        unattached.enter_sv39(PrivilegeMode::Supervisor, PROG_VA);
+        // 3. Replacing ports via `set_physical_access` on a warm core must clear the TLB
+        //    and force all subsequent translations to walk through the replacement port.
+        let mut warmed = Harness::new(true);
+        warmed.install_4k(PROG_VA, PROG_PA, flags::R | flags::X | flags::A);
+        warmed.install_4k(DATA_VA, DATA_PA, flags::R | flags::W | flags::A | flags::D);
+        warmed.gp_write(DATA_PA, 0xBEEF);
+        warmed.store_code(
+            PROG_PA,
+            &[ld(5, 1, 0), ld(6, 1, 0), ld(7, 1, 0), ld(8, 1, 0)],
+        );
+        warmed.core.state_mut().regs[1] = DATA_VA;
+        warmed.enter_sv39(PrivilegeMode::Supervisor, PROG_VA);
 
+        // Warm the TLB and prove hit (0 walk reads) before port replacement.
+        assert!(matches!(
+            warmed.core.step_outcome(),
+            StepOutcome::InstructionRetired(_)
+        ));
+        warmed.clear_log();
+        assert!(matches!(
+            warmed.core.step_outcome(),
+            StepOutcome::InstructionRetired(_)
+        ));
+        assert_eq!(
+            warmed.walk_reads(),
+            0,
+            "TLB should be warm before replacement"
+        );
+
+        // Replace fetch/data ports with a fresh counting backend via `set_physical_access`.
+        let replaced_log = Arc::new(Mutex::new(PortLog::default()));
+        let new_fetch: crate::core::SharedPhysicalAccess = Arc::new(Mutex::new(
+            ValidatedPhysicalAccess::new(NativeRamBackend::new(warmed.ram.clone(), 0, RAM_SIZE)),
+        ));
+        let new_data: crate::core::SharedDataAccess =
+            Arc::new(Mutex::new(ValidatedPhysicalAccess::new(CountingBackend {
+                inner: NativeRamBackend::new(warmed.ram.clone(), 0, RAM_SIZE),
+                log: replaced_log.clone(),
+                on_mmio_write: Arc::new(Mutex::new(None)),
+                on_sc: Arc::new(Mutex::new(None)),
+            })));
+        warmed.core.set_physical_access(new_fetch, new_data);
+        assert!(!warmed.core.software_tlb_enabled());
+
+        let pt_end = ((LEAF2_PPN + 1) * PAGE) - BASE;
         for step in 0..2 {
-            unattached.clear_log();
+            replaced_log.lock().unwrap().data_reads.clear();
             assert!(matches!(
-                unattached.core.step_outcome(),
+                warmed.core.step_outcome(),
                 StepOutcome::InstructionRetired(_)
             ));
+            let walks = replaced_log
+                .lock()
+                .unwrap()
+                .data_reads
+                .iter()
+                .filter(|&&addr| addr < pt_end)
+                .count();
             assert_eq!(
-                unattached.walk_reads(),
-                6,
-                "unattached port step {step} must never bypass walks"
+                walks, 6,
+                "replacement port step {step} must issue all 6 physical walk reads"
             );
         }
+        assert_eq!(warmed.core.state().regs[7], 0xBEEF);
+        assert_eq!(warmed.core.state().regs[8], 0xBEEF);
+    }
+
+    #[test]
+    fn hart_tlb_failed_sc_and_mmio_store_cannot_hide_competing_pte_write() {
+        // Must-Fix #2 regression:
+        // (a) A failed `sc.d` at ordinary data RAM does NOT write RAM. If a competing
+        //     host PTE write supplies the sole `+1` RAM write-generation increment during
+        //     that failed SC, the Hart must NOT advance `ram_write_gen` and must
+        //     invalidate the stale TLB entry.
+        let mut h = Harness::new(true);
+        h.install_4k(PROG_VA, PROG_PA, flags::R | flags::X | flags::A);
+        let leaf_data = h.install_4k(DATA_VA, DATA_PA, flags::R | flags::W | flags::A | flags::D);
+        h.gp_write(DATA_PA, 0x1111_0001);
+        h.gp_write(DATA2_PA, 0x2222_0002);
+        h.store_code(
+            PROG_PA,
+            &[
+                ld(5, 1, 0),   // 0: warm TLB with DATA_VA -> DATA_PA
+                sc_d(6, 7, 1), // 1: no reservation -> SC fails; hook rewrites leaf_data -> DATA2_PA
+                ld(8, 1, 0),   // 2: must miss stale TLB and read DATA2_PA (0x2222_0002)!
+            ],
+        );
+        h.core.state_mut().regs[1] = DATA_VA;
+        h.core.state_mut().regs[7] = 0x9999;
+        h.enter_sv39(PrivilegeMode::Supervisor, PROG_VA);
+
+        // Step 0: populate TLB.
+        assert!(matches!(
+            h.core.step_outcome(),
+            StepOutcome::InstructionRetired(_)
+        ));
+        assert_eq!(h.core.state().regs[5], 0x1111_0001);
+
+        // Install competing host PTE write triggered during SC (the sole `+1` write_gen bump).
+        let ram_clone = h.ram.clone();
+        let remapped_pte =
+            ((DATA2_PA >> 12) << 10) | flags::R | flags::W | flags::A | flags::D | flags::V;
+        *h.on_sc.lock().unwrap() = Some(Box::new(move || {
+            ram_clone
+                .lock()
+                .unwrap()
+                .write_dword(leaf_data - BASE, remapped_pte)
+                .unwrap();
+        }));
+
+        // Step 1: SC fails conditionally (rd = 1), host hook bumped RAM write_gen by +1.
+        assert!(matches!(
+            h.core.step_outcome(),
+            StepOutcome::InstructionRetired(_)
+        ));
+        assert_eq!(
+            h.core.state().regs[6],
+            1,
+            "SC without reservation must fail"
+        );
+
+        // Step 2: Next load MUST see the remapped PTE (0x2222_0002), not stale DATA_PA!
+        h.clear_log();
+        assert!(matches!(
+            h.core.step_outcome(),
+            StepOutcome::InstructionRetired(_)
+        ));
+        assert_eq!(
+            h.walk_reads(),
+            6,
+            "competing PTE write during failed SC must invalidate TLB"
+        );
+        assert_eq!(h.core.state().regs[8], 0x2222_0002);
+
+        // (b) A successful store to MMIO (outside native RAM) does NOT write SimpleMemory.
+        //     If a competing host PTE write supplies the sole `+1` generation increment
+        //     during that MMIO store, the Hart must NOT advance `ram_write_gen`.
+        const MMIO_VA: u64 = 0x6000;
+        let mut h = Harness::new(true);
+        h.install_4k(PROG_VA, PROG_PA, flags::R | flags::X | flags::A);
+        let leaf_data = h.install_4k(DATA_VA, DATA_PA, flags::R | flags::W | flags::A | flags::D);
+        h.install_4k(
+            MMIO_VA,
+            MOCK_MMIO_PA,
+            flags::R | flags::W | flags::A | flags::D,
+        );
+        h.gp_write(DATA_PA, 0x3333_0003);
+        h.gp_write(DATA2_PA, 0x4444_0004);
+        h.store_code(
+            PROG_PA,
+            &[
+                ld(5, 1, 0), // 0: warm TLB with DATA_VA -> DATA_PA
+                sd(7, 2, 0), // 1: MMIO store to MOCK_MMIO_PA; hook rewrites leaf_data -> DATA2_PA
+                ld(8, 1, 0), // 2: must miss stale TLB and read DATA2_PA (0x4444_0004)!
+            ],
+        );
+        h.core.state_mut().regs[1] = DATA_VA;
+        h.core.state_mut().regs[2] = MMIO_VA;
+        h.core.state_mut().regs[7] = 0x55;
+        h.enter_sv39(PrivilegeMode::Supervisor, PROG_VA);
+
+        assert!(matches!(
+            h.core.step_outcome(),
+            StepOutcome::InstructionRetired(_)
+        ));
+        assert_eq!(h.core.state().regs[5], 0x3333_0003);
+
+        let ram_clone = h.ram.clone();
+        *h.on_mmio_write.lock().unwrap() = Some(Box::new(move || {
+            ram_clone
+                .lock()
+                .unwrap()
+                .write_dword(leaf_data - BASE, remapped_pte)
+                .unwrap();
+        }));
+
+        assert!(matches!(
+            h.core.step_outcome(),
+            StepOutcome::InstructionRetired(_)
+        ));
+        h.clear_log();
+        assert!(matches!(
+            h.core.step_outcome(),
+            StepOutcome::InstructionRetired(_)
+        ));
+        assert_eq!(
+            h.walk_reads(),
+            6,
+            "competing PTE write during MMIO store must invalidate TLB"
+        );
+        assert_eq!(h.core.state().regs[8], 0x4444_0004);
     }
 }
