@@ -1088,7 +1088,13 @@ fn begin_transport_turn_audit_lists_every_executor_product_file() {
         .collect();
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/executor");
     for entry in std::fs::read_dir(dir).unwrap() {
-        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // A subdirectory would hide its files from the flat table below.
+        assert!(
+            !entry.file_type().unwrap().is_dir(),
+            "src/executor/{name}/ is a directory; extend guest_turn_window_audit and this guard"
+        );
         if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") {
             continue;
         }
