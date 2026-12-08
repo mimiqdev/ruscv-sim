@@ -380,6 +380,7 @@ impl Uart16550 {
             if self.fifo_enabled() {
                 self.lsr |= lsr_bits::RFE;
             }
+            self.check_interrupt();
         }
     }
 

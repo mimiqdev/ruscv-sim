@@ -196,6 +196,8 @@ pub struct MachineConfig {
     pub tohost_override: Option<u64>,
     pub uart_output: Option<Arc<dyn Fn(u8) + Send + Sync>>,
     pub htif_write: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    /// Native guest/bus address; flat storage offset used only without ELF fromhost.
+    pub fromhost_override: Option<u64>,
 }
 impl MachineConfig {
     pub fn new(platform: PlatformKind) -> Self {
@@ -212,6 +214,7 @@ impl MachineConfig {
             tohost_override: None,
             uart_output: None,
             htif_write: None,
+            fromhost_override: None,
         }
     }
 }
@@ -250,8 +253,14 @@ pub enum MachineError {
     UnsupportedTransport,
     #[error("this configuration has no UART")]
     NoUart,
+    #[error("this configuration has no PLIC")]
+    NoPlic,
+    #[error("invalid PLIC external interrupt source {0}; valid sources are 1..32")]
+    InvalidExternalIrq(u32),
     #[error("no RAM-backed selected tohost")]
     NoRamTohost,
+    #[error("no RAM-backed fromhost")]
+    NoRamFromhost,
     #[error("{0}")]
     Debug(String),
     #[error(transparent)]
@@ -1213,6 +1222,7 @@ struct HostView {
     memory: SharedMemory,
     writer: HostMemory,
     tohost_offset: Option<u64>,
+    fromhost_offset: Option<u64>,
 }
 struct Inner {
     config: MachineConfig,
@@ -1325,6 +1335,7 @@ impl Machine {
             memory: Arc::new(Mutex::new(writer.clone())),
             writer,
             tohost_offset: installed.platform.ram_tohost_offset,
+            fromhost_offset: installed.platform.ram_fromhost_offset,
         };
         host_port::attach(
             &mut installed,
@@ -1600,6 +1611,51 @@ impl Machine {
             .ok_or(MachineError::NoImage)?
             .platform
             .receive_uart(byte)
+    }
+
+    /// Asserts or deasserts one PLIC external interrupt source level
+    /// (`1..SYSTEM_BUS_PLIC_NUM_SOURCES`) under host admission.
+    pub fn set_external_irq(&self, source_id: u32, level: bool) -> Result<(), MachineError> {
+        let generation = self.status()?.generation;
+        let _lease = Lease::host(&self.inner.gate, generation)?.ok_or(MachineError::Busy)?;
+        let domain = self
+            .inner
+            .installed
+            .try_lock()
+            .map_err(|_| MachineError::Busy)?;
+        domain
+            .as_ref()
+            .ok_or(MachineError::NoImage)?
+            .platform
+            .set_external_irq(source_id, level)
+    }
+
+    /// Writes one 64-bit host-to-guest value to the installed image's
+    /// RAM-resident `fromhost` doubleword under host admission.
+    pub fn write_fromhost(&self, value: u64) -> Result<(), MachineError> {
+        let view = self.host_view()?;
+        let offset = view.fromhost_offset.ok_or(MachineError::NoRamFromhost)?;
+        let _lease =
+            Lease::host(&self.inner.gate, view.writer.generation)?.ok_or(MachineError::Busy)?;
+        view.writer.ram.write_dword(offset, value)?;
+        Ok(())
+    }
+
+    /// Reads the installed image's RAM-resident `fromhost` doubleword.
+    pub fn read_fromhost(&self) -> Result<u64, MachineError> {
+        let status = self.status()?;
+        if status.uncertain {
+            return Err(MachineError::UnknownCompletion);
+        }
+        if status.lifecycle == Lifecycle::TornDown {
+            return Err(MachineError::TornDown);
+        }
+        let view = self.host_view()?;
+        let offset = view.fromhost_offset.ok_or(MachineError::NoRamFromhost)?;
+        if view.writer.generation != status.generation {
+            return Err(MachineError::Busy);
+        }
+        Ok(view.writer.ram.read_dword(offset)?)
     }
     pub fn teardown(&self) -> Result<(), MachineError> {
         let mut admission = lock(&self.inner.gate)?;

@@ -163,6 +163,13 @@ extern "C" {
 #define RUSCV_DEVICE_UART 0
 #define RUSCV_DEVICE_HTIF 1
 
+/* PLIC external interrupt source bounds for the native Platform.
+ * Valid source IDs are `1 <= source_id < RUSCV_PLIC_NUM_SOURCES` (source 0 is
+ * reserved by PLIC 1.0.0).  Source 10 is wired to the in-tree UART16550 when
+ * no host target is attached to RUSCV_DEVICE_UART. */
+#define RUSCV_PLIC_NUM_SOURCES 32u
+#define RUSCV_PLIC_UART_SOURCE 10u
+
 /* The at-most-one guest-visible effect an accepted device access reports
  * (device D8).  The value travels with the event, never in a second field. */
 #define RUSCV_DEVICE_EVENT_NONE 0
@@ -486,13 +493,13 @@ typedef struct ruscv_target {
  * request's data bytes alone therefore reports the guest's own value, and the
  * published value is the only exit vocabulary the endpoint carries.
  *
- * `receive` delivers one byte the host pushes into the window.  It returns
- * nothing: a host that cannot accept the byte drops it.  This ABI version adds
- * no entry that pushes a byte, so it reaches the callback only when an
- * embedding caller uses the Machine's own UART receive path; it is never
- * called for RUSCV_DEVICE_HTIF, because the endpoint has no host-to-guest
- * direction.  The ABI never calls it re-entrantly and never from another
- * thread.
+ * `receive` delivers one byte the host pushes into the window through
+ * ruscv_machine_uart_receive or the Machine's own UART receive path.  It
+ * returns nothing: a host that cannot accept the byte drops it.  It is never
+ * called for RUSCV_DEVICE_HTIF, because the fixed HTIF endpoint has no
+ * host-to-guest direction (RAM-resident `fromhost` uses
+ * ruscv_machine_htif_fromhost).  The ABI never calls it re-entrantly and never
+ * from another thread.
  *
  * `transport_reset` returns nonzero when the target has quiesced and accepts
  * new accesses and zero when it refuses.  A refusal fails the Platform build
@@ -692,6 +699,59 @@ int32_t ruscv_machine_reset(ruscv_machine *machine);
  */
 int32_t ruscv_machine_invalidate_direct_mem(ruscv_machine *machine, uint64_t start,
                                             uint64_t end);
+
+/*
+ * Asserts (`level != 0`) or deasserts (`level == 0`) one PLIC external
+ * interrupt source (`1 <= source_id < RUSCV_PLIC_NUM_SOURCES`) between grants.
+ *
+ * Follows PLIC 1.0.0 level-gateway semantics: asserting sets pending only when
+ * the source is not claimed/in-service, deasserting never retracts an already
+ * forwarded pending bit, and guest PLIC completion re-evaluates the level.
+ * Presented MEIP/SEIP lines are sampled at the next grant (and wake a
+ * WFI-waiting Hart whose `mip & mie` becomes non-zero).  All source levels
+ * clear on ruscv_machine_reset and ruscv_machine_load_elf.
+ *
+ * Refused with RUSCV_ERROR_INVALID_ARGUMENT for a NULL handle or out-of-range
+ * `source_id` (`0` or `>= RUSCV_PLIC_NUM_SOURCES`), RUSCV_ERROR_NOT_CREATOR_THREAD
+ * from another thread, RUSCV_ERROR_REENTRANT inside a callback,
+ * RUSCV_ERROR_POISONED on a poisoned handle, RUSCV_ERROR_NO_IMAGE before load,
+ * and RUSCV_ERROR_UNKNOWN_COMPLETION or RUSCV_ERROR_MACHINE on a terminal run.
+ */
+int32_t ruscv_machine_set_external_irq(ruscv_machine *machine, uint32_t source_id,
+                                       int32_t level);
+
+/*
+ * Pushes one host-to-guest byte into the UART receive path between grants.
+ *
+ * On an in-tree UART window this pushes `byte` into the Uart16550 RX FIFO,
+ * updates LSR/IIR, and reconciles PLIC source RUSCV_PLIC_UART_SOURCE (10).  On
+ * a host-served RUSCV_DEVICE_UART window this invokes `ruscv_device.receive` on
+ * the creator thread under the non-reentrant callback guard.  Enforces the same
+ * creator-thread, non-reentrancy, poison, loaded-image, and non-terminal run
+ * rules as ruscv_machine_set_external_irq.
+ */
+int32_t ruscv_machine_uart_receive(ruscv_machine *machine, uint8_t byte);
+
+/*
+ * Writes one 64-bit host-to-guest value into the installed image's RAM-resident
+ * `fromhost` doubleword (resolved from the ELF `.fromhost` section or
+ * `fromhost` symbol) through the selected RAM slot's debug transport.
+ *
+ * Returns RUSCV_ERROR_CONFIG when the installed image declares no aligned
+ * in-RAM `fromhost` doubleword, and enforces the same creator-thread,
+ * non-reentrancy, poison, loaded-image, and non-terminal run rules as
+ * ruscv_machine_set_external_irq.
+ */
+int32_t ruscv_machine_htif_fromhost(ruscv_machine *machine, uint64_t value);
+
+/*
+ * Reads the installed image's RAM-resident `fromhost` doubleword into `*out`
+ * through the selected RAM slot's debug transport, so a host can observe
+ * whether the guest has consumed the previous value (`0`) before writing a new
+ * one.  Returns RUSCV_ERROR_INVALID_ARGUMENT when `out` is NULL and
+ * RUSCV_ERROR_CONFIG when the installed image has no aligned in-RAM `fromhost`.
+ */
+int32_t ruscv_machine_htif_read_fromhost(ruscv_machine *machine, uint64_t *out);
 
 /*
  * Copies the most recent diagnostic message into `buffer`, NUL-terminated and

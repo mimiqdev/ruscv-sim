@@ -941,6 +941,82 @@ pub unsafe extern "C" fn ruscv_machine_invalidate_direct_mem(
     Status::Ok as i32
 }
 
+/// Asserts (`level != 0`) or deasserts (`level == 0`) one PLIC external
+/// interrupt source (`1..SYSTEM_BUS_PLIC_NUM_SOURCES`) between grants.
+///
+/// # Safety
+///
+/// `machine` must be a valid handle used on the creating thread.
+#[no_mangle]
+pub unsafe extern "C" fn ruscv_machine_set_external_irq(
+    machine: *mut RuscvMachine,
+    source_id: u32,
+    level: i32,
+) -> i32 {
+    // SAFETY: forwarded caller guarantees.
+    unsafe {
+        call(machine, |session| {
+            session.set_external_irq(source_id, level != 0)
+        })
+    }
+}
+
+/// Pushes one host-to-guest byte into the UART window's receive path between
+/// grants.
+///
+/// # Safety
+///
+/// `machine` must be a valid handle used on the creating thread.
+#[no_mangle]
+pub unsafe extern "C" fn ruscv_machine_uart_receive(machine: *mut RuscvMachine, byte: u8) -> i32 {
+    // SAFETY: forwarded caller guarantees.
+    unsafe { call(machine, |session| session.uart_receive(byte)) }
+}
+
+/// Writes one 64-bit host-to-guest value into the installed image's
+/// RAM-resident `fromhost` doubleword between grants.
+///
+/// # Safety
+///
+/// `machine` must be a valid handle used on the creating thread.
+#[no_mangle]
+pub unsafe extern "C" fn ruscv_machine_htif_fromhost(
+    machine: *mut RuscvMachine,
+    value: u64,
+) -> i32 {
+    // SAFETY: forwarded caller guarantees.
+    unsafe { call(machine, |session| session.write_fromhost(value)) }
+}
+
+/// Reads the installed image's RAM-resident `fromhost` doubleword into `out`
+/// between grants.
+///
+/// # Safety
+///
+/// `machine` must be a valid handle used on the creating thread and `out` null
+/// or writable.
+#[no_mangle]
+pub unsafe extern "C" fn ruscv_machine_htif_read_fromhost(
+    machine: *mut RuscvMachine,
+    out: *mut u64,
+) -> i32 {
+    if out.is_null() {
+        return Status::InvalidArgument as i32;
+    }
+    // SAFETY: the caller guarantees `out` is writable.
+    unsafe { *out = 0 };
+    // SAFETY: forwarded caller guarantees.
+    unsafe {
+        match with_session(machine, Session::read_fromhost) {
+            Ok(value) => {
+                *out = value;
+                Status::Ok as i32
+            }
+            Err(error) => error.code(),
+        }
+    }
+}
+
 /// Copies the most recent diagnostic message into `buffer`, NUL-terminated and
 /// truncated to fit.  Returns the message length before truncation.
 ///

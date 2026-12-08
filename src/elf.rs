@@ -250,6 +250,8 @@ pub struct ElfLoader {
     signature_section: Option<SignatureInfo>,
     /// Tohost address (if found)
     tohost_addr: Option<u64>,
+    /// Fromhost address (if found)
+    fromhost_addr: Option<u64>,
     /// ELF file size
     file_size: u64,
 }
@@ -263,6 +265,13 @@ pub struct SignatureInfo {
     pub size: u64,
     /// Offset in file
     pub file_offset: u64,
+}
+
+/// Special ELF sections/symbols discovered during loading.
+struct SpecialSections {
+    signature: Option<SignatureInfo>,
+    tohost: Option<u64>,
+    fromhost: Option<u64>,
 }
 
 /// Type alias for section header parsing result
@@ -292,6 +301,7 @@ pub struct LoadImage {
     segments: Vec<ImageSegment>,
     signature: Option<SignatureInfo>,
     tohost: Option<u64>,
+    fromhost: Option<u64>,
 }
 
 /// File bytes followed by an explicit zero-filled tail, in loader order.
@@ -314,6 +324,7 @@ impl LoadImage {
             segments: Vec::new(),
             signature: None,
             tohost: None,
+            fromhost: None,
         }
     }
     /// Parse using the existing ELF profile and memory-size/metadata rules.
@@ -368,6 +379,7 @@ impl LoadImage {
             segments,
             signature: loader.signature_section().cloned(),
             tohost: loader.tohost_addr(),
+            fromhost: loader.fromhost_addr(),
         })
     }
     pub fn entry_point(&self) -> u64 {
@@ -387,6 +399,9 @@ impl LoadImage {
     }
     pub fn tohost(&self) -> Option<u64> {
         self.tohost
+    }
+    pub fn fromhost(&self) -> Option<u64> {
+        self.fromhost
     }
 }
 
@@ -472,17 +487,17 @@ impl ElfLoader {
             .copied()
             .collect();
 
-        // Find signature and tohost sections
-        let (signature_section, tohost_addr) =
-            Self::find_special_sections(reader, &header, file_size)?;
+        // Find signature, tohost, and fromhost sections/symbols
+        let special = Self::find_special_sections(reader, &header, file_size)?;
 
         Ok(Self {
             header,
             entry_point: header.e_entry,
             program_headers,
             load_segments,
-            signature_section,
-            tohost_addr,
+            signature_section: special.signature,
+            tohost_addr: special.tohost,
+            fromhost_addr: special.fromhost,
             file_size,
         })
     }
@@ -682,20 +697,25 @@ impl ElfLoader {
         })
     }
 
-    /// Find signature and tohost sections/symbols
+    /// Find signature, tohost, and fromhost sections/symbols
     fn find_special_sections<R: Read + Seek>(
         reader: &mut R,
         header: &Elf64Header,
         file_size: u64,
-    ) -> Result<(Option<SignatureInfo>, Option<u64>), ElfError> {
+    ) -> Result<SpecialSections, ElfError> {
         let mut signature_section = None;
         let mut tohost_addr = None;
+        let mut fromhost_addr = None;
         let mut symtab_info: Option<(u64, u64)> = None; // (offset, size)
         let mut strtab_info: Option<(u64, u64)> = None; // (offset, size)
 
         // If no section headers, return None
         if header.e_shoff == 0 || header.e_shnum == 0 {
-            return Ok((None, None));
+            return Ok(SpecialSections {
+                signature: None,
+                tohost: None,
+                fromhost: None,
+            });
         }
 
         // First, read the section header string table (.shstrtab) if available
@@ -705,7 +725,7 @@ impl ElfLoader {
             None
         };
 
-        // Read section headers to find .signature, .tohost, .symtab, and .strtab
+        // Read section headers to find .signature, .tohost, .fromhost, .symtab, and .strtab
         let shentsize = header.e_shentsize as usize;
         for i in 0..header.e_shnum {
             let offset = header.e_shoff + (i as u64) * (header.e_shentsize as u64);
@@ -740,6 +760,11 @@ impl ElfLoader {
                     // SHT_PROGBITS
                     tohost_addr = Some(sh_addr);
                 }
+                // Check for .fromhost section
+                if name == ".fromhost" && sh_type == 1 {
+                    // SHT_PROGBITS
+                    fromhost_addr = Some(sh_addr);
+                }
                 // Record .symtab section info (SHT_SYMTAB = 2)
                 if name == ".symtab" && sh_type == 2 {
                     symtab_info = Some((sh_offset, sh_size));
@@ -751,39 +776,49 @@ impl ElfLoader {
             }
         }
 
-        // If tohost not found as section, try to find it as a symbol
-        if tohost_addr.is_none() {
+        // Resolve any missing tohost/fromhost addresses from the symbol table.
+        // Standard RISC-V ELFs often place both `tohost` and `fromhost` inside `.tohost`,
+        // so scan `.symtab` whenever either symbol is still unresolved.
+        if tohost_addr.is_none() || fromhost_addr.is_none() {
             if let (Some((sym_offset, sym_size)), Some((str_offset, str_size))) =
                 (symtab_info, strtab_info)
             {
-                tohost_addr = Self::find_tohost_symbol(
+                let (sym_tohost, sym_fromhost) = Self::find_host_symbols(
                     reader, file_size, sym_offset, sym_size, str_offset, str_size,
                 )?;
+                if tohost_addr.is_none() {
+                    tohost_addr = sym_tohost;
+                }
+                if fromhost_addr.is_none() {
+                    fromhost_addr = sym_fromhost;
+                }
             }
         }
 
-        // Note: We don't set a default tohost address here.
-        // If the ELF doesn't define .tohost section or tohost symbol,
-        // the caller is responsible for providing a default address.
-        // This allows flexibility for different use cases.
+        // Note: We don't set a default tohost or fromhost address here.
+        // If the ELF doesn't define them, the caller chooses policy.
 
-        Ok((signature_section, tohost_addr))
+        Ok(SpecialSections {
+            signature: signature_section,
+            tohost: tohost_addr,
+            fromhost: fromhost_addr,
+        })
     }
 
-    /// Find tohost symbol address from symbol table
-    fn find_tohost_symbol<R: Read + Seek>(
+    /// Find `tohost` and `fromhost` symbol addresses from the symbol table
+    fn find_host_symbols<R: Read + Seek>(
         reader: &mut R,
         file_size: u64,
         sym_offset: u64,
         sym_size: u64,
         str_offset: u64,
         str_size: u64,
-    ) -> Result<Option<u64>, ElfError> {
+    ) -> Result<(Option<u64>, Option<u64>), ElfError> {
         // Validate bounds
         if sym_offset.saturating_add(sym_size) > file_size
             || str_offset.saturating_add(str_size) > file_size
         {
-            return Ok(None);
+            return Ok((None, None));
         }
 
         // Read string table
@@ -803,27 +838,38 @@ impl ElfLoader {
             .seek(SeekFrom::Start(sym_offset))
             .map_err(|e| ElfError::IoError(e.to_string()))?;
 
+        let mut tohost = None;
+        let mut fromhost = None;
         for _i in 0..num_symbols {
             let mut buf = [0u8; 24];
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| ElfError::IoError(e.to_string()))?;
 
-            // Parse symbol entry
+            // Parse symbol entry (skip SHN_UNDEF undefined references)
             let st_name = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+            let st_shndx = u16::from_le_bytes([buf[6], buf[7]]);
+            if st_shndx == 0 {
+                continue;
+            }
             let st_value = u64::from_le_bytes([
                 buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
             ]);
 
             // Get symbol name from string table
             if let Some(name) = Self::get_string_from_table(&strtab, st_name) {
-                if name == "tohost" {
-                    return Ok(Some(st_value));
+                if tohost.is_none() && name == "tohost" {
+                    tohost = Some(st_value);
+                } else if fromhost.is_none() && name == "fromhost" {
+                    fromhost = Some(st_value);
+                }
+                if tohost.is_some() && fromhost.is_some() {
+                    break;
                 }
             }
         }
 
-        Ok(None)
+        Ok((tohost, fromhost))
     }
 
     /// Read section header string table (.shstrtab)
@@ -950,6 +996,11 @@ impl ElfLoader {
     /// Get tohost address
     pub fn tohost_addr(&self) -> Option<u64> {
         self.tohost_addr
+    }
+
+    /// Get fromhost address
+    pub fn fromhost_addr(&self) -> Option<u64> {
+        self.fromhost_addr
     }
 
     /// Get total memory footprint (minimum required memory)

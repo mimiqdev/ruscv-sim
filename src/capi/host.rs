@@ -707,6 +707,79 @@ impl Session {
         Ok(())
     }
 
+    /// Asserts or deasserts one PLIC external interrupt source level between
+    /// grants (`1..SYSTEM_BUS_PLIC_NUM_SOURCES`).
+    pub(crate) fn set_external_irq(&mut self, source_id: u32, level: bool) -> Result<(), ApiError> {
+        if source_id == 0 || source_id >= crate::executor::SYSTEM_BUS_PLIC_NUM_SOURCES {
+            return Err(ApiError::new(
+                Status::InvalidArgument,
+                format!(
+                    "invalid PLIC external interrupt source {source_id}; valid sources are 1..{}",
+                    crate::executor::SYSTEM_BUS_PLIC_NUM_SOURCES
+                ),
+            ));
+        }
+        if self.state != RunState::Running {
+            return Err(self.terminal_error());
+        }
+        let result = {
+            let machine = self
+                .machine
+                .as_ref()
+                .ok_or(ApiError::status(Status::NoImage))?;
+            machine.set_external_irq(source_id, level)
+        };
+        result.map_err(|error| self.refusal(error))
+    }
+
+    /// Pushes one host-to-guest byte into the UART window's receive direction
+    /// between grants.
+    pub(crate) fn uart_receive(&mut self, byte: u8) -> Result<(), ApiError> {
+        if self.state != RunState::Running {
+            return Err(self.terminal_error());
+        }
+        let result = {
+            let machine = self
+                .machine
+                .as_ref()
+                .ok_or(ApiError::status(Status::NoImage))?;
+            machine.receive_uart(byte)
+        };
+        result.map_err(|error| self.refusal(error))
+    }
+
+    /// Writes one 64-bit host-to-guest value to the installed image's
+    /// RAM-resident `fromhost` doubleword between grants.
+    pub(crate) fn write_fromhost(&mut self, value: u64) -> Result<(), ApiError> {
+        if self.state != RunState::Running {
+            return Err(self.terminal_error());
+        }
+        let result = {
+            let machine = self
+                .machine
+                .as_ref()
+                .ok_or(ApiError::status(Status::NoImage))?;
+            machine.write_fromhost(value)
+        };
+        result.map_err(|error| self.refusal(error))
+    }
+
+    /// Reads the installed image's RAM-resident `fromhost` doubleword between
+    /// grants.
+    pub(crate) fn read_fromhost(&mut self) -> Result<u64, ApiError> {
+        if self.state != RunState::Running {
+            return Err(self.terminal_error());
+        }
+        let result = {
+            let machine = self
+                .machine
+                .as_ref()
+                .ok_or(ApiError::status(Status::NoImage))?;
+            machine.read_fromhost()
+        };
+        result.map_err(|error| self.refusal(error))
+    }
+
     /// Reinstalls the image through the Machine's own reset lifecycle.
     ///
     /// An ordinary reset (running, drained or failed) uses the composition's
@@ -901,9 +974,17 @@ struct MachineRefusal {
 impl MachineRefusal {
     fn new(error: MachineError) -> Self {
         let status = match &error {
-            MachineError::UnknownCompletion => Status::UnknownCompletion,
+            MachineError::UnknownCompletion
+            | MachineError::Memory(crate::memory::MemoryError::Unknown(_)) => {
+                Status::UnknownCompletion
+            }
+            MachineError::InvalidExternalIrq(_) => Status::InvalidArgument,
             MachineError::NoImage => Status::NoImage,
-            MachineError::Placement(_) | MachineError::UnsupportedTransport => Status::Config,
+            MachineError::Placement(_)
+            | MachineError::UnsupportedTransport
+            | MachineError::NoUart
+            | MachineError::NoPlic
+            | MachineError::NoRamFromhost => Status::Config,
             _ => Status::Machine,
         };
         Self {
