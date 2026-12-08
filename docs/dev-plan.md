@@ -43,6 +43,7 @@ Exclusions for this milestone:
 
 Retained direction for future milestones:
 
+- **Sv39 software TLB and paged fast-path execution** *(unscheduled; not necessarily the immediate next milestone)*: Add a Hart-owned software TLB for unobserved native execution (caching verified A/D-updated leaf PTEs with invalidation on `SFENCE.VMA`, `satp`, and `mstatus` translation-bit updates under ADR-0002), extend the Phase 2 batched fast path to S/U-mode Sv39 workloads, and optionally expand fast-path coverage (scalar F/D instructions and a larger block cache) when paged OS/user-space throughput becomes a priority.
 - **Phase 3 — JIT compilation**: Compile hot pre-decoded basic blocks or traces to host native machine code (e.g., via a lightweight backend or Cranelift) on top of the Phase 2 block cache and invalidation boundaries to push throughput beyond pure-Rust interpretation (300×–1000×+) while preserving the exact single-step fallback for traps, devices, debug mode, and observation.
 - Prior retained platform directions (device host-time suspension, SystemC-modeled interrupt lines, CLINT/PLIC host targets, host UART snapshot, HTIF `fromhost`/console input) remain deferred for their own contracts.
 
