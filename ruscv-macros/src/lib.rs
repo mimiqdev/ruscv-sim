@@ -358,7 +358,6 @@ pub fn derive_jtype_executor(input: TokenStream) -> TokenStream {
 /// - Basic execution tests
 /// - Edge case tests
 /// - Boundary condition tests
-/// - Random value tests
 ///
 /// # Example
 /// ```ignore
@@ -399,15 +398,6 @@ pub fn derive_instruction_test(input: TokenStream) -> TokenStream {
             #[test]
             fn test_min_values() {
                 // Test with minimum values
-            }
-
-            #[test]
-            fn test_random_values() {
-                use rand::Rng;
-                let mut rng = rand::thread_rng();
-                for _ in 0..100 {
-                    // Random test cases
-                }
             }
         }
     };
