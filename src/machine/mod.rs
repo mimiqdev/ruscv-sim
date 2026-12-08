@@ -705,36 +705,22 @@ impl Installed {
 
         let mut limit = max_steps.min(4096);
         let state = self.core.state();
-        let mtip_enabled = (state.privilege != crate::core::PrivilegeMode::Machine
-            || (state.csr.mstatus() & crate::csr::mstatus::MIE) != 0)
-            && (state.csr.mie() & (1 << 7)) != 0;
-        if mtip_enabled {
+        // ADR-0004 (2026-12-08 OS Boot amendment): cap a fast batch at each
+        // future locally enabled timer compare (`MTIE` -> `mtimecmp`,
+        // `STCE && STIE` -> `stimecmp`) regardless of global enable/privilege.
+        // An already-pending *eligible* timer was rejected by
+        // `can_run_fast_batch()` above, while an already-pending *masked*
+        // timer (`mtime >= compare`) does not block batching.
+        if (state.csr.mie() & (1 << 7)) != 0 {
             if let Some(mtimecmp) = bus.mtimecmp() {
-                if mtime >= mtimecmp {
-                    return Ok(FastBatchOutcome::ZERO);
+                if mtime < mtimecmp {
+                    limit = limit.min(mtimecmp - mtime);
                 }
-                limit = limit.min(mtimecmp - mtime);
             }
         }
         if state.csr.sstc_enabled() && (state.csr.mie() & (1 << 5)) != 0 {
-            let delegated = (state.csr.mideleg() & (1 << 5)) != 0;
-            let stip_enabled = if delegated {
-                match state.privilege {
-                    crate::core::PrivilegeMode::Machine => false,
-                    crate::core::PrivilegeMode::Supervisor => {
-                        (state.csr.mstatus() & crate::csr::mstatus::SIE) != 0
-                    }
-                    crate::core::PrivilegeMode::User => true,
-                }
-            } else {
-                state.privilege != crate::core::PrivilegeMode::Machine
-                    || (state.csr.mstatus() & crate::csr::mstatus::MIE) != 0
-            };
-            if stip_enabled {
-                let stimecmp = state.csr.stimecmp();
-                if mtime >= stimecmp {
-                    return Ok(FastBatchOutcome::ZERO);
-                }
+            let stimecmp = state.csr.stimecmp();
+            if mtime < stimecmp {
                 limit = limit.min(stimecmp - mtime);
             }
         }
@@ -1191,6 +1177,32 @@ impl Installed {
             .is_ok_and(|mtime| mtime >= deadline)
     }
 
+    /// Returns true if a WFI-waiting hart can now wake (either `mip & mie` is
+    /// already non-zero after sampling current platform lines, or a locally
+    /// enabled future timer compare is armed).
+    fn wfi_wake_pending(&mut self) -> Result<bool, MachineError> {
+        const STIE: u64 = 1 << 5;
+        const MTIE: u64 = 1 << 7;
+        if self.core.haltreq() {
+            return Ok(true);
+        }
+        self.publish_platform_time()?;
+        let csr = &self.core.state().csr;
+        if (csr.mip() & csr.mie()) != 0 {
+            return Ok(true);
+        }
+        let mtime = self.platform.read_mtime()?;
+        if (csr.mie() & MTIE) != 0
+            && matches!(self.platform.read_mtimecmp()?, Some(compare) if compare > mtime)
+        {
+            return Ok(true);
+        }
+        if csr.sstc_enabled() && (csr.mie() & STIE) != 0 && csr.stimecmp() > mtime {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Jump `mtime` to the next wake, or stop. Does not retire an instruction.
     /// Privileged §3.3.3 wakes on `mip & mie` only. The future events this
     /// profile can raise while the hart waits are `mtime` reaching `mtimecmp`
@@ -1393,7 +1405,7 @@ impl Machine {
             ram: installed.platform.ram.clone(),
             gate: self.inner.gate.clone(),
             generation,
-            size: installed.image.memory_size(),
+            size: installed.platform.ram_size(),
             #[cfg(test)]
             before_lock: Arc::new(Mutex::new(None)),
         };

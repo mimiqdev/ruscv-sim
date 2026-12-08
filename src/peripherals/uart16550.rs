@@ -294,6 +294,11 @@ impl Uart16550 {
         (self.lcr & lcr_bits::DLAB) != 0
     }
 
+    /// Returns whether internal loopback (`MCR.LOOP`) is enabled.
+    pub fn loopback_enabled(&self) -> bool {
+        (self.mcr & mcr_bits::LOOP) != 0
+    }
+
     /// 更新线路状态寄存器
     fn update_lsr(&mut self) {
         // 数据就绪位

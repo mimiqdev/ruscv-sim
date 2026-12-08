@@ -347,13 +347,12 @@ struct RunOptions {
     load_addr: Option<u64>,
 }
 
-fn align_up_u64(value: u64, align: u64) -> Option<u64> {
-    let rem = value % align;
-    if rem == 0 {
-        Some(value)
-    } else {
-        value.checked_add(align - rem)
-    }
+/// Computes a 4 KiB-aligned high-RAM placement address for a boot blob of
+/// `len` bytes ending at or below `high_cursor` and staying at or above
+/// `ram_base`.
+fn default_high_blob_addr(ram_base: u64, high_cursor: u64, len: usize) -> Option<u64> {
+    let addr = high_cursor.checked_sub(len as u64)? & !0xFFFu64;
+    (addr >= ram_base).then_some(addr)
 }
 
 fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionResult, String> {
@@ -440,13 +439,8 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
                 .map_err(|e| format!("Failed to read DTB '{}': {e}", dtb_path.display()))?;
             let dtb_addr = match options.dtb_addr {
                 Some(addr) => addr,
-                None => {
-                    let span = align_up_u64(dtb_bytes.len() as u64, 0x1000)
-                        .ok_or_else(|| "DTB size overflow".to_string())?;
-                    high_cursor
-                        .checked_sub(span)
-                        .ok_or_else(|| "DTB does not fit in guest RAM".to_string())?
-                }
+                None => default_high_blob_addr(ram_base, high_cursor, dtb_bytes.len())
+                    .ok_or_else(|| "DTB does not fit in guest RAM".to_string())?,
             };
             high_cursor = high_cursor.min(dtb_addr);
             if options.verbose {
@@ -471,13 +465,8 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
                 .map_err(|e| format!("Failed to read initrd '{}': {e}", initrd_path.display()))?;
             let initrd_addr = match options.initrd_addr {
                 Some(addr) => addr,
-                None => {
-                    let span = align_up_u64(initrd_bytes.len() as u64, 0x1000)
-                        .ok_or_else(|| "initrd size overflow".to_string())?;
-                    high_cursor
-                        .checked_sub(span)
-                        .ok_or_else(|| "initrd does not fit in guest RAM".to_string())?
-                }
+                None => default_high_blob_addr(ram_base, high_cursor, initrd_bytes.len())
+                    .ok_or_else(|| "initrd does not fit in guest RAM".to_string())?,
             };
             if options.verbose {
                 eprintln!(
@@ -513,8 +502,9 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
         }
     }
 
+    const CONSOLE_RX_CHANNEL_CAPACITY: usize = 4096;
     let uart_rx = if options.console {
-        let (tx, rx) = std::sync::mpsc::channel::<u8>();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<u8>(CONSOLE_RX_CHANNEL_CAPACITY);
         std::thread::spawn(move || {
             let mut stdin = std::io::stdin().lock();
             let mut buf = [0u8; 64];
@@ -713,5 +703,33 @@ mod tests {
         assert_eq!(process_exit_code(&result(3, false, None)), 3);
         assert_eq!(process_exit_code(&result(0xff, false, None)), 0xff);
         assert_eq!(process_exit_code(&result(0x1234_5605, false, None)), 5);
+    }
+
+    #[test]
+    fn default_high_blob_addr_always_aligns_down_to_4k_within_ram() {
+        let ram_base = 0x8000_0000u64;
+        // Unaligned RAM size (0x800001): DTB must still land on a 4 KiB boundary.
+        let unaligned_end = ram_base + 0x0080_0001;
+        let dtb = default_high_blob_addr(ram_base, unaligned_end, 0x234).expect("dtb fits");
+        assert_eq!(dtb & 0xFFF, 0, "dtb addr must be 4 KiB aligned: {dtb:#x}");
+        assert!(dtb >= ram_base && dtb + 0x234 <= unaligned_end);
+
+        // Unaligned explicit DTB address propagates as high_cursor to initrd:
+        // default initrd address must still be 4 KiB aligned and not overlap DTB.
+        let explicit_unaligned_dtb = ram_base + 0x007F_F123;
+        let initrd =
+            default_high_blob_addr(ram_base, explicit_unaligned_dtb, 0x5678).expect("initrd fits");
+        assert_eq!(
+            initrd & 0xFFF,
+            0,
+            "initrd addr must be 4 KiB aligned: {initrd:#x}"
+        );
+        assert!(initrd >= ram_base && initrd + 0x5678 <= explicit_unaligned_dtb);
+
+        // Rejects blobs that would align down below ram_base.
+        assert_eq!(
+            default_high_blob_addr(ram_base, ram_base + 0x100, 0x200),
+            None
+        );
     }
 }

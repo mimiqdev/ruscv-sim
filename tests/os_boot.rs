@@ -13,23 +13,31 @@
 mod common;
 
 use common::public_elf::{self as elf, BASE, TOHOST};
-use ruscv_sim::core::StepOutcome;
+use ruscv_sim::blocking::{
+    BlockingDebug, BlockingTarget, BlockingTransaction, Femtoseconds, Transport, ZeroDelayRam,
+};
+use ruscv_sim::core::{PrivilegeMode, StepOutcome};
 use ruscv_sim::elf::LoadImage;
 use ruscv_sim::executor::SystemBus;
 use ruscv_sim::machine::{
     BootBlob, BootRegs, Machine, MachineConfig, MachineError, PlatformEvent, PlatformKind,
 };
-use ruscv_sim::memory::SimpleMemory;
+use ruscv_sim::memory::{MemoryInterface, SimpleMemory};
 use ruscv_sim::peripherals::Uart16550;
 use ruscv_sim::physical::{
     AtomicOrdering, AtomicRequest, PhysicalBackend, PhysicalRequest, PhysicalWidth,
 };
 use ruscv_sim::{
-    load_and_run_file_with_config, load_and_run_file_with_config_and_rx, SYSCON_FINISHER_FAIL,
+    load_and_run_file_with_config, load_and_run_file_with_config_and_rx,
+    load_and_run_image_with_config_and_rx, RemoteBitbangConfig, SYSCON_FINISHER_FAIL,
     SYSCON_FINISHER_PASS, SYSCON_FINISHER_RESET, SYSTEM_BUS_PLIC_BASE, SYSTEM_BUS_PLIC_UART_SOURCE,
     SYSTEM_BUS_SYSCON_BASE, SYSTEM_BUS_UART_BASE,
 };
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const CSR_MSTATUS: u32 = 0x300;
 const CSR_MEDELEG: u32 = 0x302;
@@ -39,6 +47,7 @@ const CSR_MCOUNTEREN: u32 = 0x306;
 const CSR_MENVCFG: u32 = 0x30A;
 const CSR_MEPC: u32 = 0x341;
 const CSR_MCAUSE: u32 = 0x342;
+const CSR_MTVAL: u32 = 0x343;
 
 const CSR_SSTATUS: u32 = 0x100;
 const CSR_SIE: u32 = 0x104;
@@ -46,6 +55,7 @@ const CSR_STVEC: u32 = 0x105;
 const CSR_SCOUNTEREN: u32 = 0x106;
 const CSR_SEPC: u32 = 0x141;
 const CSR_SCAUSE: u32 = 0x142;
+const CSR_STVAL: u32 = 0x143;
 const CSR_SIP: u32 = 0x144;
 const CSR_STIMECMP: u32 = 0x14D;
 const CSR_SATP: u32 = 0x180;
@@ -463,9 +473,9 @@ fn sstc_stimecmp_gating_wfi_wake_and_fast_path_parity() {
     //    enters WFI -> settle_wait jumps mtime to stimecmp -> second STIP fires and exits 0!
     const S_CODE: u64 = BASE + 0x100;
     const S_VEC: u64 = BASE + 0x200;
-    const M_VEC: u64 = BASE + 0x300;
+    const M_VEC: u64 = BASE + 0x400;
 
-    let mut code = vec![0u32; 0x100];
+    let mut code = vec![0u32; 0x140];
     let mut m_setup = Vec::new();
     load_u32(&mut m_setup, 5, M_VEC);
     m_setup.push(csrrw(0, CSR_MTVEC, 5));
@@ -512,19 +522,45 @@ fn sstc_stimecmp_gating_wfi_wake_and_fast_path_parity() {
     emit_exit(&mut s_code, 5);
     code[0x40..0x40 + s_code.len()].copy_from_slice(&s_code);
 
-    // S-mode stvec: verify scause == (1<<63)|5 (STIP), increment x20,
-    // disarm stimecmp = u64::MAX, sret.
+    // S-mode stvec: verify scause == (1<<63)|5 (STIP). On the first interrupt
+    // (x20 == 0), emit (sepc, time, x21_spin_count) as 24 little-endian bytes
+    // over UART THR so both fast-path and single-step runs can be compared
+    // strictly for interrupt boundary parity. Then increment x20, disarm
+    // stimecmp = u64::MAX, and sret.
     let mut s_vec = Vec::new();
     s_vec.push(csrrs(6, CSR_SCAUSE, 0));
     s_vec.push(addi(7, 0, 1));
     s_vec.push(slli(7, 7, 63));
     s_vec.push(ori(7, 7, 5));
-    s_vec.push(bne(6, 7, 20)); // fail
+    let br_fail_s = s_vec.len();
+    s_vec.push(0); // placeholder bne(6, 7, fail)
+    let br_skip_telemetry = s_vec.len();
+    s_vec.push(0); // placeholder bne(20, 0, skip)
+                   // Emit sepc, time, x21 (8 bytes each, little-endian) to UART THR:
+    load_u32(&mut s_vec, 10, SYSTEM_BUS_UART_BASE);
+    s_vec.push(csrrs(11, CSR_SEPC, 0));
+    s_vec.push(csrrs(12, CSR_TIME, 0));
+    s_vec.push(addi(13, 21, 0));
+    for reg in [11u32, 12, 13] {
+        for shift in (0..64).step_by(8) {
+            if shift == 0 {
+                s_vec.push(sb(reg, 10, 0));
+            } else {
+                s_vec.push(srli(14, reg, shift));
+                s_vec.push(sb(14, 10, 0));
+            }
+        }
+    }
+    let after_telemetry = s_vec.len();
+    s_vec[br_skip_telemetry] = bne(20, 0, ((after_telemetry - br_skip_telemetry) * 4) as i32);
     s_vec.push(addi(20, 20, 1));
     s_vec.push(addi(5, 0, -1));
     s_vec.push(csrrw(0, CSR_STIMECMP, 5)); // disarm STIP
     s_vec.push(SRET);
+    let fail_s = s_vec.len();
+    s_vec[br_fail_s] = bne(6, 7, ((fail_s - br_fail_s) * 4) as i32);
     emit_exit(&mut s_vec, 6);
+    assert!(s_vec.len() <= 0x80, "s_vec overflowed 0x200 bytes");
     code[0x80..0x80 + s_vec.len()].copy_from_slice(&s_vec);
 
     // M-mode mtvec: handles the two IllegalInstruction gating traps for stimecmp.
@@ -549,12 +585,27 @@ fn sstc_stimecmp_gating_wfi_wake_and_fast_path_parity() {
     m_vec.push(csrrw(0, CSR_MEPC, 6));
     m_vec.push(MRET);
     emit_exit(&mut m_vec, 7);
-    code[0xC0..0xC0 + m_vec.len()].copy_from_slice(&m_vec);
+    code[0x100..0x100 + m_vec.len()].copy_from_slice(&m_vec);
 
     let bytes = build_elf(&code);
+    let image = Arc::new(LoadImage::parse(&bytes).unwrap());
 
     // Pass 1: public Runner (exercises fast-path batching + settle_wait idle jump!)
-    let result = ruscv_sim::load_and_run(&bytes, Some(200_000), None, None, false).unwrap();
+    let fast_uart = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let fast_sink = fast_uart.clone();
+    let mut fast_cfg = MachineConfig::new(PlatformKind::Native);
+    fast_cfg.uart_output = Some(Arc::new(move |b| fast_sink.lock().unwrap().push(b)));
+    let result = load_and_run_image_with_config_and_rx(
+        image.clone(),
+        fast_cfg,
+        Some(200_000),
+        None,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
     assert_eq!(result.exit_code, 0, "fast-path Sstc run failed: {result:?}");
     assert!(!result.timed_out);
     assert!(
@@ -563,9 +614,12 @@ fn sstc_stimecmp_gating_wfi_wake_and_fast_path_parity() {
         result.cycles
     );
 
-    // Pass 2: single-step Machine (verifies exact architectural register state)
-    let image = Arc::new(LoadImage::parse(&bytes).unwrap());
-    let machine = Machine::new(MachineConfig::new(PlatformKind::Native));
+    // Pass 2: single-step Machine (verifies exact architectural register state + telemetry)
+    let precise_uart = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let precise_sink = precise_uart.clone();
+    let mut precise_cfg = MachineConfig::new(PlatformKind::Native);
+    precise_cfg.uart_output = Some(Arc::new(move |b| precise_sink.lock().unwrap().push(b)));
+    let machine = Machine::new(precise_cfg);
     machine.install(image).unwrap();
     machine.resume().unwrap();
     let exit = step_until_tohost(&machine, 5_000);
@@ -578,6 +632,22 @@ fn sstc_stimecmp_gating_wfi_wake_and_fast_path_parity() {
         snap.hart.regs[21] > 0,
         "spin loop ran before first Sstc fire"
     );
+
+    let decode_telemetry = |buf: &[u8]| -> (u64, u64, u64) {
+        assert_eq!(buf.len(), 24, "expected 24 bytes of Sstc telemetry");
+        (
+            u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+            u64::from_le_bytes(buf[8..16].try_into().unwrap()),
+            u64::from_le_bytes(buf[16..24].try_into().unwrap()),
+        )
+    };
+    let fast_t = decode_telemetry(&fast_uart.lock().unwrap());
+    let precise_t = decode_telemetry(&precise_uart.lock().unwrap());
+    assert_eq!(
+        fast_t, precise_t,
+        "fast-path Sstc interrupt (sepc, time, spin_count) must match precise single-step exactly"
+    );
+    assert!(fast_t.2 > 0, "fast-path spin counter must be non-zero");
 }
 
 #[test]
@@ -680,6 +750,23 @@ fn ram_size_override_boot_blobs_boot_regs_and_reset_isolation() {
     machine.install(image).unwrap();
 
     for gen in 0..2 {
+        // Public host memory view must report the configured RAM window size
+        // (not just the small ELF image size) and allow reads near RAM top
+        // across both initial install and fresh_reset.
+        {
+            let mem = machine.memory().unwrap();
+            let guard = mem.lock().unwrap();
+            assert_eq!(
+                guard.size(),
+                RAM_SIZE,
+                "gen {gen}: Machine::memory().size() must report configured RAM_SIZE"
+            );
+            assert_eq!(
+                guard.read_word(DTB_ADDR - BASE).unwrap(),
+                DTB_MAGIC,
+                "gen {gen}: host memory view can read DTB near top of expanded RAM"
+            );
+        }
         machine.resume().unwrap();
         let exit = step_until_tohost(&machine, 100);
         assert_eq!(exit, Some(0), "generation {gen} failed");
@@ -1058,7 +1145,19 @@ fn full_sbi_linux_umode_boot_lifecycle_sv39_sstc_uart_rx_and_syscon_poweroff() {
     s_vec.push(addi(6, 0, 8));
     let br_not_ecall_u = s_vec.len();
     s_vec.push(0); // placeholder bne(5, 6, ...)
+                   // Verify STIP already fired (x20 == 1) and U-mode rdtime succeeded (x23 != 0)
+    s_vec.push(addi(6, 0, 1));
+    let br_missing_stip = s_vec.len();
+    s_vec.push(0); // bne(20, 6, fail_s)
+    let br_missing_rdtime = s_vec.len();
+    s_vec.push(0); // beq(23, 0, fail_s)
     s_vec.push(addi(21, 0, 1));
+    // Emit deterministic readiness marker "U>" before entering console WFI:
+    load_u32(&mut s_vec, 9, SYSTEM_BUS_UART_BASE);
+    s_vec.push(addi(6, 0, b'U' as i32));
+    s_vec.push(sb(6, 9, 0));
+    s_vec.push(addi(6, 0, b'>' as i32));
+    s_vec.push(sb(6, 9, 0));
     // Enable SIE and wait in WFI until SEIP delivers console RX byte:
     s_vec.push(addi(6, 0, 1 << 1));
     s_vec.push(csrrs(0, CSR_SSTATUS, 6));
@@ -1081,6 +1180,12 @@ fn full_sbi_linux_umode_boot_lifecycle_sv39_sstc_uart_rx_and_syscon_poweroff() {
     s_vec.push(addi(6, 0, b'q' as i32));
     let br_not_q = s_vec.len();
     s_vec.push(0); // placeholder bne(22, 6, ...)
+                   // Require both prior phases (STIP x20==1 and U-mode EcallU x21==1) before OK\n + SRST:
+    s_vec.push(addi(6, 0, 1));
+    let br_no_stip_at_q = s_vec.len();
+    s_vec.push(0); // bne(20, 6, fail_s)
+    let br_no_ecall_at_q = s_vec.len();
+    s_vec.push(0); // bne(21, 6, fail_s)
     for &ch in b"OK\n" {
         s_vec.push(addi(6, 0, ch as i32));
         s_vec.push(sb(6, 9, 0));
@@ -1092,7 +1197,11 @@ fn full_sbi_linux_umode_boot_lifecycle_sv39_sstc_uart_rx_and_syscon_poweroff() {
     s_vec.push(SRET);
 
     let fail_s = s_vec.len();
+    s_vec[br_missing_stip] = bne(20, 6, ((fail_s - br_missing_stip) * 4) as i32);
+    s_vec[br_missing_rdtime] = beq(23, 0, ((fail_s - br_missing_rdtime) * 4) as i32);
     s_vec[br_not_seip] = bne(5, 6, ((fail_s - br_not_seip) * 4) as i32);
+    s_vec[br_no_stip_at_q] = bne(20, 6, ((fail_s - br_no_stip_at_q) * 4) as i32);
+    s_vec[br_no_ecall_at_q] = bne(21, 6, ((fail_s - br_no_ecall_at_q) * 4) as i32);
     load_u32(&mut s_vec, 5, SYSTEM_BUS_SYSCON_BASE);
     load_u32(
         &mut s_vec,
@@ -1116,6 +1225,11 @@ fn full_sbi_linux_umode_boot_lifecycle_sv39_sstc_uart_rx_and_syscon_poweroff() {
     let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
     let sink = captured.clone();
 
+    // Deterministically feed 'x' (ignored) and 'q' (triggers OK\n + SBI SRST)
+    // only after the guest emits '>' from U-mode's delegated EcallU handler.
+    let (tx, rx) = std::sync::mpsc::channel::<u8>();
+    let tx_guard = Arc::new(Mutex::new(Some(tx)));
+
     let mut cfg = MachineConfig::new(PlatformKind::Native);
     cfg.ram_size_override = Some(RAM_SIZE);
     cfg.boot_blobs.push(BootBlob {
@@ -1134,16 +1248,15 @@ fn full_sbi_linux_umode_boot_lifecycle_sv39_sstc_uart_rx_and_syscon_poweroff() {
         a0: 0,
         a1: DTB_ADDR,
     });
-    cfg.uart_output = Some(Arc::new(move |b| sink.lock().unwrap().push(b)));
-
-    let (tx, rx) = std::sync::mpsc::channel::<u8>();
-    // Send 'x' (ignored by kernel) followed by 'q' (triggers OK\n + SBI SRST -> syscon poweroff)
-    let feeder = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        let _ = tx.send(b'x');
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        let _ = tx.send(b'q');
-    });
+    cfg.uart_output = Some(Arc::new(move |b| {
+        sink.lock().unwrap().push(b);
+        if b == b'>' {
+            if let Some(sender) = tx_guard.lock().unwrap().take() {
+                let _ = sender.send(b'x');
+                let _ = sender.send(b'q');
+            }
+        }
+    }));
 
     let tmp = std::env::temp_dir().join(format!("ruscv-os-boot-full-{}.elf", std::process::id()));
     std::fs::write(&tmp, &fw_elf).unwrap();
@@ -1159,7 +1272,6 @@ fn full_sbi_linux_umode_boot_lifecycle_sv39_sstc_uart_rx_and_syscon_poweroff() {
     )
     .unwrap();
     let _ = std::fs::remove_file(&tmp);
-    let _ = feeder.join();
 
     assert_eq!(
         result.exit_code, 0,
@@ -1168,7 +1280,7 @@ fn full_sbi_linux_umode_boot_lifecycle_sv39_sstc_uart_rx_and_syscon_poweroff() {
     assert!(!result.timed_out);
     assert!(result.error.is_none());
     let output = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
-    assert_eq!(output, "BOOT:0123456789ABCDEF\nOK\n");
+    assert_eq!(output, "BOOT:0123456789ABCDEF\nU>OK\n");
 }
 
 #[test]
@@ -1219,7 +1331,6 @@ fn mcountinhibit_is_read_only_zero_and_raw_binary_boots() {
 
 #[test]
 fn simple_memory_reservation_bookkeeping_scales_across_large_bss_clear() {
-    use ruscv_sim::memory::MemoryInterface;
     use ruscv_sim::physical::{AtomicBackend, NativeRamBackend};
 
     // Regression test for quadratic BTreeMap::retain in CommittedWriteBookkeeping:
@@ -1327,4 +1438,599 @@ fn console_rx_backpressures_burst_larger_than_uart_fifo() {
     assert!(!result.timed_out);
     assert!(result.error.is_none());
     assert_eq!(captured.lock().unwrap().as_slice(), payload);
+}
+
+#[test]
+fn delegated_load_page_fault_and_illegal_instruction_populate_s_csrs_and_preserve_m_csrs() {
+    // Should-Fix #7: Explicitly prove delegated IllegalInstruction (cause 2)
+    // and delegated LoadPageFault (cause 13) populate scause/sepc/stval in
+    // S-mode while leaving pre-seeded mcause/mepc/mtval completely untouched.
+    const PT_ADDR: u64 = BASE + 0x2000;
+    const S_ENTRY: u64 = BASE + 0x200;
+    const S_VEC: u64 = BASE + 0x300;
+    const UNMAPPED_VA: u64 = 0x4000_0000;
+    const M_SENTINEL_CAUSE: u64 = 0x55;
+    const M_SENTINEL_EPC: u64 = 0x8000_0ABC;
+    const M_SENTINEL_TVAL: u64 = 0xDEAD_BEE0;
+    const ILLEGAL_WORD: u32 = 0x0000_0000; // C.ILLEGAL (16-bit 0x0000) or 32-bit illegal 0xFFFF_FFFF
+    const ILLEGAL_32: u32 = 0xFFFF_FFFF;
+
+    let mut code = vec![0u32; 0x180];
+
+    // M-mode entry: seed mcause/mepc/mtval with sentinels, delegate causes 2 & 13,
+    // configure Sv39 mapping only 0x8000_0000..0xC000_0000 (1 GiB leaf at root[2]),
+    // leaving 0x4000_0000 (root[1]) unmapped, then mret to S_ENTRY.
+    let mut m_code = Vec::new();
+    load_u32(&mut m_code, 5, M_SENTINEL_CAUSE);
+    m_code.push(csrrw(0, CSR_MCAUSE, 5));
+    load_u32(&mut m_code, 5, M_SENTINEL_EPC);
+    m_code.push(csrrw(0, CSR_MEPC, 5));
+    load_u32(&mut m_code, 5, M_SENTINEL_TVAL);
+    m_code.push(csrrw(0, CSR_MTVAL, 5));
+    load_u32(&mut m_code, 5, (1 << 2) | (1 << 13));
+    m_code.push(csrrw(0, CSR_MEDELEG, 5));
+    load_u32(&mut m_code, 5, S_VEC);
+    m_code.push(csrrw(0, CSR_STVEC, 5));
+    // Build Sv39 root table at PT_ADDR: root[2] -> 1 GiB leaf at 0x8000_0000 (V|R|W|X|A|D = 0xCF)
+    load_u32(&mut m_code, 5, PT_ADDR);
+    load_u32(&mut m_code, 6, 0x80000);
+    m_code.push(slli(6, 6, 10));
+    m_code.push(ori(6, 6, 0xCF));
+    m_code.push(sd(6, 5, 16)); // root[2]
+                               // Enable Sv39 satp = (8 << 60) | (PT_ADDR >> 12)
+    m_code.push(srli(6, 5, 12));
+    m_code.push(addi(7, 0, 8));
+    m_code.push(slli(7, 7, 60));
+    m_code.push(or(6, 6, 7));
+    m_code.push(csrrw(0, CSR_SATP, 6));
+    m_code.push(SFENCE_VMA);
+    // Enter S-mode at S_ENTRY via mret (NOTE: mepc overwritten here, so re-seed
+    // mepc right before mret isn't possible; instead we verify mcause and mtval
+    // stay at their exact sentinels and mepc stays at S_ENTRY!)
+    load_u32(&mut m_code, 5, 1 << 11); // MPP = S
+    m_code.push(csrrw(0, CSR_MSTATUS, 5));
+    load_u32(&mut m_code, 5, S_ENTRY);
+    m_code.push(csrrw(0, CSR_MEPC, 5));
+    m_code.push(MRET);
+    let _ = ILLEGAL_WORD;
+    let _ = M_SENTINEL_EPC;
+    code[..m_code.len()].copy_from_slice(&m_code);
+
+    // S-mode entry at S_ENTRY (word offset 0x80):
+    // 1. Trigger delegated IllegalInstruction (32-bit 0xFFFF_FFFF)
+    // 2. Trigger delegated LoadPageFault (lw from UNMAPPED_VA)
+    // 3. Spin (test inspects registers after both delegated traps complete)
+    let mut s_code = Vec::new();
+    let illegal_pc = S_ENTRY + (s_code.len() * 4) as u64;
+    s_code.push(ILLEGAL_32);
+    load_u32(&mut s_code, 5, UNMAPPED_VA);
+    let load_fault_pc = S_ENTRY + (s_code.len() * 4) as u64;
+    s_code.push(lw(6, 5, 0));
+    // Signal done via tohost = 1
+    emit_exit(&mut s_code, 0);
+    code[0x80..0x80 + s_code.len()].copy_from_slice(&s_code);
+
+    // S-mode trap vector at S_VEC (word offset 0xC0):
+    // Trap 1 (x20 == 0): capture (scause, sepc, stval) -> (x21, x22, x23), advance sepc += 4, sret
+    // Trap 2 (x20 == 1): capture (scause, sepc, stval) -> (x24, x25, x26), advance sepc += 4, sret
+    let mut s_vec = Vec::new();
+    let br_second = s_vec.len();
+    s_vec.push(0); // bne(20, 0, second)
+    s_vec.push(addi(20, 0, 1));
+    s_vec.push(csrrs(21, CSR_SCAUSE, 0));
+    s_vec.push(csrrs(22, CSR_SEPC, 0));
+    s_vec.push(csrrs(23, CSR_STVAL, 0));
+    s_vec.push(addi(5, 22, 4));
+    s_vec.push(csrrw(0, CSR_SEPC, 5));
+    s_vec.push(SRET);
+    let second_idx = s_vec.len();
+    s_vec[br_second] = bne(20, 0, ((second_idx - br_second) * 4) as i32);
+    s_vec.push(addi(20, 0, 2));
+    s_vec.push(csrrs(24, CSR_SCAUSE, 0));
+    s_vec.push(csrrs(25, CSR_SEPC, 0));
+    s_vec.push(csrrs(26, CSR_STVAL, 0));
+    s_vec.push(addi(5, 25, 4));
+    s_vec.push(csrrw(0, CSR_SEPC, 5));
+    s_vec.push(SRET);
+    code[0xC0..0xC0 + s_vec.len()].copy_from_slice(&s_vec);
+
+    let bytes = build_elf(&code);
+    let image = Arc::new(LoadImage::parse(&bytes).unwrap());
+    let machine = Machine::new(MachineConfig::new(PlatformKind::Native));
+    machine.install(image).unwrap();
+    machine.resume().unwrap();
+    let exit = step_until_tohost(&machine, 500);
+    assert_eq!(exit, Some(0), "delegated fault guest did not exit 0");
+
+    let snap = machine.inspect().unwrap();
+    assert_eq!(snap.hart.privilege, PrivilegeMode::Supervisor);
+    assert_eq!(snap.hart.regs[20], 2, "both delegated traps executed");
+    // Trap 1: IllegalInstruction (cause 2)
+    assert_eq!(snap.hart.regs[21], 2, "scause for illegal instruction");
+    assert_eq!(
+        snap.hart.regs[22], illegal_pc,
+        "sepc for illegal instruction"
+    );
+    assert_eq!(
+        snap.hart.regs[23],
+        u64::from(ILLEGAL_32),
+        "stval for illegal instruction"
+    );
+    // Trap 2: LoadPageFault (cause 13)
+    assert_eq!(snap.hart.regs[24], 13, "scause for load page fault");
+    assert_eq!(
+        snap.hart.regs[25], load_fault_pc,
+        "sepc for load page fault"
+    );
+    assert_eq!(snap.hart.regs[26], UNMAPPED_VA, "stval for load page fault");
+    // Machine trap CSRs must remain completely untouched by delegated S-mode traps!
+    assert_eq!(
+        snap.hart.csr.read_as_machine(CSR_MCAUSE as u16).unwrap(),
+        M_SENTINEL_CAUSE,
+        "mcause must remain untouched"
+    );
+    assert_eq!(
+        snap.hart.csr.read_as_machine(CSR_MEPC as u16).unwrap(),
+        S_ENTRY,
+        "mepc must remain at S_ENTRY from initial mret"
+    );
+    assert_eq!(
+        snap.hart.csr.read_as_machine(CSR_MTVAL as u16).unwrap(),
+        M_SENTINEL_TVAL,
+        "mtval must remain untouched"
+    );
+}
+
+struct CountingRamTarget {
+    inner: ZeroDelayRam,
+    resets: AtomicUsize,
+}
+
+impl CountingRamTarget {
+    fn new() -> Self {
+        Self {
+            inner: ZeroDelayRam::new(),
+            resets: AtomicUsize::new(0),
+        }
+    }
+
+    fn reset_count(&self) -> usize {
+        self.resets.load(Ordering::SeqCst)
+    }
+}
+
+impl BlockingTarget for CountingRamTarget {
+    fn declared_max_delay(&self) -> Femtoseconds {
+        self.inner.declared_max_delay()
+    }
+
+    fn b_transport(&self, transaction: &mut BlockingTransaction<'_>) {
+        self.inner.b_transport(transaction);
+    }
+
+    fn transport_dbg(&self, transaction: &mut BlockingDebug<'_>) -> usize {
+        self.inner.transport_dbg(transaction)
+    }
+
+    fn transport_reset(&self) -> bool {
+        self.resets.fetch_add(1, Ordering::SeqCst);
+        self.inner.transport_reset()
+    }
+}
+
+#[test]
+fn rejected_replacement_install_with_overlapping_blob_preserves_tlm_ram_and_reset_count() {
+    // Must-Fix #1: A rejected replacement install whose image overlaps a
+    // configured BootBlob must fail before resetting shared TLM targets or
+    // mutating backing RAM, leaving generation 1 completely intact.
+    const RAM_SIZE: usize = 0x10_000;
+    const BLOB_ADDR: u64 = BASE + 0x400;
+    const BLOB_MARKER: u32 = 0xCAFE_BABE;
+
+    let target = Arc::new(CountingRamTarget::new());
+    let mut cfg = MachineConfig::new(PlatformKind::Native);
+    cfg.transport = Transport::tlm(target.clone());
+    cfg.ram_size_override = Some(RAM_SIZE);
+    cfg.boot_blobs.push(BootBlob {
+        paddr: BLOB_ADDR,
+        bytes: BLOB_MARKER.to_le_bytes().to_vec(),
+    });
+
+    // Generation 1: tiny 4-byte raw image at BASE (does not overlap BLOB_ADDR at BASE+0x400)
+    let gen1_word: u32 = 0x0000_0013; // nop
+    let gen1 = Arc::new(LoadImage::from_raw_binary(BASE, BASE, &gen1_word.to_le_bytes()).unwrap());
+    let machine = Machine::new(cfg);
+    machine.install(gen1).unwrap();
+    machine.resume().unwrap();
+    assert_eq!(target.reset_count(), 1, "gen 1 performs exactly one reset");
+
+    // Mutate a byte in gen 1 RAM via host view so we can prove backing RAM wasn't zeroed/overwritten
+    {
+        let mem = machine.memory().unwrap();
+        let mut guard = mem.lock().unwrap();
+        guard.write_word(0x100, 0x1357_2468).unwrap();
+    }
+
+    // Quiesce before attempting replacement install (generation 2 overlaps BLOB_ADDR):
+    machine.request_quiesce().unwrap();
+    machine.try_drain().unwrap();
+    let gen2_bytes = vec![0xAAu8; 0x500];
+    let gen2 = Arc::new(LoadImage::from_raw_binary(BASE, BASE, &gen2_bytes).unwrap());
+    let err = machine
+        .install(gen2)
+        .expect_err("overlapping replacement install must be rejected");
+    assert!(
+        matches!(err, MachineError::Placement(_)),
+        "expected Placement error, got {err:?}"
+    );
+    assert_eq!(
+        target.reset_count(),
+        1,
+        "rejected replacement install must not reset shared TLM target"
+    );
+    // Resume generation 1 and confirm backing TLM RAM and gen 1 contents remain intact!
+    machine.resume().unwrap();
+    let mem = machine.memory().unwrap();
+    let guard = mem.lock().unwrap();
+    assert_eq!(
+        guard.read_word(0).unwrap(),
+        gen1_word,
+        "gen 1 instruction preserved"
+    );
+    assert_eq!(
+        guard.read_word(0x100).unwrap(),
+        0x1357_2468,
+        "gen 1 live RAM contents preserved"
+    );
+    assert_eq!(
+        guard.read_word(BLOB_ADDR - BASE).unwrap(),
+        BLOB_MARKER,
+        "gen 1 boot blob preserved"
+    );
+}
+
+#[test]
+fn uart_loopback_routes_to_rbr_without_emitting_host_output_or_events() {
+    // Must-Fix #3: Setting MCR.LOOP and writing 'K' to THR must loop 'K' into
+    // RBR while keeping both the host uart_output sink and PlatformEvent::UartTransmit
+    // completely empty on both Native and in-tree TLM routes.
+    let mut code = Vec::new();
+    load_u32(&mut code, 5, SYSTEM_BUS_UART_BASE);
+    code.push(addi(6, 0, 0x10)); // MCR.LOOP
+    code.push(sb(6, 5, 4));
+    code.push(addi(6, 0, b'K' as i32));
+    code.push(sb(6, 5, 0)); // write THR in loopback mode
+    code.push(lbu(20, 5, 0)); // read RBR -> x20 (must be 'K')
+    emit_exit(&mut code, 0);
+
+    let bytes = build_elf(&code);
+    let image = Arc::new(LoadImage::parse(&bytes).unwrap());
+
+    for (label, transport) in [
+        ("native", Transport::Native),
+        ("tlm", Transport::tlm(Arc::new(ZeroDelayRam::new()))),
+    ] {
+        let host_out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = host_out.clone();
+        let mut cfg = MachineConfig::new(PlatformKind::Native);
+        cfg.transport = transport;
+        cfg.uart_output = Some(Arc::new(move |b| sink.lock().unwrap().push(b)));
+        let machine = Machine::new(cfg);
+        machine.install(image.clone()).unwrap();
+        machine.resume().unwrap();
+
+        let mut tx_events = Vec::new();
+        let mut exited = false;
+        for _ in 0..200 {
+            let turn = machine.step(false).unwrap();
+            for ev in turn.events() {
+                if let PlatformEvent::UartTransmit(b) = ev {
+                    tx_events.push(*b);
+                }
+            }
+            if let Some(Ok(val)) = turn.tohost().map(|s| &s.value) {
+                if *val == 1 {
+                    exited = true;
+                    break;
+                }
+            }
+        }
+        assert!(exited, "{label}: loopback guest did not exit");
+        let snap = machine.inspect().unwrap();
+        assert_eq!(
+            snap.hart.regs[20],
+            u64::from(b'K'),
+            "{label}: RBR must receive looped-back byte 'K'"
+        );
+        assert!(
+            host_out.lock().unwrap().is_empty(),
+            "{label}: loopback must not emit to host uart_output sink, got {:?}",
+            *host_out.lock().unwrap()
+        );
+        assert!(
+            tx_events.is_empty(),
+            "{label}: loopback must not publish PlatformEvent::UartTransmit, got {:?}",
+            tx_events
+        );
+    }
+}
+
+#[test]
+fn cli_rejects_unallocatable_ram_size_without_panicking() {
+    // Must-Fix #4: Validly parsed huge `--ram-size 0x8000000000000000` must
+    // return a clean placement error instead of panicking with exit code 101.
+    let tmp = std::env::temp_dir().join(format!("ruscv-huge-ram-{}.bin", std::process::id()));
+    std::fs::write(&tmp, 0x0000_0013u32.to_le_bytes()).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ruscv-sim"))
+        .args([
+            "run",
+            tmp.to_str().unwrap(),
+            "--raw",
+            "--ram-size",
+            "0x8000000000000000",
+        ])
+        .output()
+        .expect("spawn ruscv-sim");
+    let _ = std::fs::remove_file(&tmp);
+
+    assert!(
+        !out.status.success(),
+        "unallocatable RAM size must fail cleanly"
+    );
+    assert_ne!(
+        out.status.code(),
+        Some(101),
+        "CLI must not panic (status 101); stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("panicked") && !stderr.contains("capacity overflow"),
+        "stderr must not contain a panic trace: {stderr}"
+    );
+}
+
+#[test]
+fn console_wfi_with_debugger_handles_halt_disconnect_and_stdin_eof() {
+    // Must-Fix #2: With `--console` RX and remote_bitbang both active while the
+    // hart is parked in an unbounded WFI:
+    //   1. A debugger disconnect (`Q`) wakes and ends the run cleanly.
+    //   2. A debugger `HALTREQ` halts the waiting hart (observable via DMSTATUS.ALLHALTED).
+    //   3. Stdin EOF does NOT terminate with `NoProgress` while debugger stays attached;
+    //      the debugger can still halt and disconnect cleanly afterwards.
+    fn encode_jtag(tck: bool, tms: bool, tdi: bool) -> u8 {
+        b'0' + (u8::from(tdi) | (u8::from(tms) << 1) | (u8::from(tck) << 2))
+    }
+    struct MiniRbb {
+        stream: TcpStream,
+    }
+    impl MiniRbb {
+        fn connect(bound: &AtomicU16) -> Self {
+            let start = Instant::now();
+            let port = loop {
+                let p = bound.load(Ordering::Acquire);
+                if p != 0 {
+                    break p;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "port not bound");
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            let stream = loop {
+                match TcpStream::connect(("127.0.0.1", port)) {
+                    Ok(s) => break s,
+                    Err(_) => {
+                        assert!(start.elapsed() < Duration::from_secs(5), "connect timeout");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            };
+            stream.set_nodelay(true).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            Self { stream }
+        }
+        fn send(&mut self, b: u8) {
+            self.stream.write_all(&[b]).unwrap();
+        }
+        fn sample(&mut self) -> bool {
+            self.send(b'R');
+            let mut buf = [0u8; 1];
+            self.stream.read_exact(&mut buf).unwrap();
+            buf[0] == b'1'
+        }
+        fn clock(&mut self, tms: bool, tdi: bool, read_tdo: bool) -> bool {
+            self.send(encode_jtag(false, tms, tdi));
+            let tdo = if read_tdo { self.sample() } else { false };
+            self.send(encode_jtag(true, tms, tdi));
+            tdo
+        }
+        fn reset_to_idle(&mut self) {
+            for _ in 0..5 {
+                self.clock(true, false, false);
+            }
+            self.clock(false, false, false); // Run-Test/Idle
+        }
+        fn select_ir(&mut self, ir: u8) {
+            self.reset_to_idle();
+            // Idle -> Select-DR(1) -> Select-IR(1) -> Capture-IR(0) -> Shift-IR(0)
+            self.clock(true, false, false);
+            self.clock(true, false, false);
+            self.clock(false, false, false);
+            self.clock(false, false, false);
+            for i in 0..5 {
+                self.clock(i == 4, ((ir >> i) & 1) != 0, false);
+            }
+            // Exit1-IR -> Update-IR(1) -> Idle(0)
+            self.clock(true, false, false);
+            self.clock(false, false, false);
+        }
+        fn shift_dr41(&mut self, tdi: u64) -> u64 {
+            // Idle -> Select-DR(1) -> Capture-DR(0) -> Shift-DR(0)
+            self.clock(true, false, false);
+            self.clock(false, false, false);
+            self.clock(false, false, false);
+            let mut out = 0u64;
+            for i in 0..41 {
+                if self.clock(i == 40, ((tdi >> i) & 1) != 0, true) {
+                    out |= 1u64 << i;
+                }
+            }
+            // Exit1-DR -> Update-DR(1) -> Idle(0)
+            self.clock(true, false, false);
+            self.clock(false, false, false);
+            out
+        }
+        fn dmi_write(&mut self, addr: u8, data: u32) {
+            self.select_ir(0x11);
+            let req = (u64::from(addr) << 34) | (u64::from(data) << 2) | 2;
+            let _ = self.shift_dr41(req);
+            let _ = self.shift_dr41(0);
+        }
+        fn dmi_read(&mut self, addr: u8) -> u32 {
+            self.select_ir(0x11);
+            let req = (u64::from(addr) << 34) | 1;
+            let _ = self.shift_dr41(req);
+            ((self.shift_dr41(0) >> 2) & 0xFFFF_FFFF) as u32
+        }
+        fn quit(mut self) {
+            self.send(b'Q');
+        }
+    }
+
+    // Minimal guest that enters an unbounded WFI immediately (no timers enabled).
+    let wfi_raw: Vec<u8> = [WFI, jal(0, -4)]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let image = Arc::new(LoadImage::from_raw_binary(BASE, BASE, &wfi_raw).unwrap());
+
+    // Case 1: Disconnect (`Q`) while waiting in console WFI.
+    {
+        let bound = Arc::new(AtomicU16::new(0));
+        let dbg_cfg = RemoteBitbangConfig {
+            port: 0,
+            halted: false,
+            bound_port: Some(bound.clone()),
+        };
+        let (_tx, rx) = std::sync::mpsc::channel::<u8>(); // held open (no stdin data)
+        let img = image.clone();
+        let runner = std::thread::spawn(move || {
+            let mut cfg = MachineConfig::new(PlatformKind::Native);
+            cfg.ram_size_override = Some(0x10000);
+            load_and_run_image_with_config_and_rx(
+                img,
+                cfg,
+                Some(100_000),
+                None,
+                None,
+                false,
+                Some(dbg_cfg),
+                Some(rx),
+            )
+        });
+        let client = MiniRbb::connect(&bound);
+        std::thread::sleep(Duration::from_millis(20));
+        client.quit();
+        let res = runner.join().unwrap().unwrap();
+        assert_eq!(res.error.as_deref(), Some("remote_bitbang closed"));
+    }
+
+    // Case 2: Debugger `HALTREQ` while waiting in console WFI halts the hart.
+    {
+        let bound = Arc::new(AtomicU16::new(0));
+        let dbg_cfg = RemoteBitbangConfig {
+            port: 0,
+            halted: false,
+            bound_port: Some(bound.clone()),
+        };
+        let (_tx, rx) = std::sync::mpsc::channel::<u8>(); // held open (no stdin data)
+        let img = image.clone();
+        let runner = std::thread::spawn(move || {
+            let mut cfg = MachineConfig::new(PlatformKind::Native);
+            cfg.ram_size_override = Some(0x10000);
+            load_and_run_image_with_config_and_rx(
+                img,
+                cfg,
+                Some(100_000),
+                None,
+                None,
+                false,
+                Some(dbg_cfg),
+                Some(rx),
+            )
+        });
+        let mut client = MiniRbb::connect(&bound);
+        std::thread::sleep(Duration::from_millis(20));
+        client.dmi_write(0x10, (1 << 31) | 1); // DMCONTROL = HALTREQ | DMACTIVE
+        let start = Instant::now();
+        let mut halted = false;
+        while start.elapsed() < Duration::from_secs(3) {
+            let dmstatus = client.dmi_read(0x11);
+            if (dmstatus & (1 << 9)) != 0 {
+                // ALLHALTED
+                halted = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            halted,
+            "debugger HALTREQ must halt hart parked in console WFI"
+        );
+        client.quit();
+        let res = runner.join().unwrap().unwrap();
+        assert_eq!(res.error.as_deref(), Some("remote_bitbang closed"));
+    }
+
+    // Case 3: Stdin EOF while waiting in console WFI with debugger attached
+    // must NOT report NoProgress; debugger must stay reachable to halt and quit.
+    {
+        let bound = Arc::new(AtomicU16::new(0));
+        let dbg_cfg = RemoteBitbangConfig {
+            port: 0,
+            halted: false,
+            bound_port: Some(bound.clone()),
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<u8>();
+        let img = image.clone();
+        let runner = std::thread::spawn(move || {
+            let mut cfg = MachineConfig::new(PlatformKind::Native);
+            cfg.ram_size_override = Some(0x10000);
+            load_and_run_image_with_config_and_rx(
+                img,
+                cfg,
+                Some(100_000),
+                None,
+                None,
+                false,
+                Some(dbg_cfg),
+                Some(rx),
+            )
+        });
+        let mut client = MiniRbb::connect(&bound);
+        std::thread::sleep(Duration::from_millis(20));
+        // Close stdin (EOF) while hart is parked in WFI!
+        drop(tx);
+        std::thread::sleep(Duration::from_millis(20));
+        // Debugger must still be attached and able to halt the hart!
+        client.dmi_write(0x10, (1 << 31) | 1); // HALTREQ | DMACTIVE
+        let start = Instant::now();
+        let mut halted = false;
+        while start.elapsed() < Duration::from_secs(3) {
+            let dmstatus = client.dmi_read(0x11);
+            if (dmstatus & (1 << 9)) != 0 {
+                halted = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            halted,
+            "stdin EOF must leave debugger attached and able to halt waiting hart"
+        );
+        client.quit();
+        let res = runner.join().unwrap().unwrap();
+        assert_eq!(res.error.as_deref(), Some("remote_bitbang closed"));
+    }
 }

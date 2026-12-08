@@ -132,6 +132,52 @@ impl Platform {
         if config.dmi && config.transport.is_native() {
             return Err(MachineError::UnsupportedTransport);
         }
+        // Validate every configured boot blob (RAM bounds, ELF segment overlap,
+        // and pairwise blob overlap) before allocating RAM or resetting shared
+        // host targets, so a rejected replacement install cannot disturb a live
+        // generation or mutate backing TLM storage.
+        let mut validated_blobs: Vec<(u64, u64)> = Vec::with_capacity(config.boot_blobs.len());
+        for blob in &config.boot_blobs {
+            if !crate::memory::contains_range(
+                image.base_addr(),
+                ram_size,
+                blob.paddr,
+                blob.bytes.len(),
+            ) {
+                return Err(MachineError::Placement(format!(
+                    "boot blob at {:#018x} ({} bytes) lies outside RAM window [{:#018x}, {:#018x})",
+                    blob.paddr,
+                    blob.bytes.len(),
+                    image.base_addr(),
+                    image.base_addr().saturating_add(ram_size as u64)
+                )));
+            }
+            if !blob.bytes.is_empty() {
+                let blob_start = blob.paddr;
+                let blob_end = blob_start + blob.bytes.len() as u64;
+                for seg in image.segments() {
+                    let seg_len = (seg.file_bytes.len() + seg.zero_fill) as u64;
+                    if seg_len == 0 {
+                        continue;
+                    }
+                    let seg_start = seg.guest_address;
+                    let seg_end = seg_start.saturating_add(seg_len);
+                    if blob_start < seg_end && seg_start < blob_end {
+                        return Err(MachineError::Placement(format!(
+                            "boot blob [{blob_start:#018x}, {blob_end:#018x}) overlaps ELF segment [{seg_start:#018x}, {seg_end:#018x})"
+                        )));
+                    }
+                }
+                for &(prev_start, prev_end) in &validated_blobs {
+                    if blob_start < prev_end && prev_start < blob_end {
+                        return Err(MachineError::Placement(format!(
+                            "boot blob [{blob_start:#018x}, {blob_end:#018x}) overlaps another boot blob [{prev_start:#018x}, {prev_end:#018x})"
+                        )));
+                    }
+                }
+                validated_blobs.push((blob_start, blob_end));
+            }
+        }
         // quantum D2: a non-zero quantum is a TLM-route selection. The native
         // route has no local offset to bound, and a flat Platform has no TLM
         // route at all.
@@ -150,11 +196,11 @@ impl Platform {
             return Err(MachineError::UnsupportedTransport);
         }
         let ram = match &config.transport {
-            Transport::Native => RamSlot::native(
-                Arc::new(Mutex::new(SimpleMemory::new(ram_size))),
-                image.base_addr(),
-                ram_size,
-            ),
+            Transport::Native => {
+                let mem = SimpleMemory::try_new(ram_size)
+                    .map_err(|error| MachineError::Placement(error.to_string()))?;
+                RamSlot::native(Arc::new(Mutex::new(mem)), image.base_addr(), ram_size)
+            }
             Transport::Tlm(target) => RamSlot::tlm(
                 target.clone(),
                 image.base_addr(),
@@ -216,46 +262,8 @@ impl Platform {
             }
         }
         Self::place(&ram, image)?;
-        let mut placed_blobs: Vec<(u64, u64)> = Vec::with_capacity(config.boot_blobs.len());
         for blob in &config.boot_blobs {
-            if !crate::memory::contains_range(
-                image.base_addr(),
-                ram_size,
-                blob.paddr,
-                blob.bytes.len(),
-            ) {
-                return Err(MachineError::Placement(format!(
-                    "boot blob at {:#018x} ({} bytes) lies outside RAM window [{:#018x}, {:#018x})",
-                    blob.paddr,
-                    blob.bytes.len(),
-                    image.base_addr(),
-                    image.base_addr().saturating_add(ram_size as u64)
-                )));
-            }
             if !blob.bytes.is_empty() {
-                let blob_start = blob.paddr;
-                let blob_end = blob_start + blob.bytes.len() as u64;
-                for seg in image.segments() {
-                    let seg_len = (seg.file_bytes.len() + seg.zero_fill) as u64;
-                    if seg_len == 0 {
-                        continue;
-                    }
-                    let seg_start = seg.guest_address;
-                    let seg_end = seg_start.saturating_add(seg_len);
-                    if blob_start < seg_end && seg_start < blob_end {
-                        return Err(MachineError::Placement(format!(
-                            "boot blob [{blob_start:#018x}, {blob_end:#018x}) overlaps ELF segment [{seg_start:#018x}, {seg_end:#018x})"
-                        )));
-                    }
-                }
-                for &(prev_start, prev_end) in &placed_blobs {
-                    if blob_start < prev_end && prev_start < blob_end {
-                        return Err(MachineError::Placement(format!(
-                            "boot blob [{blob_start:#018x}, {blob_end:#018x}) overlaps another boot blob [{prev_start:#018x}, {prev_end:#018x})"
-                        )));
-                    }
-                }
-                placed_blobs.push((blob_start, blob_end));
                 let offset = blob.paddr - image.base_addr();
                 ram.host_write(offset, &blob.bytes).map_err(|error| {
                     MachineError::Placement(format!("boot blob write failed: {error}"))

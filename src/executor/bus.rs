@@ -1142,7 +1142,11 @@ impl SystemBus {
                     // device D4: the register helper reports the transmitted
                     // byte, and the window's sink publishes it once.  The
                     // UART lock is not held across the host callback.
-                    let transmitted = uart.write_reg_reporting(offset, payload[0]);
+                    // Loopback writes route internally to RBR and do not emit.
+                    let loopback = uart.loopback_enabled();
+                    let transmitted = uart
+                        .write_reg_reporting(offset, payload[0])
+                        .filter(|_| !loopback);
                     drop(uart);
                     self.reconcile_in_tree_uart_irq();
                     if let Some(byte) = transmitted {
@@ -1403,6 +1407,17 @@ impl SystemBus {
             // device D5: a host-served window has no register state to mutate.
             if self.uart_typed_access_refused() {
                 return Err(MemoryError::InvalidAddress(addr));
+            }
+            // Loopback writes route internally to RBR without publishing.
+            {
+                let mut uart = self
+                    .uart
+                    .lock()
+                    .map_err(|_| MemoryError::Backend("UART lock poisoned".into()))?;
+                if uart.loopback_enabled() {
+                    uart.write_reg(addr - self.uart_base, value);
+                    return Ok(());
+                }
             }
             let offset = addr - self.uart_base;
             // device D4: the typed byte write publishes through the UART sink,

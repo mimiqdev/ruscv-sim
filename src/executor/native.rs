@@ -333,27 +333,37 @@ pub(super) fn run_native_image(
             .request_halt()
             .map_err(|error| ExecutorError::ExecutionError(error.to_string()))?;
     }
-    let uart_rx = hooks.uart_rx.take();
+    let mut uart_rx = hooks.uart_rx.take();
     while matches!(decision, RunDecision::Continue) {
         if let Some(rx) = uart_rx.as_ref() {
             let space = machine.uart_rx_available().map_err(|error| {
                 ExecutorError::ExecutionError(format!("UART console RX probe failed: {error}"))
             })?;
+            let mut disconnected = false;
             for _ in 0..space {
-                let Ok(byte) = rx.try_recv() else {
-                    break;
-                };
-                if let Err(error) = machine.receive_uart(byte) {
-                    return Ok(cli_result(
-                        &machine,
-                        &placement,
-                        1,
-                        control.cycles(),
-                        machine.state().pc,
-                        false,
-                        Some(format!("UART console RX failed: {error}")),
-                    ));
+                match rx.try_recv() {
+                    Ok(byte) => {
+                        if let Err(error) = machine.receive_uart(byte) {
+                            return Ok(cli_result(
+                                &machine,
+                                &placement,
+                                1,
+                                control.cycles(),
+                                machine.state().pc,
+                                false,
+                                Some(format!("UART console RX failed: {error}")),
+                            ));
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
                 }
+            }
+            if disconnected {
+                uart_rx = None;
             }
         }
         let (hold, boundary) =
@@ -528,21 +538,43 @@ pub(super) fn run_native_image(
             ));
         }
         if matches!(turn.hart().outcome, StepOutcome::Waiting) {
-            // In interactive `--console` mode, an unbounded WFI with no armed
-            // timer waits for the next stdin byte (or EOF) instead of stopping
-            // immediately with `NoProgress`.
             if turn.boundary().no_progress && !turn.boundary().deadline_stop {
-                if let Some(rx) = uart_rx.as_ref() {
-                    let space = machine.uart_rx_available().map_err(|error| {
+                let debugger_attached = machine.debugger_attached();
+                let console_can_wait = if uart_rx.is_some() {
+                    machine.uart_rx_available().map_err(|error| {
                         ExecutorError::ExecutionError(format!(
                             "UART console RX probe failed: {error}"
                         ))
-                    })?;
-                    if space > 0 {
-                        control.refund_uncompleted_slot();
-                        drop(turn);
-                        if let Ok(byte) = rx.recv() {
-                            if let Err(error) = machine.receive_uart(byte) {
+                    })? > 0
+                } else {
+                    false
+                };
+
+                if console_can_wait && debugger_attached {
+                    // Both `--console` RX and an attached debugger can wake an
+                    // unbounded WFI. Service both wake sources so a debugger
+                    // halt/disconnect is never starved by blocking stdin, and
+                    // stdin EOF falls through to debugger wait instead of
+                    // reporting `NoProgress`.
+                    control.refund_uncompleted_slot();
+                    drop(turn);
+                    let mut stdin_eof = false;
+                    loop {
+                        let (hold, boundary) =
+                            hold_for_debugger(&mut machine, &mut control, bitbang.as_mut(), false)?;
+                        if let Some((code, error)) = debug_stop(&boundary) {
+                            return Ok(cli_result(
+                                &machine,
+                                &placement,
+                                code,
+                                control.cycles(),
+                                machine.state().pc,
+                                false,
+                                error,
+                            ));
+                        }
+                        match hold {
+                            DebugHold::Closed => {
                                 return Ok(cli_result(
                                     &machine,
                                     &placement,
@@ -550,19 +582,21 @@ pub(super) fn run_native_image(
                                     control.cycles(),
                                     machine.state().pc,
                                     false,
-                                    Some(format!("UART console RX failed: {error}")),
+                                    Some(REMOTE_BITBANG_CLOSED.to_string()),
                                 ));
                             }
-                            let more_space = machine.uart_rx_available().map_err(|error| {
-                                ExecutorError::ExecutionError(format!(
-                                    "UART console RX probe failed: {error}"
-                                ))
-                            })?;
-                            for _ in 0..more_space {
-                                let Ok(more) = rx.try_recv() else {
-                                    break;
-                                };
-                                if let Err(error) = machine.receive_uart(more) {
+                            DebugHold::Wait => break,
+                            DebugHold::Run => {}
+                        }
+                        if machine.wfi_wake_pending().map_err(|error| {
+                            ExecutorError::ExecutionError(format!("WFI wake probe failed: {error}"))
+                        })? {
+                            break;
+                        }
+                        let rx = uart_rx.as_ref().expect("console RX active");
+                        match rx.recv_timeout(std::time::Duration::from_millis(5)) {
+                            Ok(byte) => {
+                                if let Err(error) = machine.receive_uart(byte) {
                                     return Ok(cli_result(
                                         &machine,
                                         &placement,
@@ -573,56 +607,173 @@ pub(super) fn run_native_image(
                                         Some(format!("UART console RX failed: {error}")),
                                     ));
                                 }
+                                let more_space = machine.uart_rx_available().map_err(|error| {
+                                    ExecutorError::ExecutionError(format!(
+                                        "UART console RX probe failed: {error}"
+                                    ))
+                                })?;
+                                for _ in 0..more_space {
+                                    match rx.try_recv() {
+                                        Ok(more) => {
+                                            if let Err(error) = machine.receive_uart(more) {
+                                                return Ok(cli_result(
+                                                    &machine,
+                                                    &placement,
+                                                    1,
+                                                    control.cycles(),
+                                                    machine.state().pc,
+                                                    false,
+                                                    Some(format!(
+                                                        "UART console RX failed: {error}"
+                                                    )),
+                                                ));
+                                            }
+                                        }
+                                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                            uart_rx = None;
+                                            break;
+                                        }
+                                    }
+                                }
+                                break;
                             }
-                            continue;
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                uart_rx = None;
+                                stdin_eof = true;
+                                break;
+                            }
                         }
-                        // Stdin closed with no other wake source: report NoProgress.
-                        return Ok(cli_result(
-                            &machine,
-                            &placement,
-                            1,
-                            control.cycles(),
-                            current_pc,
-                            false,
-                            Some("NoProgress".to_string()),
-                        ));
                     }
+                    if stdin_eof {
+                        // Console closed while debugger remains attached: block
+                        // on the debugger instead of returning `NoProgress`.
+                        let (hold, boundary) =
+                            hold_for_debugger(&mut machine, &mut control, bitbang.as_mut(), true)?;
+                        if let Some((code, error)) = debug_stop(&boundary) {
+                            return Ok(cli_result(
+                                &machine,
+                                &placement,
+                                code,
+                                control.cycles(),
+                                machine.state().pc,
+                                false,
+                                error,
+                            ));
+                        }
+                        if matches!(hold, DebugHold::Closed) {
+                            return Ok(cli_result(
+                                &machine,
+                                &placement,
+                                1,
+                                control.cycles(),
+                                machine.state().pc,
+                                false,
+                                Some(REMOTE_BITBANG_CLOSED.to_string()),
+                            ));
+                        }
+                    }
+                    continue;
                 }
-            }
-            // D12: a WFI that has no future platform event waits for the next
-            // DMI command instead of NoProgress when a debugger is attached.
-            if machine.debugger_attached()
-                && turn.boundary().no_progress
-                && !turn.boundary().deadline_stop
-            {
-                control.refund_uncompleted_slot();
-                drop(turn);
-                let (hold, boundary) =
-                    hold_for_debugger(&mut machine, &mut control, bitbang.as_mut(), true)?;
-                if let Some((code, error)) = debug_stop(&boundary) {
+
+                if console_can_wait {
+                    // In interactive `--console` mode without a debugger, an
+                    // unbounded WFI with no armed timer waits for the next
+                    // stdin byte (or EOF) instead of stopping immediately with
+                    // `NoProgress`.
+                    control.refund_uncompleted_slot();
+                    drop(turn);
+                    let rx = uart_rx.as_ref().expect("console RX active");
+                    if let Ok(byte) = rx.recv() {
+                        if let Err(error) = machine.receive_uart(byte) {
+                            return Ok(cli_result(
+                                &machine,
+                                &placement,
+                                1,
+                                control.cycles(),
+                                machine.state().pc,
+                                false,
+                                Some(format!("UART console RX failed: {error}")),
+                            ));
+                        }
+                        let more_space = machine.uart_rx_available().map_err(|error| {
+                            ExecutorError::ExecutionError(format!(
+                                "UART console RX probe failed: {error}"
+                            ))
+                        })?;
+                        let mut disconnected = false;
+                        for _ in 0..more_space {
+                            match rx.try_recv() {
+                                Ok(more) => {
+                                    if let Err(error) = machine.receive_uart(more) {
+                                        return Ok(cli_result(
+                                            &machine,
+                                            &placement,
+                                            1,
+                                            control.cycles(),
+                                            machine.state().pc,
+                                            false,
+                                            Some(format!("UART console RX failed: {error}")),
+                                        ));
+                                    }
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                    disconnected = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if disconnected {
+                            uart_rx = None;
+                        }
+                        continue;
+                    }
+                    // Stdin closed with no other wake source: report NoProgress.
                     return Ok(cli_result(
                         &machine,
                         &placement,
-                        code,
+                        1,
                         control.cycles(),
-                        machine.state().pc,
+                        current_pc,
                         false,
-                        error,
+                        Some("NoProgress".to_string()),
                     ));
                 }
-                match hold {
-                    DebugHold::Closed => {
+
+                // D12: a WFI that has no future platform event waits for the next
+                // DMI command instead of NoProgress when a debugger is attached.
+                if debugger_attached {
+                    control.refund_uncompleted_slot();
+                    drop(turn);
+                    let (hold, boundary) =
+                        hold_for_debugger(&mut machine, &mut control, bitbang.as_mut(), true)?;
+                    if let Some((code, error)) = debug_stop(&boundary) {
                         return Ok(cli_result(
                             &machine,
                             &placement,
-                            1,
+                            code,
                             control.cycles(),
                             machine.state().pc,
                             false,
-                            Some(REMOTE_BITBANG_CLOSED.to_string()),
+                            error,
                         ));
                     }
-                    DebugHold::Run | DebugHold::Wait => continue,
+                    match hold {
+                        DebugHold::Closed => {
+                            return Ok(cli_result(
+                                &machine,
+                                &placement,
+                                1,
+                                control.cycles(),
+                                machine.state().pc,
+                                false,
+                                Some(REMOTE_BITBANG_CLOSED.to_string()),
+                            ));
+                        }
+                        DebugHold::Run | DebugHold::Wait => continue,
+                    }
                 }
             }
             let diagnostic = if turn.boundary().deadline_stop {
