@@ -19,11 +19,13 @@ _start:
     la      s1, tohost
     li      s5, -1
 
-    # menvcfg (0x30A): all-ones write keeps only FIOM.
+    # menvcfg (0x30A): all-ones write keeps FIOM (bit 0) and STCE (bit 63).
     li      t0, -1
     csrw    0x30A, t0
     csrr    t1, 0x30A
     li      t2, 1
+    slli    t2, t2, 63
+    ori     t2, t2, 1
     bne     t1, t2, fail
     csrw    0x30A, x0
     csrr    t1, 0x30A

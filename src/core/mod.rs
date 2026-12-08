@@ -1749,7 +1749,7 @@ impl RiscvCore {
     }
 
     fn accepted_interrupt(&self) -> Option<InterruptCause> {
-        const PRIORITY: [(u64, InterruptCause); 6] = [
+        const M_PRIORITY: [(u64, InterruptCause); 6] = [
             (
                 1u64 << (InterruptCause::MachineExternal as u32),
                 InterruptCause::MachineExternal,
@@ -1775,16 +1775,52 @@ impl RiscvCore {
                 InterruptCause::SupervisorTimer,
             ),
         ];
-        let enabled = self.state.privilege != PrivilegeMode::Machine
-            || self.state.csr.mstatus() & crate::csr::mstatus::MIE != 0;
-        if !enabled {
+        const S_PRIORITY: [(u64, InterruptCause); 3] = [
+            (
+                1u64 << (InterruptCause::SupervisorExternal as u32),
+                InterruptCause::SupervisorExternal,
+            ),
+            (
+                1u64 << (InterruptCause::SupervisorSoftware as u32),
+                InterruptCause::SupervisorSoftware,
+            ),
+            (
+                1u64 << (InterruptCause::SupervisorTimer as u32),
+                InterruptCause::SupervisorTimer,
+            ),
+        ];
+        let mip_mie = self.state.csr.mip() & self.state.csr.mie();
+        if mip_mie == 0 {
             return None;
         }
-        let pending = self.state.csr.mip() & self.state.csr.mie();
-        PRIORITY
-            .into_iter()
-            .find(|(bit, _)| pending & bit != 0)
-            .map(|(_, cause)| cause)
+        let mideleg = self.state.csr.mideleg();
+        let m_enabled = self.state.privilege != PrivilegeMode::Machine
+            || (self.state.csr.mstatus() & crate::csr::mstatus::MIE) != 0;
+        if m_enabled {
+            let m_pending = mip_mie & !mideleg;
+            if m_pending != 0 {
+                if let Some((_, cause)) =
+                    M_PRIORITY.into_iter().find(|(bit, _)| m_pending & bit != 0)
+                {
+                    return Some(cause);
+                }
+            }
+        }
+        let s_enabled = match self.state.privilege {
+            PrivilegeMode::Machine => false,
+            PrivilegeMode::Supervisor => (self.state.csr.mstatus() & crate::csr::mstatus::SIE) != 0,
+            PrivilegeMode::User => true,
+        };
+        if s_enabled {
+            let s_pending = mip_mie & mideleg;
+            if s_pending != 0 {
+                return S_PRIORITY
+                    .into_iter()
+                    .find(|(bit, _)| s_pending & bit != 0)
+                    .map(|(_, cause)| cause);
+            }
+        }
+        None
     }
 
     /// One parcel fetch's raw bytes. `va`/`paddr` are the same address

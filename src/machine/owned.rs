@@ -1262,9 +1262,14 @@ impl OwnedMachine {
         self.domain().platform.selected_tohost
     }
 
+    /// Returns how many additional RX bytes the UART window can accept without
+    /// overflowing its receive buffer.
+    pub(crate) fn uart_rx_available(&self) -> Result<usize, MachineError> {
+        self.domain().platform.uart_rx_available()
+    }
+
     /// Injects one byte into the UART window's receive direction under
     /// boundary-exclusive host admission.
-    #[cfg(any(test, feature = "capi"))]
     pub(crate) fn receive_uart(&self, byte: u8) -> Result<(), MachineError> {
         let generation = self.control.status()?.generation;
         let _lease = Lease::host_boundary(&self.control.inner.gate, generation)?

@@ -690,6 +690,8 @@ fn event(e: &PlatformEvent) -> Event {
     match e {
         PlatformEvent::UartTransmit(b) => Event("uart".into(), u64::from(*b)),
         PlatformEvent::HtifWrite(v) => Event("htif".into(), *v),
+        PlatformEvent::SysconPoweroff(code) => Event("syscon_poweroff".into(), u64::from(*code)),
+        PlatformEvent::SysconReset => Event("syscon_reset".into(), 0),
     }
 }
 fn exit(value: u64) -> Option<u32> {

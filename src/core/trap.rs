@@ -301,13 +301,16 @@ impl TrapHandler {
     ) -> Result<u64, TrapEntryError> {
         let source_privilege = state.privilege;
 
-        // Determine which mode handles this trap.  A6's core uses the default
-        // non-delegating handler, while the existing component API retains its
-        // delegation configuration for supervisor-focused tests.
+        // Determine which mode handles this trap (Privileged Spec §3.1.8).
+        // Traps originating in M-mode are never delegated; traps from S/U-mode
+        // delegate to S-mode when the corresponding `medeleg`/`mideleg` bit is set.
         let target_mode = match trap {
             Trap::Exception(cause) => {
-                if self.delegation.should_delegate_exception(cause)
+                let delegated = ((state.csr.medeleg() >> (cause as u32)) & 1) == 1
+                    || self.delegation.should_delegate_exception(cause);
+                if delegated
                     && source_privilege != PrivilegeMode::Machine
+                    && cause != ExceptionCause::EcallM
                 {
                     PrivilegeMode::Supervisor
                 } else {
@@ -315,9 +318,9 @@ impl TrapHandler {
                 }
             }
             Trap::Interrupt(cause) => {
-                if self.delegation.should_delegate_interrupt(cause)
-                    && source_privilege != PrivilegeMode::Machine
-                {
+                let delegated = ((state.csr.mideleg() >> (cause as u32)) & 1) == 1
+                    || self.delegation.should_delegate_interrupt(cause);
+                if delegated && source_privilege != PrivilegeMode::Machine {
                     PrivilegeMode::Supervisor
                 } else {
                     PrivilegeMode::Machine

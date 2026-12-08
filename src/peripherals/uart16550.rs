@@ -176,6 +176,14 @@ pub struct Uart16550 {
     dlm: u8,
     /// 接收触发级别
     rx_trigger: u8,
+    /// NS16550A THRE interrupt latch (set on THR empty transition or ETBEI
+    /// rising edge while THRE is set; cleared by reading IIR when THRE is the
+    /// highest pending interrupt, or when ETBEI is disabled).
+    thre_ip: bool,
+    /// When true (native Platform console), bytes written to THR leave
+    /// immediately to the host sink, so `LSR.THRE | LSR.TEMT` stay ready even
+    /// after `tx_fifo` reaches `FIFO_DEPTH`.
+    instant_tx_ready: bool,
     /// 字节接收回调
     rx_callback: Option<Box<dyn FnMut(u8) + Send + Sync>>,
     /// 中断回调
@@ -234,12 +242,21 @@ impl Uart16550 {
             dll: 0,
             dlm: 0,
             rx_trigger: 1,
+            thre_ip: true,
+            instant_tx_ready: false,
             rx_callback: None,
             interrupt_callback: None,
             output_callback: None,
         };
         uart.update_lsr();
         uart
+    }
+
+    /// Enables instantaneous transmit readiness for the Platform console UART
+    /// so continuous guest output never stalls on `LSR.THRE`.
+    pub(crate) fn set_instant_tx_ready(&mut self, enabled: bool) {
+        self.instant_tx_ready = enabled;
+        self.update_lsr();
     }
 
     pub(crate) fn inspect(&self) -> UartInspection {
@@ -286,18 +303,21 @@ impl Uart16550 {
             self.lsr &= !lsr_bits::DR;
         }
 
-        // 发送器空位
-        if self.tx_fifo.is_empty() {
-            self.lsr |= lsr_bits::TEMT;
+        // 发送器空位 / 发送保持寄存器空位
+        if self.instant_tx_ready {
+            self.lsr |= lsr_bits::THRE | lsr_bits::TEMT;
         } else {
-            self.lsr &= !lsr_bits::TEMT;
-        }
+            if self.tx_fifo.is_empty() {
+                self.lsr |= lsr_bits::TEMT;
+            } else {
+                self.lsr &= !lsr_bits::TEMT;
+            }
 
-        // 发送保持寄存器空位
-        if self.tx_fifo.len() < FIFO_DEPTH {
-            self.lsr |= lsr_bits::THRE;
-        } else {
-            self.lsr &= !lsr_bits::THRE;
+            if self.tx_fifo.len() < FIFO_DEPTH {
+                self.lsr |= lsr_bits::THRE;
+            } else {
+                self.lsr &= !lsr_bits::THRE;
+            }
         }
     }
 
@@ -319,7 +339,7 @@ impl Uart16550 {
         }
 
         // 发送保持寄存器空中断
-        if (self.ier & ier_bits::ETBEI) != 0 && (self.lsr & lsr_bits::THRE) != 0 {
+        if (self.ier & ier_bits::ETBEI) != 0 && self.thre_ip && (self.lsr & lsr_bits::THRE) != 0 {
             return true;
         }
 
@@ -334,16 +354,16 @@ impl Uart16550 {
 
     /// 获取中断标识
     pub fn interrupt_id(&self) -> u8 {
+        let fifo_bits = if self.fifo_enabled() {
+            iir_bits::FIFO_EN
+        } else {
+            0
+        };
         if !self.interrupt_pending() {
-            return iir_bits::NO_INT;
+            return fifo_bits | iir_bits::NO_INT;
         }
 
-        let mut iir = 0u8;
-
-        // 设置 FIFO 使能位
-        if self.fifo_enabled() {
-            iir |= iir_bits::FIFO_EN;
-        }
+        let mut iir = fifo_bits;
 
         // 优先级：线路状态 > 接收数据 > 发送空 > 调制解调器状态
         if (self.ier & ier_bits::ELSI) != 0 && (self.lsr & 0x1E) != 0 {
@@ -357,7 +377,10 @@ impl Uart16550 {
             } else {
                 iir |= iir_bits::RECEIVE_DATA;
             }
-        } else if (self.ier & ier_bits::ETBEI) != 0 && (self.lsr & lsr_bits::THRE) != 0 {
+        } else if (self.ier & ier_bits::ETBEI) != 0
+            && self.thre_ip
+            && (self.lsr & lsr_bits::THRE) != 0
+        {
             iir |= iir_bits::TRANSMIT_EMPTY;
         } else if (self.ier & ier_bits::EDSSI) != 0 {
             iir |= iir_bits::MODEM_STATUS;
@@ -398,6 +421,13 @@ impl Uart16550 {
 
     /// 写入发送保持寄存器
     fn write_thr(&mut self, byte: u8) {
+        // Loopback mode (MCR.LOOP) routes transmitted bytes back to RX FIFO.
+        if (self.mcr & mcr_bits::LOOP) != 0 {
+            self.receive_byte(byte);
+            self.thre_ip = (self.lsr & lsr_bits::THRE) != 0;
+            self.check_interrupt();
+            return;
+        }
         // 调用输出回调
         if let Some(ref mut cb) = self.output_callback {
             cb(byte);
@@ -405,9 +435,10 @@ impl Uart16550 {
 
         if self.tx_fifo.len() < FIFO_DEPTH {
             self.tx_fifo.push(byte);
-            self.update_lsr();
-            self.check_interrupt();
         }
+        self.update_lsr();
+        self.thre_ip = (self.lsr & lsr_bits::THRE) != 0;
+        self.check_interrupt();
     }
 
     /// 检查并触发中断
@@ -450,6 +481,13 @@ impl Uart16550 {
         &self.rx_fifo
     }
 
+    /// Returns how many additional bytes the RX buffer can accept without
+    /// overflowing (`FIFO_DEPTH` when FIFOs are enabled, otherwise 1 byte).
+    pub fn rx_available(&self) -> usize {
+        let cap = if self.fifo_enabled() { FIFO_DEPTH } else { 1 };
+        cap.saturating_sub(self.rx_fifo.len())
+    }
+
     /// 获取发送 FIFO 数据（用于测试）
     pub fn tx_fifo_data(&self) -> &[u8] {
         &self.tx_fifo
@@ -484,7 +522,17 @@ impl Uart16550 {
                     self.ier
                 }
             }
-            reg_offset::IIR_FCR => self.interrupt_id(),
+            reg_offset::IIR_FCR => {
+                let iir = self.interrupt_id();
+                // NS16550A: reading IIR when TRANSMIT_EMPTY is the reported
+                // interrupt clears the THRE interrupt pending latch.
+                if (iir & iir_bits::NO_INT) == 0
+                    && (iir & iir_bits::ID_MASK) == iir_bits::TRANSMIT_EMPTY
+                {
+                    self.thre_ip = false;
+                }
+                iir
+            }
             reg_offset::LCR => self.lcr,
             reg_offset::MCR => self.mcr,
             reg_offset::LSR => {
@@ -494,8 +542,25 @@ impl Uart16550 {
                 lsr
             }
             reg_offset::MSR => {
-                // 简化实现，返回固定值
-                0x00
+                if (self.mcr & mcr_bits::LOOP) != 0 {
+                    // NS16550A loopback: RTS->CTS(4), DTR->DSR(5), OUT1->RI(6), OUT2->DCD(7)
+                    let mut msr = 0u8;
+                    if (self.mcr & mcr_bits::RTS) != 0 {
+                        msr |= 0x10;
+                    }
+                    if (self.mcr & mcr_bits::DTR) != 0 {
+                        msr |= 0x20;
+                    }
+                    if (self.mcr & mcr_bits::OUT1) != 0 {
+                        msr |= 0x40;
+                    }
+                    if (self.mcr & mcr_bits::OUT2) != 0 {
+                        msr |= 0x80;
+                    }
+                    msr
+                } else {
+                    0x00
+                }
             }
             reg_offset::SCR => self.scr,
             _ => 0,
@@ -516,7 +581,14 @@ impl Uart16550 {
                 if self.dlab() {
                     self.dlm = value;
                 } else {
+                    let prev_etbei = (self.ier & ier_bits::ETBEI) != 0;
                     self.ier = value & 0x0F;
+                    let next_etbei = (self.ier & ier_bits::ETBEI) != 0;
+                    if next_etbei && !prev_etbei && (self.lsr & lsr_bits::THRE) != 0 {
+                        self.thre_ip = true;
+                    } else if !next_etbei {
+                        self.thre_ip = false;
+                    }
                     self.check_interrupt();
                 }
             }

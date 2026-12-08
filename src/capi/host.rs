@@ -855,6 +855,8 @@ impl Session {
             .iter()
             .filter_map(|event| match event {
                 PlatformEvent::HtifWrite(value) => try_extract_exit_code(*value),
+                PlatformEvent::SysconPoweroff(code) => Some(*code),
+                PlatformEvent::SysconReset => Some(0),
                 _ => None,
             })
             .find(|code| *code != u32::MAX);

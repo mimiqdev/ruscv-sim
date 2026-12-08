@@ -160,9 +160,28 @@ impl CommittedWriteBookkeeping {
         }
         // Drop every interval fully covered by the new span, then insert the
         // fresh record.  The splits above guarantee no interval crosses the
-        // boundaries, so the retain cannot strand a partial overlap.
-        self.versions
-            .retain(|&start, &mut (existing_end, _)| !(start >= offset && existing_end <= end));
+        // boundaries, so every covered interval starts in `offset..end`.
+        // Use a bounded range query (`O(log N + k)`) rather than `retain`
+        // (`O(N)`), avoiding quadratic slowdown on large OS workloads.
+        let mut stack_keys = [0u64; 8];
+        let mut stack_len = 0usize;
+        let mut overflow_keys: Vec<u64> = Vec::new();
+        for (&start, &(existing_end, _)) in self.versions.range(offset..end) {
+            if existing_end <= end {
+                if stack_len < stack_keys.len() {
+                    stack_keys[stack_len] = start;
+                    stack_len += 1;
+                } else {
+                    overflow_keys.push(start);
+                }
+            }
+        }
+        for &key in &stack_keys[..stack_len] {
+            self.versions.remove(&key);
+        }
+        for key in overflow_keys {
+            self.versions.remove(&key);
+        }
         self.versions.insert(offset, (end, version));
     }
 

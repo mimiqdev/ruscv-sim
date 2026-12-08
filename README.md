@@ -94,6 +94,12 @@ cargo run -- run path/to/program.elf --max-cycles 100000
 | `--transport <KIND>` | 选择 guest-RAM 传输：`native`（默认，现有 `SimpleMemory` 路径，行为不变）或 `tlm`。`tlm` 通过 blocking `b_transport` 目标服务全部 RAM 访问，并使用 in-tree 零延迟 Rust RAM target；它要求 native Platform（`Flat` + `tlm` 是配置错误）。镜像安装、`tohost` 轮询、`read_mem`/`write_mem`/`Machine::memory()` 与签名提取走 `transport_dbg`，不计为事务。标注延迟按声明的 Platform tick 周期（默认 1 ns）换算并计入 `mtime`：能整除时精确换算，否则向上取整；超过 target 声明的单事务最大值是 simulator failure，SBA 与 Debug Mode 的延迟只校验、不计时。U2 之前原子操作以原生 access-fault 原因失败关闭 |
 | `--dmi` | 允许 target 为 guest RAM 的取指、load 与 store 授予 host 指针（TLM Direct Memory Interface）。要求 `--transport tlm`；单独使用是 CLI 错误（状态 2） |
 | `--quantum <TICKS>` | 选择 temporal-decoupling quantum（Platform tick）：Hart 的本地时间最多领先 committed time 一个 quantum，在阈值与合同的强制同步点同步。要求 `--transport tlm`；不带该传输时无论取值（含 `--quantum 0`）都是 CLI 错误（状态 2）。省略或 0 是精确运行，stdout 与不带该选项时逐字节相同；选中时结果多一行 `Quantum:`（`ticks`、`syncs`、`interrupt_latency_bound_ticks`，`Q` ≥ 2 另标 `reduced accuracy`）。`Q` = 1 每个边界同步且精确，`Q` ≥ 2 是 ADR-0004 §6.3 的降低精度请求，时间派生的定时器识别最多晚 `Q - 1 + t` tick |
+| `--raw` / `--load-addr <ADDR>` | 将输入文件按平坦原始二进制（如 OpenSBI `fw_jump.bin`）装载到 `--load-addr`（默认 `0x80000000`）并从该地址开始执行 |
+| `--ram-size <SIZE>` | 覆盖 Guest RAM 大小（如 `128M`、`64MiB`、`0x8000000`），必须不少于已装载镜像的跨度 |
+| `--dtb <FILE>` / `--dtb-addr <ADDR>` | 将设备树 DTB 装载到 Guest RAM（默认靠近 RAM 顶端 4 KiB 对齐），并在复位时设置 `a0 = 0`、`a1 = dtb_addr` |
+| `--kernel <FILE>` / `--kernel-addr <ADDR>` | 将原始内核/载荷镜像装载到 Guest RAM（默认 `ram_base + 0x200000`） |
+| `--initrd <FILE>` / `--initrd-addr <ADDR>` | 将 `initrd`/`initramfs` 镜像装载到 Guest RAM（默认位于 DTB 之下 4 KiB 对齐） |
+| `--console` | 将宿主 `stdin`/`stdout` 连接到 UART 16550A（实时刷新 TX，并将 `stdin` 字节经 `receive_uart` 注入 RX，在 `WFI` 时等待输入唤醒） |
 
 `--transport tlm --dmi` 启用 TLM Direct Memory Interface：target 可以在完成的非原子事务上设置 `dmi_allowed`
 提示，适配器据此按该访问的方向查询一次 `get_direct_mem_ptr`，并把合法 grant 保存在适配器内部的有界 region

@@ -8,8 +8,8 @@ use crate::blocking::{
 use crate::core::{SharedDataAccess, SharedPhysicalAccess};
 use crate::elf::LoadImage;
 use crate::executor::{
-    InboundSystemBusBackend, PresentedInterruptLines, SystemBus, SYSTEM_BUS_HTIF_BASE,
-    SYSTEM_BUS_UART_BASE,
+    InboundSystemBusBackend, PresentedInterruptLines, SysconAction, SystemBus,
+    SYSTEM_BUS_HTIF_BASE, SYSTEM_BUS_UART_BASE,
 };
 use crate::image::{AddressForm, ImagePlacement};
 use crate::memory::{MemoryInterface, SimpleMemory};
@@ -25,6 +25,10 @@ pub(super) type SharedMemory = Arc<Mutex<dyn MemoryInterface + Send + Sync>>;
 pub enum PlatformEvent {
     HtifWrite(u64),
     UartTransmit(u8),
+    /// SiFive Test Finisher poweroff or failure exit (`0` = clean poweroff).
+    SysconPoweroff(u32),
+    /// SiFive Test Finisher reset request (`0x7777`).
+    SysconReset,
 }
 
 pub(super) struct Platform {
@@ -40,6 +44,8 @@ pub(super) struct Platform {
     pub inbound: InboundPort,
     pub form: AddressForm,
     pub placement: ImagePlacement,
+    /// Allocated guest-RAM backing size (`>= image.memory_size()`).
+    ram_size: usize,
     pub selected_tohost: u64,
     pub ram_tohost_offset: Option<u64>,
     pub ram_fromhost_offset: Option<u64>,
@@ -58,9 +64,31 @@ pub(super) struct Platform {
 }
 impl Platform {
     pub fn build(config: &MachineConfig, image: &LoadImage) -> Result<Self, MachineError> {
+        let ram_size = match config.ram_size_override {
+            Some(override_size) => {
+                if override_size < image.memory_size() {
+                    return Err(MachineError::Placement(format!(
+                        "configured RAM size {override_size} is smaller than ELF image span {}",
+                        image.memory_size()
+                    )));
+                }
+                if image
+                    .base_addr()
+                    .checked_add(override_size as u64)
+                    .is_none()
+                {
+                    return Err(MachineError::Placement(format!(
+                        "configured RAM window at {:#x} with size {override_size} overflows 64-bit address space",
+                        image.base_addr()
+                    )));
+                }
+                override_size
+            }
+            None => image.memory_size(),
+        };
         let placement = ImagePlacement::new(
             image.base_addr(),
-            image.memory_size(),
+            ram_size,
             image.tohost(),
             image.signature().cloned(),
         );
@@ -123,14 +151,14 @@ impl Platform {
         }
         let ram = match &config.transport {
             Transport::Native => RamSlot::native(
-                Arc::new(Mutex::new(SimpleMemory::new(image.memory_size()))),
+                Arc::new(Mutex::new(SimpleMemory::new(ram_size))),
                 image.base_addr(),
-                image.memory_size(),
+                ram_size,
             ),
             Transport::Tlm(target) => RamSlot::tlm(
                 target.clone(),
                 image.base_addr(),
-                image.memory_size(),
+                ram_size,
                 config.tick_period,
                 config.dmi,
                 // quantum D11: with the quantum off every transaction's local
@@ -188,6 +216,52 @@ impl Platform {
             }
         }
         Self::place(&ram, image)?;
+        let mut placed_blobs: Vec<(u64, u64)> = Vec::with_capacity(config.boot_blobs.len());
+        for blob in &config.boot_blobs {
+            if !crate::memory::contains_range(
+                image.base_addr(),
+                ram_size,
+                blob.paddr,
+                blob.bytes.len(),
+            ) {
+                return Err(MachineError::Placement(format!(
+                    "boot blob at {:#018x} ({} bytes) lies outside RAM window [{:#018x}, {:#018x})",
+                    blob.paddr,
+                    blob.bytes.len(),
+                    image.base_addr(),
+                    image.base_addr().saturating_add(ram_size as u64)
+                )));
+            }
+            if !blob.bytes.is_empty() {
+                let blob_start = blob.paddr;
+                let blob_end = blob_start + blob.bytes.len() as u64;
+                for seg in image.segments() {
+                    let seg_len = (seg.file_bytes.len() + seg.zero_fill) as u64;
+                    if seg_len == 0 {
+                        continue;
+                    }
+                    let seg_start = seg.guest_address;
+                    let seg_end = seg_start.saturating_add(seg_len);
+                    if blob_start < seg_end && seg_start < blob_end {
+                        return Err(MachineError::Placement(format!(
+                            "boot blob [{blob_start:#018x}, {blob_end:#018x}) overlaps ELF segment [{seg_start:#018x}, {seg_end:#018x})"
+                        )));
+                    }
+                }
+                for &(prev_start, prev_end) in &placed_blobs {
+                    if blob_start < prev_end && prev_start < blob_end {
+                        return Err(MachineError::Placement(format!(
+                            "boot blob [{blob_start:#018x}, {blob_end:#018x}) overlaps another boot blob [{prev_start:#018x}, {prev_end:#018x})"
+                        )));
+                    }
+                }
+                placed_blobs.push((blob_start, blob_end));
+                let offset = blob.paddr - image.base_addr();
+                ram.host_write(offset, &blob.bytes).map_err(|error| {
+                    MachineError::Placement(format!("boot blob write failed: {error}"))
+                })?;
+            }
+        }
         let events = Arc::new(Mutex::new(Vec::new()));
         // device D2/D5, htif D2/D3: the selection comes from
         // `MachineConfig.devices`.  Without one, each window keeps its in-tree
@@ -210,7 +284,7 @@ impl Platform {
                     .ok_or(MachineError::UnsupportedTransport)?;
                 let port = || {
                     Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
-                        NativeRamBackend::new(memory.clone(), 0, image.memory_size()),
+                        NativeRamBackend::new(memory.clone(), 0, ram_size),
                     )))
                 };
                 let fetch = port();
@@ -221,7 +295,9 @@ impl Platform {
                 // The bus always holds one UART register file.  A host-served
                 // window leaves it unreachable: the typed view refuses
                 // (device D5) and the device path answers the window.
-                let uart = Arc::new(Mutex::new(Uart16550::new(SYSTEM_BUS_UART_BASE)));
+                let mut uart_dev = Uart16550::new(SYSTEM_BUS_UART_BASE);
+                uart_dev.set_instant_tx_ready(true);
+                let uart = Arc::new(Mutex::new(uart_dev));
                 let devices = match &config.transport {
                     Transport::Native => None,
                     Transport::Tlm(_) => {
@@ -244,11 +320,19 @@ impl Platform {
                     ram.clone(),
                     uart.clone(),
                     image.base_addr(),
-                    image.memory_size(),
+                    ram_size,
                     devices,
                 )));
                 {
                     let mut bus = bus.lock().map_err(|_| MachineError::Poisoned)?;
+                    let queue = events.clone();
+                    bus.set_syscon_callback(move |action| {
+                        let event = match action {
+                            SysconAction::Poweroff(code) => PlatformEvent::SysconPoweroff(code),
+                            SysconAction::Reset => PlatformEvent::SysconReset,
+                        };
+                        queue.lock().expect("Platform event lock").push(event);
+                    });
                     // device D4: one publication sink per window, installed
                     // once here.  A transmitted byte reaches the event queue and
                     // the host output callback through the UART sink and not
@@ -303,7 +387,7 @@ impl Platform {
                     .native_memory()
                     .ok_or(MachineError::UnsupportedTransport)?;
                 Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
-                    NativeRamBackend::new(memory, 0, image.memory_size()),
+                    NativeRamBackend::new(memory, 0, ram_size),
                 )))
             }
         };
@@ -311,8 +395,8 @@ impl Platform {
             PlatformKind::Native => selected_tohost.checked_sub(image.base_addr()),
             PlatformKind::Flat => Some(selected_tohost),
         };
-        let ram_tohost_offset = offset
-            .filter(|offset| crate::memory::contains_range(0, image.memory_size(), *offset, 8));
+        let ram_tohost_offset =
+            offset.filter(|offset| crate::memory::contains_range(0, ram_size, *offset, 8));
         let declared_fromhost = image.fromhost();
         let ram_fromhost_offset = match config.platform {
             PlatformKind::Native => config
@@ -328,7 +412,7 @@ impl Platform {
                 .or(config.fromhost_override)
                 .filter(|offset| offset.is_multiple_of(8)),
         }
-        .filter(|offset| crate::memory::contains_range(0, image.memory_size(), *offset, 8));
+        .filter(|offset| crate::memory::contains_range(0, ram_size, *offset, 8));
         Ok(Self {
             ram,
             typed,
@@ -337,6 +421,7 @@ impl Platform {
             inbound: InboundPort::new(inbound_port),
             form,
             placement,
+            ram_size,
             selected_tohost,
             ram_tohost_offset,
             ram_fromhost_offset,
@@ -367,6 +452,11 @@ impl Platform {
             return Ok(bus.mtime());
         }
         Ok(self.flat_mtime)
+    }
+
+    /// Allocated guest-RAM backing size in bytes (`>= image.memory_size()`).
+    pub(super) fn ram_size(&self) -> usize {
+        self.ram_size
     }
 
     /// Direct handle to the native `SimpleMemory` slot, when on the native route.
@@ -708,6 +798,18 @@ impl Platform {
                     .map_err(|_| MachineError::Poisoned)
             })
             .transpose()
+    }
+    /// Returns how many additional RX bytes the UART window can currently accept
+    /// without overflowing the hardware RX FIFO.
+    pub(crate) fn uart_rx_available(&self) -> Result<usize, MachineError> {
+        if self.host_uart.is_some() {
+            return Ok(1);
+        }
+        if let Some(uart) = &self.uart {
+            let uart = uart.lock().map_err(|_| MachineError::Poisoned)?;
+            return Ok(uart.rx_available());
+        }
+        Ok(0)
     }
     /// Injects one byte into the UART window's receive direction (device D5).
     ///

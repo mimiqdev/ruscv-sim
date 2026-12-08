@@ -179,6 +179,8 @@ pub(super) struct NativeHooks {
     /// Machine composition supplied by the additive config entry point.
     pub(super) config: Option<MachineConfig>,
     pub(super) debug: Option<RemoteBitbangConfig>,
+    /// Optional host-to-guest console RX byte stream (`--console`).
+    pub(super) uart_rx: Option<std::sync::mpsc::Receiver<u8>>,
     /// Machine-owned ISA profile forwarded into `MachineConfig` (contract D3).
     pub(super) isa: IsaProfile,
 }
@@ -211,20 +213,45 @@ pub(super) fn run_native_inner(
     log_commits: Option<&Path>,
     verbose: bool,
     logger_override: Option<CommitLogger>,
+    hooks: NativeHooks,
+) -> Result<ExecutionResult, ExecutorError> {
+    let image = Arc::new(LoadImage::parse(elf_data)?);
+    run_native_image(
+        image,
+        max_cycles,
+        tohost_addr,
+        log_commits,
+        verbose,
+        logger_override,
+        hooks,
+    )
+}
+
+pub(super) fn run_native_image(
+    image: Arc<LoadImage>,
+    max_cycles: Option<u64>,
+    tohost_addr: Option<u64>,
+    log_commits: Option<&Path>,
+    verbose: bool,
+    logger_override: Option<CommitLogger>,
     mut hooks: NativeHooks,
 ) -> Result<ExecutionResult, ExecutorError> {
     let max_cycles = max_cycles.unwrap_or(DEFAULT_MAX_CYCLES);
 
-    let image = Arc::new(LoadImage::parse(elf_data)?);
     let entry_point = image.entry_point();
     let base_addr = image.base_addr();
     if verbose {
         eprintln!("[DEBUG] load_elf_file returned: entry_point=0x{:016x}, base_addr=0x{:016x}, memory.len()={}, elf_tohost={:?}",
             entry_point, base_addr, image.memory_size(), image.tohost());
     }
+    let ram_size = hooks
+        .config
+        .as_ref()
+        .and_then(|c| c.ram_size_override)
+        .unwrap_or_else(|| image.memory_size());
     let placement = ImagePlacement::new(
         base_addr,
-        image.memory_size(),
+        ram_size,
         image.tohost(),
         image.signature().cloned(),
     );
@@ -306,7 +333,29 @@ pub(super) fn run_native_inner(
             .request_halt()
             .map_err(|error| ExecutorError::ExecutionError(error.to_string()))?;
     }
+    let uart_rx = hooks.uart_rx.take();
     while matches!(decision, RunDecision::Continue) {
+        if let Some(rx) = uart_rx.as_ref() {
+            let space = machine.uart_rx_available().map_err(|error| {
+                ExecutorError::ExecutionError(format!("UART console RX probe failed: {error}"))
+            })?;
+            for _ in 0..space {
+                let Ok(byte) = rx.try_recv() else {
+                    break;
+                };
+                if let Err(error) = machine.receive_uart(byte) {
+                    return Ok(cli_result(
+                        &machine,
+                        &placement,
+                        1,
+                        control.cycles(),
+                        machine.state().pc,
+                        false,
+                        Some(format!("UART console RX failed: {error}")),
+                    ));
+                }
+            }
+        }
         let (hold, boundary) =
             hold_for_debugger(&mut machine, &mut control, bitbang.as_mut(), false)?;
         if let Some((code, error)) = debug_stop(&boundary) {
@@ -479,6 +528,67 @@ pub(super) fn run_native_inner(
             ));
         }
         if matches!(turn.hart().outcome, StepOutcome::Waiting) {
+            // In interactive `--console` mode, an unbounded WFI with no armed
+            // timer waits for the next stdin byte (or EOF) instead of stopping
+            // immediately with `NoProgress`.
+            if turn.boundary().no_progress && !turn.boundary().deadline_stop {
+                if let Some(rx) = uart_rx.as_ref() {
+                    let space = machine.uart_rx_available().map_err(|error| {
+                        ExecutorError::ExecutionError(format!(
+                            "UART console RX probe failed: {error}"
+                        ))
+                    })?;
+                    if space > 0 {
+                        control.refund_uncompleted_slot();
+                        drop(turn);
+                        if let Ok(byte) = rx.recv() {
+                            if let Err(error) = machine.receive_uart(byte) {
+                                return Ok(cli_result(
+                                    &machine,
+                                    &placement,
+                                    1,
+                                    control.cycles(),
+                                    machine.state().pc,
+                                    false,
+                                    Some(format!("UART console RX failed: {error}")),
+                                ));
+                            }
+                            let more_space = machine.uart_rx_available().map_err(|error| {
+                                ExecutorError::ExecutionError(format!(
+                                    "UART console RX probe failed: {error}"
+                                ))
+                            })?;
+                            for _ in 0..more_space {
+                                let Ok(more) = rx.try_recv() else {
+                                    break;
+                                };
+                                if let Err(error) = machine.receive_uart(more) {
+                                    return Ok(cli_result(
+                                        &machine,
+                                        &placement,
+                                        1,
+                                        control.cycles(),
+                                        machine.state().pc,
+                                        false,
+                                        Some(format!("UART console RX failed: {error}")),
+                                    ));
+                                }
+                            }
+                            continue;
+                        }
+                        // Stdin closed with no other wake source: report NoProgress.
+                        return Ok(cli_result(
+                            &machine,
+                            &placement,
+                            1,
+                            control.cycles(),
+                            current_pc,
+                            false,
+                            Some("NoProgress".to_string()),
+                        ));
+                    }
+                }
+            }
             // D12: a WFI that has no future platform event waits for the next
             // DMI command instead of NoProgress when a debugger is attached.
             if machine.debugger_attached()
@@ -585,6 +695,8 @@ pub(super) fn run_native_inner(
             .iter()
             .filter_map(|event| match event {
                 PlatformEvent::HtifWrite(value) => try_extract_exit_code(*value),
+                PlatformEvent::SysconPoweroff(code) => Some(*code),
+                PlatformEvent::SysconReset => Some(0),
                 _ => None,
             })
             .find(|code| *code != u32::MAX);
@@ -886,18 +998,70 @@ pub fn load_and_run_file_with_config(
     verbose: bool,
     debug: Option<RemoteBitbangConfig>,
 ) -> Result<ExecutionResult, ExecutorError> {
+    load_and_run_file_with_config_and_rx(
+        elf_path,
+        config,
+        max_cycles,
+        tohost_addr,
+        log_commits,
+        verbose,
+        debug,
+        None,
+    )
+}
+
+/// [`load_and_run_file_with_config`] with an optional host-to-guest UART RX
+/// channel for interactive or scripted serial console runs (`--console`).
+#[allow(clippy::too_many_arguments)]
+pub fn load_and_run_file_with_config_and_rx(
+    elf_path: &str,
+    config: MachineConfig,
+    max_cycles: Option<u64>,
+    tohost_addr: Option<u64>,
+    log_commits: Option<PathBuf>,
+    verbose: bool,
+    debug: Option<RemoteBitbangConfig>,
+    uart_rx: Option<std::sync::mpsc::Receiver<u8>>,
+) -> Result<ExecutionResult, ExecutorError> {
     let elf_data = std::fs::read(elf_path)
         .map_err(|e| ExecutorError::ElfLoadError(ElfError::IoError(e.to_string())))?;
+    let image = Arc::new(LoadImage::parse(&elf_data)?);
+    load_and_run_image_with_config_and_rx(
+        image,
+        config,
+        max_cycles,
+        tohost_addr,
+        log_commits,
+        verbose,
+        debug,
+        uart_rx,
+    )
+}
+
+/// Runs a pre-constructed [`LoadImage`] (ELF or raw binary firmware) under an
+/// explicit [`MachineConfig`] and optional UART RX stream.
+#[allow(clippy::too_many_arguments)]
+pub fn load_and_run_image_with_config_and_rx(
+    image: Arc<LoadImage>,
+    config: MachineConfig,
+    max_cycles: Option<u64>,
+    tohost_addr: Option<u64>,
+    log_commits: Option<PathBuf>,
+    verbose: bool,
+    debug: Option<RemoteBitbangConfig>,
+    uart_rx: Option<std::sync::mpsc::Receiver<u8>>,
+) -> Result<ExecutionResult, ExecutorError> {
     let mut config = config;
     let tohost_addr = tohost_addr.or(config.tohost_override);
     config.tohost_override = tohost_addr;
     let hooks = NativeHooks {
         config: Some(config),
         debug,
+        uart_rx,
         ..NativeHooks::default()
     };
-    run_native_inner(
-        &elf_data,
+    run_native_image(
+        image,
         max_cycles,
         tohost_addr,
         log_commits.as_deref(),
