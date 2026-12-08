@@ -148,71 +148,27 @@ pub trait VirtioDma {
 
     /// Validates that `[paddr, paddr + len)` is writable before committing disk mutations
     /// whose completion status must be delivered back to the guest.
+    ///
+    /// Probes actual write acceptance by reading and writing back the existing bytes in
+    /// bounded chunks so a readable-but-unwritable target fails before any disk mutation.
     fn check_writable(&self, paddr: u64, len: usize) -> Result<(), MemoryError> {
-        self.check_readable(paddr, len)
+        let mut cur = paddr;
+        let mut rem = len;
+        while rem > 0 {
+            let chunk = rem.min(DMA_CHUNK_BYTES);
+            let orig = self.read_guest(cur, chunk)?;
+            if orig.len() != chunk {
+                return Err(MemoryError::InvalidAddress(cur));
+            }
+            self.write_guest(cur, &orig)?;
+            cur = cur
+                .checked_add(chunk as u64)
+                .ok_or(MemoryError::InvalidAddress(cur))?;
+            rem -= chunk;
+        }
+        Ok(())
     }
 }
-
-#[cfg(unix)]
-const UNIX_O_NONBLOCK: i32 = {
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "mips", target_arch = "mips64")
-    ))]
-    {
-        0x0080
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "sparc", target_arch = "sparc64")
-    ))]
-    {
-        0x4000
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_arch = "sparc",
-            target_arch = "sparc64"
-        ))
-    ))]
-    {
-        0x0800
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "aix"
-    ))]
-    {
-        0x0004
-    }
-    #[cfg(any(target_os = "solaris", target_os = "illumos", target_os = "haiku"))]
-    {
-        0x0080
-    }
-    #[cfg(target_os = "hurd")]
-    {
-        0x0008
-    }
-    #[cfg(target_os = "fuchsia")]
-    {
-        0x0001_0000
-    }
-    #[cfg(target_os = "redox")]
-    {
-        0x0004_0000
-    }
-};
 
 #[cfg(test)]
 trait MockBlockBackend: std::fmt::Debug + Send + Sync {
@@ -248,7 +204,7 @@ impl VirtioBlkStorage {
             use std::os::unix::fs::OpenOptionsExt;
             // Always open with O_NONBLOCK on Unix so opening a FIFO read-only with no
             // writer returns immediately before the opened-descriptor metadata check.
-            opts.custom_flags(UNIX_O_NONBLOCK);
+            opts.custom_flags(libc::O_NONBLOCK);
         }
         let file = opts
             .open(path)
@@ -1945,6 +1901,54 @@ mod tests {
             state.lock().unwrap().flush_calls,
             0,
             "OUT with unmapped status destination must not sync disk"
+        );
+
+        // 4b. Valid-sized OUT whose status address is READABLE but rejects WRITES:
+        //     must reject BEFORE mutating or syncing backing storage!
+        struct ReadOnlyStatusDma<'a> {
+            inner: &'a VecDma,
+            ro_addr: u64,
+        }
+        impl VirtioDma for ReadOnlyStatusDma<'_> {
+            fn read_guest(&self, paddr: u64, len: usize) -> Result<Vec<u8>, MemoryError> {
+                self.inner.read_guest(paddr, len)
+            }
+            fn write_guest(&self, paddr: u64, bytes: &[u8]) -> Result<(), MemoryError> {
+                if paddr == self.ro_addr {
+                    return Err(MemoryError::InvalidAddress(paddr));
+                }
+                self.inner.write_guest(paddr, bytes)
+            }
+        }
+        let ro_dma = ReadOnlyStatusDma {
+            inner: &dma.inner,
+            ro_addr: st_addr,
+        };
+        dma.inner.write_guest(st_addr, &[0xCC]).unwrap();
+        dma.inner.write_u32(hdr_addr, req_type::OUT);
+        dma.inner.write_u64(hdr_addr + 8, 0);
+        dma.inner
+            .write_desc(DESC_BASE, 0, hdr_addr, 16, desc_flags::NEXT, 1);
+        dma.inner
+            .write_desc(DESC_BASE, 1, data_addr, 512, desc_flags::NEXT, 2);
+        dma.inner
+            .write_desc(DESC_BASE, 2, st_addr, 1, desc_flags::WRITE, 0);
+        dma.inner.write_u16(AVAIL_BASE + 4 + 8, 0);
+        dma.inner.write_u16(AVAIL_BASE + 2, 5);
+        dev.write_control_u32(reg_offset::QUEUE_NOTIFY, 0, &ro_dma)
+            .unwrap();
+        assert_eq!(dma.inner.read_u16(USED_BASE + 2), 5);
+        assert_eq!(dma.inner.read_u32(USED_BASE + 4 + 4 * 8 + 4), 0);
+        assert_eq!(dma.inner.read_guest(st_addr, 1).unwrap()[0], 0xCC);
+        assert_eq!(
+            state.lock().unwrap().write_calls,
+            0,
+            "OUT with readable-but-unwritable status destination must not mutate disk"
+        );
+        assert_eq!(
+            state.lock().unwrap().flush_calls,
+            0,
+            "OUT with readable-but-unwritable status destination must not sync disk"
         );
 
         // 5. Valid 128 KiB OUT and IN stream in chunks <= DMA_CHUNK_BYTES (64 KiB).

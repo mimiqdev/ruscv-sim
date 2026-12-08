@@ -1074,7 +1074,35 @@ impl SystemBus {
                 Ok(())
             }
             fn check_writable(&self, paddr: u64, len: usize) -> Result<(), MemoryError> {
-                self.check_readable(paddr, len)
+                if len == 0 {
+                    return Ok(());
+                }
+                if !contains_range(self.ram_base, self.ram_size, paddr, len) {
+                    return Err(MemoryError::InvalidAddress(paddr));
+                }
+                if self.ram.native_memory().is_some() {
+                    return Ok(());
+                }
+                // On TLM targets, probe actual debug-write acceptance in bounded chunks
+                // (preserving existing contents) before any disk mutation occurs.
+                let mut cur = paddr;
+                let mut rem = len;
+                while rem > 0 {
+                    let chunk = rem.min(crate::peripherals::virtio_blk::DMA_CHUNK_BYTES);
+                    let orig = self.ram.host_read(cur - self.ram_base, chunk)?;
+                    if orig.len() != chunk {
+                        return Err(MemoryError::Backend(format!(
+                            "TLM target returned short debug read ({} of {chunk} bytes) at {cur:#018x}",
+                            orig.len()
+                        )));
+                    }
+                    self.ram.host_write(cur - self.ram_base, &orig)?;
+                    cur = cur
+                        .checked_add(chunk as u64)
+                        .ok_or(MemoryError::InvalidAddress(cur))?;
+                    rem -= chunk;
+                }
+                Ok(())
             }
         }
 

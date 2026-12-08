@@ -1719,6 +1719,137 @@ fn virtio_blk_tlm_short_second_segment_read_leaves_disk_unchanged() {
     );
 }
 
+struct ReadOnlyStatusDebugRamTarget {
+    inner: ZeroDelayRam,
+    ro_status_addr: u64,
+}
+
+impl ReadOnlyStatusDebugRamTarget {
+    fn new(ro_status_addr: u64) -> Self {
+        Self {
+            inner: ZeroDelayRam::new(),
+            ro_status_addr,
+        }
+    }
+}
+
+impl BlockingTarget for ReadOnlyStatusDebugRamTarget {
+    fn declared_max_delay(&self) -> Femtoseconds {
+        self.inner.declared_max_delay()
+    }
+
+    fn b_transport(&self, transaction: &mut BlockingTransaction<'_>) {
+        self.inner.b_transport(transaction);
+    }
+
+    fn transport_dbg(&self, transaction: &mut BlockingDebug<'_>) -> usize {
+        if transaction.command() == BlockingCommand::Write
+            && transaction.address() == self.ro_status_addr
+            && transaction.len() == 1
+        {
+            // Accept reads at ro_status_addr, but reject 1-byte status writes.
+            return 0;
+        }
+        self.inner.transport_dbg(transaction)
+    }
+
+    fn transport_reset(&self) -> bool {
+        self.inner.transport_reset()
+    }
+}
+
+#[test]
+fn virtio_blk_tlm_unwritable_status_byte_leaves_disk_unchanged() {
+    const DESC: u64 = BASE + 0x2000;
+    const AVAIL: u64 = BASE + 0x3000;
+    const USED: u64 = BASE + 0x4000;
+    const HDR: u64 = BASE + 0x5000;
+    const ST: u64 = BASE + 0x6000;
+    const PAYLOAD: u64 = BASE + 0x7000;
+
+    let pid = std::process::id();
+    let disk_path = std::env::temp_dir().join(format!("ruscv-virtio-tlm-ro-status-{pid}.img"));
+    let initial = vec![0xA5u8; SECTOR_SIZE];
+    std::fs::write(&disk_path, &initial).unwrap();
+
+    let mut code = Vec::new();
+    emit_virtio_init(&mut code, DESC, AVAIL, USED);
+    load_u32(&mut code, 5, PAYLOAD);
+    load_u32(&mut code, 6, 0xDEAD_BEEF);
+    code.push(sw(6, 5, 0));
+    load_u32(&mut code, 5, HDR);
+    code.push(addi(6, 0, req_type::OUT as i32));
+    code.push(sw(6, 5, 0));
+    code.push(sw(0, 5, 4));
+    code.push(sd(0, 5, 8));
+    emit_write_desc(&mut code, DESC, 0, HDR, 16, desc_flags::NEXT, 1);
+    emit_write_desc(
+        &mut code,
+        DESC,
+        1,
+        PAYLOAD,
+        SECTOR_SIZE as u32,
+        desc_flags::NEXT,
+        2,
+    );
+    emit_write_desc(&mut code, DESC, 2, ST, 1, desc_flags::WRITE, 0);
+    load_u32(&mut code, 5, AVAIL);
+    code.push(sh(0, 5, 4));
+    code.push(addi(6, 0, 1));
+    code.push(sh(6, 5, 2));
+    code.push(sw(0, 10, reg_offset::QUEUE_NOTIFY as i32));
+    emit_exit(&mut code, 0);
+
+    let elf_bytes = elf::elf_with_code(&code, 0, true, false, 0x10000);
+    let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
+
+    let target = Arc::new(ReadOnlyStatusDebugRamTarget::new(ST));
+    let mut cfg = MachineConfig::new(PlatformKind::Native);
+    cfg.transport = Transport::tlm(target);
+    cfg.ram_size_override = Some(0x10000);
+    cfg.virtio_blk = Some(VirtioBlkConfig {
+        backend: VirtioBlkBackend::File(disk_path.clone()),
+        read_only: false,
+    });
+
+    let machine = Machine::new(cfg);
+    machine.install(image).unwrap();
+    machine.resume().unwrap();
+
+    let mut saw_failed = false;
+    for _ in 0..5_000 {
+        let turn = machine.step(false).unwrap();
+        let failed = matches!(
+            turn.hart().outcome,
+            ruscv_sim::core::StepOutcome::SimulatorFailure(_)
+        );
+        let exited = matches!(turn.tohost().map(|s| &s.value), Some(Ok(v)) if (*v & 1) != 0);
+        drop(turn);
+        if failed {
+            saw_failed = true;
+            break;
+        }
+        assert!(
+            !exited,
+            "unwritable status byte on TLM target must fail the step, not exit cleanly"
+        );
+    }
+    assert!(
+        saw_failed,
+        "unwritable status byte on TLM target must report a step failure"
+    );
+    let status = machine.status().unwrap();
+    assert!(status.failed);
+    assert!(!status.uncertain);
+
+    let after = std::fs::read(&disk_path).unwrap();
+    let _ = std::fs::remove_file(&disk_path);
+    assert_eq!(
+        after, initial,
+        "TLM preflight must reject readable-but-unwritable status byte before mutating disk"
+    );
+}
+
 struct PanickingDebugRamTarget {
     inner: ZeroDelayRam,
     panic_read_addr: u64,
