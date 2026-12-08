@@ -1176,8 +1176,8 @@ impl TlmRamAdapter {
             //
             // A reported success is decisive only if the validated boundary
             // will accept it.  The boundary rejects a success that the Hart's
-            // reservation context does not cover (physical.rs's
-            // `store_conditional_success_rejection`), and that rejection is a
+            // reservation context does not cover (`crate::physical::
+            // store_conditional_success_rejection`), and that rejection is a
             // protocol failure of the envelope, so the Hart keeps its
             // reservation and the gate stays open.
             |state, status| {
