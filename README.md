@@ -34,7 +34,7 @@ A7 时项目自建 ELF 和 ACT4 选择集各自有 51 个用例；A8 新增七�
 整数/浮点 load/store 当时已接入验证过的 raw physical boundary。
 `rv64ima`/`rv64imac` 下公开 Hart 上的浮点指令仍全部触发非法指令异常，不产生数据访问或
 FPR/FCSR 效果。FP profile 下 F/D 指令通过 `src/fpu/arith` 的 U2 算术核心执行（U3a）：
-舍入模式、异常标志、NaN-boxing 与 FS-Dirty 规则由 `src/fpu/arith` 及其测试定义。
+舍入与异常标志由 `src/fpu/arith` 计算；NaN-boxing 见 `src/fpu/nan_boxing.rs`，`fcsr` 累积与 `mstatus.FS` Dirty 见 `src/isa/fd/mod.rs`。
 Zcd 展开与 FP profile 下 FPR/`fcsr` 的 commit log 文本见
 `tests/fd_u3b_zcd_log.rs` 与 `tools/zca/README.md`。
 A8 之后 AMO/LR/SC
@@ -47,6 +47,7 @@ A8 之后 AMO/LR/SC
 ## 快速开始
 
 需要 Stable Rust，以及 `rustfmt` / `clippy`。跑项目自带的裸机 ELF 测试还需要 `riscv64-unknown-elf` 工具链。
+`git config core.hooksPath .githooks` 启用仓库自带的 hooks（拒绝在 `main` 上提交、提交前格式化与检查）；`scripts/check.sh` 运行与 CI 相同的完整本地检查。
 
 推荐使用仓库内的完整开发镜像，它还包含本机 C/C++、裸机 RISC-V
 交叉工具链、OpenOCD 0.12.0、`gdb-multiarch` 和 Spike。

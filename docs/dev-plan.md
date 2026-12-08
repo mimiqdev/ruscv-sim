@@ -125,6 +125,6 @@ This documentation-only rotation archives the host HTIF contract, applies the bo
 
 - [ADR-0001](architecture/decisions/0001-hart-execution-outcome-and-observation.md), [ADR-0002](architecture/decisions/0002-physical-access-transaction-and-fault.md), [ADR-0003](architecture/decisions/0003-runner-machine-and-platform-ownership.md), [ADR-0004](architecture/decisions/0004-interrupt-time-scheduling-and-stop-boundaries.md).
 - Archived host HTIF contract, archived devices contract, archived non-blocking contract, archived quantum contract, archived direct-memory contract, archived blocking-transport contract.
-- Post-A7 roadmap Stage 7, SystemC/TLM boundary and device delay proposal entry.
+- Post-A7 roadmap Stage 7, [SystemC/TLM boundary](integration/systemc-tlm.md) and device delay proposal entry.
 - Delay and bound evidence: `src/blocking/adapter.rs`, `src/blocking/mod.rs`, `src/machine/platform.rs`, `src/machine/mod.rs` and `src/capi/host.rs`.
 - Device and ABI evidence: `src/blocking/device.rs`, `src/blocking/in_tree.rs`, `src/executor.rs`, `src/capi/target.rs`, `include/ruscv_sim.h`, `src/machine/tests.rs`, `tests/capi/smoke.c` and `scripts/test_systemc_smoke.sh`.

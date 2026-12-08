@@ -35,8 +35,7 @@ supplies the guest-RAM target and, under `--uart-target host` and
   reports `d = e`. Every wait of that process is bounded by
   `max_delay_fs + 1` fs: a transaction that is not complete at the timeout is
   retired as an unknown completion, its storage is retained until the target
-  lets go of it, and any phase that then takes effect is ignored and counted
- .
+  lets go of it, and any phase that then takes effect is ignored and counted.
 - `ruscv_payload_extension.h`: the TLM-2.0 payload extension carrying the access
   category, the initiator and the atomic request and response.
 - `uart_target.{h,cpp}`: the host-served UART window (`--uart-target host`)

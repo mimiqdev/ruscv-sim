@@ -5,7 +5,8 @@
 # includes the release binary and the project ELF suite.
 #
 # Pull-request scope is reduced for speed:
-#   - a pull request that changes only Markdown skips every heavy job;
+#   - a pull request that changes only Markdown skips every heavy job, but the
+#     plan job still runs the repository policy test (tests/repo_policy.rs);
 #   - mutation controls run only where a control's source, patch, test file or
 #     registration changed; see TRACEABLE in the runner for what runs them all.
 # A push to main that changes code, and a manual run, execute every control, so
@@ -58,6 +59,14 @@ jobs:
 
       - name: Test the mutation selection
         run: python3 -B -m unittest discover -s scripts -p 'test_mutation_selection.py'
+
+      # Runs for every change, Markdown-only included.  The test uses std only,
+      # so it builds without the crate.  A failure leaves the plan unset, so
+      # `Quality and tests` then runs and fails on the same test.
+      - name: Check the repository policy
+        run: |
+          CARGO_MANIFEST_DIR="$PWD" rustc --edition 2021 --test tests/repo_policy.rs -o "$RUNNER_TEMP/repo_policy"
+          "$RUNNER_TEMP/repo_policy"
 
       - name: Plan the jobs
         id: plan

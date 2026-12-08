@@ -112,9 +112,15 @@ fn header_field(text: &str, name: &str) -> Option<String> {
             .trim()
             .trim_start_matches(['-', '|', '*', ' '])
             .replace("**", "");
-        let rest = line.strip_prefix(name)?;
-        let rest = rest.trim_start_matches([':', '|', ' ']);
-        Some(rest.split_whitespace().next().unwrap_or("").to_string())
+        // The name must be followed by its separator, so prose that merely
+        // starts with the word does not count, and the value must be present.
+        let rest = line.strip_prefix(name)?.trim_start();
+        let rest = rest.strip_prefix(':').or_else(|| rest.strip_prefix('|'))?;
+        let value = rest
+            .trim_start_matches([':', '|', ' '])
+            .split_whitespace()
+            .next()?;
+        Some(value.to_string())
     })
 }
 
@@ -188,7 +194,12 @@ fn workflow_actions_are_pinned_to_commits() {
             continue;
         }
         for (n, line) in read(&path).lines().enumerate() {
-            let Some(spec) = line.trim().trim_start_matches("- ").strip_prefix("uses:") else {
+            let Some(spec) = line
+                .trim()
+                .trim_start_matches('-')
+                .trim_start()
+                .strip_prefix("uses:")
+            else {
                 continue;
             };
             let spec = spec.split(" #").next().unwrap_or("");
@@ -219,15 +230,10 @@ fn agents_md_is_small_and_its_paths_exist() {
         text.len()
     );
     let mut missing = Vec::new();
-    for (i, span) in text.split('`').enumerate() {
-        let looks_like_path = i % 2 == 1
-            && !span.contains([' ', '*', '<', '$'])
+    for (_, span) in code_spans(&text) {
+        let looks_like_path = !span.contains([' ', '*', '<', '$'])
             && (span.contains('/') || span.ends_with(".md") || span.ends_with(".sh"));
-        // A span whose top-level directory is absent names a path the file
-        // forbids (such as an audit directory), not one it relies on.
-        let top = span.split('/').next().unwrap_or("");
-        let relied_on = span.contains('/') && root().join(top).exists() || !span.contains('/');
-        if looks_like_path && relied_on && !root().join(span.trim_end_matches('/')).exists() {
+        if looks_like_path && !root().join(span.trim_end_matches('/')).exists() {
             missing.push(span.to_string());
         }
     }
