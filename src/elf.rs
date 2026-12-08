@@ -274,8 +274,18 @@ struct SpecialSections {
     fromhost: Option<u64>,
 }
 
+/// Parsed ELF section header summary.
+struct ParsedSectionHeader {
+    name: String,
+    sh_type: u32,
+    sh_flags: u64,
+    sh_addr: u64,
+    sh_offset: u64,
+    sh_size: u64,
+}
+
 /// Type alias for section header parsing result
-type SectionHeaderResult = Result<Option<(String, u32, u64, u64, u64)>, ElfError>;
+type SectionHeaderResult = Result<Option<ParsedSectionHeader>, ElfError>;
 
 /// Loaded ELF file data
 #[derive(Debug)]
@@ -743,35 +753,40 @@ impl ElfLoader {
                 .map_err(|e| ElfError::IoError(e.to_string()))?;
 
             // Parse section header with string table for name resolution
-            if let Some((name, sh_type, sh_addr, sh_offset, sh_size)) =
-                Self::parse_section_header(&buf, shstrtab.as_deref())?
-            {
+            if let Some(section) = Self::parse_section_header(&buf, shstrtab.as_deref())? {
+                const SHT_PROGBITS: u32 = 1;
+                const SHT_SYMTAB: u32 = 2;
+                const SHT_STRTAB: u32 = 3;
+                const SHT_NOBITS: u32 = 8;
+                const SHF_ALLOC: u64 = 0x2;
                 // Check for .signature section
-                if name == ".signature" && sh_type == 1 {
-                    // SHT_PROGBITS
+                if section.name == ".signature" && section.sh_type == SHT_PROGBITS {
                     signature_section = Some(SignatureInfo {
-                        vaddr: sh_addr,
-                        size: sh_size,
-                        file_offset: sh_offset,
+                        vaddr: section.sh_addr,
+                        size: section.sh_size,
+                        file_offset: section.sh_offset,
                     });
                 }
                 // Check for .tohost section
-                if name == ".tohost" && sh_type == 1 {
-                    // SHT_PROGBITS
-                    tohost_addr = Some(sh_addr);
+                if section.name == ".tohost" && section.sh_type == SHT_PROGBITS {
+                    tohost_addr = Some(section.sh_addr);
                 }
-                // Check for .fromhost section
-                if name == ".fromhost" && sh_type == 1 {
-                    // SHT_PROGBITS
-                    fromhost_addr = Some(sh_addr);
+                // Check for allocated `.fromhost` section large enough to hold
+                // one 8-byte doubleword (PROGBITS or NOBITS).
+                if section.name == ".fromhost"
+                    && (section.sh_flags & SHF_ALLOC) != 0
+                    && (section.sh_type == SHT_PROGBITS || section.sh_type == SHT_NOBITS)
+                    && section.sh_size >= 8
+                {
+                    fromhost_addr = Some(section.sh_addr);
                 }
-                // Record .symtab section info (SHT_SYMTAB = 2)
-                if name == ".symtab" && sh_type == 2 {
-                    symtab_info = Some((sh_offset, sh_size));
+                // Record .symtab section info
+                if section.name == ".symtab" && section.sh_type == SHT_SYMTAB {
+                    symtab_info = Some((section.sh_offset, section.sh_size));
                 }
-                // Record .strtab section info (SHT_STRTAB = 3)
-                if name == ".strtab" && sh_type == 3 {
-                    strtab_info = Some((sh_offset, sh_size));
+                // Record .strtab section info
+                if section.name == ".strtab" && section.sh_type == SHT_STRTAB {
+                    strtab_info = Some((section.sh_offset, section.sh_size));
                 }
             }
         }
@@ -934,7 +949,7 @@ impl ElfLoader {
 
         let sh_name_offset = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
         let sh_type = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
-        let _sh_flags = u64::from_le_bytes([
+        let sh_flags = u64::from_le_bytes([
             buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
         ]);
         let sh_addr = u64::from_le_bytes([
@@ -955,7 +970,14 @@ impl ElfLoader {
             format!("sh_{}", sh_name_offset)
         };
 
-        Ok(Some((name, sh_type, sh_addr, sh_offset, sh_size)))
+        Ok(Some(ParsedSectionHeader {
+            name,
+            sh_type,
+            sh_flags,
+            sh_addr,
+            sh_offset,
+            sh_size,
+        }))
     }
 
     /// Get a null-terminated string from the string table at the given offset

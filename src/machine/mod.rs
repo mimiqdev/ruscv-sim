@@ -1222,7 +1222,6 @@ struct HostView {
     memory: SharedMemory,
     writer: HostMemory,
     tohost_offset: Option<u64>,
-    fromhost_offset: Option<u64>,
 }
 struct Inner {
     config: MachineConfig,
@@ -1335,7 +1334,6 @@ impl Machine {
             memory: Arc::new(Mutex::new(writer.clone())),
             writer,
             tohost_offset: installed.platform.ram_tohost_offset,
-            fromhost_offset: installed.platform.ram_fromhost_offset,
         };
         host_port::attach(
             &mut installed,
@@ -1600,7 +1598,8 @@ impl Machine {
     }
     pub fn receive_uart(&self, byte: u8) -> Result<(), MachineError> {
         let generation = self.status()?.generation;
-        let _lease = Lease::host(&self.inner.gate, generation)?.ok_or(MachineError::Busy)?;
+        let _lease =
+            Lease::host_boundary(&self.inner.gate, generation)?.ok_or(MachineError::Busy)?;
         let domain = self
             .inner
             .installed
@@ -1614,10 +1613,11 @@ impl Machine {
     }
 
     /// Asserts or deasserts one PLIC external interrupt source level
-    /// (`1..SYSTEM_BUS_PLIC_NUM_SOURCES`) under host admission.
+    /// (`1..SYSTEM_BUS_PLIC_NUM_SOURCES`) under boundary-exclusive host admission.
     pub fn set_external_irq(&self, source_id: u32, level: bool) -> Result<(), MachineError> {
         let generation = self.status()?.generation;
-        let _lease = Lease::host(&self.inner.gate, generation)?.ok_or(MachineError::Busy)?;
+        let _lease =
+            Lease::host_boundary(&self.inner.gate, generation)?.ok_or(MachineError::Busy)?;
         let domain = self
             .inner
             .installed
@@ -1631,31 +1631,50 @@ impl Machine {
     }
 
     /// Writes one 64-bit host-to-guest value to the installed image's
-    /// RAM-resident `fromhost` doubleword under host admission.
+    /// RAM-resident `fromhost` doubleword under boundary-exclusive host admission.
     pub fn write_fromhost(&self, value: u64) -> Result<(), MachineError> {
-        let view = self.host_view()?;
-        let offset = view.fromhost_offset.ok_or(MachineError::NoRamFromhost)?;
-        let _lease =
-            Lease::host(&self.inner.gate, view.writer.generation)?.ok_or(MachineError::Busy)?;
-        view.writer.ram.write_dword(offset, value)?;
-        Ok(())
-    }
-
-    /// Reads the installed image's RAM-resident `fromhost` doubleword.
-    pub fn read_fromhost(&self) -> Result<u64, MachineError> {
-        let status = self.status()?;
-        if status.uncertain {
+        let generation = self.status()?.generation;
+        let mut lease =
+            Lease::host_boundary(&self.inner.gate, generation)?.ok_or(MachineError::Busy)?;
+        let domain = self
+            .inner
+            .installed
+            .try_lock()
+            .map_err(|_| MachineError::Busy)?;
+        let result = domain
+            .as_ref()
+            .ok_or(MachineError::NoImage)?
+            .platform
+            .write_fromhost(value);
+        if matches!(result, Err(MachineError::Memory(MemoryError::Unknown(_)))) {
+            lease.mark_unknown();
             return Err(MachineError::UnknownCompletion);
         }
-        if status.lifecycle == Lifecycle::TornDown {
-            return Err(MachineError::TornDown);
+        result
+    }
+
+    /// Reads the installed image's RAM-resident `fromhost` doubleword under
+    /// boundary-exclusive host admission (pinning the generation across the
+    /// transfer and propagating unknown transport completion into admission).
+    pub fn read_fromhost(&self) -> Result<u64, MachineError> {
+        let generation = self.status()?.generation;
+        let mut lease =
+            Lease::host_boundary(&self.inner.gate, generation)?.ok_or(MachineError::Busy)?;
+        let domain = self
+            .inner
+            .installed
+            .try_lock()
+            .map_err(|_| MachineError::Busy)?;
+        let result = domain
+            .as_ref()
+            .ok_or(MachineError::NoImage)?
+            .platform
+            .read_fromhost();
+        if matches!(result, Err(MachineError::Memory(MemoryError::Unknown(_)))) {
+            lease.mark_unknown();
+            return Err(MachineError::UnknownCompletion);
         }
-        let view = self.host_view()?;
-        let offset = view.fromhost_offset.ok_or(MachineError::NoRamFromhost)?;
-        if view.writer.generation != status.generation {
-            return Err(MachineError::Busy);
-        }
-        Ok(view.writer.ram.read_dword(offset)?)
+        result
     }
     pub fn teardown(&self) -> Result<(), MachineError> {
         let mut admission = lock(&self.inner.gate)?;

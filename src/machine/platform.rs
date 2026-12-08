@@ -314,21 +314,21 @@ impl Platform {
         let ram_tohost_offset = offset
             .filter(|offset| crate::memory::contains_range(0, image.memory_size(), *offset, 8));
         let declared_fromhost = image.fromhost();
-        let selected_fromhost = match config.platform {
-            PlatformKind::Native => config.fromhost_override.or(declared_fromhost),
+        let ram_fromhost_offset = match config.platform {
+            PlatformKind::Native => config
+                .fromhost_override
+                .or(declared_fromhost)
+                // Validate eight-byte alignment in the native bus address space
+                // before converting to a storage offset (segments may start at
+                // non-8-byte-aligned addresses).
+                .filter(|addr| addr.is_multiple_of(8))
+                .and_then(|addr| addr.checked_sub(image.base_addr())),
             PlatformKind::Flat => declared_fromhost
                 .and_then(|addr| addr.checked_sub(image.base_addr()))
-                .or(config.fromhost_override),
-        };
-        let ram_fromhost_offset = selected_fromhost
-            .and_then(|addr| match config.platform {
-                PlatformKind::Native => addr.checked_sub(image.base_addr()),
-                PlatformKind::Flat => Some(addr),
-            })
-            .filter(|offset| {
-                offset.is_multiple_of(8)
-                    && crate::memory::contains_range(0, image.memory_size(), *offset, 8)
-            });
+                .or(config.fromhost_override)
+                .filter(|offset| offset.is_multiple_of(8)),
+        }
+        .filter(|offset| crate::memory::contains_range(0, image.memory_size(), *offset, 8));
         Ok(Self {
             ram,
             typed,
@@ -739,6 +739,31 @@ impl Platform {
             return Err(MachineError::InvalidExternalIrq(source_id));
         }
         Ok(())
+    }
+
+    /// Writes one 64-bit host-to-guest value to the RAM-resident `fromhost`
+    /// mailbox via byte-span transfer (supporting non-8-byte-aligned segment
+    /// bases while preserving bus-address alignment).
+    pub fn write_fromhost(&self, value: u64) -> Result<(), MachineError> {
+        let offset = self
+            .ram_fromhost_offset
+            .ok_or(MachineError::NoRamFromhost)?;
+        self.ram.host_write(offset, &value.to_le_bytes())?;
+        Ok(())
+    }
+
+    /// Reads the RAM-resident `fromhost` mailbox via byte-span transfer.
+    pub fn read_fromhost(&self) -> Result<u64, MachineError> {
+        let offset = self
+            .ram_fromhost_offset
+            .ok_or(MachineError::NoRamFromhost)?;
+        let bytes = self.ram.host_read(offset, 8)?;
+        let raw: [u8; 8] = bytes.try_into().map_err(|_| {
+            MachineError::Memory(crate::memory::MemoryError::Backend(
+                "short fromhost read".into(),
+            ))
+        })?;
+        Ok(u64::from_le_bytes(raw))
     }
     pub fn signature(&self, image: &LoadImage) -> Option<Result<Vec<u8>, String>> {
         image.signature().map(|info| {

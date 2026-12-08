@@ -10,16 +10,21 @@ mod common;
 
 use common::public_elf::{self as elf, BASE, TOHOST};
 use ruscv_sim::blocking::{
-    BlockingDeviceTarget, BlockingTransaction, DeviceTargets, Transport, ZeroDelayRam,
+    BlockingCommand, BlockingDebug, BlockingDeviceTarget, BlockingResponseStatus, BlockingTarget,
+    BlockingTransaction, DeviceTargets, Femtoseconds, Transport, ZeroDelayRam,
 };
 use ruscv_sim::core::StepOutcome;
 use ruscv_sim::elf::LoadImage;
+use ruscv_sim::executor::SystemBus;
 use ruscv_sim::machine::{Machine, MachineConfig, MachineError, PlatformKind};
+use ruscv_sim::memory::{MemoryInterface, SimpleMemory};
+use ruscv_sim::peripherals::Uart16550;
+use ruscv_sim::physical::{PhysicalBackend, PhysicalRequest, PhysicalWidth};
 use ruscv_sim::{
     SYSTEM_BUS_PLIC_BASE, SYSTEM_BUS_PLIC_NUM_SOURCES, SYSTEM_BUS_PLIC_UART_SOURCE,
     SYSTEM_BUS_UART_BASE,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 
 const PLIC_PRIORITY_BASE: u64 = SYSTEM_BUS_PLIC_BASE;
 const PLIC_ENABLE_CTX0: u64 = SYSTEM_BUS_PLIC_BASE + 0x2000;
@@ -466,8 +471,10 @@ fn plic_multi_source_level_gateway_m_mode_wfi_repend_and_reset() {
     let tohost = step_until_tohost(&machine, 64);
     assert_eq!(tohost & 0xffff, (2u64 << 8) | (SRC as u64));
 
-    // Reset isolation: assert IRQ 31, fresh_reset(), verify IRQ 31 does NOT leak into new generation.
-    machine.set_external_irq(31, true).expect("assert src 31");
+    // Reset isolation: assert the SAME source `SRC` (5) that the post-reset guest
+    // enables, then `fresh_reset()` and verify the new generation remains in WFI
+    // (a leaked source 5 would immediately wake it).
+    machine.set_external_irq(SRC, true).expect("assert src 5");
     machine.request_quiesce().expect("quiesce");
     machine.try_drain().expect("drain");
     machine.fresh_reset().expect("fresh_reset");
@@ -908,4 +915,552 @@ fn htif_fromhost_elf_symbol_roundtrip_native_tlm_and_reset() {
         flat.set_external_irq(1, true),
         Err(MachineError::NoPlic)
     ));
+}
+
+fn plic_write_word(bus: &mut SystemBus, addr: u64, val: u32) {
+    let bytes = val.to_le_bytes();
+    let req = PhysicalRequest::data_write(addr, PhysicalWidth::Word, &bytes).unwrap();
+    bus.transact(&req).expect("plic write");
+}
+
+fn plic_read_word(bus: &mut SystemBus, addr: u64) -> u32 {
+    let req = PhysicalRequest::data_read(addr, PhysicalWidth::Word).unwrap();
+    let resp = bus.transact(&req).expect("plic read");
+    u32::from_le_bytes(resp.read_bytes().unwrap().try_into().unwrap())
+}
+
+#[test]
+fn plic_nested_claim_keeps_first_source_in_service_until_own_complete() {
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x1000)));
+    let uart = Arc::new(Mutex::new(Uart16550::new(SYSTEM_BUS_UART_BASE)));
+    let mut bus = SystemBus::new(ram, uart, BASE, 0x1000);
+
+    // Enable sources 5 (higher priority 4) and 7 (lower priority 2) on context 0.
+    plic_write_word(&mut bus, PLIC_PRIORITY_BASE + 5 * 4, 4);
+    plic_write_word(&mut bus, PLIC_PRIORITY_BASE + 7 * 4, 2);
+    plic_write_word(&mut bus, PLIC_ENABLE_CTX0, (1 << 5) | (1 << 7));
+    plic_write_word(&mut bus, PLIC_THRESHOLD_CTX0, 0);
+
+    // Assert both sources and keep both asserted across nested claim/complete.
+    assert!(bus.set_plic_source_level(5, true));
+    assert!(bus.set_plic_source_level(7, true));
+
+    // Nested claims on context 0: first claims 5, second claims 7 before 5 completes.
+    assert_eq!(plic_read_word(&mut bus, PLIC_CLAIM_CTX0), 5);
+    assert_eq!(plic_read_word(&mut bus, PLIC_CLAIM_CTX0), 7);
+    assert!(!bus.machine_interrupt_lines().meip);
+
+    // Completing 7 re-pends 7 (still asserted), but MUST NOT re-pend 5 (still in-service!).
+    plic_write_word(&mut bus, PLIC_CLAIM_CTX0, 7);
+    let pending = plic_read_word(&mut bus, SYSTEM_BUS_PLIC_BASE + 0x1000);
+    assert_eq!(
+        pending & (1 << 5),
+        0,
+        "source 5 must stay in-service until its own completion"
+    );
+    assert_ne!(
+        pending & (1 << 7),
+        0,
+        "completed asserted source 7 re-pends"
+    );
+    assert_eq!(plic_read_word(&mut bus, PLIC_CLAIM_CTX0), 7);
+
+    // Completing 5 now releases source 5 from service and re-pends it (still asserted).
+    plic_write_word(&mut bus, PLIC_CLAIM_CTX0, 5);
+    let pending_after = plic_read_word(&mut bus, SYSTEM_BUS_PLIC_BASE + 0x1000);
+    assert_ne!(
+        pending_after & (1 << 5),
+        0,
+        "source 5 must re-pend once its own completion arrives"
+    );
+    assert_eq!(plic_read_word(&mut bus, PLIC_CLAIM_CTX0), 5);
+}
+
+#[test]
+fn typed_uart_accesses_reconcile_plic_source_10() {
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x1000)));
+    let uart = Arc::new(Mutex::new(Uart16550::new(SYSTEM_BUS_UART_BASE)));
+    let mut bus = SystemBus::new(ram, uart.clone(), BASE, 0x1000);
+
+    // Enable PLIC source 10 on context 0.
+    plic_write_word(
+        &mut bus,
+        PLIC_PRIORITY_BASE + (SYSTEM_BUS_PLIC_UART_SOURCE as u64) * 4,
+        2,
+    );
+    plic_write_word(&mut bus, PLIC_ENABLE_CTX0, 1 << SYSTEM_BUS_PLIC_UART_SOURCE);
+    plic_write_word(&mut bus, PLIC_THRESHOLD_CTX0, 0);
+
+    // Queue a byte while UART interrupts are disabled, then enable MCR.OUT2 + IER.ERBFI
+    // through the typed `MemoryInterface::write_byte` path.
+    uart.lock().unwrap().receive_byte(b'X');
+    bus.write_byte(SYSTEM_BUS_UART_BASE + 4, 0x08)
+        .expect("typed MCR write");
+    assert!(!bus.machine_interrupt_lines().meip);
+    bus.write_byte(SYSTEM_BUS_UART_BASE + 1, 0x01)
+        .expect("typed IER write");
+    assert!(
+        bus.machine_interrupt_lines().meip,
+        "typed IER write with queued RX byte must assert PLIC source 10"
+    );
+
+    // Claim PLIC 10, drain the last byte via typed `MemoryInterface::read_byte(RBR)`,
+    // then complete PLIC 10: source 10 must NOT spuriously re-pend.
+    assert_eq!(
+        plic_read_word(&mut bus, PLIC_CLAIM_CTX0),
+        SYSTEM_BUS_PLIC_UART_SOURCE
+    );
+    assert_eq!(
+        bus.read_byte(SYSTEM_BUS_UART_BASE).expect("typed RBR read"),
+        b'X'
+    );
+    plic_write_word(&mut bus, PLIC_CLAIM_CTX0, SYSTEM_BUS_PLIC_UART_SOURCE);
+    assert!(
+        !bus.machine_interrupt_lines().meip,
+        "typed RBR drain must drop UART IRQ level before PLIC completion"
+    );
+
+    // Overrun RX FIFO with ELSI enabled via typed write, claim PLIC 10, clear OE via
+    // typed `MemoryInterface::read_byte(LSR)`, then complete PLIC 10: must NOT re-pend.
+    bus.write_byte(SYSTEM_BUS_UART_BASE + 1, 0x04)
+        .expect("typed IER = ELSI");
+    for b in 0u8..17 {
+        uart.lock().unwrap().receive_byte(b);
+    }
+    bus.write_byte(SYSTEM_BUS_UART_BASE + 1, 0x04)
+        .expect("re-trigger typed ELSI reconcile");
+    assert!(bus.machine_interrupt_lines().meip);
+    assert_eq!(
+        plic_read_word(&mut bus, PLIC_CLAIM_CTX0),
+        SYSTEM_BUS_PLIC_UART_SOURCE
+    );
+    let lsr = bus
+        .read_byte(SYSTEM_BUS_UART_BASE + 5)
+        .expect("typed LSR read");
+    assert_ne!(lsr & 0x02, 0, "OE observed");
+    plic_write_word(&mut bus, PLIC_CLAIM_CTX0, SYSTEM_BUS_PLIC_UART_SOURCE);
+    assert!(
+        !bus.machine_interrupt_lines().meip,
+        "typed LSR read clearing OE must drop UART IRQ level before PLIC completion"
+    );
+}
+
+struct ReentrantCheckingRam {
+    mem: Mutex<Vec<u8>>,
+    base: u64,
+    machine: Mutex<Option<Machine>>,
+    checked: Mutex<Option<(bool, bool, bool, bool)>>,
+}
+
+impl BlockingTarget for ReentrantCheckingRam {
+    fn declared_max_delay(&self) -> Femtoseconds {
+        Femtoseconds::ZERO
+    }
+    fn b_transport(&self, transaction: &mut BlockingTransaction<'_>) {
+        if let Some(m) = self.machine.lock().unwrap().clone() {
+            let mut slot = self.checked.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some((
+                    matches!(m.write_fromhost(1), Err(MachineError::Busy)),
+                    matches!(m.read_fromhost(), Err(MachineError::Busy)),
+                    matches!(m.set_external_irq(1, true), Err(MachineError::Busy)),
+                    matches!(m.receive_uart(b'A'), Err(MachineError::Busy)),
+                ));
+            }
+        }
+        let off = (transaction.address() - self.base) as usize;
+        let len = transaction.data_length();
+        let mut mem = self.mem.lock().unwrap();
+        match transaction.command() {
+            BlockingCommand::Read => transaction.data_mut().copy_from_slice(&mem[off..off + len]),
+            BlockingCommand::Write => mem[off..off + len].copy_from_slice(transaction.data()),
+        }
+        transaction.set_status(BlockingResponseStatus::Ok);
+    }
+    fn transport_dbg(&self, request: &mut BlockingDebug<'_>) -> usize {
+        let off = (request.address() - self.base) as usize;
+        let len = request.data().len();
+        let mut mem = self.mem.lock().unwrap();
+        match request.command() {
+            BlockingCommand::Read => request.data_mut().copy_from_slice(&mem[off..off + len]),
+            BlockingCommand::Write => mem[off..off + len].copy_from_slice(request.data()),
+        }
+        len
+    }
+    fn transport_reset(&self) -> bool {
+        self.mem.lock().unwrap().fill(0);
+        true
+    }
+}
+
+#[test]
+fn mailbox_and_irq_rejected_during_active_hart_turn() {
+    const FROMHOST: u64 = TOHOST + 8;
+    let code = [elf::addi(1, 0, 1), jal(0, 0)];
+    let image = Arc::new(
+        LoadImage::parse(&build_elf_with_symbols(&code, Some(FROMHOST), false)).expect("valid ELF"),
+    );
+    let ram = Arc::new(ReentrantCheckingRam {
+        mem: Mutex::new(vec![0u8; 0x10000]),
+        base: BASE,
+        machine: Mutex::new(None),
+        checked: Mutex::new(None),
+    });
+    let mut config = MachineConfig::new(PlatformKind::Native);
+    config.transport = Transport::tlm(ram.clone());
+    let machine = Machine::new(config);
+    machine.install(image).expect("install");
+    machine.resume().expect("resume");
+    *ram.machine.lock().unwrap() = Some(machine.clone());
+
+    let _ = machine.step(false).expect("step");
+    let results = ram
+        .checked
+        .lock()
+        .unwrap()
+        .expect("b_transport must have run and checked admission");
+    assert_eq!(
+        results,
+        (true, true, true, true),
+        "write_fromhost, read_fromhost, set_external_irq, and receive_uart must return Busy during a Hart turn"
+    );
+}
+
+type PauseBarriers = (Arc<Barrier>, Arc<Barrier>);
+
+struct BlockingDbgRam {
+    mem: Mutex<Vec<u8>>,
+    base: u64,
+    pause_on_read: Arc<Mutex<Option<PauseBarriers>>>,
+    panic_on_dbg: Arc<Mutex<bool>>,
+}
+
+impl BlockingTarget for BlockingDbgRam {
+    fn declared_max_delay(&self) -> Femtoseconds {
+        Femtoseconds::ZERO
+    }
+    fn b_transport(&self, transaction: &mut BlockingTransaction<'_>) {
+        let off = (transaction.address() - self.base) as usize;
+        let len = transaction.data_length();
+        let mut mem = self.mem.lock().unwrap();
+        match transaction.command() {
+            BlockingCommand::Read => transaction.data_mut().copy_from_slice(&mem[off..off + len]),
+            BlockingCommand::Write => mem[off..off + len].copy_from_slice(transaction.data()),
+        }
+        transaction.set_status(BlockingResponseStatus::Ok);
+    }
+    fn transport_dbg(&self, request: &mut BlockingDebug<'_>) -> usize {
+        if *self.panic_on_dbg.lock().unwrap() {
+            panic!("simulated transport_dbg failure");
+        }
+        if request.command() == BlockingCommand::Read {
+            if let Some((entered, release)) = self.pause_on_read.lock().unwrap().take() {
+                entered.wait();
+                release.wait();
+            }
+        }
+        let off = (request.address() - self.base) as usize;
+        let len = request.data().len();
+        let mut mem = self.mem.lock().unwrap();
+        match request.command() {
+            BlockingCommand::Read => request.data_mut().copy_from_slice(&mem[off..off + len]),
+            BlockingCommand::Write => mem[off..off + len].copy_from_slice(request.data()),
+        }
+        len
+    }
+    fn transport_reset(&self) -> bool {
+        self.mem.lock().unwrap().fill(0);
+        true
+    }
+}
+
+#[test]
+fn read_fromhost_pins_generation_and_blocks_drain_until_complete() {
+    const FROMHOST: u64 = TOHOST + 8;
+    let code = [elf::addi(1, 0, 1), jal(0, 0)];
+    let image = Arc::new(
+        LoadImage::parse(&build_elf_with_symbols(&code, Some(FROMHOST), false)).expect("valid ELF"),
+    );
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let ram = Arc::new(BlockingDbgRam {
+        mem: Mutex::new(vec![0u8; 0x10000]),
+        base: BASE,
+        pause_on_read: Arc::new(Mutex::new(None)),
+        panic_on_dbg: Arc::new(Mutex::new(false)),
+    });
+    let mut config = MachineConfig::new(PlatformKind::Native);
+    config.transport = Transport::tlm(ram.clone());
+    let machine = Machine::new(config);
+    machine.install(image).expect("install");
+    machine.resume().expect("resume");
+    machine.write_fromhost(0x1122_3344_5566_7788).unwrap();
+
+    *ram.pause_on_read.lock().unwrap() = Some((entered.clone(), release.clone()));
+    let reader_machine = machine.clone();
+    let reader = std::thread::spawn(move || reader_machine.read_fromhost());
+
+    entered.wait();
+    // While read_fromhost is in flight: step must return Busy, and quiesce + try_drain
+    // MUST return Busy (reset cannot acknowledge drain across an in-flight read).
+    assert!(matches!(machine.step(false), Err(MachineError::Busy)));
+    machine.request_quiesce().expect("request_quiesce");
+    assert!(matches!(machine.try_drain(), Err(MachineError::Busy)));
+    assert!(matches!(machine.fresh_reset(), Err(MachineError::Busy)));
+
+    release.wait();
+    assert_eq!(reader.join().unwrap().unwrap(), 0x1122_3344_5566_7788);
+    machine
+        .try_drain()
+        .expect("drain succeeds once read finishes");
+}
+
+#[test]
+fn unknown_fromhost_transfer_marks_machine_uncertain() {
+    const FROMHOST: u64 = TOHOST + 8;
+    let code = [elf::addi(1, 0, 1), jal(0, 0)];
+    let image = Arc::new(
+        LoadImage::parse(&build_elf_with_symbols(&code, Some(FROMHOST), false)).expect("valid ELF"),
+    );
+
+    for test_write in [true, false] {
+        let ram = Arc::new(BlockingDbgRam {
+            mem: Mutex::new(vec![0u8; 0x10000]),
+            base: BASE,
+            pause_on_read: Arc::new(Mutex::new(None)),
+            panic_on_dbg: Arc::new(Mutex::new(false)),
+        });
+        let mut config = MachineConfig::new(PlatformKind::Native);
+        config.transport = Transport::tlm(ram.clone());
+        let machine = Machine::new(config);
+        machine.install(image.clone()).expect("install");
+        machine.resume().expect("resume");
+
+        *ram.panic_on_dbg.lock().unwrap() = true;
+        if test_write {
+            assert!(matches!(
+                machine.write_fromhost(0xdead_beef),
+                Err(MachineError::UnknownCompletion)
+            ));
+        } else {
+            assert!(matches!(
+                machine.read_fromhost(),
+                Err(MachineError::UnknownCompletion)
+            ));
+        }
+        let status = machine.status().unwrap();
+        assert!(status.uncertain, "test_write={test_write}");
+        assert!(status.failed, "test_write={test_write}");
+        assert!(matches!(
+            machine.set_external_irq(1, true),
+            Err(MachineError::UnknownCompletion)
+        ));
+        assert!(matches!(
+            machine.receive_uart(b'Z'),
+            Err(MachineError::UnknownCompletion)
+        ));
+        assert!(matches!(
+            machine.write_fromhost(1),
+            Err(MachineError::UnknownCompletion)
+        ));
+        assert!(matches!(
+            machine.read_fromhost(),
+            Err(MachineError::UnknownCompletion)
+        ));
+        assert!(matches!(
+            machine.step(false),
+            Err(MachineError::UnknownCompletion)
+        ));
+        assert!(matches!(
+            machine.try_drain(),
+            Err(MachineError::UnknownCompletion)
+        ));
+    }
+}
+
+/// Build an ELF with custom `base` and custom `.fromhost` section header fields
+/// (no `.symtab`, to exercise section-based `.fromhost` discovery directly).
+fn build_elf_with_fromhost_section(
+    base: u64,
+    instructions: &[u32],
+    fromhost_addr: u64,
+    fromhost_type: u32,
+    fromhost_flags: u64,
+    fromhost_size: u64,
+) -> Vec<u8> {
+    const SEG_OFF: usize = 0x1000;
+    const FILE_DATA_SIZE: usize = 0x2000;
+    const MEM_SIZE: usize = 0x4000;
+    let names = b"\0.text\0.fromhost\0.shstrtab\0";
+    let shstrtab_off = SEG_OFF + FILE_DATA_SIZE;
+    let shoff = (shstrtab_off + names.len() + 7) & !7;
+    let mut out = vec![0u8; shoff + 4 * 64];
+    let put16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+    let put32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    let put64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+
+    out[0..4].copy_from_slice(b"\x7fELF");
+    out[4] = 2;
+    out[5] = 1;
+    out[6] = 1;
+    put16(&mut out, 16, 2);
+    put16(&mut out, 18, 243);
+    put32(&mut out, 20, 1);
+    put64(&mut out, 24, base);
+    put64(&mut out, 32, 64);
+    put64(&mut out, 40, shoff as u64);
+    put16(&mut out, 52, 64);
+    put16(&mut out, 54, 56);
+    put16(&mut out, 56, 1);
+    put16(&mut out, 58, 64);
+    put16(&mut out, 60, 4);
+    put16(&mut out, 62, 3);
+
+    put32(&mut out, 64, 1);
+    put32(&mut out, 68, 7);
+    put64(&mut out, 72, SEG_OFF as u64);
+    put64(&mut out, 80, base);
+    put64(&mut out, 88, base);
+    put64(&mut out, 96, FILE_DATA_SIZE as u64);
+    put64(&mut out, 104, MEM_SIZE as u64);
+    put64(&mut out, 112, 0x1000);
+
+    for (i, &w) in instructions.iter().enumerate() {
+        put32(&mut out, SEG_OFF + i * 4, w);
+    }
+    out[shstrtab_off..shstrtab_off + names.len()].copy_from_slice(names);
+
+    let sh =
+        |b: &mut [u8], i: usize, name: u32, ty: u32, fl: u64, addr: u64, off: usize, sz: u64| {
+            let o = shoff + i * 64;
+            put32(b, o, name);
+            put32(b, o + 4, ty);
+            put64(b, o + 8, fl);
+            put64(b, o + 16, addr);
+            put64(b, o + 24, off as u64);
+            put64(b, o + 32, sz);
+            put64(b, o + 48, 8);
+        };
+    sh(
+        &mut out,
+        1,
+        1,
+        1,
+        6,
+        base,
+        SEG_OFF,
+        (instructions.len() * 4) as u64,
+    );
+    sh(
+        &mut out,
+        2,
+        7,
+        fromhost_type,
+        fromhost_flags,
+        fromhost_addr,
+        SEG_OFF + 0x100,
+        fromhost_size,
+    );
+    sh(&mut out, 3, 17, 3, 0, 0, shstrtab_off, names.len() as u64);
+    out
+}
+
+#[test]
+fn native_fromhost_validates_bus_address_alignment_for_unaligned_segment_base() {
+    // Load segment starts at 0x8000_0004 (non-8-byte-aligned base).
+    // Guest mailbox at 0x8000_0100 is 8-byte aligned in bus address space (storage offset 0xfc):
+    // MUST be accepted and round-trip on both Native and TLM RAM, and guest `ld` must observe it!
+    const UNALIGNED_BASE: u64 = 0x8000_0004;
+    const ALIGNED_BUS_FH: u64 = 0x8000_0100; // offset = 0xfc (not % 8)
+    const UNALIGNED_BUS_FH: u64 = 0x8000_00fc; // offset = 0xf8 (% 8 == 0, but bus addr not % 8!)
+
+    let mut code = Vec::new();
+    load_u32(&mut code, 27, ALIGNED_BUS_FH);
+    // Read both halves as 32-bit words (RiscvCore enforces storage-offset alignment
+    // for 8-byte `ld` when the segment base itself is only 4-byte aligned).
+    code.push(lw(10, 27, 0));
+    code.push(lw(11, 27, 4));
+    code.push(jal(0, 0));
+
+    let aligned_elf = build_elf_with_fromhost_section(
+        UNALIGNED_BASE,
+        &code,
+        ALIGNED_BUS_FH,
+        1,   // SHT_PROGBITS
+        0x3, // SHF_WRITE | SHF_ALLOC
+        8,
+    );
+    let image = Arc::new(LoadImage::parse(&aligned_elf).expect("valid ELF"));
+    assert_eq!(image.base_addr(), UNALIGNED_BASE);
+    assert_eq!(image.fromhost(), Some(ALIGNED_BUS_FH));
+
+    for use_tlm in [false, true] {
+        let mut config = MachineConfig::new(PlatformKind::Native);
+        if use_tlm {
+            config.transport = Transport::tlm(Arc::new(ZeroDelayRam::new()));
+        }
+        let machine = Machine::new(config);
+        machine.install(image.clone()).expect("install");
+        machine.resume().expect("resume");
+        machine
+            .write_fromhost(0x0123_4567_89ab_cdef)
+            .expect("bus-aligned fromhost at non-8-byte offset must succeed");
+        assert_eq!(
+            machine.read_fromhost().expect("read_fromhost"),
+            0x0123_4567_89ab_cdef,
+            "use_tlm={use_tlm}"
+        );
+        assert_eq!(
+            machine
+                .read_mem(ALIGNED_BUS_FH - UNALIGNED_BASE, 8)
+                .unwrap(),
+            0x0123_4567_89ab_cdefu64.to_le_bytes(),
+            "raw RAM bytes at storage offset 0xfc must match (use_tlm={use_tlm})"
+        );
+        // Step guest `load_u32` + two `lw` reads from 0x8000_0100 / 0x8000_0104.
+        for _ in 0..8 {
+            let _ = machine.step(false).expect("step");
+        }
+        let h = machine.inspect().unwrap().hart;
+        assert_eq!(
+            h.regs[10] as u32, 0x89ab_cdef,
+            "guest lw from 0x8000_0100 must see low word (use_tlm={use_tlm})"
+        );
+        assert_eq!(
+            h.regs[11] as u32, 0x0123_4567,
+            "guest lw from 0x8000_0104 must see high word (use_tlm={use_tlm})"
+        );
+    }
+
+    // Conversely, bus address 0x8000_00fc has storage offset 0xf8 (% 8 == 0) but is NOT
+    // 8-byte aligned on the native bus: MUST be rejected as NoRamFromhost!
+    let unaligned_elf =
+        build_elf_with_fromhost_section(UNALIGNED_BASE, &code, UNALIGNED_BUS_FH, 1, 0x3, 8);
+    let bad_image = Arc::new(LoadImage::parse(&unaligned_elf).expect("valid ELF"));
+    let machine = Machine::new(MachineConfig::new(PlatformKind::Native));
+    machine.install(bad_image).expect("install");
+    machine.resume().expect("resume");
+    assert!(matches!(
+        machine.write_fromhost(1),
+        Err(MachineError::NoRamFromhost)
+    ));
+}
+
+#[test]
+fn fromhost_section_discovery_validates_alloc_type_and_size() {
+    let code = [elf::addi(1, 0, 1), jal(0, 0)];
+    // 1-byte SHF_ALLOC SHT_PROGBITS `.fromhost` -> rejected (must not overflow adjacent data).
+    let tiny = build_elf_with_fromhost_section(BASE, &code, TOHOST + 8, 1, 0x3, 1);
+    assert_eq!(LoadImage::parse(&tiny).unwrap().fromhost(), None);
+
+    // 8-byte SHT_PROGBITS without SHF_ALLOC -> rejected.
+    let no_alloc = build_elf_with_fromhost_section(BASE, &code, TOHOST + 8, 1, 0x0, 8);
+    assert_eq!(LoadImage::parse(&no_alloc).unwrap().fromhost(), None);
+
+    // 8-byte SHF_ALLOC SHT_NOBITS `.fromhost` (stripped ELF BSS mailbox) -> accepted!
+    let nobits = build_elf_with_fromhost_section(BASE, &code, TOHOST + 8, 8, 0x3, 8);
+    assert_eq!(
+        LoadImage::parse(&nobits).unwrap().fromhost(),
+        Some(TOHOST + 8)
+    );
 }

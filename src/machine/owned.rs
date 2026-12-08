@@ -1262,37 +1262,54 @@ impl OwnedMachine {
         self.domain().platform.selected_tohost
     }
 
-    /// Injects one byte into the UART window's receive direction under host
-    /// admission.
+    /// Injects one byte into the UART window's receive direction under
+    /// boundary-exclusive host admission.
     #[cfg(any(test, feature = "capi"))]
     pub(crate) fn receive_uart(&self, byte: u8) -> Result<(), MachineError> {
         let generation = self.control.status()?.generation;
-        let _lease =
-            Lease::host(&self.control.inner.gate, generation)?.ok_or(MachineError::Busy)?;
+        let _lease = Lease::host_boundary(&self.control.inner.gate, generation)?
+            .ok_or(MachineError::Busy)?;
         self.domain().platform.receive_uart(byte)
     }
 
     /// Asserts or deasserts one PLIC external interrupt source level
-    /// (`1..SYSTEM_BUS_PLIC_NUM_SOURCES`) under host admission.
+    /// (`1..SYSTEM_BUS_PLIC_NUM_SOURCES`) under boundary-exclusive host admission.
     #[cfg(any(test, feature = "capi"))]
     pub(crate) fn set_external_irq(&self, source_id: u32, level: bool) -> Result<(), MachineError> {
         let generation = self.control.status()?.generation;
-        let _lease =
-            Lease::host(&self.control.inner.gate, generation)?.ok_or(MachineError::Busy)?;
+        let _lease = Lease::host_boundary(&self.control.inner.gate, generation)?
+            .ok_or(MachineError::Busy)?;
         self.domain().platform.set_external_irq(source_id, level)
     }
 
     /// Writes one 64-bit host-to-guest value to the installed image's
-    /// RAM-resident `fromhost` doubleword under host admission.
+    /// RAM-resident `fromhost` doubleword under boundary-exclusive host admission.
     #[cfg(any(test, feature = "capi"))]
     pub(crate) fn write_fromhost(&self, value: u64) -> Result<(), MachineError> {
-        self.control.write_fromhost(value)
+        let generation = self.control.status()?.generation;
+        let mut lease = Lease::host_boundary(&self.control.inner.gate, generation)?
+            .ok_or(MachineError::Busy)?;
+        let result = self.domain().platform.write_fromhost(value);
+        if matches!(result, Err(MachineError::Memory(MemoryError::Unknown(_)))) {
+            lease.mark_unknown();
+            return Err(MachineError::UnknownCompletion);
+        }
+        result
     }
 
-    /// Reads the installed image's RAM-resident `fromhost` doubleword.
+    /// Reads the installed image's RAM-resident `fromhost` doubleword under
+    /// boundary-exclusive host admission.
     #[cfg(any(test, feature = "capi"))]
     pub(crate) fn read_fromhost(&self) -> Result<u64, MachineError> {
-        self.control.read_fromhost()
+        let generation = self.control.status()?.generation;
+        let mut lease = Lease::host_boundary(&self.control.inner.gate, generation)?
+            .ok_or(MachineError::Busy)?;
+        let result = self.domain().platform.read_fromhost();
+        if matches!(result, Err(MachineError::Memory(MemoryError::Unknown(_)))) {
+            lease.mark_unknown();
+            return Err(MachineError::UnknownCompletion);
+        }
+        result
     }
 
     /// Replace Platform `mtime` directly, as a guest CLINT write would.

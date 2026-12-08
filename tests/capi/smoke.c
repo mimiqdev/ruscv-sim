@@ -2480,6 +2480,25 @@ static int32_t bidir_uart_reset_cb(void *user)
     return 1;
 }
 
+typedef struct {
+    ruscv_machine *handle;
+    int32_t irq_status;
+    int32_t rx_status;
+    int32_t fh_write_status;
+    int32_t fh_read_status;
+} foreign_bidir_call;
+
+static void *foreign_bidir_thread(void *arg)
+{
+    foreign_bidir_call *call = (foreign_bidir_call *)arg;
+    uint64_t val = 0u;
+    call->irq_status = ruscv_machine_set_external_irq(call->handle, 3u, 1);
+    call->rx_status = ruscv_machine_uart_receive(call->handle, 'X');
+    call->fh_write_status = ruscv_machine_htif_fromhost(call->handle, 1u);
+    call->fh_read_status = ruscv_machine_htif_read_fromhost(call->handle, &val);
+    return NULL;
+}
+
 static void host_interrupts_and_bidir_case(const char *bidir_guest, const char *plain_guest)
 {
     ruscv_machine *handle = NULL;
@@ -2497,10 +2516,14 @@ static void host_interrupts_and_bidir_case(const char *bidir_guest, const char *
               ruscv_machine_htif_read_fromhost(NULL, NULL) == RUSCV_ERROR_INVALID_ARGUMENT,
           "host input entries reject NULL handles and NULL outputs");
 
-    /* 1. Native handle: in-tree UART RX -> PLIC 10 + `.fromhost` round-trip + reset. */
+    /* 1. Native handle: foreign-thread refusal, sensitive reset isolation,
+     *    in-tree UART RX -> PLIC 10 + `.fromhost` round-trip, and panic poison. */
     handle = create_machine(NULL, RUSCV_ISA_RV64IMAFDC, TICK_FS, &status);
     check(status == RUSCV_OK && handle != NULL, "create native handle for bidir smoke");
     if (handle != NULL) {
+        pthread_t thread;
+        foreign_bidir_call foreign;
+
         check(ruscv_machine_set_external_irq(handle, 1u, 1) == RUSCV_ERROR_NO_IMAGE &&
                   ruscv_machine_uart_receive(handle, 'A') == RUSCV_ERROR_NO_IMAGE &&
                   ruscv_machine_htif_fromhost(handle, 1u) == RUSCV_ERROR_NO_IMAGE &&
@@ -2520,10 +2543,33 @@ static void host_interrupts_and_bidir_case(const char *bidir_guest, const char *
                       RUSCV_ERROR_INVALID_ARGUMENT,
               "set_external_irq rejects source 0 and source 32");
 
-        /* Run grant 1 into WFI wait. */
+        /* Foreign thread must be rejected for all four new entries. */
+        memset(&foreign, 0, sizeof(foreign));
+        foreign.handle = handle;
+        check(pthread_create(&thread, NULL, foreign_bidir_thread, &foreign) == 0 &&
+                  pthread_join(thread, NULL) == 0 &&
+                  foreign.irq_status == RUSCV_ERROR_NOT_CREATOR_THREAD &&
+                  foreign.rx_status == RUSCV_ERROR_NOT_CREATOR_THREAD &&
+                  foreign.fh_write_status == RUSCV_ERROR_NOT_CREATOR_THREAD &&
+                  foreign.fh_read_status == RUSCV_ERROR_NOT_CREATOR_THREAD,
+              "all four host input entries reject calls from a foreign thread");
+
+        /* Sensitive reset isolation: leave source 3 asserted, a byte queued in UART RX,
+         * and `.fromhost` non-zero WITHOUT letting the guest consume them, then reset
+         * and verify none of them leak into the new generation. */
         status = grant(handle, 0, 100u * TICK_FS, RUSCV_TURNS_UNBOUNDED, &g1);
         check(status == RUSCV_OK && g1.facts.waiting == 1 && g1.facts.deadline_reached == 1,
               "bidir guest parks in WFI across grant 1");
+        check(ruscv_machine_set_external_irq(handle, 3u, 1) == RUSCV_OK &&
+                  ruscv_machine_uart_receive(handle, 0x77u) == RUSCV_OK &&
+                  ruscv_machine_htif_fromhost(handle, 0x55u) == RUSCV_OK,
+              "seed unconsumed external IRQ, UART RX byte, and .fromhost before reset");
+        check(ruscv_machine_reset(handle) == RUSCV_OK, "reset with pending host inputs");
+        check(ruscv_machine_htif_read_fromhost(handle, &fh) == RUSCV_OK && fh == 0u,
+              "reset cleared unconsumed .fromhost to zero");
+        status = grant(handle, 0, 100u * TICK_FS, RUSCV_TURNS_UNBOUNDED, &g1);
+        check(status == RUSCV_OK && g1.facts.waiting == 1 && g1.facts.deadline_reached == 1,
+              "reset cleared unconsumed source 3 and UART RX so new generation stays in WFI");
 
         /* Push `.fromhost` value 0x11 and UART RX byte 0x22 -> wakes via PLIC source 10. */
         check(ruscv_machine_htif_read_fromhost(handle, &fh) == RUSCV_OK && fh == 0u,
@@ -2546,13 +2592,11 @@ static void host_interrupts_and_bidir_case(const char *bidir_guest, const char *
                   ruscv_machine_htif_read_fromhost(handle, &fh) == RUSCV_ERROR_MACHINE,
               "terminal exited run refuses all four host input entries");
 
-        /* Reset clears IRQ/UART/fromhost; now wake using external IRQ source 3 directly. */
+        /* Reset and wake using external IRQ source 3 directly (with pre-claim deassert). */
         check(ruscv_machine_reset(handle) == RUSCV_OK, "reset bidir handle");
-        check(ruscv_machine_htif_read_fromhost(handle, &fh) == RUSCV_OK && fh == 0u,
-              "reset clears .fromhost to zero");
         status = grant(handle, 0, 100u * TICK_FS, RUSCV_TURNS_UNBOUNDED, &g1);
         check(status == RUSCV_OK && g1.facts.waiting == 1,
-              "reset cleared prior UART RX and external IRQ state");
+              "post-reset guest parks in WFI");
         check(ruscv_machine_set_external_irq(handle, 3u, 1) == RUSCV_OK &&
                   ruscv_machine_set_external_irq(handle, 3u, 0) == RUSCV_OK,
               "assert and deassert PLIC source 3 between grants");
@@ -2561,6 +2605,14 @@ static void host_interrupts_and_bidir_case(const char *bidir_guest, const char *
         res = result_of(handle);
         check(status == RUSCV_OK && res.state == RUSCV_RUN_EXITED && res.exit_code == 3u,
               "host-injected PLIC source 3 wakes WFI and survives pre-claim deassert");
+
+        /* Panic-poisoned handle rejects all four new entries with POISONED. */
+        check(ruscv_machine_self_test_panic(handle) == RUSCV_ERROR_PANIC &&
+                  ruscv_machine_set_external_irq(handle, 3u, 1) == RUSCV_ERROR_POISONED &&
+                  ruscv_machine_uart_receive(handle, 1u) == RUSCV_ERROR_POISONED &&
+                  ruscv_machine_htif_fromhost(handle, 1u) == RUSCV_ERROR_POISONED &&
+                  ruscv_machine_htif_read_fromhost(handle, &fh) == RUSCV_ERROR_POISONED,
+              "panic-poisoned handle rejects all four host input entries");
         ruscv_machine_destroy(handle);
     }
 

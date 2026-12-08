@@ -118,9 +118,6 @@ pub struct SystemBus {
     /// the source is not in service (PLIC specification 1.0.0, level gateway).
     /// Bit 1 also backs the simulator-only level word at `0x4000_0000`.
     plic_source_levels: u32,
-    /// In-tree `Uart16550` interrupt line, OR'd onto PLIC source
-    /// [`SYSTEM_BUS_PLIC_UART_SOURCE`] while the UART window is in-tree.
-    uart_irq_level: bool,
     /// Committed-write bookkeeping for the HTIF endpoint (dev-plan §5.6 D-c).
     ///
     /// The endpoint is one eight-byte block, so its exact committed-write
@@ -231,7 +228,6 @@ impl SystemBus {
             plic_size: SYSTEM_BUS_PLIC_SIZE,
             gateway_base: SYSTEM_BUS_PLIC_GATEWAY,
             plic_source_levels: 0,
-            uart_irq_level: false,
         }
     }
 
@@ -619,8 +615,7 @@ impl SystemBus {
     }
 
     fn plic_source_in_service(&self, source_id: u32) -> bool {
-        (0..self.plic.num_contexts())
-            .any(|context| self.plic.get_claimed(context) == Some(source_id))
+        self.plic.is_in_service(source_id)
     }
 
     fn plic_source_effective_level(&self, source_id: u32) -> bool {
@@ -629,7 +624,8 @@ impl SystemBus {
         }
         let host_or_gw = (self.plic_source_levels >> source_id) & 1 != 0;
         if source_id == SYSTEM_BUS_PLIC_UART_SOURCE && !self.uart_typed_access_refused() {
-            host_or_gw || self.uart_irq_level
+            let uart_irq = self.uart.lock().is_ok_and(|uart| uart.interrupt_pending());
+            host_or_gw || uart_irq
         } else {
             host_or_gw
         }
@@ -678,31 +674,21 @@ impl SystemBus {
         self.plic_source_effective_level(source_id)
     }
 
-    fn set_in_tree_uart_irq(&mut self, pending: bool) {
-        self.uart_irq_level = pending;
-        self.reconcile_plic_source(SYSTEM_BUS_PLIC_UART_SOURCE);
-    }
-
     fn reconcile_in_tree_uart_irq(&mut self) {
-        let irq = match self.uart.lock() {
-            Ok(uart) => uart.interrupt_pending(),
-            Err(_) => return,
-        };
-        self.set_in_tree_uart_irq(irq);
+        self.reconcile_plic_source(SYSTEM_BUS_PLIC_UART_SOURCE);
     }
 
     /// Delivers one host-to-guest byte to the in-tree UART RX FIFO and
     /// reconciles PLIC source [`SYSTEM_BUS_PLIC_UART_SOURCE`].
     pub(crate) fn receive_in_tree_uart(&mut self, byte: u8) -> Result<(), MemoryError> {
-        let irq = {
+        {
             let mut uart = self
                 .uart
                 .lock()
                 .map_err(|_| MemoryError::Backend("UART lock poisoned".into()))?;
             uart.receive_byte(byte);
-            uart.interrupt_pending()
-        };
-        self.set_in_tree_uart_irq(irq);
+        }
+        self.reconcile_in_tree_uart_irq();
         Ok(())
     }
 
@@ -1035,9 +1021,8 @@ impl SystemBus {
             return match descriptor.category {
                 PhysicalAccessKind::DataRead => {
                     let byte = uart.read_reg(offset);
-                    let irq = uart.interrupt_pending();
                     drop(uart);
-                    self.set_in_tree_uart_irq(irq);
+                    self.reconcile_in_tree_uart_irq();
                     Ok(PhysicalResponse::new(
                         descriptor,
                         PhysicalResponseCompletion::Read(PhysicalResponseBytes::from_slice(&[
@@ -1055,9 +1040,8 @@ impl SystemBus {
                     // byte, and the window's sink publishes it once.  The
                     // UART lock is not held across the host callback.
                     let transmitted = uart.write_reg_reporting(offset, payload[0]);
-                    let irq = uart.interrupt_pending();
                     drop(uart);
-                    self.set_in_tree_uart_irq(irq);
+                    self.reconcile_in_tree_uart_irq();
                     if let Some(byte) = transmitted {
                         self.publish_uart(byte);
                     }
@@ -1299,6 +1283,32 @@ impl SystemBus {
             ),
         ))
     }
+    /// Inner typed byte write (kept separate from PLIC reconciliation so
+    /// stage6 mutation patches on the UART publication block stay intact).
+    fn write_byte_inner(&mut self, addr: u64, value: u8) -> Result<(), MemoryError> {
+        if self.is_ram(addr) {
+            return self.ram.write_byte(addr - self.ram_base, value);
+        }
+        if self.is_uart(addr) {
+            // device D5: a host-served window has no register state to mutate.
+            if self.uart_typed_access_refused() {
+                return Err(MemoryError::InvalidAddress(addr));
+            }
+            let offset = addr - self.uart_base;
+            // device D4: the typed byte write publishes through the UART sink,
+            // exactly as the raw and device paths do.
+            let transmitted = self
+                .uart
+                .lock()
+                .map_err(|_| MemoryError::Backend("UART lock poisoned".into()))?
+                .write_reg_reporting(offset, value);
+            if let Some(byte) = transmitted {
+                self.publish_uart(byte);
+            }
+            return Ok(());
+        }
+        Err(MemoryError::InvalidAddress(addr))
+    }
 }
 
 impl MemoryInterface for SystemBus {
@@ -1420,28 +1430,11 @@ impl MemoryInterface for SystemBus {
     }
 
     fn write_byte(&mut self, addr: u64, value: u8) -> Result<(), MemoryError> {
-        if self.is_ram(addr) {
-            return self.ram.write_byte(addr - self.ram_base, value);
+        let result = self.write_byte_inner(addr, value);
+        if result.is_ok() && self.is_uart(addr) && !self.uart_typed_access_refused() {
+            self.reconcile_in_tree_uart_irq();
         }
-        if self.is_uart(addr) {
-            // device D5: a host-served window has no register state to mutate.
-            if self.uart_typed_access_refused() {
-                return Err(MemoryError::InvalidAddress(addr));
-            }
-            let offset = addr - self.uart_base;
-            // device D4: the typed byte write publishes through the UART sink,
-            // exactly as the raw and device paths do.
-            let transmitted = self
-                .uart
-                .lock()
-                .map_err(|_| MemoryError::Backend("UART lock poisoned".into()))?
-                .write_reg_reporting(offset, value);
-            if let Some(byte) = transmitted {
-                self.publish_uart(byte);
-            }
-            return Ok(());
-        }
-        Err(MemoryError::InvalidAddress(addr))
+        result
     }
 
     fn size(&self) -> usize {

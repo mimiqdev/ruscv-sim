@@ -119,6 +119,9 @@ pub struct Plic {
     priorities: Vec<u32>,
     /// 中断挂起位
     pending: Vec<u32>,
+    /// Per-source in-service bitmask (set on claim, cleared on completion;
+    /// PLIC specification 1.0.0 Interrupt Gateways).
+    in_service: Vec<u32>,
     /// 上下文数组
     contexts: Vec<PlicContext>,
     /// 中断通知回调 (context_id, irq_id)
@@ -163,6 +166,7 @@ impl Plic {
             num_contexts,
             priorities: vec![0; num_sources as usize],
             pending: vec![0; num_sources.div_ceil(32) as usize],
+            in_service: vec![0; num_sources.div_ceil(32) as usize],
             contexts: vec![PlicContext::new(); num_contexts as usize],
             interrupt_callback: None,
         }
@@ -231,6 +235,34 @@ impl Plic {
         }
     }
 
+    /// Returns whether interrupt source `irq_id` has been claimed and not yet
+    /// completed by any context.
+    pub fn is_in_service(&self, irq_id: u32) -> bool {
+        if irq_id > 0 && irq_id < self.num_sources {
+            let word = (irq_id / 32) as usize;
+            let bit = irq_id % 32;
+            (self.in_service[word] >> bit) & 1 != 0
+        } else {
+            false
+        }
+    }
+
+    fn set_in_service(&mut self, irq_id: u32) {
+        if irq_id > 0 && irq_id < self.num_sources {
+            let word = (irq_id / 32) as usize;
+            let bit = irq_id % 32;
+            self.in_service[word] |= 1 << bit;
+        }
+    }
+
+    fn clear_in_service(&mut self, irq_id: u32) {
+        if irq_id > 0 && irq_id < self.num_sources {
+            let word = (irq_id / 32) as usize;
+            let bit = irq_id % 32;
+            self.in_service[word] &= !(1 << bit);
+        }
+    }
+
     /// 清除中断挂起状态
     pub fn clear_pending(&mut self, irq_id: u32) {
         if irq_id > 0 && irq_id < self.num_sources {
@@ -287,6 +319,7 @@ impl Plic {
             if let Some(ctx) = self.contexts.get_mut(context_id as usize) {
                 ctx.claimed = Some(irq_id);
             }
+            self.set_in_service(irq_id);
             // 清除挂起位
             self.clear_pending(irq_id);
         }
@@ -308,6 +341,7 @@ impl Plic {
         if ctx.claimed == Some(irq_id) {
             ctx.claimed = None;
         }
+        self.clear_in_service(irq_id);
         self.process_interrupts();
     }
 

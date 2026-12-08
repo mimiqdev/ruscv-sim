@@ -28,6 +28,9 @@ pub(super) struct Admission {
     pub lifecycle: Lifecycle,
     pub generation: u64,
     pub work: WorkCounts,
+    /// Boundary-exclusive host operations (external IRQ, UART RX, HTIF
+    /// `fromhost` mailbox) that must not overlap a Hart turn.
+    pub host_exclusive: usize,
     pub uncertain: bool,
     pub failed: bool,
     pub failure: Option<crate::core::SimulatorFailure>,
@@ -39,6 +42,7 @@ impl Default for Admission {
             lifecycle: Lifecycle::DrainComplete,
             generation: 0,
             work: WorkCounts::default(),
+            host_exclusive: 0,
             uncertain: false,
             failed: false,
             failure: None,
@@ -95,6 +99,7 @@ impl Admission {
 pub(super) enum Work {
     Hart,
     Host,
+    HostBoundary,
     Boundary,
 }
 /// Admission precedes all lock-held work; lifecycle never infers completion from
@@ -133,7 +138,7 @@ impl Lease {
     pub fn hart(gate: &Gate) -> Result<Self, MachineError> {
         let mut state = lock(gate)?;
         state.running()?;
-        if state.work.hart != 0 || state.work.boundary != 0 {
+        if state.work.hart != 0 || state.work.boundary != 0 || state.host_exclusive != 0 {
             return Err(MachineError::Busy);
         }
         let owner = state.owner.upgrade().ok_or(MachineError::TornDown)?;
@@ -160,6 +165,33 @@ impl Lease {
             finished: true,
             _owner: owner,
         }))
+    }
+    /// Boundary-admitted host input/mailbox lease: pins `generation` across the
+    /// transfer (blocking drain/reset), rejects overlap with an active Hart
+    /// turn or boundary receipt, and blocks new Hart turns until released.
+    pub fn host_boundary(gate: &Gate, generation: u64) -> Result<Option<Self>, MachineError> {
+        let mut state = lock(gate)?;
+        if generation != state.generation {
+            return Ok(None);
+        }
+        state.running()?;
+        if state.work.hart != 0 || state.work.boundary != 0 {
+            return Err(MachineError::Busy);
+        }
+        let owner = state.owner.upgrade().ok_or(MachineError::TornDown)?;
+        state.work.host += 1;
+        state.host_exclusive += 1;
+        Ok(Some(Self {
+            gate: gate.clone(),
+            kind: Work::HostBoundary,
+            finished: true,
+            _owner: owner,
+        }))
+    }
+    /// Marks this lease as ending with an unknown completion so dropping it
+    /// atomically quarantines Machine admission (`uncertain = true, failed = true`).
+    pub fn mark_unknown(&mut self) {
+        self.finished = false;
     }
     pub fn boundary(
         mut self,
@@ -192,6 +224,10 @@ impl Drop for Lease {
             match self.kind {
                 Work::Hart => state.work.hart -= 1,
                 Work::Host => state.work.host -= 1,
+                Work::HostBoundary => {
+                    state.work.host -= 1;
+                    state.host_exclusive -= 1;
+                }
                 Work::Boundary => state.work.boundary -= 1,
             }
             self._owner.work_changed.notify_all();
