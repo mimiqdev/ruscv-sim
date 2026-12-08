@@ -268,7 +268,7 @@
   },
   {
     "unit": "pb-u2-bitbang-blocks-when-busy",
-    "source": "src/executor.rs",
+    "source": "src/executor/debug.rs",
     "patch": "pb-u2-bitbang-blocks-when-busy.patch",
     "tests": [
       {
@@ -1876,7 +1876,7 @@
   },
   {
     "unit": "quantum-u1-overflow-split",
-    "source": "src/executor.rs",
+    "source": "src/executor/bus.rs",
     "patch": "quantum-u1-overflow-split.patch",
     "tests": [
       {
@@ -1929,7 +1929,7 @@
   },
   {
     "unit": "quantum-u1-boundary-counted-twice",
-    "source": "src/executor.rs",
+    "source": "src/executor/bus.rs",
     "patch": "quantum-u1-boundary-counted-twice.patch",
     "tests": [
       {
@@ -1947,7 +1947,7 @@
   },
   {
     "unit": "quantum-u1-delay-doubled",
-    "source": "src/executor.rs",
+    "source": "src/executor/bus.rs",
     "patch": "quantum-u1-delay-doubled.patch",
     "tests": [
       {
@@ -2017,7 +2017,7 @@
   },
   {
     "unit": "quantum-u1-sync-gains-a-tick",
-    "source": "src/executor.rs",
+    "source": "src/executor/bus.rs",
     "patch": "quantum-u1-sync-gains-a-tick.patch",
     "tests": [
       {
@@ -2035,7 +2035,7 @@
   },
   {
     "unit": "quantum-u2-f1-route",
-    "source": "src/executor.rs",
+    "source": "src/executor/bus.rs",
     "patch": "quantum-u2-f1-route.patch",
     "tests": [
       {
@@ -2053,7 +2053,7 @@
   },
   {
     "unit": "quantum-u2-f1-atomic",
-    "source": "src/executor.rs",
+    "source": "src/executor/bus.rs",
     "patch": "quantum-u2-f1-atomic.patch",
     "tests": [
       {
@@ -2197,7 +2197,7 @@
   },
   {
     "unit": "quantum-u2-f7-runner-return",
-    "source": "src/executor.rs",
+    "source": "src/executor/native.rs",
     "patch": "quantum-u2-f7-runner-return.patch",
     "tests": [
       {
@@ -2233,7 +2233,7 @@
   },
   {
     "unit": "quantum-u2-f9-seeded-offset",
-    "source": "src/executor.rs",
+    "source": "src/executor/bus.rs",
     "patch": "quantum-u2-f9-seeded-offset.patch",
     "tests": [
       {
@@ -2262,7 +2262,7 @@
   },
   {
     "unit": "quantum-u2-flush-counted",
-    "source": "src/executor.rs",
+    "source": "src/executor/bus.rs",
     "patch": "quantum-u2-flush-counted.patch",
     "tests": [
       {
@@ -2280,7 +2280,7 @@
   },
   {
     "unit": "quantum-u2-anchor-after-store",
-    "source": "src/executor.rs",
+    "source": "src/executor/bus.rs",
     "patch": "quantum-u2-anchor-after-store.patch",
     "tests": [
       {
@@ -2298,7 +2298,7 @@
   },
   {
     "unit": "quantum-u2-f1-mark-stale",
-    "source": "src/executor.rs",
+    "source": "src/executor/bus.rs",
     "patch": "quantum-u2-f1-mark-stale.patch",
     "tests": [
       {
@@ -2316,7 +2316,7 @@
   },
   {
     "unit": "quantum-u2-mtip-from-local",
-    "source": "src/executor.rs",
+    "source": "src/executor/bus.rs",
     "patch": "quantum-u2-mtip-from-local.patch",
     "tests": [
       {
@@ -2334,7 +2334,7 @@
   },
   {
     "unit": "quantum-u2-flush-only-publish",
-    "source": "src/executor.rs",
+    "source": "src/executor/bus.rs",
     "patch": "quantum-u2-flush-only-publish.patch",
     "tests": [
       {
@@ -2420,7 +2420,7 @@
   },
   {
     "unit": "quantum-u4-local-offset-after-flush",
-    "source": "src/executor.rs",
+    "source": "src/executor/bus.rs",
     "patch": "quantum-u4-local-offset-after-flush.patch",
     "tests": [
       {
@@ -2820,7 +2820,7 @@
   },
   {
     "unit": "device-u1-typed-event",
-    "source": "src/executor.rs",
+    "source": "src/executor/bus.rs",
     "patch": "device-u1-typed-event.patch",
     "tests": [
       {
@@ -2884,7 +2884,7 @@
   },
   {
     "unit": "device-u2-uart-route",
-    "source": "src/executor.rs",
+    "source": "src/executor/bus.rs",
     "patch": "device-u2-uart-route.patch",
     "tests": [
       {
@@ -2932,7 +2932,7 @@
   },
   {
     "unit": "delay-u1-charge",
-    "source": "src/executor.rs",
+    "source": "src/executor/bus.rs",
     "patch": "delay-u1-charge.patch",
     "tests": [
       {
@@ -3028,7 +3028,7 @@
   },
   {
     "unit": "device-u2-sba-initiator",
-    "source": "src/executor.rs",
+    "source": "src/executor/bus.rs",
     "patch": "device-u2-sba-initiator.patch",
     "tests": [
       {

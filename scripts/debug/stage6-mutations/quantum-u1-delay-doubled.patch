@@ -1,8 +1,7 @@
-diff --git i/src/executor.rs w/src/executor.rs
-index b670648..cc85d70 100644
---- i/src/executor.rs
-+++ w/src/executor.rs
-@@ -394,7 +394,9 @@ impl SystemBus {
+diff --git a/src/executor/bus.rs b/src/executor/bus.rs
+--- a/src/executor/bus.rs
++++ b/src/executor/bus.rs
+@@ -383,7 +383,9 @@
                  ));
              }
          }

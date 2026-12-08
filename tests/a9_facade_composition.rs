@@ -121,20 +121,18 @@ fn native_uart_htif_are_not_granted_to_flat_facade() {
 
 #[test]
 fn source_audit_standard_facades_have_no_core_composition_invocation_or_effect_reconstruction() {
-    let executor = std::fs::read_to_string("src/executor.rs").unwrap();
-    let native = executor
+    let native_source = std::fs::read_to_string("src/executor/native.rs").unwrap();
+    let flat_source = std::fs::read_to_string("src/executor/flat.rs").unwrap();
+    let native = native_source
         .split("fn run_native(")
         .nth(1)
         .unwrap()
         .split("pub fn load_and_run_file")
         .next()
         .unwrap();
-    let flat = executor
+    let flat = flat_source
         .split("pub struct RiscVSimulator")
         .nth(1)
-        .unwrap()
-        .split("pub(crate) mod observation_fixture")
-        .next()
         .unwrap();
     for facade in [native, flat] {
         let facade: String = facade

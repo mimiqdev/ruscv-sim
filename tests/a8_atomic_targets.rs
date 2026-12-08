@@ -1195,7 +1195,15 @@ fn no_backend_or_target_module_references_isa_operation_semantics() {
         "execute_amo",
         "Opcode::",
     ];
-    for path in AUDITED_MODULES {
+    // The executor module is audited file by file, excluding its test modules.
+    let mut audited: Vec<String> = AUDITED_MODULES.iter().map(|p| p.to_string()).collect();
+    for entry in std::fs::read_dir("src/executor").unwrap() {
+        let path = entry.unwrap().path().to_string_lossy().into_owned();
+        if !path.ends_with("tests.rs") {
+            audited.push(path);
+        }
+    }
+    for path in &audited {
         let source = std::fs::read_to_string(path)
             .unwrap_or_else(|error| panic!("cannot audit {path}: {error}"));
         let code: String = source

@@ -1,6 +1,6 @@
---- a/src/executor.rs
-+++ b/src/executor.rs
-@@ -1048,16 +1048,6 @@
+--- a/src/executor/bus.rs
++++ b/src/executor/bus.rs
+@@ -918,16 +918,6 @@
                  ));
              }
  

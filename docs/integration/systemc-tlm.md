@@ -935,7 +935,7 @@ contract adds none.)
 - [`src/blocking/device.rs`](../../src/blocking/device.rs) and
   [`src/blocking/in_tree.rs`](../../src/blocking/in_tree.rs): the device target
   vocabulary, the adapter's validation and the in-tree UART and HTIF targets,
-  with `src/blocking/device_tests.rs`, `src/executor_device_tests.rs` and
+  with `src/blocking/device_tests.rs`, `src/executor/device_tests.rs` and
   `src/machine/tests.rs` as their test side and `src/capi/tests.rs` for the ABI
   table.
 - [`tests/tlm_u4_guest_parity.rs`](../../tests/tlm_u4_guest_parity.rs): guest

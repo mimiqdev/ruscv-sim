@@ -1,8 +1,11 @@
 //! T3 tests of the actual facade Runners with bounded admission/backend/sink seams.
 //! No test seam is a public adapter or an unknown-resolution API.
+
 use super::*;
 use crate::core::observation::{Observation as HartObservation, ObservationSink};
+use crate::core::StepOutcome;
 use crate::csr::machine;
+use crate::machine::{IsaProfile, MachineConfig, OwnedMachine, PlatformEvent, PlatformKind};
 use crate::machine::{Lifecycle, MachineError};
 use crate::physical::*;
 use observation_fixture as elf;
@@ -10,6 +13,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
     mpsc,
 };
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 type Observe = Box<dyn FnMut(&HartObservation) -> std::io::Result<()> + Send>;

@@ -1,8 +1,7 @@
-diff --git i/src/executor.rs w/src/executor.rs
-index 1ccd3dd..6d4c7c3 100644
---- i/src/executor.rs
-+++ w/src/executor.rs
-@@ -525,7 +525,7 @@ impl SystemBus {
+diff --git a/src/executor/bus.rs b/src/executor/bus.rs
+--- a/src/executor/bus.rs
++++ b/src/executor/bus.rs
+@@ -411,7 +411,7 @@
          }
          self.anchor = self.clint.read_mtime();
          let flushed = self.flush_moved;

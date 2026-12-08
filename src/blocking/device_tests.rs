@@ -477,8 +477,8 @@ fn an_unknown_completion_takes_precedence_over_a_device_event() {
 //
 // The HTIF endpoint's own selection, its read and write answers, and the two
 // response rules this contract adds.  The Machine-level rows live in
-// `src/machine/tests.rs`, the typed-view rows in `src/executor_device_tests.rs`
-// and the run stop in `src/executor_device_tests.rs`.
+// `src/machine/tests.rs`, the typed-view rows in `src/executor/device_tests.rs`
+// and the run stop in `src/executor/device_tests.rs`.
 
 /// The device adapter over the host HTIF fixture.
 fn host_htif_adapter(target: &Arc<HostHtif>) -> TlmDeviceAdapter {

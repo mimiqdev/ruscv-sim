@@ -1,6 +1,6 @@
---- a/src/executor.rs
-+++ b/src/executor.rs
-@@ -1555,7 +1555,7 @@
+--- a/src/executor/debug.rs
++++ b/src/executor/debug.rs
+@@ -60,7 +60,7 @@
                      .map_err(|error| ExecutorError::ExecutionError(error.to_string()))?,
              );
          }

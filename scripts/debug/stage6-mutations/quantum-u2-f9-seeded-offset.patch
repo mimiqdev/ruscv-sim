@@ -1,8 +1,7 @@
-diff --git i/src/executor.rs w/src/executor.rs
-index 5f8ee08..a16423d 100644
---- i/src/executor.rs
-+++ w/src/executor.rs
-@@ -334,7 +334,7 @@ impl SystemBus {
+diff --git a/src/executor/bus.rs b/src/executor/bus.rs
+--- a/src/executor/bus.rs
++++ b/src/executor/bus.rs
+@@ -203,7 +203,7 @@
              // quantum D3/F9: a fresh Platform starts with no local offset, no
              // counted syncs and `E` = `C` = 0, so no prior generation can
              // inherit an offset or an anchor.

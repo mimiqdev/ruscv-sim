@@ -1040,6 +1040,30 @@ fn begin_transport_turn_has_one_guest_turn_call_site() {
             0,
         ),
         ("executor.rs", include_str!("../executor.rs"), 0),
+        ("executor/bus.rs", include_str!("../executor/bus.rs"), 0),
+        ("executor/debug.rs", include_str!("../executor/debug.rs"), 0),
+        ("executor/flat.rs", include_str!("../executor/flat.rs"), 0),
+        ("executor/htif.rs", include_str!("../executor/htif.rs"), 0),
+        (
+            "executor/native.rs",
+            include_str!("../executor/native.rs"),
+            0,
+        ),
+        (
+            "executor/placement.rs",
+            include_str!("../executor/placement.rs"),
+            0,
+        ),
+        (
+            "executor/result.rs",
+            include_str!("../executor/result.rs"),
+            0,
+        ),
+        (
+            "executor/run_control.rs",
+            include_str!("../executor/run_control.rs"),
+            0,
+        ),
     ] {
         assert_eq!(
             source.matches(".begin_transport_turn()").count(),

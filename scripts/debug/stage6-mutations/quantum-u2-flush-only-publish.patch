@@ -1,8 +1,7 @@
-diff --git i/src/executor.rs w/src/executor.rs
-index 1ccd3dd..1440156 100644
---- i/src/executor.rs
-+++ w/src/executor.rs
-@@ -530,7 +530,7 @@ impl SystemBus {
+diff --git a/src/executor/bus.rs b/src/executor/bus.rs
+--- a/src/executor/bus.rs
++++ b/src/executor/bus.rs
+@@ -416,7 +416,7 @@
          }
          self.device_marked = false;
          self.flush_moved = false;

@@ -1,6 +1,6 @@
---- a/src/executor.rs
-+++ b/src/executor.rs
-@@ -1054,7 +1054,7 @@
+--- a/src/executor/bus.rs
++++ b/src/executor/bus.rs
+@@ -924,7 +924,7 @@
                      .as_ref()
                      .expect("checked above")
                      .uart()

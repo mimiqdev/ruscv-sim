@@ -376,7 +376,7 @@ TLM 建模设备已实现：UART 窗口（`0x1000_0000`/`0x100`）与 HTIF 端�
 `MachineConfig.devices`（默认 `DeviceTargets::none()`，要求 `Transport::Tlm` 与 `PlatformKind::Native`），
 SystemC 侧是 `--uart-target in-tree|host` 与三个设备故障选项。CLINT、PLIC 与 source-1 gateway 仍属
 Platform 状态，`mtime`/`mtimecmp` 与四条中断线不由 target 拥有。实现证据由
-`src/blocking/device_tests.rs`、`src/executor_device_tests.rs`、`src/machine/tests.rs`、
+`src/blocking/device_tests.rs`、`src/executor/device_tests.rs`、`src/machine/tests.rs`、
 `src/capi/tests.rs`、`tests/capi/smoke.c`、`scripts/test_systemc_smoke.sh` 与
 `scripts/debug/stage6-mutations`（18 个 `device-u1-*`／`device-u2-*`／`device-u3-*` 控制）提供；端到端
 支持仅限于这些测试展示的范围。
@@ -387,7 +387,7 @@ Host HTIF 服务已实现：同一 window-indexed 设备表追加 `RUSCV_DEVICE_
 （`with_htif`／`with_uart_and_htif`，要求 `Transport::Tlm` 与 `PlatformKind::Native`），C ABI 侧是
 `c_device_window` 的 HTIF 分支与按窗口保存的表，SystemC 侧是 `--htif-target in-tree|host`、`HtifTarget`、
 guest `htif_u3_console` 与三个 HTIF 故障选项。实现证据由 `src/blocking/device_tests.rs`、
-`src/executor_device_tests.rs`、`src/machine/tests.rs`、`src/capi/tests.rs`、`tests/capi/smoke.c`、
+`src/executor/device_tests.rs`、`src/machine/tests.rs`、`src/capi/tests.rs`、`tests/capi/smoke.c`、
 `tests/bare-metal-riscv-test/rv64i/htif_u3_console.S`、`scripts/run_elf_tests.sh`、
 `scripts/test_systemc_smoke.sh` 与 `scripts/debug/stage6-mutations`（四个 `htif-u1-*` 与 `htif-u2-window`
 控制）提供；端到端支持仅限于这些测试展示的范围。已知限制：C ABI 没有 HTIF 写的逐值 sink 入口，所以
@@ -398,7 +398,7 @@ fromhost 或 host-to-guest 输入。规范映射、运行停止规则与限制�
 当前合同是 2026-11-08 批准的 [设备延迟标注合同](docs/dev-plan.md)（Device Delay Annotation）。U1–U3 交付
 Rust 计费、C ABI 与 SystemC 宿主（PR #252–#254），U4 是文档与验收收尾，不改变模拟器运行时行为。规则、选项与限制见
 上文 C ABI 与 SystemC 两节和 [SystemC/TLM 边界](docs/integration/systemc-tlm.md)。实现证据由
-`src/blocking/device_tests.rs`、`src/executor_device_tests.rs`、`src/machine/tests.rs`、`src/capi/tests.rs`、
+`src/blocking/device_tests.rs`、`src/executor/device_tests.rs`、`src/machine/tests.rs`、`src/capi/tests.rs`、
 `tests/capi/smoke.c`、`scripts/test_systemc_smoke.sh` 与 `scripts/debug/stage6-mutations`（`delay-u1-charge`、
 `delay-u1-in-tree`、`delay-u1-debug-zero` 与 `delay-u2-abi`）提供；端到端支持仅限于这些测试展示的范围。
 延迟只是建模的 Platform 时间，不构成任何 wall-clock 性能声明。SystemC 建模中断线、设备 host 时间与挂起、

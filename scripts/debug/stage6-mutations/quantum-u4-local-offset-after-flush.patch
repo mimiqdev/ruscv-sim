@@ -1,8 +1,7 @@
-diff --git i/src/executor.rs w/src/executor.rs
-index eb32d37..c33a48d 100644
---- i/src/executor.rs
-+++ w/src/executor.rs
-@@ -401,7 +401,7 @@ impl SystemBus {
+diff --git a/src/executor/bus.rs b/src/executor/bus.rs
+--- a/src/executor/bus.rs
++++ b/src/executor/bus.rs
+@@ -272,7 +272,7 @@
      /// offset after one; the RAM adapter adds this turn's already-charged
      /// ticks to publish the transaction's local time.
      pub(crate) fn turn_local_base(&self) -> u64 {

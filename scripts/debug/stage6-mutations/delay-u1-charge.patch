@@ -1,6 +1,6 @@
---- a/src/executor.rs
-+++ b/src/executor.rs
-@@ -666,8 +666,6 @@
+--- a/src/executor/bus.rs
++++ b/src/executor/bus.rs
+@@ -500,8 +500,6 @@
          } = outcome;
          #[cfg(test)]
          self.record_device_times();
