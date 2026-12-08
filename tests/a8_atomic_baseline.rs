@@ -3,9 +3,7 @@
 //! At T0 this file pinned the *old* column of the A8 §6 compatibility
 //! matrix: the mis-targeted `funct5` dispatch, the process-global
 //! reservation, and the §3.4 HTIF typed-call outcomes.  T3 flipped every
-//! approved row (the ledger `docs/verification/a8-fixture-reclassification.md`
-//! maps each old row to its class and new expected value); this file now
-//! asserts the new column:
+//! approved row; this file now asserts the new column:
 //!
 //! 1. The §2/§5.3 dispatch table for all 32 `funct5` values × W/D: real
 //!    AMOSWAP, correct min/max/and/or encodings, LR with `rs2 != 0` and all

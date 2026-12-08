@@ -74,7 +74,7 @@ supplies the guest-RAM target and, under `--uart-target host` and
   `--fault-device-delay-above-max` breaks either host window's annotation
   (delay §4).
 
-See [`docs/integration/systemc-tlm.md`](../../docs/integration/systemc-tlm.md)
+See `docs/integration/systemc-tlm.md`
 for the mapping, ownership and time rules.
 
 ## Prerequisites

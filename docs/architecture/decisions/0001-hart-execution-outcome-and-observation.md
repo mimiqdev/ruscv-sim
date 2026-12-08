@@ -17,7 +17,7 @@
 
 ## Context
 
-The target architecture requires one RISC-V Hart implementation to serve both the standalone ISS and the future Virtual Platform. The Hart owns architectural state, instruction semantics, privilege, traps, address translation, and retirement; the Runner and Platform drive it and observe its facts. This boundary is described in the [target architecture](../README.md) and [architecture principles](../principles.md), while the [current implementation inventory](../current-state.md) records that the boundary is not yet implemented.
+The target architecture requires one RISC-V Hart implementation to serve both the standalone ISS and the future Virtual Platform. The Hart owns architectural state, instruction semantics, privilege, traps, address translation, and retirement; the Runner and Platform drive it and observe its facts. This boundary is described in the target architecture and architecture principles, while the current implementation inventory records that the boundary is not yet implemented.
 
 The current execution path cannot provide that contract:
 

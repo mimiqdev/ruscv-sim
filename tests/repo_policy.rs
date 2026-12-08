@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 /// Byte budget for the root agent instructions. Shrink it when the file
 /// shrinks; raise it only with a reason that a check cannot express.
-const AGENTS_MD_BUDGET: usize = 8_100;
+const AGENTS_MD_BUDGET: usize = 1_500;
 
 /// Markdown files allowed at the repository root. Investigation notes,
 /// reports and agent scratch do not belong there.
@@ -323,6 +323,36 @@ fn top_level_modules_have_doc_summaries() {
         bad.is_empty(),
         "top-level modules need a `//!` summary in their first lines:\n{}",
         bad.join("\n")
+    );
+}
+
+#[test]
+fn rust_sources_cite_existing_docs() {
+    let mut missing = Vec::new();
+    for path in files() {
+        let name = rel(&path);
+        let in_scope = ["src/", "tests/", "benches/"]
+            .iter()
+            .any(|dir| name.starts_with(dir));
+        if !in_scope || !name.ends_with(".rs") {
+            continue;
+        }
+        let text = read(&path);
+        for (start, _) in text.match_indices("docs/") {
+            let cited: String = text[start..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || "_-./".contains(*c))
+                .collect();
+            let cited = cited.trim_end_matches('.');
+            if cited.ends_with(".md") && !root().join(cited).exists() {
+                missing.push(format!("{name}: {cited}"));
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "Rust sources cite missing documents; cite code, tests or an ADR instead:\n{}",
+        missing.join("\n")
     );
 }
 
