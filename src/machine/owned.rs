@@ -1376,4 +1376,123 @@ mod fast_batch_receipt_tests {
             "drain succeeds once receipt is dropped after tohost clear"
         );
     }
+
+    fn build_non_command_tohost_elf() -> Vec<u8> {
+        const BASE: u64 = 0x8000_0000;
+        let words: [u32; 12] = [
+            0x0000_2e17, // 0x00: auipc x28, 2 -> 0x8000_2000 (TOHOST)
+            0x0000_1eb7, // 0x04: lui x29, 1 -> 0x1000
+            0x234e_8e93, // 0x08: addi x29, x29, 0x234 -> 0x1234 (non-command)
+            0x01de_3023, // 0x0c: sd x29, 0(x28) -> write non-command to TOHOST
+            0x00a0_0293, // 0x10: addi x5, x0, 10
+            0xfff2_8293, // 0x14: addi x5, x5, -1
+            0xfe02_9ee3, // 0x18: bne x5, x0, -4
+            0x0010_0e93, // 0x1c: addi x29, x0, 1
+            0x03fe_9e93, // 0x20: slli x29, x29, 63
+            0x04de_ee93, // 0x24: ori x29, x29, 77
+            0x01de_3023, // 0x28: sd x29, 0(x28) -> write exit code 77
+            0x0000_0013, // 0x2c: nop
+        ];
+        let mut code = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut ehdr = Vec::with_capacity(64);
+        ehdr.extend_from_slice(b"\x7fELF\x02\x01\x01");
+        ehdr.extend_from_slice(&[0u8; 9]);
+        ehdr.extend_from_slice(&2u16.to_le_bytes());
+        ehdr.extend_from_slice(&243u16.to_le_bytes());
+        ehdr.extend_from_slice(&1u32.to_le_bytes());
+        ehdr.extend_from_slice(&BASE.to_le_bytes());
+        ehdr.extend_from_slice(&64u64.to_le_bytes());
+        ehdr.extend_from_slice(&0u64.to_le_bytes());
+        ehdr.extend_from_slice(&0u32.to_le_bytes());
+        ehdr.extend_from_slice(&64u16.to_le_bytes());
+        ehdr.extend_from_slice(&56u16.to_le_bytes());
+        ehdr.extend_from_slice(&1u16.to_le_bytes());
+        ehdr.extend_from_slice(&0u16.to_le_bytes());
+        ehdr.extend_from_slice(&0u16.to_le_bytes());
+        ehdr.extend_from_slice(&0u16.to_le_bytes());
+
+        let mut phdr = Vec::with_capacity(56);
+        phdr.extend_from_slice(&1u32.to_le_bytes());
+        phdr.extend_from_slice(&7u32.to_le_bytes());
+        phdr.extend_from_slice(&0x1000u64.to_le_bytes());
+        phdr.extend_from_slice(&BASE.to_le_bytes());
+        phdr.extend_from_slice(&BASE.to_le_bytes());
+        phdr.extend_from_slice(&(code.len() as u64).to_le_bytes());
+        phdr.extend_from_slice(&0x10000u64.to_le_bytes());
+        phdr.extend_from_slice(&0x1000u64.to_le_bytes());
+
+        let mut elf = Vec::with_capacity(0x1000 + code.len());
+        elf.extend_from_slice(&ehdr);
+        elf.extend_from_slice(&phdr);
+        elf.resize(0x1000, 0);
+        elf.extend_from_slice(&code);
+        elf
+    }
+
+    #[test]
+    fn fast_batch_continues_executing_while_tohost_holds_non_command_value() {
+        const TOHOST: u64 = 0x8000_2000;
+        let image = Arc::new(LoadImage::parse(&build_non_command_tohost_elf()).expect("valid ELF"));
+        let mut config = MachineConfig::new(PlatformKind::Native);
+        config.tohost_override = Some(TOHOST);
+        let mut machine = OwnedMachine::new(config, image).expect("owned machine");
+
+        // Batch 1 stops right after storing the non-command value 0x1234 to TOHOST.
+        let batch1 = machine
+            .run_fast_batch(64, TOHOST)
+            .expect("batch 1 executes");
+        assert_eq!(batch1.outcome.executed, 4);
+        assert!(batch1.outcome.hit_tohost);
+        let (code1, err1) = machine.read_and_clear_tohost_if_exit(&batch1, TOHOST, false);
+        assert_eq!(code1, None);
+        assert!(err1.is_none());
+        drop(batch1);
+
+        // TOHOST still holds the non-zero non-command value 0x1234.
+        let tohost_val = machine
+            .domain()
+            .platform
+            .typed
+            .lock()
+            .unwrap()
+            .read_dword(TOHOST)
+            .expect("read tohost");
+        assert_eq!(tohost_val, 0x1234);
+
+        // Batch 2 MUST keep executing in fast-batch mode (not fall back to executed == 0)
+        // while TOHOST still holds 0x1234.
+        let batch2 = machine
+            .run_fast_batch(10, TOHOST)
+            .expect("batch 2 executes while tohost holds non-command value");
+        assert_eq!(
+            batch2.outcome.executed, 10,
+            "non-command tohost value must not disable fast batching"
+        );
+        assert!(!batch2.outcome.hit_tohost);
+        drop(batch2);
+
+        let tohost_still = machine
+            .domain()
+            .platform
+            .typed
+            .lock()
+            .unwrap()
+            .read_dword(TOHOST)
+            .expect("read tohost after batch 2");
+        assert_eq!(tohost_still, 0x1234);
+
+        // Batch 3 finishes the loop and writes exit code 77.
+        let batch3 = machine
+            .run_fast_batch(64, TOHOST)
+            .expect("batch 3 executes to exit");
+        assert!(batch3.outcome.executed > 0);
+        assert!(batch3.outcome.hit_tohost);
+        let (code3, err3) = machine.read_and_clear_tohost_if_exit(&batch3, TOHOST, false);
+        assert_eq!(code3, Some(77));
+        assert!(err3.is_none());
+        drop(batch3);
+    }
 }

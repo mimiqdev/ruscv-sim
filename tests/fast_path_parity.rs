@@ -379,19 +379,22 @@ fn fast_path_rejects_misaligned_ram_storage_offset_on_fetch() {
 #[test]
 fn fast_path_preserves_mcycle_and_minstret_parity() {
     // Run a 50-iteration fast-batch loop, then read both `mcycle` and
-    // `minstret`. With zero traps, `mcycle` at the first CSR read equals
-    // `minstret` at the second CSR read minus 1 (1 + 50*2 = 101 before first
-    // csrr). Encode the delta check + counter into the exit code.
+    // `minstret`. With zero traps, `mcycle` at the first CSR read must equal
+    // 101 (1 + 50*2) and `minstret` at the second CSR read must equal 102.
+    // Branch to a distinct failure exit code (999) unless `mcycle == 101`,
+    // then exit with the observed `minstret` (102), so neither counter can
+    // cancel out of the assertion.
     let mut w = vec![
-        enc_i(50, 0, 0, 5, 0x13),      // 0x00: addi x5, x0, 50  (1)
-        enc_i(-1, 5, 0, 5, 0x13),      // 0x04: addi x5, x5, -1  (50x)
-        enc_b(-4, 0, 5, 1),            // 0x08: bne x5, x0, -4   (50x)
-        enc_csr(0xb00, 0, 2, 6),       // 0x0c: csrr x6, mcycle  -> reads 101
-        enc_csr(0xb02, 0, 2, 7),       // 0x10: csrr x7, minstret -> reads 102
-        enc_r(0x20, 6, 7, 0, 8, 0x33), // 0x14: sub x8, x7, x6  -> must be 1
-        enc_r(0x00, 8, 6, 0, 9, 0x33), // 0x18: add x9, x6, x8  -> must be 102
+        enc_i(50, 0, 0, 5, 0x13),  // 0x00: addi x5, x0, 50   (1)
+        enc_i(-1, 5, 0, 5, 0x13),  // 0x04: addi x5, x5, -1   (50x)
+        enc_b(-4, 0, 5, 1),        // 0x08: bne x5, x0, -4    (50x)
+        enc_csr(0xb00, 0, 2, 6),   // 0x0c: csrr x6, mcycle   -> must be 101
+        enc_csr(0xb02, 0, 2, 7),   // 0x10: csrr x7, minstret -> must be 102
+        enc_i(101, 0, 0, 8, 0x13), // 0x14: addi x8, x0, 101
+        enc_b(8, 8, 6, 0),         // 0x18: beq x6, x8, +8    (skip failure)
+        enc_i(999, 0, 0, 7, 0x13), // 0x1c: addi x7, x0, 999  (distinct failure)
     ];
-    emit_tohost_exit(&mut w, 9);
+    emit_tohost_exit(&mut w, 7);
 
     let elf = build_elf_bytes(&words_to_bytes(&w));
     assert_parity(&elf, IsaProfile::Rv64imafdc, 1_000, Some(102));
