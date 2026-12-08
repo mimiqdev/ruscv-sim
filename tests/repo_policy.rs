@@ -296,6 +296,36 @@ fn dev_plan_holds_exactly_one_contract() {
     }
 }
 
+/// Each top-level module says what it is, so the source tree is its own map.
+#[test]
+fn top_level_modules_have_doc_summaries() {
+    let mut bad = Vec::new();
+    for path in files() {
+        let name = rel(&path);
+        let parts: Vec<&str> = name.split('/').collect();
+        let top_level = match parts.as_slice() {
+            ["src", file] => file.ends_with(".rs"),
+            ["src", _, "mod.rs"] => true,
+            _ => false,
+        };
+        if !top_level || name.ends_with("tests.rs") {
+            continue;
+        }
+        let summary = read(&path).lines().take(12).any(|l| {
+            l.strip_prefix("//!")
+                .is_some_and(|rest| !rest.trim().is_empty())
+        });
+        if !summary {
+            bad.push(name);
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "top-level modules need a `//!` summary in their first lines:\n{}",
+        bad.join("\n")
+    );
+}
+
 #[test]
 fn local_gate_matches_ci() {
     let gate = read(&root().join("scripts/check.sh"));
