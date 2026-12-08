@@ -770,6 +770,19 @@ impl Installed {
         let ram = ram_arc.lock().map_err(|_| MachineError::Poisoned)?;
         Ok(
             ram.with_fast_slice(|slice, track_writes, write_gen, record_write| {
+                // Repeat the RAM `tohost` pre-check under the reacquired RAM
+                // lock so a host write arriving between unlock and relock is
+                // never stepped past or overwritten.
+                if let Some(off) = ram_tohost_offset {
+                    let o = off as usize;
+                    let existing = u64::from_le_bytes(slice[o..o + 8].try_into().unwrap());
+                    if crate::executor::try_extract_exit_code(existing).is_some() {
+                        return (
+                            (crate::core::fast::FastBatchOutcome::ZERO, write_gen),
+                            false,
+                        );
+                    }
+                }
                 let out = core.run_fast_batch_on_ram(
                     crate::core::fast::FastRamSlice {
                         bytes: slice,

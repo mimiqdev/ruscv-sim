@@ -168,8 +168,8 @@ fn assert_parity(elf: &[u8], isa: IsaProfile, max_cycles: u64, expected_exit: Op
 
 /// Like `assert_parity`, but requires both fast and single-step runs to exit
 /// cleanly without timing out or raising a simulator error when checking a
-/// folded/non-trivial exit code.
-fn assert_parity_exited(elf: &[u8], isa: IsaProfile, max_cycles: u64) {
+/// folded/non-trivial exit code, returning the agreed exit code.
+fn assert_parity_exited(elf: &[u8], isa: IsaProfile, max_cycles: u64) -> u32 {
     let log_file = NamedTempFile::new().expect("temp commit log");
     let fast = load_and_run_with_isa(elf, Some(max_cycles), Some(TOHOST), None, false, isa)
         .expect("fast-path execution succeeded");
@@ -190,6 +190,7 @@ fn assert_parity_exited(elf: &[u8], isa: IsaProfile, max_cycles: u64) {
     assert_eq!(fast.final_pc, slow.final_pc, "final_pc mismatch");
     assert_eq!(fast.timed_out, slow.timed_out, "timed_out mismatch");
     assert_eq!(fast.error, slow.error, "error mismatch");
+    fast.exit_code
 }
 
 #[test]
@@ -2020,8 +2021,10 @@ fn fast_path_fp_all_op_families_nan_boxing_and_x0_clamping_parity() {
     emit_fold_u64(&mut w, 11, 12, 13);
 
     // rd == x0 clamping on every GPR-writing FP op: capture x0 immediately
-    // after each individual instruction so a later clamped write cannot mask an
-    // earlier unclamped one, then read fflags unconditionally.
+    // after each individual instruction and latch any nonzero sample into x27
+    // (outside the 7-bit folded hash) so a later clamped write or hash wrap can
+    // never hide an earlier failure.
+    w.push(enc_i(0, 0, 0, 27, 0x13)); // x27 = x0 violation latch
     for &op in &[
         enc_opfp(0x51, 4, 4, 2, 0),  // feq.d x0, f4, f4 (result 1)
         enc_opfp(0x71, 0, 4, 1, 0),  // fclass.d x0, f4 (nonzero)
@@ -2031,16 +2034,21 @@ fn fast_path_fp_all_op_families_nan_boxing_and_x0_clamping_parity() {
     ] {
         w.push(op);
         w.push(enc_r(0, 0, 0, 0, 12, 0x33)); // add x12, x0, x0 (must read 0!)
+        w.push(enc_r(0, 12, 27, 6, 27, 0x33)); // or x27, x27, x12
         emit_fold_u64(&mut w, 11, 12, 13);
     }
     w.push(enc_csr(0x001, 0, 2, 12)); // frflags x12 (unconditional!)
     emit_fold_u64(&mut w, 11, 12, 13);
 
     w.push(enc_i(0x7f, 11, 7, 11, 0x13));
+    // If any x0 sample was nonzero, overwrite exit code with 250 (outside 0..=127).
+    w.push(enc_b(8, 0, 27, 0)); // beq x27, x0, +8
+    w.push(enc_i(250, 0, 0, 11, 0x13));
     emit_tohost_exit(&mut w, 11);
 
     let elf = build_elf_bytes(&words_to_bytes(&w));
-    assert_parity_exited(&elf, IsaProfile::Rv64imafdc, 10_000);
+    let exit = assert_parity_exited(&elf, IsaProfile::Rv64imafdc, 10_000);
+    assert_ne!(exit, 250, "x0 clamping violation latched");
 }
 
 #[test]
@@ -2278,15 +2286,16 @@ fn fast_path_fp_dynamic_and_static_rounding_modes_parity() {
     emit_check_preserved(&mut w, enc_opfp(0x01, 2, 1, 5, 4)); // static rm = 5
     emit_check_preserved(&mut w, enc_opfp(0x01, 2, 1, 6, 4)); // static rm = 6
 
-    // Verify x25 == 8 and x26 == 8; if mismatch, poison exit code to 250!
+    // Verify x25 == 8 and x26 == 8; poison exit code to 250 (outside 0..=127)
+    // on any mismatch so a shared preservation failure cannot pass!
+    w.push(enc_r(0, 25, 11, 0, 11, 0x33));
+    w.push(enc_r(0, 26, 11, 0, 11, 0x33));
+    w.push(enc_i(0x7f, 11, 7, 11, 0x13));
     w.push(enc_i(8, 0, 0, 8, 0x13));
     w.push(enc_b(12, 8, 25, 1)); // bne x25, 8 -> fail
     w.push(enc_b(8, 8, 26, 1)); // bne x26, 8 -> fail
     w.push(enc_j(8, 0));
-    w.push(enc_i(250, 0, 0, 11, 0x13)); // fail marker
-    w.push(enc_r(0, 25, 11, 0, 11, 0x33));
-    w.push(enc_r(0, 26, 11, 0, 11, 0x33));
-    w.push(enc_i(0x7f, 11, 7, 11, 0x13));
+    w.push(enc_i(250, 0, 0, 11, 0x13)); // fail marker (never aliases 12)
     emit_tohost_exit_addr(&mut w, TOHOST, 11);
 
     assert!(w.len() < mtvec_off);
@@ -2309,7 +2318,7 @@ fn fast_path_fp_dynamic_and_static_rounding_modes_parity() {
     code[mtvec_off..mtvec_off + h.len()].copy_from_slice(&h);
 
     let elf = build_elf_bytes(&words_to_bytes(&code));
-    assert_parity_exited(&elf, IsaProfile::Rv64imafdc, 20_000);
+    assert_parity(&elf, IsaProfile::Rv64imafdc, 20_000, Some(12));
 }
 
 #[test]
