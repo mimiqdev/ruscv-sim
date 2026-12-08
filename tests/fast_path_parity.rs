@@ -166,6 +166,33 @@ fn assert_parity(elf: &[u8], isa: IsaProfile, max_cycles: u64, expected_exit: Op
     assert_parity_tohost(elf, isa, TOHOST, max_cycles, expected_exit);
 }
 
+/// Like `assert_parity`, but requires both fast and single-step runs to exit
+/// cleanly without timing out or raising a simulator error when checking a
+/// folded/non-trivial exit code, returning the agreed exit code.
+fn assert_parity_exited(elf: &[u8], isa: IsaProfile, max_cycles: u64) -> u32 {
+    let log_file = NamedTempFile::new().expect("temp commit log");
+    let fast = load_and_run_with_isa(elf, Some(max_cycles), Some(TOHOST), None, false, isa)
+        .expect("fast-path execution succeeded");
+    let slow = load_and_run_with_isa(
+        elf,
+        Some(max_cycles),
+        Some(TOHOST),
+        Some(log_file.path()),
+        false,
+        isa,
+    )
+    .expect("single-step execution succeeded");
+
+    assert!(!fast.timed_out, "fast-path timed out unexpectedly");
+    assert!(fast.error.is_none(), "fast-path error: {:?}", fast.error);
+    assert_eq!(fast.exit_code, slow.exit_code, "exit_code mismatch");
+    assert_eq!(fast.cycles, slow.cycles, "cycle count mismatch");
+    assert_eq!(fast.final_pc, slow.final_pc, "final_pc mismatch");
+    assert_eq!(fast.timed_out, slow.timed_out, "timed_out mismatch");
+    assert_eq!(fast.error, slow.error, "error mismatch");
+    fast.exit_code
+}
+
 #[test]
 fn fast_path_matches_single_step_on_rv64im_alu_and_memory_loop() {
     let mut w = vec![
@@ -1696,4 +1723,812 @@ fn fast_path_sv39_fault_alignment_priority_and_timer_interrupt_parity() {
     img.write_words(CODE_PA, &w);
 
     assert_parity(&img.build_elf(), IsaProfile::Rv64imafdc, 2_000, Some(38));
+}
+
+// =========================================================================
+// Scalar F/D + Zcd Fast-Path Parity Tests
+// =========================================================================
+
+fn enc_r4(rs3: u32, fmt: u32, rs2: u32, rs1: u32, rm: u32, rd: u32, opcode: u32) -> u32 {
+    (rs3 << 27) | (fmt << 25) | (rs2 << 20) | (rs1 << 15) | (rm << 12) | (rd << 7) | opcode
+}
+
+fn enc_flw(fd: u32, rs1: u32, imm: i32) -> u32 {
+    enc_i(imm, rs1, 2, fd, 0x07)
+}
+
+fn enc_fld(fd: u32, rs1: u32, imm: i32) -> u32 {
+    enc_i(imm, rs1, 3, fd, 0x07)
+}
+
+fn enc_fsw(fs2: u32, rs1: u32, imm: i32) -> u32 {
+    enc_s(imm, fs2, rs1, 2, 0x27)
+}
+
+fn enc_fsd(fs2: u32, rs1: u32, imm: i32) -> u32 {
+    enc_s(imm, fs2, rs1, 3, 0x27)
+}
+
+fn enc_opfp(funct7: u32, rs2: u32, rs1: u32, funct3: u32, rd: u32) -> u32 {
+    enc_r(funct7, rs2, rs1, funct3, rd, 0x53)
+}
+
+fn enc_c_fld(rd_prime: u16, rs1_prime: u16, uimm: u16) -> u16 {
+    assert_eq!(uimm & 7, 0);
+    (0b001 << 13)
+        | (((uimm >> 3) & 0b111) << 10)
+        | ((rs1_prime & 0b111) << 7)
+        | (((uimm >> 6) & 0b11) << 5)
+        | ((rd_prime & 0b111) << 2)
+}
+
+fn enc_c_fsd(rs2_prime: u16, rs1_prime: u16, uimm: u16) -> u16 {
+    assert_eq!(uimm & 7, 0);
+    (0b101 << 13)
+        | (((uimm >> 3) & 0b111) << 10)
+        | ((rs1_prime & 0b111) << 7)
+        | (((uimm >> 6) & 0b11) << 5)
+        | ((rs2_prime & 0b111) << 2)
+}
+
+fn enc_c_fldsp(rd: u16, uimm: u16) -> u16 {
+    assert_eq!(uimm & 7, 0);
+    (0b001 << 13)
+        | (((uimm >> 5) & 1) << 12)
+        | ((rd & 0x1f) << 7)
+        | (((uimm >> 3) & 0b11) << 5)
+        | (((uimm >> 6) & 0b111) << 2)
+        | 0b10
+}
+
+fn enc_c_fsdsp(rs2: u16, uimm: u16) -> u16 {
+    assert_eq!(uimm & 7, 0);
+    (0b101 << 13)
+        | (((uimm >> 3) & 0b111) << 10)
+        | (((uimm >> 6) & 0b111) << 7)
+        | ((rs2 & 0x1f) << 2)
+        | 0b10
+}
+
+/// Emit `mstatus.FS = fs_bits` (clears old FS bits then sets `fs_bits`), clobbering `tmp`.
+fn emit_set_mstatus_fs(words: &mut Vec<u32>, tmp: u32, fs_bits: u64) {
+    emit_li64(words, tmp, mstatus::FS);
+    words.push(enc_csr(0x300, tmp, 3, 0)); // csrc mstatus, FS
+    if fs_bits != 0 {
+        emit_li64(words, tmp, fs_bits);
+        words.push(enc_csr(0x300, tmp, 2, 0)); // csrs mstatus, fs_bits
+    }
+}
+
+/// Mix `val_reg` into `acc_reg`: `acc = ((acc << 5) ^ acc ^ val) & 0x7fff` via simple xor/add.
+fn emit_fold_u64(words: &mut Vec<u32>, acc: u32, val: u32, tmp: u32) {
+    words.push(enc_i(7, acc, 1, tmp, 0x13)); // slli tmp, acc, 7
+    words.push(enc_i(13, acc, 5, acc, 0x13)); // srli acc, acc, 13
+    words.push(enc_r(0, tmp, acc, 4, acc, 0x33)); // xor acc, acc, tmp
+    words.push(enc_r(0, val, acc, 4, acc, 0x33)); // xor acc, acc, val
+}
+
+#[test]
+fn fast_path_fp_double_and_single_compute_and_fma_parity() {
+    // Runs a tight RV64D + RV64F loop covering FLW, FLD, FSW, FSD, FADD, FSUB,
+    // FMUL, FDIV, FSQRT, FMADD, FMSUB, FNMSUB, FNMADD in both precisions, then
+    // folds final FPR bits, fcsr.fflags, and mstatus.FS (must be Dirty) into the
+    // exit code. Verified under both Rv64imafd and Rv64imafdc.
+    let mut w = Vec::new();
+    emit_set_mstatus_fs(&mut w, 5, mstatus::FS_INITIAL);
+    w.push(enc_csr(0x003, 0, 1, 0)); // csrw fcsr, x0 (frm = RNE, fflags = 0)
+
+    // Data buffer at BASE + 0x3000
+    emit_li64(&mut w, 10, BASE + 0x3000);
+
+    // Seed doubles in memory: d0 = 1.5, d1 = 0.25, d2 = 3.0; singles: s0 = 1.25f, s1 = 0.5f, s2 = 2.5f
+    emit_li64(&mut w, 5, 1.5f64.to_bits());
+    w.push(enc_s(0, 5, 10, 3, 0x23));
+    emit_li64(&mut w, 5, 0.25f64.to_bits());
+    w.push(enc_s(8, 5, 10, 3, 0x23));
+    emit_li64(&mut w, 5, 3.0f64.to_bits());
+    w.push(enc_s(16, 5, 10, 3, 0x23));
+    emit_li64(&mut w, 5, u64::from(1.25f32.to_bits()));
+    w.push(enc_s(24, 5, 10, 2, 0x23));
+    emit_li64(&mut w, 5, u64::from(0.5f32.to_bits()));
+    w.push(enc_s(28, 5, 10, 2, 0x23));
+    emit_li64(&mut w, 5, u64::from(2.5f32.to_bits()));
+    w.push(enc_s(32, 5, 10, 2, 0x23));
+
+    // Load initial registers
+    w.push(enc_fld(1, 10, 0)); // f1 = 1.5
+    w.push(enc_fld(2, 10, 8)); // f2 = 0.25
+    w.push(enc_fld(3, 10, 16)); // f3 = 3.0
+    w.push(enc_flw(4, 10, 24)); // f4 = 1.25f
+    w.push(enc_flw(5, 10, 28)); // f5 = 0.5f
+    w.push(enc_flw(6, 10, 32)); // f6 = 2.5f
+
+    // Loop 40 times inside fast batches
+    w.push(enc_i(40, 0, 0, 7, 0x13)); // x7 = 40
+    let loop_start = w.len();
+    // Double ops:
+    w.push(enc_opfp(0x01, 2, 1, 0, 1)); // fadd.d f1, f1, f2 (RNE)
+    w.push(enc_opfp(0x05, 2, 3, 0, 8)); // fsub.d f8, f3, f2
+    w.push(enc_opfp(0x09, 8, 1, 0, 9)); // fmul.d f9, f1, f8
+    w.push(enc_opfp(0x0d, 3, 9, 0, 9)); // fdiv.d f9, f9, f3
+    w.push(enc_opfp(0x2d, 0, 9, 0, 9)); // fsqrt.d f9, f9
+    w.push(enc_r4(2, 1, 9, 1, 0, 10, 0x43)); // fmadd.d f10, f1, f9, f2
+    w.push(enc_r4(3, 1, 2, 10, 0, 11, 0x47)); // fmsub.d f11, f10, f2, f3
+    w.push(enc_r4(1, 1, 2, 11, 0, 12, 0x4b)); // fnmsub.d f12, f11, f2, f1
+    w.push(enc_r4(3, 1, 2, 12, 0, 13, 0x4f)); // fnmadd.d f13, f12, f2, f3
+    w.push(enc_fsd(13, 10, 40));
+    w.push(enc_fld(1, 10, 40));
+    // Keep f1 positive and bounded via fadd.d f1, f9, f2
+    w.push(enc_opfp(0x01, 2, 9, 0, 1));
+
+    // Single ops:
+    w.push(enc_opfp(0x00, 5, 4, 0, 4)); // fadd.s f4, f4, f5
+    w.push(enc_opfp(0x04, 5, 6, 0, 14)); // fsub.s f14, f6, f5
+    w.push(enc_opfp(0x08, 14, 4, 0, 15)); // fmul.s f15, f4, f14
+    w.push(enc_opfp(0x0c, 6, 15, 0, 15)); // fdiv.s f15, f15, f6
+    w.push(enc_opfp(0x2c, 0, 15, 0, 15)); // fsqrt.s f15, f15
+    w.push(enc_r4(5, 0, 15, 4, 0, 16, 0x43)); // fmadd.s f16, f4, f15, f5
+    w.push(enc_r4(6, 0, 5, 16, 0, 17, 0x47)); // fmsub.s f17, f16, f5, f6
+    w.push(enc_r4(4, 0, 5, 17, 0, 18, 0x4b)); // fnmsub.s f18, f17, f5, f4
+    w.push(enc_r4(6, 0, 5, 18, 0, 19, 0x4f)); // fnmadd.s f19, f18, f5, f6
+    w.push(enc_fsw(19, 10, 48));
+    w.push(enc_flw(4, 10, 48));
+    w.push(enc_opfp(0x00, 5, 15, 0, 4));
+
+    w.push(enc_i(-1, 7, 0, 7, 0x13));
+    let back = -(((w.len() - loop_start) * 4) as i32);
+    w.push(enc_b(back, 0, 7, 1)); // bne x7, x0, loop_start
+
+    // Fold results + fflags + mstatus.FS into x11
+    w.push(enc_i(0, 0, 0, 11, 0x13));
+    for &freg in &[1u32, 9, 10, 11, 12, 13] {
+        w.push(enc_opfp(0x71, 0, freg, 0, 12)); // fmv.x.d x12, freg
+        emit_fold_u64(&mut w, 11, 12, 13);
+    }
+    for &freg in &[4u32, 15, 16, 17, 18, 19] {
+        w.push(enc_opfp(0x70, 0, freg, 0, 12)); // fmv.x.w x12, freg
+        emit_fold_u64(&mut w, 11, 12, 13);
+    }
+    w.push(enc_csr(0x001, 0, 2, 12)); // frflags x12
+    emit_fold_u64(&mut w, 11, 12, 13);
+    // Verify mstatus.FS == Dirty (bits 14:13 == 0b11)
+    w.push(enc_csr(0x300, 0, 2, 12)); // csrr x12, mstatus
+    w.push(enc_i(13, 12, 5, 12, 0x13)); // srli x12, x12, 13
+    w.push(enc_i(3, 12, 7, 12, 0x13)); // andi x12, x12, 3
+    w.push(enc_i(3, 0, 0, 13, 0x13));
+    w.push(enc_b(8, 13, 12, 0)); // beq x12, 3, +8
+    w.push(enc_i(0x7f, 0, 0, 11, 0x13)); // fail marker if not Dirty
+    w.push(enc_i(0x7f, 11, 7, 11, 0x13)); // mask to 7-bit exit code
+    emit_tohost_exit(&mut w, 11);
+
+    let elf = build_elf_bytes(&words_to_bytes(&w));
+    assert_parity_exited(&elf, IsaProfile::Rv64imafd, 20_000);
+    assert_parity_exited(&elf, IsaProfile::Rv64imafdc, 20_000);
+}
+
+#[test]
+fn fast_path_fp_all_op_families_nan_boxing_and_x0_clamping_parity() {
+    // Exercises fsgnj{,n,x}, fmin/fmax (-0.0 vs +0.0 & sNaN), feq/flt/fle,
+    // fclass.{s,d}, all 18 fcvt variants, fmv.{x.w,x.d,w.x,d.x}, unboxed single
+    // NaN-boxing vs raw transfer (fsw & fmv.x.w), and rd == x0 clamping.
+    let mut w = Vec::new();
+    emit_set_mstatus_fs(&mut w, 5, mstatus::FS_INITIAL);
+    w.push(enc_csr(0x003, 0, 1, 0)); // fcsr = 0
+    emit_li64(&mut w, 10, BASE + 0x3000);
+    w.push(enc_i(0, 0, 0, 11, 0x13)); // hash accumulator
+
+    // Prepare special values via fmv.d.x / fmv.w.x
+    // f1 = -0.0d, f2 = +0.0d, f3 = -3.75d, f4 = 42.5d, f5 = double sNaN
+    emit_li64(&mut w, 5, (-0.0f64).to_bits());
+    w.push(enc_opfp(0x79, 0, 5, 0, 1)); // fmv.d.x f1, x5
+    emit_li64(&mut w, 5, (0.0f64).to_bits());
+    w.push(enc_opfp(0x79, 0, 5, 0, 2)); // fmv.d.x f2, x5
+    emit_li64(&mut w, 5, (-3.75f64).to_bits());
+    w.push(enc_opfp(0x79, 0, 5, 0, 3)); // fmv.d.x f3, x5
+    emit_li64(&mut w, 5, (42.5f64).to_bits());
+    w.push(enc_opfp(0x79, 0, 5, 0, 4)); // fmv.d.x f4, x5
+    emit_li64(&mut w, 5, 0x7ff0_0000_0000_0001u64); // double sNaN
+    w.push(enc_opfp(0x79, 0, 5, 0, 5)); // fmv.d.x f5, x5
+
+    // Single specials: f6 = -0.0f, f7 = +0.0f, f8 = -2.5f, f9 = single sNaN
+    emit_li64(&mut w, 5, u64::from((-0.0f32).to_bits()));
+    w.push(enc_opfp(0x78, 0, 5, 0, 6)); // fmv.w.x f6, x5 (NaN-boxed)
+    emit_li64(&mut w, 5, u64::from((0.0f32).to_bits()));
+    w.push(enc_opfp(0x78, 0, 5, 0, 7)); // fmv.w.x f7, x5
+    emit_li64(&mut w, 5, u64::from((-2.5f32).to_bits()));
+    w.push(enc_opfp(0x78, 0, 5, 0, 8)); // fmv.w.x f8, x5
+    emit_li64(&mut w, 5, u64::from(0x7f80_0001u32)); // single sNaN
+    w.push(enc_opfp(0x78, 0, 5, 0, 9)); // fmv.w.x f9, x5
+
+    // FSGNJ / FSGNJN / FSGNJX (double & single)
+    for funct3 in 0..=2u32 {
+        w.push(enc_opfp(0x11, 3, 4, funct3, 12)); // double
+        w.push(enc_opfp(0x71, 0, 12, 0, 12));
+        emit_fold_u64(&mut w, 11, 12, 13);
+        w.push(enc_opfp(0x10, 8, 7, funct3, 12)); // single
+        w.push(enc_opfp(0x71, 0, 12, 0, 12)); // inspect full NaN-boxed 64 bits
+        emit_fold_u64(&mut w, 11, 12, 13);
+    }
+
+    // FMIN / FMAX (-0.0 vs +0.0, and sNaN raising NV)
+    for funct3 in 0..=1u32 {
+        w.push(enc_opfp(0x15, 2, 1, funct3, 12)); // fmin/fmax.d(-0.0, +0.0)
+        w.push(enc_opfp(0x71, 0, 12, 0, 12));
+        emit_fold_u64(&mut w, 11, 12, 13);
+        w.push(enc_opfp(0x14, 7, 6, funct3, 12)); // fmin/fmax.s(-0.0, +0.0)
+        w.push(enc_opfp(0x71, 0, 12, 0, 12));
+        emit_fold_u64(&mut w, 11, 12, 13);
+        w.push(enc_opfp(0x15, 5, 4, funct3, 12)); // double sNaN
+        w.push(enc_opfp(0x71, 0, 12, 0, 12));
+        emit_fold_u64(&mut w, 11, 12, 13);
+        w.push(enc_opfp(0x14, 9, 8, funct3, 12)); // single sNaN
+        w.push(enc_opfp(0x71, 0, 12, 0, 12));
+        emit_fold_u64(&mut w, 11, 12, 13);
+    }
+
+    // FEQ / FLT / FLE + FCLASS (double & single)
+    for funct3 in 0..=2u32 {
+        w.push(enc_opfp(0x51, 4, 3, funct3, 12)); // double
+        emit_fold_u64(&mut w, 11, 12, 13);
+        w.push(enc_opfp(0x50, 7, 8, funct3, 12)); // single
+        emit_fold_u64(&mut w, 11, 12, 13);
+    }
+    w.push(enc_opfp(0x71, 0, 1, 1, 12)); // fclass.d(-0.0)
+    emit_fold_u64(&mut w, 11, 12, 13);
+    w.push(enc_opfp(0x70, 0, 9, 1, 12)); // fclass.s(sNaN)
+    emit_fold_u64(&mut w, 11, 12, 13);
+
+    // All 18 FCVT instructions
+    emit_li64(&mut w, 14, (-123_456i64) as u64);
+    for rs2 in 0..=3u32 {
+        w.push(enc_opfp(0x60, rs2, 8, 0, 12)); // fcvt.{w,wu,l,lu}.s
+        emit_fold_u64(&mut w, 11, 12, 13);
+        w.push(enc_opfp(0x61, rs2, 3, 0, 12)); // fcvt.{w,wu,l,lu}.d
+        emit_fold_u64(&mut w, 11, 12, 13);
+        w.push(enc_opfp(0x68, rs2, 14, 0, 15)); // fcvt.s.{w,wu,l,lu}
+        w.push(enc_opfp(0x71, 0, 15, 0, 12));
+        emit_fold_u64(&mut w, 11, 12, 13);
+        w.push(enc_opfp(0x69, rs2, 14, 0, 15)); // fcvt.d.{w,wu,l,lu}
+        w.push(enc_opfp(0x71, 0, 15, 0, 12));
+        emit_fold_u64(&mut w, 11, 12, 13);
+    }
+    w.push(enc_opfp(0x20, 1, 4, 0, 15)); // fcvt.s.d
+    w.push(enc_opfp(0x71, 0, 15, 0, 12));
+    emit_fold_u64(&mut w, 11, 12, 13);
+    w.push(enc_opfp(0x21, 0, 8, 0, 15)); // fcvt.d.s
+    w.push(enc_opfp(0x71, 0, 15, 0, 12));
+    emit_fold_u64(&mut w, 11, 12, 13);
+
+    // Unboxed single NaN-boxing test:
+    // Write 0x1234_5678_bf80_0000 (upper 32 != 0xffff_ffff, low 32 = -1.0f with bit 31 = 1!)
+    // Load via FLD into f20:
+    //   - fclass.s f20 MUST see canonical qNaN (bit 9 = 0x200), NOT negative normal!
+    //   - fadd.s f21, f20, f7 MUST produce NaN-boxed canonical qNaN 0xffff_ffff_7fc0_0000!
+    //   - fmv.x.w x12, f20 MUST transfer raw low 32 bits sign-extended: 0xffff_ffff_bf80_0000!
+    //   - fsw f20, 0(x10) MUST store raw low 32 bits: 0xbf80_0000!
+    emit_li64(&mut w, 5, 0x1234_5678_bf80_0000u64);
+    w.push(enc_s(0, 5, 10, 3, 0x23));
+    w.push(enc_fld(20, 10, 0));
+    w.push(enc_opfp(0x70, 0, 20, 1, 12)); // fclass.s -> 0x200 (qNaN)
+    emit_fold_u64(&mut w, 11, 12, 13);
+    w.push(enc_opfp(0x00, 7, 20, 0, 21)); // fadd.s -> 0xffff_ffff_7fc0_0000
+    w.push(enc_opfp(0x71, 0, 21, 0, 12));
+    emit_fold_u64(&mut w, 11, 12, 13);
+    w.push(enc_opfp(0x70, 0, 20, 0, 12)); // fmv.x.w -> 0xffff_ffff_bf80_0000 (sign-ext!)
+    emit_fold_u64(&mut w, 11, 12, 13);
+    w.push(enc_fsw(20, 10, 8)); // fsw -> raw 0xbf80_0000
+    w.push(enc_i(8, 10, 6, 12, 0x03)); // lwu x12, 8(x10) -> 0x0000_0000_bf80_0000
+    emit_fold_u64(&mut w, 11, 12, 13);
+
+    // rd == x0 clamping on every GPR-writing FP op: capture x0 immediately
+    // after each individual instruction and latch any nonzero sample into x27
+    // (outside the 7-bit folded hash) so a later clamped write or hash wrap can
+    // never hide an earlier failure.
+    w.push(enc_i(0, 0, 0, 27, 0x13)); // x27 = x0 violation latch
+    for &op in &[
+        enc_opfp(0x51, 4, 4, 2, 0),  // feq.d x0, f4, f4 (result 1)
+        enc_opfp(0x71, 0, 4, 1, 0),  // fclass.d x0, f4 (nonzero)
+        enc_opfp(0x61, 0, 4, 0, 0),  // fcvt.w.d x0, f4 (42)
+        enc_opfp(0x70, 0, 20, 0, 0), // fmv.x.w x0, f20 (nonzero)
+        enc_opfp(0x71, 0, 4, 0, 0),  // fmv.x.d x0, f4 (nonzero)
+    ] {
+        w.push(op);
+        w.push(enc_r(0, 0, 0, 0, 12, 0x33)); // add x12, x0, x0 (must read 0!)
+        w.push(enc_r(0, 12, 27, 6, 27, 0x33)); // or x27, x27, x12
+        emit_fold_u64(&mut w, 11, 12, 13);
+    }
+    w.push(enc_csr(0x001, 0, 2, 12)); // frflags x12 (unconditional!)
+    emit_fold_u64(&mut w, 11, 12, 13);
+
+    w.push(enc_i(0x7f, 11, 7, 11, 0x13));
+    // If any x0 sample was nonzero, overwrite exit code with 250 (outside 0..=127).
+    w.push(enc_b(8, 0, 27, 0)); // beq x27, x0, +8
+    w.push(enc_i(250, 0, 0, 11, 0x13));
+    emit_tohost_exit(&mut w, 11);
+
+    let elf = build_elf_bytes(&words_to_bytes(&w));
+    let exit = assert_parity_exited(&elf, IsaProfile::Rv64imafdc, 10_000);
+    assert_ne!(exit, 250, "x0 clamping violation latched");
+}
+
+#[test]
+fn fast_path_fp_mstatus_fs_dirty_and_cached_fs_off_trap_parity() {
+    // Part A: Verify mstatus.FS stays Clean across non-mutating FP batches
+    // (fsw, fsd, fclass, fmv.x.*, exact feq/fcvt.w.d), becomes Dirty on
+    // flag-raising GPR-only FP ops (feq.d with sNaN) both on first NV set AND
+    // when NV is already set in fflags, and becomes Dirty on FLW.
+    // Part B: Cache a helper block (`addi x11, x11, 5; fld f1, 0(x12); ret`)
+    // while FS == Dirty, then clear FS to FS_OFF and call the SAME cached block:
+    //   B1) With an ALIGNED, READABLE x12 pointing to a distinct sentinel value
+    //       (99.0d while f1 holds 2.0d): leading `addi` must retire, `fld` must
+    //       trap IllegalInstruction (mcause == 2) without overwriting f1!
+    //   B2) With an UNALIGNED x12 (+1): leading `addi` must retire, `fld` must
+    //       trap IllegalInstruction (mcause == 2, NOT LoadAddressMisaligned == 4)!
+    let mut code = vec![0u32; 0x500];
+    let mtvec_off = 0x380; // byte offset 0xe00
+    let helper_off = 0x440; // byte offset 0x1100
+    let helper_pc = BASE + (helper_off as u64) * 4;
+
+    let mut w = Vec::new();
+    // Set mtvec = BASE + mtvec_off * 4
+    emit_li64(&mut w, 5, BASE + (mtvec_off as u64) * 4);
+    w.push(enc_csr(0x305, 5, 1, 0)); // csrw mtvec, x5
+
+    emit_set_mstatus_fs(&mut w, 5, mstatus::FS_INITIAL);
+    w.push(enc_csr(0x003, 0, 1, 0)); // fcsr = 0
+    emit_li64(&mut w, 10, BASE + 0x3000);
+    // x11 = score: A1(+1) + A2a(+2) + A2b(+8) + A3(+4) + B_warm(+5)
+    //              + B1_prefix(+5) + B1_trap(+20) + B1_f1_unchanged(+16)
+    //              + B2_prefix(+5) + B2_trap(+20) = 86
+    w.push(enc_i(0, 0, 0, 11, 0x13));
+
+    // Seed f1 = 2.0d, f2 = double sNaN, f3 = 2.0f; also store 2.0d at BASE+0x3000
+    emit_li64(&mut w, 5, 2.0f64.to_bits());
+    w.push(enc_s(0, 5, 10, 3, 0x23));
+    w.push(enc_opfp(0x79, 0, 5, 0, 1)); // f1 = 2.0d
+    emit_li64(&mut w, 5, 0x7ff0_0000_0000_0001u64);
+    w.push(enc_opfp(0x79, 0, 5, 0, 2)); // f2 = sNaN
+    emit_li64(&mut w, 5, u64::from(2.0f32.to_bits()));
+    w.push(enc_opfp(0x78, 0, 5, 0, 3)); // f3 = 2.0f
+
+    // Part A1: Set FS = Clean, run ONLY non-mutating FP ops in a batch -> FS must stay Clean (2)
+    emit_set_mstatus_fs(&mut w, 5, mstatus::FS_CLEAN);
+    w.push(enc_fsw(3, 10, 8));
+    w.push(enc_fsd(1, 10, 16));
+    w.push(enc_opfp(0x70, 0, 3, 1, 6)); // fclass.s
+    w.push(enc_opfp(0x71, 0, 1, 1, 6)); // fclass.d
+    w.push(enc_opfp(0x70, 0, 3, 0, 6)); // fmv.x.w
+    w.push(enc_opfp(0x71, 0, 1, 0, 6)); // fmv.x.d
+    w.push(enc_opfp(0x51, 1, 1, 2, 6)); // feq.d 2.0 == 2.0 (zero flags)
+    w.push(enc_opfp(0x61, 0, 1, 0, 6)); // fcvt.w.d 2.0 -> 2 (zero flags)
+    w.push(enc_csr(0x300, 0, 2, 7)); // csrr x7, mstatus
+    w.push(enc_i(13, 7, 5, 7, 0x13));
+    w.push(enc_i(3, 7, 7, 7, 0x13)); // FS bits (Clean == 2)
+    w.push(enc_i(2, 0, 0, 8, 0x13));
+    w.push(enc_b(8, 8, 7, 1)); // bne -> skip +1
+    w.push(enc_i(1, 11, 0, 11, 0x13)); // +1
+
+    // Part A2a: Set FS = Clean, run `feq.d` on sNaN (GPR-only, raises NV) -> FS must become Dirty (3)
+    emit_set_mstatus_fs(&mut w, 5, mstatus::FS_CLEAN);
+    w.push(enc_opfp(0x51, 2, 1, 2, 6)); // feq.d x6, f1, f2 (sNaN -> NV!)
+    w.push(enc_csr(0x300, 0, 2, 7));
+    w.push(enc_i(13, 7, 5, 7, 0x13));
+    w.push(enc_i(3, 7, 7, 7, 0x13)); // Dirty == 3
+    w.push(enc_i(3, 0, 0, 8, 0x13));
+    w.push(enc_b(8, 8, 7, 1));
+    w.push(enc_i(2, 11, 0, 11, 0x13)); // +2
+
+    // Part A2b: Restore FS = Clean while LEAVING NV already set in fflags, then
+    // repeat `feq.d` on sNaN -> nonzero accrual must STILL dirty FS even though
+    // fflags value did not change!
+    emit_set_mstatus_fs(&mut w, 5, mstatus::FS_CLEAN);
+    w.push(enc_opfp(0x51, 2, 1, 2, 6)); // feq.d x6, f1, f2 (NV already set!)
+    w.push(enc_csr(0x300, 0, 2, 7));
+    w.push(enc_i(13, 7, 5, 7, 0x13));
+    w.push(enc_i(3, 7, 7, 7, 0x13)); // Dirty == 3
+    w.push(enc_i(3, 0, 0, 8, 0x13));
+    w.push(enc_b(8, 8, 7, 1));
+    w.push(enc_i(8, 11, 0, 11, 0x13)); // +8
+
+    // Part A3: Set FS = Clean, run `flw` (no flags, writes FPR) -> FS must become Dirty (3)
+    emit_set_mstatus_fs(&mut w, 5, mstatus::FS_CLEAN);
+    w.push(enc_flw(4, 10, 8));
+    w.push(enc_csr(0x300, 0, 2, 7));
+    w.push(enc_i(13, 7, 5, 7, 0x13));
+    w.push(enc_i(3, 7, 7, 7, 0x13));
+    w.push(enc_i(3, 0, 0, 8, 0x13));
+    w.push(enc_b(8, 8, 7, 1));
+    w.push(enc_i(4, 11, 0, 11, 0x13)); // +4
+
+    // Part B: Call helper at helper_pc while FS == Dirty and x12 aligned (caches block!)
+    emit_li64(&mut w, 13, helper_pc);
+    w.push(enc_i(0, 10, 0, 12, 0x13)); // x12 = BASE + 0x3000 (aligned, holds 2.0d)
+    w.push(enc_i(0, 13, 0, 1, 0x67)); // jalr x1, 0(x13) -> +5, caches block, f1 = 2.0d
+
+    // Part B1: Overwrite [BASE + 0x3000] with distinct 99.0d (still ALIGNED & READABLE!),
+    // clear FS = FS_OFF, and call the SAME cached block!
+    // Must retire +5, trap mcause == 2 at fld (handler adds +20 and skips fld -> ret),
+    // and leave f1 == 2.0d (NOT 99.0d)!
+    emit_li64(&mut w, 5, 99.0f64.to_bits());
+    w.push(enc_s(0, 5, 10, 3, 0x23)); // [BASE + 0x3000] = 99.0d
+    emit_set_mstatus_fs(&mut w, 5, mstatus::FS_OFF);
+    w.push(enc_i(0, 10, 0, 12, 0x13)); // x12 = BASE + 0x3000 (ALIGNED, readable!)
+    w.push(enc_i(0, 13, 0, 1, 0x67)); // jalr -> +5 prefix, fld traps (+20), mret skips fld -> ret
+
+    // Re-enable FS = Clean to inspect f1: must still hold 2.0d, NOT 99.0d!
+    emit_set_mstatus_fs(&mut w, 5, mstatus::FS_CLEAN);
+    w.push(enc_opfp(0x71, 0, 1, 0, 7)); // fmv.x.d x7, f1
+    emit_li64(&mut w, 8, 2.0f64.to_bits());
+    w.push(enc_b(8, 8, 7, 1)); // bne -> skip +16
+    w.push(enc_i(16, 11, 0, 11, 0x13)); // +16
+
+    // Part B2: Clear FS = FS_OFF and make x12 UNALIGNED (+1), then call the SAME cached block!
+    // Must retire +5 and trap mcause == 2 (IllegalInstruction, NOT 4 LoadAddressMisaligned)!
+    emit_set_mstatus_fs(&mut w, 5, mstatus::FS_OFF);
+    w.push(enc_i(1, 10, 0, 12, 0x13)); // x12 = BASE + 0x3001 (unaligned!)
+    w.push(enc_i(0, 13, 0, 1, 0x67)); // jalr -> +5 prefix, fld traps (+20), mret skips fld -> ret
+
+    emit_tohost_exit_addr(&mut w, TOHOST, 11);
+
+    assert!(w.len() < mtvec_off);
+    code[..w.len()].copy_from_slice(&w);
+
+    // Helper @ helper_pc:
+    //   0x00: addi x11, x11, 5
+    //   0x04: fld  f1, 0(x12)
+    //   0x08: jalr x0, 0(x1)
+    let helper = [
+        enc_i(5, 11, 0, 11, 0x13),
+        enc_fld(1, 12, 0),
+        enc_i(0, 1, 0, 0, 0x67),
+    ];
+    code[helper_off..helper_off + helper.len()].copy_from_slice(&helper);
+
+    // Trap handler @ mtvec_off:
+    //   Verify mcause == 2 (IllegalInstruction) and mepc == helper_pc + 4.
+    //   If both match, x11 += 20; else poison x11 = 250. Advance mepc += 4 and mret!
+    let mut h = vec![
+        enc_csr(0x342, 0, 2, 20), // mcause
+        enc_i(2, 0, 0, 21, 0x13),
+        enc_b(24, 21, 20, 1),     // bne -> fail
+        enc_csr(0x341, 0, 2, 20), // mepc
+    ];
+    emit_li64(&mut h, 21, helper_pc + 4);
+    h.push(enc_b(12, 21, 20, 1)); // bne -> fail
+    h.push(enc_i(20, 11, 0, 11, 0x13)); // +20
+    h.push(enc_j(8, 0));
+    h.push(enc_i(250, 0, 0, 11, 0x13)); // fail marker
+    h.push(enc_csr(0x341, 0, 2, 20)); // mepc
+    h.push(enc_i(4, 20, 0, 20, 0x13)); // skip trapping fld -> helper's ret
+    h.push(enc_csr(0x341, 20, 1, 0)); // csrw mepc
+    h.push(0x3020_0073); // mret
+    code[mtvec_off..mtvec_off + h.len()].copy_from_slice(&h);
+
+    let elf = build_elf_bytes(&words_to_bytes(&code));
+    assert_parity(&elf, IsaProfile::Rv64imafdc, 10_000, Some(86));
+}
+
+#[test]
+fn fast_path_fp_dynamic_and_static_rounding_modes_parity() {
+    // 1) Tests dynamic rm = 7 across all 5 legal fcsr.frm modes (0..=4) on fcvt.w.d(±1.5).
+    // 2) Seeds f4 with sentinel 0x1234_5678_9abc_def0 and fflags = 0, then tests
+    //    all reserved dynamic frm values (5, 6, 7) on both `fcvt.d.s` and `fadd.d`
+    //    AND both reserved static rm values (5, 6) on `fadd.d` (8 traps total).
+    //    After every trap, verifies FS stayed Clean, fflags remained 0, and f4's
+    //    full 64 bits remained unchanged!
+    const SENTINEL: u64 = 0x1234_5678_9abc_def0;
+    let mut code = vec![0u32; 0x500];
+    let mtvec_off = 0x400; // byte offset 0x1000
+
+    let mut w = Vec::new();
+    emit_li64(&mut w, 5, BASE + (mtvec_off as u64) * 4);
+    w.push(enc_csr(0x305, 5, 1, 0)); // csrw mtvec, x5
+
+    emit_set_mstatus_fs(&mut w, 5, mstatus::FS_INITIAL);
+    w.push(enc_csr(0x003, 0, 1, 0)); // fcsr = 0
+    w.push(enc_i(0, 0, 0, 11, 0x13)); // x11 = accumulator
+    w.push(enc_i(0, 0, 0, 25, 0x13)); // x25 = illegal-trap counter (expected 8)
+    w.push(enc_i(0, 0, 0, 26, 0x13)); // x26 = preservation check counter (expected 8)
+
+    // f1 = 1.5d, f2 = -1.5d, f3 = 1.5f, f4 = SENTINEL
+    emit_li64(&mut w, 5, 1.5f64.to_bits());
+    w.push(enc_opfp(0x79, 0, 5, 0, 1));
+    emit_li64(&mut w, 5, (-1.5f64).to_bits());
+    w.push(enc_opfp(0x79, 0, 5, 0, 2));
+    emit_li64(&mut w, 5, u64::from(1.5f32.to_bits()));
+    w.push(enc_opfp(0x78, 0, 5, 0, 3));
+    emit_li64(&mut w, 19, SENTINEL); // x19 holds SENTINEL for comparisons
+    w.push(enc_opfp(0x79, 0, 19, 0, 4)); // f4 = SENTINEL
+
+    // Loop over frm = 0..=4 (RNE, RTZ, RDN, RUP, RMM):
+    for frm in 0..=4u32 {
+        w.push(enc_i(frm as i32, 0, 0, 6, 0x13));
+        w.push(enc_csr(0x002, 6, 1, 0)); // fsrm x0, x6
+        w.push(enc_opfp(0x61, 0, 1, 7, 7)); // fcvt.w.d x7, f1, dyn
+        w.push(enc_opfp(0x61, 0, 2, 7, 8)); // fcvt.w.d x8, f2, dyn
+        w.push(enc_r(0, 7, 11, 0, 11, 0x33)); // x11 += x7
+        w.push(enc_r(0, 8, 11, 4, 11, 0x33)); // x11 ^= x8
+    }
+
+    // Clear fflags = 0 before testing illegal rounding traps.
+    w.push(enc_csr(0x001, 0, 1, 0)); // fsflags x0, x0
+
+    // Helper closure: emit an illegal FP instruction under FS = Clean and verify
+    // FS stayed Clean, fflags == 0, and f4 == SENTINEL (x26 += 1 on full match).
+    let emit_check_preserved = |w: &mut Vec<u32>, illegal_insn: u32| {
+        emit_set_mstatus_fs(w, 5, mstatus::FS_CLEAN);
+        w.push(illegal_insn);
+        // Check FS == Clean (2):
+        w.push(enc_csr(0x300, 0, 2, 7));
+        w.push(enc_i(13, 7, 5, 7, 0x13));
+        w.push(enc_i(3, 7, 7, 7, 0x13));
+        w.push(enc_i(2, 0, 0, 8, 0x13));
+        w.push(enc_b(24, 8, 7, 1)); // bne -> skip +1
+                                    // Check fflags == 0:
+        w.push(enc_csr(0x001, 0, 2, 7)); // frflags x7
+        w.push(enc_b(16, 0, 7, 1)); // bne x7, x0 -> skip +1
+                                    // Check f4 == SENTINEL (fmv.x.d does not dirty FS):
+        w.push(enc_opfp(0x71, 0, 4, 0, 7)); // fmv.x.d x7, f4
+        w.push(enc_b(8, 19, 7, 1)); // bne x7, x19 -> skip +1
+        w.push(enc_i(1, 26, 0, 26, 0x13)); // x26 += 1
+    };
+
+    // Reserved dynamic frm = 5, 6, 7 on both fcvt.d.s (rm=7) and fadd.d (rm=7) (6 traps):
+    for bad_frm in [5i32, 6, 7] {
+        w.push(enc_i(bad_frm, 0, 0, 6, 0x13));
+        w.push(enc_csr(0x002, 6, 1, 0)); // fsrm = bad_frm
+        emit_check_preserved(&mut w, enc_opfp(0x21, 0, 3, 7, 4)); // fcvt.d.s f4, f3, dyn
+        emit_check_preserved(&mut w, enc_opfp(0x01, 2, 1, 7, 4)); // fadd.d f4, f1, f2, dyn
+    }
+
+    // Restore legal frm = 0, then test static reserved rm = 5 and rm = 6 on fadd.d (2 traps):
+    w.push(enc_csr(0x002, 0, 1, 0)); // fsrm = 0
+    emit_check_preserved(&mut w, enc_opfp(0x01, 2, 1, 5, 4)); // static rm = 5
+    emit_check_preserved(&mut w, enc_opfp(0x01, 2, 1, 6, 4)); // static rm = 6
+
+    // Verify x25 == 8 and x26 == 8; poison exit code to 250 (outside 0..=127)
+    // on any mismatch so a shared preservation failure cannot pass!
+    w.push(enc_r(0, 25, 11, 0, 11, 0x33));
+    w.push(enc_r(0, 26, 11, 0, 11, 0x33));
+    w.push(enc_i(0x7f, 11, 7, 11, 0x13));
+    w.push(enc_i(8, 0, 0, 8, 0x13));
+    w.push(enc_b(12, 8, 25, 1)); // bne x25, 8 -> fail
+    w.push(enc_b(8, 8, 26, 1)); // bne x26, 8 -> fail
+    w.push(enc_j(8, 0));
+    w.push(enc_i(250, 0, 0, 11, 0x13)); // fail marker (never aliases 12)
+    emit_tohost_exit_addr(&mut w, TOHOST, 11);
+
+    assert!(w.len() < mtvec_off);
+    code[..w.len()].copy_from_slice(&w);
+
+    // Trap handler: verify mcause == 2, increment x25, advance mepc += 4, mret.
+    let mut h = vec![
+        enc_csr(0x342, 0, 2, 20), // mcause
+        enc_i(2, 0, 0, 21, 0x13),
+        enc_b(12, 21, 20, 1),      // bne -> fail
+        enc_i(1, 25, 0, 25, 0x13), // x25 += 1
+        enc_j(8, 0),
+        enc_i(100, 25, 0, 25, 0x13), // poison x25 on wrong mcause
+        enc_csr(0x341, 0, 2, 20),    // mepc
+        enc_i(4, 20, 0, 20, 0x13),   // mepc += 4
+        enc_csr(0x341, 20, 1, 0),    // csrw mepc
+        0x3020_0073,                 // mret
+    ];
+    emit_tohost_exit_addr(&mut h, TOHOST, 25); // unreachable safety net
+    code[mtvec_off..mtvec_off + h.len()].copy_from_slice(&h);
+
+    let elf = build_elf_bytes(&words_to_bytes(&code));
+    assert_parity(&elf, IsaProfile::Rv64imafdc, 20_000, Some(12));
+}
+
+#[test]
+fn fast_path_fp_zcd_compressed_and_non_fp_profile_parity() {
+    // Part A: Under Rv64imafdc, execute a loop using all four Zcd 16-bit
+    // instructions (`c.fld`, `c.fsd`, `c.fldsp`, `c.fsdsp`) mixed with `fadd.d`.
+    let mut bytes = Vec::new();
+    let mut prologue = Vec::new();
+    emit_set_mstatus_fs(&mut prologue, 5, mstatus::FS_INITIAL);
+    emit_li64(&mut prologue, 8, BASE + 0x3000); // x8 (s0 / rs1'=0) = buffer
+    emit_li64(&mut prologue, 2, BASE + 0x3100); // x2 (sp) = stack buffer
+    emit_li64(&mut prologue, 5, 1.25f64.to_bits());
+    prologue.push(enc_s(0, 5, 8, 3, 0x23)); // [x8 + 0] = 1.25
+    emit_li64(&mut prologue, 5, 0.5f64.to_bits());
+    prologue.push(enc_s(8, 5, 2, 3, 0x23)); // [sp + 8] = 0.5
+    prologue.push(enc_i(30, 0, 0, 9, 0x13)); // x9 = 30 iterations
+    bytes.extend_from_slice(&words_to_bytes(&prologue));
+
+    // Loop body with Zcd 16-bit ops:
+    let loop_byte_off = bytes.len();
+    // c.fld f8 (rd'=0), 0(x8)
+    bytes.extend_from_slice(&enc_c_fld(0, 0, 0).to_le_bytes());
+    // c.fldsp f9, 8(x2)
+    bytes.extend_from_slice(&enc_c_fldsp(9, 8).to_le_bytes());
+    // fadd.d f8, f8, f9 (32-bit)
+    bytes.extend_from_slice(&enc_opfp(0x01, 9, 8, 0, 8).to_le_bytes());
+    // c.fsd f8 (rs2'=0), 0(x8)
+    bytes.extend_from_slice(&enc_c_fsd(0, 0, 0).to_le_bytes());
+    // c.fsdsp f8, 16(x2)
+    bytes.extend_from_slice(&enc_c_fsdsp(8, 16).to_le_bytes());
+    // addi x9, x9, -1
+    bytes.extend_from_slice(&enc_i(-1, 9, 0, 9, 0x13).to_le_bytes());
+    let back_off = -((bytes.len() - loop_byte_off) as i32);
+    bytes.extend_from_slice(&enc_b(back_off, 0, 9, 1).to_le_bytes());
+
+    // After 30 iterations: 1.25 + 30 * 0.5 = 16.25 -> fcvt.w.d -> 16!
+    // Verify both [x8+0] and [sp+16] hold 16.25.
+    let mut epilogue = vec![
+        enc_fld(10, 8, 0),
+        enc_fld(11, 2, 16),
+        enc_opfp(0x01, 11, 10, 0, 10), // 16.25 + 16.25 = 32.5
+        enc_opfp(0x61, 0, 10, 1, 11),  // fcvt.w.d RTZ -> 32
+    ];
+    emit_tohost_exit_addr(&mut epilogue, TOHOST, 11);
+    bytes.extend_from_slice(&words_to_bytes(&epilogue));
+
+    let elf = build_elf_bytes(&bytes);
+    assert_parity(&elf, IsaProfile::Rv64imafdc, 10_000, Some(32));
+
+    // Part B: Under Rv64imac (no F/D/Zcd), a block containing `c.fld` must trap
+    // IllegalInstruction (mcause == 2) without executing the FP load.
+    let mut non_fp = vec![0u8; 0x900];
+    let mut main = Vec::new();
+    emit_li64(&mut main, 5, BASE + 0x800);
+    main.push(enc_csr(0x305, 5, 1, 0)); // mtvec = BASE + 0x800
+    emit_li64(&mut main, 8, BASE + 0x3000);
+    main.push(enc_i(7, 0, 0, 11, 0x13)); // x11 = 7
+    let mut main_bytes = words_to_bytes(&main);
+    main_bytes.extend_from_slice(&enc_c_fld(0, 0, 0).to_le_bytes()); // illegal under imac!
+    main_bytes.extend_from_slice(&enc_i(99, 0, 0, 11, 0x13).to_le_bytes());
+    non_fp[..main_bytes.len()].copy_from_slice(&main_bytes);
+
+    let mut handler = vec![
+        enc_csr(0x342, 0, 2, 20), // mcause
+        enc_i(2, 0, 0, 21, 0x13),
+        enc_b(12, 21, 20, 1),
+        enc_i(10, 11, 0, 11, 0x13), // x11 = 7 + 10 = 17
+        enc_j(8, 0),
+        enc_i(250, 0, 0, 11, 0x13),
+    ];
+    emit_tohost_exit_addr(&mut handler, TOHOST, 11);
+    let hbytes = words_to_bytes(&handler);
+    non_fp[0x800..0x800 + hbytes.len()].copy_from_slice(&hbytes);
+
+    assert_parity(
+        &build_elf_bytes(&non_fp),
+        IsaProfile::Rv64imac,
+        5_000,
+        Some(17),
+    );
+}
+
+#[test]
+fn fast_path_sv39_fp_loop_tohost_and_alias_smc_parity() {
+    // S-mode Sv39 paged execution with mstatus.FS = Initial:
+    //   1) Runs a tight S-mode FP loop (fld, fmadd.d, fadd.s, fsd).
+    //   2) Warms VA1 (RWX) and VA2 (RX) aliasing HELPER_PA, then patches
+    //      HELPER_PA via an FP store (`fsw`!) through VA1 to prove FP stores
+    //      trigger virtual-alias SMC invalidation.
+    //   3) Warms TOHOST_VA Store TLB, then writes `(1 << 63) | exit_code` via
+    //      `fsd` (FP store!) through TOHOST_VA inside the fast batch!
+    const ROOT_PA: u64 = BASE + 0x1_0000;
+    const MID_PA: u64 = BASE + 0x1_1000;
+    const LEAF_PA: u64 = BASE + 0x1_2000;
+    const MAIN_PA: u64 = BASE + 0x2_0000;
+    const DATA_PA: u64 = BASE + 0x2_1000;
+    const HELPER_PA: u64 = BASE + 0x2_2000;
+    const MTVEC_PA: u64 = BASE + 0x0_0800;
+    const MAIN_VA: u64 = 0x1_0000;
+    const DATA_VA: u64 = 0x2_0000;
+    const VA1: u64 = 0x3_0000;
+    const VA2: u64 = 0x4_0000;
+    const TOHOST_VA: u64 = 0x5_0000;
+
+    let mut img = Sv39Image::new();
+    img.map_4k(
+        ROOT_PA,
+        MID_PA,
+        LEAF_PA,
+        MAIN_VA,
+        MAIN_PA,
+        flags::R | flags::X | flags::A,
+    );
+    img.map_4k(
+        ROOT_PA,
+        MID_PA,
+        LEAF_PA,
+        DATA_VA,
+        DATA_PA,
+        flags::R | flags::W | flags::A | flags::D,
+    );
+    img.map_4k(
+        ROOT_PA,
+        MID_PA,
+        LEAF_PA,
+        VA1,
+        HELPER_PA,
+        flags::R | flags::W | flags::X | flags::A | flags::D,
+    );
+    img.map_4k(
+        ROOT_PA,
+        MID_PA,
+        LEAF_PA,
+        VA2,
+        HELPER_PA,
+        flags::R | flags::X | flags::A,
+    );
+    img.map_4k(
+        ROOT_PA,
+        MID_PA,
+        LEAF_PA,
+        TOHOST_VA,
+        TOHOST,
+        flags::R | flags::W | flags::A | flags::D,
+    );
+
+    // Seed FP data page: [0]=1.0d, [8]=2.0d, [16]=0.5d
+    img.write_u64(DATA_PA, 1.0f64.to_bits());
+    img.write_u64(DATA_PA + 8, 2.0f64.to_bits());
+    img.write_u64(DATA_PA + 16, 0.5f64.to_bits());
+
+    // Boot M -> S with mstatus.FS = Initial
+    let mut boot = Vec::new();
+    emit_m_to_mode(
+        &mut boot,
+        ROOT_PA >> 12,
+        MAIN_VA,
+        MTVEC_PA,
+        (1u64 << mstatus::MPP_SHIFT) | mstatus::FS_INITIAL,
+    );
+    img.write_words(BASE, &boot);
+
+    // Helper @ HELPER_PA:
+    //   0x00: addi x11, x11, 10   (patched via FSW through VA1 to `addi x11, x11, 40`!)
+    //   0x04: jalr x0, 0(x1)
+    let helper = [enc_i(10, 11, 0, 11, 0x13), enc_i(0, 1, 0, 0, 0x67)];
+    img.write_words(HELPER_PA, &helper);
+    let patched = enc_i(40, 11, 0, 11, 0x13);
+
+    let mut w = Vec::new();
+    emit_li64(&mut w, 10, DATA_VA);
+    emit_li64(&mut w, 12, VA1);
+    emit_li64(&mut w, 13, VA2);
+    emit_li64(&mut w, 14, TOHOST_VA);
+
+    // 1) Sv39 S-mode FP loop: 20 iterations of f1 = f1 * 1.0 + 0.5 (starts at 2.0 -> ends at 12.0)
+    w.push(enc_fld(1, 10, 8)); // f1 = 2.0
+    w.push(enc_fld(2, 10, 0)); // f2 = 1.0
+    w.push(enc_fld(3, 10, 16)); // f3 = 0.5
+    w.push(enc_i(20, 0, 0, 5, 0x13)); // x5 = 20
+    let lp = w.len();
+    w.push(enc_r4(3, 1, 2, 1, 0, 1, 0x43)); // fmadd.d f1, f1, f2, f3
+    w.push(enc_fsd(1, 10, 24));
+    w.push(enc_fld(1, 10, 24));
+    w.push(enc_i(-1, 5, 0, 5, 0x13));
+    w.push(enc_b(-(((w.len() - lp) * 4) as i32), 0, 5, 1));
+    w.push(enc_opfp(0x61, 0, 1, 1, 11)); // fcvt.w.d RTZ -> x11 = 12
+
+    // 2) Warm VA1 Store TLB with an FP store (`fsw`) to unused offset 0x100,
+    //    call VA2 (x11 += 10 -> 22, caches HELPER_PA), patch HELPER_PA+0 via `fsw`
+    //    through warm VA1, call VA2 again (x11 += 40 -> 62)!
+    emit_li64(&mut w, 6, u64::from(patched));
+    w.push(enc_opfp(0x78, 0, 6, 0, 4)); // fmv.w.x f4, patched
+    w.push(enc_fsw(4, 12, 0x100)); // warm VA1 Store TLB
+    w.push(enc_i(0, 13, 0, 1, 0x67)); // call VA2 (+10 -> 22)
+    w.push(enc_fsw(4, 12, 0)); // virtual-alias SMC via FSW!
+    w.push(enc_i(0, 13, 0, 1, 0x67)); // call VA2 (+40 -> 62)
+
+    // 3) Warm TOHOST_VA Store TLB with a non-command `fsd` (0x1234), then exit
+    //    via `fsd` writing `(1 << 63) | 62` directly through warm TOHOST_VA!
+    emit_li64(&mut w, 6, 0x1234);
+    w.push(enc_opfp(0x79, 0, 6, 0, 5)); // f5 = 0x1234
+    w.push(enc_fsd(5, 14, 0)); // warm TOHOST_VA Store TLB
+    w.push(enc_i(1, 0, 0, 6, 0x13));
+    w.push(enc_i(63, 6, 1, 6, 0x13));
+    w.push(enc_r(0, 11, 6, 6, 6, 0x33)); // x6 = (1 << 63) | 62
+    w.push(enc_opfp(0x79, 0, 6, 0, 6)); // fmv.d.x f6, x6
+    w.push(enc_fsd(6, 14, 0)); // exit via FSD to TOHOST_VA!
+    w.push(enc_i(99, 0, 0, 11, 0x13)); // must never execute
+    img.write_words(MAIN_PA, &w);
+
+    assert_parity(&img.build_elf(), IsaProfile::Rv64imafdc, 10_000, Some(62));
 }

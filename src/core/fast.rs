@@ -3,17 +3,22 @@
 //! Used exclusively when observation is disabled, no debugger or single-step is
 //! active, and execution targets direct native guest RAM. Supports both
 //! untranslated (bare / M-mode) and Sv39 paged execution (S-mode, U-mode, and
-//! M-mode `MPRV` via the Hart-owned software TLB, dev-plan D3/U3). Any
+//! M-mode `MPRV` via the Hart-owned software TLB, dev-plan D3/U3) across
+//! RV64I, RV64M, RV64F, RV64D, and compressed Zca/Zcd instructions. Any
 //! instruction outside the fast-path subset (TLB miss, A/D update needed,
-//! MMIO, CSR, SYSTEM, AMO, FP, traps, misaligned accesses, 4 KiB page-straddling
-//! 32-bit fetch at `0xFFE`, or code outside RAM) stops the batch at the exact
-//! pre-instruction boundary so the single-step engine handles it with full
-//! architectural fidelity (ADR-0001 §1).
+//! MMIO, CSR, SYSTEM, AMO, FP illegal `mstatus.FS`/rounding traps, traps,
+//! misaligned accesses, 4 KiB page-straddling 32-bit fetch at `0xFFE`, or code
+//! outside RAM) stops the batch at the exact pre-instruction boundary so the
+//! single-step engine handles it with full architectural fidelity (ADR-0001 §1).
 
 use super::translation::{AccessKind, SoftwareTlb};
 use super::{CoreState, PrivilegeMode, RiscvCore};
 use crate::csr::mstatus;
-use crate::decode::{DecodedInstruction, Funct3, InstructionDecoder, Opcode};
+use crate::decode::{
+    DecodedInstruction, FpFormat, FpOp, Funct3, InstructionDecoder, IntWidth, Opcode,
+};
+use crate::fpu::arith::{self, FpFlags, Rounding};
+use crate::fpu::{Fcsr, Fpr, FpuRegisterFile};
 use crate::isa::rv64c::{CompressedDecoder, ZcaProfile};
 use crate::machine::IsaProfile;
 
@@ -101,6 +106,14 @@ enum FastOpKind {
     Bgeu,
     Jal,
     Jalr,
+    // Scalar floating-point loads/stores (RV64F/D + compressed Zcd)
+    Flw,
+    Fld,
+    Fsw,
+    Fsd,
+    // Scalar floating-point compute / convert / compare / classify / GPR move
+    // (dispatched out-of-line via `FpSubOp` stored in `FastOp.imm`)
+    FpCompute,
 }
 
 impl FastOpKind {
@@ -120,6 +133,149 @@ impl FastOpKind {
     }
 }
 
+/// Sub-operation tag for `FastOpKind::FpCompute`, stored in `FastOp.imm`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum FpSubOp {
+    // Single-precision arithmetic
+    FaddS = 0,
+    FsubS = 1,
+    FmulS = 2,
+    FdivS = 3,
+    FsqrtS = 4,
+    // Double-precision arithmetic
+    FaddD = 5,
+    FsubD = 6,
+    FmulD = 7,
+    FdivD = 8,
+    FsqrtD = 9,
+    // Single-precision FMA
+    FmaddS = 10,
+    FmsubS = 11,
+    FnmsubS = 12,
+    FnmaddS = 13,
+    // Double-precision FMA
+    FmaddD = 14,
+    FmsubD = 15,
+    FnmsubD = 16,
+    FnmaddD = 17,
+    // Sign injection
+    FsgnjS = 18,
+    FsgnjnS = 19,
+    FsgnjxS = 20,
+    FsgnjD = 21,
+    FsgnjnD = 22,
+    FsgnjxD = 23,
+    // Min / Max
+    FminS = 24,
+    FmaxS = 25,
+    FminD = 26,
+    FmaxD = 27,
+    // Compare (writes GPR)
+    FeqS = 28,
+    FltS = 29,
+    FleS = 30,
+    FeqD = 31,
+    FltD = 32,
+    FleD = 33,
+    // Classify (writes GPR, never alters FS)
+    FclassS = 34,
+    FclassD = 35,
+    // FP -> integer conversions (writes GPR)
+    FcvtWS = 36,
+    FcvtWuS = 37,
+    FcvtLS = 38,
+    FcvtLuS = 39,
+    FcvtWD = 40,
+    FcvtWuD = 41,
+    FcvtLD = 42,
+    FcvtLuD = 43,
+    // Integer -> FP conversions (writes FPR)
+    FcvtSW = 44,
+    FcvtSWu = 45,
+    FcvtSL = 46,
+    FcvtSLu = 47,
+    FcvtDW = 48,
+    FcvtDWu = 49,
+    FcvtDL = 50,
+    FcvtDLu = 51,
+    // Format conversions
+    FcvtSD = 52,
+    FcvtDS = 53,
+    // Bitwise GPR <-> FPR moves
+    FmvXW = 54,
+    FmvXD = 55,
+    FmvWX = 56,
+    FmvDX = 57,
+}
+
+impl FpSubOp {
+    #[inline]
+    const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::FaddS),
+            1 => Some(Self::FsubS),
+            2 => Some(Self::FmulS),
+            3 => Some(Self::FdivS),
+            4 => Some(Self::FsqrtS),
+            5 => Some(Self::FaddD),
+            6 => Some(Self::FsubD),
+            7 => Some(Self::FmulD),
+            8 => Some(Self::FdivD),
+            9 => Some(Self::FsqrtD),
+            10 => Some(Self::FmaddS),
+            11 => Some(Self::FmsubS),
+            12 => Some(Self::FnmsubS),
+            13 => Some(Self::FnmaddS),
+            14 => Some(Self::FmaddD),
+            15 => Some(Self::FmsubD),
+            16 => Some(Self::FnmsubD),
+            17 => Some(Self::FnmaddD),
+            18 => Some(Self::FsgnjS),
+            19 => Some(Self::FsgnjnS),
+            20 => Some(Self::FsgnjxS),
+            21 => Some(Self::FsgnjD),
+            22 => Some(Self::FsgnjnD),
+            23 => Some(Self::FsgnjxD),
+            24 => Some(Self::FminS),
+            25 => Some(Self::FmaxS),
+            26 => Some(Self::FminD),
+            27 => Some(Self::FmaxD),
+            28 => Some(Self::FeqS),
+            29 => Some(Self::FltS),
+            30 => Some(Self::FleS),
+            31 => Some(Self::FeqD),
+            32 => Some(Self::FltD),
+            33 => Some(Self::FleD),
+            34 => Some(Self::FclassS),
+            35 => Some(Self::FclassD),
+            36 => Some(Self::FcvtWS),
+            37 => Some(Self::FcvtWuS),
+            38 => Some(Self::FcvtLS),
+            39 => Some(Self::FcvtLuS),
+            40 => Some(Self::FcvtWD),
+            41 => Some(Self::FcvtWuD),
+            42 => Some(Self::FcvtLD),
+            43 => Some(Self::FcvtLuD),
+            44 => Some(Self::FcvtSW),
+            45 => Some(Self::FcvtSWu),
+            46 => Some(Self::FcvtSL),
+            47 => Some(Self::FcvtSLu),
+            48 => Some(Self::FcvtDW),
+            49 => Some(Self::FcvtDWu),
+            50 => Some(Self::FcvtDL),
+            51 => Some(Self::FcvtDLu),
+            52 => Some(Self::FcvtSD),
+            53 => Some(Self::FcvtDS),
+            54 => Some(Self::FmvXW),
+            55 => Some(Self::FmvXD),
+            56 => Some(Self::FmvWX),
+            57 => Some(Self::FmvDX),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 struct FastOp {
@@ -130,7 +286,11 @@ struct FastOp {
     rs2: u8,
     len: u8,
     pc_offset: u8,
+    rs3: u8,
+    rm: u8,
 }
+
+const _: () = assert!(std::mem::size_of::<FastOp>() == 12);
 
 impl FastOp {
     const NOP: Self = Self {
@@ -141,6 +301,8 @@ impl FastOp {
         rs2: 0,
         len: 4,
         pc_offset: 0,
+        rs3: 0,
+        rm: 0,
     };
 }
 
@@ -206,6 +368,13 @@ pub(crate) struct FastBlockCache {
     ram_size: usize,
     ram_write_gen: u64,
     isa: IsaProfile,
+    /// Latches true once an FP instruction is encountered with `mstatus.FS != Off`,
+    /// routing subsequent batches directly into the FP-capable executor while keeping
+    /// pure-integer workloads (even with `FS != Off`) on the spill-free integer loop.
+    fp_hint: bool,
+    /// Set for one immediate retry when a cold batch started on an FP op (`executed == 0`)
+    /// so the caller transitions straight into the FP-capable loop on that same call.
+    fp_retry: bool,
 }
 
 impl FastBlockCache {
@@ -223,6 +392,8 @@ impl FastBlockCache {
             ram_size,
             ram_write_gen,
             isa,
+            fp_hint: false,
+            fp_retry: false,
         }
     }
 
@@ -244,6 +415,8 @@ impl FastBlockCache {
             block.tag_pa = EMPTY_TAG;
         }
         self.cached_pages.fill(0);
+        self.fp_hint = false;
+        self.fp_retry = false;
     }
 
     #[inline]
@@ -368,6 +541,16 @@ impl FastBlockCache {
             let Some(op) = lower_decoded(&decoded, instr_len, byte_off as u8) else {
                 break;
             };
+            if matches!(
+                op.kind,
+                FastOpKind::Flw
+                    | FastOpKind::Fld
+                    | FastOpKind::Fsw
+                    | FastOpKind::Fsd
+                    | FastOpKind::FpCompute
+            ) {
+                self.fp_hint = true;
+            }
             ops[count] = op;
             count += 1;
             byte_off += instr_len as usize;
@@ -396,6 +579,8 @@ fn lower_decoded(instr: &DecodedInstruction, len: u8, pc_offset: u8) -> Option<F
     let rd = instr.rd.unwrap_or(0);
     let rs1 = instr.rs1.unwrap_or(0);
     let rs2 = instr.rs2.unwrap_or(0);
+    let mut rs3 = 0u8;
+    let mut rm = 0u8;
 
     let (kind, imm) = match instr.opcode {
         Opcode::Lui => (FastOpKind::Lui, instr.imm? as i32),
@@ -549,6 +734,197 @@ fn lower_decoded(instr: &DecodedInstruction, len: u8, pc_offset: u8) -> Option<F
             };
             (kind, 0)
         }
+        Opcode::LoadFp => {
+            let fp = instr.fp.as_ref()?;
+            let raw_imm = instr.imm?;
+            let sext = (raw_imm as i32) << 20 >> 20;
+            let kind = match fp.fmt {
+                FpFormat::Single => FastOpKind::Flw,
+                FpFormat::Double => FastOpKind::Fld,
+            };
+            (kind, sext)
+        }
+        Opcode::StoreFp => {
+            let fp = instr.fp.as_ref()?;
+            let raw_imm = instr.imm?;
+            let sext = (raw_imm as i32) << 20 >> 20;
+            let kind = match fp.fmt {
+                FpFormat::Single => FastOpKind::Fsw,
+                FpFormat::Double => FastOpKind::Fsd,
+            };
+            (kind, sext)
+        }
+        Opcode::Madd | Opcode::Msub | Opcode::Nmsub | Opcode::Nmadd | Opcode::OpFp => {
+            let fp = instr.fp.as_ref()?;
+            if fp.op.requires_rounding() {
+                let raw_rm = fp.rm?;
+                // Statically reserved rounding modes (5, 6) stay on single-step
+                // so they raise IllegalInstruction without caching.
+                if raw_rm == 5 || raw_rm == 6 {
+                    return None;
+                }
+                rm = raw_rm;
+            }
+            rs3 = instr.rs3.unwrap_or(0);
+            let sub = match (fp.op, fp.fmt) {
+                (FpOp::Add, FpFormat::Single) => FpSubOp::FaddS,
+                (FpOp::Sub, FpFormat::Single) => FpSubOp::FsubS,
+                (FpOp::Mul, FpFormat::Single) => FpSubOp::FmulS,
+                (FpOp::Div, FpFormat::Single) => FpSubOp::FdivS,
+                (FpOp::Sqrt, FpFormat::Single) => FpSubOp::FsqrtS,
+                (FpOp::Add, FpFormat::Double) => FpSubOp::FaddD,
+                (FpOp::Sub, FpFormat::Double) => FpSubOp::FsubD,
+                (FpOp::Mul, FpFormat::Double) => FpSubOp::FmulD,
+                (FpOp::Div, FpFormat::Double) => FpSubOp::FdivD,
+                (FpOp::Sqrt, FpFormat::Double) => FpSubOp::FsqrtD,
+                (FpOp::Madd, FpFormat::Single) => FpSubOp::FmaddS,
+                (FpOp::Msub, FpFormat::Single) => FpSubOp::FmsubS,
+                (FpOp::Nmsub, FpFormat::Single) => FpSubOp::FnmsubS,
+                (FpOp::Nmadd, FpFormat::Single) => FpSubOp::FnmaddS,
+                (FpOp::Madd, FpFormat::Double) => FpSubOp::FmaddD,
+                (FpOp::Msub, FpFormat::Double) => FpSubOp::FmsubD,
+                (FpOp::Nmsub, FpFormat::Double) => FpSubOp::FnmsubD,
+                (FpOp::Nmadd, FpFormat::Double) => FpSubOp::FnmaddD,
+                (FpOp::Sgnj, FpFormat::Single) => FpSubOp::FsgnjS,
+                (FpOp::Sgnjn, FpFormat::Single) => FpSubOp::FsgnjnS,
+                (FpOp::Sgnjx, FpFormat::Single) => FpSubOp::FsgnjxS,
+                (FpOp::Sgnj, FpFormat::Double) => FpSubOp::FsgnjD,
+                (FpOp::Sgnjn, FpFormat::Double) => FpSubOp::FsgnjnD,
+                (FpOp::Sgnjx, FpFormat::Double) => FpSubOp::FsgnjxD,
+                (FpOp::Min, FpFormat::Single) => FpSubOp::FminS,
+                (FpOp::Max, FpFormat::Single) => FpSubOp::FmaxS,
+                (FpOp::Min, FpFormat::Double) => FpSubOp::FminD,
+                (FpOp::Max, FpFormat::Double) => FpSubOp::FmaxD,
+                (FpOp::Eq, FpFormat::Single) => FpSubOp::FeqS,
+                (FpOp::Lt, FpFormat::Single) => FpSubOp::FltS,
+                (FpOp::Le, FpFormat::Single) => FpSubOp::FleS,
+                (FpOp::Eq, FpFormat::Double) => FpSubOp::FeqD,
+                (FpOp::Lt, FpFormat::Double) => FpSubOp::FltD,
+                (FpOp::Le, FpFormat::Double) => FpSubOp::FleD,
+                (FpOp::Classify, FpFormat::Single) => FpSubOp::FclassS,
+                (FpOp::Classify, FpFormat::Double) => FpSubOp::FclassD,
+                (
+                    FpOp::CvtToInt {
+                        width: IntWidth::Word,
+                        signed: true,
+                    },
+                    FpFormat::Single,
+                ) => FpSubOp::FcvtWS,
+                (
+                    FpOp::CvtToInt {
+                        width: IntWidth::Word,
+                        signed: false,
+                    },
+                    FpFormat::Single,
+                ) => FpSubOp::FcvtWuS,
+                (
+                    FpOp::CvtToInt {
+                        width: IntWidth::Long,
+                        signed: true,
+                    },
+                    FpFormat::Single,
+                ) => FpSubOp::FcvtLS,
+                (
+                    FpOp::CvtToInt {
+                        width: IntWidth::Long,
+                        signed: false,
+                    },
+                    FpFormat::Single,
+                ) => FpSubOp::FcvtLuS,
+                (
+                    FpOp::CvtToInt {
+                        width: IntWidth::Word,
+                        signed: true,
+                    },
+                    FpFormat::Double,
+                ) => FpSubOp::FcvtWD,
+                (
+                    FpOp::CvtToInt {
+                        width: IntWidth::Word,
+                        signed: false,
+                    },
+                    FpFormat::Double,
+                ) => FpSubOp::FcvtWuD,
+                (
+                    FpOp::CvtToInt {
+                        width: IntWidth::Long,
+                        signed: true,
+                    },
+                    FpFormat::Double,
+                ) => FpSubOp::FcvtLD,
+                (
+                    FpOp::CvtToInt {
+                        width: IntWidth::Long,
+                        signed: false,
+                    },
+                    FpFormat::Double,
+                ) => FpSubOp::FcvtLuD,
+                (
+                    FpOp::CvtFromInt {
+                        width: IntWidth::Word,
+                        signed: true,
+                    },
+                    FpFormat::Single,
+                ) => FpSubOp::FcvtSW,
+                (
+                    FpOp::CvtFromInt {
+                        width: IntWidth::Word,
+                        signed: false,
+                    },
+                    FpFormat::Single,
+                ) => FpSubOp::FcvtSWu,
+                (
+                    FpOp::CvtFromInt {
+                        width: IntWidth::Long,
+                        signed: true,
+                    },
+                    FpFormat::Single,
+                ) => FpSubOp::FcvtSL,
+                (
+                    FpOp::CvtFromInt {
+                        width: IntWidth::Long,
+                        signed: false,
+                    },
+                    FpFormat::Single,
+                ) => FpSubOp::FcvtSLu,
+                (
+                    FpOp::CvtFromInt {
+                        width: IntWidth::Word,
+                        signed: true,
+                    },
+                    FpFormat::Double,
+                ) => FpSubOp::FcvtDW,
+                (
+                    FpOp::CvtFromInt {
+                        width: IntWidth::Word,
+                        signed: false,
+                    },
+                    FpFormat::Double,
+                ) => FpSubOp::FcvtDWu,
+                (
+                    FpOp::CvtFromInt {
+                        width: IntWidth::Long,
+                        signed: true,
+                    },
+                    FpFormat::Double,
+                ) => FpSubOp::FcvtDL,
+                (
+                    FpOp::CvtFromInt {
+                        width: IntWidth::Long,
+                        signed: false,
+                    },
+                    FpFormat::Double,
+                ) => FpSubOp::FcvtDLu,
+                (FpOp::CvtToSingle, _) => FpSubOp::FcvtSD,
+                (FpOp::CvtToDouble, _) => FpSubOp::FcvtDS,
+                (FpOp::MoveToGpr, FpFormat::Single) => FpSubOp::FmvXW,
+                (FpOp::MoveToGpr, FpFormat::Double) => FpSubOp::FmvXD,
+                (FpOp::MoveFromGpr, FpFormat::Single) => FpSubOp::FmvWX,
+                (FpOp::MoveFromGpr, FpFormat::Double) => FpSubOp::FmvDX,
+                (FpOp::Load | FpOp::Store, _) => return None,
+            };
+            (FastOpKind::FpCompute, sub as u8 as i32)
+        }
         _ => return None,
     };
 
@@ -560,7 +936,291 @@ fn lower_decoded(instr: &DecodedInstruction, len: u8, pc_offset: u8) -> Option<F
         rs2,
         len,
         pc_offset,
+        rs3,
+        rm,
     })
+}
+
+/// Execute one non-memory scalar RV64F/D instruction inside a fast batch.
+///
+/// Reuses the exact bit-exact `crate::fpu::arith` core, NaN-boxing rules,
+/// sticky `fcsr.fflags` accrual, `x0` clamping, and `mstatus.FS` Dirty rule
+/// (`*fs_dirty = true` only on FPR writes or nonzero flag accruals).
+///
+/// Returns `false` without mutating any architectural state when a dynamic
+/// rounding mode (`rm == 7`) resolves to a reserved `fcsr.frm` value (`5..=7`),
+/// causing the caller to bail cleanly to single-step for `IllegalInstruction`.
+#[cold]
+#[inline(never)]
+fn exec_fp_compute(
+    op: FastOp,
+    regs: &mut [u64; 32],
+    fpr: &mut FpuRegisterFile,
+    fcsr: &mut Fcsr,
+    fs_dirty: &mut bool,
+) -> bool {
+    let Some(sub) = FpSubOp::from_u8(op.imm as u8) else {
+        return false;
+    };
+    let rd = op.rd as usize;
+    let rs1 = op.rs1 as usize;
+    let rs2 = op.rs2 as usize;
+    let rs3 = op.rs3 as usize;
+
+    #[inline(always)]
+    fn resolve_rm(raw_rm: u8, fcsr: &Fcsr) -> Option<Rounding> {
+        let resolved = if raw_rm == 7 { fcsr.frm_bits() } else { raw_rm };
+        Rounding::from_encoding(resolved)
+    }
+
+    #[inline(always)]
+    fn accrue(fcsr: &mut Fcsr, fs_dirty: &mut bool, flags: FpFlags) {
+        if !flags.is_empty() {
+            fcsr.write_flags_bits(fcsr.flags_bits() | flags.bits());
+            *fs_dirty = true;
+        }
+    }
+
+    #[inline(always)]
+    fn write_single(fpr: &mut FpuRegisterFile, fs_dirty: &mut bool, rd: usize, result: u32) {
+        fpr.write_u32(rd, result);
+        *fs_dirty = true;
+    }
+
+    #[inline(always)]
+    fn write_double(fpr: &mut FpuRegisterFile, fs_dirty: &mut bool, rd: usize, result: u64) {
+        fpr.write(rd, Fpr::from_bits(result));
+        *fs_dirty = true;
+    }
+
+    match sub {
+        FpSubOp::FaddS | FpSubOp::FsubS | FpSubOp::FmulS | FpSubOp::FdivS | FpSubOp::FsqrtS => {
+            let Some(rm) = resolve_rm(op.rm, fcsr) else {
+                return false;
+            };
+            let a = fpr.read_single_bits(rs1);
+            let (result, flags) = match sub {
+                FpSubOp::FaddS => arith::single::add(a, fpr.read_single_bits(rs2), rm),
+                FpSubOp::FsubS => arith::single::sub(a, fpr.read_single_bits(rs2), rm),
+                FpSubOp::FmulS => arith::single::mul(a, fpr.read_single_bits(rs2), rm),
+                FpSubOp::FdivS => arith::single::div(a, fpr.read_single_bits(rs2), rm),
+                _ => arith::single::sqrt(a, rm),
+            };
+            write_single(fpr, fs_dirty, rd, result);
+            accrue(fcsr, fs_dirty, flags);
+        }
+        FpSubOp::FaddD | FpSubOp::FsubD | FpSubOp::FmulD | FpSubOp::FdivD | FpSubOp::FsqrtD => {
+            let Some(rm) = resolve_rm(op.rm, fcsr) else {
+                return false;
+            };
+            let a = fpr.read(rs1).bits();
+            let (result, flags) = match sub {
+                FpSubOp::FaddD => arith::double::add(a, fpr.read(rs2).bits(), rm),
+                FpSubOp::FsubD => arith::double::sub(a, fpr.read(rs2).bits(), rm),
+                FpSubOp::FmulD => arith::double::mul(a, fpr.read(rs2).bits(), rm),
+                FpSubOp::FdivD => arith::double::div(a, fpr.read(rs2).bits(), rm),
+                _ => arith::double::sqrt(a, rm),
+            };
+            write_double(fpr, fs_dirty, rd, result);
+            accrue(fcsr, fs_dirty, flags);
+        }
+        FpSubOp::FmaddS | FpSubOp::FmsubS | FpSubOp::FnmsubS | FpSubOp::FnmaddS => {
+            let Some(rm) = resolve_rm(op.rm, fcsr) else {
+                return false;
+            };
+            let (a, b, c) = (
+                fpr.read_single_bits(rs1),
+                fpr.read_single_bits(rs2),
+                fpr.read_single_bits(rs3),
+            );
+            let (result, flags) = match sub {
+                FpSubOp::FmaddS => arith::single::fmadd(a, b, c, rm),
+                FpSubOp::FmsubS => arith::single::fmsub(a, b, c, rm),
+                FpSubOp::FnmsubS => arith::single::fnmsub(a, b, c, rm),
+                _ => arith::single::fnmadd(a, b, c, rm),
+            };
+            write_single(fpr, fs_dirty, rd, result);
+            accrue(fcsr, fs_dirty, flags);
+        }
+        FpSubOp::FmaddD | FpSubOp::FmsubD | FpSubOp::FnmsubD | FpSubOp::FnmaddD => {
+            let Some(rm) = resolve_rm(op.rm, fcsr) else {
+                return false;
+            };
+            let (a, b, c) = (
+                fpr.read(rs1).bits(),
+                fpr.read(rs2).bits(),
+                fpr.read(rs3).bits(),
+            );
+            let (result, flags) = match sub {
+                FpSubOp::FmaddD => arith::double::fmadd(a, b, c, rm),
+                FpSubOp::FmsubD => arith::double::fmsub(a, b, c, rm),
+                FpSubOp::FnmsubD => arith::double::fnmsub(a, b, c, rm),
+                _ => arith::double::fnmadd(a, b, c, rm),
+            };
+            write_double(fpr, fs_dirty, rd, result);
+            accrue(fcsr, fs_dirty, flags);
+        }
+        FpSubOp::FsgnjS | FpSubOp::FsgnjnS | FpSubOp::FsgnjxS => {
+            let (a, b) = (fpr.read_single_bits(rs1), fpr.read_single_bits(rs2));
+            let result = match sub {
+                FpSubOp::FsgnjS => arith::single::fsgnj(a, b),
+                FpSubOp::FsgnjnS => arith::single::fsgnjn(a, b),
+                _ => arith::single::fsgnjx(a, b),
+            };
+            write_single(fpr, fs_dirty, rd, result);
+        }
+        FpSubOp::FsgnjD | FpSubOp::FsgnjnD | FpSubOp::FsgnjxD => {
+            let (a, b) = (fpr.read(rs1).bits(), fpr.read(rs2).bits());
+            let result = match sub {
+                FpSubOp::FsgnjD => arith::double::fsgnj(a, b),
+                FpSubOp::FsgnjnD => arith::double::fsgnjn(a, b),
+                _ => arith::double::fsgnjx(a, b),
+            };
+            write_double(fpr, fs_dirty, rd, result);
+        }
+        FpSubOp::FminS | FpSubOp::FmaxS => {
+            let (a, b) = (fpr.read_single_bits(rs1), fpr.read_single_bits(rs2));
+            let (result, flags) = if sub == FpSubOp::FminS {
+                arith::single::min(a, b)
+            } else {
+                arith::single::max(a, b)
+            };
+            write_single(fpr, fs_dirty, rd, result);
+            accrue(fcsr, fs_dirty, flags);
+        }
+        FpSubOp::FminD | FpSubOp::FmaxD => {
+            let (a, b) = (fpr.read(rs1).bits(), fpr.read(rs2).bits());
+            let (result, flags) = if sub == FpSubOp::FminD {
+                arith::double::min(a, b)
+            } else {
+                arith::double::max(a, b)
+            };
+            write_double(fpr, fs_dirty, rd, result);
+            accrue(fcsr, fs_dirty, flags);
+        }
+        FpSubOp::FeqS | FpSubOp::FltS | FpSubOp::FleS => {
+            let (a, b) = (fpr.read_single_bits(rs1), fpr.read_single_bits(rs2));
+            let (value, flags) = match sub {
+                FpSubOp::FeqS => arith::single::eq(a, b),
+                FpSubOp::FltS => arith::single::lt(a, b),
+                _ => arith::single::le(a, b),
+            };
+            regs[rd] = u64::from(value);
+            regs[0] = 0;
+            accrue(fcsr, fs_dirty, flags);
+        }
+        FpSubOp::FeqD | FpSubOp::FltD | FpSubOp::FleD => {
+            let (a, b) = (fpr.read(rs1).bits(), fpr.read(rs2).bits());
+            let (value, flags) = match sub {
+                FpSubOp::FeqD => arith::double::eq(a, b),
+                FpSubOp::FltD => arith::double::lt(a, b),
+                _ => arith::double::le(a, b),
+            };
+            regs[rd] = u64::from(value);
+            regs[0] = 0;
+            accrue(fcsr, fs_dirty, flags);
+        }
+        FpSubOp::FclassS => {
+            regs[rd] = u64::from(arith::single::classify(fpr.read_single_bits(rs1)));
+            regs[0] = 0;
+        }
+        FpSubOp::FclassD => {
+            regs[rd] = arith::double::classify(fpr.read(rs1).bits());
+            regs[0] = 0;
+        }
+        FpSubOp::FcvtWS | FpSubOp::FcvtWuS | FpSubOp::FcvtLS | FpSubOp::FcvtLuS => {
+            let Some(rm) = resolve_rm(op.rm, fcsr) else {
+                return false;
+            };
+            let a = fpr.read_single_bits(rs1);
+            let (value, flags) = match sub {
+                FpSubOp::FcvtWS => arith::single::to_i32(a, rm),
+                FpSubOp::FcvtWuS => arith::single::to_ui32(a, rm),
+                FpSubOp::FcvtLS => arith::single::to_i64(a, rm),
+                _ => arith::single::to_ui64(a, rm),
+            };
+            regs[rd] = value;
+            regs[0] = 0;
+            accrue(fcsr, fs_dirty, flags);
+        }
+        FpSubOp::FcvtWD | FpSubOp::FcvtWuD | FpSubOp::FcvtLD | FpSubOp::FcvtLuD => {
+            let Some(rm) = resolve_rm(op.rm, fcsr) else {
+                return false;
+            };
+            let a = fpr.read(rs1).bits();
+            let (value, flags) = match sub {
+                FpSubOp::FcvtWD => arith::double::to_i32(a, rm),
+                FpSubOp::FcvtWuD => arith::double::to_ui32(a, rm),
+                FpSubOp::FcvtLD => arith::double::to_i64(a, rm),
+                _ => arith::double::to_ui64(a, rm),
+            };
+            regs[rd] = value;
+            regs[0] = 0;
+            accrue(fcsr, fs_dirty, flags);
+        }
+        FpSubOp::FcvtSW | FpSubOp::FcvtSWu | FpSubOp::FcvtSL | FpSubOp::FcvtSLu => {
+            let Some(rm) = resolve_rm(op.rm, fcsr) else {
+                return false;
+            };
+            let source = regs[rs1];
+            let (result, flags) = match sub {
+                FpSubOp::FcvtSW => arith::single::from_i32(source as i32, rm),
+                FpSubOp::FcvtSWu => arith::single::from_ui32(source as u32, rm),
+                FpSubOp::FcvtSL => arith::single::from_i64(source as i64, rm),
+                _ => arith::single::from_ui64(source, rm),
+            };
+            write_single(fpr, fs_dirty, rd, result);
+            accrue(fcsr, fs_dirty, flags);
+        }
+        FpSubOp::FcvtDW | FpSubOp::FcvtDWu | FpSubOp::FcvtDL | FpSubOp::FcvtDLu => {
+            let Some(rm) = resolve_rm(op.rm, fcsr) else {
+                return false;
+            };
+            let source = regs[rs1];
+            let (result, flags) = match sub {
+                FpSubOp::FcvtDW => arith::double::from_i32(source as i32, rm),
+                FpSubOp::FcvtDWu => arith::double::from_ui32(source as u32, rm),
+                FpSubOp::FcvtDL => arith::double::from_i64(source as i64, rm),
+                _ => arith::double::from_ui64(source, rm),
+            };
+            write_double(fpr, fs_dirty, rd, result);
+            accrue(fcsr, fs_dirty, flags);
+        }
+        FpSubOp::FcvtSD => {
+            let Some(rm) = resolve_rm(op.rm, fcsr) else {
+                return false;
+            };
+            let (result, flags) = arith::single::from_double(fpr.read(rs1).bits(), rm);
+            write_single(fpr, fs_dirty, rd, result);
+            accrue(fcsr, fs_dirty, flags);
+        }
+        FpSubOp::FcvtDS => {
+            // FCVT.D.S validates `rm` even though widening is exact.
+            let Some(_rm) = resolve_rm(op.rm, fcsr) else {
+                return false;
+            };
+            let (result, flags) = arith::double::from_single(fpr.read_single_bits(rs1));
+            write_double(fpr, fs_dirty, rd, result);
+            accrue(fcsr, fs_dirty, flags);
+        }
+        FpSubOp::FmvXW => {
+            let raw = fpr.read_raw_u32(rs1);
+            regs[rd] = (raw as i32 as i64) as u64;
+            regs[0] = 0;
+        }
+        FpSubOp::FmvXD => {
+            regs[rd] = fpr.read(rs1).bits();
+            regs[0] = 0;
+        }
+        FpSubOp::FmvWX => {
+            write_single(fpr, fs_dirty, rd, regs[rs1] as u32);
+        }
+        FpSubOp::FmvDX => {
+            write_double(fpr, fs_dirty, rd, regs[rs1]);
+        }
+    }
+
+    true
 }
 
 /// True when Sv39 address translation cannot activate for either fetch or data
@@ -612,6 +1272,15 @@ impl RiscvCore {
         }
     }
 
+    /// Consumes the one-shot FP retry latch set when the integer fast loop hit
+    /// an FP instruction at `executed == 0` with `mstatus.FS != Off`.
+    #[inline]
+    pub(crate) fn take_fast_fp_retry(&mut self) -> bool {
+        self.fast_cache
+            .as_deref_mut()
+            .is_some_and(|cache| std::mem::take(&mut cache.fp_retry))
+    }
+
     /// Executes up to `max_steps` instructions directly over the locked RAM
     /// byte slice using the 4096-slot direct-mapped physical-address
     /// pre-decoded basic-block cache and (when Sv39 is active) the Hart-owned
@@ -640,17 +1309,39 @@ impl RiscvCore {
         let data_priv = self.translation_privilege(AccessKind::Load);
         let fetch_translated = self.translation_active(fetch_priv);
         let data_translated = self.translation_active(data_priv);
+        let fp_enabled =
+            self.state.csr.has_fp() && (self.state.csr.mstatus() & mstatus::FS != mstatus::FS_OFF);
+        let use_fp_loop = fp_enabled
+            && self
+                .fast_cache
+                .as_deref()
+                .is_some_and(|cache| cache.fp_hint);
 
-        match (fetch_translated, data_translated) {
-            (false, false) => self.run_fast_batch_bare(ctx, max_steps, record_write),
-            (true, true) => self.run_fast_batch_paged::<true, true, _>(
+        match (fetch_translated, data_translated, use_fp_loop) {
+            (false, false, false) => self.run_fast_batch_bare_int(ctx, max_steps, record_write),
+            (false, false, true) => self.run_fast_batch_bare_fp(ctx, max_steps, record_write),
+            (true, true, false) => self.run_fast_batch_paged::<true, true, false, _>(
                 ctx,
                 max_steps,
                 fetch_priv,
                 data_priv,
                 record_write,
             ),
-            (false, true) => self.run_fast_batch_paged::<false, true, _>(
+            (true, true, true) => self.run_fast_batch_paged::<true, true, true, _>(
+                ctx,
+                max_steps,
+                fetch_priv,
+                data_priv,
+                record_write,
+            ),
+            (false, true, false) => self.run_fast_batch_paged::<false, true, false, _>(
+                ctx,
+                max_steps,
+                fetch_priv,
+                data_priv,
+                record_write,
+            ),
+            (false, true, true) => self.run_fast_batch_paged::<false, true, true, _>(
                 ctx,
                 max_steps,
                 fetch_priv,
@@ -660,18 +1351,34 @@ impl RiscvCore {
             // In RISC-V Sv39, `translation_privilege(Fetch)` is only below M
             // when `privilege != Machine`, in which case data translation is
             // equally active.
-            (true, false) => FastBatchOutcome::ZERO,
+            (true, false, _) => FastBatchOutcome::ZERO,
         }
     }
 
     #[inline(always)]
-    fn run_fast_batch_bare<F: FnMut(u64, usize)>(
+    fn run_fast_batch_bare_int<F: FnMut(u64, usize)>(
         &mut self,
         ctx: FastRamSlice<'_>,
         max_steps: u64,
         record_write: F,
     ) -> FastBatchOutcome {
-        self.run_fast_batch_impl::<false, false, _>(
+        self.run_fast_batch_impl::<false, false, false, _>(
+            ctx,
+            max_steps,
+            PrivilegeMode::Machine,
+            PrivilegeMode::Machine,
+            record_write,
+        )
+    }
+
+    #[inline(never)]
+    fn run_fast_batch_bare_fp<F: FnMut(u64, usize)>(
+        &mut self,
+        ctx: FastRamSlice<'_>,
+        max_steps: u64,
+        record_write: F,
+    ) -> FastBatchOutcome {
+        self.run_fast_batch_impl::<false, false, true, _>(
             ctx,
             max_steps,
             PrivilegeMode::Machine,
@@ -684,6 +1391,7 @@ impl RiscvCore {
     fn run_fast_batch_paged<
         const FETCH_TRANSLATED: bool,
         const DATA_TRANSLATED: bool,
+        const FP_CAPABLE: bool,
         F: FnMut(u64, usize),
     >(
         &mut self,
@@ -693,7 +1401,7 @@ impl RiscvCore {
         data_priv: PrivilegeMode,
         record_write: F,
     ) -> FastBatchOutcome {
-        self.run_fast_batch_impl::<FETCH_TRANSLATED, DATA_TRANSLATED, _>(
+        self.run_fast_batch_impl::<FETCH_TRANSLATED, DATA_TRANSLATED, FP_CAPABLE, _>(
             ctx,
             max_steps,
             fetch_priv,
@@ -706,6 +1414,7 @@ impl RiscvCore {
     fn run_fast_batch_impl<
         const FETCH_TRANSLATED: bool,
         const DATA_TRANSLATED: bool,
+        const FP_CAPABLE: bool,
         F: FnMut(u64, usize),
     >(
         &mut self,
@@ -769,6 +1478,7 @@ impl RiscvCore {
         let mut hit_tohost = false;
         let mut invalidate_after = false;
         let mut touched_pt_page = false;
+        let mut fs_dirty = false;
         let mut last_branch_taken = self.state.branch_taken;
         let mut last_len = self.state.instruction_length;
 
@@ -834,6 +1544,8 @@ impl RiscvCore {
             let run_len = block_len.min(remaining);
             let block_pc = pc;
             let regs = &mut self.state.regs;
+            let fpr = &mut self.state.fpr;
+            let fcsr = &mut self.state.fcsr;
             let mut terminated_by_control = false;
 
             // Helper macro for exact pre-op early exit: commit ops `0..i` and
@@ -1408,6 +2120,48 @@ impl RiscvCore {
                         ram[off as usize] = regs[op.rs2 as usize] as u8;
                         finish_store!(i, op, off, 1, pt_write);
                     }
+                    FastOpKind::Flw
+                    | FastOpKind::Fld
+                    | FastOpKind::Fsw
+                    | FastOpKind::Fsd
+                    | FastOpKind::FpCompute
+                        if !FP_CAPABLE =>
+                    {
+                        bail_before_op!(i, op);
+                    }
+                    FastOpKind::Flw => {
+                        let off = load_ram_off!(i, op, 3, ram_max_4);
+                        let o = off as usize;
+                        let v = u32::from_le_bytes(ram[o..o + 4].try_into().unwrap());
+                        fpr.write_u32(op.rd as usize, v);
+                        fs_dirty = true;
+                    }
+                    FastOpKind::Fld => {
+                        let off = load_ram_off!(i, op, 7, ram_max_8);
+                        let o = off as usize;
+                        let v = u64::from_le_bytes(ram[o..o + 8].try_into().unwrap());
+                        fpr.write(op.rd as usize, Fpr::from_bits(v));
+                        fs_dirty = true;
+                    }
+                    FastOpKind::Fsw => {
+                        let (off, pt_write) = store_ram_off!(i, op, 3, ram_max_4);
+                        let o = off as usize;
+                        let v = fpr.read_raw_u32(op.rs2 as usize);
+                        ram[o..o + 4].copy_from_slice(&v.to_le_bytes());
+                        finish_store!(i, op, off, 4, pt_write);
+                    }
+                    FastOpKind::Fsd => {
+                        let (off, pt_write) = store_ram_off!(i, op, 7, ram_max_8);
+                        let o = off as usize;
+                        let v = fpr.read(op.rs2 as usize).bits();
+                        ram[o..o + 8].copy_from_slice(&v.to_le_bytes());
+                        finish_store!(i, op, off, 8, pt_write);
+                    }
+                    FastOpKind::FpCompute => {
+                        if !exec_fp_compute(op, regs, fpr, fcsr, &mut fs_dirty) {
+                            bail_before_op!(i, op);
+                        }
+                    }
                     FastOpKind::Beq
                     | FastOpKind::Bne
                     | FastOpKind::Blt
@@ -1498,6 +2252,14 @@ impl RiscvCore {
         if wrote_ram {
             cache.ram_write_gen = ram_write_gen.wrapping_add(1);
         }
+        if !FP_CAPABLE
+            && executed == 0
+            && cache.fp_hint
+            && self.state.csr.has_fp()
+            && (self.state.csr.mstatus() & mstatus::FS != mstatus::FS_OFF)
+        {
+            cache.fp_retry = true;
+        }
         self.fast_cache = Some(cache);
         if let Some(tlb) = tlb {
             self.software_tlb = Some(tlb);
@@ -1509,6 +2271,9 @@ impl RiscvCore {
             self.state.instruction_length = last_len;
             self.state.regs[0] = 0;
             self.state.csr.add_retired_counters(executed);
+            if FP_CAPABLE && fs_dirty {
+                self.state.mark_fs_dirty();
+            }
         }
 
         FastBatchOutcome {
