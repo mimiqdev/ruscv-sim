@@ -9,8 +9,9 @@ _start:
     # ---- Word-width (.w) logical and unsigned AMOs ----
     la      t0, word_slot
 
-    # Initial word is 0x80000005; AMOOR returns sign-extended old value.
-    li      t1, 0x0000000a
+    # Initial word is 0x80000005; AMOOR with 0x0000000b shares bit 0 so an
+    # erroneous XOR would produce 0x8000000e instead of 0x8000000f.
+    li      t1, 0x0000000b
     amoor.w t2, t1, (t0)
     li      t3, 0xffffffff80000005
     bne     t2, t3, fail
@@ -51,7 +52,9 @@ _start:
     # ---- Doubleword-width (.d) logical and unsigned AMOs ----
     la      t0, dword_slot
 
-    li      t1, 0x000000000000000a
+    # Initial dword is 0x8000000000000005; AMOOR with 0x...0b shares bit 0 so
+    # an erroneous XOR would produce 0x...0e instead of 0x...0f.
+    li      t1, 0x000000000000000b
     amoor.d t2, t1, (t0)
     li      t3, 0x8000000000000005
     bne     t2, t3, fail

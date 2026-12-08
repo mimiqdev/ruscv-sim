@@ -16,8 +16,9 @@ from accounting import (a5_allowed_a, a5_allowed_compressed, a5_allowed_fp,
                         summarize, verify_plan)
 from inventory_a import selection as a_selection
 from inventory_m import selection as m_selection
-from inventory_priv import selection as priv_selection
+from inventory_priv import UPSTREAM_NORUN_EXCLUSIONS, selection as priv_selection
 from linked_audit import a_mnemonics, audit, m_mnemonics, priv_mnemonics
+from sail_config_priv import EXPECTED_EXTENSIONS as PRIV_SAIL_EXTENSIONS, derive_priv_config
 from test_runner import PASS
 
 M_MANIFEST = Path("docs/verification/a5-m-source-inventory.json")
@@ -110,7 +111,9 @@ class FrozenSelectionTests(unittest.TestCase):
             "required-sv39": 28,
             "required-svbare": 3,
             "sail-asid-width-mismatch": 1,
-            "upstream-norun-sail-0.10": 5,
+            "upstream-norun-sail-0.11": 2,
+            "upstream-norun-sail-big-endian": 2,
+            "upstream-norun-sail-svnapot": 1,
         })
         self.assertEqual(len(manifest["sources"]), 38)
         included = [s for s in manifest["sources"] if s["disposition"] == "include"]
@@ -119,9 +122,21 @@ class FrozenSelectionTests(unittest.TestCase):
         asid_excluded = [s["source"] for s in manifest["sources"]
                          if s["reason"] == "sail-asid-width-mismatch"]
         self.assertEqual(asid_excluded, ["tests/priv/Sv/sv39_satp_access_test.S"])
-        norun_excluded = [s["source"] for s in manifest["sources"]
-                          if s["reason"] == "upstream-norun-sail-0.10"]
-        self.assertEqual(len(norun_excluded), 5)
+        norun_excluded = {
+            s["source"]: s["reason"] for s in manifest["sources"]
+            if s["reason"].startswith("upstream-norun-")
+        }
+        self.assertEqual(norun_excluded, {
+            "tests/priv/Sv/sv39_mstatus_sbe_and_sum_set_Smode.S": "upstream-norun-sail-big-endian",
+            "tests/priv/Sv/sv39_mstatus_sbe_set_Smode.S": "upstream-norun-sail-big-endian",
+            "tests/priv/Sv/sv39_nleaf_pte_DAU_Smode.S": "upstream-norun-sail-0.11",
+            "tests/priv/Sv/sv39_nleaf_pte_DAU_Umode.S": "upstream-norun-sail-0.11",
+            "tests/priv/Sv/sv39_svnapot_not_supported_Smode.S": "upstream-norun-sail-svnapot",
+        })
+        self.assertEqual(
+            {path: reason for path, (reason, _) in UPSTREAM_NORUN_EXCLUSIONS.items()},
+            norun_excluded,
+        )
 
     def test_udb_configs_and_priv_headers(self):
         m_yaml = Path("scripts/a5/ruscv-rv64im.yaml").read_text()
@@ -143,6 +158,10 @@ class FrozenSelectionTests(unittest.TestCase):
             self.assertIn(f"name: {ext},", priv_yaml)
         self.assertIn("ASID_WIDTH: 0", priv_yaml)
         self.assertIn("NUM_PMP_ENTRIES: 0", priv_yaml)
+        self.assertIn("MISALIGNED_LDST: false", priv_yaml)
+        self.assertIn("MISALIGNED_LDST_EXCEPTION_PRIORITY: high", priv_yaml)
+        self.assertIn("REPORT_VA_IN_MTVAL_ON_BREAKPOINT: false", priv_yaml)
+        self.assertIn("REPORT_VA_IN_STVAL_ON_BREAKPOINT: false", priv_yaml)
         self.assertNotIn("arch_overlay", priv_yaml)
 
         priv_cfg = Path("scripts/a5/rvtest_config_priv.h").read_text()
@@ -156,6 +175,50 @@ class FrozenSelectionTests(unittest.TestCase):
         self.assertNotIn(".error", priv_macros)
         # Non-priv rvmodel_macros.h remains untouched and fails assembly on interrupts.
         self.assertIn('.error "No external interrupts"', Path("scripts/a5/rvmodel_macros.h").read_text())
+
+    def test_sail_config_priv_matches_dut_traps(self):
+        # Synthetic Spike-like JSONC template with misaligned access and nonzero
+        # breakpoint xtval enabled; derive_priv_config must align both with ruscv-sim.
+        template = """{
+            // comment stripped during JSONC load
+            "$schema": "example",
+            "base": {
+                "writable_misa": true,
+                "xtval_nonzero": {
+                    "software_breakpoint": true,
+                    "illegal_instruction": true
+                }
+            },
+            "memory": {
+                "pmp": { "count": 16, "usable_count": 16 },
+                "misaligned": { "supported": true },
+                "translation": { "dirty_update": false }
+            },
+            "extensions": {
+                "M": { "supported": true },
+                "S": { "supported": false },
+                "U": { "supported": false },
+                "Svbare": { "supported": false },
+                "Sv39": { "supported": false },
+                "Sv48": { "supported": true },
+                "Svnapot": { "supported": true },
+                "Zicsr": { "supported": false },
+                "Zifencei": { "supported": false },
+                "V": { "support_level": "Full" }
+            }
+        }"""
+        config, enabled = derive_priv_config(template)
+        self.assertEqual(enabled, PRIV_SAIL_EXTENSIONS)
+        self.assertNotIn("$schema", config)
+        self.assertFalse(config["base"]["writable_misa"])
+        self.assertFalse(config["base"]["xtval_nonzero"]["software_breakpoint"])
+        self.assertEqual(config["memory"]["pmp"], {"count": 0, "usable_count": 0})
+        self.assertFalse(config["memory"]["misaligned"]["supported"])
+        self.assertTrue(config["memory"]["translation"]["dirty_update"])
+        self.assertEqual(config["extensions"]["V"]["support_level"], "Disabled")
+        self.assertFalse(config["extensions"]["M"]["supported"])
+        self.assertFalse(config["extensions"]["Sv48"]["supported"])
+        self.assertFalse(config["extensions"]["Svnapot"]["supported"])
 
 
 class SelectionFilterTests(unittest.TestCase):
@@ -209,6 +272,8 @@ class SelectionFilterTests(unittest.TestCase):
             source("tests/priv/Sv/sv39_canonical_Smode.S", ["I", "Sv39"], "rv64i_zicsr", {}),
             source("tests/priv/Sv/sv39_satp_access_test.S", ["I", "Sv39"], "rv64i_zicsr", {}),
             source("tests/priv/Sv/sv39_nleaf_pte_DAU_Smode.S", ["I", "NORUN", "Sv39"], "rv64i_zicsr", {}),
+            source("tests/priv/Sv/sv39_mstatus_sbe_set_Smode.S", ["I", "NORUN", "Sv39"], "rv64i_zicsr", {}),
+            source("tests/priv/Sv/sv39_svnapot_not_supported_Smode.S", ["I", "NORUN", "Sv39"], "rv64i_zicsr", {}),
             # Excluded paging modes and directories
             source("tests/priv/Sv/sv32_canonical_Smode.S", ["I", "Sv32"], "rv32i_zicsr", {}),
             source("tests/priv/Sv/sv48_canonical_Smode.S", ["I", "Sv48"], "rv64i_zicsr", {}),
@@ -217,16 +282,21 @@ class SelectionFilterTests(unittest.TestCase):
             source("tests/priv/pmp/pmp_test.S", ["I"], "rv64i_zicsr", {"MXLEN": 64, "NUM_PMP_ENTRIES": ">0"}),
         ]
         got = priv_selection(sources)
-        self.assertEqual(len(got), 5)
+        self.assertEqual(len(got), 7)
         by_src = {s["source"]: s for s in got}
         self.assertEqual(by_src["tests/priv/Svbare/Svbare_Smode.S"]["reason"], "required-svbare")
         self.assertEqual(by_src["tests/priv/Sv/sv_mstatus_tvm_test.S"]["reason"], "required-s-tvm")
         self.assertEqual(by_src["tests/priv/Sv/sv39_canonical_Smode.S"]["reason"], "required-sv39")
         self.assertEqual(by_src["tests/priv/Sv/sv39_satp_access_test.S"]["disposition"], "exclude")
-        self.assertEqual(by_src["tests/priv/Sv/sv39_nleaf_pte_DAU_Smode.S"]["disposition"], "exclude")
+        self.assertEqual(by_src["tests/priv/Sv/sv39_nleaf_pte_DAU_Smode.S"]["reason"], "upstream-norun-sail-0.11")
+        self.assertEqual(by_src["tests/priv/Sv/sv39_mstatus_sbe_set_Smode.S"]["reason"],
+                         "upstream-norun-sail-big-endian")
+        self.assertEqual(by_src["tests/priv/Sv/sv39_svnapot_not_supported_Smode.S"]["reason"],
+                         "upstream-norun-sail-svnapot")
         for bad in (
             source("tests/priv/Sv/sv39_new.S", ["I", "Sv39"], "rv64i_zicsr", {"NUM_PMP_ENTRIES": ">0"}),
             source("tests/priv/Sv/sv39_new.S", ["I", "Sv39", "Zicbom"], "rv64i_zicsr", {}),
+            source("tests/priv/Sv/sv39_unreviewed_norun.S", ["I", "NORUN", "Sv39"], "rv64i_zicsr", {}),
             source("tests/priv/Svbare/Svbare_bad.S", ["I", "Sm"], "rv${XLEN}i_zicsr", {}),
         ):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -322,16 +392,41 @@ class AuditAndProfileGateTests(SelectionEnv):
         report = self.audit(priv_ops, allowed_priv=True)
         self.assertEqual(report["unsupported"], [])
         self.assertIn("sfence.vma", priv_mnemonics())
-        # Unapproved CSRs and SYSTEM instructions stay rejected.
-        for line in (
+
+        # Upstream ACT4 rvtest_trap_handler.h guards a single vsatp read behind
+        # mstatus.MPV==1; that exact 5-instruction sequence is accepted only under allowed_priv.
+        guarded_vsatp = (
+            "80000c14: 300025f3 csrrs a1,mstatus,zero\n"
+            "80000c18: 01859393 slli t2,a1,0x18\n"
+            "80000c1c: 0003de63 bge t2,zero,80000c38\n"
+            "80000c20: 280023f3 csrrs t2,vsatp,zero\n"
+            "80000c24: 03c3d393 srli t2,t2,0x3c\n"
+        )
+        with self.assertRaises(ValueError):
+            self.audit(guarded_vsatp)
+        self.assertEqual(self.audit(guarded_vsatp, allowed_priv=True)["unsupported"], [])
+
+        # Unguarded vsatp accesses (reads or writes outside the exact handler guard)
+        # and other unapproved CSRs/SYSTEM instructions stay rejected.
+        for snippet in (
+            "80000000: 280023f3 csrrs t2,vsatp,zero\n",
+            "80000000: 28039073 csrrw zero,vsatp,t2\n",
+            "80000000: 280023f3 csrrs t2,0x280,zero\n",
+            (
+                "80000c14: 300025f3 csrrs a1,mstatus,zero\n"
+                "80000c18: 01859393 slli t2,a1,0x18\n"
+                "80000c1c: 00039e63 bne t2,zero,80000c38\n"
+                "80000c20: 280023f3 csrrs t2,vsatp,zero\n"
+                "80000c24: 03c3d393 srli t2,t2,0x3c\n"
+            ),
             "80000000: 3a002373 csrrs t1,pmpcfg0,zero\n",
             "80000000: 00302373 csrrs t1,fcsr,zero\n",
             "80000000: c2202373 csrrs t1,vtype,zero\n",
             "80000000: 10500073 wfi\n",
             "80000000: 22000073 hfence.vvma\n",
         ):
-            with self.subTest(line=line), self.assertRaises(ValueError):
-                self.audit(line, allowed_priv=True)
+            with self.subTest(snippet=snippet), self.assertRaises(ValueError):
+                self.audit(snippet, allowed_priv=True)
 
     def test_execute_passes_rv64ima_for_u1_profiles(self):
         with tempfile.TemporaryDirectory() as directory:

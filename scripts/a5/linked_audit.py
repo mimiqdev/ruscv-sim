@@ -43,19 +43,39 @@ SYSTEM_OPCODE = 0x73
 CSR_MNEMONICS = {"csrrw", "csrrs", "csrrc", "csrrwi", "csrrsi", "csrrci"}
 FP_CSRS = {"mstatus", "fcsr", "fflags", "frm", "0x300", "0x003", "0x001", "0x002"}
 # CSRs addressed by the privileged / Sv39 selection and ACT4's trap handler.
-# `vsatp` (`0x280`) appears only inside the mstatus.MPV==1 guard in upstream
-# `rvtest_trap_handler.h` (never executed without H).
+# `vsatp` (`0x280`) is intentionally excluded from PRIV_CSRS; only the single
+# pinned `mstatus.MPV==1`-guarded read emitted by ACT4's `rvtest_trap_handler.h`
+# (never executed without H) is admitted by `is_guarded_handler_vsatp_read`.
 PRIV_CSRS = {
     "mstatus", "misa", "medeleg", "mideleg", "mie", "mtvec", "menvcfg",
     "mscratch", "mepc", "mcause", "mtval", "mip",
     "sstatus", "sie", "stvec", "sscratch", "sepc", "scause", "stval", "sip",
-    "satp", "vsatp",
+    "satp",
     "0x300", "0x301", "0x302", "0x303", "0x304", "0x305", "0x30a",
     "0x340", "0x341", "0x342", "0x343", "0x344",
     "0x100", "0x104", "0x105", "0x140", "0x141", "0x142", "0x143", "0x144",
-    "0x180", "0x280",
+    "0x180",
 }
 PRIV_NON_CSR_MNEMONICS = frozenset({"ecall", "ebreak", "mret", "sret", "sfence.vma"})
+# Exact 5-instruction window in pinned ACT4 `rvtest_trap_handler.h` that guards
+# `csrr t2, vsatp` behind `mstatus.MPV == 1` (unreachable without H).
+GUARDED_HANDLER_VSATP_WINDOW = (
+    ("300025f3", "csrrs"),  # csrrs a1,mstatus,zero
+    ("01859393", "slli"),   # slli  t2,a1,0x18
+    ("0003de63", "bge"),    # bge   t2,zero,<vmem_adj_Mepc>
+    ("280023f3", "csrrs"),  # csrrs t2,vsatp,zero
+    ("03c3d393", "srli"),   # srli  t2,t2,0x3c
+)
+
+
+def is_guarded_handler_vsatp_read(instructions, index):
+    """True only for the exact pinned `mstatus.MPV==1`-guarded vsatp read."""
+    if index < 3 or index + 1 >= len(instructions):
+        return False
+    window = tuple((instructions[j][0], instructions[j][1]) for j in range(index - 3, index + 2))
+    if window != GUARDED_HANDLER_VSATP_WINDOW:
+        return False
+    return csr_operand(instructions[index][2]) in ("vsatp", "0x280")
 
 
 def m_mnemonics():
@@ -164,11 +184,17 @@ addiw slliw srliw sraiw addw subw sllw srlw sraw fence fence.tso""".split())
     unsupported += [(word, op) for word, op, _ in instructions
                     if len(word) == 8 and (int(word, 16) & 0x7f not in allowed or op not in mnemonics)]
     if allowed_fp or allowed_priv:
-        # SYSTEM CSR instructions are restricted to the selected profile's CSR set.
-        unsupported += [(word, op) for word, op, operands in instructions
-                        if len(word) == 8 and int(word, 16) & 0x7f == SYSTEM_OPCODE
-                        and op in CSR_MNEMONICS
-                        and csr_operand(operands) not in allowed_csrs]
+        # SYSTEM CSR instructions are restricted to the selected profile's CSR
+        # set, plus the single pinned MPV-guarded `vsatp` read in ACT4's trap
+        # handler when `allowed_priv` is enabled.
+        for index, (word, op, operands) in enumerate(instructions):
+            if len(word) != 8 or int(word, 16) & 0x7f != SYSTEM_OPCODE or op not in CSR_MNEMONICS:
+                continue
+            if csr_operand(operands) in allowed_csrs:
+                continue
+            if allowed_priv and is_guarded_handler_vsatp_read(instructions, index):
+                continue
+            unsupported.append((word, op))
     for word, op, _ in instructions:
         if len(word) == 4:
             parcel = int(word, 16)

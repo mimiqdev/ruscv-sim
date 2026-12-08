@@ -10,7 +10,9 @@
     "required-sv39": 28,
     "required-svbare": 3,
     "sail-asid-width-mismatch": 1,
-    "upstream-norun-sail-0.10": 5
+    "upstream-norun-sail-0.11": 2,
+    "upstream-norun-sail-big-endian": 2,
+    "upstream-norun-sail-svnapot": 1
   },
   "sources": [
     {
@@ -221,8 +223,8 @@
       "params": {},
       "march": "rv64i_zicsr",
       "disposition": "exclude",
-      "reason": "upstream-norun-sail-0.10",
-      "coverage_consequence": "Marked NORUN in pinned ACT4 4.0.0 pending Sail 0.11; excluded from ACT4 generation rather than patched."
+      "reason": "upstream-norun-sail-big-endian",
+      "coverage_consequence": "Marked NORUN in pinned ACT4 4.0.0 pending Sail big-endian support (mstatus.SBE); ruscv-sim is also little-endian only."
     },
     {
       "source": "tests/priv/Sv/sv39_mstatus_sbe_set_Smode.S",
@@ -236,8 +238,8 @@
       "params": {},
       "march": "rv64i_zicsr",
       "disposition": "exclude",
-      "reason": "upstream-norun-sail-0.10",
-      "coverage_consequence": "Marked NORUN in pinned ACT4 4.0.0 pending Sail 0.11; excluded from ACT4 generation rather than patched."
+      "reason": "upstream-norun-sail-big-endian",
+      "coverage_consequence": "Marked NORUN in pinned ACT4 4.0.0 pending Sail big-endian support (mstatus.SBE); ruscv-sim is also little-endian only."
     },
     {
       "source": "tests/priv/Sv/sv39_nleaf_pte_DAU_Smode.S",
@@ -251,8 +253,8 @@
       "params": {},
       "march": "rv64i_zicsr",
       "disposition": "exclude",
-      "reason": "upstream-norun-sail-0.10",
-      "coverage_consequence": "Marked NORUN in pinned ACT4 4.0.0 pending Sail 0.11; excluded from ACT4 generation rather than patched."
+      "reason": "upstream-norun-sail-0.11",
+      "coverage_consequence": "Marked NORUN in pinned ACT4 4.0.0 pending Sail 0.11 release (non-leaf PTE D/A/U checks); non-leaf U/A/D validation is verified by tests/bare-metal-riscv-test/rv64i/s4_walk_fault.S and tests/s4_sv39_translation.rs."
     },
     {
       "source": "tests/priv/Sv/sv39_nleaf_pte_DAU_Umode.S",
@@ -266,8 +268,8 @@
       "params": {},
       "march": "rv64i_zicsr",
       "disposition": "exclude",
-      "reason": "upstream-norun-sail-0.10",
-      "coverage_consequence": "Marked NORUN in pinned ACT4 4.0.0 pending Sail 0.11; excluded from ACT4 generation rather than patched."
+      "reason": "upstream-norun-sail-0.11",
+      "coverage_consequence": "Marked NORUN in pinned ACT4 4.0.0 pending Sail 0.11 release (non-leaf PTE D/A/U checks); non-leaf U/A/D validation is verified by tests/bare-metal-riscv-test/rv64i/s4_walk_fault.S and tests/s4_sv39_translation.rs."
     },
     {
       "source": "tests/priv/Sv/sv39_nleaf_pte_level0_Smode.S",
@@ -421,8 +423,8 @@
       "params": {},
       "march": "rv64i_zicsr",
       "disposition": "exclude",
-      "reason": "upstream-norun-sail-0.10",
-      "coverage_consequence": "Marked NORUN in pinned ACT4 4.0.0 pending Sail 0.11; excluded from ACT4 generation rather than patched."
+      "reason": "upstream-norun-sail-svnapot",
+      "coverage_consequence": "Marked NORUN in pinned ACT4 4.0.0 pending Sail Svnapot support; reserved bit 63 page-fault behavior is verified by tests/bare-metal-riscv-test/rv64i/s4_walk_fault.S."
     },
     {
       "source": "tests/priv/Sv/sv39_svpbmt_disabled_Smode.S",

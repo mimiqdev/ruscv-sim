@@ -10,8 +10,14 @@ Milestone U1 (D1): every RV64/S source in `tests/priv/Svbare` and
 - 3 `tests/priv/Svbare/*.S` sources (`required-svbare`)
 - 1 `tests/priv/Sv/sv_mstatus_tvm_test.S` source (`required-s-tvm`)
 - 28 runnable `tests/priv/Sv/sv39_*.S` sources (`required-sv39`)
-- 5 `tests/priv/Sv/sv39_*.S` sources marked `NORUN` upstream for Sail 0.10
-  (`upstream-norun-sail-0.10`, excluded)
+- 5 `tests/priv/Sv/sv39_*.S` sources marked `NORUN` upstream, each pinned to
+  its exact upstream reason:
+  - `sv39_mstatus_sbe_set_Smode.S` and `sv39_mstatus_sbe_and_sum_set_Smode.S`:
+    `upstream-norun-sail-big-endian` (pending Sail big-endian support)
+  - `sv39_nleaf_pte_DAU_Smode.S` and `sv39_nleaf_pte_DAU_Umode.S`:
+    `upstream-norun-sail-0.11` (pending Sail 0.11 release)
+  - `sv39_svnapot_not_supported_Smode.S`:
+    `upstream-norun-sail-svnapot` (pending Sail Svnapot support)
 - 1 `tests/priv/Sv/sv39_satp_access_test.S` source (`sail-asid-width-mismatch`,
   excluded: Sail 0.10 hardcodes ASIDLEN=16 whereas ruscv-sim implements
   ASIDLEN=0 per `tests/bare-metal-riscv-test/rv64i/s4_csr_policy.S`).
@@ -29,6 +35,39 @@ PROFILE = "a5-rv64i-sv39-privileged-proposal-v1"
 SAIL_ASID_EXCLUDED = frozenset({
     "tests/priv/Sv/sv39_satp_access_test.S",
 })
+
+# Exact pinned upstream NORUN sources mapped to (reason, coverage_consequence)
+# matching each file's own upstream ACT4 4.0.0 NORUN comment. Any unreviewed
+# NORUN source fails closed instead of inheriting a catch-all reason.
+UPSTREAM_NORUN_EXCLUSIONS = {
+    "tests/priv/Sv/sv39_mstatus_sbe_and_sum_set_Smode.S": (
+        "upstream-norun-sail-big-endian",
+        "Marked NORUN in pinned ACT4 4.0.0 pending Sail big-endian support (mstatus.SBE); "
+        "ruscv-sim is also little-endian only.",
+    ),
+    "tests/priv/Sv/sv39_mstatus_sbe_set_Smode.S": (
+        "upstream-norun-sail-big-endian",
+        "Marked NORUN in pinned ACT4 4.0.0 pending Sail big-endian support (mstatus.SBE); "
+        "ruscv-sim is also little-endian only.",
+    ),
+    "tests/priv/Sv/sv39_nleaf_pte_DAU_Smode.S": (
+        "upstream-norun-sail-0.11",
+        "Marked NORUN in pinned ACT4 4.0.0 pending Sail 0.11 release (non-leaf PTE D/A/U "
+        "checks); non-leaf U/A/D validation is verified by "
+        "tests/bare-metal-riscv-test/rv64i/s4_walk_fault.S and tests/s4_sv39_translation.rs.",
+    ),
+    "tests/priv/Sv/sv39_nleaf_pte_DAU_Umode.S": (
+        "upstream-norun-sail-0.11",
+        "Marked NORUN in pinned ACT4 4.0.0 pending Sail 0.11 release (non-leaf PTE D/A/U "
+        "checks); non-leaf U/A/D validation is verified by "
+        "tests/bare-metal-riscv-test/rv64i/s4_walk_fault.S and tests/s4_sv39_translation.rs.",
+    ),
+    "tests/priv/Sv/sv39_svnapot_not_supported_Smode.S": (
+        "upstream-norun-sail-svnapot",
+        "Marked NORUN in pinned ACT4 4.0.0 pending Sail Svnapot support; reserved bit 63 "
+        "page-fault behavior is verified by tests/bare-metal-riscv-test/rv64i/s4_walk_fault.S.",
+    ),
+}
 
 
 def selected(manifest):
@@ -80,12 +119,11 @@ def selection(sources):
         elif exts == ["I", "NORUN", "Sv39"]:
             if source["march"] != "rv64i_zicsr":
                 raise ValueError(f"unreviewed Sv39 NORUN source: {source['source']}")
+            norun = UPSTREAM_NORUN_EXCLUSIONS.get(source["source"])
+            if norun is None:
+                raise ValueError(f"unreviewed Sv39 NORUN source: {source['source']}")
             record["disposition"] = "exclude"
-            record["reason"] = "upstream-norun-sail-0.10"
-            record["coverage_consequence"] = (
-                "Marked NORUN in pinned ACT4 4.0.0 pending Sail 0.11; excluded from "
-                "ACT4 generation rather than patched."
-            )
+            record["reason"], record["coverage_consequence"] = norun
         elif exts == ["I", "Sv39"]:
             if source["march"] != "rv64i_zicsr":
                 raise ValueError(f"unreviewed Sv39 source: {source['source']}")
