@@ -1,7 +1,7 @@
 //! Executable A8 T1 contract tests (dev-plan §8, task T1).
 //!
 //! These tests cover only the atomic operation envelope vocabulary in
-//! `src/physical.rs` and the single Hart-owned AMO arithmetic module
+//! `src/physical/` and the single Hart-owned AMO arithmetic module
 //! (`src/hart_amods.rs`).  They are target-free by scope: no RAM, UART, HTIF,
 //! or executor wiring is exercised.  The spy backends record every observed
 //! call before returning a deliberately planned result, so malformed

@@ -1195,8 +1195,12 @@ fn no_backend_or_target_module_references_isa_operation_semantics() {
         "execute_amo",
         "Opcode::",
     ];
-    // The executor module is audited file by file, excluding its test modules.
+    // The physical and executor modules are audited file by file, excluding
+    // the executor's test modules.
     let mut audited: Vec<String> = AUDITED_MODULES.iter().map(|p| p.to_string()).collect();
+    for entry in std::fs::read_dir("src/physical").unwrap() {
+        audited.push(entry.unwrap().path().to_string_lossy().into_owned());
+    }
     for entry in std::fs::read_dir("src/executor").unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
