@@ -1026,7 +1026,18 @@ fn begin_transport_turn_has_one_guest_turn_call_site() {
     // `Installed::turn` opens the window, `Platform` forwards it to the slot and
     // the bus, and the host views and the debug paths must stay outside, because
     // every holder shares the same adapter state.
-    for (file, source, expected) in [
+    for (file, source, expected) in guest_turn_window_audit() {
+        assert_eq!(
+            source.matches(".begin_transport_turn()").count(),
+            expected,
+            "{file} changed its guest-turn window call sites"
+        );
+    }
+}
+
+/// Each audited file with its expected `.begin_transport_turn()` count.
+fn guest_turn_window_audit() -> Vec<(&'static str, &'static str, usize)> {
+    vec![
         ("machine/mod.rs", include_str!("../machine/mod.rs"), 1),
         (
             "machine/platform.rs",
@@ -1064,38 +1075,27 @@ fn begin_transport_turn_has_one_guest_turn_call_site() {
             include_str!("../executor/run_control.rs"),
             0,
         ),
-    ] {
-        assert_eq!(
-            source.matches(".begin_transport_turn()").count(),
-            expected,
-            "{file} changed its guest-turn window call sites"
-        );
-    }
+    ]
 }
 
 #[test]
 fn begin_transport_turn_audit_lists_every_executor_product_file() {
-    // The audit above names each executor file because `include_str!` cannot
-    // read a directory; this keeps that list complete when a file is added.
-    let audited = [
-        "bus.rs",
-        "debug.rs",
-        "flat.rs",
-        "htif.rs",
-        "native.rs",
-        "placement.rs",
-        "result.rs",
-        "run_control.rs",
-    ];
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/executor");
-    let mut product: Vec<String> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name != "tests.rs" && !name.ends_with("_tests.rs"))
+    // The audit table names each executor file because `include_str!` cannot
+    // read a directory; this keeps the table complete when a file is added.
+    let audited: Vec<&str> = guest_turn_window_audit()
+        .into_iter()
+        .map(|(file, _, _)| file)
         .collect();
-    product.sort();
-    assert_eq!(
-        product, audited,
-        "add new src/executor product files to begin_transport_turn_has_one_guest_turn_call_site"
-    );
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/executor");
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") {
+            continue;
+        }
+        let file = format!("executor/{name}");
+        assert!(
+            audited.contains(&file.as_str()),
+            "add {file} to guest_turn_window_audit"
+        );
+    }
 }
