@@ -94,6 +94,12 @@ cargo run -- run path/to/program.elf --max-cycles 100000
 | `--transport <KIND>` | 选择 guest-RAM 传输：`native`（默认，现有 `SimpleMemory` 路径，行为不变）或 `tlm`。`tlm` 通过 blocking `b_transport` 目标服务全部 RAM 访问，并使用 in-tree 零延迟 Rust RAM target；它要求 native Platform（`Flat` + `tlm` 是配置错误）。镜像安装、`tohost` 轮询、`read_mem`/`write_mem`/`Machine::memory()` 与签名提取走 `transport_dbg`，不计为事务。标注延迟按声明的 Platform tick 周期（默认 1 ns）换算并计入 `mtime`：能整除时精确换算，否则向上取整；超过 target 声明的单事务最大值是 simulator failure，SBA 与 Debug Mode 的延迟只校验、不计时。U2 之前原子操作以原生 access-fault 原因失败关闭 |
 | `--dmi` | 允许 target 为 guest RAM 的取指、load 与 store 授予 host 指针（TLM Direct Memory Interface）。要求 `--transport tlm`；单独使用是 CLI 错误（状态 2） |
 | `--quantum <TICKS>` | 选择 temporal-decoupling quantum（Platform tick）：Hart 的本地时间最多领先 committed time 一个 quantum，在阈值与合同的强制同步点同步。要求 `--transport tlm`；不带该传输时无论取值（含 `--quantum 0`）都是 CLI 错误（状态 2）。省略或 0 是精确运行，stdout 与不带该选项时逐字节相同；选中时结果多一行 `Quantum:`（`ticks`、`syncs`、`interrupt_latency_bound_ticks`，`Q` ≥ 2 另标 `reduced accuracy`）。`Q` = 1 每个边界同步且精确，`Q` ≥ 2 是 ADR-0004 §6.3 的降低精度请求，时间派生的定时器识别最多晚 `Q - 1 + t` tick |
+| `--raw` / `--load-addr <ADDR>` | 将输入文件按平坦原始二进制（如 OpenSBI `fw_jump.bin`）装载到 `--load-addr`（默认 `0x80000000`）并从该地址开始执行 |
+| `--ram-size <SIZE>` | 覆盖 Guest RAM 大小（如 `128M`、`64MiB`、`0x8000000`），必须不少于已装载镜像的跨度 |
+| `--dtb <FILE>` / `--dtb-addr <ADDR>` | 将设备树 DTB 装载到 Guest RAM（默认靠近 RAM 顶端 4 KiB 对齐），并在复位时设置 `a0 = 0`、`a1 = dtb_addr` |
+| `--kernel <FILE>` / `--kernel-addr <ADDR>` | 将原始内核/载荷镜像装载到 Guest RAM（默认 `ram_base + 0x200000`） |
+| `--initrd <FILE>` / `--initrd-addr <ADDR>` | 将 `initrd`/`initramfs` 镜像装载到 Guest RAM（默认位于 DTB 之下 4 KiB 对齐） |
+| `--console` | 将宿主 `stdin`/`stdout` 连接到 UART 16550A（实时刷新 TX，并将 `stdin` 字节经 `receive_uart` 注入 RX，在 `WFI` 时等待输入唤醒） |
 
 `--transport tlm --dmi` 启用 TLM Direct Memory Interface：target 可以在完成的非原子事务上设置 `dmi_allowed`
 提示，适配器据此按该访问的方向查询一次 `get_direct_mem_ptr`，并把合法 grant 保存在适配器内部的有界 region
@@ -467,10 +473,10 @@ Stage 4 指令配置把 FENCE.I 改为非法指令异常。Stage 4 基线里，W
 这些是 Stage 4 的基础变更，尚不代表完整里程碑验收。`satp` 的 CSR 字段策略接受 Bare 和 Sv39，
 `mcycle` 计完成的 Hart turn，包括陷入但不退休的指令。`minstret` 仍只计退休的指令。
 显式写入其中一个计数器会替代该指令对同一计数器的隐式增量，包括写入与旧值相同的值。
-`cycle` 和 `instret` 是只读影子。`mcounteren` 保持 0，所以 S 模式和 U 模式读任一影子都触发非法指令异常。
+`cycle` 和 `instret` 是只读影子。`mcounteren` 和 `scounteren` 复位为 0（因此默认情况下 S/U 模式读任一计数器触发非法指令异常），且低 3 位（`CY`/`TM`/`IR`）可写以按特权规范放行低特权级读取。
 失败的 turn 不增加任一计数器。
 
-Stage 5 U1 把 `time`（`0xC01`）做成 `mtime` 的只读影子（特权规范 20250508 §3.2.1），因此这个配置声称 Zicntr。`mcounteren` 仍为 0，所以 S 模式和 U 模式读 `cycle`、`time` 或 `instret` 都触发非法指令异常。对 `time` 的写在 M 模式也是非法指令。原生总线把 SiFive CLINT 放在 `0x0200_0000`（窗口 `0xC000`）。`mtime` 每完成一个 Hart turn 加一，写它不改变 `mcycle` 或 `minstret`，反过来也一样。失败的 turn 不增加这一个 tick，但它已知的传输延迟仍计入 `mtime`。
+Stage 5 U1 把 `time`（`0xC01`）做成 `mtime` 的只读影子（特权规范 20250508 §3.2.1），因此这个配置声称 Zicntr。`mcounteren`/`scounteren` 复位为 0，放行后 S/U 模式可读 `cycle`、`time`、`instret`；对 `time` 的写在任意特权级（含 M 模式）仍是非法指令。原生总线把 SiFive CLINT 放在 `0x0200_0000`（窗口 `0xC000`）。`mtime` 每完成一个 Hart turn 加一，写它不改变 `mcycle` 或 `minstret`，反过来也一样。失败的 turn 不增加这一个 tick，但它已知的传输延迟仍计入 `mtime`。
 
 Stage 5 U2 让 MSIP 跟随 `msip` 的 bit 0，让 MTIP 跟随无符号比较 `mtime >= mtimecmp`。依据是特权规范 20250508 §3.1.9 和 §3.2.1。这两个比特在 `mip` 里只读。MSIE 和 MTIE 可写，复位为 0。中断在取指前进入 M 模式。条件是对应使能已置位，并且 hart 低于 M 或 MIE 为 1。MSI 优先于 MTI。被打断的指令不退休。
 
@@ -478,8 +484,7 @@ Stage 5 U3 把 PLIC 1.0.0 放在 `0x0C00_0000`（实现窗口 `0x400000`；规�
 
 Stage 5 U4 让合法的 WFI 先退休一次，然后等待，直到下一次取指前采样到 `mip & mie` 非零（特权规范 20250508 §3.3.3）。全局使能 MIE 不参与唤醒。特权规范 §3.1.9 在下一条指令之前判断中断，所以已经可陷入的中断在 WFI 之前进入，`mepc` 就是 WFI 的地址。`mip & mie` 非零但不可陷入时，例如 M 模式且 MIE 为 0，WFI 退休后从下一条指令继续，中断保持 pending。等待被唤醒后，hart 低于 M，或处于 M 且 MIE 为 1 时，下一边界陷入，`mepc` 是 WFI 地址加 4。continue／run 在 MTIE 已置位且 `mtimecmp` 仍在未来时把 `mtime` 跳到比较值。这次跳跃不加 `mcycle`、`minstret` 或 `cycles`。没有未来平台事件时运行以 `NoProgress` 停止，`timed_out` 为假。虚拟时间截止点的停止诊断是 `DeadlineReached`。单步一个等待中的 hart 不移动 `mtime`。截止点早于下一次 `mtimecmp` 时，跳跃停在截止点且不退休指令。公开 CLI 没有截止点参数。U 模式的 WFI，以及 TW=1 的 S 模式 WFI，仍然立即非法指令，不等待。
 
-公开路径的页表翻译和 A/D 效果仍待完成。已启用的 SSIP、STIP 和 SEIP 在取指前进入 M 模式陷阱，不取指也不退休。`mcause` 保留中断位。S 模式下 `sip` 和 `sie` 仍读 0。
-完整交付边界以当前合同和对应实现测试为准。
+OS Boot 里程碑按 2026-12-08 ADR-0003/ADR-0004 修正案启用了可写 `medeleg`/`mideleg`、S 模式委派异常/中断（`sip`/`sie` 按特权规范工作）与 `Sstc`（`menvcfg.STCE` + `stimecmp`）；完整交付边界以 `docs/dev-plan.md` 和对应实现测试为准。
 
 独立 MMU 组件的 Sv39 翻译入口在 TLB 查询和页表读取之前检查地址是否为规范地址。
 不符合符号扩展规则的地址返回 `MmuError::PageFault`，其中

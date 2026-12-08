@@ -82,10 +82,15 @@ fn counters_and_shadows_share_storage_and_access_policy() {
         csr.read(unprivileged::TIME),
         Err(CsrError::PrivilegeViolation(unprivileged::TIME))
     );
-    for absent in [0xC03u16, 0xC1F, 0x320] {
+    for absent in [0xC03u16, 0xC1F] {
         csr.set_privilege(PrivilegeMode::Machine);
         assert_eq!(csr.read(absent), Err(CsrError::InvalidAddress(absent)));
     }
+    // `mcountinhibit` (0x320) is read-only zero (Priv v1.11+/v1.12 Sstc profile).
+    csr.set_privilege(PrivilegeMode::Machine);
+    assert_eq!(csr.read(machine::MCOUNTINHIBIT), Ok(0));
+    assert_eq!(csr.write(machine::MCOUNTINHIBIT, u64::MAX), Ok(()));
+    assert_eq!(csr.read(machine::MCOUNTINHIBIT), Ok(0));
 }
 
 #[test]

@@ -3,11 +3,14 @@
 //! For testing and debugging RISC-V simulator
 
 use clap::{Parser, Subcommand};
-use ruscv_sim::machine::{MachineConfig, PlatformKind};
+use ruscv_sim::elf::LoadImage;
+use ruscv_sim::machine::{BootBlob, BootRegs, MachineConfig, PlatformKind};
 use ruscv_sim::{
-    load_and_run_file_with_config, load_and_run_file_with_debug_isa, load_and_run_file_with_isa,
-    ExecutionResult, IsaProfile, RemoteBitbangConfig, Transport, ZeroDelayRam,
+    load_and_run_file_with_debug_isa, load_and_run_file_with_isa,
+    load_and_run_image_with_config_and_rx, ExecutionResult, IsaProfile, RemoteBitbangConfig,
+    Transport, ZeroDelayRam,
 };
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -19,6 +22,40 @@ fn parse_addr(s: &str) -> Result<u64, String> {
         s.parse::<u64>()
             .map_err(|e| format!("Invalid decimal address: {}", e))
     }
+}
+
+/// Parse a byte size with optional KiB/MiB/GiB suffix (`K`, `M`, `G`, `KiB`,
+/// `MiB`, `GiB`) or hexadecimal (`0x...`).
+fn parse_size(s: &str) -> Result<usize, String> {
+    let trimmed = s.trim();
+    if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+        let raw = u64::from_str_radix(&trimmed[2..], 16)
+            .map_err(|e| format!("Invalid hexadecimal size '{s}': {e}"))?;
+        return usize::try_from(raw).map_err(|_| format!("Size '{s}' exceeds host usize"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (digits, mult): (&str, u64) = if let Some(d) = lower.strip_suffix("gib") {
+        (d, 1024 * 1024 * 1024)
+    } else if let Some(d) = lower.strip_suffix("mib") {
+        (d, 1024 * 1024)
+    } else if let Some(d) = lower.strip_suffix("kib") {
+        (d, 1024)
+    } else if let Some(d) = lower.strip_suffix('g') {
+        (d, 1024 * 1024 * 1024)
+    } else if let Some(d) = lower.strip_suffix('m') {
+        (d, 1024 * 1024)
+    } else if let Some(d) = lower.strip_suffix('k') {
+        (d, 1024)
+    } else {
+        (lower.as_str(), 1)
+    };
+    let base = digits
+        .parse::<u64>()
+        .map_err(|e| format!("Invalid size '{s}': {e}"))?;
+    let total = base
+        .checked_mul(mult)
+        .ok_or_else(|| format!("Size '{s}' overflows u64"))?;
+    usize::try_from(total).map_err(|_| format!("Size '{s}' exceeds host usize"))
 }
 
 /// RISC-V ISS Simulator CLI
@@ -83,6 +120,51 @@ enum Commands {
         /// `0`; with that transport, `0` keeps precise execution.
         #[arg(long, value_name = "TICKS")]
         quantum: Option<u64>,
+
+        /// Guest-RAM backing size (e.g. `128M`, `64MiB`, `0x8000000`). Must be
+        /// at least the loaded ELF span.
+        #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+        ram_size: Option<usize>,
+
+        /// Flattened device tree (DTB) loaded into guest RAM, setting `a0 = 0`
+        /// and `a1 = dtb_addr` at reset.
+        #[arg(long, value_name = "FILE")]
+        dtb: Option<PathBuf>,
+
+        /// Physical address for `--dtb` (default: 4 KiB-aligned near top of RAM).
+        #[arg(long, value_name = "ADDR", value_parser = parse_addr)]
+        dtb_addr: Option<u64>,
+
+        /// Raw kernel/payload image loaded into guest RAM (default: `ram_base + 0x200000`).
+        #[arg(long, value_name = "FILE")]
+        kernel: Option<PathBuf>,
+
+        /// Physical address for `--kernel` (default: `ram_base + 0x200000`).
+        #[arg(long, value_name = "ADDR", value_parser = parse_addr)]
+        kernel_addr: Option<u64>,
+
+        /// Initrd / initramfs blob loaded into guest RAM (default: 4 KiB-aligned
+        /// below the DTB or near top of RAM).
+        #[arg(long, value_name = "FILE")]
+        initrd: Option<PathBuf>,
+
+        /// Physical address for `--initrd`.
+        #[arg(long, value_name = "ADDR", value_parser = parse_addr)]
+        initrd_addr: Option<u64>,
+
+        /// Connect host stdin/stdout to the UART 16550A console (live flushed TX
+        /// and host stdin -> UART RX injection, waking WFI on input).
+        #[arg(long)]
+        console: bool,
+
+        /// Treat the input image as a flat raw binary (e.g. OpenSBI `fw_jump.bin`)
+        /// instead of an ELF file.
+        #[arg(long)]
+        raw: bool,
+
+        /// Load and entry address for `--raw` (default: `0x80000000`).
+        #[arg(long, value_name = "ADDR", value_parser = parse_addr)]
+        load_addr: Option<u64>,
     },
 }
 
@@ -137,7 +219,33 @@ fn main() {
             transport,
             direct_mem,
             quantum,
+            ram_size,
+            dtb,
+            dtb_addr,
+            kernel,
+            kernel_addr,
+            initrd,
+            initrd_addr,
+            console,
+            raw,
+            load_addr,
         } => {
+            if dtb_addr.is_some() && dtb.is_none() {
+                eprintln!("error: --dtb-addr requires --dtb");
+                std::process::exit(2);
+            }
+            if kernel_addr.is_some() && kernel.is_none() {
+                eprintln!("error: --kernel-addr requires --kernel");
+                std::process::exit(2);
+            }
+            if initrd_addr.is_some() && initrd.is_none() {
+                eprintln!("error: --initrd-addr requires --initrd");
+                std::process::exit(2);
+            }
+            if load_addr.is_some() && !raw {
+                eprintln!("error: --load-addr requires --raw");
+                std::process::exit(2);
+            }
             if halted && rbb_port.is_none() {
                 eprintln!("error: --halted requires --rbb-port");
                 std::process::exit(2);
@@ -189,6 +297,16 @@ fn main() {
                     transport,
                     direct_mem,
                     quantum: quantum.unwrap_or(0),
+                    ram_size,
+                    dtb,
+                    dtb_addr,
+                    kernel,
+                    kernel_addr,
+                    initrd,
+                    initrd_addr,
+                    console,
+                    raw,
+                    load_addr,
                 },
             ) {
                 Ok(result) => {
@@ -217,12 +335,37 @@ struct RunOptions {
     direct_mem: bool,
     /// quantum D2: the selected quantum in Platform ticks; zero is off.
     quantum: u64,
+    ram_size: Option<usize>,
+    dtb: Option<PathBuf>,
+    dtb_addr: Option<u64>,
+    kernel: Option<PathBuf>,
+    kernel_addr: Option<u64>,
+    initrd: Option<PathBuf>,
+    initrd_addr: Option<u64>,
+    console: bool,
+    raw: bool,
+    load_addr: Option<u64>,
+}
+
+/// Computes a 4 KiB-aligned high-RAM placement address for a boot blob of
+/// `len` bytes ending at or below `high_cursor` and staying at or above
+/// `ram_base`.
+fn default_high_blob_addr(ram_base: u64, high_cursor: u64, len: usize) -> Option<u64> {
+    let addr = high_cursor.checked_sub(len as u64)? & !0xFFFu64;
+    (addr >= ram_base).then_some(addr)
 }
 
 fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionResult, String> {
     let path = elf_path.to_str().unwrap();
-    match options.transport {
-        TransportArg::Native => match options.rbb_port {
+    let has_boot_options = options.ram_size.is_some()
+        || options.dtb.is_some()
+        || options.kernel.is_some()
+        || options.initrd.is_some()
+        || options.console
+        || options.raw;
+
+    if options.transport == TransportArg::Native && !has_boot_options {
+        return match options.rbb_port {
             Some(port) => load_and_run_file_with_debug_isa(
                 path,
                 options.max_cycles,
@@ -240,30 +383,160 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
                 options.verbose,
                 options.isa,
             ),
-        },
-        TransportArg::Tlm => {
-            let mut config = MachineConfig::new(PlatformKind::Native);
-            config.isa = options.isa;
-            config.verbose = options.verbose;
-            config.tohost_override = options.tohost;
-            config.uart_output = Some(Arc::new(|byte| print!("{}", byte as char)));
-            config.transport = Transport::tlm(Arc::new(ZeroDelayRam::new()));
-            config.dmi = options.direct_mem;
-            config.quantum = options.quantum;
-            let debug = options
-                .rbb_port
-                .map(|port| RemoteBitbangConfig::listen(port).halted(options.halted));
-            load_and_run_file_with_config(
-                path,
-                config,
-                options.max_cycles,
-                options.tohost,
-                options.log_commits,
-                options.verbose,
-                debug,
-            )
+        }
+        .map_err(|e| format!("Execution failed: {}", e));
+    }
+
+    let mut config = MachineConfig::new(PlatformKind::Native);
+    config.isa = options.isa;
+    config.verbose = options.verbose;
+    config.tohost_override = options.tohost;
+    if options.console {
+        config.uart_output = Some(Arc::new(|byte| {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(&[byte]);
+            let _ = out.flush();
+        }));
+    } else {
+        config.uart_output = Some(Arc::new(|byte| print!("{}", byte as char)));
+    }
+    if options.transport == TransportArg::Tlm {
+        config.transport = Transport::tlm(Arc::new(ZeroDelayRam::new()));
+        config.dmi = options.direct_mem;
+        config.quantum = options.quantum;
+    }
+
+    let file_bytes =
+        std::fs::read(elf_path).map_err(|e| format!("Failed to read input image: {e}"))?;
+    let image = Arc::new(if options.raw {
+        let base = options.load_addr.unwrap_or(0x8000_0000);
+        LoadImage::from_raw_binary(base, base, &file_bytes)
+            .map_err(|e| format!("Failed to load raw binary: {e}"))?
+    } else {
+        LoadImage::parse(&file_bytes).map_err(|e| format!("Failed to parse ELF file: {e}"))?
+    });
+
+    if options.ram_size.is_some()
+        || options.dtb.is_some()
+        || options.kernel.is_some()
+        || options.initrd.is_some()
+        || options.raw
+    {
+        let ram_base = image.base_addr();
+        let default_os_ram = (128usize * 1024 * 1024).max(image.memory_size());
+        let ram_size = match options.ram_size {
+            Some(explicit) => explicit,
+            None => default_os_ram,
+        };
+        config.ram_size_override = Some(ram_size);
+        let ram_end = ram_base
+            .checked_add(ram_size as u64)
+            .ok_or_else(|| "RAM window overflows 64-bit address space".to_string())?;
+
+        let mut high_cursor = ram_end;
+        if let Some(dtb_path) = options.dtb {
+            let dtb_bytes = std::fs::read(&dtb_path)
+                .map_err(|e| format!("Failed to read DTB '{}': {e}", dtb_path.display()))?;
+            let dtb_addr = match options.dtb_addr {
+                Some(addr) => addr,
+                None => default_high_blob_addr(ram_base, high_cursor, dtb_bytes.len())
+                    .ok_or_else(|| "DTB does not fit in guest RAM".to_string())?,
+            };
+            high_cursor = high_cursor.min(dtb_addr);
+            if options.verbose {
+                eprintln!(
+                    "[DEBUG] Loading DTB '{}' ({} bytes) at 0x{:016x}",
+                    dtb_path.display(),
+                    dtb_bytes.len(),
+                    dtb_addr
+                );
+            }
+            config.boot_blobs.push(BootBlob {
+                paddr: dtb_addr,
+                bytes: dtb_bytes,
+            });
+            config.boot_regs = Some(BootRegs {
+                a0: 0,
+                a1: dtb_addr,
+            });
+        }
+        if let Some(initrd_path) = options.initrd {
+            let initrd_bytes = std::fs::read(&initrd_path)
+                .map_err(|e| format!("Failed to read initrd '{}': {e}", initrd_path.display()))?;
+            let initrd_addr = match options.initrd_addr {
+                Some(addr) => addr,
+                None => default_high_blob_addr(ram_base, high_cursor, initrd_bytes.len())
+                    .ok_or_else(|| "initrd does not fit in guest RAM".to_string())?,
+            };
+            if options.verbose {
+                eprintln!(
+                    "[DEBUG] Loading initrd '{}' ({} bytes) at 0x{:016x}",
+                    initrd_path.display(),
+                    initrd_bytes.len(),
+                    initrd_addr
+                );
+            }
+            config.boot_blobs.push(BootBlob {
+                paddr: initrd_addr,
+                bytes: initrd_bytes,
+            });
+        }
+        if let Some(kernel_path) = options.kernel {
+            let kernel_bytes = std::fs::read(&kernel_path)
+                .map_err(|e| format!("Failed to read kernel '{}': {e}", kernel_path.display()))?;
+            let kernel_addr = options
+                .kernel_addr
+                .unwrap_or_else(|| ram_base.saturating_add(0x0020_0000));
+            if options.verbose {
+                eprintln!(
+                    "[DEBUG] Loading kernel '{}' ({} bytes) at 0x{:016x}",
+                    kernel_path.display(),
+                    kernel_bytes.len(),
+                    kernel_addr
+                );
+            }
+            config.boot_blobs.push(BootBlob {
+                paddr: kernel_addr,
+                bytes: kernel_bytes,
+            });
         }
     }
+
+    const CONSOLE_RX_CHANNEL_CAPACITY: usize = 4096;
+    let uart_rx = if options.console {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<u8>(CONSOLE_RX_CHANNEL_CAPACITY);
+        std::thread::spawn(move || {
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = [0u8; 64];
+            while let Ok(n) = stdin.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                for &b in &buf[..n] {
+                    if tx.send(b).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        Some(rx)
+    } else {
+        None
+    };
+
+    let debug = options
+        .rbb_port
+        .map(|port| RemoteBitbangConfig::listen(port).halted(options.halted));
+    load_and_run_image_with_config_and_rx(
+        image,
+        config,
+        options.max_cycles,
+        options.tohost,
+        options.log_commits,
+        options.verbose,
+        debug,
+        uart_rx,
+    )
     .map_err(|e| format!("Execution failed: {}", e))
 }
 
@@ -430,5 +703,33 @@ mod tests {
         assert_eq!(process_exit_code(&result(3, false, None)), 3);
         assert_eq!(process_exit_code(&result(0xff, false, None)), 0xff);
         assert_eq!(process_exit_code(&result(0x1234_5605, false, None)), 5);
+    }
+
+    #[test]
+    fn default_high_blob_addr_always_aligns_down_to_4k_within_ram() {
+        let ram_base = 0x8000_0000u64;
+        // Unaligned RAM size (0x800001): DTB must still land on a 4 KiB boundary.
+        let unaligned_end = ram_base + 0x0080_0001;
+        let dtb = default_high_blob_addr(ram_base, unaligned_end, 0x234).expect("dtb fits");
+        assert_eq!(dtb & 0xFFF, 0, "dtb addr must be 4 KiB aligned: {dtb:#x}");
+        assert!(dtb >= ram_base && dtb + 0x234 <= unaligned_end);
+
+        // Unaligned explicit DTB address propagates as high_cursor to initrd:
+        // default initrd address must still be 4 KiB aligned and not overlap DTB.
+        let explicit_unaligned_dtb = ram_base + 0x007F_F123;
+        let initrd =
+            default_high_blob_addr(ram_base, explicit_unaligned_dtb, 0x5678).expect("initrd fits");
+        assert_eq!(
+            initrd & 0xFFF,
+            0,
+            "initrd addr must be 4 KiB aligned: {initrd:#x}"
+        );
+        assert!(initrd >= ram_base && initrd + 0x5678 <= explicit_unaligned_dtb);
+
+        // Rejects blobs that would align down below ram_base.
+        assert_eq!(
+            default_high_blob_addr(ram_base, ram_base + 0x100, 0x200),
+            None
+        );
     }
 }

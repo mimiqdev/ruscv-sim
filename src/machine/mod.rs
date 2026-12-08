@@ -139,6 +139,25 @@ impl IsaProfile {
     }
 }
 
+/// A physical-memory blob installed into guest RAM on every Platform build and
+/// reset (e.g. DTB, raw kernel payload, or `initrd`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootBlob {
+    /// Physical address inside the guest-RAM window.
+    pub paddr: u64,
+    /// Bytes to place at `paddr`.
+    pub bytes: Vec<u8>,
+}
+
+/// Initial RISC-V boot handoff registers applied on install and `fresh_reset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootRegs {
+    /// Initial `a0` (`x10`): boot hart ID (typically `0`).
+    pub a0: u64,
+    /// Initial `a1` (`x11`): physical address of the flattened device tree (DTB).
+    pub a1: u64,
+}
+
 /// Static topology is restricted to the existing native bus or flat RAM.
 /// Callbacks are synchronous host connections, not asynchronous transports.
 #[derive(Clone)]
@@ -198,6 +217,12 @@ pub struct MachineConfig {
     pub htif_write: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     /// Native guest/bus address; flat storage offset used only without ELF fromhost.
     pub fromhost_override: Option<u64>,
+    /// Optional guest-RAM backing size override (`>= image.memory_size()`).
+    pub ram_size_override: Option<usize>,
+    /// Physical-memory boot blobs (DTB, raw payload, `initrd`) installed on build/reset.
+    pub boot_blobs: Vec<BootBlob>,
+    /// Optional RISC-V boot handoff registers (`a0`, `a1`) applied on install/reset.
+    pub boot_regs: Option<BootRegs>,
 }
 impl MachineConfig {
     pub fn new(platform: PlatformKind) -> Self {
@@ -215,6 +240,9 @@ impl MachineConfig {
             uart_output: None,
             htif_write: None,
             fromhost_override: None,
+            ram_size_override: None,
+            boot_blobs: Vec::new(),
+            boot_regs: None,
         }
     }
 }
@@ -560,10 +588,14 @@ impl Installed {
         // construction (contract D3, ADR-0003 2026-11-03).
         core.set_isa_profile(config.isa);
         if config.platform == PlatformKind::Native {
-            core.set_physical_storage_alignment(image.base_addr(), image.memory_size());
+            core.set_physical_storage_alignment(image.base_addr(), platform.ram_size());
         }
         core.set_verbose(config.verbose);
         core.reset(image.entry_point(), platform.form.core_translation_base());
+        if let Some(regs) = config.boot_regs {
+            core.state_mut().regs[10] = regs.a0;
+            core.state_mut().regs[11] = regs.a1;
+        }
         Ok(Self {
             core,
             platform,
@@ -591,7 +623,7 @@ impl Installed {
             self.core.enable_native_ram_tlb(
                 write_gen,
                 self.image.base_addr(),
-                self.image.memory_size(),
+                self.platform.ram_size(),
             );
         }
         Ok(())
@@ -673,15 +705,23 @@ impl Installed {
 
         let mut limit = max_steps.min(4096);
         let state = self.core.state();
-        let mtip_enabled = (state.privilege != crate::core::PrivilegeMode::Machine
-            || (state.csr.mstatus() & crate::csr::mstatus::MIE) != 0)
-            && (state.csr.mie() & (1 << 7)) != 0;
-        if mtip_enabled {
+        // ADR-0004 (2026-12-08 OS Boot amendment): cap a fast batch at each
+        // future locally enabled timer compare (`MTIE` -> `mtimecmp`,
+        // `STCE && STIE` -> `stimecmp`) regardless of global enable/privilege.
+        // An already-pending *eligible* timer was rejected by
+        // `can_run_fast_batch()` above, while an already-pending *masked*
+        // timer (`mtime >= compare`) does not block batching.
+        if (state.csr.mie() & (1 << 7)) != 0 {
             if let Some(mtimecmp) = bus.mtimecmp() {
-                if mtime >= mtimecmp {
-                    return Ok(FastBatchOutcome::ZERO);
+                if mtime < mtimecmp {
+                    limit = limit.min(mtimecmp - mtime);
                 }
-                limit = limit.min(mtimecmp - mtime);
+            }
+        }
+        if state.csr.sstc_enabled() && (state.csr.mie() & (1 << 5)) != 0 {
+            let stimecmp = state.csr.stimecmp();
+            if mtime < stimecmp {
+                limit = limit.min(stimecmp - mtime);
             }
         }
         // Keep `mtime + executed` from wrapping past `u64::MAX` inside a batch.
@@ -1137,22 +1177,61 @@ impl Installed {
             .is_ok_and(|mtime| mtime >= deadline)
     }
 
+    /// Returns true if a WFI-waiting hart can now wake (either `mip & mie` is
+    /// already non-zero after sampling current platform lines, or a locally
+    /// enabled future timer compare is armed).
+    fn wfi_wake_pending(&mut self) -> Result<bool, MachineError> {
+        const STIE: u64 = 1 << 5;
+        const MTIE: u64 = 1 << 7;
+        if self.core.haltreq() {
+            return Ok(true);
+        }
+        self.publish_platform_time()?;
+        let csr = &self.core.state().csr;
+        if (csr.mip() & csr.mie()) != 0 {
+            return Ok(true);
+        }
+        let mtime = self.platform.read_mtime()?;
+        if (csr.mie() & MTIE) != 0
+            && matches!(self.platform.read_mtimecmp()?, Some(compare) if compare > mtime)
+        {
+            return Ok(true);
+        }
+        if csr.sstc_enabled() && (csr.mie() & STIE) != 0 && csr.stimecmp() > mtime {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Jump `mtime` to the next wake, or stop. Does not retire an instruction.
-    /// Privileged §3.3.3 wakes on `mip & mie` only. The only future event
-    /// this profile can raise while the hart waits is `mtime` reaching
-    /// `mtimecmp` with MTIE set.
+    /// Privileged §3.3.3 wakes on `mip & mie` only. The future events this
+    /// profile can raise while the hart waits are `mtime` reaching `mtimecmp`
+    /// with `MTIE` set, or `mtime` reaching `stimecmp` with `menvcfg.STCE` and
+    /// `STIE` set.
     fn settle_wait(&mut self) -> WaitSettlement {
+        const STIE: u64 = 1 << 5;
         const MTIE: u64 = 1 << 7;
         let Ok(mtime) = self.platform.read_mtime() else {
             return WaitSettlement::NoProgress;
         };
-        let timer = if self.core.state().csr.mie() & MTIE == 0 {
+        let csr = &self.core.state().csr;
+        let mtimer = if csr.mie() & MTIE == 0 {
             None
         } else {
             match self.platform.read_mtimecmp() {
                 Ok(Some(compare)) if compare > mtime => Some(compare),
                 _ => None,
             }
+        };
+        let stimer = if csr.sstc_enabled() && (csr.mie() & STIE) != 0 {
+            let compare = csr.stimecmp();
+            (compare > mtime).then_some(compare)
+        } else {
+            None
+        };
+        let timer = match (mtimer, stimer) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         };
         let deadline = self.virtual_deadline;
         let (target, settlement) = match (timer, deadline) {
@@ -1326,7 +1405,7 @@ impl Machine {
             ram: installed.platform.ram.clone(),
             gate: self.inner.gate.clone(),
             generation,
-            size: installed.image.memory_size(),
+            size: installed.platform.ram_size(),
             #[cfg(test)]
             before_lock: Arc::new(Mutex::new(None)),
         };

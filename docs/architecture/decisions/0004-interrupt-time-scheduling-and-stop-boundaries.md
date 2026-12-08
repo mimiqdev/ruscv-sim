@@ -1454,6 +1454,15 @@ The Host Interrupts and Bidirectional Devices contract's D1–D4 scope was appro
 
 Host-served CLINT/PLIC targets, device host-time suspension, non-blocking device transport, and asynchronous mid-turn preemption remain deferred.
 
+## 2026-12-08 amendment: trap delegation, counter gating, and Sstc
+
+The OS Boot (OpenSBI & Linux Shell) contract's D1–D4 scope was approved by the owner on 2026-12-08. It supersedes the 2026-10-10 read-only-zero delegation/counter and no-Sstc clauses of this ADR as follows:
+
+1. **Writable `medeleg` and `mideleg` (§6.2):** `medeleg` (`0x302`) is writable over implemented non-M-ecall synchronous exception bits (`0x0000_0000_0000_B3FF`: causes `0..=9`, `12`, `13`, `15`; bit 11 `EcallM` and reserved bits remain read-only zero). `mideleg` (`0x303`) is writable over `SUPERVISOR_INTERRUPTS` (`0x222`: `SSIP`, `STIP`, `SEIP`); machine interrupt bits remain read-only zero. `sie` (`0x104`) reads/writes `mie` bits selected by `mideleg`; `sip` (`0x144`) reads `mip() & mideleg` and writes only `SSIP` (bit 1) when delegated (Privileged Spec §4.1.3).
+2. **Delegated S-mode trap and interrupt delivery (§6.2):** Exceptions and interrupts occurring in U-mode or S-mode whose cause bit is set in `medeleg`/`mideleg` enter Supervisor mode (`sepc`, `scause`, `stval`, `sstatus` `SPIE`/`SIE`/`SPP`, `stvec`). Machine-mode interrupts (`mip & mie & ~mideleg`) are taken when `privilege < M` or `mstatus.MIE == 1` and always outrank Supervisor-mode interrupts (`mip & mie & mideleg`), which are taken when `privilege == U` or `(privilege == S && mstatus.SIE == 1)` and never in M-mode. Priority within M-mode is `MEI > MSI > MTI > SEI > SSI > STI`; within S-mode is `SEI > SSI > STI`.
+3. **Counter gating (`mcounteren` / `scounteren`):** `mcounteren` (`0x306`) and `scounteren` (`0x106`) are writable over implemented Zicntr bits `0x7` (`CY`, `TM`, `IR`). M-mode may always read `cycle`/`time`/`instret`; S-mode requires the matching `mcounteren` bit; U-mode requires both `mcounteren` and `scounteren` bits.
+4. **Sstc (`stimecmp` and `menvcfg.STCE`, §6.1–§6.3, §8):** `menvcfg` (`0x30A`) adds writable `STCE` (bit 63) alongside `FIOM` (bit 0), and `mcountinhibit` (`0x320`) is implemented as read-only zero so Privileged v1.11+/v1.12 firmware (OpenSBI) discovers `menvcfg` and enables `STCE`. `stimecmp` (`0x14D`, Supervisor R/W, reset `u64::MAX`) is accessible in M-mode always and in S-mode iff `menvcfg.STCE == 1 && mcounteren.TM == 1` (otherwise `IllegalInstruction`). While `menvcfg.STCE == 1`, `STIP` (bit 5 of `mip`/`sip`) is read-only and equals `mtime >= stimecmp`; while `STCE == 0`, `mip.STIP` remains the software-writable bit. WFI idle jumps (`settle_wait`) and unobserved native fast batches bound time by the earliest active compare across `mtimecmp` (when `MTIE` is set) and `stimecmp` (when `STCE` and `STIE` are set).
+
 ## 18. Source and test map
 
 The current repository evidence that motivates this contract includes:

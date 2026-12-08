@@ -337,6 +337,37 @@ impl LoadImage {
             fromhost: None,
         }
     }
+
+    /// Construct a [`LoadImage`] from a flat raw binary (e.g. OpenSBI `fw_jump.bin`)
+    /// placed at `base_addr` with execution starting at `entry_point`.
+    pub fn from_raw_binary(
+        base_addr: u64,
+        entry_point: u64,
+        bytes: &[u8],
+    ) -> Result<Self, ElfError> {
+        if bytes.is_empty() {
+            return Err(ElfError::InvalidSegmentMemSize);
+        }
+        let memory_size = bytes.len();
+        base_addr
+            .checked_add(memory_size as u64)
+            .ok_or(ElfError::SegmentOutOfBounds)?;
+        Ok(Self {
+            entry_point,
+            base_addr,
+            memory_size,
+            segments: vec![ImageSegment {
+                guest_address: base_addr,
+                physical_address: base_addr,
+                flags: ElfPhFlags(0x7), // PF_R | PF_W | PF_X
+                file_bytes: std::sync::Arc::from(bytes),
+                zero_fill: 0,
+            }],
+            signature: None,
+            tohost: None,
+            fromhost: None,
+        })
+    }
     /// Parse using the existing ELF profile and memory-size/metadata rules.
     /// `p_vaddr` remains the placement address, as in the compatibility loader.
     pub fn parse(data: &[u8]) -> Result<Self, ElfError> {

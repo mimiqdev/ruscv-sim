@@ -157,24 +157,31 @@ fn test_mtval_read_write() {
 #[test]
 fn test_medeleg_read_write() {
     let mut csr = CsrFile::new(0);
-    // No trap delegation: the register is read-only zero.
+    // Writable over implemented non-EcallM exception bits (0xB3FF); bit 11
+    // (EcallM), bit 14, and bits 63:16 stay read-only zero.
+    csr.write(machine::MEDELEG, u64::MAX).unwrap();
+    assert_eq!(csr.read(machine::MEDELEG).unwrap(), 0x0000_0000_0000_B3FF);
     csr.write(machine::MEDELEG, 0x0000_B1FF).unwrap();
-    assert_eq!(csr.read(machine::MEDELEG).unwrap(), 0);
+    assert_eq!(csr.read(machine::MEDELEG).unwrap(), 0x0000_B1FF);
 }
 
 #[test]
 fn test_mideleg_read_write() {
     let mut csr = CsrFile::new(0);
-    csr.write(machine::MIDELEG, 0x0222).unwrap();
-    assert_eq!(csr.read(machine::MIDELEG).unwrap(), 0);
+    csr.write(machine::MIDELEG, u64::MAX).unwrap();
+    assert_eq!(csr.read(machine::MIDELEG).unwrap(), 0x0222);
+    csr.write(machine::MIDELEG, 0x0022).unwrap();
+    assert_eq!(csr.read(machine::MIDELEG).unwrap(), 0x0022);
 }
 
 #[test]
 fn test_mcounteren_read_write() {
     let mut csr = CsrFile::new(0);
-    // Read-only zero in this profile, including bits 63:32.
+    // Writable over implemented Zicntr bits CY/TM/IR (0x7); higher bits stay 0.
     csr.write(machine::MCOUNTEREN, u64::MAX).unwrap();
-    assert_eq!(csr.read(machine::MCOUNTEREN).unwrap(), 0);
+    assert_eq!(csr.read(machine::MCOUNTEREN).unwrap(), 0x7);
+    csr.write(machine::MCOUNTEREN, 0x2).unwrap();
+    assert_eq!(csr.read(machine::MCOUNTEREN).unwrap(), 0x2);
 }
 
 #[test]
@@ -256,7 +263,9 @@ fn test_satp_read_write() {
 fn test_scounteren_read_write() {
     let mut csr = CsrFile::new(0);
     csr.write(supervisor::SCOUNTEREN, u64::MAX).unwrap();
-    assert_eq!(csr.read(supervisor::SCOUNTEREN).unwrap(), 0);
+    assert_eq!(csr.read(supervisor::SCOUNTEREN).unwrap(), 0x7);
+    csr.write(supervisor::SCOUNTEREN, 0x5).unwrap();
+    assert_eq!(csr.read(supervisor::SCOUNTEREN).unwrap(), 0x5);
 }
 
 #[test]
@@ -373,15 +382,19 @@ fn test_satp_accepts_bare_and_sv39_and_ignores_other_modes() {
 }
 
 #[test]
-fn test_envcfg_only_fiom_is_writable() {
+fn test_envcfg_fiom_and_sstc_stce_are_writable() {
     let mut csr = CsrFile::new(0);
-    for addr in [machine::MENVCFG, supervisor::SENVCFG] {
-        assert_eq!(csr.read(addr).unwrap(), 0);
-        csr.write(addr, u64::MAX).unwrap();
-        assert_eq!(csr.read(addr).unwrap(), 1);
-        csr.write(addr, 0).unwrap();
-        assert_eq!(csr.read(addr).unwrap(), 0);
-    }
+    assert_eq!(csr.read(machine::MENVCFG).unwrap(), 0);
+    csr.write(machine::MENVCFG, u64::MAX).unwrap();
+    assert_eq!(csr.read(machine::MENVCFG).unwrap(), (1u64 << 63) | 1);
+    csr.write(machine::MENVCFG, 0).unwrap();
+    assert_eq!(csr.read(machine::MENVCFG).unwrap(), 0);
+
+    assert_eq!(csr.read(supervisor::SENVCFG).unwrap(), 0);
+    csr.write(supervisor::SENVCFG, u64::MAX).unwrap();
+    assert_eq!(csr.read(supervisor::SENVCFG).unwrap(), 1);
+    csr.write(supervisor::SENVCFG, 0).unwrap();
+    assert_eq!(csr.read(supervisor::SENVCFG).unwrap(), 0);
 }
 
 #[test]

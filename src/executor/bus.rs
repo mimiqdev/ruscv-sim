@@ -43,6 +43,25 @@ pub const SYSTEM_BUS_PLIC_GATEWAY: u64 = 0x4000_0000;
 pub const SYSTEM_BUS_PLIC_NUM_SOURCES: u32 = 32;
 /// PLIC interrupt source ID wired to the in-tree native UART16550 (`QEMU virt` convention).
 pub const SYSTEM_BUS_PLIC_UART_SOURCE: u32 = 10;
+/// SiFive Test Finisher (`sifive,test1`) syscon window base address (`QEMU virt` convention).
+pub const SYSTEM_BUS_SYSCON_BASE: u64 = 0x0010_0000;
+/// Byte length of [`SYSTEM_BUS_SYSCON_BASE`].
+pub const SYSTEM_BUS_SYSCON_SIZE: usize = 0x1000;
+/// SiFive Test Finisher command: failure (`(code << 16) | 0x3333`).
+pub const SYSCON_FINISHER_FAIL: u32 = 0x3333;
+/// SiFive Test Finisher command: clean poweroff (`0x5555`).
+pub const SYSCON_FINISHER_PASS: u32 = 0x5555;
+/// SiFive Test Finisher command: reboot/reset (`0x7777`).
+pub const SYSCON_FINISHER_RESET: u32 = 0x7777;
+
+/// Decoded action emitted by a guest write to the SiFive Test Finisher window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SysconAction {
+    /// Clean poweroff or failure exit with code (`0` for `FINISHER_PASS`).
+    Poweroff(u32),
+    /// System reset (`FINISHER_RESET`).
+    Reset,
+}
 
 /// Lines the platform presents to hart 0 at an instruction boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +115,8 @@ pub struct SystemBus {
     htif_size: usize,
     /// Callback for HTIF write events (exit signal detection)
     htif_write_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    /// Callback for SiFive Test Finisher syscon poweroff/reset writes
+    syscon_callback: Option<Arc<dyn Fn(SysconAction) + Send + Sync>>,
     /// device D4: the UART window's one publication sink, installed once by
     /// [`crate::machine::Platform::build`].  A transmitted byte reaches the
     /// window's `PlatformEvent` queue and the host output callback only
@@ -203,6 +224,7 @@ impl SystemBus {
             htif_base: HTIF_BASE,
             htif_size: HTIF_SIZE,
             htif_write_callback: None,
+            syscon_callback: None,
             uart_sink: None,
             devices,
             htif_committed_writes: 0,
@@ -460,6 +482,14 @@ impl SystemBus {
         self.htif_write_callback = Some(Arc::new(callback));
     }
 
+    /// Installs the single Platform sink for SiFive Test Finisher writes.
+    pub fn set_syscon_callback<F>(&mut self, callback: F)
+    where
+        F: Fn(SysconAction) + Send + Sync + 'static,
+    {
+        self.syscon_callback = Some(Arc::new(callback));
+    }
+
     /// Installs the UART window's one publication sink (device D4).
     ///
     /// Every path that transmits a byte calls it: the native branch's raw
@@ -598,8 +628,13 @@ impl SystemBus {
         self.in_clint(addr, width)
             || self.in_plic(addr, width)
             || self.in_gateway(addr, width)
+            || self.in_syscon(addr, width)
             || self.in_uart(addr, width)
             || self.in_htif(addr, width)
+    }
+
+    fn in_syscon(&self, addr: u64, width: usize) -> bool {
+        contains_range(SYSTEM_BUS_SYSCON_BASE, SYSTEM_BUS_SYSCON_SIZE, addr, width)
     }
 
     fn in_clint(&self, addr: u64, width: usize) -> bool {
@@ -879,6 +914,70 @@ impl SystemBus {
         }
     }
 
+    /// SiFive Test Finisher (`sifive,test1`) at `0x0010_0000` (4-byte word).
+    fn transact_syscon(&mut self, request: &PhysicalRequest<'_>) -> PhysicalBackendResult {
+        let descriptor = request.descriptor();
+        if descriptor.category == PhysicalAccessKind::Fetch {
+            return Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::UnsupportedCategory,
+                "syscon does not support instruction fetches",
+            ));
+        }
+        if descriptor.width != PhysicalWidth::Word {
+            return Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::UnsupportedWidth,
+                "syscon native accesses are 4-byte words",
+            ));
+        }
+        let offset = descriptor.paddr - SYSTEM_BUS_SYSCON_BASE;
+        if !offset.is_multiple_of(4) {
+            return Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::TargetError,
+                "syscon access is not 4-byte aligned",
+            ));
+        }
+        match descriptor.category {
+            PhysicalAccessKind::DataRead => Ok(PhysicalResponse::new(
+                descriptor,
+                PhysicalResponseCompletion::Read(PhysicalResponseBytes::from_slice(&[0; 4])),
+            )),
+            PhysicalAccessKind::DataWrite => {
+                let payload = request.write_payload().ok_or_else(|| {
+                    PhysicalBackendError::protocol(
+                        "validated native syscon write was missing its payload",
+                    )
+                })?;
+                let mut raw = [0u8; 4];
+                raw.copy_from_slice(payload);
+                if offset == 0 {
+                    self.handle_syscon_write(u32::from_le_bytes(raw));
+                }
+                Ok(PhysicalResponse::new(
+                    descriptor,
+                    PhysicalResponseCompletion::WriteAcknowledgement,
+                ))
+            }
+            PhysicalAccessKind::Fetch => {
+                unreachable!("native syscon fetch category was rejected before device access")
+            }
+        }
+    }
+
+    fn handle_syscon_write(&self, value: u32) {
+        let action = match value & 0xFFFF {
+            SYSCON_FINISHER_PASS => Some(SysconAction::Poweroff(0)),
+            SYSCON_FINISHER_FAIL => {
+                let code = value >> 16;
+                Some(SysconAction::Poweroff(if code == 0 { 1 } else { code }))
+            }
+            SYSCON_FINISHER_RESET => Some(SysconAction::Reset),
+            _ => None,
+        };
+        if let (Some(action), Some(callback)) = (action, self.syscon_callback.as_ref()) {
+            callback(action);
+        }
+    }
+
     /// Creates a validated raw native backend view over this exact bus.
     ///
     /// The caller supplies the shared bus handle used by the legacy typed
@@ -977,6 +1076,10 @@ impl SystemBus {
 
         if self.in_gateway(descriptor.paddr, descriptor.width.bytes()) {
             return self.transact_gateway(request);
+        }
+
+        if self.in_syscon(descriptor.paddr, descriptor.width.bytes()) {
+            return self.transact_syscon(request);
         }
 
         // The native UART keeps the historical 0x100-byte SystemBus window,
@@ -1207,6 +1310,13 @@ impl SystemBus {
             ));
         }
 
+        if self.in_syscon(descriptor.paddr, descriptor.width.bytes()) {
+            return Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::UnsupportedCategory,
+                "syscon window accepts plain loads and stores only",
+            ));
+        }
+
         // The UART window is byte-only: every atomic width (4 or 8 bytes) is
         // a target rejection before any register, FIFO, or callback effect.
         if contains_range(
@@ -1331,6 +1441,9 @@ impl MemoryInterface for SystemBus {
         if contains_range(self.ram_base, self.ram_size, addr, 4) {
             return self.ram.read_word(addr - self.ram_base);
         }
+        if self.in_syscon(addr, 4) && (addr - SYSTEM_BUS_SYSCON_BASE).is_multiple_of(4) {
+            return Ok(0);
+        }
         if self.is_uart(addr) {
             return Err(MemoryError::InvalidAddress(addr));
         }
@@ -1413,6 +1526,12 @@ impl MemoryInterface for SystemBus {
         if contains_range(self.ram_base, self.ram_size, addr, 4) {
             return self.ram.write_word(addr - self.ram_base, value);
         }
+        if self.in_syscon(addr, 4) && (addr - SYSTEM_BUS_SYSCON_BASE).is_multiple_of(4) {
+            if addr == SYSTEM_BUS_SYSCON_BASE {
+                self.handle_syscon_write(value);
+            }
+            return Ok(());
+        }
         if self.is_uart(addr) {
             return Err(MemoryError::InvalidAddress(addr));
         }
@@ -1487,5 +1606,28 @@ impl PhysicalBackend for InboundSystemBusBackend {
 impl AtomicBackend for SystemBus {
     fn transact_atomic(&mut self, request: &AtomicRequest<'_>) -> AtomicBackendResult {
         self.native_transact_atomic(request)
+    }
+}
+
+#[cfg(test)]
+mod loopback_typed_tests {
+    use super::*;
+
+    #[test]
+    fn typed_write_byte_loopback_routes_to_rbr_and_suppresses_uart_sink() {
+        let ram = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+        let uart = Arc::new(Mutex::new(Uart16550::new(SYSTEM_BUS_UART_BASE)));
+        let mut bus = SystemBus::new(ram, uart, 0x8000_0000, 0x4000);
+        let published = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = published.clone();
+        bus.set_uart_sink(move |b| sink.lock().unwrap().push(b));
+
+        bus.write_byte(SYSTEM_BUS_UART_BASE + 4, 0x10).unwrap(); // MCR.LOOP
+        bus.write_byte(SYSTEM_BUS_UART_BASE, b'K').unwrap(); // THR under loopback
+        assert_eq!(bus.read_byte(SYSTEM_BUS_UART_BASE).unwrap(), b'K');
+        assert!(
+            published.lock().unwrap().is_empty(),
+            "typed write_byte under MCR.LOOP must not publish to UART sink"
+        );
     }
 }

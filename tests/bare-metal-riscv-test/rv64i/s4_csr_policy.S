@@ -125,18 +125,18 @@ _start:
     andi    t3, t2, 3
     bnez    t3, fail
 
-    # ---- mcounteren / scounteren are 32-bit ----
+    # ---- mcounteren / scounteren keep Zicntr bits 0x7 (CY/TM/IR) ----
     li      t0, -1
     csrw    mcounteren, t0
     csrr    t2, mcounteren
-    srli    t3, t2, 32
-    bnez    t3, fail
+    li      t3, 0x7
+    bne     t2, t3, fail
     csrw    scounteren, t0
     csrr    t2, scounteren
-    srli    t3, t2, 32
-    bnez    t3, fail
-    # In this profile both are read-only 0 even in the low 32 bits.
-    bnez    t2, fail
+    li      t3, 0x7
+    bne     t2, t3, fail
+    csrw    mcounteren, x0
+    csrw    scounteren, x0
 
     # ---- satp: unsupported MODE ignored in full; ASID reads 0 ----
     li      t0, 9 << 60                 # Sv48
@@ -164,16 +164,20 @@ _start:
     bne     t2, t4, fail           # PPN kept
     csrw    satp, x0                    # back to Bare 0
 
-    # ---- menvcfg / senvcfg: FIOM only ----
+    # ---- menvcfg keeps FIOM (bit 0) and STCE (bit 63); senvcfg keeps FIOM ----
     li      t0, -1
     csrw    0x30A, t0
     csrr    t2, 0x30A
     li      t3, 1
+    slli    t3, t3, 63
+    ori     t3, t3, 1
     bne     t2, t3, fail
+    csrw    0x30A, x0
     csrw    0x10A, t0
     csrr    t2, 0x10A
     li      t3, 1
     bne     t2, t3, fail
+    csrw    0x10A, x0
 
     # ---- mie keeps 0xAAA; mip keeps 0x222 with no machine line ----
     li      t0, -1

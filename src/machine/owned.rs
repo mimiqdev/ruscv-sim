@@ -1262,9 +1262,20 @@ impl OwnedMachine {
         self.domain().platform.selected_tohost
     }
 
+    /// Returns how many additional RX bytes the UART window can accept without
+    /// overflowing its receive buffer.
+    pub(crate) fn uart_rx_available(&self) -> Result<usize, MachineError> {
+        self.domain().platform.uart_rx_available()
+    }
+
+    /// Returns whether a WFI-waiting hart currently has an enabled pending
+    /// interrupt or armed future timer compare (e.g., modified by debugger SBA).
+    pub(crate) fn wfi_wake_pending(&mut self) -> Result<bool, MachineError> {
+        self.domain_mut().wfi_wake_pending()
+    }
+
     /// Injects one byte into the UART window's receive direction under
     /// boundary-exclusive host admission.
-    #[cfg(any(test, feature = "capi"))]
     pub(crate) fn receive_uart(&self, byte: u8) -> Result<(), MachineError> {
         let generation = self.control.status()?.generation;
         let _lease = Lease::host_boundary(&self.control.inner.gate, generation)?
@@ -1548,5 +1559,106 @@ mod fast_batch_receipt_tests {
         assert_eq!(code3, Some(77));
         assert!(err3.is_none());
         drop(batch3);
+    }
+
+    #[test]
+    fn fast_batch_caps_at_future_locally_enabled_timers_even_when_globally_masked() {
+        // ADR-0004 (2026-12-08): cap a fast batch at each future locally enabled
+        // timer compare (`MTIE` -> `mtimecmp`, `STCE && STIE` -> `stimecmp`)
+        // regardless of global `MIE`/`SIE` enable, while allowing batching past
+        // an already-pending masked interrupt.
+        const BASE: u64 = 0x8000_0000;
+        const TOHOST: u64 = 0x8000_2000;
+        const CSR_MIDELEG: u16 = 0x303;
+        const CSR_MIE: u16 = 0x304;
+        const CSR_MENVCFG: u16 = 0x30A;
+        const CSR_STIMECMP: u16 = 0x14D;
+        // Simple infinite integer loop: `addi x1, x1, 1; jal x0, -4`
+        let insns: [u32; 2] = [0x0010_8093, 0xffdf_f06f];
+        let raw: Vec<u8> = insns.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let image = Arc::new(LoadImage::from_raw_binary(BASE, BASE, &raw).expect("valid raw"));
+        let mut config = MachineConfig::new(PlatformKind::Native);
+        config.ram_size_override = Some(0x10000);
+        config.tohost_override = Some(TOHOST);
+        let mut machine = OwnedMachine::new(config, image).expect("owned machine");
+
+        // 1. M-mode, MIE=0 (globally masked), MTIE=1, mtime=0, mtimecmp=5 -> capped at 5
+        {
+            let dom = machine.domain_mut();
+            dom.core.state_mut().privilege = crate::core::PrivilegeMode::Machine;
+            dom.core.state_mut().csr.set_mstatus(0);
+            dom.core
+                .state_mut()
+                .csr
+                .write_as_machine(CSR_MIE, 1 << 7)
+                .unwrap();
+            let bytes = 5u64.to_le_bytes();
+            let req = crate::physical::PhysicalRequest::write(
+                crate::executor::SYSTEM_BUS_CLINT_BASE + 0x4000,
+                crate::physical::PhysicalWidth::Doubleword,
+                &bytes,
+            )
+            .unwrap();
+            dom.platform.fetch.lock().unwrap().access(req).unwrap();
+        }
+        let b1 = machine.run_fast_batch(64, TOHOST).expect("mtie cap batch");
+        assert_eq!(b1.outcome.executed, 5, "future MTIE compare must cap batch");
+        drop(b1);
+
+        // 2. Now mtime == 5 >= mtimecmp (MTIP pending, still globally masked MIE=0):
+        //    fast batch must be allowed to continue past already-pending masked timer!
+        let b2 = machine
+            .run_fast_batch(10, TOHOST)
+            .expect("already-pending masked MTIP batch");
+        assert_eq!(
+            b2.outcome.executed, 10,
+            "already-pending masked MTIP must not stall fast batch"
+        );
+        drop(b2);
+
+        // 3. S-mode, SIE=0 (globally masked), mideleg.STIP=1, STIE=1, STCE=1,
+        //    mtime=15, stimecmp=22 -> capped at 7!
+        {
+            let dom = machine.domain_mut();
+            dom.core.state_mut().privilege = crate::core::PrivilegeMode::Supervisor;
+            dom.core.state_mut().csr.set_mstatus(0); // SIE=0
+            dom.core
+                .state_mut()
+                .csr
+                .write_as_machine(CSR_MIDELEG, 1 << 5)
+                .unwrap();
+            dom.core
+                .state_mut()
+                .csr
+                .write_as_machine(CSR_MIE, 1 << 5)
+                .unwrap(); // STIE=1, MTIE=0
+            dom.core
+                .state_mut()
+                .csr
+                .write_as_machine(CSR_MENVCFG, 1u64 << 63)
+                .unwrap();
+            dom.core
+                .state_mut()
+                .csr
+                .write_as_machine(CSR_STIMECMP, 22)
+                .unwrap();
+        }
+        let b3 = machine.run_fast_batch(64, TOHOST).expect("stie cap batch");
+        assert_eq!(
+            b3.outcome.executed, 7,
+            "future delegated Sstc compare must cap batch even with SIE=0"
+        );
+        drop(b3);
+
+        // 4. Now mtime == 22 >= stimecmp (STIP pending, still masked SIE=0):
+        //    fast batch must be allowed to continue!
+        let b4 = machine
+            .run_fast_batch(10, TOHOST)
+            .expect("already-pending masked STIP batch");
+        assert_eq!(
+            b4.outcome.executed, 10,
+            "already-pending masked STIP must not stall fast batch"
+        );
+        drop(b4);
     }
 }

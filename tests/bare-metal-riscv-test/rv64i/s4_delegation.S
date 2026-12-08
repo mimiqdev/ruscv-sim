@@ -17,14 +17,20 @@ _start:
     la      s1, tohost
     li      s5, -1
 
-    # medeleg and mideleg ignore writes and read 0.
+    # medeleg keeps 0xB3FF (all implemented exceptions except EcallM bit 11
+    # and reserved bits); mideleg keeps 0x222 (SSIP|STIP|SEIP).
     li      t0, -1
     csrw    medeleg, t0
     csrr    t1, medeleg
-    bnez    t1, fail
+    li      t2, 0xB3FF
+    bne     t1, t2, fail
     csrw    mideleg, t0
     csrr    t1, mideleg
-    bnez    t1, fail
+    li      t2, 0x222
+    bne     t1, t2, fail
+    # Clear medeleg/mideleg so the non-delegated load page fault below enters M.
+    csrw    medeleg, x0
+    csrw    mideleg, x0
 
     # Build a minimal Sv39 table: root[0] is a pointer-only entry, so a
     # load at VA 0x1000 walks to a missing leaf and page-faults.

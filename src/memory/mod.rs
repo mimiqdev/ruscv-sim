@@ -160,9 +160,29 @@ impl CommittedWriteBookkeeping {
         }
         // Drop every interval fully covered by the new span, then insert the
         // fresh record.  The splits above guarantee no interval crosses the
-        // boundaries, so the retain cannot strand a partial overlap.
-        self.versions
-            .retain(|&start, &mut (existing_end, _)| !(start >= offset && existing_end <= end));
+        // boundaries, so every covered interval starts in `offset..end`.
+        // The bounded range scan costs `O(log N + k)` and removing `k` covered
+        // keys costs `O(k log N)` (`O(log N)` for disjoint/point writes),
+        // avoiding `O(N)` full-map scans on large OS workloads.
+        let mut stack_keys = [0u64; 8];
+        let mut stack_len = 0usize;
+        let mut overflow_keys: Vec<u64> = Vec::new();
+        for (&start, &(existing_end, _)) in self.versions.range(offset..end) {
+            if existing_end <= end {
+                if stack_len < stack_keys.len() {
+                    stack_keys[stack_len] = start;
+                    stack_len += 1;
+                } else {
+                    overflow_keys.push(start);
+                }
+            }
+        }
+        for &key in &stack_keys[..stack_len] {
+            self.versions.remove(&key);
+        }
+        for key in overflow_keys {
+            self.versions.remove(&key);
+        }
         self.versions.insert(offset, (end, version));
     }
 
@@ -263,17 +283,28 @@ pub(crate) fn contains_range(base: u64, size: usize, addr: u64, width: usize) ->
 }
 
 impl SimpleMemory {
-    /// Creates a new simple memory block.
-    pub fn new(size: usize) -> Self {
-        Self {
+    /// Creates a new simple memory block, returning an error instead of
+    /// panicking if the requested capacity cannot be allocated.
+    pub fn try_new(size: usize) -> Result<Self, MemoryError> {
+        let mut data = Vec::new();
+        data.try_reserve_exact(size).map_err(|err| {
+            MemoryError::Backend(format!("cannot allocate {size} bytes of guest RAM: {err}"))
+        })?;
+        data.resize(size, 0);
+        Ok(Self {
             storage: RwLock::new(MemoryStorage {
-                data: vec![0; size],
+                data,
                 bookkeeping: CommittedWriteBookkeeping::default(),
             }),
             size,
             reservations_tracked: AtomicBool::new(false),
             write_generation: Arc::new(AtomicU64::new(0)),
-        }
+        })
+    }
+
+    /// Creates a new simple memory block.
+    pub fn new(size: usize) -> Self {
+        Self::try_new(size).expect("SimpleMemory allocation failed")
     }
 
     /// Initializes memory from existing data.
@@ -738,5 +769,56 @@ mod tests {
         assert_eq!(mem.read_byte(0).unwrap(), 0x01);
         assert_eq!(mem.read_byte(7).unwrap(), 0x08);
         assert_eq!(mem.read_word(0).unwrap(), 0x04030201); // little-endian
+    }
+
+    #[test]
+    fn try_new_rejects_unallocatable_size_without_panicking() {
+        assert!(SimpleMemory::try_new((isize::MAX as usize) + 1).is_err());
+    }
+
+    #[test]
+    fn committed_write_bookkeeping_handles_splits_overlaps_and_coalescing() {
+        let mut bk = CommittedWriteBookkeeping::default();
+        // Initial wide span [0, 64) -> v1
+        bk.commit(0, 64);
+        assert_eq!(bk.versions.len(), 1);
+        for off in 0..64 {
+            assert_eq!(bk.byte_version(off), 1);
+        }
+        // Interior split [16, 32) -> v2 produces 3 disjoint intervals: [0,16), [16,32), [32,64)
+        bk.commit(16, 16);
+        assert_eq!(bk.versions.len(), 3);
+        for off in 0..16 {
+            assert_eq!(bk.byte_version(off), 1);
+        }
+        for off in 16..32 {
+            assert_eq!(bk.byte_version(off), 2);
+        }
+        for off in 32..64 {
+            assert_eq!(bk.byte_version(off), 1);
+        }
+        // Boundary-crossing write [8, 48) -> v3 splits [0,16) and [32,64) and drops [16,32)
+        bk.commit(8, 40);
+        assert_eq!(bk.versions.len(), 3);
+        for off in 0..8 {
+            assert_eq!(bk.byte_version(off), 1);
+        }
+        for off in 8..48 {
+            assert_eq!(bk.byte_version(off), 3);
+        }
+        for off in 48..64 {
+            assert_eq!(bk.byte_version(off), 1);
+        }
+        // Full-cover write spanning >8 existing intervals exercises overflow_keys removal
+        for i in 0..16u64 {
+            bk.commit(100 + i * 4, 4);
+        }
+        assert_eq!(bk.versions.len(), 3 + 16);
+        bk.commit(100, 64);
+        assert_eq!(bk.versions.len(), 3 + 1);
+        let snap = bk.snapshot(100, 8);
+        assert!(!bk.span_overwritten(100, 8, &snap).unwrap());
+        bk.commit(104, 1);
+        assert!(bk.span_overwritten(100, 8, &snap).unwrap());
     }
 }

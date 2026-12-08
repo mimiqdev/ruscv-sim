@@ -42,6 +42,8 @@ pub mod machine {
 
     // Machine Configuration
     pub const MENVCFG: u16 = 0x30A;
+    // Machine Counter-Inhibit (Privileged v1.11+; read-only zero in this profile)
+    pub const MCOUNTINHIBIT: u16 = 0x320;
 
     // Machine Counters
     pub const MCYCLE: u16 = 0xB00;
@@ -79,13 +81,28 @@ pub mod supervisor {
 
     // Supervisor Protection and Translation
     pub const SATP: u16 = 0x180;
+
+    // Supervisor Timer Compare (Sstc extension)
+    pub const STIMECMP: u16 = 0x14D;
+}
+
+/// `menvcfg` / `senvcfg` field masks.
+pub mod envcfg {
+    /// Fence of I/O implies Memory (bit 0).
+    pub const FIOM: u64 = 1 << 0;
+    /// Supervisor Timer Compare Enable (Sstc, `menvcfg` bit 63).
+    pub const STCE: u64 = 1 << 63;
+    /// Writable bits in `menvcfg`.
+    pub const MENVCFG_WRITABLE: u64 = FIOM | STCE;
+    /// Writable bits in `senvcfg`.
+    pub const SENVCFG_WRITABLE: u64 = FIOM;
 }
 
 /// Unprivileged counter addresses.  `cycle` and `instret` are read-only
 /// shadows of `mcycle` and `minstret`.  `time` is a read-only shadow of
 /// platform `mtime` (privileged specification 20250508 §3.2.1).  The three
-/// together are Zicntr.  `mcounteren` stays 0, so S-mode and U-mode still
-/// trap on all three.
+/// together are Zicntr, gated in S-mode by `mcounteren` and in U-mode by
+/// `mcounteren & scounteren`.
 ///
 /// `fflags`, `frm` and `fcsr` are the floating-point CSRs (unprivileged
 /// specification 20250508, "F" chapter).  They alias one architectural
@@ -187,6 +204,21 @@ pub const MISA_F_BIT: u64 = 1 << 5;
 /// Supervisor bits of `mip` and `mie`: SSIP/SSIE, STIP/STIE, SEIP/SEIE.
 pub const SUPERVISOR_INTERRUPTS: u64 = 0x222;
 
+/// Implemented writable bits of `medeleg` (causes `0..=9`, `12`, `13`, `15`).
+/// Bit 11 (`EcallM`) and reserved bits remain read-only zero (Privileged §3.1.8).
+pub const MEDELEG_MASK: u64 = 0x0000_0000_0000_B3FF;
+
+/// Implemented writable Zicntr bits of `mcounteren` and `scounteren`
+/// (`CY` bit 0, `TM` bit 1, `IR` bit 2).
+pub const COUNTEREN_MASK: u64 = 0b111;
+
+/// `mip`/`sip` bit for Supervisor Software Interrupt Pending (`SSIP`).
+const SSIP_BIT: u64 = 1 << 1;
+/// `mip`/`sip` bit for Supervisor Timer Interrupt Pending (`STIP`).
+const STIP_BIT: u64 = 1 << 5;
+/// `mip`/`sip` bit for Supervisor External Interrupt Pending (`SEIP`).
+const SEIP_BIT: u64 = 1 << 9;
+
 /// Platform lines in `mip` and their enables in `mie`: MSIP/MSIE, MTIP/MTIE, MEIP/MEIE.
 /// SEIP stays in [`SUPERVISOR_INTERRUPTS`]. Its software bit is writable, and the
 /// supervisor PLIC line is ORed at read time (privileged §3.1.9).
@@ -244,7 +276,7 @@ impl CsrAccess {
     }
 }
 
-/// Inline storage for the 24 backed CSRs in this profile (zero heap allocation).
+/// Inline storage for the 25 backed CSRs in this profile (zero heap allocation).
 #[derive(Debug, Clone, Copy)]
 struct CsrStorage {
     mhartid: u64,
@@ -271,6 +303,7 @@ struct CsrStorage {
     scause: u64,
     stval: u64,
     satp: u64,
+    stimecmp: u64,
 }
 
 impl CsrStorage {
@@ -301,6 +334,7 @@ impl CsrStorage {
             supervisor::SCAUSE => self.scause,
             supervisor::STVAL => self.stval,
             supervisor::SATP => self.satp,
+            supervisor::STIMECMP => self.stimecmp,
             _ => return None,
         })
     }
@@ -332,6 +366,7 @@ impl CsrStorage {
             supervisor::SCAUSE => self.scause = value,
             supervisor::STVAL => self.stval = value,
             supervisor::SATP => self.satp = value,
+            supervisor::STIMECMP => self.stimecmp = value,
             _ => {}
         }
     }
@@ -400,6 +435,7 @@ impl CsrFile {
             scause: 0,
             stval: 0,
             satp: 0,
+            stimecmp: u64::MAX,
         };
 
         Self {
@@ -494,6 +530,7 @@ impl CsrFile {
                 | 0xB03..=0xB1F
                 // mhpmevent3..mhpmevent31
                 | 0x323..=0x33F
+                | machine::MCOUNTINHIBIT
                 | machine::MVENDORID
                 | machine::MARCHID
                 | machine::MIMPID
@@ -537,25 +574,33 @@ impl CsrFile {
             }
             // No extension can be disabled, and none can be enabled.
             machine::MISA => (addr, old),
-            // No trap delegation (M1), and both counter-enable registers are
-            // read-only zero in this profile.
-            machine::MEDELEG | machine::MIDELEG | machine::MCOUNTEREN | supervisor::SCOUNTEREN => {
-                (addr, old)
-            }
+            // Writable trap delegation (ADR-0004 2026-12-08 OS Boot amendment).
+            machine::MEDELEG => (addr, value & MEDELEG_MASK),
+            machine::MIDELEG => (addr, value & SUPERVISOR_INTERRUPTS),
+            // Writable Zicntr counter-enable bits (CY, TM, IR).
+            machine::MCOUNTEREN | supervisor::SCOUNTEREN => (addr, value & COUNTEREN_MASK),
             machine::MIE => (addr, value & (SUPERVISOR_INTERRUPTS | MACHINE_LINE_BITS)),
-            machine::MIP => (
-                addr,
-                (value & SUPERVISOR_INTERRUPTS) | (old & MACHINE_LINE_BITS),
-            ),
-            supervisor::SIE | supervisor::SIP => {
-                let target = if addr == supervisor::SIE {
-                    machine::MIE
+            machine::MIP => {
+                // While Sstc is active (`menvcfg.STCE == 1`), `mip.STIP` is
+                // read-only and driven solely by `time >= stimecmp` (Sstc §2.1).
+                let writable = if self.sstc_enabled() {
+                    SUPERVISOR_INTERRUPTS & !STIP_BIT
                 } else {
-                    machine::MIP
+                    SUPERVISOR_INTERRUPTS
                 };
+                (addr, (value & writable) | (old & !writable))
+            }
+            supervisor::SIE => {
                 let delegated = self.stored(machine::MIDELEG) & SUPERVISOR_INTERRUPTS;
-                let current = self.stored(target);
-                (target, (current & !delegated) | (value & delegated))
+                let current = self.stored(machine::MIE);
+                (machine::MIE, (current & !delegated) | (value & delegated))
+            }
+            supervisor::SIP => {
+                // Privileged Spec §4.1.3: only `SSIP` (bit 1) is writable via
+                // `sip`, and only when delegated in `mideleg`.
+                let writable = self.stored(machine::MIDELEG) & SSIP_BIT;
+                let current = self.stored(machine::MIP);
+                (machine::MIP, (current & !writable) | (value & writable))
             }
             // xepc clears bit 0 always, and bit 1 only under IALIGN=32
             // (contract D5).
@@ -574,8 +619,8 @@ impl CsrFile {
                 // An unsupported MODE leaves the whole register unchanged.
                 _ => (addr, old),
             },
-            // Only FIOM (bit 0) is implemented in either register.
-            machine::MENVCFG | supervisor::SENVCFG => (addr, value & 1),
+            machine::MENVCFG => (addr, value & envcfg::MENVCFG_WRITABLE),
+            supervisor::SENVCFG => (addr, value & envcfg::SENVCFG_WRITABLE),
             _ => (addr, value),
         }
     }
@@ -631,16 +676,30 @@ impl CsrFile {
         if (self.privilege as u8) < (required as u8) {
             return Err(CsrError::PrivilegeViolation(addr));
         }
-        // mcounteren is read-only zero, so CY, TM, and IR stay clear.  A
-        // read of `cycle`, `time`, or `instret` from S or U is illegal.
-        // Machine mode is not gated by mcounteren.
-        if self.privilege != PrivilegeMode::Machine
-            && matches!(
-                addr,
-                unprivileged::CYCLE | unprivileged::TIME | unprivileged::INSTRET
-            )
-        {
-            return Err(CsrError::PrivilegeViolation(addr));
+        // Zicntr counter gating (Privileged §3.1.11, §4.1.7):
+        // M-mode is always permitted; S-mode requires the matching bit in
+        // `mcounteren`; U-mode requires it in both `mcounteren` and `scounteren`.
+        if matches!(
+            addr,
+            unprivileged::CYCLE | unprivileged::TIME | unprivileged::INSTRET
+        ) {
+            let bit = 1u64 << (addr - unprivileged::CYCLE);
+            let allowed = match self.privilege {
+                PrivilegeMode::Machine => true,
+                PrivilegeMode::Supervisor => (self.csrs.mcounteren & bit) != 0,
+                PrivilegeMode::User => (self.csrs.mcounteren & self.csrs.scounteren & bit) != 0,
+            };
+            if !allowed {
+                return Err(CsrError::PrivilegeViolation(addr));
+            }
+        }
+        // Sstc §2.1: S-mode access to `stimecmp` requires both
+        // `menvcfg.STCE == 1` and `mcounteren.TM == 1`. M-mode is always allowed.
+        if addr == supervisor::STIMECMP && self.privilege == PrivilegeMode::Supervisor {
+            const TM_BIT: u64 = 1 << 1;
+            if !self.sstc_enabled() || (self.csrs.mcounteren & TM_BIT) == 0 {
+                return Err(CsrError::PrivilegeViolation(addr));
+            }
         }
         // TVM = 1 makes an S-mode access to satp illegal.
         if addr == supervisor::SATP
@@ -666,7 +725,35 @@ impl CsrFile {
     /// Interrupt sampling runs in S and U, which cannot read `mip`.
     #[inline]
     pub(crate) fn mip(&self) -> u64 {
-        self.csrs.mip | (u64::from(self.seip_external) << 9)
+        let mut value = self.csrs.mip | (u64::from(self.seip_external) * SEIP_BIT);
+        if self.sstc_enabled() {
+            value = (value & !STIP_BIT) | (u64::from(self.time >= self.csrs.stimecmp) * STIP_BIT);
+        }
+        value
+    }
+
+    /// True when Sstc is enabled (`menvcfg.STCE == 1`).
+    #[inline]
+    pub(crate) fn sstc_enabled(&self) -> bool {
+        (self.csrs.menvcfg & envcfg::STCE) != 0
+    }
+
+    /// The `stimecmp` register value (Sstc).
+    #[inline]
+    pub(crate) fn stimecmp(&self) -> u64 {
+        self.csrs.stimecmp
+    }
+
+    /// The `medeleg` register value.
+    #[inline]
+    pub(crate) fn medeleg(&self) -> u64 {
+        self.csrs.medeleg
+    }
+
+    /// The `mideleg` register value.
+    #[inline]
+    pub(crate) fn mideleg(&self) -> u64 {
+        self.csrs.mideleg
     }
 
     /// Value a CSRRS or CSRRC merges. `mip` merges the stored software bit,

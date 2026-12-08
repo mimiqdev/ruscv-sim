@@ -158,22 +158,22 @@ fn test_escalate_from_supervisor_to_machine() {
 fn test_medeleg_delegation_register() {
     let mut csr = CsrFile::new(0);
 
-    // No trap delegation in this profile: medeleg is read-only zero, and
-    // writing ones then reading back is how software discovers that.
     csr.write(machine::MEDELEG, 0x0000_B1FF).unwrap();
-    assert_eq!(csr.read(machine::MEDELEG).unwrap(), 0);
+    assert_eq!(csr.read(machine::MEDELEG).unwrap(), 0x0000_B1FF);
 
-    let old = csr.read_set(machine::MEDELEG, 0x00FF).unwrap();
-    assert_eq!(old, 0);
-    assert_eq!(csr.read(machine::MEDELEG).unwrap(), 0);
+    let old = csr.read_set(machine::MEDELEG, 0x0000_FFFF).unwrap();
+    assert_eq!(old, 0x0000_B1FF);
+    // Bit 11 (EcallM) and bit 14 stay read-only zero.
+    assert_eq!(csr.read(machine::MEDELEG).unwrap(), 0x0000_B3FF);
 }
 
 #[test]
 fn test_mideleg_delegation_register() {
     let mut csr = CsrFile::new(0);
 
-    csr.write(machine::MIDELEG, 0x0222).unwrap();
-    assert_eq!(csr.read(machine::MIDELEG).unwrap(), 0);
+    csr.write(machine::MIDELEG, 0x0AAA).unwrap();
+    // Only supervisor interrupts (SSIP, STIP, SEIP = 0x222) are delegatable.
+    assert_eq!(csr.read(machine::MIDELEG).unwrap(), 0x0222);
 }
 
 // Counter enable tests
@@ -182,17 +182,16 @@ fn test_mideleg_delegation_register() {
 fn test_mcounteren() {
     let mut csr = CsrFile::new(0);
 
-    // Read-only zero in this profile.
-    csr.write(machine::MCOUNTEREN, 0x7).unwrap();
-    assert_eq!(csr.read(machine::MCOUNTEREN).unwrap(), 0);
+    csr.write(machine::MCOUNTEREN, 0xFFFF).unwrap();
+    assert_eq!(csr.read(machine::MCOUNTEREN).unwrap(), 0x7);
 }
 
 #[test]
 fn test_scounteren() {
     let mut csr = CsrFile::new(0);
 
-    csr.write(supervisor::SCOUNTEREN, 0x7).unwrap();
-    assert_eq!(csr.read(supervisor::SCOUNTEREN).unwrap(), 0);
+    csr.write(supervisor::SCOUNTEREN, 0xFFFF).unwrap();
+    assert_eq!(csr.read(supervisor::SCOUNTEREN).unwrap(), 0x7);
 }
 
 // Trap vector tests
