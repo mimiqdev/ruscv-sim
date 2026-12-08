@@ -14,7 +14,7 @@ installation between the CLI and the flat-library entry points. A2's G-02-only
 successor selection and its own scope correction remain historical and are not
 reopened here.
 
-The [A4 capability assessment](../verification/a4-capability-assessment.md)
+The A4 capability assessment
 records integrated evidence for the two public entry loops, not
 `RiscvCore::run`. T3 exact-head independent review and final merge CI succeeded,
 including the separate 46/46 guest run. Formal A4 acceptance and the sole
@@ -30,7 +30,7 @@ re-evaluation and approval; remaining gaps are not automatically scheduled.
 
 A5 subsequently closed in PR #37. A6's synchronous trap integration and PR #46
 preparation evidence were formally accepted on 2026-09-18; see the
-[A6 assessment](../verification/a6-capability-assessment.md).
+A6 assessment.
 [A7](../dev-plan.md) is now the sole active contract: fetch and ordinary
 integer/FP load/store migration, preserving legacy atomics on shared storage
 and locking as explicit debt rather than disabling them. The complete contract

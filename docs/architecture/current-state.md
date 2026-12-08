@@ -2,7 +2,7 @@
 
 **Status:** Historical source-inspected A7 inventory; not a current A8/A9 atomic route description.
 
-**Authority:** Informational historical snapshot. Its present-tense legacy AMO/LR/SC and A8-not-started statements describe the A7 inspection date below; for the subsequently implemented native single-Hart atomic route and its precise limits use the [A8 closeout assessment](../verification/a8-closeout-assessment.md), current source/tests, and the [A9 bounded acceptance](../verification/a9-closeout-assessment.md). The [approved A10 plan](../archive/milestones/a10-independent-public-path-performance-test-infrastructure.md) was activated by PR #71 on 2026-10-08. The [Stage 4 contract](../archive/milestones/stage4-virtual-memory-and-protection.md) was archived on the Stage 4 to Stage 5 rotation merge. The [Stage 5 contract](../archive/milestones/stage5-platform-interrupts-wfi-and-counters.md) is archived. The [Stage 6 contract](../archive/milestones/stage6-riscv-debug-mode.md) becomes historical on the successor rotation merge. Consult [docs/dev-plan.md](../dev-plan.md) for the sole Current target; this A7 snapshot does not describe that implementation.
+**Authority:** Informational historical snapshot. Its present-tense legacy AMO/LR/SC and A8-not-started statements describe the A7 inspection date below; for the subsequently implemented native single-Hart atomic route and its precise limits use the A8 closeout assessment, current source/tests, and the A9 bounded acceptance. The [approved A10 plan](../archive/milestones/a10-independent-public-path-performance-test-infrastructure.md) was activated by PR #71 on 2026-10-08. The [Stage 4 contract](../archive/milestones/stage4-virtual-memory-and-protection.md) was archived on the Stage 4 to Stage 5 rotation merge. The [Stage 5 contract](../archive/milestones/stage5-platform-interrupts-wfi-and-counters.md) is archived. The [Stage 6 contract](../archive/milestones/stage6-riscv-debug-mode.md) becomes historical on the successor rotation merge. Consult [docs/dev-plan.md](../dev-plan.md) for the sole Current target; this A7 snapshot does not describe that implementation.
 
 The inventory rows for the native CLINT, the source-1 PLIC, the pre-fetch interrupt sample, and WFI describe the Stage 5 public path. Flat has no CLINT or PLIC window. A guest that waits on `mtimecmp` does that wait on the native CLI and the native library. The rest of this file remains the A7 snapshot.
 
@@ -13,12 +13,12 @@ verified at source `845c63325db5ac87ab2ff0ed260453dc3b396ae9` (tree equal to
 implementation merge `f12b1f80907e92b1c82b33ac669b961cc17f59c9`). The bounded
 A7 acceptance and cumulative source-review outcome are recorded in the
 [A7 closeout record](../archive/milestones/a7-closeout-record.md); the
-[A7 T5 verification record](../verification/a7-capability-assessment.md)
+A7 T5 verification record
 retains the exact-head Rust, project-ELF, and historical ACT4 evidence.
 
 **Scope:** The public ELF execution path, adjacent library APIs, and the integration status of existing ISS/VP components
 
-This document preserves the repository's A7-era wiring inventory. It is deliberately separate from the [target architecture](./README.md): target diagrams define intended ownership, while this snapshot records the former A7 wiring and boundary debt. It is not updated by the A8 implementation; source code, verified tests, and the [A8 assessment](../verification/a8-closeout-assessment.md) are authoritative for current integration claims.
+This document preserves the repository's A7-era wiring inventory. It is deliberately separate from the [target architecture](./README.md): target diagrams define intended ownership, while this snapshot records the former A7 wiring and boundary debt. It is not updated by the A8 implementation; source code, verified tests, and the A8 assessment are authoritative for current integration claims.
 
 ## 1. How to read the status labels
 
@@ -30,7 +30,7 @@ cleanly generated and passed all **51 frozen nontrapping RV64I self-check ELFs**
 through the release public CLI. Standard push CI `34749931575` at the same head
 separately compiled and passed **46/46 project-authored guests**.
 The current suite also runs the Stage 5 guests `s5_counters`, `s5_software`, `s5_timer`, `s5_external`, `s5_wfi_event`, `s5_wfi_masked`, and `s5_wfi_none`.
-The [assessment](../verification/a5-capability-assessment.md) records approved
+The assessment records approved
 MXLEN test-adapter/natural-alignment decisions, all 1,970 source dispositions,
 exact reviews, hashes and negative controls.
 
@@ -55,7 +55,7 @@ synchronous fetch/decode/execute faults enter Machine-mode traps without retirem
 slots separately from completed turns while continuing into guest handlers. Task 4
 adds five self-checking trap guests, fresh isolated ELF build/run scripts, public
 CLI/library integration coverage, and induced-fault transaction assertions. The
-full nine-criterion evidence matrix is [`docs/verification/a6-capability-assessment.md`](../verification/a6-capability-assessment.md),
+full nine-criterion evidence matrix is `docs/verification/a6-capability-assessment.md`,
 and the formal closeout record is [`docs/archive/milestones/a6-closeout-record.md`](../archive/milestones/a6-closeout-record.md).
 PR #46 merged the preparation as `024d15d546dc3b711f593cd44bb107612fd8b600`;
 its final PR-head and exact-merge CI are recorded separately from the Task 4 runs.
@@ -182,7 +182,7 @@ flowchart LR
 
 This is not yet the target `Frontend → Runner → Machine → Hart/Platform → ports` dependency structure. The main boundary problem is not missing instruction code; it is that product orchestration and a minimal platform are fused while several richer components live beside, rather than behind, the active execution path.
 
-The [A4 assessment](../verification/a4-capability-assessment.md) records the
+The A4 assessment records the
 bounded shared run-control and installation owners for **two public entry loops**,
 not `RiscvCore::run`. T3's same-ELF tests combine nonzero entry offsets with
 guest data load/store, artifacts, budget/error/exit boundaries and replacement
@@ -214,7 +214,7 @@ external RV64I compatibility.
 | `RiscVSimulator` wrapper | Flat-memory load/step/run API | **Library path** | Its run loop remains its own, but image installation, placement resolution, result construction and the run-control decision are shared with `load_and_run`; it does not use `SystemBus`, so it has no UART/HTIF/CLINT window. Flat still keeps a per-turn `mtime` that only the `time` CSR exposes. Its flat addresses remain storage offsets. Both entry points now resolve image-declared `tohost`/`.signature` metadata through one internal placement owner that expresses the two address forms: the bus configuration passes guest addresses through, the flat configuration converts them with checked arithmetic. The conversion is storage adaptation, not guest virtual-to-physical translation, and grants no device ability. It must not become a second architecture engine. |
 | Cached instruction dispatcher | `Dispatcher`, instruction-key lookup, and LRU cache | **Component** | `src/dispatch/mod.rs` defines `Dispatcher`; focused tests cover registration and cache behavior, but `RiscvCore` owns and calls `Executor` directly, so this dispatcher is not in the active execution path. |
 | Code-generation experiments | Encoding templates and procedural-macro experiments | **Component / placeholder** | They are not the active decoder or executor; some macro expansions target APIs absent from the current core. See [Code-Generation Component Status](../reference/code-generation.md). |
-| Trap model | Causes, Machine-mode entry, typed Hart outcomes, delegation component, MRET semantics, and A6 guest/fault verification | **Public path (A6 formally accepted)** | `src/core/trap.rs` and `src/isa/rv64i/system.rs` provide cause/vector/CSR entry and MRET restoration. `RiscvCore::step_outcome` stages trap entry and maps fetch, decode, alignment, execution, and physical-access failures to `TrapEntered` or `SimulatorFailure`; successful instructions produce `InstructionRetired` with `minstret` facts. `src/executor.rs` consumes the boundary with continue-to-guest-handler policy and started-slot/completed-turn accounting. `tests/trap_test.rs` adds genuine induced-fault/transaction assertions; `tests/a6_trap_elf_integration.rs` and the fresh scripts exercise public CLI and library facades when the cross-toolchain is available. See the bounded [A6 evidence matrix](../verification/a6-capability-assessment.md). MEI, MSI, and MTI are taken on the Machine path before fetch. That matrix still does not claim MMU, compressed-instruction, or ACT4 coverage. |
+| Trap model | Causes, Machine-mode entry, typed Hart outcomes, delegation component, MRET semantics, and A6 guest/fault verification | **Public path (A6 formally accepted)** | `src/core/trap.rs` and `src/isa/rv64i/system.rs` provide cause/vector/CSR entry and MRET restoration. `RiscvCore::step_outcome` stages trap entry and maps fetch, decode, alignment, execution, and physical-access failures to `TrapEntered` or `SimulatorFailure`; successful instructions produce `InstructionRetired` with `minstret` facts. `src/executor.rs` consumes the boundary with continue-to-guest-handler policy and started-slot/completed-turn accounting. `tests/trap_test.rs` adds genuine induced-fault/transaction assertions; `tests/a6_trap_elf_integration.rs` and the fresh scripts exercise public CLI and library facades when the cross-toolchain is available. See the bounded A6 evidence matrix. MEI, MSI, and MTI are taken on the Machine path before fetch. That matrix still does not claim MMU, compressed-instruction, or ACT4 coverage. |
 | MMU / Sv39 / TLB | Sv39 page-table translation, TLB, A/D behavior, and physical-memory model; Sv48 is recognized as a mode but rejected as unsupported, while PMP configuration/error placeholders exist without checks | **Component** | Focused tests cover the Sv39 path, but no MMU is owned or called by `RiscvCore`; the public ELF path uses ELF base adaptation instead. `MmuConfig::enable_sv48` and `pmp_entries` are configuration fields, and `MmuError::PmpViolation` exists, but the translator rejects Sv48 and no PMP check is implemented in `Mmu` or `AddressTranslator`. |
 | TLM | Payloads, phases, target/initiator traits, routed bus, simple memory, DMI cache | **Component** | Tested as a Rust TLM-style subsystem. The optional `RiscvCore::tlm_interface` field can be set but is not read by `step`; no SystemC/C++ adapter exists. |
 | CLINT / PLIC | MMIO models, interrupt state, TLM target implementations | **CLINT and source-1 PLIC on the native path** | The native `SystemBus` serves the SiFive CLINT window (`mtime`, `mtimecmp`, `msip`) and the PLIC 1.0.0 window. `mtime` advances one tick per completed Hart turn. Software and timer lines are sampled into `mip` from hart 0 `msip` bit 0 and unsigned `mtime >= mtimecmp`. MEIP follows the machine context. The supervisor context line ORs into SEIP. Source 1's level is the simulator-only word at `0x4000_0000`, not a PLIC register. A continue or run can also advance `mtime` by an idle jump to the next `mtimecmp` while a legal WFI waits, or stop with `NoProgress` or `DeadlineReached`. A single-step of that wait does not move `mtime`. |

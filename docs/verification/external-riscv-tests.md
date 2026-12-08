@@ -44,7 +44,7 @@ The validation toolchain may contain C++, C, assembly, Python, Ruby, shell, or o
 
 The [A5 contract](../dev-plan.md) selects ACT4 4.0.0 at
 `a7c99303516f4e668f7488f172043392e23b9dfd`, Sail-derived self-check ELFs and
-the public release CLI. The [frozen decision record](a5-selection-proposal.md#final-decision-and-evidence)
+the public release CLI. The frozen decision record
 records explicit 2026-09-15 approval of the MXLEN provenance test adapter and
 naturally aligned EEI. It accounts for 1,970 sources: **51 required + 8
 successful-misalignment exclusions + 654 other-extension + 355 privileged-purpose
@@ -60,7 +60,7 @@ metadata alone is not a reason to regenerate.
 
 ## Reproduce or retrieve A5 evidence
 
-The [feasibility setup](a5-feasibility.md) documents pinned workspace-local
+The feasibility setup documents pinned workspace-local
 Linux tools and unsuccessful attempts. The reproducible full-selection command
 is `A5_SELECTION=proposal bash scripts/a5/experiment.sh`; the historical mode
 name selects the now-frozen profile, not an unapproved subset. The

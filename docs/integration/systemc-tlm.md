@@ -1,6 +1,6 @@
 # SystemC/TLM Boundary
 
-**Status:** Implemented for the selected blocking-transport mapping, direct
+**Status:** Current — implemented for the selected blocking-transport mapping, direct
 memory, the quantum selection, the non-blocking AT path, its retirement rules,
 the fault-option controls (U3/U4), the blocking device targets of the UART and
 HTIF windows (device D2–D9), the host-served HTIF window (htif D1–D10) and the

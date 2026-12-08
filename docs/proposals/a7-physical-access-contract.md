@@ -14,7 +14,7 @@ closeout and A7 activation.
 - [Full approved proposal snapshot](../archive/milestones/a7-non-atomic-physical-access-proposal.md):
   historical Draft text with repaired links, not current planning authority.
 - [A6 closeout](../archive/milestones/a6-closeout-record.md) and
-  [acceptance assessment](../verification/a6-capability-assessment.md).
+  acceptance assessment.
 
 The rejected capability-denial option is not activated. Atomic repair, complete
 envelopes, per-Hart reservations and full ADR-0002 conformance are not claimed.

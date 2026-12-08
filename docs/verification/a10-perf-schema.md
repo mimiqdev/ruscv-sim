@@ -21,7 +21,7 @@ bash tools/a10/verify_p2.sh
 The deferred calibration/certification layer (calibrated profile, cohort,
 compare, allocation/affinity qualification) was DELETED from the branch on
 2026-10-10 by user-authorized simplification; committed framework seams and
-the baseline profile remain (see [a10-baseline.md](a10-baseline.md)).
+the baseline profile remain (see a10-baseline.md).
 
 `run` freshly builds release/all-features/locked binaries and fixtures before clocks. `--repetitions 1..16` selects basic repetitions; every cell also has one independently validated warmup. It retains 228 phase cells and 402 explicit N/A rows (1086 total rows at the default two basic repetitions). Each actual repetition uses the reusable P0 oracle; no preflight/companion run blesses another sample. The 187 P0 route/mode matrix remains separately tested. A report records the SHA-256 of the `tools/a10/public-v1.json` bytes it ran with (`oracle_witness.oracle_sha256`). That digest is evidence of which expectations were used. It is not a seal. `suite-v1.json` does not pin it, and a source, linker, or ELF digest that differs from the manifest does not by itself fail `--check` or `--check-artifacts` (owner decision 2026-10-13, while features are unfinished). Those checks still fail when counts, effects, placement, or exit behavior differ.
 

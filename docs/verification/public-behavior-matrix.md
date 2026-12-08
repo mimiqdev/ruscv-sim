@@ -15,7 +15,7 @@
 from the `b20e531` source baseline and the documentation-only warning repair at
 `64c6f976`; E6 records the initial PR14 snapshot; E7 records checks collected on
 the follow-up working tree before its commit. The
-[A1 acceptance assessment](a1-acceptance-assessment.md) records the 2026-09-08
+A1 acceptance assessment records the 2026-09-08
 post-merge verification and links to the final accepted residual-gap dispositions. This is not an A1 closeout, a target-architecture
 implementation claim, or an approval to repair production behavior. Source code
 and executed tests are the authority for current behavior; accepted ADR text is
@@ -26,7 +26,7 @@ compatibility promise.
 
 ### Current A5 evidence (2026-09-15)
 
-[A5 assessment](a5-capability-assessment.md) supersedes historical statements
+A5 assessment supersedes historical statements
 below that its contract is merely prospective or that selected external
 verification is absent. PR #31 approved A4 closeout/A5 scope; PRs #32–#36 are
 merged. At `f2edf77f17a76bea3d7062f40f5f4f38ad4eb580`, ACT4 CI
@@ -44,7 +44,7 @@ Original A1–A4 rows retain their as-of scope. A5 is formally closed out (PR #3
 merged `d1834cc6566b342824bca30772cc829953a5c5ef`). A6 was formally accepted
 on 2026-09-18; [A7](../dev-plan.md) is the approved active non-atomic migration
 contract, not an implemented migration. The historical A1–A5 rows below are not
-A6 Task 4 evidence. See the separate [A6 acceptance matrix](a6-capability-assessment.md).
+A6 Task 4 evidence. See the separate A6 acceptance matrix.
 The historical defect labels below do not override A7's explicit preservation
 ledger for legacy atomic/API behavior; preservation is not certification.
 

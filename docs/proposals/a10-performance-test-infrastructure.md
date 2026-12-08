@@ -14,7 +14,7 @@
 
 **Authority:** Informational detailed successor proposal awaiting approval; not `docs/dev-plan.md`, not active and not an implementation or performance result.
 
-**Prepared:** 2026-10-02. **Source baseline:** merged A9 `0898f1215c4508e98d4db958080f6dd01b5745bf`. The [A9 acceptance](../verification/a9-closeout-assessment.md#7-final-pr-head-acceptance-and-exact-merge-head-evidence) establishes bounded native/flat integration and evidence, not a performance facility. A9 remains the sole [Current contract](../archive/milestones/a9-hart-facts-safe-n1-machine-lifecycle.md) until separately approved rolling replacement.
+**Prepared:** 2026-10-02. **Source baseline:** merged A9 `0898f1215c4508e98d4db958080f6dd01b5745bf`. The A9 acceptance establishes bounded native/flat integration and evidence, not a performance facility. A9 remains the sole [Current contract](../archive/milestones/a9-hart-facts-safe-n1-machine-lifecycle.md) until separately approved rolling replacement.
 
 ## 1. Decision requested and objective
 
@@ -44,7 +44,7 @@ Actual available seams, not proposed capability claims:
 | [branch_predict_bench](../../benches/branch_predict_bench.rs) | Bench-local predictors, partly random sequences | No predictor in active interpreter |
 | [pipeline_bench](../../benches/pipeline_bench.rs) | Bench-local pipeline/OOO models | No active public pipeline |
 | [cache_bench](../../benches/cache_bench.rs) | Bench-local cache/latency model | No active cache/DMI or host-time proxy |
-| [rv64d_bench](../../benches/rv64d_bench.rs) | Direct FP helpers with constructed registers | No public FP guest/profile certification |
+| rv64d_bench | Direct FP helpers with constructed registers | No public FP guest/profile certification |
 
 [bench-scheduled.yml](../../.github/workflows/bench-scheduled.yml) runs `cargo bench --all-features -- --verbose` on weekly Sunday 02:00 UTC cron, despite its “Daily” label, on `ubuntu-latest`/stable with seven-day Criterion retention. It does not pin a host, compare exact revisions or prove public workload correctness. [ci.yml](../../.github/workflows/ci.yml) supplies fresh guest/toolchain/build seams, not this proposed facility. Existing A7 timings are historical one-environment observations, not A10 baselines. No benchmark was run for this draft.
 

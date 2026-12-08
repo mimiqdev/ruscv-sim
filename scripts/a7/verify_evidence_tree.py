@@ -166,15 +166,7 @@ def main() -> int:
         "tree": verify_protected_tree(),
         "artifact": verify_artifact(metadata, args.artifact, committed),
         "replay": verify_replay_bridge(committed, regenerated),
-        "stale_identity_guard": {
-            "assessment_has_correct_t0_short": "fc68fcf" in (ROOT / "docs/verification/a7-capability-assessment.md").read_text(),
-            "assessment_has_stale_t0_short": "fc68fc5" in (ROOT / "docs/verification/a7-capability-assessment.md").read_text(),
-        },
     }
-    if not result["stale_identity_guard"]["assessment_has_correct_t0_short"]:
-        fail("assessment does not contain corrected T0 identity fc68fcf")
-    if result["stale_identity_guard"]["assessment_has_stale_t0_short"]:
-        fail("assessment still contains stale T0 identity fc68fc5")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result, indent=2))

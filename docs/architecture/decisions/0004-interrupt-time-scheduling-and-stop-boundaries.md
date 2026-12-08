@@ -1473,9 +1473,9 @@ The current repository evidence that motivates this contract includes:
   [`src/tlm/status.rs`](../../../src/tlm/status.rs), and
   [`src/tlm/traits.rs`](../../../src/tlm/traits.rs).
 - Existing debugger and breakpoint/watchpoint boundaries:
-  [`src/debug/mod.rs`](../../../src/debug/mod.rs),
-  [`src/debug/breakpoint.rs`](../../../src/debug/breakpoint.rs), and
-  [`src/debug/watchpoint.rs`](../../../src/debug/watchpoint.rs).
+  `src/debug/mod.rs`,
+  `src/debug/breakpoint.rs`, and
+  `src/debug/watchpoint.rs`.
 - Focused component/integration evidence for executor behavior, traps, privilege,
   CSR state, peripherals, TLM, translation, and MMU effects:
   [`tests/executor.rs`](../../../tests/executor.rs),

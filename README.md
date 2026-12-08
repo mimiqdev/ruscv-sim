@@ -27,7 +27,7 @@ FP profile 提供 32 个普通 64-bit FPR、`fflags`/`frm`/`fcsr`，以及可写
 `rv64imac`/`rv64imafd` 下它们仍按非法指令陷入。
 页表翻译和 TLM 外设总线还没有全部接到这条路径。
 
-外部验证已有 [A7 有界能力证据](docs/verification/a7-capability-assessment.md)：
+外部验证已有 A7 有界能力证据：
 A7 时项目自建 ELF 和 ACT4 选择集各自有 51 个用例；A8 新增七个项目原子 guest，
 项目自建用例现为 58 个，ACT4 冻结选择仍是独立的 51 个 RV64I 非陷阱用例。
 它们不代表完整 ISA、原子扩展认证、特权/MMU、中断或 OS 支持。A7 的普通取指和
@@ -42,7 +42,7 @@ A8 之后 AMO/LR/SC
 `RiscvCore::new` 构造保留类型化兼容性适配路径；原子行为的认证边界仍受 A7/A8
 评估约束。
 
-当前唯一 Current 合同见 [`docs/dev-plan.md`](docs/dev-plan.md)；已完成里程碑的完整合同见 [`docs/archive/milestones/`](docs/archive/milestones/README.md)。以下为历史记录：Stage 5 的[完整合同归档](docs/archive/milestones/stage5-platform-interrupts-wfi-and-counters.md)保留全部正文，于 Stage 5→6 轮换合并（PR #96）正式完成。Stage 6 决策 D0–D15 于 2026-10-19 由所有者批准；D0–D14 为推荐选项，D15 为 `cmderr=3`。Stage 5 决策 D0–D9 于 2026-10-16 13:08 CST 由所有者按推荐选项批准；[提案快照](docs/proposals/stage5-contract-draft.md)不是第二份当前合同。A10 由 PR #71 于 2026-10-08 激活，PR #72 于 2026-10-10 交付，其[完整合同归档](docs/archive/milestones/a10-independent-public-path-performance-test-infrastructure.md)与[实现收尾记录](docs/archive/milestones/a10-closeout-record.md)已在 A10 到 Stage 4 的轮换合并时归档。Stage 4 决策由 PR #75 记录，激活为 2026-10-11 UTC 的所有者授权；[提案快照](docs/proposals/stage4-contract-draft.md)不是第二份当前合同。A8 的[有界收尾评估](docs/verification/a8-closeout-assessment.md)及[完整合同归档记录](docs/archive/milestones/a8-single-hart-atomic-physical-convergence.md)不代表 RV64A 认证或完整 VP 集成。后续技术顺序参考[post-A7 路线图提案](docs/proposals/post-a7-roadmap.md)；该 Draft 不是另一份当前合同。
+当前唯一 Current 合同见 [`docs/dev-plan.md`](docs/dev-plan.md)；已完成里程碑的完整合同见 [`docs/archive/milestones/`](docs/archive/milestones/README.md)。以下为历史记录：Stage 5 的[完整合同归档](docs/archive/milestones/stage5-platform-interrupts-wfi-and-counters.md)保留全部正文，于 Stage 5→6 轮换合并（PR #96）正式完成。Stage 6 决策 D0–D15 于 2026-10-19 由所有者批准；D0–D14 为推荐选项，D15 为 `cmderr=3`。Stage 5 决策 D0–D9 于 2026-10-16 13:08 CST 由所有者按推荐选项批准；[提案快照](docs/proposals/stage5-contract-draft.md)不是第二份当前合同。A10 由 PR #71 于 2026-10-08 激活，PR #72 于 2026-10-10 交付，其[完整合同归档](docs/archive/milestones/a10-independent-public-path-performance-test-infrastructure.md)与[实现收尾记录](docs/archive/milestones/a10-closeout-record.md)已在 A10 到 Stage 4 的轮换合并时归档。Stage 4 决策由 PR #75 记录，激活为 2026-10-11 UTC 的所有者授权；[提案快照](docs/proposals/stage4-contract-draft.md)不是第二份当前合同。A8 的有界收尾评估及[完整合同归档记录](docs/archive/milestones/a8-single-hart-atomic-physical-convergence.md)不代表 RV64A 认证或完整 VP 集成。后续技术顺序参考[post-A7 路线图提案](docs/proposals/post-a7-roadmap.md)；该 Draft 不是另一份当前合同。
 
 ## 快速开始
 
@@ -515,11 +515,11 @@ LR/SC 失败按页表读取的同一四类分类；不支持原子能力的内�
 终止证明/恢复接口。若调用者丢弃未知或无法证明安全的 owner，其失败 domain 会被保留到
 进程退出，而不是假装已安全清理。这是资源保留的失败策略，不是强制恢复或完整 VP 声明。
 
-[A9 有界验收评估](docs/verification/a9-closeout-assessment.md)保留原始 checkpoint／工具／artifact
+A9 有界验收评估保留原始 checkpoint／工具／artifact
 身份，另列最终 PR-head 的完整 gate、独立审查，以及 merge-head CI 的 58/58 新编译
-项目 CLI guest 结果；Coverage 为 skipped，不是通过。[阶段记录](docs/verification/a9-stage2-progress.md)
+项目 CLI guest 结果；Coverage 为 skipped，不是通过。阶段记录
 保留原始缺陷复现；[实现收尾记录](docs/archive/milestones/a9-closeout-record.md)明确技术验收与
-正式滚动轮换的边界。[A10 基线页](docs/verification/a10-baseline.md)记录三工作负载基线（原 Darwin 观测、merged-main
+正式滚动轮换的边界。A10 基线页记录三工作负载基线（原 Darwin 观测、merged-main
 重跑，以及 per-platform pin 之后的 Linux/x86_64 会话，跨主机不可比）；[A10 实现收尾记录](docs/archive/milestones/a10-closeout-record.md)记录 P0–P3′ 交付证据与待完成的
 独立 PR-head 审查；[Stage 3 已批准提案快照](docs/proposals/a10-performance-test-infrastructure.md)
 保留原始决策请求措辞作为历史，不是第二份 Current 合同或已实现的性能设施；无新 ACT4／性能结果声明。
@@ -561,7 +561,7 @@ cargo test --all-features
 cargo test --test test_add_direct
 ```
 
-集成测试里既有纯 Rust 用例，也有 `tests/bare-metal-riscv-test/` 下的汇编程序（包括 RV64I、RV64M 和新增的 RV64A 原子 guest）。A6 的五个陷阱 guest 会在临时目录中 fresh assemble/link，并分别验证 `ruscv-sim run`、`load_and_run` 和 `RiscVSimulator`；缺少交叉编译器时本地用例明确打印 `[SKIP]`，CI 通过 `RISCV_REQUIRE_RISCV_TOOLCHAIN=1` 将缺失视为失败。完整 ELF 脚本会在隔离的 `target/` 输出目录中重建，并检查真实 `_start` 入口；每个 guest 还会以声明的 profile 分别跑 `--transport tlm`、`--transport tlm --dmi`、`--transport tlm --quantum 1` 与 `--transport tlm --quantum 1024`，并对 `hello`、`s5_timer`、`s5_external`、`atomic_tohost_exit`、`fd_fma`、`direct_mem_smc_fence_i`、`direct_mem_sv39_pt_store` 与 `htif_u3_console` 比较每遍的 `--log-commits` 输出与 native 逐字节一致；`cargo test` 成功不能冒充完整 ELF suite。详见 [裸机验证指南](docs/verification/bare-metal-tests.md) 和 [A6 证据矩阵](docs/verification/a6-capability-assessment.md)。
+集成测试里既有纯 Rust 用例，也有 `tests/bare-metal-riscv-test/` 下的汇编程序（包括 RV64I、RV64M 和新增的 RV64A 原子 guest）。A6 的五个陷阱 guest 会在临时目录中 fresh assemble/link，并分别验证 `ruscv-sim run`、`load_and_run` 和 `RiscVSimulator`；缺少交叉编译器时本地用例明确打印 `[SKIP]`，CI 通过 `RISCV_REQUIRE_RISCV_TOOLCHAIN=1` 将缺失视为失败。完整 ELF 脚本会在隔离的 `target/` 输出目录中重建，并检查真实 `_start` 入口；每个 guest 还会以声明的 profile 分别跑 `--transport tlm`、`--transport tlm --dmi`、`--transport tlm --quantum 1` 与 `--transport tlm --quantum 1024`，并对 `hello`、`s5_timer`、`s5_external`、`atomic_tohost_exit`、`fd_fma`、`direct_mem_smc_fence_i`、`direct_mem_sv39_pt_store` 与 `htif_u3_console` 比较每遍的 `--log-commits` 输出与 native 逐字节一致；`cargo test` 成功不能冒充完整 ELF suite。详见 [裸机验证指南](docs/verification/bare-metal-tests.md) 和 A6 证据矩阵。
 
 ## 参考
 

@@ -7,7 +7,7 @@ milestone contract and does not replace [`docs/dev-plan.md`](../dev-plan.md).
 
 **As-of boundary (2026-10-28 navigation update):** The bodies below preserve the
 A7-era planning input, not today's backlog. A8's verified atomic convergence and
-A9's [bounded acceptance](../verification/a9-closeout-assessment.md) supersede
+A9's bounded acceptance supersede
 its current-A7, global-reservation/legacy atomic debt and open host-writer-choice
 claims: admitted host writers remain real participants, with A9 lifecycle fencing
 and stale-generation isolation. Unknown completion still has no adapter resolution
@@ -117,7 +117,7 @@ strength**. It is based on source and named assertions, not on type presence.
 | Observation and commit log | ADR-0001-shaped typed Hart facts exist; [`src/core/commits.rs`](../../src/core/commits.rs) can format register and optional memory changes. | The native runner logs a retired fact without refetching, but captures Runner-side GPR snapshots and passes `mem_access = None`; trap/failure records are not a public subscriber-gated observation plane. | `tests/a7_public_equivalence.rs::public_fetch_trace_and_trap_observation_do_not_refetch_or_commit_a_trap` and commit-log assertions cover the current no-refetch/no-trap-commit boundary. Full architectural effects, memory effects, sink delivery, and block-equivalent observation remain debt. |
 | MMU, privilege, PMP, page walks, A/D | [`src/mmu/`](../../src/mmu/) provides Sv39 translation, TLBs, page permissions, and A/D writeback; CSR/privilege components are tested. `MmuConfig::pmp_entries` and `MmuError::PmpViolation` exist, but current source does not enforce PMP in the public core. | The public core uses image-base/storage adaptation instead of MMU translation. Page-table accesses use the MMU-specific `PhysicalMemoryInterface`, not the A7 `PhysicalAccess` route. | [`tests/translation_test.rs`](../../tests/translation_test.rs) asserts Sv39 miss/hit, permissions, user access, and TLB flushes; [`tests/ad_bits_test.rs`](../../tests/ad_bits_test.rs) asserts A/D writeback and TLB-hit behavior. These are component tests, not public ELF MMU integration or page-fault evidence. |
 | Interrupts, WFI, time, counters | [`src/peripherals/clint.rs`](../../src/peripherals/clint.rs) and [`src/peripherals/plic.rs`](../../src/peripherals/plic.rs) model timer/software/external interrupt state, claim/complete, and callbacks. CSR state has interrupt-related fields. | CLINT/PLIC are TLM-side components; the public `SystemBus` has no interrupt-line input, the Hart does not sample asynchronous lines, WFI is recognized but unsupported, and no Machine scheduler advances virtual time. Public `cycles` is completed Hart-turn accounting, not `mcycle` or `mtime`. | Peripheral/TLM tests assert local register and callback behavior, but no public interrupt guest or WFI scheduling path exists. ADR-0004's event, time, wait-state, and non-lossy fact rules are accepted targets, not implementation evidence. |
-| Debug and breakpoints/watchpoints | [`src/debug/`](../../src/debug/) has RSP parsing, `DebugTarget`, breakpoint/watchpoint managers, and a server. | Tests use mock `DebugTarget` implementations. No production DebugTarget is connected to `RiscvCore`, a Runner/Machine, or the public CLI; Debug Mode/trigger state is not implemented. | Unit tests assert protocol, manager limits/hits, and mock stepping. They do not prove public register/memory mutation, stop arbitration, quiescence, or architectural breakpoint/debug distinction. |
+| Debug and breakpoints/watchpoints | `src/debug/` has RSP parsing, `DebugTarget`, breakpoint/watchpoint managers, and a server. | Tests use mock `DebugTarget` implementations. No production DebugTarget is connected to `RiscvCore`, a Runner/Machine, or the public CLI; Debug Mode/trigger state is not implemented. | Unit tests assert protocol, manager limits/hits, and mock stepping. They do not prove public register/memory mutation, stop arbitration, quiescence, or architectural breakpoint/debug distinction. |
 | TLM, SystemC, DMI | [`src/tlm/`](../../src/tlm/) has Rust TLM-style payloads, statuses, delays, routing, and a DMI cache. The optional `RiscvCore::tlm_interface` can be set. | `step_outcome` does not read `tlm_interface`; no SystemC/C++ FFI or public TLM physical adapter is connected. The TLM payload has no proof of the ADR-0002 atomic envelope or DMI invalidation semantics. | [`tests/tlm_tests.rs`](../../tests/tlm_tests.rs) and component tests cover payloads, routing, delay accumulation, and cache clearing. They do not establish native parity, external-kernel hosting, or end-to-end Hart integration. |
 | ISA/external validation | RV64I/M/A/F/D paths are dispatched and RV64C code exists separately. | The active public fetch path is fixed 32-bit; compressed execution is not selected. Component presence is not extension support. | A7 retained two independent 51-case sets: 51 fresh project-authored ELF guests (including five A6 trap guests), and 51 frozen nontrapping ACT4 RV64I cases. Neither certifies all dispatched extensions, atomics, privilege, MMU, interrupts, or OS behavior. |
 
@@ -129,7 +129,7 @@ failures, fresh project-authored guests 51/51, and a separately scoped pinned
 ACT4 51-case run. The closeout deliberately records the implementation head,
 the later documentation/merge identities, artifact hashes, and unavailable
 replay limitations separately ([closeout](../archive/milestones/a7-closeout-record.md),
-[capability assessment](../verification/a7-capability-assessment.md)). This
+capability assessment). This
 proposal does not rerun or relabel that evidence.
 
 The public equivalence assertions are useful but bounded: they compare shared
@@ -1057,12 +1057,12 @@ Related records:
 
 - [A8 single-Hart atomic/physical convergence candidate contract](a8-single-hart-atomic-convergence.md)
 - [A7 closeout record](../archive/milestones/a7-closeout-record.md)
-- [A7 capability/T5 evidence](../verification/a7-capability-assessment.md)
-- [A7 physical contract](../verification/a7-physical-contract.md)
-- [A7 native targets](../verification/a7-native-targets.md)
-- [A7 Hart and legacy bridge](../verification/a7-hart-physical.md)
-- [A7 public equivalence](../verification/a7-public-equivalence.md)
-- [A7 migration characterization](../verification/a7-migration-characterization.md)
+- A7 capability/T5 evidence
+- A7 physical contract
+- A7 native targets
+- A7 Hart and legacy bridge
+- A7 public equivalence
+- A7 migration characterization
 - [Target architecture](../architecture/README.md)
 - [Current implementation architecture](../architecture/current-state.md)
 - [Documentation policy](../documentation-policy.md)

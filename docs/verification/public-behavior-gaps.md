@@ -14,7 +14,7 @@ on a working tree based on that snapshot, then committed as
 `54bfdbf11491caf7e78565ddf62cc1e7e13c4e67` and merged in
 `fae4759e09c6750e4105c8be7c287e841dabf0dc`. This is a finite register for the
 first A1 inventory and second tests/reproductions batch, not uncommitted work.
-The [A1 acceptance assessment](a1-acceptance-assessment.md) records fresh
+The A1 acceptance assessment records fresh
 2026-09-08 post-merge checks and links to accepted dispositions; historical observations
 below retain their original verification scope. “Reproduced defect” is used only where a bounded run observed the
 behavior. A source observation, contract comparison, or hypothesis is labelled
@@ -30,7 +30,7 @@ PRs #32–#36 are merged, ending at
 repaired; the separate G-15 memory robustness repair is merged, not pending.
 ACT4 CI `34766332271` at that exact head generated and passed all **51/51**
 selected ELFs; standard push CI `34749931575` separately compiled and passed
-**46/46** project-authored guests. The [A5 assessment](a5-capability-assessment.md)
+**46/46** project-authored guests. The A5 assessment
 retains exact review/gate records, final hashes, all-source accounting and limits.
 
 The maintainer explicitly approved both the narrow MXLEN A5 test adapter and
@@ -42,7 +42,7 @@ do not promise successful misalignment or architectural trap delivery; they do
 not change G-15's separately authorized scope. A5 was formally closed out in PR #37
 (merged `d1834cc6566b342824bca30772cc829953a5c5ef`). A6 was formally accepted
 on 2026-09-18; implementation and preparation are merged through PR #46
-(`024d15d`). See the [A6 assessment](a6-capability-assessment.md) for exact Rust,
+(`024d15d`). See the A6 assessment for exact Rust,
 project-guest and separate ACT4 evidence. [A7](../dev-plan.md) is the approved
 active non-atomic migration contract, with conservative compatibility defaults
 and legacy atomic debt preserved. Documentation activation is not implementation
@@ -94,7 +94,7 @@ their original revisions.
 `public_commit_log_reproduces_nonzero_base_opcode_and_memory_suffix_gaps` now
 asserts each actual opcode, while retaining the no-memory-suffix assertion.
 Runner GPR snapshots remain; full Hart-owned effect observation is not claimed.
-Exact-merge CI is recorded in the [A6 assessment](a6-capability-assessment.md).
+Exact-merge CI is recorded in the A6 assessment.
 The following reproduction and test description are historical A1 evidence,
 not current behavior or an outstanding repair task.
 

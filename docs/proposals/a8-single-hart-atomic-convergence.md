@@ -1,6 +1,6 @@
 # A8 Candidate Contract — Single-Hart Atomic/Physical Convergence
 
-**Status:** Approved — awaiting activation; not implemented
+**Status:** Historical — approved candidate, since activated and completed (see the archived A8 contract)
 
 **Authority:** Informational approved candidate milestone contract. This
 document does not claim implementation completeness. The seven §11 profile
@@ -959,8 +959,8 @@ Related records:
 - [ADR-0004 time/scheduling boundaries](../architecture/decisions/0004-interrupt-time-scheduling-and-stop-boundaries.md)
 - [Archived A7 contract](../archive/milestones/a7-non-atomic-physical-access-migration.md)
 - [A7 closeout record](../archive/milestones/a7-closeout-record.md)
-- [A7 migration characterization](../verification/a7-migration-characterization.md)
-- [A7 Hart/legacy-bridge record](../verification/a7-hart-physical.md)
+- A7 migration characterization
+- A7 Hart/legacy-bridge record
 - [Documentation policy](../documentation-policy.md)
 - RISC-V ISA manual, reference-investigation pin: riscv-isa-manual @
   b84f402bd6c436d984ca9ee85e2d4024293d5fe5 (src/unpriv/zalrsc.adoc,
