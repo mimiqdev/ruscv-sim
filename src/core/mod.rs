@@ -2093,6 +2093,12 @@ impl RiscvCore {
                 }
             };
 
+            if decoded.opcode == Opcode::MiscMem
+                && decoded.funct3 == Some(crate::decode::Funct3::Sll)
+            {
+                self.invalidate_fast_cache();
+            }
+
             if !self.state.branch_taken {
                 self.state.pc = self.state.pc.wrapping_add(u64::from(instruction_length));
             }
@@ -2795,6 +2801,7 @@ impl RiscvCore {
             ..debug_mode::HartDebug::default()
         };
         self.trap_handler = TrapHandler::new();
+        self.invalidate_fast_cache();
     }
 
     /// Run until the core budget is exhausted.  This compatibility method

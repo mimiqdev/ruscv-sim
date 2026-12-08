@@ -592,6 +592,18 @@ impl Installed {
         ledger.rebase(committed);
         self.ledger.set(ledger);
     }
+    /// Quick pre-check before acquiring a Hart admission lease for a fast batch.
+    fn fast_batch_configured(&self) -> bool {
+        #[cfg(test)]
+        if self.before_turn.is_some() || self.after_turn_start.is_some() {
+            return false;
+        }
+        self.quantum == 0
+            && self.platform.native_bus().is_some()
+            && self.platform.native_ram().is_some()
+            && self.core.can_run_fast_batch()
+    }
+
     /// Fast batched execution over native RAM when observation, debug,
     /// quantum, and hooks are inactive. Returns `executed == 0` when the
     /// current state is ineligible, falling back to `turn()`.

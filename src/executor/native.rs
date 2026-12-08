@@ -353,31 +353,37 @@ pub(super) fn run_native_inner(
                     Ok(batch) if batch.executed > 0 => {
                         control.advance_fast_batch(batch.executed);
                         if batch.hit_tohost {
-                            match machine.read_and_clear_tohost_if_exit(tohost_pa, verbose) {
-                                Ok(Some(code)) => {
-                                    return Ok(cli_result(
-                                        &machine,
-                                        &placement,
+                            let (exit_code, tohost_err) =
+                                machine.read_and_clear_tohost_if_exit(tohost_pa, verbose);
+                            let host_err = tohost_err.filter(is_host_view_failure);
+                            if let Some(err) = host_err {
+                                let (code, context) = match exit_code {
+                                    Some(code) => (
                                         code,
-                                        control.cycles(),
-                                        machine.state().pc,
-                                        false,
-                                        None,
-                                    ));
-                                }
-                                Ok(None) => {}
-                                Err(err) if is_host_view_failure(&err) => {
-                                    return Ok(cli_result(
-                                        &machine,
-                                        &placement,
-                                        1,
-                                        control.cycles(),
-                                        machine.state().pc,
-                                        false,
-                                        Some(format!("tohost read failed: {err}")),
-                                    ));
-                                }
-                                Err(_) => {}
+                                        format!("tohost clear failed: {err}; guest exit code {code} retained"),
+                                    ),
+                                    None => (1, format!("tohost read failed: {err}")),
+                                };
+                                return Ok(cli_result(
+                                    &machine,
+                                    &placement,
+                                    code,
+                                    control.cycles(),
+                                    machine.state().pc,
+                                    false,
+                                    Some(context),
+                                ));
+                            }
+                            if let Some(code) = exit_code {
+                                return Ok(cli_result(
+                                    &machine,
+                                    &placement,
+                                    code,
+                                    control.cycles(),
+                                    machine.state().pc,
+                                    false,
+                                    None,
+                                ));
                             }
                         }
                         if !control.may_execute() {

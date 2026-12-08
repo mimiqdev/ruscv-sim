@@ -15,13 +15,18 @@ const TOHOST: u64 = 0x8000_2000;
 
 /// Build a minimal valid RV64 ELF loaded at `BASE` with 64 KiB of RWX RAM.
 fn build_elf_bytes(code: &[u8]) -> Vec<u8> {
+    build_elf_at(BASE, BASE, 0x10000, code)
+}
+
+/// Build a minimal valid RV64 ELF with explicit load base, entry PC, and memsz.
+fn build_elf_at(base: u64, entry: u64, memsz: u64, code: &[u8]) -> Vec<u8> {
     let mut ehdr = Vec::with_capacity(64);
     ehdr.extend_from_slice(b"\x7fELF\x02\x01\x01");
     ehdr.extend_from_slice(&[0u8; 9]);
     ehdr.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
     ehdr.extend_from_slice(&243u16.to_le_bytes()); // EM_RISCV
     ehdr.extend_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
-    ehdr.extend_from_slice(&BASE.to_le_bytes()); // e_entry
+    ehdr.extend_from_slice(&entry.to_le_bytes()); // e_entry
     ehdr.extend_from_slice(&64u64.to_le_bytes()); // e_phoff
     ehdr.extend_from_slice(&0u64.to_le_bytes()); // e_shoff
     ehdr.extend_from_slice(&0u32.to_le_bytes()); // e_flags
@@ -36,10 +41,10 @@ fn build_elf_bytes(code: &[u8]) -> Vec<u8> {
     phdr.extend_from_slice(&1u32.to_le_bytes()); // PT_LOAD
     phdr.extend_from_slice(&7u32.to_le_bytes()); // PF_R | PF_W | PF_X
     phdr.extend_from_slice(&0x1000u64.to_le_bytes()); // p_offset
-    phdr.extend_from_slice(&BASE.to_le_bytes()); // p_vaddr
-    phdr.extend_from_slice(&BASE.to_le_bytes()); // p_paddr
+    phdr.extend_from_slice(&base.to_le_bytes()); // p_vaddr
+    phdr.extend_from_slice(&base.to_le_bytes()); // p_paddr
     phdr.extend_from_slice(&(code.len() as u64).to_le_bytes()); // p_filesz
-    phdr.extend_from_slice(&0x10000u64.to_le_bytes()); // p_memsz (64 KiB)
+    phdr.extend_from_slice(&memsz.to_le_bytes()); // p_memsz
     phdr.extend_from_slice(&0x1000u64.to_le_bytes()); // p_align
 
     let mut elf = Vec::with_capacity(0x1000 + code.len());
@@ -123,14 +128,20 @@ fn emit_tohost_exit(words: &mut Vec<u32>, code_reg: u32) {
     words.push(enc_s(0, 29, 28, 3, 0x23)); // sd x29, 0(x28)
 }
 
-fn assert_parity(elf: &[u8], isa: IsaProfile, max_cycles: u64, expected_exit: Option<u32>) {
+fn assert_parity_tohost(
+    elf: &[u8],
+    isa: IsaProfile,
+    tohost: u64,
+    max_cycles: u64,
+    expected_exit: Option<u32>,
+) {
     let log_file = NamedTempFile::new().expect("temp commit log");
-    let fast = load_and_run_with_isa(elf, Some(max_cycles), Some(TOHOST), None, false, isa)
+    let fast = load_and_run_with_isa(elf, Some(max_cycles), Some(tohost), None, false, isa)
         .expect("fast-path execution succeeded");
     let slow = load_and_run_with_isa(
         elf,
         Some(max_cycles),
-        Some(TOHOST),
+        Some(tohost),
         Some(log_file.path()),
         false,
         isa,
@@ -146,6 +157,10 @@ fn assert_parity(elf: &[u8], isa: IsaProfile, max_cycles: u64, expected_exit: Op
         assert_eq!(fast.exit_code, code, "unexpected exit code");
         assert!(!fast.timed_out, "unexpected timeout");
     }
+}
+
+fn assert_parity(elf: &[u8], isa: IsaProfile, max_cycles: u64, expected_exit: Option<u32>) {
+    assert_parity_tohost(elf, isa, TOHOST, max_cycles, expected_exit);
 }
 
 #[test]
@@ -316,4 +331,50 @@ fn fast_path_matches_single_step_on_exact_budget_timeout() {
     for budget in [1, 3, 7, 4095, 4096, 4097, 10_003] {
         assert_parity(&elf, IsaProfile::Rv64imafdc, budget, None);
     }
+}
+
+#[test]
+fn fast_path_rejects_misaligned_ram_storage_offset_on_fetch() {
+    // Regression: when ELF base_addr is misaligned relative to the profile's
+    // fetch width (e.g. base = 0x8000_0002, entry = 0x8000_0004 under rv64ima;
+    // or base = 0x8000_0001, entry = 0x8000_0002 under rv64imafdc), the
+    // storage-offset alignment rule must reject the fetch identically to
+    // single-step instead of executing from RAM.
+    let mut code = vec![0u8; 4];
+    code.extend_from_slice(&enc_i(1, 5, 0, 5, 0x13).to_le_bytes());
+    code.extend_from_slice(&enc_j(-4, 0).to_le_bytes());
+
+    let elf_ima = build_elf_at(0x8000_0002, 0x8000_0004, 0x1000, &code);
+    assert_parity_tohost(&elf_ima, IsaProfile::Rv64ima, 0x8000_0800, 10, None);
+
+    let elf_imafdc = build_elf_at(0x8000_0001, 0x8000_0002, 0x1000, &code);
+    assert_parity_tohost(&elf_imafdc, IsaProfile::Rv64imafdc, 0x8000_0800, 10, None);
+}
+
+#[test]
+fn fast_path_does_not_wrap_address_zero_into_high_address_ram() {
+    // Regression: when an ELF's segment is at high_base = 0xFFFF_FFFF_FFFF_8000
+    // (memsz = 0x4000, valid in u64), LoadImage backs it with the 64 KiB
+    // minimum RAM allocation (`ram_size = 0x10000`). A load from address 0
+    // would wrap `0u64.wrapping_sub(high_base)` to `0x8000 < ram_size`, so
+    // `checked_sub` and non-wrapping bounds are required to raise LoadAccessFault.
+    let high_base: u64 = 0xFFFF_FFFF_FFFF_8000;
+    let high_tohost: u64 = high_base + 0x2000;
+    let mut w = vec![
+        enc_u(0, 10, 0x17),           // 0x00: auipc x10, 0 -> high_base
+        enc_i(0x40, 10, 0, 10, 0x13), // 0x04: addi x10, x10, 0x40 (trap handler)
+        enc_csr(0x305, 10, 1, 0),     // 0x08: csrw mtvec, x10
+        enc_i(0, 0, 3, 11, 0x03),     // 0x0c: ld x11, 0(x0) -> must fault!
+        enc_i(99, 0, 0, 12, 0x13),    // 0x10: unreachable fallback exit code 99
+    ];
+    emit_tohost_exit(&mut w, 12);
+    while w.len() * 4 < 0x40 {
+        w.push(0x0000_0013);
+    }
+    // 0x40: trap handler reads mcause (must be 5 = LoadAccessFault) and exits with it!
+    w.push(enc_csr(0x342, 0, 2, 13)); // csrr x13, mcause
+    emit_tohost_exit(&mut w, 13);
+
+    let elf = build_elf_at(high_base, high_base, 0x4000, &words_to_bytes(&w));
+    assert_parity_tohost(&elf, IsaProfile::Rv64imafdc, high_tohost, 1_000, Some(5));
 }

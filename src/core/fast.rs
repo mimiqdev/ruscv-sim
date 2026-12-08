@@ -254,7 +254,13 @@ impl FastBlockCache {
         let Some(start_off) = start_pc.checked_sub(self.ram_base) else {
             return false;
         };
-        if start_off >= ram.len() as u64 {
+        let eff_len = (u64::MAX - self.ram_base)
+            .checked_add(1)
+            .map_or(ram.len(), |max_span| {
+                max_span.min(ram.len() as u64) as usize
+            });
+        let fetch_align_mask = (self.isa.ialign_bytes() - 1) as usize;
+        if start_off >= eff_len as u64 || (start_off as usize & fetch_align_mask) != 0 {
             return false;
         }
         let allows_compressed = self.isa.allows_compressed();
@@ -271,8 +277,8 @@ impl FastBlockCache {
 
         while count < MAX_BLOCK_OPS {
             let cur_off = start_off as usize + byte_off;
-            // Stay strictly within one 4 KiB page and within RAM.
-            if (cur_off as u64 >> 12) != start_page || cur_off + 2 > ram.len() {
+            // Stay strictly within one 4 KiB page and within non-wrapping RAM.
+            if (cur_off as u64 >> 12) != start_page || cur_off + 2 > eff_len {
                 break;
             }
             let parcel = u16::from_le_bytes([ram[cur_off], ram[cur_off + 1]]);
@@ -283,7 +289,7 @@ impl FastBlockCache {
                 }
             } else {
                 // Keep 32-bit instructions strictly inside the same 4 KiB page.
-                if ((cur_off + 3) as u64 >> 12) != start_page || cur_off + 4 > ram.len() {
+                if ((cur_off + 3) as u64 >> 12) != start_page || cur_off + 4 > eff_len {
                     break;
                 }
                 let word = u32::from_le_bytes([
@@ -567,7 +573,10 @@ impl RiscvCore {
             track_writes,
         } = ctx;
         let ram_len = ram.len();
-        if max_steps == 0 || ram_len < 8 {
+        let effective_ram_len = (u64::MAX - ram_base)
+            .checked_add(1)
+            .map_or(ram_len as u64, |max_span| max_span.min(ram_len as u64));
+        if max_steps == 0 || effective_ram_len < 8 {
             return FastBatchOutcome {
                 executed: 0,
                 hit_tohost: false,
@@ -582,10 +591,10 @@ impl RiscvCore {
 
         let isa = self.isa;
         let ialign_mask = isa.ialign_bytes() - 1;
-        let ram_max_1 = (ram_len - 1) as u64;
-        let ram_max_2 = (ram_len - 2) as u64;
-        let ram_max_4 = (ram_len - 4) as u64;
-        let ram_max_8 = (ram_len - 8) as u64;
+        let ram_max_1 = effective_ram_len - 1;
+        let ram_max_2 = effective_ram_len - 2;
+        let ram_max_4 = effective_ram_len - 4;
+        let ram_max_8 = effective_ram_len - 8;
         // Sentinel guaranteed never to overlap any offset < ram_len.
         let tohost_off = ram_tohost_offset.unwrap_or(u64::MAX - 32);
 
@@ -911,7 +920,9 @@ impl RiscvCore {
                     }
                     FastOpKind::Ld => {
                         let addr = regs[op.rs1 as usize].wrapping_add(op.imm as i64 as u64);
-                        let off = addr.wrapping_sub(ram_base);
+                        let Some(off) = addr.checked_sub(ram_base) else {
+                            bail_before_op!(i, op);
+                        };
                         if ((addr | off) & 7) != 0 || off > ram_max_8 {
                             bail_before_op!(i, op);
                         }
@@ -922,7 +933,9 @@ impl RiscvCore {
                     }
                     FastOpKind::Lw => {
                         let addr = regs[op.rs1 as usize].wrapping_add(op.imm as i64 as u64);
-                        let off = addr.wrapping_sub(ram_base);
+                        let Some(off) = addr.checked_sub(ram_base) else {
+                            bail_before_op!(i, op);
+                        };
                         if ((addr | off) & 3) != 0 || off > ram_max_4 {
                             bail_before_op!(i, op);
                         }
@@ -933,7 +946,9 @@ impl RiscvCore {
                     }
                     FastOpKind::Lwu => {
                         let addr = regs[op.rs1 as usize].wrapping_add(op.imm as i64 as u64);
-                        let off = addr.wrapping_sub(ram_base);
+                        let Some(off) = addr.checked_sub(ram_base) else {
+                            bail_before_op!(i, op);
+                        };
                         if ((addr | off) & 3) != 0 || off > ram_max_4 {
                             bail_before_op!(i, op);
                         }
@@ -944,7 +959,9 @@ impl RiscvCore {
                     }
                     FastOpKind::Lh => {
                         let addr = regs[op.rs1 as usize].wrapping_add(op.imm as i64 as u64);
-                        let off = addr.wrapping_sub(ram_base);
+                        let Some(off) = addr.checked_sub(ram_base) else {
+                            bail_before_op!(i, op);
+                        };
                         if ((addr | off) & 1) != 0 || off > ram_max_2 {
                             bail_before_op!(i, op);
                         }
@@ -955,7 +972,9 @@ impl RiscvCore {
                     }
                     FastOpKind::Lhu => {
                         let addr = regs[op.rs1 as usize].wrapping_add(op.imm as i64 as u64);
-                        let off = addr.wrapping_sub(ram_base);
+                        let Some(off) = addr.checked_sub(ram_base) else {
+                            bail_before_op!(i, op);
+                        };
                         if ((addr | off) & 1) != 0 || off > ram_max_2 {
                             bail_before_op!(i, op);
                         }
@@ -966,7 +985,9 @@ impl RiscvCore {
                     }
                     FastOpKind::Lb => {
                         let addr = regs[op.rs1 as usize].wrapping_add(op.imm as i64 as u64);
-                        let off = addr.wrapping_sub(ram_base);
+                        let Some(off) = addr.checked_sub(ram_base) else {
+                            bail_before_op!(i, op);
+                        };
                         if off > ram_max_1 {
                             bail_before_op!(i, op);
                         }
@@ -975,7 +996,9 @@ impl RiscvCore {
                     }
                     FastOpKind::Lbu => {
                         let addr = regs[op.rs1 as usize].wrapping_add(op.imm as i64 as u64);
-                        let off = addr.wrapping_sub(ram_base);
+                        let Some(off) = addr.checked_sub(ram_base) else {
+                            bail_before_op!(i, op);
+                        };
                         if off > ram_max_1 {
                             bail_before_op!(i, op);
                         }
@@ -984,7 +1007,9 @@ impl RiscvCore {
                     }
                     FastOpKind::Sd => {
                         let addr = regs[op.rs1 as usize].wrapping_add(op.imm as i64 as u64);
-                        let off = addr.wrapping_sub(ram_base);
+                        let Some(off) = addr.checked_sub(ram_base) else {
+                            bail_before_op!(i, op);
+                        };
                         if ((addr | off) & 7) != 0 || off > ram_max_8 {
                             bail_before_op!(i, op);
                         }
@@ -1008,7 +1033,9 @@ impl RiscvCore {
                     }
                     FastOpKind::Sw => {
                         let addr = regs[op.rs1 as usize].wrapping_add(op.imm as i64 as u64);
-                        let off = addr.wrapping_sub(ram_base);
+                        let Some(off) = addr.checked_sub(ram_base) else {
+                            bail_before_op!(i, op);
+                        };
                         if ((addr | off) & 3) != 0 || off > ram_max_4 {
                             bail_before_op!(i, op);
                         }
@@ -1033,7 +1060,9 @@ impl RiscvCore {
                     }
                     FastOpKind::Sh => {
                         let addr = regs[op.rs1 as usize].wrapping_add(op.imm as i64 as u64);
-                        let off = addr.wrapping_sub(ram_base);
+                        let Some(off) = addr.checked_sub(ram_base) else {
+                            bail_before_op!(i, op);
+                        };
                         if ((addr | off) & 1) != 0 || off > ram_max_2 {
                             bail_before_op!(i, op);
                         }
@@ -1058,7 +1087,9 @@ impl RiscvCore {
                     }
                     FastOpKind::Sb => {
                         let addr = regs[op.rs1 as usize].wrapping_add(op.imm as i64 as u64);
-                        let off = addr.wrapping_sub(ram_base);
+                        let Some(off) = addr.checked_sub(ram_base) else {
+                            bail_before_op!(i, op);
+                        };
                         if off > ram_max_1 {
                             bail_before_op!(i, op);
                         }

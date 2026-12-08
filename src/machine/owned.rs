@@ -173,7 +173,7 @@ impl OwnedMachine {
             hit_tohost: false,
             wrote_ram: false,
         };
-        if self.edited || max_steps == 0 {
+        if self.edited || max_steps == 0 || !self.domain().fast_batch_configured() {
             return Ok(zero);
         }
         #[cfg(test)]
@@ -195,18 +195,23 @@ impl OwnedMachine {
     }
 
     /// Reads and clears a RAM `tohost` exit signal after a fast batch that
-    /// stored to the `tohost` span.
+    /// stored to the `tohost` span, retaining any decoded exit code even if
+    /// clearing reports a failure.
     pub(crate) fn read_and_clear_tohost_if_exit(
         &self,
         address: u64,
         verbose: bool,
-    ) -> Result<Option<u32>, MemoryError> {
-        let value = self
+    ) -> (Option<u32>, Option<MemoryError>) {
+        let value = match self
             .signal_memory()
             .lock()
-            .map_err(|_| MemoryError::Backend("poisoned Platform".into()))?
-            .read_dword(address)?;
-        let (code, clear_error) = crate::executor::RunControl::take_ram_exit(value, || {
+            .map_err(|_| MemoryError::Backend("poisoned Platform".into()))
+            .and_then(|mem| mem.read_dword(address))
+        {
+            Ok(v) => v,
+            Err(err) => return (None, Some(err)),
+        };
+        crate::executor::RunControl::take_ram_exit(value, || {
             let mut memory = self
                 .domain()
                 .platform
@@ -232,11 +237,7 @@ impl OwnedMachine {
                 Some(err) => Err(err),
                 None => Ok(()),
             }
-        });
-        if let Some(err) = clear_error {
-            return Err(err);
-        }
-        Ok(code)
+        })
     }
     pub(crate) fn step_request(
         &mut self,
