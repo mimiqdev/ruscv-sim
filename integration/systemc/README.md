@@ -1,7 +1,7 @@
 # SystemC host integration
 
 This CMake project is the pinned SystemC host for the transport smoke
-(dev-plan D9; nb D7/D8; device D9; htif D8; delay D8). It builds one executable,
+(delay D8). It builds one executable,
 `systemc_smoke`, which hosts one ruscv-sim Machine through the C ABI and
 supplies the guest-RAM target and, under `--uart-target host` and
 `--htif-target host`, the UART and HTIF device windows:
@@ -13,41 +13,41 @@ supplies the guest-RAM target and, under `--uart-target host` and
   non-atomic transactions, grants the containing chunk read-write at zero
   latency through `register_get_direct_mem_ptr`, and invalidates every
   registration before its transport reset discards chunks while keeping the
-  version clock running (direct-memory D10/D13). `b_transport` leaves the
+  version clock running. `b_transport` leaves the
   `delay` argument unchanged, which carries the Hart's local offset: this model
-  adds no delay (quantum D13). Under `--nb` it also registers its AT
+  adds no delay. Under `--nb` it also registers its AT
   `nb_transport_fw` mode: every path applies the access once at `BEGIN_REQ`,
   schedules its phases through a `peq_with_cb_and_phase`, reports its
   `BEGIN_REQ` and applied-access counts and whether a transaction is still open,
   tracks the phases it has scheduled but not delivered so the host's drain can
   wait on them, and withholds a transport reset acknowledgement while a
-  transaction is open (nb D8/D9).
+  transaction is open.
 - `ruscv_initiator.{h,cpp}`: the C ABI `ruscv_target` callbacks mapped onto a
   `simple_initiator_socket` bound to that target. `--dmi` selects the
   `get_direct_mem_ptr` query; the registered `invalidate_direct_mem_ptr`
   forwards to `ruscv_machine_invalidate_direct_mem`, the one ABI entry a
   target may call inside a callback. The callbacks pass the payload's
   `local_offset_fs` in as the `b_transport` delay argument and report only what
-  the target returned above it (quantum D13). A `may_suspend` payload runs the
+  the target returned above it. A `may_suspend` payload runs the
   initiator-owned base protocol with one outstanding transaction instead: the
   driver `SC_THREAD` sends `BEGIN_REQ`, records backward phases with their
   effective host time, sends `END_RESP` after a forward `BEGIN_RESP`, and
-  reports `d = e` (nb D7). Every wait of that process is bounded by
+  reports `d = e`. Every wait of that process is bounded by
   `max_delay_fs + 1` fs: a transaction that is not complete at the timeout is
   retired as an unknown completion, its storage is retained until the target
   lets go of it, and any phase that then takes effect is ignored and counted
-  (nb D9).
+ .
 - `ruscv_payload_extension.h`: the TLM-2.0 payload extension carrying the access
   category, the initiator and the atomic request and response.
-- `uart_target.{h,cpp}`: the host-served UART window (`--uart-target host`,
-  device D9) as a plain callback object behind `ruscv_device`, not a SystemC
+- `uart_target.{h,cpp}`: the host-served UART window (`--uart-target host`)
+  as a plain callback object behind `ruscv_device`, not a SystemC
   module. It models the register set the suite's UART guest uses (RBR/THR, IER,
   IIR/FCR, LCR, MCR, LSR, MSR, SCR, DLL/DLM and 16-byte receive and transmit
   FIFOs), answers an accepted THR write with `RUSCV_TLM_OK` plus one
   `RUSCV_DEVICE_EVENT_UART_TRANSMIT`, echoes each transmitted byte as one
   `uart-console:` line, and counts transactions, reads, writes and bytes.
-- `htif_target.{h,cpp}`: the host-served HTIF window (`--htif-target host`,
-  htif D8) as the same kind of callback object. It answers a dword read with
+- `htif_target.{h,cpp}`: the host-served HTIF window (`--htif-target host`)
+  as the same kind of callback object. It answers a dword read with
   zero, answers an accepted dword write with `RUSCV_TLM_OK` plus one
   `RUSCV_DEVICE_EVENT_HTIF_WRITE` whose value is the guest's eight bytes,
   records each accepted value as one `htif-value:` line, renders the standard
@@ -64,17 +64,17 @@ supplies the guest-RAM target and, under `--uart-target host` and
   a quantum selected also proves each grant return synced its local offset. It
   records the startup thread check and writes `--grant-trace` lines. Every stop
   drains before it destroys the handle when a transaction was retired, and
-  probes the transport reset first while the target still holds it (nb D9).
+  probes the transport reset first while the target still holds it.
   The `--stop-after-grants` control stops it deliberately, without a result;
   `--fault-keep-offset` and `--fault-decrease-delay` are the quantum contract's
   two fault-option controls, the five non-blocking options are the same kind of
-  control for the AT path (nb §4), `--uart-target` with the three device
-  options selects and breaks the host UART (device §4), `--htif-target`
-  with the three HTIF options does the same for the endpoint (htif §4), and
+  control for the AT path, `--uart-target` with the three device
+  options selects and breaks the host UART, `--htif-target`
+  with the three HTIF options does the same for the endpoint, and
   `--fault-device-delay-above-max` breaks either host window's annotation
   (delay §4).
 
-See `docs/integration/systemc-tlm.md`
+See [`docs/integration/systemc-tlm.md`](../../docs/integration/systemc-tlm.md)
 for the mapping, ownership and time rules.
 
 ## Prerequisites
@@ -146,20 +146,20 @@ backward call forwards each one to `ruscv_machine_invalidate_direct_mem` and
 the forwarded count is reported at exit.
 
 `--nb` makes the target declare that it suspends host time and selects the AT
-base-protocol path for every `may_suspend` transaction (nb D7/D8). The
+base-protocol path for every `may_suspend` transaction. The
 declaration travels in `ruscv_target.suspends_host_time`, the payload's
 `may_suspend` and `host_elapsed_fs` carry the flag and the measured host time,
-and each grant's own `host_elapsed_fs` is its accumulated `W` (nb D5/D6).
+and each grant's own `host_elapsed_fs` is its accumulated `W`.
 `--nb-latency <fs>` sets the target latency lambda and its declared
 per-transaction maximum (default 0, at most 10^15 fs), and `--nb-path` selects
 `accepted`, `updated`, `early`, `annotated` or `completed`. `--nb-latency` and
 `--nb-path` without `--nb` are usage errors, and `--nb` with a non-zero
 `--quantum` is refused by `ruscv_machine_create`. `--grant-trace <path>` writes
 one line per grant with `consumed_fs`, `committed_end_fs` and `host_elapsed_fs`
-for the smoke's per-grant comparisons (nb D10).
+for the smoke's per-grant comparisons.
 
 `--quantum <ticks>` selects temporal decoupling in Platform ticks (zero is off)
-and travels in the C ABI target table (quantum D12/D13). The Machine may then
+and travels in the C ABI target table. The Machine may then
 run ahead of the kernel clock by a bounded local offset; the callback's `delay`
 argument carries that offset, `RamTarget` adds nothing to it, and the initiator
 reports only the delay above it, so `committed_end_fs` stays exactly the amount
@@ -175,7 +175,7 @@ delay exceeds the maximum and the run must fail. The second lowers the target's
 delay below the offset it received, and that run must fail too. Each failure has
 its own diagnostic, and a control that passes in the smoke is a smoke failure.
 
-The five non-blocking fault options are the AT path's controls (nb §4), also
+The five non-blocking fault options are the AT path's controls, also
 taken one at a time. `--fault-late-response`, `--fault-uncounted-elapsed` and
 `--fault-short-delay` require `--nb`; they delay the first AT access's final
 phase to one tick past the declared maximum, hide the reported host elapsed time
@@ -185,7 +185,7 @@ must not be combined with `--nb`: they wait one tick in `b_transport` and in
 `transport_dbg`. Each must fail the run with its own diagnostic, and a control
 that passes is a smoke failure.
 
-`--uart-target in-tree|host` selects the UART window's target (device D9). The
+`--uart-target in-tree|host` selects the UART window's target. The
 default `in-tree` keeps the Rust `Uart16550`; `host` creates a `UartTarget` and
 attaches it through `ruscv_machine_attach_device` after create and before the
 first load, so the Machine reads the window through the C ABI's device table.
@@ -193,7 +193,7 @@ The host target serves one device transaction per validated register access with
 zero host elapsed time, and annotates zero delay unless `--device-delay-fs` sets
 one. Any other value is a usage error.
 
-The three device fault options are the device contract's §4 controls. Each
+The three device fault options are negative controls. Each
 requires `--uart-target host` and is a usage error with the in-tree selection.
 `--fault-uart-no-lsr` answers LSR without the transmit-holding-empty bit, so
 `hello` exhausts its turn bound instead of passing; `--fault-uart-wait` waits one
@@ -202,7 +202,7 @@ fails the access; `--fault-uart-event-on-fault` reports a transmit event with
 `RUSCV_TLM_ADDRESS_ERROR`, which fails as a protocol failure of that access. A
 control that passes is a smoke failure.
 
-`--htif-target in-tree|host` selects the HTIF endpoint's target (htif D8). The
+`--htif-target in-tree|host` selects the HTIF endpoint's target. The
 default `in-tree` keeps the Rust endpoint; `host` creates an `HtifTarget` and
 attaches it through `ruscv_machine_attach_device` as `RUSCV_DEVICE_HTIF` 1 after
 create and before the first load, either alone or beside a host UART target. The
@@ -215,7 +215,7 @@ existing `config.htif_write` sink and the existing exit decode, so an exit word
 stops the run on that turn exactly as the in-tree endpoint does and a host that
 omits the event leaves no exit fact. Any other selection is a usage error.
 
-The three HTIF fault options are the HTIF contract's §4 controls. Each requires
+The three HTIF fault options are negative controls. Each requires
 `--htif-target host` and is a usage error with the in-tree selection.
 `--fault-htif-drop-event` answers the exit word's write with `RUSCV_TLM_OK` and
 no event while the console writes keep theirs, so no exit fact exists and the
@@ -255,7 +255,7 @@ fail on host elapsed time.
 At exit the host reports the initiator's late-phase count, its retirement count,
 the forward `END_RESP` phases its drain sent with the host time of the one it
 sent, and whether the target still holds a transaction. A normal `--nb` pass
-reports zero late phases (nb D9). It also reports each device target's selection
+reports zero late phases. It also reports each device target's selection
 (`host` or `in-tree`): the UART target's transaction count, its read and write
 counts and the transmitted byte sequence, which the smoke checks against the
 guest's fixed `Hello!\n`; and the HTIF target's transaction, read, write, value

@@ -1472,10 +1472,8 @@ The current repository evidence that motivates this contract includes:
   [`src/tlm/payload.rs`](../../../src/tlm/payload.rs),
   [`src/tlm/status.rs`](../../../src/tlm/status.rs), and
   [`src/tlm/traits.rs`](../../../src/tlm/traits.rs).
-- Existing debugger and breakpoint/watchpoint boundaries:
-  `src/debug/mod.rs`,
-  `src/debug/breakpoint.rs`, and
-  `src/debug/watchpoint.rs`.
+- The debugger and breakpoint/watchpoint boundaries under src/debug that existed
+  when this ADR was accepted (removed with the unused GDB RSP debugger in Stage 6 U6).
 - Focused component/integration evidence for executor behavior, traps, privilege,
   CSR state, peripherals, TLM, translation, and MMU effects:
   [`tests/executor.rs`](../../../tests/executor.rs),

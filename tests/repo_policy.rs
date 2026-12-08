@@ -326,6 +326,57 @@ fn top_level_modules_have_doc_summaries() {
     );
 }
 
+/// Inline code spans outside fenced blocks, with their 1-based line numbers.
+fn code_spans(text: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut fenced = false;
+    for (i, line) in text.lines().enumerate() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if !fenced {
+            out.extend(line.split('`').skip(1).step_by(2).map(|span| (i + 1, span)));
+        }
+    }
+    out
+}
+
+#[test]
+fn current_docs_name_existing_paths() {
+    let mut missing = Vec::new();
+    for path in markdown() {
+        let name = rel(&path);
+        if is_archived(&path) || name == "CHANGELOG.md" {
+            continue;
+        }
+        let text = read(&path);
+        for (line, span) in code_spans(&text) {
+            let cited = span.split(':').next().unwrap_or("").trim_end_matches('/');
+            let plain = cited
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_-./".contains(c));
+            let top = cited.split('/').next().unwrap_or("");
+            // Only spans rooted in a tracked top-level directory are repo paths;
+            // `target/` is build output and others are host or URL paths.
+            let repo_path = plain
+                && cited.contains('/')
+                && top != "target"
+                && !top.is_empty()
+                && root().join(top).is_dir();
+            let here = path.parent().unwrap_or(root());
+            if repo_path && !root().join(cited).exists() && !here.join(cited).exists() {
+                missing.push(format!("{name}:{line}: {span}"));
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "current docs name paths that do not exist:\n{}",
+        missing.join("\n")
+    );
+}
+
 #[test]
 fn rust_sources_cite_existing_docs() {
     let mut missing = Vec::new();

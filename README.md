@@ -34,15 +34,15 @@ A7 时项目自建 ELF 和 ACT4 选择集各自有 51 个用例；A8 新增七�
 整数/浮点 load/store 当时已接入验证过的 raw physical boundary。
 `rv64ima`/`rv64imac` 下公开 Hart 上的浮点指令仍全部触发非法指令异常，不产生数据访问或
 FPR/FCSR 效果。FP profile 下 F/D 指令通过 `src/fpu/arith` 的 U2 算术核心执行（U3a）：
-舍入模式、异常标志、NaN-boxing 与 FS-Dirty 规则见已归档的 F/D 合同 D4–D7。
-Zcd 展开（该合同 D8）与 FP profile 下 FPR/`fcsr` 的 commit log 文本（该合同 D9）见
+舍入模式、异常标志、NaN-boxing 与 FS-Dirty 规则由 `src/fpu/arith` 及其测试定义。
+Zcd 展开与 FP profile 下 FPR/`fcsr` 的 commit log 文本见
 `tests/fd_u3b_zcd_log.rs` 与 `tools/zca/README.md`。
 A8 之后 AMO/LR/SC
 在标准路径上通过同一验证数据端口发送原子 envelope（每指令恰好一个），旧
 `RiscvCore::new` 构造保留类型化兼容性适配路径；原子行为的认证边界仍受 A7/A8
 评估约束。
 
-当前唯一 Current 合同见 [`docs/dev-plan.md`](docs/dev-plan.md)；已完成里程碑的完整合同保存在 Git 历史中。以下为历史记录：Stage 5 的完整合同归档保留全部正文，于 Stage 5→6 轮换合并（PR #96）正式完成。Stage 6 决策 D0–D15 于 2026-10-19 由所有者批准；D0–D14 为推荐选项，D15 为 `cmderr=3`。Stage 5 决策 D0–D9 于 2026-10-16 13:08 CST 由所有者按推荐选项批准；提案快照不是第二份当前合同。A10 由 PR #71 于 2026-10-08 激活，PR #72 于 2026-10-10 交付，其完整合同归档与实现收尾记录已在 A10 到 Stage 4 的轮换合并时归档。Stage 4 决策由 PR #75 记录，激活为 2026-10-11 UTC 的所有者授权；提案快照不是第二份当前合同。A8 的有界收尾评估及完整合同归档记录不代表 RV64A 认证或完整 VP 集成。后续技术顺序参考post-A7 路线图提案；该 Draft 不是另一份当前合同。
+当前唯一 Current 合同见 [`docs/dev-plan.md`](docs/dev-plan.md)，已接受的架构决策见 `docs/architecture/decisions/`。已完成里程碑的合同、评估与提案保存在 Git 历史中，不是当前依据。
 
 ## 快速开始
 
@@ -67,7 +67,7 @@ docker pull ghcr.io/mimiqdev/ruscv-sim-dev:main
 ARM64 版本。裸机交叉工具链面向 freestanding guest，不预装目标端 libc 或
 libstdc++。
 
-镜像内容、版本策略和非默认 UID/GID 用法见 开发环境说明。
+镜像内容与工具链版本 pin 见 `Dockerfile`。
 
 ```bash
 cargo build --release
@@ -94,7 +94,7 @@ cargo run -- run path/to/program.elf --max-cycles 100000
 | `--isa <PROFILE>` | 选择 Machine ISA profile：`rv64imafdc`（默认，+F/D+Zca，IALIGN=16、`misa` `0x800000000014112D`）、`rv64ima`（IALIGN=32、`misa` `0x8000000000141101`）、`rv64imac`（Zca：16-bit parcel 取指、IALIGN=16、`misa` `0x8000000000141105`）、`rv64imafd`（+F/D、IALIGN=32、`misa` `0x8000000000141129`）。FP profile 提供 32 个普通 64-bit FPR、`fflags`/`frm`/`fcsr`、可写 `mstatus.FS`，以及只读且由 `FS==Dirty` 派生的 `SD`；FP profile 下全部 F/D 指令在公共 Hart 路径上执行，且 commit log 按 pinned Spike 格式打印 FPR 与 `fcsr` 写入；`rv64imafdc` 另支持 Zcd 压缩双精度加载/存储，`rv64imac`/`rv64imafd` 下 Zcd 仍按非法指令陷入。profile 不会从 ELF `e_flags` 推断，运行期间不可改变 |
 | `--transport <KIND>` | 选择 guest-RAM 传输：`native`（默认，现有 `SimpleMemory` 路径，行为不变）或 `tlm`。`tlm` 通过 blocking `b_transport` 目标服务全部 RAM 访问，并使用 in-tree 零延迟 Rust RAM target；它要求 native Platform（`Flat` + `tlm` 是配置错误）。镜像安装、`tohost` 轮询、`read_mem`/`write_mem`/`Machine::memory()` 与签名提取走 `transport_dbg`，不计为事务。标注延迟按声明的 Platform tick 周期（默认 1 ns）换算并计入 `mtime`：能整除时精确换算，否则向上取整；超过 target 声明的单事务最大值是 simulator failure，SBA 与 Debug Mode 的延迟只校验、不计时。U2 之前原子操作以原生 access-fault 原因失败关闭 |
 | `--dmi` | 允许 target 为 guest RAM 的取指、load 与 store 授予 host 指针（TLM Direct Memory Interface）。要求 `--transport tlm`；单独使用是 CLI 错误（状态 2） |
-| `--quantum <TICKS>` | 选择 temporal-decoupling quantum（Platform tick）：Hart 的本地时间最多领先 committed time 一个 quantum，在阈值与合同的强制同步点同步（quantum D2–D5）。要求 `--transport tlm`；不带该传输时无论取值（含 `--quantum 0`）都是 CLI 错误（状态 2）。省略或 0 是精确运行，stdout 与不带该选项时逐字节相同；选中时结果多一行 `Quantum:`（`ticks`、`syncs`、`interrupt_latency_bound_ticks`，`Q` ≥ 2 另标 `reduced accuracy`）。`Q` = 1 每个边界同步且精确，`Q` ≥ 2 是 ADR-0004 §6.3 的降低精度请求，时间派生的定时器识别最多晚 `Q - 1 + t` tick |
+| `--quantum <TICKS>` | 选择 temporal-decoupling quantum（Platform tick）：Hart 的本地时间最多领先 committed time 一个 quantum，在阈值与合同的强制同步点同步。要求 `--transport tlm`；不带该传输时无论取值（含 `--quantum 0`）都是 CLI 错误（状态 2）。省略或 0 是精确运行，stdout 与不带该选项时逐字节相同；选中时结果多一行 `Quantum:`（`ticks`、`syncs`、`interrupt_latency_bound_ticks`，`Q` ≥ 2 另标 `reduced accuracy`）。`Q` = 1 每个边界同步且精确，`Q` ≥ 2 是 ADR-0004 §6.3 的降低精度请求，时间派生的定时器识别最多晚 `Q - 1 + t` tick |
 
 `--transport tlm --dmi` 启用 TLM Direct Memory Interface：target 可以在完成的非原子事务上设置 `dmi_allowed`
 提示，适配器据此按该访问的方向查询一次 `get_direct_mem_ptr`，并把合法 grant 保存在适配器内部的有界 region
@@ -113,7 +113,7 @@ A/D 更新的每一段包络始终各是一次 `b_transport`；guest LR 会打�
 在强制 system-bus 访问下插入、命中并移除软件断点。
 
 `--quantum` 是同一 TLM 路由上的 temporal-decoupling 选择：`Q` 非零时每个 turn 的 `advance` 进入本地偏移
-`O`，而不是直接推进 committed time `C`；`O >= Q` 在每个边界同步，§3 的强制同步点（设备访问、`tohost`、
+`O`，而不是直接推进 committed time `C`；`O >= Q` 在每个边界同步，强制同步点（设备访问、`tohost`、
 WFI、调试、single step、失败、run stop、quiesce、`u64` 回绕）则无条件同步。一次同步把 `C` 设为 `L = C + O`
 并清零 `O`，不做 target 调用、不计延迟、不改 `mcycle`/`minstret`。`Q` = 0 完全不建本地偏移，走轮换前的
 路径。`--quantum` 可与 `--dmi`、`--rbb-port` 组合。
@@ -125,8 +125,7 @@ WFI、调试、single step、失败、run stop、quiesce、`u64` 回绕）则无
 `--transport tlm --dmi --quantum 1024`，并要求 `Quantum:` 行的 `syncs` 严格低于 `Cycles:`。
 `scripts/debug_attach.sh` 有一条 `--transport tlm --quantum 1024` 的实时 attach 会话：连接后以 system-bus
 访问读 `mtime`，resume 到 guest 装载的定时器 compare 后再读一次，resume 经过定时器陷入并读取 guest 记录的
-D8 延迟；该会话只断言 `Q - 1 + t` 上界，不断言某个精确延迟，因为调试器自身的 F4 同步会移动阈值同步的相位
-（quantum D6）。
+延迟；该会话只断言 `Q - 1 + t` 上界，不断言某个精确延迟，因为调试器自身的 F4 同步会移动阈值同步的相位。
 
 `--transport tlm` 的 RAM 路径与 native 使用同一 Hart、地址映射和 DM 规则：一次物理访问对应恰好一次
 blocking 事务，长度等于访问宽度、原始字节按物理地址递增排列，状态的 guest 可见性、host/protocol/unknown
@@ -141,10 +140,10 @@ blocking 事务，长度等于访问宽度、原始字节按物理地址递增�
 字段（`MachineConfig::new` 选择 `false`，`dmi` 与 native 的组合是同一配置错误）、`BlockingTarget`
 上两个带默认实现且不提供任何能力的直接内存方法，以及 `BlockingTransaction` 上的
 `is_dmi_allowed`／`set_dmi_allowed` hint 访问器；`dmi` 的公开行为见上文 `--dmi` 段。以上是既有公开类型上
-全部的公开变更，D2 的 “no other public signature changes” 按字面成立。U2 曾把 `AmoTransform::operation()`、
+全部的公开变更。U2 曾把 `AmoTransform::operation()`、
 `AmoOperation::kind()` 与 `AmoOperation::from_kind()` 加为公开方法，现按 2026-11-05 的所有者决定收窄为
 `pub(crate)`，方法体与行为不变。本里程碑其余新增都是新的公开项（blocking 适配词表、`capi` 模块与
-D3/D5/D8 的新词表类型），不是既有类型的公开签名变化。`RiscVSimulator` 与其余 `load_and_run*` facade
+新词表类型），不是既有类型的公开签名变化。`RiscVSimulator` 与其余 `load_and_run*` facade
 仍走 native 路径；唯一例外是 `load_and_run_file_with_config`，它按给定 `MachineConfig` 的选择生效。
 
 Commit log 在 Hart 完成指令后消费其事实记录，不重新取指或在 Runner 中比较寄存器快照。
@@ -179,7 +178,7 @@ cc -std=c11 -Iinclude host.c target/debug/libruscv_sim.a -lpthread -ldl -lm
 `ruscv_machine_boundary`／`ruscv_machine_result` → `ruscv_machine_reset` →
 `ruscv_machine_invalidate_direct_mem`（可选）→ `ruscv_machine_destroy`。grant 返回本次消费的建模时间（完成的 turn、idle 跳进与 transport
 延迟）与本 grant 内已在回调中流逝的 host 时间；内核等待 `consumed_fs - host_elapsed_fs` 后提交全局时间，
-没有 host 时间流逝时就是 `consumed_fs`（nb D5）。早于 Machine 已提交时间的起点是 adapter 失败，reset 重启纪元。
+没有 host 时间流逝时就是 `consumed_fs`。早于 Machine 已提交时间的起点是 adapter 失败，reset 重启纪元。
 截止时间前先形成该 turn 的保守完成上界，放不下的 turn 不启动，并以 `deadline_blocked`、
 剩余 slack 与被拒绝的上界报告（ADR-0004 §7.2）。
 
@@ -191,7 +190,7 @@ payload 缓冲区由 Rust 拥有且只在一次回调内有效。Rust panic 在�
 回调返回值或 host stop 都不会变成 ruscv-sim 的终态结果。未知完成毒化 transport，只有 target
 确认 transport reset 后的 `ruscv_machine_reset` 才能重新安装镜像并继续。
 回调表中可空的 `get_direct_mem_ptr` 选择 TLM Direct Memory Interface，`NULL` 表示不提供且行为与 `dmi`
-关闭一致；`ruscv_payload` 的 `dmi_allowed` 是唯一的 grant 触发 hint。头文件完整陈述 target 的 D10
+关闭一致；`ruscv_payload` 的 `dmi_allowed` 是唯一的 grant 触发 hint。头文件完整陈述 target 的
 义务（指针寿命、别名、逐字节原子访问与 invalidate-before-free 顺序），malformed grant 是被查询访问的
 protocol failure。`ruscv_machine_invalidate_direct_mem` 是唯一允许在回调内与被毒化句柄上调用的入口
 （仍限创建线程），只访问 target wrapper 的 `BlockingDirectMemRegistry`；其它入口仍拒绝回调再入。
@@ -199,7 +198,7 @@ protocol failure。`ruscv_machine_invalidate_direct_mem` 是唯一允许在回�
 grant 时间字段与过早起点拒绝、跨线程与再入拒绝、panic 毒化、不通过的 TLM 状态、未知完成后的 reset，
 以及 grant、NULL 回调、denial、grant 之间与回调内的 invalidation 和 reset 后的 grant 恢复。
 
-non-blocking 合同在同一 ABI 上追加挂起支持（nb D5/D6）：`ruscv_target` 末尾新增
+non-blocking 合同在同一 ABI 上追加挂起支持：`ruscv_target` 末尾新增
 `int32_t suspends_host_time`（非零表示该 target 允许在 `may_suspend` 事务里让 host 时间流逝，声明在
 create 时复制并跨 reset 保留），`ruscv_payload` 末尾新增请求字段 `int32_t may_suspend` 与响应字段
 `uint64_t host_elapsed_fs`，`ruscv_grant` 在 `facts` 之后新增 `uint64_t host_elapsed_fs`（本 grant 的
@@ -213,7 +212,7 @@ consumed_fs` 时不再提交时间而是 host failure（unless already failed）
 既有 offset，因此 ABI 与上一版头文件不二进制兼容，宿主必须针对新头文件重新编译。布局 pin 与上述规则见
 `include/ruscv_sim.h`、`src/capi/tests.rs` 与 `tests/capi/smoke.c`。
 
-TLM-Modeled Devices 合同在同一 ABI 上追加设备表（device D8）：`ruscv_device` 携带
+TLM-Modeled Devices 合同在同一 ABI 上追加设备表：`ruscv_device` 携带
 `window_base`、`window_size`、`user` 与 `b_transport`/`receive`/`transport_reset` 三个必填回调，
 `user` 必须活到 `ruscv_machine_destroy`。`ruscv_payload` 末尾新增 `device_event`
 （`RUSCV_DEVICE_EVENT_NONE`／`RUSCV_DEVICE_EVENT_UART_TRANSMIT`／`RUSCV_DEVICE_EVENT_HTIF_WRITE`），
@@ -221,7 +220,7 @@ TLM-Modeled Devices 合同在同一 ABI 上追加设备表（device D8）：`rus
 `local_offset_fs`、`host_elapsed_fs`、`may_suspend` 与 `dmi_allowed` 必须为零（`delay_fs` 的规则见本节末），事件的值取自
 该次访问自身的写数据；上述字段非零、改动的 request、与窗口不匹配的 tag、或非 `Ok` 状态上的事件都是该次访问的
 协议失败。`RUSCV_DEVICE_HTIF` 窗口的读不发布事件，接受的写上报一个 `RUSCV_DEVICE_EVENT_HTIF_WRITE`，
-其值必须等于请求的八个数据字节（htif D10）；`Read` 上报事件在两个窗口都是该次访问的协议失败。
+其值必须等于请求的八个数据字节；`Read` 上报事件在两个窗口都是该次访问的协议失败。
 `ruscv_machine_attach_device(machine, window, &device)` 的 `window` 是 `RUSCV_DEVICE_UART` 0
 （`0x1000_0000`/`0x100`）或 `RUSCV_DEVICE_HTIF` 1（`0x4000_8000`/8），必须在 create 之后、首次
 `ruscv_machine_load_elf` 之前调用，一个窗口一张表、每个窗口只 attach 一次：NULL handle、NULL 表、
@@ -246,7 +245,7 @@ in-tree 设备标注零、in-tree RAM target 声明上限为零，公开 CLI 没
 ## SystemC 宿主（blocking TLM U6 / non-blocking U3–U5 / device U4 / htif U3–U4 / delay U3）
 
 `integration/systemc/` 是 pinned SystemC 宿主：Accellera SystemC 3.0.2（commit
-`70b0fc8e4a74acc677b0fc73cea08f940c2115d5`，归档的 blocking-transport 合同 D9 的选择）以 C++17 构建为静态库，
+`70b0fc8e4a74acc677b0fc73cea08f940c2115d5`）以 C++17 构建为静态库，
 连同 TLM-2.0 头文件安装在开发镜像的 `/opt/systemc`（`SYSTEMC_HOME`）；镜像构建校验检出的 commit
 与 `SYSTEMC_3_0_2` 版本宏，并编译运行一个真实 SystemC/TLM 程序。该宿主用 `simple_target_socket`
 提供零延迟 blocking RAM target（`b_transport`、`transport_dbg`、transport reset 与原子扩展），
@@ -261,10 +260,10 @@ in-tree 设备标注零、in-tree RAM target 声明上限为零，公开 CLI 没
 `--quantum <ticks>` 把该选择放进 C ABI target 表（`ruscv_target.quantum_ticks`，零为关闭）：Machine 可在所
 选量子内领先内核时钟一段本地偏移，`b_transport` 的 `delay` 实参携带该偏移，RAM target 不添加任何延迟，
 initiator 只上报 `delay - offset`；一次被计数的 turn 边界 sync 会结束 grant，且每次 grant 返回先同步，所以
-`wait()` 之后内核时钟仍等于 `committed_end_fs`。合同 §4 的两个故障选项 `--fault-keep-offset` 与
+`wait()` 之后内核时钟仍等于 `committed_end_fs`。两个故障选项 `--fault-keep-offset` 与
 `--fault-decrease-delay` 要求 `--quantum`；smoke 在 `--quantum 1024` 与默认零上限下运行它们，各自必须以具名诊断失败。
 
-`--uart-target in-tree|host` 选择 UART 窗口的 target（device D9）：默认 `in-tree` 保留 Rust
+`--uart-target in-tree|host` 选择 UART 窗口的 target：默认 `in-tree` 保留 Rust
 `Uart16550`，`host` 在 create 之后、首次 load 之前经 `ruscv_machine_attach_device` 挂上宿主
 `UartTarget`（`integration/systemc/uart_target.{h,cpp}`，普通回调对象而非 SystemC module）。
 该 target 模拟 RBR/THR、IER、IIR/FCR、LCR、MCR、LSR、MSR、SCR、DLL/DLM 与 16 字节收发 FIFO，对
@@ -275,14 +274,13 @@ DLAB 清零的已接受 THR 写回 `RUSCV_TLM_OK` 加一个 `RUSCV_DEVICE_EVENT_
 cycle 上界）、在 `b_transport` 内等待一个 tick 并报 host elapsed、以及以 `RUSCV_TLM_ADDRESS_ERROR`
 报 transmit 事件；每个都必须以自己的断言失败。
 
-`--htif-target in-tree|host` 选择 HTIF 端点（`0x4000_8000`/8）的 target（htif D8）：默认 `in-tree` 保留
+`--htif-target in-tree|host` 选择 HTIF 端点（`0x4000_8000`/8）的 target：默认 `in-tree` 保留
 Rust 端点，`host` 在 create 之后、首次 load 之前用同一窗口索引表 attach `RUSCV_DEVICE_HTIF` 1，可与宿主
 UART target 同时存在。宿主 `HtifTarget`（`integration/systemc/htif_target.{h,cpp}`）也是普通回调对象：一次
 已验证的 dword 访问是一笔 `b_transport`，读应答是它自己的寄存器状态（smoke 固定为零，给 parity 检查一个
 不动点），接受的写回 `RUSCV_TLM_OK` 加恰好一个 `RUSCV_DEVICE_EVENT_HTIF_WRITE`，其值必须等于请求的八个
-字节（htif D10）。发布值就是响应的八个写字节，继续走既有 `config.htif_write` 单一 sink 与既有退出解码：
-接受写在设备访问内让 sink 发布一次、store 随后退役、运行循环在同一个 turn 上判定 `PlatformExit`
-（htif D4/D5），宿主不能停运行、选择退出码、清除信号或抑制退役的 store；漏报 event 就不存在退出事实，
+字节。发布值就是响应的八个写字节，继续走既有 `config.htif_write` 单一 sink 与既有退出解码：
+接受写在设备访问内让 sink 发布一次、store 随后退役、运行循环在同一个 turn 上判定 `PlatformExit`，宿主不能停运行、选择退出码、清除信号或抑制退役的 store；漏报 event 就不存在退出事实，
 运行走到 turn bound 后失败。
 target 把标准 console 设备（device 1、command 1、payload 字节）的字节渲染成一行 `htif-console:` 作为宿主
 输出，crate 不解析任何 HTIF device code，也不把 HTIF 值送进 `config.uart_output`；`receive` 从不被调用。
@@ -328,7 +326,7 @@ invalidate-all 会额外转发一次）。两个 guest 另各跑 `--quantum 1` �
 退出码与 commit log 仍须与 native 逐字节一致，内核时钟比较次数须等于 grant 数，且 `--quantum 1024` 的
 grant 数须严格低于同一 guest 的 `--quantum 1`；两个故障选项在 `--quantum 1024` 下各须以各自诊断失败。
 non-blocking 遍覆盖五条返回路径在 λ = 0 与 1500000 fs 下的 parity、`--grant-trace` 逐 grant 等式与
-D10 三项求和、`--dmi` AT 计数严格低于非直接遍，并要求 `--nb --quantum` 与非阻塞用法错误被拒绝、正常
+三项求和、`--dmi` AT 计数严格低于非直接遍，并要求 `--nb --quantum` 与非阻塞用法错误被拒绝、正常
 `--nb` 遍的 late phase 数为零；五个 non-blocking 故障选项各以自己的断言失败。`hello` 另在
 `--uart-target in-tree` 与 `--uart-target host` 下各跑 baseline、`--dmi`、`--nb` 与 `--quantum 1024`：
 两种选择的退出码与 commit log 都必须与 native 一致，in-tree 遍的宿主设备事务数必须为零，host 遍的事务数必须
@@ -352,27 +350,24 @@ host-elapsed 诊断失败。没有项目 guest 同时访问两个窗口，两窗
 `cargo build`／`cargo test --all-features` 不需要 C++ 工具链或 SystemC。Linux x86-64 only。
 
 选定的 blocking 映射、FFI 所有权与线程、错误映射、时间单位、再入与停止行为、构建与版本 pin 的规范说明见
-SystemC/TLM 边界。
+[SystemC/TLM 边界](docs/integration/systemc-tlm.md)。
 
-quantum／同步策略已由归档的 quantum 合同实现：`MachineConfig.quantum`（Platform tick，0 为
-关闭）、本地偏移 `O` 与锚点 `E`、阈值同步、§3 的强制同步点、D9 的 tick 守恒与 D8 的延迟上界，以及
+quantum／同步策略已实现：`MachineConfig.quantum`（Platform tick，0 为
+关闭）、本地偏移 `O` 与锚点 `E`、阈值同步、强制同步点、tick 守恒与延迟上界，以及
 `BoundaryFacts.quantum` 的降低精度报告；公共入口 `run --quantum <ticks>`、guest suite 的
 `--quantum 1` 与 `--quantum 1024` 两遍、实时 debug-attach 会话、C ABI 的 `quantum_ticks`／grant 侧字段／
 `local_offset_fs`，以及 SystemC smoke 的 `--quantum` 与两个故障选项均见上文。实现证据由
 `src/machine/tests.rs`、`src/capi/tests.rs`、`tests/quantum_cli.rs`、`tests/tlm_u4_guest_parity.rs`、
-`scripts/run_elf_tests.sh` 与 `scripts/test_systemc_smoke.sh` 提供。该合同于 2026-11-06 在 PR #214 完成，
-已归档为 quantum 合同。
+`scripts/run_elf_tests.sh` 与 `scripts/test_systemc_smoke.sh` 提供。
 
-non-blocking（base protocol）传输与可挂起回调已由归档的 non-blocking 合同实现：Rust 侧的
+non-blocking（base protocol）传输与可挂起回调已实现：Rust 侧的
 `BlockingTarget::suspends_host_time`、`BlockingTransaction` 的 `may_suspend`/`host_elapsed` 与
 `BoundaryFacts::host_elapsed_femtoseconds`，C ABI 的挂起声明、payload 的请求/响应字段与 grant 的 host
 elapsed 增量，SystemC 的 `--nb` AT 路径、超时退休、late phase 与 drain，以及五个故障选项，均见上文各节。
 实现证据由 `src/blocking/tests.rs`、`src/machine/tests.rs`、`src/capi/tests.rs`、`tests/capi/smoke.c`、
 `scripts/test_systemc_smoke.sh` 与 `scripts/debug/stage6-mutations`（15 个 `nb-u1-*`/`nb-u2-*` 控制）提供。
-该合同于 2026-11-07 在 PR #225 完成，已归档为
-non-blocking 合同。
 
-TLM 建模设备已由归档的 devices 合同实现到 U5：UART 窗口（`0x1000_0000`/`0x100`）与 HTIF 端点
+TLM 建模设备已实现：UART 窗口（`0x1000_0000`/`0x100`）与 HTIF 端点
 （`0x4000_8000`/8）在 TLM 路由上成为 blocking device target，默认由 in-tree Rust 设备应答，SystemC
 宿主可经 C ABI 的 `ruscv_machine_attach_device` 替换 UART；一次设备访问是一笔零 host elapsed 的
 `b_transport` 事务，被接受的 THR 写至多上报一个 `UartTransmit` 事件。该合同要求设备访问零延迟；宿主设备
@@ -383,11 +378,9 @@ Platform 状态，`mtime`/`mtimecmp` 与四条中断线不由 target 拥有。�
 `src/blocking/device_tests.rs`、`src/executor_device_tests.rs`、`src/machine/tests.rs`、
 `src/capi/tests.rs`、`tests/capi/smoke.c`、`scripts/test_systemc_smoke.sh` 与
 `scripts/debug/stage6-mutations`（18 个 `device-u1-*`／`device-u2-*`／`device-u3-*` 控制）提供；端到端
-支持仅限于这些测试展示的范围。规范映射与开放项见 SystemC/TLM 边界。
-该合同于 2026-11-08 在 PR #236 完成，已归档为 devices 合同。
+支持仅限于这些测试展示的范围。
 
-Host HTIF 服务已由 2026-11-08 批准的合同（host-HTIF 合同，2026-11-08 在 PR #246 完成并归档）实现：U1–U3 交付
-运行时路径，U4 完成文档与验收收尾。同一 window-indexed 设备表追加 `RUSCV_DEVICE_HTIF` 1
+Host HTIF 服务已实现：同一 window-indexed 设备表追加 `RUSCV_DEVICE_HTIF` 1
 （`0x4000_8000`/8），SystemC 宿主可经 C ABI 应答端点的 dword 读写，接受写上报的 `HtifWrite` 值继续送入
 现有 `config.htif_write` 单一 sink 与现有退出判定。Rust 侧选择是 `MachineConfig.devices` 的私有 HTIF 槽
 （`with_htif`／`with_uart_and_htif`，要求 `Transport::Tlm` 与 `PlatformKind::Native`），C ABI 侧是
@@ -399,12 +392,11 @@ guest `htif_u3_console` 与三个 HTIF 故障选项。实现证据由 `src/block
 控制）提供；端到端支持仅限于这些测试展示的范围。已知限制：C ABI 没有 HTIF 写的逐值 sink 入口，所以
 SystemC 只通过运行停止、turn bound 与被拒写在 target 接受序列中的缺席来观察发布，sink 级发布规则由
 Rust 测试证明；`HtifTarget` 的读应答固定为零、只渲染标准 console 设备的 putchar 命令，且不暴露
-fromhost 或 host-to-guest 输入。规范映射、运行停止规则与限制见
-SystemC/TLM 边界。
+fromhost 或 host-to-guest 输入。规范映射、运行停止规则与限制见 [SystemC/TLM 边界](docs/integration/systemc-tlm.md)。
 
 当前合同是 2026-11-08 批准的 [设备延迟标注合同](docs/dev-plan.md)（Device Delay Annotation）。U1–U3 交付
 Rust 计费、C ABI 与 SystemC 宿主（PR #252–#254），U4 是文档与验收收尾，不改变模拟器运行时行为。规则、选项与限制见
-上文 C ABI 与 SystemC 两节和 SystemC/TLM 边界。实现证据由
+上文 C ABI 与 SystemC 两节和 [SystemC/TLM 边界](docs/integration/systemc-tlm.md)。实现证据由
 `src/blocking/device_tests.rs`、`src/executor_device_tests.rs`、`src/machine/tests.rs`、`src/capi/tests.rs`、
 `tests/capi/smoke.c`、`scripts/test_systemc_smoke.sh` 与 `scripts/debug/stage6-mutations`（`delay-u1-charge`、
 `delay-u1-in-tree`、`delay-u1-debug-zero` 与 `delay-u2-abi`）提供；端到端支持仅限于这些测试展示的范围。
@@ -515,14 +507,6 @@ LR/SC 失败按页表读取的同一四类分类；不支持原子能力的内�
 终止证明/恢复接口。若调用者丢弃未知或无法证明安全的 owner，其失败 domain 会被保留到
 进程退出，而不是假装已安全清理。这是资源保留的失败策略，不是强制恢复或完整 VP 声明。
 
-A9 有界验收评估保留原始 checkpoint／工具／artifact
-身份，另列最终 PR-head 的完整 gate、独立审查，以及 merge-head CI 的 58/58 新编译
-项目 CLI guest 结果；Coverage 为 skipped，不是通过。阶段记录
-保留原始缺陷复现；实现收尾记录明确技术验收与
-正式滚动轮换的边界。A10 基线页记录三工作负载基线（原 Darwin 观测、merged-main
-重跑，以及 per-platform pin 之后的 Linux/x86_64 会话，跨主机不可比）；A10 实现收尾记录记录 P0–P3′ 交付证据与待完成的
-独立 PR-head 审查；Stage 3 已批准提案快照
-保留原始决策请求措辞作为历史，不是第二份 Current 合同或已实现的性能设施；无新 ACT4／性能结果声明。
 
 ## 仓库结构
 
@@ -552,7 +536,7 @@ ruscv-sim/
 └── scripts/             # 编译和对比脚本
 ```
 
-文档入口见 docs/README.md，目标产品架构见 docs/architecture/README.md。
+当前合同见 `docs/dev-plan.md`，已接受的架构决策见 `docs/architecture/decisions/`。
 
 ## 测试
 
@@ -561,7 +545,7 @@ cargo test --all-features
 cargo test --test test_add_direct
 ```
 
-集成测试里既有纯 Rust 用例，也有 `tests/bare-metal-riscv-test/` 下的汇编程序（包括 RV64I、RV64M 和新增的 RV64A 原子 guest）。A6 的五个陷阱 guest 会在临时目录中 fresh assemble/link，并分别验证 `ruscv-sim run`、`load_and_run` 和 `RiscVSimulator`；缺少交叉编译器时本地用例明确打印 `[SKIP]`，CI 通过 `RISCV_REQUIRE_RISCV_TOOLCHAIN=1` 将缺失视为失败。完整 ELF 脚本会在隔离的 `target/` 输出目录中重建，并检查真实 `_start` 入口；每个 guest 还会以声明的 profile 分别跑 `--transport tlm`、`--transport tlm --dmi`、`--transport tlm --quantum 1` 与 `--transport tlm --quantum 1024`，并对 `hello`、`s5_timer`、`s5_external`、`atomic_tohost_exit`、`fd_fma`、`direct_mem_smc_fence_i`、`direct_mem_sv39_pt_store` 与 `htif_u3_console` 比较每遍的 `--log-commits` 输出与 native 逐字节一致；`cargo test` 成功不能冒充完整 ELF suite。详见 裸机验证指南 和 A6 证据矩阵。
+集成测试里既有纯 Rust 用例，也有 `tests/bare-metal-riscv-test/` 下的汇编程序（包括 RV64I、RV64M 和新增的 RV64A 原子 guest）。A6 的五个陷阱 guest 会在临时目录中 fresh assemble/link，并分别验证 `ruscv-sim run`、`load_and_run` 和 `RiscVSimulator`；缺少交叉编译器时本地用例明确打印 `[SKIP]`，CI 通过 `RISCV_REQUIRE_RISCV_TOOLCHAIN=1` 将缺失视为失败。完整 ELF 脚本会在隔离的 `target/` 输出目录中重建，并检查真实 `_start` 入口；每个 guest 还会以声明的 profile 分别跑 `--transport tlm`、`--transport tlm --dmi`、`--transport tlm --quantum 1` 与 `--transport tlm --quantum 1024`，并对 `hello`、`s5_timer`、`s5_external`、`atomic_tohost_exit`、`fd_fma`、`direct_mem_smc_fence_i`、`direct_mem_sv39_pt_store` 与 `htif_u3_console` 比较每遍的 `--log-commits` 输出与 native 逐字节一致；`cargo test` 成功不能冒充完整 ELF suite。详见 `scripts/run_elf_tests.sh` 与 [`tests/bare-metal-riscv-test/README.md`](tests/bare-metal-riscv-test/README.md)。
 
 ## 参考
 
