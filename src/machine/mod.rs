@@ -632,25 +632,20 @@ impl Installed {
         tohost_pa: u64,
     ) -> Result<crate::core::fast::FastBatchOutcome, MachineError> {
         use crate::core::fast::FastBatchOutcome;
-        const ZERO: FastBatchOutcome = FastBatchOutcome {
-            executed: 0,
-            hit_tohost: false,
-            wrote_ram: false,
-        };
         #[cfg(test)]
         if self.before_turn.is_some() || self.after_turn_start.is_some() {
-            return Ok(ZERO);
+            return Ok(FastBatchOutcome::ZERO);
         }
         if max_steps == 0 || self.quantum != 0 {
-            return Ok(ZERO);
+            return Ok(FastBatchOutcome::ZERO);
         }
         let (Some(bus_arc), Some(ram_arc)) =
             (self.platform.native_bus(), self.platform.native_ram())
         else {
-            return Ok(ZERO);
+            return Ok(FastBatchOutcome::ZERO);
         };
         if !self.platform.events_empty()? {
-            return Ok(ZERO);
+            return Ok(FastBatchOutcome::ZERO);
         }
 
         let mut bus = bus_arc.lock().map_err(|_| MachineError::Poisoned)?;
@@ -664,7 +659,7 @@ impl Installed {
         self.core.state_mut().csr.set_seip_external(lines.seip);
 
         if !self.core.can_run_fast_batch() {
-            return Ok(ZERO);
+            return Ok(FastBatchOutcome::ZERO);
         }
 
         let mut limit = max_steps.min(4096);
@@ -675,7 +670,7 @@ impl Installed {
         if mtip_enabled {
             if let Some(mtimecmp) = bus.mtimecmp() {
                 if mtime >= mtimecmp {
-                    return Ok(ZERO);
+                    return Ok(FastBatchOutcome::ZERO);
                 }
                 limit = limit.min(mtimecmp - mtime);
             }
@@ -685,7 +680,7 @@ impl Installed {
             limit = u64::MAX - mtime;
         }
         if limit == 0 {
-            return Ok(ZERO);
+            return Ok(FastBatchOutcome::ZERO);
         }
 
         let (ram_base, ram_size) = bus.ram_window();
@@ -695,33 +690,43 @@ impl Installed {
 
         let ram = ram_arc.lock().map_err(|_| MachineError::Poisoned)?;
         let core = &mut self.core;
-        let outcome = ram.with_fast_slice(|slice, track_writes, write_gen, record_write| {
-            // If RAM `tohost` already holds an exit command (e.g. from an
-            // external host write or pre-populated image), stop before
-            // executing so single-step observes it immediately. Non-command
-            // values are left untouched by single-step and must not disable
-            // batching indefinitely.
-            if let Some(off) = ram_tohost_offset {
-                let o = off as usize;
-                let existing = u64::from_le_bytes(slice[o..o + 8].try_into().unwrap());
-                if crate::executor::try_extract_exit_code(existing).is_some() {
-                    return (ZERO, false);
+        let (outcome, pre_write_gen) =
+            ram.with_fast_slice(|slice, track_writes, write_gen, record_write| {
+                // If RAM `tohost` already holds an exit command (e.g. from an
+                // external host write or pre-populated image), stop before
+                // executing so single-step observes it immediately. Non-command
+                // values are left untouched by single-step and must not disable
+                // batching indefinitely.
+                if let Some(off) = ram_tohost_offset {
+                    let o = off as usize;
+                    let existing = u64::from_le_bytes(slice[o..o + 8].try_into().unwrap());
+                    if crate::executor::try_extract_exit_code(existing).is_some() {
+                        return ((FastBatchOutcome::ZERO, write_gen), false);
+                    }
                 }
-            }
-            let out = core.run_fast_batch_on_ram(
-                crate::core::fast::FastRamSlice {
-                    bytes: slice,
-                    base: ram_base,
-                    write_gen,
-                    tohost_offset: ram_tohost_offset,
-                    track_writes,
-                },
-                limit,
-                record_write,
-            );
-            (out, out.wrote_ram)
-        });
+                let out = core.run_fast_batch_on_ram(
+                    crate::core::fast::FastRamSlice {
+                        bytes: slice,
+                        base: ram_base,
+                        write_gen,
+                        tohost_offset: ram_tohost_offset,
+                        track_writes,
+                    },
+                    limit,
+                    record_write,
+                );
+                ((out, write_gen), out.wrote_ram)
+            });
         drop(ram);
+
+        // When the batch ran under the synced software TLB and verified that no
+        // RAM store touched a tracked page-table page, advance the TLB's tracked
+        // RAM write generation across `with_fast_slice`'s +1 bump so ordinary
+        // data stores do not spuriously flush the TLB on the next batch.
+        if outcome.wrote_ram && outcome.preserve_tlb_write_gen {
+            self.core
+                .tlb_advance_ram_write_gen(pre_write_gen, pre_write_gen.wrapping_add(1));
+        }
 
         if outcome.executed > 0 {
             bus.advance_mtime_by_wrapping(outcome.executed);

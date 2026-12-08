@@ -9144,3 +9144,216 @@ fn native_public_machine_hits_software_tlb_after_host_port_attach() {
         "TLM route must never enable software TLB"
     );
 }
+
+#[test]
+fn u3_sv39_fast_batch_executes_preserves_tlb_on_data_store_and_stops_on_pt_write() {
+    use crate::core::PrivilegeMode;
+    use crate::csr::{mstatus, supervisor, SATP_MODE_SV39};
+    use crate::mmu::pte::flags;
+
+    const BASE: u64 = 0x8000_0000;
+    const RAM_SIZE: usize = 0x2_0000;
+    const TOHOST: u64 = BASE + 0x1_F000;
+    const ROOT_PPN: u64 = 0x80000;
+    const MID_PPN: u64 = 0x80001;
+    const LEAF_PPN: u64 = 0x80002;
+    const PROG_PA: u64 = BASE + 0x1_0000;
+    const DATA_PA: u64 = BASE + 0x1_1000;
+    const PROG_VA: u64 = 0x1000;
+    const DATA_VA: u64 = 0x2000;
+    let enc_bne = |rs1: u32, rs2: u32, off: i32| -> u32 {
+        let u = (off as u32) & 0x1fff;
+        (((u >> 12) & 1) << 31)
+            | (((u >> 5) & 0x3f) << 25)
+            | (rs2 << 20)
+            | (rs1 << 15)
+            | (1 << 12)
+            | (((u >> 1) & 0xf) << 8)
+            | (((u >> 11) & 1) << 7)
+            | 0x63
+    };
+
+    let raw = elf::elf_with_signature(&[elf::nop()], 0, BASE, None, None, RAM_SIZE);
+    let image = Arc::new(LoadImage::parse(&raw).expect("parse Sv39 fast-batch image"));
+    let mut owned = OwnedMachine::new(MachineConfig::new(PlatformKind::Native), image).unwrap();
+
+    // 5-instruction S-mode loop: ld, addi, sd (non-PT RAM), addi counter--, bne back.
+    // After the loop, store through a 1 GiB linear direct-map superpage (already
+    // warmed by a non-PT store!) into `LEAF_PPN` (a tracked page-table page),
+    // followed by two `addi` instructions that must NOT execute in the same batch.
+    let loop_code: [u32; 9] = [
+        elf::ld(5, 1, 0),    // 0x00: ld x5, 0(x1)
+        elf::addi(5, 5, 1),  // 0x04: addi x5, x5, 1
+        elf::sd(5, 1, 0),    // 0x08: sd x5, 0(x1) (non-PT RAM store)
+        elf::addi(2, 2, -1), // 0x0c: addi x2, x2, -1
+        enc_bne(2, 0, -16),  // 0x10: bne x2, x0, -16
+        elf::sd(5, 4, 0),    // 0x14: sd x5, 0(x4) (warms 1 GiB superpage Store entry on non-PT PA)
+        elf::sd(6, 3, 0), // 0x18: sd x6, 0(x3) (same 1 GiB superpage -> writes tracked LEAF_PPN!)
+        elf::addi(7, 7, 1), // 0x1c: addi x7, x7, 1 (must NOT run in same batch)
+        elf::addi(7, 7, 1), // 0x20: addi x7, x7, 1
+    ];
+
+    {
+        let mut mem = owned.memory().lock().unwrap();
+        mem.write_dword(0, (MID_PPN << 10) | flags::V).unwrap();
+        // L2[2] = 1 GiB identity superpage mapping VA 0x8000_0000 -> PA 0x8000_0000 (RWAD),
+        // covering both non-PT RAM (DATA_PA) and the tracked page tables (LEAF_PPN).
+        mem.write_dword(
+            16,
+            ((BASE >> 12) << 10) | flags::R | flags::W | flags::A | flags::D | flags::V,
+        )
+        .unwrap();
+        mem.write_dword(0x1000, (LEAF_PPN << 10) | flags::V)
+            .unwrap();
+        // L0[1] = PROG_VA -> PROG_PA (RXAD)
+        mem.write_dword(
+            0x2000 + 8,
+            ((PROG_PA >> 12) << 10) | flags::R | flags::X | flags::A | flags::V,
+        )
+        .unwrap();
+        // L0[2] = DATA_VA -> DATA_PA (RWAD)
+        mem.write_dword(
+            0x2000 + 16,
+            ((DATA_PA >> 12) << 10) | flags::R | flags::W | flags::A | flags::D | flags::V,
+        )
+        .unwrap();
+        for (idx, &word) in loop_code.iter().enumerate() {
+            mem.write_word(PROG_PA - BASE + (idx as u64) * 4, word)
+                .unwrap();
+        }
+        mem.write_dword(DATA_PA - BASE, 100).unwrap();
+    }
+
+    {
+        let state = owned.state_mut();
+        state.csr.set_privilege(PrivilegeMode::Machine);
+        state
+            .csr
+            .write(supervisor::SATP, (SATP_MODE_SV39 << 60) | ROOT_PPN)
+            .unwrap();
+        state.privilege = PrivilegeMode::Supervisor;
+        state.csr.set_privilege(PrivilegeMode::Supervisor);
+        state.pc = PROG_VA;
+        state.regs[1] = DATA_VA;
+        state.regs[2] = 200; // 200 * 5 = 1000 instructions in the loop
+        state.regs[3] = LEAF_PPN * 4096; // inside 1 GiB map -> tracked PT page!
+        state.regs[4] = DATA_PA + 8; // inside 1 GiB map -> non-PT page!
+        state.regs[6] = 0; // harmless overwrite of unused L0[0] entry
+    }
+
+    // Warm the software TLB for PROG_VA (fetch), DATA_VA (load & store) via 3 single steps.
+    for _ in 0..3 {
+        let turn = owned.step(false).unwrap();
+        assert!(matches!(
+            turn.hart.outcome,
+            StepOutcome::InstructionRetired(_)
+        ));
+    }
+
+    // First Sv39 fast batch: execute 400 instructions (80 loop iterations with RAM stores).
+    let stats_before = owned.test_software_tlb_stats().unwrap();
+    let batch1 = owned.run_fast_batch(400, TOHOST).unwrap();
+    assert_eq!(
+        batch1.outcome.executed, 400,
+        "Sv39 batch 1 must retire full budget"
+    );
+    assert!(batch1.outcome.wrote_ram);
+    assert!(
+        batch1.outcome.preserve_tlb_write_gen,
+        "non-PT RAM stores in Sv39 batch must preserve TLB write generation"
+    );
+    drop(batch1);
+
+    // Second Sv39 fast batch immediately after: TLB must stay warm with ZERO
+    // extra invalidations and ZERO misses!
+    let batch2 = owned.run_fast_batch(400, TOHOST).unwrap();
+    assert_eq!(
+        batch2.outcome.executed, 400,
+        "Sv39 batch 2 must stay hot without TLB flush"
+    );
+    assert!(batch2.outcome.preserve_tlb_write_gen);
+    drop(batch2);
+    let stats_after_data_batches = owned.test_software_tlb_stats().unwrap();
+    assert_eq!(
+        stats_after_data_batches.invalidations, stats_before.invalidations,
+        "non-PT RAM stores inside Sv39 fast batches must not flush the software TLB"
+    );
+    assert_eq!(
+        stats_after_data_batches.misses, stats_before.misses,
+        "consecutive Sv39 batches must hit the warmed TLB without misses"
+    );
+
+    // Run until the loop finishes and stops right BEFORE `sd x5, 0(x4)` (cold 1 GiB Store miss).
+    let batch3 = owned.run_fast_batch(500, TOHOST).unwrap();
+    assert_eq!(batch3.outcome.executed, 197); // 3 + 400 + 400 + 197 = 1000 loop insns
+    assert_eq!(owned.state().pc, PROG_VA + 0x14);
+    assert_eq!(owned.state().regs[5], 300); // 100 + 200
+    drop(batch3);
+
+    // Single-step `sd x5, 0(x4)`: warms the 1 GiB superpage Store TLB entry on a non-PT page.
+    let turn = owned.step(false).unwrap();
+    assert!(matches!(
+        turn.hart.outcome,
+        StepOutcome::InstructionRetired(_)
+    ));
+    drop(turn);
+    assert_eq!(owned.state().pc, PROG_VA + 0x18);
+
+    // Now execute `sd x6, 0(x3)` INSIDE a fast batch! Because the 1 GiB superpage
+    // Store entry is warm, the store hits the D-TLB inside the batch, detects that
+    // `LEAF_PPN` is a tracked page-table page, retires ONLY that store (1 insn),
+    // invalidates the TLB, and stops cleanly before `addi x7, x7, 1`!
+    let inv_before_pt = owned.test_software_tlb_stats().unwrap().invalidations;
+    let pt_batch = owned.run_fast_batch(10, TOHOST).unwrap();
+    assert_eq!(
+        pt_batch.outcome.executed, 1,
+        "store to tracked PT page inside a fast batch must retire the store and stop immediately"
+    );
+    assert!(pt_batch.outcome.wrote_ram);
+    assert!(
+        !pt_batch.outcome.preserve_tlb_write_gen,
+        "PT-page store must NOT preserve TLB write generation"
+    );
+    assert_eq!(owned.state().pc, PROG_VA + 0x1c);
+    assert_eq!(
+        owned.state().regs[7],
+        0,
+        "post-PT-store op must not run in same batch"
+    );
+    drop(pt_batch);
+    let inv_after_pt = owned.test_software_tlb_stats().unwrap().invalidations;
+    assert!(
+        inv_after_pt > inv_before_pt,
+        "PT-page store inside a fast batch must invalidate the software TLB"
+    );
+
+    // Also verify M-mode MPRV=1 MPP=S batched execution (untranslated fetch + Sv39 data).
+    {
+        let state = owned.state_mut();
+        state.privilege = PrivilegeMode::Machine;
+        state.csr.set_privilege(PrivilegeMode::Machine);
+        state
+            .csr
+            .set_mstatus(mstatus::MPRV | (1 << mstatus::MPP_SHIFT)); // MPRV=1, MPP=S
+        state.pc = PROG_PA; // untranslated M-mode fetch!
+        state.regs[1] = DATA_VA; // translated S-mode data load/store!
+        state.regs[2] = 50;
+    }
+    // Warm DATA_VA load & store entries in single-step (3 steps).
+    for _ in 0..3 {
+        let turn = owned.step(false).unwrap();
+        assert!(matches!(
+            turn.hart.outcome,
+            StepOutcome::InstructionRetired(_)
+        ));
+    }
+    let mprv_batch = owned.run_fast_batch(247, TOHOST).unwrap();
+    assert_eq!(
+        mprv_batch.outcome.executed, 247,
+        "M-mode MPRV=1 MPP=S must batch untranslated fetch + Sv39 data accesses"
+    );
+    assert!(mprv_batch.outcome.wrote_ram);
+    assert!(mprv_batch.outcome.preserve_tlb_write_gen);
+    assert_eq!(owned.state().regs[5], 350); // 300 + 50
+    drop(mprv_batch);
+}

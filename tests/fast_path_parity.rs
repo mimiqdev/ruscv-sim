@@ -1,13 +1,16 @@
-//! Fast-path vs single-step semantic parity tests (dev-plan U2).
+//! Fast-path vs single-step semantic parity tests (dev-plan U2 / U3).
 //!
 //! Each test constructs a minimal valid RV64 ELF and runs it twice through the
 //! public `load_and_run_with_isa` facade: once without commit logging (which
-//! exercises the Phase 2 batched direct-RAM basic-block cache) and once with
-//! `--log-commits` enabled (which forces the exact single-step path). Both runs
-//! must agree on exit code, cycle count, final PC, timeout state, and error.
+//! exercises the batched direct-RAM basic-block cache and Sv39 software TLB
+//! fast path) and once with `--log-commits` enabled (which forces the exact
+//! single-step path). Both runs must agree on exit code, cycle count, final PC,
+//! timeout state, and error.
 
+use ruscv_sim::csr::{mstatus, SATP_MODE_SV39};
 use ruscv_sim::executor::load_and_run_with_isa;
 use ruscv_sim::machine::IsaProfile;
+use ruscv_sim::mmu::pte::flags;
 use tempfile::NamedTempFile;
 
 const BASE: u64 = 0x8000_0000;
@@ -508,4 +511,1174 @@ fn fast_path_does_not_wrap_address_zero_into_high_address_ram() {
 
     let elf = build_elf_at(high_base, high_base, 0x4000, &words_to_bytes(&w));
     assert_parity_tohost(&elf, IsaProfile::Rv64imafdc, high_tohost, 1_000, Some(5));
+}
+
+// ---------------------------------------------------------------------------
+// U3 Sv39 paged fast-path parity suite
+// ---------------------------------------------------------------------------
+
+const SV39_RAM_SIZE: usize = 0x4_0000; // 256 KiB at BASE (0x8000_0000)
+
+fn enc_sfence_vma(rs1: u32, rs2: u32) -> u32 {
+    (0b000_1001u32 << 25) | (rs2 << 20) | (rs1 << 15) | 0x73
+}
+
+/// Emit instructions to materialize an arbitrary 64-bit immediate into `rd`.
+fn emit_li64(w: &mut Vec<u32>, rd: u32, val: u64) {
+    let lo32 = val as u32;
+    let lo_sext = (lo32 as i32) as i64 as u64;
+    if lo_sext == val {
+        let upper = (lo32.wrapping_add(0x800) >> 12) & 0xfffff;
+        let lower = (lo32 as i32) - ((upper as i32) << 12);
+        w.push(enc_u(upper, rd, 0x37)); // lui rd, upper
+        if lower != 0 {
+            w.push(enc_i(lower, rd, 0, rd, 0x13)); // addi rd, rd, lower
+        }
+        return;
+    }
+    w.push(enc_i(((val >> 53) & 0x7ff) as i32, 0, 0, rd, 0x13));
+    for shift in [42, 31, 20, 9] {
+        w.push(enc_i(11, rd, 1, rd, 0x13)); // slli rd, rd, 11
+        let chunk = ((val >> shift) & 0x7ff) as i32;
+        if chunk != 0 {
+            w.push(enc_i(chunk, rd, 6, rd, 0x13)); // ori rd, rd, chunk
+        }
+    }
+    w.push(enc_i(9, rd, 1, rd, 0x13)); // slli rd, rd, 9
+    let low9 = (val & 0x1ff) as i32;
+    if low9 != 0 {
+        w.push(enc_i(low9, rd, 6, rd, 0x13)); // ori rd, rd, low9
+    }
+}
+
+/// Emit `tohost` exit storing `(1 << 63) | regs[code_reg]` to absolute address `tohost_addr`
+/// (which may be a physical address in M-mode or a virtual alias in S/U-mode).
+fn emit_tohost_exit_addr(w: &mut Vec<u32>, tohost_addr: u64, code_reg: u32) {
+    emit_li64(w, 28, tohost_addr);
+    w.push(enc_i(1, 0, 0, 29, 0x13)); // addi x29, x0, 1
+    w.push(enc_i(63, 29, 1, 29, 0x13)); // slli x29, x29, 63
+    w.push(enc_r(0, code_reg, 29, 6, 29, 0x33)); // or x29, x29, code_reg
+    w.push(enc_s(0, 29, 28, 3, 0x23)); // sd x29, 0(x28)
+}
+
+/// Emit M-mode bootstrap: set `mtvec`, `satp`, `mepc`, `mstatus`, and `mret`.
+fn emit_m_to_mode(w: &mut Vec<u32>, root_ppn: u64, entry_va: u64, mtvec_pa: u64, mstatus_val: u64) {
+    emit_li64(w, 30, mtvec_pa);
+    w.push(enc_csr(0x305, 30, 1, 0)); // csrw mtvec, x30
+    emit_li64(w, 30, (SATP_MODE_SV39 << 60) | root_ppn);
+    w.push(enc_csr(0x180, 30, 1, 0)); // csrw satp, x30
+    emit_li64(w, 30, entry_va);
+    w.push(enc_csr(0x341, 30, 1, 0)); // csrw mepc, x30
+    emit_li64(w, 30, mstatus_val);
+    w.push(enc_csr(0x300, 30, 1, 0)); // csrw mstatus, x30
+    w.push(0x3020_0073); // mret
+}
+
+struct Sv39Image {
+    ram: Vec<u8>,
+}
+
+impl Sv39Image {
+    fn new() -> Self {
+        Self {
+            ram: vec![0u8; SV39_RAM_SIZE],
+        }
+    }
+
+    fn write_u64(&mut self, pa: u64, val: u64) {
+        let off = (pa - BASE) as usize;
+        self.ram[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn write_bytes(&mut self, pa: u64, bytes: &[u8]) {
+        let off = (pa - BASE) as usize;
+        self.ram[off..off + bytes.len()].copy_from_slice(bytes);
+    }
+
+    fn write_words(&mut self, pa: u64, words: &[u32]) {
+        self.write_bytes(pa, &words_to_bytes(words));
+    }
+
+    fn map_4k(
+        &mut self,
+        root_pa: u64,
+        mid_pa: u64,
+        leaf_pa: u64,
+        va: u64,
+        pa: u64,
+        perm: u64,
+    ) -> u64 {
+        let vpn = [(va >> 12) & 0x1ff, (va >> 21) & 0x1ff, (va >> 30) & 0x1ff];
+        self.write_u64(root_pa + vpn[2] * 8, ((mid_pa >> 12) << 10) | flags::V);
+        self.write_u64(mid_pa + vpn[1] * 8, ((leaf_pa >> 12) << 10) | flags::V);
+        let leaf_pte_pa = leaf_pa + vpn[0] * 8;
+        self.write_u64(leaf_pte_pa, ((pa >> 12) << 10) | perm | flags::V);
+        leaf_pte_pa
+    }
+
+    fn map_2m(&mut self, root_pa: u64, mid_pa: u64, va: u64, pa: u64, perm: u64) {
+        let vpn2 = (va >> 30) & 0x1ff;
+        let vpn1 = (va >> 21) & 0x1ff;
+        self.write_u64(root_pa + vpn2 * 8, ((mid_pa >> 12) << 10) | flags::V);
+        self.write_u64(mid_pa + vpn1 * 8, ((pa >> 12) << 10) | perm | flags::V);
+    }
+
+    fn map_1g(&mut self, root_pa: u64, va: u64, pa: u64, perm: u64) {
+        let vpn2 = (va >> 30) & 0x1ff;
+        self.write_u64(root_pa + vpn2 * 8, ((pa >> 12) << 10) | perm | flags::V);
+    }
+
+    fn build_elf(&self) -> Vec<u8> {
+        build_elf_at(BASE, BASE, SV39_RAM_SIZE as u64, &self.ram)
+    }
+}
+
+#[test]
+fn fast_path_sv39_smode_and_umode_loops_parity() {
+    // Runs a >5,000-instruction Sv39 loop (crossing the 4096 batch cap so
+    // `tlb_advance_ram_write_gen` preserves the TLB across consecutive batches)
+    // in both S-mode and U-mode, exercising ALU, MUL/REM, LD/SD/LW/SW/LH/SH/LB/SB,
+    // and compressed instructions.
+    const ROOT_PA: u64 = BASE + 0x1_0000;
+    const MID_PA: u64 = BASE + 0x1_1000;
+    const LEAF_PA: u64 = BASE + 0x1_2000;
+    const CODE_PA: u64 = BASE + 0x2_0000;
+    const DATA_PA: u64 = BASE + 0x2_1000;
+    const MTVEC_PA: u64 = BASE + 0x0_0800;
+    const CODE_VA: u64 = 0x1_0000;
+    const DATA_VA: u64 = 0x2_0000;
+
+    for (is_user, isa) in [
+        (false, IsaProfile::Rv64imafdc),
+        (false, IsaProfile::Rv64ima),
+        (true, IsaProfile::Rv64imafdc),
+        (true, IsaProfile::Rv64ima),
+    ] {
+        let mut img = Sv39Image::new();
+        let u_bit = if is_user { flags::U } else { 0 };
+        img.map_4k(
+            ROOT_PA,
+            MID_PA,
+            LEAF_PA,
+            CODE_VA,
+            CODE_PA,
+            flags::R | flags::X | flags::A | u_bit,
+        );
+        img.map_4k(
+            ROOT_PA,
+            MID_PA,
+            LEAF_PA,
+            DATA_VA,
+            DATA_PA,
+            flags::R | flags::W | flags::A | flags::D | u_bit,
+        );
+
+        let mut boot = Vec::new();
+        let mpp = if is_user {
+            0
+        } else {
+            1u64 << mstatus::MPP_SHIFT
+        };
+        emit_m_to_mode(&mut boot, ROOT_PA >> 12, CODE_VA, MTVEC_PA, mpp);
+        img.write_words(BASE, &boot);
+
+        // M-mode trap handler exits with x11 (the loop checksum).
+        let mut handler = Vec::new();
+        emit_tohost_exit_addr(&mut handler, TOHOST, 11);
+        img.write_words(MTVEC_PA, &handler);
+
+        // 450 iterations × 14 instructions = 6,300 instructions (> 4096 batch cap).
+        let mut w = Vec::new();
+        emit_li64(&mut w, 10, DATA_VA);
+        w.push(enc_i(450, 0, 0, 5, 0x13)); // addi x5, x0, 450
+        w.push(enc_i(17, 0, 0, 6, 0x13)); // addi x6, x0, 17
+        let loop_idx = w.len();
+        w.push(enc_r(0x01, 5, 6, 0, 7, 0x33)); // mul x7, x6, x5
+        w.push(enc_i(29, 7, 4, 7, 0x13)); // xori x7, x7, 29
+        w.push(enc_s(0, 7, 10, 3, 0x23)); // sd x7, 0(x10)
+        w.push(enc_s(8, 7, 10, 2, 0x23)); // sw x7, 8(x10)
+        w.push(enc_s(12, 7, 10, 1, 0x23)); // sh x7, 12(x10)
+        w.push(enc_s(14, 7, 10, 0, 0x23)); // sb x7, 14(x10)
+        w.push(enc_i(0, 10, 3, 8, 0x03)); // ld x8, 0(x10)
+        w.push(enc_i(8, 10, 6, 9, 0x03)); // lwu x9, 8(x10)
+        w.push(enc_i(12, 10, 5, 12, 0x03)); // lhu x12, 12(x10)
+        w.push(enc_i(14, 10, 4, 13, 0x03)); // lbu x13, 14(x10)
+        w.push(enc_r(0x00, 8, 6, 4, 6, 0x33)); // xor x6, x6, x8
+        w.push(enc_r(0x00, 9, 6, 0, 6, 0x33)); // add x6, x6, x9
+        w.push(enc_r(0x00, 12, 6, 4, 6, 0x33)); // xor x6, x6, x12
+        w.push(enc_r(0x00, 13, 6, 0, 6, 0x33)); // add x6, x6, x13
+        w.push(enc_i(-1, 5, 0, 5, 0x13)); // addi x5, x5, -1
+        let back = -(((w.len() - loop_idx) * 4) as i32);
+        w.push(enc_b(back, 0, 5, 1)); // bne x5, x0, loop
+        w.push(enc_i(0x7f, 6, 7, 11, 0x13)); // andi x11, x6, 0x7f
+        w.push(0x0000_0073); // ecall -> M-mode exit
+        img.write_words(CODE_PA, &w);
+
+        assert_parity(&img.build_elf(), isa, 50_000, None);
+    }
+}
+
+#[test]
+fn fast_path_sv39_superpages_4k_2m_1g_parity() {
+    // Exercises 4 KiB page + 2 MiB megapage (crossing two 4 KiB pages for both
+    // instruction fetch and data!) + 1 GiB gigapage in S-mode fast batches.
+    const ROOT_PA: u64 = BASE + 0x1_0000;
+    const MID_PA: u64 = BASE + 0x1_1000;
+    const LEAF_PA: u64 = BASE + 0x1_2000;
+    const MTVEC_PA: u64 = BASE + 0x0_0800;
+
+    // 4 KiB entry page at VA 0x1_0000 -> PA BASE + 0x2_0000
+    const ENTRY_VA: u64 = 0x1_0000;
+    const ENTRY_PA: u64 = BASE + 0x2_0000;
+    // 2 MiB megapage at VA 0x0020_0000 -> PA BASE (0x8000_0000 is 2 MiB & 1 GiB aligned)
+    const MEGA_VA: u64 = 0x0020_0000;
+    const MEGA_CODE_OFF_A: u64 = 0x2_2000;
+    const MEGA_CODE_OFF_B: u64 = 0x2_3000;
+    const MEGA_DATA_OFF_A: u64 = 0x2_4000;
+    const MEGA_DATA_OFF_B: u64 = 0x2_5000;
+    // 1 GiB gigapage at VA 0x4000_0000 -> PA BASE
+    const GIGA_VA: u64 = 0x4000_0000;
+    const GIGA_DATA_OFF: u64 = 0x2_6000;
+
+    let mut img = Sv39Image::new();
+    img.map_4k(
+        ROOT_PA,
+        MID_PA,
+        LEAF_PA,
+        ENTRY_VA,
+        ENTRY_PA,
+        flags::R | flags::X | flags::A,
+    );
+    img.map_2m(
+        ROOT_PA,
+        MID_PA,
+        MEGA_VA,
+        BASE,
+        flags::R | flags::W | flags::X | flags::A | flags::D,
+    );
+    img.map_1g(
+        ROOT_PA,
+        GIGA_VA,
+        BASE,
+        flags::R | flags::W | flags::A | flags::D,
+    );
+
+    img.write_u64(BASE + MEGA_DATA_OFF_A, 11);
+    img.write_u64(BASE + MEGA_DATA_OFF_B, 22);
+    img.write_u64(BASE + GIGA_DATA_OFF, 33);
+
+    let mut boot = Vec::new();
+    emit_m_to_mode(
+        &mut boot,
+        ROOT_PA >> 12,
+        ENTRY_VA,
+        MTVEC_PA,
+        1u64 << mstatus::MPP_SHIFT,
+    );
+    img.write_words(BASE, &boot);
+
+    let mut handler = Vec::new();
+    emit_tohost_exit_addr(&mut handler, TOHOST, 11);
+    img.write_words(MTVEC_PA, &handler);
+
+    // 4 KiB entry page: jumps into 2 MiB megapage sub-page A.
+    let mut entry = Vec::new();
+    emit_li64(&mut entry, 10, MEGA_VA + MEGA_CODE_OFF_A);
+    entry.push(enc_i(0, 10, 0, 0, 0x67)); // jalr x0, 0(x10)
+    img.write_words(ENTRY_PA, &entry);
+
+    // 2 MiB sub-page A: loops reading MEGA_DATA_OFF_A & MEGA_DATA_OFF_B, then
+    // jumps to 2 MiB sub-page B (distinct 4 KiB page inside same 2 MiB mapping).
+    let mut sub_a = Vec::new();
+    emit_li64(&mut sub_a, 12, MEGA_VA + MEGA_DATA_OFF_A);
+    emit_li64(&mut sub_a, 13, MEGA_VA + MEGA_DATA_OFF_B);
+    sub_a.push(enc_i(50, 0, 0, 5, 0x13)); // 50 iterations
+    sub_a.push(enc_i(0, 0, 0, 11, 0x13)); // x11 = 0
+    let lp = sub_a.len();
+    sub_a.push(enc_i(0, 12, 3, 6, 0x03)); // ld x6, 0(x12) (11)
+    sub_a.push(enc_i(0, 13, 3, 7, 0x03)); // ld x7, 0(x13) (22)
+    sub_a.push(enc_r(0, 6, 11, 0, 11, 0x33)); // add x11, x11, x6
+    sub_a.push(enc_r(0, 7, 11, 0, 11, 0x33)); // add x11, x11, x7
+    sub_a.push(enc_i(-1, 5, 0, 5, 0x13));
+    let back = -(((sub_a.len() - lp) * 4) as i32);
+    sub_a.push(enc_b(back, 0, 5, 1));
+    emit_li64(&mut sub_a, 10, MEGA_VA + MEGA_CODE_OFF_B);
+    sub_a.push(enc_i(0, 10, 0, 0, 0x67));
+    img.write_words(BASE + MEGA_CODE_OFF_A, &sub_a);
+
+    // 2 MiB sub-page B: reads 1 GiB gigapage data, stores back, adds to x11, ecall.
+    let mut sub_b = Vec::new();
+    emit_li64(&mut sub_b, 14, GIGA_VA + GIGA_DATA_OFF);
+    sub_b.push(enc_i(0, 14, 3, 8, 0x03)); // ld x8, 0(x14) (33)
+    sub_b.push(enc_r(0, 8, 11, 0, 11, 0x33)); // x11 = 50*(11+22) + 33 = 1683
+    sub_b.push(enc_s(8, 11, 14, 3, 0x23)); // sd x11, 8(x14)
+    sub_b.push(enc_i(8, 14, 3, 11, 0x03)); // ld x11, 8(x14)
+    sub_b.push(enc_i(0xff, 11, 7, 11, 0x13)); // andi x11, x11, 0xff -> 1683 & 0xff = 147
+    sub_b.push(0x0000_0073); // ecall
+    img.write_words(BASE + MEGA_CODE_OFF_B, &sub_b);
+
+    assert_parity(&img.build_elf(), IsaProfile::Rv64imafdc, 20_000, Some(147));
+}
+
+#[test]
+fn fast_path_sv39_mmode_mprv_parity() {
+    // M-mode with `satp = Sv39` and `MPRV=1, MPP=S` (and then `MPP=U`):
+    // instruction fetch is untranslated M-mode while loads/stores translate via
+    // Sv39 inside fast batches.
+    const ROOT_PA: u64 = BASE + 0x1_0000;
+    const MID_PA: u64 = BASE + 0x1_1000;
+    const LEAF_PA: u64 = BASE + 0x1_2000;
+    const S_DATA_PA: u64 = BASE + 0x2_1000;
+    const U_DATA_PA: u64 = BASE + 0x2_2000;
+    const S_DATA_VA: u64 = 0x3_0000;
+    const U_DATA_VA: u64 = 0x4_0000;
+
+    let mut img = Sv39Image::new();
+    img.map_4k(
+        ROOT_PA,
+        MID_PA,
+        LEAF_PA,
+        S_DATA_VA,
+        S_DATA_PA,
+        flags::R | flags::W | flags::A | flags::D,
+    );
+    img.map_4k(
+        ROOT_PA,
+        MID_PA,
+        LEAF_PA,
+        U_DATA_VA,
+        U_DATA_PA,
+        flags::R | flags::W | flags::U | flags::A | flags::D,
+    );
+    img.write_u64(S_DATA_PA, 10);
+    img.write_u64(U_DATA_PA, 20);
+
+    let mut w = Vec::new();
+    // Enable Sv39 in satp (stays in M-mode!).
+    emit_li64(&mut w, 10, (SATP_MODE_SV39 << 60) | (ROOT_PA >> 12));
+    w.push(enc_csr(0x180, 10, 1, 0)); // csrw satp, x10
+
+    // Set MPRV=1, MPP=S (1 << 11)
+    emit_li64(&mut w, 10, mstatus::MPRV | (1u64 << mstatus::MPP_SHIFT));
+    w.push(enc_csr(0x300, 10, 1, 0)); // csrw mstatus, x10
+
+    // 100-iteration M-mode MPRV=S loop: load/add/store via S_DATA_VA -> S_DATA_PA.
+    emit_li64(&mut w, 12, S_DATA_VA);
+    w.push(enc_i(100, 0, 0, 5, 0x13));
+    let lp1 = w.len();
+    w.push(enc_i(0, 12, 3, 6, 0x03)); // ld x6, 0(x12)
+    w.push(enc_i(1, 6, 0, 6, 0x13)); // addi x6, x6, 1
+    w.push(enc_s(0, 6, 12, 3, 0x23)); // sd x6, 0(x12)
+    w.push(enc_i(-1, 5, 0, 5, 0x13));
+    let back1 = -(((w.len() - lp1) * 4) as i32);
+    w.push(enc_b(back1, 0, 5, 1)); // S_DATA_PA becomes 110
+
+    // Switch to MPRV=1, MPP=U (0 << 11): 50-iteration loop on U_DATA_VA -> U_DATA_PA.
+    emit_li64(&mut w, 10, mstatus::MPRV);
+    w.push(enc_csr(0x300, 10, 1, 0));
+    emit_li64(&mut w, 13, U_DATA_VA);
+    w.push(enc_i(50, 0, 0, 5, 0x13));
+    let lp2 = w.len();
+    w.push(enc_i(0, 13, 3, 7, 0x03)); // ld x7, 0(x13)
+    w.push(enc_i(2, 7, 0, 7, 0x13)); // addi x7, x7, 2
+    w.push(enc_s(0, 7, 13, 3, 0x23)); // sd x7, 0(x13)
+    w.push(enc_i(-1, 5, 0, 5, 0x13));
+    let back2 = -(((w.len() - lp2) * 4) as i32);
+    w.push(enc_b(back2, 0, 5, 1)); // U_DATA_PA becomes 120
+
+    // Clear MPRV -> verify raw physical reads from S_DATA_PA (110) + U_DATA_PA (120) = 230.
+    w.push(enc_csr(0x300, 0, 1, 0)); // csrw mstatus, x0
+    emit_li64(&mut w, 14, S_DATA_PA);
+    emit_li64(&mut w, 15, U_DATA_PA);
+    w.push(enc_i(0, 14, 3, 8, 0x03)); // 110
+    w.push(enc_i(0, 15, 3, 9, 0x03)); // 120
+    w.push(enc_r(0, 9, 8, 0, 11, 0x33)); // x11 = 230
+    emit_tohost_exit_addr(&mut w, TOHOST, 11);
+    img.write_words(BASE, &w);
+
+    assert_parity(&img.build_elf(), IsaProfile::Rv64imafdc, 10_000, Some(230));
+}
+
+#[test]
+fn fast_path_sv39_sum_and_mxr_parity() {
+    // S-mode exercises:
+    // 1) SUM=1 loop reading/writing U=1 page -> succeeds
+    // 2) SUM=0 load of U=1 page -> traps with LoadPageFault (13); M-mode handler
+    //    records mcause and skips faulting insn (`mepc += 4`)
+    // 3) MXR=1 loop reading X=1,R=0 page -> succeeds
+    // 4) MXR=0 load of X=1,R=0 page -> traps with LoadPageFault (13); handler skips
+    // Exits with (sum_val + mxr_val + fault_count) = (45 + 33 + 2) = 80.
+    const ROOT_PA: u64 = BASE + 0x1_0000;
+    const MID_PA: u64 = BASE + 0x1_1000;
+    const LEAF_PA: u64 = BASE + 0x1_2000;
+    const CODE_PA: u64 = BASE + 0x2_0000;
+    const USER_PA: u64 = BASE + 0x2_1000;
+    const XONLY_PA: u64 = BASE + 0x2_2000;
+    const MTVEC_PA: u64 = BASE + 0x0_0800;
+    const CODE_VA: u64 = 0x1_0000;
+    const USER_VA: u64 = 0x2_0000;
+    const XONLY_VA: u64 = 0x3_0000;
+
+    let mut img = Sv39Image::new();
+    img.map_4k(
+        ROOT_PA,
+        MID_PA,
+        LEAF_PA,
+        CODE_VA,
+        CODE_PA,
+        flags::R | flags::X | flags::A,
+    );
+    img.map_4k(
+        ROOT_PA,
+        MID_PA,
+        LEAF_PA,
+        USER_VA,
+        USER_PA,
+        flags::R | flags::W | flags::U | flags::A | flags::D,
+    );
+    img.map_4k(
+        ROOT_PA,
+        MID_PA,
+        LEAF_PA,
+        XONLY_VA,
+        XONLY_PA,
+        flags::X | flags::A,
+    );
+    img.write_u64(USER_PA, 25);
+    img.write_u64(XONLY_PA, 33);
+
+    let mut boot = Vec::new();
+    emit_m_to_mode(
+        &mut boot,
+        ROOT_PA >> 12,
+        CODE_VA,
+        MTVEC_PA,
+        1u64 << mstatus::MPP_SHIFT,
+    );
+    img.write_words(BASE, &boot);
+
+    // M-mode trap handler:
+    //   if mcause == 9 (S-mode ecall) -> exit with x11
+    //   if mcause == 13 (LoadPageFault) -> x21 += 1; mepc += 4; mret
+    //   else -> exit with 200 + mcause
+    let mut h = vec![
+        enc_csr(0x342, 0, 2, 22),    // 0x00: csrr x22, mcause
+        enc_i(13, 0, 0, 23, 0x13),   // 0x04: addi x23, x0, 13
+        enc_b(24, 23, 22, 1),        // 0x08: bne x22, x23, +24 -> 0x20 (check ecall)
+        enc_i(1, 21, 0, 21, 0x13),   // 0x0c: x21 += 1
+        enc_csr(0x341, 0, 2, 24),    // 0x10: csrr x24, mepc
+        enc_i(4, 24, 0, 24, 0x13),   // 0x14: mepc += 4
+        enc_csr(0x341, 24, 1, 0),    // 0x18: csrw mepc, x24
+        0x3020_0073,                 // 0x1c: mret
+        enc_i(9, 0, 0, 23, 0x13),    // 0x20: addi x23, x0, 9 (Supervisor ECALL)
+        enc_b(8, 23, 22, 0),         // 0x24: beq x22, x23, +8 (exit x11)
+        enc_i(200, 22, 0, 11, 0x13), // 0x28: failure: x11 = 200 + mcause
+    ];
+    emit_tohost_exit_addr(&mut h, TOHOST, 11);
+    img.write_words(MTVEC_PA, &h);
+
+    let mut w = Vec::new();
+    emit_li64(&mut w, 12, USER_VA);
+    emit_li64(&mut w, 13, XONLY_VA);
+    emit_li64(&mut w, 14, mstatus::SUM);
+    emit_li64(&mut w, 15, mstatus::MXR);
+    w.push(enc_i(0, 0, 0, 21, 0x13)); // fault_count = 0
+
+    // 1) Enable SUM, loop 20x incrementing *USER_VA (25 -> 45).
+    w.push(enc_csr(0x100, 14, 2, 0)); // csrs sstatus, SUM
+    w.push(enc_i(20, 0, 0, 5, 0x13));
+    let lp1 = w.len();
+    w.push(enc_i(0, 12, 3, 6, 0x03));
+    w.push(enc_i(1, 6, 0, 6, 0x13));
+    w.push(enc_s(0, 6, 12, 3, 0x23));
+    w.push(enc_i(-1, 5, 0, 5, 0x13));
+    let back1 = -(((w.len() - lp1) * 4) as i32);
+    w.push(enc_b(back1, 0, 5, 1));
+    // 2) Clear SUM -> load USER_VA must fault (LoadPageFault, skipped by handler).
+    w.push(enc_csr(0x100, 14, 3, 0)); // csrc sstatus, SUM
+    w.push(enc_i(0, 12, 3, 7, 0x03)); // FAULT #1!
+
+    // 3) Enable MXR, loop 20x reading *XONLY_VA (33).
+    w.push(enc_csr(0x100, 15, 2, 0)); // csrs sstatus, MXR
+    w.push(enc_i(20, 0, 0, 5, 0x13));
+    let lp2 = w.len();
+    w.push(enc_i(0, 13, 3, 8, 0x03));
+    w.push(enc_i(-1, 5, 0, 5, 0x13));
+    let back2 = -(((w.len() - lp2) * 4) as i32);
+    w.push(enc_b(back2, 0, 5, 1));
+    // 4) Clear MXR -> load XONLY_VA must fault (LoadPageFault, skipped by handler).
+    w.push(enc_csr(0x100, 15, 3, 0)); // csrc sstatus, MXR
+    w.push(enc_i(0, 13, 3, 7, 0x03)); // FAULT #2!
+
+    // x11 = x6 (45) + x8 (33) + x21 (2) = 80
+    w.push(enc_r(0, 8, 6, 0, 11, 0x33));
+    w.push(enc_r(0, 21, 11, 0, 11, 0x33));
+    w.push(0x0000_0073); // ecall
+    img.write_words(CODE_PA, &w);
+
+    assert_parity(&img.build_elf(), IsaProfile::Rv64imafdc, 10_000, Some(80));
+}
+
+#[test]
+fn fast_path_sv39_sfence_vma_and_satp_switch_parity() {
+    // S-mode warms DATA_VA -> DATA_A_PA (11), remaps PTE via 1 GiB identity map
+    // and executes all 4 SFENCE.VMA forms, then switches `satp` to ROOT2 which
+    // maps DATA_VA -> DATA_C_PA (44) and runs a loop on it.
+    const ROOT1_PA: u64 = BASE + 0x1_0000;
+    const MID1_PA: u64 = BASE + 0x1_1000;
+    const LEAF1_PA: u64 = BASE + 0x1_2000;
+    const ROOT2_PA: u64 = BASE + 0x1_3000;
+    const MID2_PA: u64 = BASE + 0x1_4000;
+    const LEAF2_PA: u64 = BASE + 0x1_5000;
+    const CODE_PA: u64 = BASE + 0x2_0000;
+    const DATA_A_PA: u64 = BASE + 0x2_1000;
+    const DATA_B_PA: u64 = BASE + 0x2_2000;
+    const DATA_C_PA: u64 = BASE + 0x2_3000;
+    const MTVEC_PA: u64 = BASE + 0x0_0800;
+    const CODE_VA: u64 = 0x1_0000;
+    const DATA_VA: u64 = 0x2_0000;
+
+    let mut img = Sv39Image::new();
+    img.map_4k(
+        ROOT1_PA,
+        MID1_PA,
+        LEAF1_PA,
+        CODE_VA,
+        CODE_PA,
+        flags::R | flags::X | flags::A,
+    );
+    let data_pte_pa = img.map_4k(
+        ROOT1_PA,
+        MID1_PA,
+        LEAF1_PA,
+        DATA_VA,
+        DATA_A_PA,
+        flags::R | flags::W | flags::A | flags::D,
+    );
+    img.map_1g(
+        ROOT1_PA,
+        BASE,
+        BASE,
+        flags::R | flags::W | flags::A | flags::D,
+    );
+
+    img.map_4k(
+        ROOT2_PA,
+        MID2_PA,
+        LEAF2_PA,
+        CODE_VA,
+        CODE_PA,
+        flags::R | flags::X | flags::A,
+    );
+    img.map_4k(
+        ROOT2_PA,
+        MID2_PA,
+        LEAF2_PA,
+        DATA_VA,
+        DATA_C_PA,
+        flags::R | flags::W | flags::A | flags::D,
+    );
+
+    img.write_u64(DATA_A_PA, 11);
+    img.write_u64(DATA_B_PA, 22);
+    img.write_u64(DATA_C_PA, 44);
+
+    let mut boot = Vec::new();
+    emit_m_to_mode(
+        &mut boot,
+        ROOT1_PA >> 12,
+        CODE_VA,
+        MTVEC_PA,
+        1u64 << mstatus::MPP_SHIFT,
+    );
+    img.write_words(BASE, &boot);
+
+    let mut handler = Vec::new();
+    emit_tohost_exit_addr(&mut handler, TOHOST, 11);
+    img.write_words(MTVEC_PA, &handler);
+
+    let pte_b = ((DATA_B_PA >> 12) << 10) | flags::R | flags::W | flags::A | flags::D | flags::V;
+    let satp2 = (SATP_MODE_SV39 << 60) | (ROOT2_PA >> 12);
+
+    let mut w = Vec::new();
+    emit_li64(&mut w, 12, DATA_VA);
+    emit_li64(&mut w, 13, data_pte_pa);
+    emit_li64(&mut w, 14, pte_b);
+    emit_li64(&mut w, 15, satp2);
+    w.push(enc_i(0, 0, 0, 16, 0x13)); // asid = 0
+
+    // Warm DATA_VA -> 11 via small loop.
+    w.push(enc_i(10, 0, 0, 5, 0x13));
+    let lp1 = w.len();
+    w.push(enc_i(0, 12, 3, 6, 0x03)); // 11
+    w.push(enc_i(-1, 5, 0, 5, 0x13));
+    w.push(enc_b(-(((w.len() - lp1) * 4) as i32), 0, 5, 1));
+
+    // Remap DATA_VA -> DATA_B_PA, exercise all 4 SFENCE.VMA forms, read 22.
+    w.push(enc_s(0, 14, 13, 3, 0x23)); // *data_pte_pa = pte_b
+    w.push(enc_sfence_vma(12, 0)); // VA-only
+    w.push(enc_sfence_vma(0, 16)); // ASID-only
+    w.push(enc_sfence_vma(12, 16)); // VA+ASID
+    w.push(enc_sfence_vma(0, 0)); // global
+    w.push(enc_i(10, 0, 0, 5, 0x13));
+    let lp2 = w.len();
+    w.push(enc_i(0, 12, 3, 7, 0x03)); // 22
+    w.push(enc_i(-1, 5, 0, 5, 0x13));
+    w.push(enc_b(-(((w.len() - lp2) * 4) as i32), 0, 5, 1));
+
+    // Switch satp to ROOT2 -> DATA_VA maps to DATA_C_PA (44)!
+    w.push(enc_csr(0x180, 15, 1, 0)); // csrw satp, satp2
+    w.push(enc_i(10, 0, 0, 5, 0x13));
+    let lp3 = w.len();
+    w.push(enc_i(0, 12, 3, 8, 0x03)); // 44
+    w.push(enc_i(-1, 5, 0, 5, 0x13));
+    w.push(enc_b(-(((w.len() - lp3) * 4) as i32), 0, 5, 1));
+
+    // x11 = 11 + 22 + 44 = 77
+    w.push(enc_r(0, 7, 6, 0, 11, 0x33));
+    w.push(enc_r(0, 8, 11, 0, 11, 0x33));
+    w.push(0x0000_0073); // ecall
+    img.write_words(CODE_PA, &w);
+
+    assert_parity(&img.build_elf(), IsaProfile::Rv64imafdc, 10_000, Some(77));
+}
+
+#[test]
+fn fast_path_sv39_32bit_instruction_straddling_4k_page_boundary_parity() {
+    // Part 1 (valid straddle across NON-contiguous physical pages):
+    //   VA 0x1_0000 -> PA BASE + 0x2_0000
+    //   VA 0x1_1000 -> PA BASE + 0x2_5000 (non-contiguous!)
+    //   Place fast instructions at 0x1_0FF6..0x1_0FFE, then a 32-bit
+    //   `addi x11, x11, 37` straddling 0x1_0FFE..0x1_1002 (low parcel on page A,
+    //   high parcel on non-contiguous page B!), followed by fast loop on page B.
+    // Part 2 (faulting straddle):
+    //   VA 0x1_2000 -> PA BASE + 0x2_6000 (X=1)
+    //   VA 0x1_3000 -> UNMAPPED!
+    //   Jump to 0x1_2FFE containing a 32-bit instruction -> must raise
+    //   InstructionPageFault (12) with mepc == 0x1_2FFE and mtval == 0x1_3000!
+    const ROOT_PA: u64 = BASE + 0x1_0000;
+    const MID_PA: u64 = BASE + 0x1_1000;
+    const LEAF_PA: u64 = BASE + 0x1_2000;
+    const MTVEC_PA: u64 = BASE + 0x0_0800;
+    const PAGE_A_PA: u64 = BASE + 0x2_0000;
+    const PAGE_B_PA: u64 = BASE + 0x2_5000; // deliberately non-contiguous!
+    const PAGE_C_PA: u64 = BASE + 0x2_6000;
+    const PAGE_A_VA: u64 = 0x1_0000;
+    const PAGE_B_VA: u64 = 0x1_1000;
+    const PAGE_C_VA: u64 = 0x1_2000;
+    const PAGE_D_VA: u64 = 0x1_3000; // unmapped!
+
+    let mut img = Sv39Image::new();
+    img.map_4k(
+        ROOT_PA,
+        MID_PA,
+        LEAF_PA,
+        PAGE_A_VA,
+        PAGE_A_PA,
+        flags::R | flags::X | flags::A,
+    );
+    img.map_4k(
+        ROOT_PA,
+        MID_PA,
+        LEAF_PA,
+        PAGE_B_VA,
+        PAGE_B_PA,
+        flags::R | flags::X | flags::A,
+    );
+    img.map_4k(
+        ROOT_PA,
+        MID_PA,
+        LEAF_PA,
+        PAGE_C_VA,
+        PAGE_C_PA,
+        flags::R | flags::X | flags::A,
+    );
+
+    let mut boot = Vec::new();
+    emit_m_to_mode(
+        &mut boot,
+        ROOT_PA >> 12,
+        PAGE_A_VA + 0x0FF6,
+        MTVEC_PA,
+        1u64 << mstatus::MPP_SHIFT,
+    );
+    img.write_words(BASE, &boot);
+
+    // Trap handler verifies mcause == 12, mepc == PAGE_C_VA + 0xFFE, mtval == PAGE_D_VA;
+    // if all match, adds 10 to x11 and exits (3 + 5 + 37 + 12 + 10 = 67).
+    let mut h = vec![
+        enc_csr(0x342, 0, 2, 22), // mcause
+        enc_i(12, 0, 0, 23, 0x13),
+        enc_b(36, 23, 22, 1),     // bne -> fail
+        enc_csr(0x341, 0, 2, 22), // mepc
+    ];
+    emit_li64(&mut h, 23, PAGE_C_VA + 0x0FFE);
+    h.push(enc_b(24, 23, 22, 1));
+    h.push(enc_csr(0x343, 0, 2, 22)); // mtval
+    emit_li64(&mut h, 23, PAGE_D_VA);
+    h.push(enc_b(12, 23, 22, 1));
+    h.push(enc_i(10, 11, 0, 11, 0x13)); // success: x11 += 10 -> 67
+    h.push(enc_j(8, 0)); // skip fail
+                         // fail:
+    h.push(enc_i(250, 0, 0, 11, 0x13));
+    emit_tohost_exit_addr(&mut h, TOHOST, 11);
+    img.write_words(MTVEC_PA, &h);
+
+    // Page A @ 0xFF6:
+    //   0xFF6: c.li x11, 3 (2B)
+    //   0xFF8: c.addi x11, 5 (2B) -> x11 = 8
+    //   0xFFA: addi x11, x11, 0 (4B) -> stays inside Page A (ends at 0xFFE)
+    //   0xFFE: low 16 bits of 32-bit `addi x11, x11, 37`!
+    let c_li_x11_3: u16 = (0b010 << 13) | (11 << 7) | (3 << 2) | 0b01;
+    let c_addi_x11_5: u16 = (11 << 7) | (5 << 2) | 0b01;
+    let straddle_insn = enc_i(37, 11, 0, 11, 0x13).to_le_bytes();
+    let mut page_a_tail = Vec::new();
+    page_a_tail.extend_from_slice(&c_li_x11_3.to_le_bytes());
+    page_a_tail.extend_from_slice(&c_addi_x11_5.to_le_bytes());
+    page_a_tail.extend_from_slice(&enc_i(0, 11, 0, 11, 0x13).to_le_bytes());
+    page_a_tail.extend_from_slice(&straddle_insn[0..2]); // 0xFFE..0x1000
+    img.write_bytes(PAGE_A_PA + 0x0FF6, &page_a_tail);
+
+    // Page B @ 0x000:
+    //   0x000: high 16 bits of `addi x11, x11, 37` (completes straddle -> x11 = 45)
+    //   0x002: c.addi x11, 12 (2B) -> x11 = 57
+    //   0x004: jump to PAGE_C_VA + 0xFFE (faulting straddle!)
+    let c_addi_x11_12: u16 = (11 << 7) | (12 << 2) | 0b01;
+    let mut page_b_head = Vec::new();
+    page_b_head.extend_from_slice(&straddle_insn[2..4]); // 0x000..0x002
+    page_b_head.extend_from_slice(&c_addi_x11_12.to_le_bytes()); // 0x002..0x004
+    let mut jmp = Vec::new();
+    emit_li64(&mut jmp, 10, PAGE_C_VA + 0x0FFE);
+    jmp.push(enc_i(0, 10, 0, 0, 0x67)); // jalr x0, 0(x10)
+    page_b_head.extend_from_slice(&words_to_bytes(&jmp));
+    img.write_bytes(PAGE_B_PA, &page_b_head);
+
+    // Page C @ 0xFFE: low 16 bits of a 32-bit instruction (low bits == 0b11).
+    img.write_bytes(PAGE_C_PA + 0x0FFE, &straddle_insn[0..2]);
+
+    assert_parity(&img.build_elf(), IsaProfile::Rv64imafdc, 5_000, Some(67));
+}
+
+#[test]
+fn fast_path_sv39_virtual_alias_smc_and_auipc_jal_parity() {
+    // Two distinct virtual pages VA1 (RWX) and VA2 (RX) map to the SAME physical
+    // helper page `HELPER_PA`:
+    //   1) Call helper via VA2 -> caches PA-tagged block, checks AUIPC == VA2, adds 10.
+    //   2) Call helper via VA1 -> hits SAME PA-tagged block, checks AUIPC == VA1, adds 10.
+    //   3) Store patched `addi x11, x11, 55` through VA1 (virtual-alias SMC!).
+    //   4) Call helper via VA2 again -> must observe patched +55 (not stale +10)!
+    // Final x11 = 10 + 10 + 55 = 75 (plus 1 if both AUIPC checks passed = 76).
+    const ROOT_PA: u64 = BASE + 0x1_0000;
+    const MID_PA: u64 = BASE + 0x1_1000;
+    const LEAF_PA: u64 = BASE + 0x1_2000;
+    const MAIN_PA: u64 = BASE + 0x2_0000;
+    const HELPER_PA: u64 = BASE + 0x2_1000;
+    const MTVEC_PA: u64 = BASE + 0x0_0800;
+    const MAIN_VA: u64 = 0x1_0000;
+    const VA1: u64 = 0x2_0000;
+    const VA2: u64 = 0x4_0000;
+
+    let mut img = Sv39Image::new();
+    img.map_4k(
+        ROOT_PA,
+        MID_PA,
+        LEAF_PA,
+        MAIN_VA,
+        MAIN_PA,
+        flags::R | flags::X | flags::A,
+    );
+    img.map_4k(
+        ROOT_PA,
+        MID_PA,
+        LEAF_PA,
+        VA1,
+        HELPER_PA,
+        flags::R | flags::W | flags::X | flags::A | flags::D,
+    );
+    img.map_4k(
+        ROOT_PA,
+        MID_PA,
+        LEAF_PA,
+        VA2,
+        HELPER_PA,
+        flags::R | flags::X | flags::A,
+    );
+
+    let mut boot = Vec::new();
+    emit_m_to_mode(
+        &mut boot,
+        ROOT_PA >> 12,
+        MAIN_VA,
+        MTVEC_PA,
+        1u64 << mstatus::MPP_SHIFT,
+    );
+    img.write_words(BASE, &boot);
+
+    let mut handler = Vec::new();
+    emit_tohost_exit_addr(&mut handler, TOHOST, 11);
+    img.write_words(MTVEC_PA, &handler);
+
+    // Helper at HELPER_PA (shared by VA1 and VA2):
+    //   0x00: auipc x20, 0        -> must equal caller's VA (VA2 or VA1)!
+    //   0x04: addi x11, x11, 10   -> PATCHED via VA1 to `addi x11, x11, 55`!
+    //   0x08: jal x0, +8          -> relative jump over poison instruction
+    //   0x0c: addi x11, x11, 99   -> skipped
+    //   0x10: jalr x0, 0(x1)      -> return to virtual link address in x1
+    let helper = [
+        enc_u(0, 20, 0x17),
+        enc_i(10, 11, 0, 11, 0x13),
+        enc_j(8, 0),
+        enc_i(99, 11, 0, 11, 0x13),
+        enc_i(0, 1, 0, 0, 0x67),
+    ];
+    img.write_words(HELPER_PA, &helper);
+
+    let patched_insn = enc_i(55, 11, 0, 11, 0x13);
+    let mut main = Vec::new();
+    main.push(enc_i(0, 0, 0, 11, 0x13)); // x11 = 0
+    emit_li64(&mut main, 12, VA1);
+    emit_li64(&mut main, 13, VA2);
+    emit_li64(&mut main, 14, patched_insn as u64);
+
+    // 1) Call VA2; verify x20 == VA2.
+    main.push(enc_i(0, 13, 0, 1, 0x67)); // jalr x1, 0(x13)
+    main.push(enc_b(8, 13, 20, 0)); // beq x20, x13, +8
+    main.push(enc_i(200, 0, 0, 11, 0x13)); // fail marker
+
+    // 2) Call VA1; verify x20 == VA1 (hits same PA-tagged block!).
+    main.push(enc_i(0, 12, 0, 1, 0x67)); // jalr x1, 0(x12)
+    main.push(enc_b(8, 12, 20, 0)); // beq x20, x12, +8
+    main.push(enc_i(201, 0, 0, 11, 0x13)); // fail marker
+
+    // 3) Patch HELPER_PA + 4 via VA1 (SMC across virtual aliases!).
+    main.push(enc_s(4, 14, 12, 2, 0x23)); // sw x14, 4(x12)
+
+    // 4) Call VA2 again -> must execute patched +55!
+    main.push(enc_i(0, 13, 0, 1, 0x67)); // jalr x1, 0(x13)
+    main.push(enc_i(1, 11, 0, 11, 0x13)); // +1 -> 76
+    main.push(0x0000_0073); // ecall
+    img.write_words(MAIN_PA, &main);
+
+    assert_parity(&img.build_elf(), IsaProfile::Rv64imafdc, 10_000, Some(76));
+}
+
+#[test]
+fn fast_path_sv39_pt_page_write_inside_batch_parity() {
+    // Warms a 1 GiB linear direct-map Store TLB entry on a non-PT page, then
+    // inside a fast batch writes a new PTE into the tracked L0 page table via
+    // that 1 GiB mapping (remapping DATA_VA from DATA_A_PA=10 to DATA_B_PA=77)
+    // and IMMEDIATELY loads DATA_VA without SFENCE.VMA.
+    const ROOT_PA: u64 = BASE + 0x1_0000;
+    const MID_PA: u64 = BASE + 0x1_1000;
+    const LEAF_PA: u64 = BASE + 0x1_2000;
+    const CODE_PA: u64 = BASE + 0x2_0000;
+    const DATA_A_PA: u64 = BASE + 0x2_1000;
+    const DATA_B_PA: u64 = BASE + 0x2_2000;
+    const SCRATCH_PA: u64 = BASE + 0x2_3000;
+    const MTVEC_PA: u64 = BASE + 0x0_0800;
+    const CODE_VA: u64 = 0x1_0000;
+    const DATA_VA: u64 = 0x2_0000;
+
+    let mut img = Sv39Image::new();
+    img.map_4k(
+        ROOT_PA,
+        MID_PA,
+        LEAF_PA,
+        CODE_VA,
+        CODE_PA,
+        flags::R | flags::X | flags::A,
+    );
+    let data_pte_pa = img.map_4k(
+        ROOT_PA,
+        MID_PA,
+        LEAF_PA,
+        DATA_VA,
+        DATA_A_PA,
+        flags::R | flags::W | flags::A | flags::D,
+    );
+    // 1 GiB linear map covering both SCRATCH_PA (non-PT) and LEAF_PA (tracked PT).
+    img.map_1g(
+        ROOT_PA,
+        BASE,
+        BASE,
+        flags::R | flags::W | flags::A | flags::D,
+    );
+    img.write_u64(DATA_A_PA, 10);
+    img.write_u64(DATA_B_PA, 77);
+
+    let mut boot = Vec::new();
+    emit_m_to_mode(
+        &mut boot,
+        ROOT_PA >> 12,
+        CODE_VA,
+        MTVEC_PA,
+        1u64 << mstatus::MPP_SHIFT,
+    );
+    img.write_words(BASE, &boot);
+
+    let mut handler = Vec::new();
+    emit_tohost_exit_addr(&mut handler, TOHOST, 11);
+    img.write_words(MTVEC_PA, &handler);
+
+    let pte_b = ((DATA_B_PA >> 12) << 10) | flags::R | flags::W | flags::A | flags::D | flags::V;
+    let mut w = Vec::new();
+    emit_li64(&mut w, 12, DATA_VA);
+    emit_li64(&mut w, 13, SCRATCH_PA);
+    emit_li64(&mut w, 14, data_pte_pa);
+    emit_li64(&mut w, 15, pte_b);
+
+    // Warm DATA_VA Load entry and 1 GiB Store entry on SCRATCH_PA (non-PT).
+    w.push(enc_i(10, 0, 0, 5, 0x13));
+    let lp = w.len();
+    w.push(enc_i(0, 12, 3, 6, 0x03)); // ld x6, 0(DATA_VA) -> 10
+    w.push(enc_s(0, 6, 13, 3, 0x23)); // sd x6, 0(SCRATCH_PA) -> warms 1 GiB Store!
+    w.push(enc_i(-1, 5, 0, 5, 0x13));
+    w.push(enc_b(-(((w.len() - lp) * 4) as i32), 0, 5, 1));
+
+    // Inside the fast batch: overwrite tracked L0 PTE via warmed 1 GiB Store,
+    // then immediately load DATA_VA with NO SFENCE.VMA!
+    w.push(enc_s(0, 15, 14, 3, 0x23)); // sd pte_b, 0(data_pte_pa)
+    w.push(enc_i(0, 12, 3, 7, 0x03)); // ld x7, 0(DATA_VA) -> MUST read 77!
+    w.push(enc_r(0, 7, 6, 0, 11, 0x33)); // x11 = 10 + 77 = 87
+    w.push(0x0000_0073); // ecall
+    img.write_words(CODE_PA, &w);
+
+    assert_parity(&img.build_elf(), IsaProfile::Rv64imafdc, 10_000, Some(87));
+}
+
+#[test]
+fn fast_path_sv39_tohost_exit_via_virtual_alias_parity() {
+    // S-mode maps `TOHOST_VA = 0x5_0000` -> physical `TOHOST` (0x8000_2000),
+    // runs a fast loop, and writes `(1 << 63) | 73` directly to `TOHOST_VA`.
+    const ROOT_PA: u64 = BASE + 0x1_0000;
+    const MID_PA: u64 = BASE + 0x1_1000;
+    const LEAF_PA: u64 = BASE + 0x1_2000;
+    const CODE_PA: u64 = BASE + 0x2_0000;
+    const MTVEC_PA: u64 = BASE + 0x0_0800;
+    const CODE_VA: u64 = 0x1_0000;
+    const TOHOST_VA: u64 = 0x5_0000;
+
+    let mut img = Sv39Image::new();
+    img.map_4k(
+        ROOT_PA,
+        MID_PA,
+        LEAF_PA,
+        CODE_VA,
+        CODE_PA,
+        flags::R | flags::X | flags::A,
+    );
+    img.map_4k(
+        ROOT_PA,
+        MID_PA,
+        LEAF_PA,
+        TOHOST_VA,
+        TOHOST,
+        flags::R | flags::W | flags::A | flags::D,
+    );
+
+    let mut boot = Vec::new();
+    emit_m_to_mode(
+        &mut boot,
+        ROOT_PA >> 12,
+        CODE_VA,
+        MTVEC_PA,
+        1u64 << mstatus::MPP_SHIFT,
+    );
+    img.write_words(BASE, &boot);
+
+    let mut w = Vec::new();
+    w.push(enc_i(300, 0, 0, 5, 0x13));
+    w.push(enc_i(0, 0, 0, 11, 0x13));
+    let lp = w.len();
+    w.push(enc_i(1, 11, 0, 11, 0x13));
+    w.push(enc_i(-1, 5, 0, 5, 0x13));
+    w.push(enc_b(-(((w.len() - lp) * 4) as i32), 0, 5, 1));
+    // Exit directly from S-mode via virtual alias TOHOST_VA with (300 - 227) = 73!
+    w.push(enc_i(-227, 11, 0, 11, 0x13));
+    emit_tohost_exit_addr(&mut w, TOHOST_VA, 11);
+    // Sentinel after exit that must NOT execute:
+    w.push(enc_i(1, 11, 0, 11, 0x13));
+    w.push(enc_j(-4, 0));
+    img.write_words(CODE_PA, &w);
+
+    assert_parity(&img.build_elf(), IsaProfile::Rv64imafdc, 10_000, Some(73));
+}
+
+#[test]
+fn fast_path_sv39_ad_bit_transition_parity() {
+    // Fresh 4 KiB page mapped with R|W|V (A=0, D=0).
+    // S-mode loads (triggers hardware A=1), loops loads (fast batch), stores
+    // (triggers hardware D=1), loops stores (fast batch), then reads back the
+    // PTE to verify both A and D bits are set.
+    const ROOT_PA: u64 = BASE + 0x1_0000;
+    const MID_PA: u64 = BASE + 0x1_1000;
+    const LEAF_PA: u64 = BASE + 0x1_2000;
+    const CODE_PA: u64 = BASE + 0x2_0000;
+    const FRESH_PA: u64 = BASE + 0x2_1000;
+    const MTVEC_PA: u64 = BASE + 0x0_0800;
+    const CODE_VA: u64 = 0x1_0000;
+    const FRESH_VA: u64 = 0x2_0000;
+
+    let mut img = Sv39Image::new();
+    img.map_4k(
+        ROOT_PA,
+        MID_PA,
+        LEAF_PA,
+        CODE_VA,
+        CODE_PA,
+        flags::R | flags::X | flags::A,
+    );
+    let fresh_pte_pa = img.map_4k(
+        ROOT_PA,
+        MID_PA,
+        LEAF_PA,
+        FRESH_VA,
+        FRESH_PA,
+        flags::R | flags::W, // A=0, D=0!
+    );
+    img.map_1g(ROOT_PA, BASE, BASE, flags::R | flags::A);
+    img.write_u64(FRESH_PA, 15);
+
+    let mut boot = Vec::new();
+    emit_m_to_mode(
+        &mut boot,
+        ROOT_PA >> 12,
+        CODE_VA,
+        MTVEC_PA,
+        1u64 << mstatus::MPP_SHIFT,
+    );
+    img.write_words(BASE, &boot);
+
+    let mut handler = Vec::new();
+    emit_tohost_exit_addr(&mut handler, TOHOST, 11);
+    img.write_words(MTVEC_PA, &handler);
+
+    let mut w = Vec::new();
+    emit_li64(&mut w, 12, FRESH_VA);
+    emit_li64(&mut w, 13, fresh_pte_pa);
+
+    // 1) Load loop (first load triggers hardware A=1; subsequent loads batch).
+    w.push(enc_i(30, 0, 0, 5, 0x13));
+    let lp1 = w.len();
+    w.push(enc_i(0, 12, 3, 6, 0x03)); // 15
+    w.push(enc_i(-1, 5, 0, 5, 0x13));
+    w.push(enc_b(-(((w.len() - lp1) * 4) as i32), 0, 5, 1));
+
+    // 2) Store loop (first store triggers hardware D=1; subsequent stores batch).
+    w.push(enc_i(30, 0, 0, 5, 0x13));
+    let lp2 = w.len();
+    w.push(enc_i(0, 12, 3, 6, 0x03));
+    w.push(enc_i(1, 6, 0, 6, 0x13));
+    w.push(enc_s(0, 6, 12, 3, 0x23));
+    w.push(enc_i(-1, 5, 0, 5, 0x13));
+    w.push(enc_b(-(((w.len() - lp2) * 4) as i32), 0, 5, 1)); // *FRESH_PA = 45
+
+    // 3) Read PTE via 1 GiB identity map: (pte & 0xC0) must be 0xC0 (A|D).
+    w.push(enc_i(0, 13, 3, 7, 0x03));
+    w.push(enc_i(0xc0, 7, 7, 7, 0x13)); // andi x7, x7, 0xc0
+    w.push(enc_i(6, 7, 5, 7, 0x13)); // srli x7, x7, 6 -> must be 3
+    w.push(enc_r(0, 7, 6, 0, 11, 0x33)); // x11 = 45 + 3 = 48
+    w.push(0x0000_0073); // ecall
+    img.write_words(CODE_PA, &w);
+
+    assert_parity(&img.build_elf(), IsaProfile::Rv64imafdc, 10_000, Some(48));
+}
+
+#[test]
+fn fast_path_sv39_fault_alignment_priority_and_timer_interrupt_parity() {
+    // Verifies exact mid-block trap boundaries under Sv39:
+    //   1) Misaligned `ld` to UNMAPPED VA -> LoadAddressMisaligned (4), NOT LoadPageFault (13)
+    //   2) Misaligned `sd` to READ-ONLY VA -> StoreAddressMisaligned (6), NOT StorePageFault (15)
+    //   3) Aligned `sd` to READ-ONLY VA -> StorePageFault (15)
+    //   4) Aligned `ld` to NON-CANONICAL VA -> LoadPageFault (13)
+    //   5) S-mode Sv39 tight loop interrupted by CLINT MTIP at exact `mtime == mtimecmp`
+    const ROOT_PA: u64 = BASE + 0x1_0000;
+    const MID_PA: u64 = BASE + 0x1_1000;
+    const LEAF_PA: u64 = BASE + 0x1_2000;
+    const CODE_PA: u64 = BASE + 0x2_0000;
+    const RO_PA: u64 = BASE + 0x2_1000;
+    const MTVEC_PA: u64 = BASE + 0x0_0800;
+    const CODE_VA: u64 = 0x1_0000;
+    const RO_VA: u64 = 0x2_0000;
+    const UNMAPPED_VA: u64 = 0x9_0000;
+    const NON_CANONICAL_VA: u64 = 0x0000_0040_0000_0000;
+
+    let mut img = Sv39Image::new();
+    img.map_4k(
+        ROOT_PA,
+        MID_PA,
+        LEAF_PA,
+        CODE_VA,
+        CODE_PA,
+        flags::R | flags::X | flags::A,
+    );
+    img.map_4k(
+        ROOT_PA,
+        MID_PA,
+        LEAF_PA,
+        RO_VA,
+        RO_PA,
+        flags::R | flags::A | flags::D, // Read-only (W=0)!
+    );
+    img.write_u64(RO_PA, 0x1234);
+
+    // M-mode bootstrap: arm CLINT mtimecmp = 400 and enable MTIE (bit 7), then mret to S-mode.
+    let mut boot = Vec::new();
+    emit_li64(&mut boot, 10, 0x0200_4000); // CLINT mtimecmp
+    boot.push(enc_i(400, 0, 0, 11, 0x13));
+    boot.push(enc_s(0, 11, 10, 3, 0x23)); // mtimecmp = 400
+    boot.push(enc_i(128, 0, 0, 11, 0x13)); // MTIE = 1 << 7
+    boot.push(enc_csr(0x304, 11, 2, 0)); // csrs mie, MTIE
+    boot.push(enc_i(0, 0, 0, 21, 0x13)); // x21 = cause accumulator
+    emit_m_to_mode(
+        &mut boot,
+        ROOT_PA >> 12,
+        CODE_VA,
+        MTVEC_PA,
+        1u64 << mstatus::MPP_SHIFT,
+    );
+    img.write_words(BASE, &boot);
+
+    // M-mode trap handler:
+    //   - If mcause < 0 (interrupt, i.e., MTIP): verify x21 == 38 (4+6+15+13)
+    //     and x5 > 0, then exit with 38 (or 250 on mismatch)!
+    //   - Else (synchronous exception): x21 += mcause; mepc += 4; mret!
+    let mut h = vec![
+        enc_csr(0x342, 0, 2, 22),      // 0x00: csrr x22, mcause
+        enc_b(24, 0, 22, 4),           // 0x04: blt x22, x0, +24 -> 0x1c (interrupt!)
+        enc_r(0, 22, 21, 0, 21, 0x33), // 0x08: x21 += mcause (expected 4+6+15+13 = 38)
+        enc_csr(0x341, 0, 2, 23),      // 0x0c: csrr x23, mepc
+        enc_i(4, 23, 0, 23, 0x13),     // 0x10: mepc += 4
+        enc_csr(0x341, 23, 1, 0),      // 0x14: csrw mepc, x23
+        0x3020_0073,                   // 0x18: mret
+        enc_i(38, 0, 0, 24, 0x13),     // 0x1c: expected cause sum = 38
+        enc_b(12, 24, 21, 1),          // 0x20: bne x21, x24, +12 -> fail
+        enc_b(8, 0, 5, 0),             // 0x24: beq x5, x0, +8 -> fail (loop never ran)
+        enc_j(8, 0),                   // 0x28: skip fail -> exit with x21 (38)
+        enc_i(250, 0, 0, 21, 0x13),    // 0x2c: fail marker
+    ];
+    emit_tohost_exit_addr(&mut h, TOHOST, 21);
+    img.write_words(MTVEC_PA, &h);
+
+    let mut w = Vec::new();
+    emit_li64(&mut w, 12, UNMAPPED_VA);
+    emit_li64(&mut w, 13, RO_VA);
+    emit_li64(&mut w, 14, NON_CANONICAL_VA);
+    // Warm RO_VA load entry first so RO_VA is in D-TLB for loads.
+    w.push(enc_i(0, 13, 3, 6, 0x03));
+    // 1) Misaligned load to unmapped VA -> cause 4 (NOT 13)
+    w.push(enc_i(1, 12, 3, 7, 0x03));
+    // 2) Misaligned store to RO VA -> cause 6 (NOT 15)
+    w.push(enc_s(1, 6, 13, 3, 0x23));
+    // 3) Aligned store to RO VA -> cause 15
+    w.push(enc_s(0, 6, 13, 3, 0x23));
+    // 4) Aligned load to non-canonical VA -> cause 13
+    w.push(enc_i(0, 14, 3, 7, 0x03));
+    // 5) Tight S-mode Sv39 loop until MTIP fires at exact mtime == 400!
+    w.push(enc_i(0, 0, 0, 5, 0x13));
+    w.push(enc_i(1, 5, 0, 5, 0x13)); // addi x5, x5, 1
+    w.push(enc_j(-4, 0)); // jal x0, -4
+    img.write_words(CODE_PA, &w);
+
+    assert_parity(&img.build_elf(), IsaProfile::Rv64imafdc, 2_000, Some(38));
 }

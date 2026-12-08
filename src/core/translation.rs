@@ -562,7 +562,6 @@ impl SoftwareTlb {
     /// page. Advances `ram_write_gen` from `expected_prev_gen` to `new_gen`
     /// only when `self.ram_write_gen == expected_prev_gen`; on any mismatch,
     /// conservatively invalidates all entries and returns `false`.
-    #[allow(dead_code)] // Consumed by U3 Sv39 paged fast path (`src/core/fast.rs`).
     #[inline]
     pub(crate) fn advance_ram_write_gen(&mut self, expected_prev_gen: u64, new_gen: u64) -> bool {
         if self.ram_write_gen == expected_prev_gen {
@@ -911,7 +910,6 @@ impl RiscvCore {
     /// already verified no store in the batch touched a tracked PT page.
     /// Returns `true` when the TLB was synced at `expected_prev_gen` and
     /// advanced cleanly; otherwise invalidates all entries and returns `false`.
-    #[allow(dead_code)] // Consumed by U3 Sv39 paged fast path (`src/core/fast.rs`).
     #[inline]
     pub(crate) fn tlb_advance_ram_write_gen(
         &mut self,

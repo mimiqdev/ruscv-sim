@@ -180,11 +180,7 @@ impl OwnedMachine {
         tohost_pa: u64,
     ) -> Result<FastBatchTurn, MachineError> {
         let zero = FastBatchTurn {
-            outcome: crate::core::fast::FastBatchOutcome {
-                executed: 0,
-                hit_tohost: false,
-                wrote_ram: false,
-            },
+            outcome: crate::core::fast::FastBatchOutcome::ZERO,
             _receipt: None,
         };
         if self.edited || max_steps == 0 || !self.domain().fast_batch_configured() {

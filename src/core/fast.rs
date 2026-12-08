@@ -1,20 +1,25 @@
 //! Pre-decoded basic-block cache and batched direct-RAM execution fast path.
 //!
 //! Used exclusively when observation is disabled, no debugger or single-step is
-//! active, translation is inactive (bare/M-mode with no effective MPRV), and
-//! execution targets direct guest RAM. Any instruction outside the fast-path
-//! subset (MMIO, CSR, SYSTEM, AMO, FP, traps, misaligned accesses, or code
-//! outside RAM) stops the batch at the exact pre-instruction boundary so the
-//! single-step engine handles it with full architectural fidelity (ADR-0001 §1).
+//! active, and execution targets direct native guest RAM. Supports both
+//! untranslated (bare / M-mode) and Sv39 paged execution (S-mode, U-mode, and
+//! M-mode `MPRV` via the Hart-owned software TLB, dev-plan D3/U3). Any
+//! instruction outside the fast-path subset (TLB miss, A/D update needed,
+//! MMIO, CSR, SYSTEM, AMO, FP, traps, misaligned accesses, 4 KiB page-straddling
+//! 32-bit fetch at `0xFFE`, or code outside RAM) stops the batch at the exact
+//! pre-instruction boundary so the single-step engine handles it with full
+//! architectural fidelity (ADR-0001 §1).
 
+use super::translation::{AccessKind, SoftwareTlb};
 use super::{CoreState, PrivilegeMode, RiscvCore};
 use crate::csr::mstatus;
 use crate::decode::{DecodedInstruction, Funct3, InstructionDecoder, Opcode};
 use crate::isa::rv64c::{CompressedDecoder, ZcaProfile};
 use crate::machine::IsaProfile;
 
-/// Number of entries in the direct-mapped basic-block cache (power of two).
-const CACHE_BITS: usize = 10;
+/// Number of slots in the direct-mapped physical-address basic-block cache
+/// (4096 slots, power of two).
+const CACHE_BITS: usize = 12;
 const CACHE_SIZE: usize = 1 << CACHE_BITS;
 const CACHE_MASK: usize = CACHE_SIZE - 1;
 
@@ -141,14 +146,12 @@ impl FastOp {
 
 #[derive(Debug, Clone, Copy)]
 struct FastBlock {
-    tag_pc: u64,
     len: u8,
     ops: [FastOp; MAX_BLOCK_OPS],
 }
 
 impl FastBlock {
     const EMPTY: Self = Self {
-        tag_pc: EMPTY_TAG,
         len: 0,
         ops: [FastOp::NOP; MAX_BLOCK_OPS],
     };
@@ -172,12 +175,33 @@ pub(crate) struct FastBatchOutcome {
     pub(crate) hit_tohost: bool,
     /// True when any store inside the batch modified RAM.
     pub(crate) wrote_ram: bool,
+    /// True when the batch ran under a synced software TLB and checked every
+    /// RAM store against tracked page-table pages without hitting any, so the
+    /// caller may safely advance the TLB's tracked RAM write generation across
+    /// `SimpleMemory::with_fast_slice`'s commit bump.
+    pub(crate) preserve_tlb_write_gen: bool,
 }
 
-/// Direct-mapped cache of pre-decoded basic blocks backed by a code-page bitmap.
+impl FastBatchOutcome {
+    pub(crate) const ZERO: Self = Self {
+        executed: 0,
+        hit_tohost: false,
+        wrote_ram: false,
+        preserve_tlb_write_gen: false,
+    };
+}
+
+/// Direct-mapped physical-address cache of pre-decoded basic blocks (4096
+/// slots) backed by a compact L1-friendly physical-address tag table and a
+/// 4 KiB code-page bitmap.
 pub(crate) struct FastBlockCache {
+    /// Physical-address tags for each slot (`EMPTY_TAG` when empty/invalid).
+    /// Kept contiguous (32 KiB) so lookup is a single comparison and
+    /// `invalidate()` is a fast contiguous fill.
+    tags: Box<[u64; CACHE_SIZE]>,
     blocks: Box<[FastBlock; CACHE_SIZE]>,
-    /// Bitset of 4 KiB RAM page indices containing at least one cached block.
+    /// Bitset of 4 KiB RAM storage-offset page indices containing at least one
+    /// cached block.
     cached_pages: Vec<u64>,
     ram_base: u64,
     ram_size: usize,
@@ -189,8 +213,17 @@ impl FastBlockCache {
     pub(crate) fn new(isa: IsaProfile, ram_base: u64, ram_size: usize, ram_write_gen: u64) -> Self {
         let num_pages = ram_size.div_ceil(4096);
         let words = num_pages.div_ceil(64);
+        let tags: Box<[u64; CACHE_SIZE]> = vec![EMPTY_TAG; CACHE_SIZE]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("CACHE_SIZE matches allocation"));
+        let blocks: Box<[FastBlock; CACHE_SIZE]> = vec![FastBlock::EMPTY; CACHE_SIZE]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("CACHE_SIZE matches allocation"));
         Self {
-            blocks: Box::new([FastBlock::EMPTY; CACHE_SIZE]),
+            tags,
+            blocks,
             cached_pages: vec![0u64; words],
             ram_base,
             ram_size,
@@ -199,11 +232,22 @@ impl FastBlockCache {
         }
     }
 
+    /// Maps a physical instruction address to its slot index.
+    ///
+    /// Uses `pa >> 2` as the primary index and folds both higher page bits and
+    /// bit 1 (halfword offset for RVC) so 4-byte-aligned code uses all 4096
+    /// slots without wasting odd indices and multi-page footprints avoid
+    /// trivial stride aliasing.
+    #[inline(always)]
+    fn slot_index(pa: u64) -> usize {
+        let shifted = pa >> 2;
+        let half = (pa >> 1) & 1;
+        ((shifted ^ (shifted >> CACHE_BITS) ^ (half << (CACHE_BITS - 1))) as usize) & CACHE_MASK
+    }
+
     #[inline]
     pub(crate) fn invalidate(&mut self) {
-        for block in self.blocks.iter_mut() {
-            block.tag_pc = EMPTY_TAG;
-        }
+        self.tags.fill(EMPTY_TAG);
         self.cached_pages.fill(0);
     }
 
@@ -240,18 +284,23 @@ impl FastBlockCache {
             .is_some_and(|&bits| (bits & (1u64 << (page_idx & 63))) != 0)
     }
 
-    /// Decode up to `MAX_BLOCK_OPS` sequential instructions inside one 4 KiB
-    /// page starting at `start_pc`. Returns `true` if at least one fast-path
-    /// op was cached at `slot_idx`.
+    /// Decode up to `MAX_BLOCK_OPS` sequential instructions strictly inside one
+    /// 4 KiB architectural physical page (and one 4 KiB RAM storage page)
+    /// starting at physical address `start_pa`. Stops before any 32-bit
+    /// instruction straddling a 4 KiB boundary (`offset == 0xFFE`) so single-step
+    /// translates both parcels independently. Returns `true` if at least one
+    /// fast-path op was cached at `slot_idx`.
+    #[cold]
+    #[inline(never)]
     fn build_block(
         &mut self,
         slot_idx: usize,
-        start_pc: u64,
+        start_pa: u64,
         ram: &[u8],
         decoder: &InstructionDecoder,
         is_illegal: impl Fn(&DecodedInstruction) -> bool,
     ) -> bool {
-        let Some(start_off) = start_pc.checked_sub(self.ram_base) else {
+        let Some(start_off) = start_pa.checked_sub(self.ram_base) else {
             return false;
         };
         let eff_len = (u64::MAX - self.ram_base)
@@ -260,7 +309,10 @@ impl FastBlockCache {
                 max_span.min(ram.len() as u64) as usize
             });
         let fetch_align_mask = (self.isa.ialign_bytes() - 1) as usize;
-        if start_off >= eff_len as u64 || (start_off as usize & fetch_align_mask) != 0 {
+        if start_off >= eff_len as u64
+            || (start_pa as usize & fetch_align_mask) != 0
+            || (start_off as usize & fetch_align_mask) != 0
+        {
             return false;
         }
         let allows_compressed = self.isa.allows_compressed();
@@ -270,15 +322,21 @@ impl FastBlockCache {
             CompressedDecoder::new()
         };
 
-        let start_page = start_off >> 12;
+        let start_pa_page_off = (start_pa & 0xFFF) as usize;
+        let start_off_page = start_off >> 12;
+        let start_off_page_off = (start_off & 0xFFF) as usize;
         let mut ops = [FastOp::NOP; MAX_BLOCK_OPS];
         let mut count = 0usize;
         let mut byte_off = 0usize;
 
         while count < MAX_BLOCK_OPS {
             let cur_off = start_off as usize + byte_off;
-            // Stay strictly within one 4 KiB page and within non-wrapping RAM.
-            if (cur_off as u64 >> 12) != start_page || cur_off + 2 > eff_len {
+            // Stay strictly within one architectural 4 KiB page, one storage
+            // 4 KiB page (for `cached_pages`), and within non-wrapping RAM.
+            if start_pa_page_off + byte_off + 2 > 4096
+                || start_off_page_off + byte_off + 2 > 4096
+                || cur_off + 2 > eff_len
+            {
                 break;
             }
             let parcel = u16::from_le_bytes([ram[cur_off], ram[cur_off + 1]]);
@@ -288,8 +346,13 @@ impl FastBlockCache {
                     Err(_) => break,
                 }
             } else {
-                // Keep 32-bit instructions strictly inside the same 4 KiB page.
-                if ((cur_off + 3) as u64 >> 12) != start_page || cur_off + 4 > eff_len {
+                // Keep 32-bit instructions strictly inside the same 4 KiB page
+                // so any instruction at offset `0xFFE` translates both parcels
+                // independently in single-step.
+                if start_pa_page_off + byte_off + 4 > 4096
+                    || start_off_page_off + byte_off + 4 > 4096
+                    || cur_off + 4 > eff_len
+                {
                     break;
                 }
                 let word = u32::from_le_bytes([
@@ -322,12 +385,12 @@ impl FastBlockCache {
             return false;
         }
 
+        self.tags[slot_idx] = start_pa;
         self.blocks[slot_idx] = FastBlock {
-            tag_pc: start_pc,
             len: count as u8,
             ops,
         };
-        self.mark_page_cached(start_page as usize);
+        self.mark_page_cached(start_off_page as usize);
         true
     }
 }
@@ -527,12 +590,14 @@ fn overlaps_tohost(off: u64, width: u64, tohost_off: u64) -> bool {
 
 impl RiscvCore {
     /// True when the Hart is in a clean runnable state eligible for a fast
-    /// batched execution slice (no debug halt/step/request, not in WFI wait,
-    /// no unresolved physical fault, no active Sv39 translation, no pending
-    /// takeable interrupt).
+    /// batched execution slice (no observation demand, no debug halt/step/
+    /// request, not in WFI wait, no unresolved physical fault, bare/M-mode OR
+    /// Sv39 with the Hart-owned software TLB enabled, and no pending takeable
+    /// interrupt).
     #[inline]
     pub(crate) fn can_run_fast_batch(&self) -> bool {
         self.unresolved_physical_access.is_none()
+            && !self.observation_demand
             && !self.debug.halted
             && !self.debug.haltreq
             && !self.debug.step
@@ -540,7 +605,7 @@ impl RiscvCore {
             && !self.verbose
             && self.debug_word.is_none()
             && self.base_addr == 0
-            && translation_inactive(&self.state)
+            && (translation_inactive(&self.state) || self.software_tlb_enabled())
             && self.accepted_interrupt().is_none()
     }
 
@@ -553,16 +618,71 @@ impl RiscvCore {
     }
 
     /// Executes up to `max_steps` instructions directly over the locked RAM
-    /// byte slice using the direct-mapped pre-decoded basic-block cache.
+    /// byte slice using the 4096-slot direct-mapped physical-address
+    /// pre-decoded basic-block cache and (when Sv39 is active) the Hart-owned
+    /// software TLB.
     ///
-    /// Stops immediately (before the instruction) on any non-fast-path opcode,
-    /// misaligned access, out-of-RAM fetch/load/store, or misaligned jump
-    /// target; stops immediately (after retiring the instruction) on a store
-    /// touching `ram_tohost_offset` or a cached code page.
+    /// Stops immediately (before the instruction) on any TLB miss, non-canonical
+    /// VA, A/D update needed, non-fast-path opcode, misaligned access,
+    /// out-of-RAM fetch/load/store, 4 KiB page-straddling 32-bit fetch
+    /// (`0xFFE`), or misaligned jump target; stops immediately (after retiring
+    /// the instruction) on a store touching `ram_tohost_offset`, a cached
+    /// physical code page (including across virtual aliases), or a tracked
+    /// page-table page.
     pub(crate) fn run_fast_batch_on_ram(
         &mut self,
         ctx: FastRamSlice<'_>,
         max_steps: u64,
+        record_write: &mut dyn FnMut(u64, usize),
+    ) -> FastBatchOutcome {
+        // Sync CSR privilege mirror once at batch entry.
+        if self.state.csr.get_privilege() != self.state.privilege {
+            self.state.csr.set_privilege(self.state.privilege);
+        }
+
+        let fetch_priv = self.translation_privilege(AccessKind::Fetch);
+        let data_priv = self.translation_privilege(AccessKind::Load);
+        let fetch_translated = self.translation_active(fetch_priv);
+        let data_translated = self.translation_active(data_priv);
+
+        match (fetch_translated, data_translated) {
+            (false, false) => self.run_fast_batch_impl::<false, false>(
+                ctx,
+                max_steps,
+                fetch_priv,
+                data_priv,
+                record_write,
+            ),
+            (true, true) => self.run_fast_batch_impl::<true, true>(
+                ctx,
+                max_steps,
+                fetch_priv,
+                data_priv,
+                record_write,
+            ),
+            (false, true) => self.run_fast_batch_impl::<false, true>(
+                ctx,
+                max_steps,
+                fetch_priv,
+                data_priv,
+                record_write,
+            ),
+            (true, false) => self.run_fast_batch_impl::<true, false>(
+                ctx,
+                max_steps,
+                fetch_priv,
+                data_priv,
+                record_write,
+            ),
+        }
+    }
+
+    fn run_fast_batch_impl<const FETCH_TRANSLATED: bool, const DATA_TRANSLATED: bool>(
+        &mut self,
+        ctx: FastRamSlice<'_>,
+        max_steps: u64,
+        fetch_priv: PrivilegeMode,
+        data_priv: PrivilegeMode,
         record_write: &mut dyn FnMut(u64, usize),
     ) -> FastBatchOutcome {
         let FastRamSlice {
@@ -577,17 +697,27 @@ impl RiscvCore {
             .checked_add(1)
             .map_or(ram_len as u64, |max_span| max_span.min(ram_len as u64));
         if max_steps == 0 || effective_ram_len < 8 {
-            return FastBatchOutcome {
-                executed: 0,
-                hit_tohost: false,
-                wrote_ram: false,
-            };
+            return FastBatchOutcome::ZERO;
         }
 
-        // Sync CSR privilege mirror once at batch entry.
-        if self.state.csr.get_privilege() != self.state.privilege {
-            self.state.csr.set_privilege(self.state.privilege);
-        }
+        let (asid, sum, mxr, mut tlb): (u16, bool, bool, Option<Box<SoftwareTlb>>) =
+            if FETCH_TRANSLATED || DATA_TRANSLATED {
+                if !self.software_tlb_enabled() {
+                    return FastBatchOutcome::ZERO;
+                }
+                self.sync_software_tlb_with_ram_gen(ram_write_gen);
+                let Some(tlb) = self.software_tlb.take() else {
+                    return FastBatchOutcome::ZERO;
+                };
+                let satp = self.state.csr.satp();
+                let asid = ((satp >> 44) & 0xFFFF) as u16;
+                let status = self.state.csr.mstatus();
+                let sum = status & mstatus::SUM != 0;
+                let mxr = status & mstatus::MXR != 0;
+                (asid, sum, mxr, Some(tlb))
+            } else {
+                (0, false, false, None)
+            };
 
         let isa = self.isa;
         let ialign_mask = isa.ialign_bytes() - 1;
@@ -608,16 +738,52 @@ impl RiscvCore {
         let mut wrote_ram = false;
         let mut hit_tohost = false;
         let mut invalidate_after = false;
+        let mut touched_pt_page = false;
         let mut last_branch_taken = self.state.branch_taken;
         let mut last_len = self.state.instruction_length;
+
+        // 1-entry inline mini-caches for the current batch (u64::MAX can never
+        // match `va >> 12`, whose top 12 bits are always zero).
+        // Invariant: `cached_store_vpn` is only populated after proving
+        // `!tlb.is_page_table_page(pa_page >> 12)`; TLB admission never occurs
+        // inside a fast batch, so a hit guarantees `pt_write == false`.
+        let mut cached_fetch_vpn: u64 = u64::MAX;
+        let mut cached_fetch_pa_page: u64 = 0;
+        let mut cached_load_vpn: u64 = u64::MAX;
+        let mut cached_load_pa_page: u64 = 0;
+        let mut cached_store_vpn: u64 = u64::MAX;
+        let mut cached_store_pa_page: u64 = 0;
 
         'batch: while executed < max_steps {
             if pc & ialign_mask != 0 {
                 break;
             }
-            let slot_idx = ((pc >> 1) as usize) & CACHE_MASK;
-            if cache.blocks[slot_idx].tag_pc != pc {
-                let ok = cache.build_block(slot_idx, pc, ram, &self.decoder, |d| {
+            let fetch_pa = if FETCH_TRANSLATED {
+                let vpn = pc >> 12;
+                let pa_page = if vpn == cached_fetch_vpn {
+                    cached_fetch_pa_page
+                } else {
+                    let Some(tlb_ref) = tlb.as_deref_mut() else {
+                        break;
+                    };
+                    let Some(hit) =
+                        tlb_ref.lookup(pc, asid, fetch_priv, sum, mxr, AccessKind::Fetch)
+                    else {
+                        break;
+                    };
+                    let page = hit.paddr & !0xFFFu64;
+                    cached_fetch_vpn = vpn;
+                    cached_fetch_pa_page = page;
+                    page
+                };
+                pa_page | (pc & 0xFFFu64)
+            } else {
+                pc
+            };
+
+            let slot_idx = FastBlockCache::slot_index(fetch_pa);
+            if cache.tags[slot_idx] != fetch_pa {
+                let ok = cache.build_block(slot_idx, fetch_pa, ram, &self.decoder, |d| {
                     self.is_illegal_encoding(d)
                 });
                 if !ok {
@@ -644,6 +810,180 @@ impl RiscvCore {
                         last_len = block.ops[$idx - 1].len;
                     }
                     break 'batch;
+                }};
+            }
+
+            // Translate a load VA -> RAM byte offset. Checks architectural
+            // alignment BEFORE translation to preserve misalignment-over-page-
+            // fault trap priority.
+            macro_rules! load_ram_off {
+                ($idx:expr, $op:expr, $align_mask:expr, $ram_max:expr) => {{
+                    let vaddr = regs[$op.rs1 as usize].wrapping_add($op.imm as i64 as u64);
+                    if (vaddr & $align_mask) != 0 {
+                        bail_before_op!($idx, $op);
+                    }
+                    let paddr = if DATA_TRANSLATED {
+                        let vpn = vaddr >> 12;
+                        let pa_page = if vpn == cached_load_vpn {
+                            cached_load_pa_page
+                        } else {
+                            let Some(tlb_ref) = tlb.as_deref_mut() else {
+                                bail_before_op!($idx, $op);
+                            };
+                            let Some(hit) =
+                                tlb_ref.lookup(vaddr, asid, data_priv, sum, mxr, AccessKind::Load)
+                            else {
+                                bail_before_op!($idx, $op);
+                            };
+                            let page = hit.paddr & !0xFFFu64;
+                            cached_load_vpn = vpn;
+                            cached_load_pa_page = page;
+                            page
+                        };
+                        pa_page | (vaddr & 0xFFFu64)
+                    } else {
+                        vaddr
+                    };
+                    let Some(off) = paddr.checked_sub(ram_base) else {
+                        bail_before_op!($idx, $op);
+                    };
+                    if (off & $align_mask) != 0 || off > $ram_max {
+                        bail_before_op!($idx, $op);
+                    }
+                    off
+                }};
+                ($idx:expr, $op:expr, $ram_max:expr) => {{
+                    let vaddr = regs[$op.rs1 as usize].wrapping_add($op.imm as i64 as u64);
+                    let paddr = if DATA_TRANSLATED {
+                        let vpn = vaddr >> 12;
+                        let pa_page = if vpn == cached_load_vpn {
+                            cached_load_pa_page
+                        } else {
+                            let Some(tlb_ref) = tlb.as_deref_mut() else {
+                                bail_before_op!($idx, $op);
+                            };
+                            let Some(hit) =
+                                tlb_ref.lookup(vaddr, asid, data_priv, sum, mxr, AccessKind::Load)
+                            else {
+                                bail_before_op!($idx, $op);
+                            };
+                            let page = hit.paddr & !0xFFFu64;
+                            cached_load_vpn = vpn;
+                            cached_load_pa_page = page;
+                            page
+                        };
+                        pa_page | (vaddr & 0xFFFu64)
+                    } else {
+                        vaddr
+                    };
+                    let Some(off) = paddr.checked_sub(ram_base) else {
+                        bail_before_op!($idx, $op);
+                    };
+                    if off > $ram_max {
+                        bail_before_op!($idx, $op);
+                    }
+                    off
+                }};
+            }
+
+            // Translate a store VA -> `(ram_off, pt_write)`. Checks
+            // architectural alignment BEFORE translation to preserve
+            // misalignment-over-page-fault trap priority.
+            macro_rules! store_ram_off {
+                ($idx:expr, $op:expr, $align_mask:expr, $ram_max:expr) => {{
+                    let vaddr = regs[$op.rs1 as usize].wrapping_add($op.imm as i64 as u64);
+                    if (vaddr & $align_mask) != 0 {
+                        bail_before_op!($idx, $op);
+                    }
+                    let (paddr, pt_write) = if DATA_TRANSLATED {
+                        let vpn = vaddr >> 12;
+                        if vpn == cached_store_vpn {
+                            (cached_store_pa_page | (vaddr & 0xFFFu64), false)
+                        } else {
+                            let Some(tlb_ref) = tlb.as_deref_mut() else {
+                                bail_before_op!($idx, $op);
+                            };
+                            let Some(hit) =
+                                tlb_ref.lookup(vaddr, asid, data_priv, sum, mxr, AccessKind::Store)
+                            else {
+                                bail_before_op!($idx, $op);
+                            };
+                            let page = hit.paddr & !0xFFFu64;
+                            let is_pt = tlb_ref.is_page_table_page(page >> 12);
+                            if !is_pt {
+                                cached_store_vpn = vpn;
+                                cached_store_pa_page = page;
+                            }
+                            (page | (vaddr & 0xFFFu64), is_pt)
+                        }
+                    } else {
+                        (vaddr, false)
+                    };
+                    let Some(off) = paddr.checked_sub(ram_base) else {
+                        bail_before_op!($idx, $op);
+                    };
+                    if (off & $align_mask) != 0 || off > $ram_max {
+                        bail_before_op!($idx, $op);
+                    }
+                    (off, pt_write)
+                }};
+                ($idx:expr, $op:expr, $ram_max:expr) => {{
+                    let vaddr = regs[$op.rs1 as usize].wrapping_add($op.imm as i64 as u64);
+                    let (paddr, pt_write) = if DATA_TRANSLATED {
+                        let vpn = vaddr >> 12;
+                        if vpn == cached_store_vpn {
+                            (cached_store_pa_page | (vaddr & 0xFFFu64), false)
+                        } else {
+                            let Some(tlb_ref) = tlb.as_deref_mut() else {
+                                bail_before_op!($idx, $op);
+                            };
+                            let Some(hit) =
+                                tlb_ref.lookup(vaddr, asid, data_priv, sum, mxr, AccessKind::Store)
+                            else {
+                                bail_before_op!($idx, $op);
+                            };
+                            let page = hit.paddr & !0xFFFu64;
+                            let is_pt = tlb_ref.is_page_table_page(page >> 12);
+                            if !is_pt {
+                                cached_store_vpn = vpn;
+                                cached_store_pa_page = page;
+                            }
+                            (page | (vaddr & 0xFFFu64), is_pt)
+                        }
+                    } else {
+                        (vaddr, false)
+                    };
+                    let Some(off) = paddr.checked_sub(ram_base) else {
+                        bail_before_op!($idx, $op);
+                    };
+                    if off > $ram_max {
+                        bail_before_op!($idx, $op);
+                    }
+                    (off, pt_write)
+                }};
+            }
+
+            // Post-store coherency check: retire the store and stop cleanly on
+            // cached code-page SMC (including across virtual aliases), tracked
+            // page-table page writes, or RAM `tohost` writes.
+            macro_rules! finish_store {
+                ($idx:expr, $op:expr, $off:expr, $width:expr, $pt_write:expr) => {{
+                    wrote_ram = true;
+                    if track_writes {
+                        record_write($off, $width as usize);
+                    }
+                    let smc = cache.page_is_cached(($off >> 12) as usize);
+                    let tohost = overlaps_tohost($off, $width, tohost_off);
+                    if smc || $pt_write || tohost {
+                        pc = block_pc.wrapping_add($op.pc_offset as u64 + $op.len as u64);
+                        executed += ($idx + 1) as u64;
+                        last_branch_taken = false;
+                        last_len = $op.len;
+                        hit_tohost = tohost;
+                        invalidate_after = smc;
+                        touched_pt_page = $pt_write;
+                        break 'batch;
+                    }
                 }};
             }
 
@@ -919,196 +1259,74 @@ impl RiscvCore {
                         regs[0] = 0;
                     }
                     FastOpKind::Ld => {
-                        let addr = regs[op.rs1 as usize].wrapping_add(op.imm as i64 as u64);
-                        let Some(off) = addr.checked_sub(ram_base) else {
-                            bail_before_op!(i, op);
-                        };
-                        if ((addr | off) & 7) != 0 || off > ram_max_8 {
-                            bail_before_op!(i, op);
-                        }
+                        let off = load_ram_off!(i, op, 7, ram_max_8);
                         let o = off as usize;
                         let v = u64::from_le_bytes(ram[o..o + 8].try_into().unwrap());
                         regs[op.rd as usize] = v;
                         regs[0] = 0;
                     }
                     FastOpKind::Lw => {
-                        let addr = regs[op.rs1 as usize].wrapping_add(op.imm as i64 as u64);
-                        let Some(off) = addr.checked_sub(ram_base) else {
-                            bail_before_op!(i, op);
-                        };
-                        if ((addr | off) & 3) != 0 || off > ram_max_4 {
-                            bail_before_op!(i, op);
-                        }
+                        let off = load_ram_off!(i, op, 3, ram_max_4);
                         let o = off as usize;
                         let v = i32::from_le_bytes(ram[o..o + 4].try_into().unwrap()) as i64 as u64;
                         regs[op.rd as usize] = v;
                         regs[0] = 0;
                     }
                     FastOpKind::Lwu => {
-                        let addr = regs[op.rs1 as usize].wrapping_add(op.imm as i64 as u64);
-                        let Some(off) = addr.checked_sub(ram_base) else {
-                            bail_before_op!(i, op);
-                        };
-                        if ((addr | off) & 3) != 0 || off > ram_max_4 {
-                            bail_before_op!(i, op);
-                        }
+                        let off = load_ram_off!(i, op, 3, ram_max_4);
                         let o = off as usize;
                         let v = u32::from_le_bytes(ram[o..o + 4].try_into().unwrap()) as u64;
                         regs[op.rd as usize] = v;
                         regs[0] = 0;
                     }
                     FastOpKind::Lh => {
-                        let addr = regs[op.rs1 as usize].wrapping_add(op.imm as i64 as u64);
-                        let Some(off) = addr.checked_sub(ram_base) else {
-                            bail_before_op!(i, op);
-                        };
-                        if ((addr | off) & 1) != 0 || off > ram_max_2 {
-                            bail_before_op!(i, op);
-                        }
+                        let off = load_ram_off!(i, op, 1, ram_max_2);
                         let o = off as usize;
                         let v = i16::from_le_bytes([ram[o], ram[o + 1]]) as i64 as u64;
                         regs[op.rd as usize] = v;
                         regs[0] = 0;
                     }
                     FastOpKind::Lhu => {
-                        let addr = regs[op.rs1 as usize].wrapping_add(op.imm as i64 as u64);
-                        let Some(off) = addr.checked_sub(ram_base) else {
-                            bail_before_op!(i, op);
-                        };
-                        if ((addr | off) & 1) != 0 || off > ram_max_2 {
-                            bail_before_op!(i, op);
-                        }
+                        let off = load_ram_off!(i, op, 1, ram_max_2);
                         let o = off as usize;
                         let v = u16::from_le_bytes([ram[o], ram[o + 1]]) as u64;
                         regs[op.rd as usize] = v;
                         regs[0] = 0;
                     }
                     FastOpKind::Lb => {
-                        let addr = regs[op.rs1 as usize].wrapping_add(op.imm as i64 as u64);
-                        let Some(off) = addr.checked_sub(ram_base) else {
-                            bail_before_op!(i, op);
-                        };
-                        if off > ram_max_1 {
-                            bail_before_op!(i, op);
-                        }
+                        let off = load_ram_off!(i, op, ram_max_1);
                         regs[op.rd as usize] = (ram[off as usize] as i8) as i64 as u64;
                         regs[0] = 0;
                     }
                     FastOpKind::Lbu => {
-                        let addr = regs[op.rs1 as usize].wrapping_add(op.imm as i64 as u64);
-                        let Some(off) = addr.checked_sub(ram_base) else {
-                            bail_before_op!(i, op);
-                        };
-                        if off > ram_max_1 {
-                            bail_before_op!(i, op);
-                        }
+                        let off = load_ram_off!(i, op, ram_max_1);
                         regs[op.rd as usize] = ram[off as usize] as u64;
                         regs[0] = 0;
                     }
                     FastOpKind::Sd => {
-                        let addr = regs[op.rs1 as usize].wrapping_add(op.imm as i64 as u64);
-                        let Some(off) = addr.checked_sub(ram_base) else {
-                            bail_before_op!(i, op);
-                        };
-                        if ((addr | off) & 7) != 0 || off > ram_max_8 {
-                            bail_before_op!(i, op);
-                        }
+                        let (off, pt_write) = store_ram_off!(i, op, 7, ram_max_8);
                         let o = off as usize;
                         ram[o..o + 8].copy_from_slice(&regs[op.rs2 as usize].to_le_bytes());
-                        wrote_ram = true;
-                        if track_writes {
-                            record_write(off, 8);
-                        }
-                        let smc = cache.page_is_cached((off >> 12) as usize);
-                        let tohost = overlaps_tohost(off, 8, tohost_off);
-                        if smc || tohost {
-                            pc = block_pc.wrapping_add(op.pc_offset as u64 + op.len as u64);
-                            executed += (i + 1) as u64;
-                            last_branch_taken = false;
-                            last_len = op.len;
-                            hit_tohost = tohost;
-                            invalidate_after = smc;
-                            break 'batch;
-                        }
+                        finish_store!(i, op, off, 8, pt_write);
                     }
                     FastOpKind::Sw => {
-                        let addr = regs[op.rs1 as usize].wrapping_add(op.imm as i64 as u64);
-                        let Some(off) = addr.checked_sub(ram_base) else {
-                            bail_before_op!(i, op);
-                        };
-                        if ((addr | off) & 3) != 0 || off > ram_max_4 {
-                            bail_before_op!(i, op);
-                        }
+                        let (off, pt_write) = store_ram_off!(i, op, 3, ram_max_4);
                         let o = off as usize;
                         ram[o..o + 4]
                             .copy_from_slice(&(regs[op.rs2 as usize] as u32).to_le_bytes());
-                        wrote_ram = true;
-                        if track_writes {
-                            record_write(off, 4);
-                        }
-                        let smc = cache.page_is_cached((off >> 12) as usize);
-                        let tohost = overlaps_tohost(off, 4, tohost_off);
-                        if smc || tohost {
-                            pc = block_pc.wrapping_add(op.pc_offset as u64 + op.len as u64);
-                            executed += (i + 1) as u64;
-                            last_branch_taken = false;
-                            last_len = op.len;
-                            hit_tohost = tohost;
-                            invalidate_after = smc;
-                            break 'batch;
-                        }
+                        finish_store!(i, op, off, 4, pt_write);
                     }
                     FastOpKind::Sh => {
-                        let addr = regs[op.rs1 as usize].wrapping_add(op.imm as i64 as u64);
-                        let Some(off) = addr.checked_sub(ram_base) else {
-                            bail_before_op!(i, op);
-                        };
-                        if ((addr | off) & 1) != 0 || off > ram_max_2 {
-                            bail_before_op!(i, op);
-                        }
+                        let (off, pt_write) = store_ram_off!(i, op, 1, ram_max_2);
                         let o = off as usize;
                         ram[o..o + 2]
                             .copy_from_slice(&(regs[op.rs2 as usize] as u16).to_le_bytes());
-                        wrote_ram = true;
-                        if track_writes {
-                            record_write(off, 2);
-                        }
-                        let smc = cache.page_is_cached((off >> 12) as usize);
-                        let tohost = overlaps_tohost(off, 2, tohost_off);
-                        if smc || tohost {
-                            pc = block_pc.wrapping_add(op.pc_offset as u64 + op.len as u64);
-                            executed += (i + 1) as u64;
-                            last_branch_taken = false;
-                            last_len = op.len;
-                            hit_tohost = tohost;
-                            invalidate_after = smc;
-                            break 'batch;
-                        }
+                        finish_store!(i, op, off, 2, pt_write);
                     }
                     FastOpKind::Sb => {
-                        let addr = regs[op.rs1 as usize].wrapping_add(op.imm as i64 as u64);
-                        let Some(off) = addr.checked_sub(ram_base) else {
-                            bail_before_op!(i, op);
-                        };
-                        if off > ram_max_1 {
-                            bail_before_op!(i, op);
-                        }
+                        let (off, pt_write) = store_ram_off!(i, op, ram_max_1);
                         ram[off as usize] = regs[op.rs2 as usize] as u8;
-                        wrote_ram = true;
-                        if track_writes {
-                            record_write(off, 1);
-                        }
-                        let smc = cache.page_is_cached((off >> 12) as usize);
-                        let tohost = overlaps_tohost(off, 1, tohost_off);
-                        if smc || tohost {
-                            pc = block_pc.wrapping_add(op.pc_offset as u64 + op.len as u64);
-                            executed += (i + 1) as u64;
-                            last_branch_taken = false;
-                            last_len = op.len;
-                            hit_tohost = tohost;
-                            invalidate_after = smc;
-                            break 'batch;
-                        }
+                        finish_store!(i, op, off, 1, pt_write);
                     }
                     FastOpKind::Beq
                     | FastOpKind::Bne
@@ -1190,12 +1408,20 @@ impl RiscvCore {
         if invalidate_after {
             cache.invalidate();
         }
+        if touched_pt_page {
+            if let Some(tlb_ref) = tlb.as_deref_mut() {
+                tlb_ref.invalidate_all();
+            }
+        }
         // Account for our own RAM writes so the next batch does not treat them
         // as external writes and spuriously invalidate the block cache.
         if wrote_ram {
             cache.ram_write_gen = ram_write_gen.wrapping_add(1);
         }
         self.fast_cache = Some(cache);
+        if let Some(tlb) = tlb {
+            self.software_tlb = Some(tlb);
+        }
 
         if executed > 0 {
             self.state.pc = pc;
@@ -1209,6 +1435,80 @@ impl RiscvCore {
             executed,
             hit_tohost,
             wrote_ram,
+            preserve_tlb_write_gen: DATA_TRANSLATED && wrote_ram && !touched_pt_page,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_cache_scaled_4096_geometry_and_generation_invalidation() {
+        const BASE: u64 = 0x8000_0000;
+        const NUM_PAGES: usize = 64;
+        let mut ram = vec![0u8; NUM_PAGES * 4096];
+        // Populate every 4-byte slot with `addi x1, x1, 1` (0x0010_8093).
+        let addi_insn = 0x0010_8093u32.to_le_bytes();
+        for chunk in ram.as_chunks_mut::<4>().0 {
+            chunk.copy_from_slice(&addi_insn);
+        }
+
+        let decoder = InstructionDecoder::new();
+        let mut cache = FastBlockCache::new(IsaProfile::Rv64imafdc, BASE, ram.len(), 0);
+
+        // Verify 4-byte-aligned blocks use all 4096 slots (not just even indices)
+        // and that 64 pages × 32 blocks/page (2048 blocks) map with zero collisions.
+        let mut seen = vec![false; CACHE_SIZE];
+        for page in 0..NUM_PAGES {
+            for b in 0..32 {
+                let pa = BASE + (page as u64) * 4096 + (b as u64) * 128;
+                let idx = FastBlockCache::slot_index(pa);
+                assert!(
+                    !seen[idx],
+                    "unexpected collision at page={page} b={b} pa={pa:#x} idx={idx}"
+                );
+                seen[idx] = true;
+                assert!(cache.build_block(idx, pa, &ram, &decoder, |_| false));
+                assert_eq!(cache.tags[idx], pa);
+            }
+        }
+        assert!(cache.page_is_cached(0));
+        assert!(cache.page_is_cached(NUM_PAGES - 1));
+
+        // Invalidation clears all tags and cached-page bits.
+        let sample_idx = FastBlockCache::slot_index(BASE);
+        cache.invalidate();
+        assert_eq!(cache.tags[sample_idx], EMPTY_TAG);
+        assert!(!cache.page_is_cached(0));
+        assert!(!cache.page_is_cached(NUM_PAGES - 1));
+    }
+
+    #[test]
+    fn block_cache_stops_before_32bit_straddle_at_page_0xffe_but_allows_16bit() {
+        const BASE: u64 = 0x8000_0000;
+        let mut ram = vec![0u8; 8192];
+        // Put a 32-bit `addi x1, x1, 1` straddling offset 0xFFE..0x1002.
+        let insn32 = 0x0010_8093u32.to_le_bytes();
+        ram[0x0FFE..0x1002].copy_from_slice(&insn32);
+
+        let decoder = InstructionDecoder::new();
+        let mut cache = FastBlockCache::new(IsaProfile::Rv64imafdc, BASE, ram.len(), 0);
+        assert!(
+            !cache.build_block(0, BASE + 0x0FFE, &ram, &decoder, |_| false),
+            "32-bit instruction straddling 0xFFE must not be cached"
+        );
+
+        // Now place a 16-bit compressed `c.addi x1, 1` (0x0085) at 0xFFE: fits
+        // completely inside page 0 and must be accepted as a 1-op block.
+        let insn16 = 0x0085u16.to_le_bytes();
+        ram[0x0FFE..0x1000].copy_from_slice(&insn16);
+        assert!(
+            cache.build_block(0, BASE + 0x0FFE, &ram, &decoder, |_| false),
+            "16-bit compressed instruction at 0xFFE fits in one 4 KiB page"
+        );
+        assert_eq!(cache.blocks[0].len, 1);
+        assert_eq!(cache.blocks[0].ops[0].len, 2);
     }
 }
