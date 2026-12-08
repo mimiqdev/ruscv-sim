@@ -5,11 +5,9 @@
 pub mod blocking;
 #[cfg(feature = "capi")]
 pub mod capi;
-pub mod codegen;
 pub mod core;
 pub mod csr;
 pub mod decode;
-pub mod dispatch;
 pub mod dm;
 pub mod elf;
 pub mod execute;

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- **删除未被引用的代码（不改变运行时行为）**
+  - 公开模块 `ruscv_sim::dispatch`（HashMap + LRU 分派表）与 `ruscv_sim::codegen`（宏演示）：仓库内没有任何使用者，
+    实际分派走 `execute` 与 `isa`
+  - `benches/branch_predict_bench.rs`、`pipeline_bench.rs`、`cache_bench.rs`：只测自带的玩具模型，不调用模拟器；
+    随之移除仅被它们使用的 dev 依赖 `rand`
+
 ### Added
 
 - **Device Delay Annotation U4: 文档与验收收尾（issue #251）**

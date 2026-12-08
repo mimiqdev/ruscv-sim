@@ -108,13 +108,6 @@ Benchmarks should be run:
 - During sprint reviews
 - Before releases
 
-## Future Benchmarks (Completed)
-
-The following benchmarks have been added:
-- ✅ Branch prediction performance (`branch_predict_bench.rs`)
-- ✅ Pipeline simulation (`pipeline_bench.rs`)
-- ✅ Cache simulation (`cache_bench.rs`)
-
 ## CI Integration
 
 Note: Benchmarks are NOT run in CI by default (too slow).

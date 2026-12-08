@@ -35,7 +35,6 @@ bitflags = "2"
 [dev-dependencies]
 proptest = "1.0"
 criterion = { version = "0.5", features = ["html_reports"] }
-rand = "0.8"
 assert_cmd = "2.0"
 tempfile = "3"
 
@@ -73,18 +72,6 @@ harness = false
 
 [[bench]]
 name = "memory_bench"
-harness = false
-
-[[bench]]
-name = "branch_predict_bench"
-harness = false
-
-[[bench]]
-name = "pipeline_bench"
-harness = false
-
-[[bench]]
-name = "cache_bench"
 harness = false
 
 [[bench]]
