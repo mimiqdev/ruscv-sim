@@ -69,13 +69,16 @@ GUARDED_HANDLER_VSATP_WINDOW = (
 
 
 def is_guarded_handler_vsatp_read(instructions, index):
-    """True only for the exact pinned `mstatus.MPV==1`-guarded vsatp read."""
+    """True only for the exact pinned contiguous `mstatus.MPV==1`-guarded vsatp read."""
     if index < 3 or index + 1 >= len(instructions):
         return False
-    window = tuple((instructions[j][0], instructions[j][1]) for j in range(index - 3, index + 2))
-    if window != GUARDED_HANDLER_VSATP_WINDOW:
-        return False
-    return csr_operand(instructions[index][2]) in ("vsatp", "0x280")
+    start = index - 3
+    base_addr = instructions[start][0]
+    for offset, expected in enumerate(GUARDED_HANDLER_VSATP_WINDOW):
+        addr, word, op, _ = instructions[start + offset]
+        if addr != base_addr + offset * 4 or (word, op) != expected:
+            return False
+    return csr_operand(instructions[index][3]) in ("vsatp", "0x280")
 
 
 def m_mnemonics():
@@ -177,17 +180,17 @@ addiw slliw srliw sraiw addw subw sllw srlw sraw fence fence.tso""".split())
         else:
             if len(word) == 4:
                 parcels += 1
-            instructions.append((word, op, operands))
+            instructions.append((int(address, 16), word, op, operands))
     # A word that is neither an 8-digit 32-bit encoding nor a 4-digit parcel
     # is malformed objdump output and fails closed, exactly as before.
-    unsupported = [(word, op) for word, op, _ in instructions if len(word) not in (4, 8)]
-    unsupported += [(word, op) for word, op, _ in instructions
+    unsupported = [(word, op) for _, word, op, _ in instructions if len(word) not in (4, 8)]
+    unsupported += [(word, op) for _, word, op, _ in instructions
                     if len(word) == 8 and (int(word, 16) & 0x7f not in allowed or op not in mnemonics)]
     if allowed_fp or allowed_priv:
         # SYSTEM CSR instructions are restricted to the selected profile's CSR
         # set, plus the single pinned MPV-guarded `vsatp` read in ACT4's trap
         # handler when `allowed_priv` is enabled.
-        for index, (word, op, operands) in enumerate(instructions):
+        for index, (_, word, op, operands) in enumerate(instructions):
             if len(word) != 8 or int(word, 16) & 0x7f != SYSTEM_OPCODE or op not in CSR_MNEMONICS:
                 continue
             if csr_operand(operands) in allowed_csrs:
@@ -195,7 +198,7 @@ addiw slliw srliw sraiw addw subw sllw srlw sraw fence fence.tso""".split())
             if allowed_priv and is_guarded_handler_vsatp_read(instructions, index):
                 continue
             unsupported.append((word, op))
-    for word, op, _ in instructions:
+    for _, word, op, _ in instructions:
         if len(word) == 4:
             parcel = int(word, 16)
             if parcel & 3 == 3 or compressed.get(op) != parcel & 3:
@@ -203,7 +206,7 @@ addiw slliw srliw sraiw addw subw sllw srlw sraw fence fence.tso""".split())
     report = {"instructions": len(instructions), "unsupported": unsupported,
               "compressed_parcels": parcels,
               "mapped_inline_data_words": len(inline_data),
-              "mnemonics": sorted({op for word, op, _ in instructions})}
+              "mnemonics": sorted({op for _, word, op, _ in instructions})}
     (evidence / "audit.json").write_text(json.dumps(report, indent=2) + "\n")
     if not instructions or unsupported:
         raise ValueError(f"empty or unsupported linked instruction audit: {report}")

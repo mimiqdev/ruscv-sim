@@ -415,6 +415,13 @@ class AuditAndProfileGateTests(SelectionEnv):
             (
                 "80000c14: 300025f3 csrrs a1,mstatus,zero\n"
                 "80000c18: 01859393 slli t2,a1,0x18\n"
+                "80000c1c: 0003de63 bge t2,zero,80000c38\n"
+                "80000c38: 280023f3 csrrs t2,vsatp,zero\n"
+                "80000c3c: 03c3d393 srli t2,t2,0x3c\n"
+            ),
+            (
+                "80000c14: 300025f3 csrrs a1,mstatus,zero\n"
+                "80000c18: 01859393 slli t2,a1,0x18\n"
                 "80000c1c: 00039e63 bne t2,zero,80000c38\n"
                 "80000c20: 280023f3 csrrs t2,vsatp,zero\n"
                 "80000c24: 03c3d393 srli t2,t2,0x3c\n"
