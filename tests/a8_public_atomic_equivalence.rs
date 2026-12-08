@@ -410,7 +410,8 @@ fn standard_facades_route_admitted_atomics_only_through_one_validated_envelope()
     let mut executor = std::fs::read_to_string("src/executor.rs").unwrap();
     for entry in std::fs::read_dir("src/executor").unwrap() {
         let path = entry.unwrap().path();
-        if !path.to_string_lossy().ends_with("tests.rs") {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if name != "tests.rs" && !name.ends_with("_tests.rs") {
             executor.push_str(&std::fs::read_to_string(path).unwrap());
         }
     }

@@ -515,7 +515,8 @@ LR/SC 失败按页表读取的同一四类分类；不支持原子能力的内�
 ruscv-sim/
 ├── src/
 │   ├── main.rs          # CLI
-│   ├── executor.rs      # ELF 加载、系统总线、UART、HTIF
+│   ├── executor.rs      # 执行器模块根与公开导出
+│   ├── executor/        # ELF 加载、系统总线、UART、HTIF、runner
 │   ├── elf.rs           # ELF64 解析
 │   ├── core/            # 架构状态与取指循环
 │   ├── decode/          # 32 位译码

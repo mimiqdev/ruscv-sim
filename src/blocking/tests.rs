@@ -1072,3 +1072,30 @@ fn begin_transport_turn_has_one_guest_turn_call_site() {
         );
     }
 }
+
+#[test]
+fn begin_transport_turn_audit_lists_every_executor_product_file() {
+    // The audit above names each executor file because `include_str!` cannot
+    // read a directory; this keeps that list complete when a file is added.
+    let audited = [
+        "bus.rs",
+        "debug.rs",
+        "flat.rs",
+        "htif.rs",
+        "native.rs",
+        "placement.rs",
+        "result.rs",
+        "run_control.rs",
+    ];
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/executor");
+    let mut product: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name != "tests.rs" && !name.ends_with("_tests.rs"))
+        .collect();
+    product.sort();
+    assert_eq!(
+        product, audited,
+        "add new src/executor product files to begin_transport_turn_has_one_guest_turn_call_site"
+    );
+}

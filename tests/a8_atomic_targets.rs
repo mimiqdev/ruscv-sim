@@ -1198,9 +1198,10 @@ fn no_backend_or_target_module_references_isa_operation_semantics() {
     // The executor module is audited file by file, excluding its test modules.
     let mut audited: Vec<String> = AUDITED_MODULES.iter().map(|p| p.to_string()).collect();
     for entry in std::fs::read_dir("src/executor").unwrap() {
-        let path = entry.unwrap().path().to_string_lossy().into_owned();
-        if !path.ends_with("tests.rs") {
-            audited.push(path);
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if name != "tests.rs" && !name.ends_with("_tests.rs") {
+            audited.push(path.to_string_lossy().into_owned());
         }
     }
     for path in &audited {
