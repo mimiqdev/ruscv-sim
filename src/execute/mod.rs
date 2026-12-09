@@ -150,7 +150,7 @@ impl Executor {
                         Funct3::Sll | Funct3::SrlSra | Funct3::AddSub => {
                             exec_op_imm_32(instr, state, mem)
                         }
-                        _ => Err(ExecuteError::InvalidOperation),
+                        _ => Err(ExecuteError::IllegalInstruction),
                     }
                 } else {
                     Err(ExecuteError::InvalidOperation)
@@ -163,7 +163,7 @@ impl Executor {
                     Some(0b101) => crate::isa::rv64m::exec_divuw(instr, state, mem),
                     Some(0b110) => crate::isa::rv64m::exec_remw(instr, state, mem),
                     Some(0b111) => crate::isa::rv64m::exec_remuw(instr, state, mem),
-                    _ => Err(ExecuteError::InvalidOperation),
+                    _ => Err(ExecuteError::IllegalInstruction),
                 }
             }
             Opcode::Op32 => {
@@ -172,7 +172,7 @@ impl Executor {
                         Funct3::Sll | Funct3::SrlSra | Funct3::AddSub => {
                             exec_op_32(instr, state, mem)
                         }
-                        _ => Err(ExecuteError::InvalidOperation),
+                        _ => Err(ExecuteError::IllegalInstruction),
                     }
                 } else {
                     Err(ExecuteError::InvalidOperation)

@@ -2233,6 +2233,8 @@ fn rva23_component_executor_gates_on_isa_profile() {
     // must ALL be rejected by the public component `Executor::execute` on default `CoreState`
     // (not `IsaProfile::Rva23Scalar`), even when decoded with `decode_with_rva23(..., true)`.
     let sh1add = enc_r(0x10, 2, 1, 2, 5, 0x33); // sh1add x5, x1, x2
+    let sh1add_uw = enc_r(0x10, 2, 1, 2, 5, 0x3B); // sh1add.uw x5, x1, x2 (0x2020_a2bb)
+    let zext_h = enc_r(0x04, 0, 1, 4, 5, 0x3B); // zext.h x5, x1 (0x0800_c2bb)
     let clz = 0x6000_9293u32; // clz x5, x1
     let slli_uw = 0x0820_929Bu32; // slli.uw x5, x1, 2
     let roriw = 0x6010_D29Bu32; // roriw x5, x1, 1
@@ -2244,7 +2246,8 @@ fn rva23_component_executor_gates_on_isa_profile() {
     let fcvt_s_h = enc_r(0x20, 2, 1, 0, 2, 0x53); // fcvt.s.h f2, f1
 
     for raw in [
-        WRS_NTO, sh1add, clz, slli_uw, roriw, rolw, fli_s, flh, fsh, fmv_x_h, fcvt_s_h,
+        WRS_NTO, sh1add, sh1add_uw, zext_h, clz, slli_uw, roriw, rolw, fli_s, flh, fsh, fmv_x_h,
+        fcvt_s_h,
     ] {
         let decoded = decoder.decode_with_rva23(raw, true).unwrap();
         let mut default_state = CoreState::default();
@@ -2270,6 +2273,8 @@ fn rva23_component_executor_gates_on_isa_profile() {
     for (raw, expected_x5) in [
         (clz, 63u64),
         (sh1add, 5u64),
+        (sh1add_uw, 5u64),
+        (zext_h, 1u64),
         (slli_uw, 4u64),
         (roriw, 0xFFFF_FFFF_8000_0000u64),
         (rolw, 8u64),
