@@ -219,16 +219,27 @@ impl<'a> HartExtensionHost<'a> {
     }
 
     fn is_reversible_target(&self, paddr: u64, width: PhysicalWidth) -> bool {
-        if self.core.data_access.is_none() {
-            // Legacy `SimpleMemory`-only Hart has no MMIO devices on the data path.
-            return true;
+        if let Some((ram_base, ram_size)) = self.core.ram_window {
+            return crate::memory::contains_range(ram_base, ram_size, paddr, width.bytes());
         }
-        self.core
-            .ram_window
-            .or(self.core.physical_storage_alignment)
-            .is_some_and(|(ram_base, ram_size)| {
-                crate::memory::contains_range(ram_base, ram_size, paddr, width.bytes())
-            })
+        if let Some((storage_base, storage_size)) = self.core.physical_storage_alignment {
+            let Some(issued) = paddr.checked_sub(self.core.base_addr) else {
+                return false;
+            };
+            return crate::memory::contains_range(
+                storage_base,
+                storage_size,
+                issued,
+                width.bytes(),
+            );
+        }
+        false
+    }
+
+    fn has_non_reversible_pending_store(&self) -> bool {
+        self.pending_stores
+            .iter()
+            .any(|&(_, st_paddr, st_width, _)| !self.is_reversible_target(st_paddr, st_width))
     }
 
     fn require_reversible_target(
@@ -593,10 +604,12 @@ impl ExtensionHost for HartExtensionHost<'_> {
             return Err(self.latch_trap(ExceptionCause::LoadAddressMisaligned, vaddr));
         }
         let paddr = self.translate_data(vaddr, translation::AccessKind::Load)?;
-        // Overlapping load-after-store is only defined on reversible RAM; reject non-reversible
-        // MMIO sequences (such as UART THR write followed by RBR read at the same address) before
-        // issuing a destructive device read.
-        if self.has_overlapping_pending_store(paddr, width) {
+        // Overlapping load-after-store or non-reversible load after a deferred non-reversible
+        // store (e.g. UART LCR write followed by RBR read) cannot preserve device ordering
+        // without flushing before retirement; reject before issuing any destructive device read.
+        if self.has_overlapping_pending_store(paddr, width)
+            || (!self.is_reversible_target(paddr, width) && self.has_non_reversible_pending_store())
+        {
             self.require_reversible_target(vaddr, paddr, width, ExceptionCause::LoadAccessFault)?;
         }
         // Forward overlapping deferred stores in-memory instead of flushing to the backend,
