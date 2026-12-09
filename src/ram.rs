@@ -189,6 +189,16 @@ impl RamSlot {
         }
     }
 
+    /// True if any counted suspending transaction's host elapsed time could not
+    /// be represented in the adapter's u64 time totals.
+    #[cfg(feature = "capi")]
+    pub(crate) fn host_elapsed_overflowed(&self) -> bool {
+        match &self.inner.kind {
+            RamKind::Native(_) => false,
+            RamKind::Tlm(adapter) => adapter.host_elapsed_overflowed(),
+        }
+    }
+
     /// Opens one guest turn's delay accounting.
     pub(crate) fn begin_transport_turn(&self) {
         if let RamKind::Tlm(adapter) = &self.inner.kind {

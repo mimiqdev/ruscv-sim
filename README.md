@@ -103,6 +103,7 @@ machine.teardown()?;
 ## Testing & Compliance
 
 - **Local & CI gate**: [`scripts/check.sh`](scripts/check.sh) runs `cargo fmt --check`, `cargo clippy -- -D warnings`, all unit/integration/policy/doc tests, and `cargo doc`.
+- **Real OpenSBI + Linux boot**: [`scripts/verify_linux_boot.sh`](scripts/verify_linux_boot.sh) boots pinned upstream OpenSBI v1.9 + Linux 6.12 LTS (`riscv64`) + BusyBox across RV64GC, `--isa rva23-scalar`, `--transport tlm --dmi`, interactive TTY stdin, and ext4 VirtIO-blk persistence using [`docs/platforms/`](docs/platforms/). See [`docs/verification/linux-boot.md`](docs/verification/linux-boot.md).
 - **Bare-metal ELF suite**: [`scripts/run_elf_tests.sh`](scripts/run_elf_tests.sh) builds and runs 107 fresh RISC-V ELF cases (RV64I/M/A/F/D/C, traps, privilege, Sv39) across five passes (`native`, `tlm`, `tlm --dmi`, `tlm --quantum 1`, `tlm --quantum 1024`) with byte-identical commit-log parity checks. See [`tests/bare-metal-riscv-test/README.md`](tests/bare-metal-riscv-test/README.md).
 - **ACT4 4.0.0 (pinned `a7c9930`)**: Manual workflow [`.github/workflows/a5-feasibility.yml`](.github/workflows/a5-feasibility.yml) and [`scripts/a5/`](scripts/a5/) run fail-closed compliance accounting across seven frozen selections (`proposal`, `m`, `a`, `zca`, `fd`, `zcd`, `priv`).
 - **Mutation controls**: 183 regression patches in [`scripts/debug/stage6-mutations/`](scripts/debug/stage6-mutations/) run across sharded CI jobs.

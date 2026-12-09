@@ -120,6 +120,12 @@ impl OwnedMachine {
     pub(crate) fn transport_host_elapsed_femtoseconds(&self) -> u64 {
         self.domain().platform.transport_host_elapsed_femtoseconds()
     }
+    /// True if any counted suspending transaction reported nonzero host elapsed
+    /// time that overflowed u64 accounting totals.
+    #[cfg(feature = "capi")]
+    pub(crate) fn transport_host_elapsed_overflowed(&self) -> bool {
+        self.domain().platform.transport_host_elapsed_overflowed()
+    }
     /// delay D4: exact total charged guest-turn delay this generation accepted.
     ///
     /// It is the RAM slot's one ledger, so a guest-RAM response and a
@@ -1231,15 +1237,28 @@ impl OwnedMachine {
     }
 
     /// Current Platform `mtime` of the installed domain.
-    #[cfg(any(test, feature = "capi"))]
+    #[cfg(test)]
     pub(crate) fn platform_mtime(&self) -> Result<u64, MachineError> {
         self.domain().platform.read_mtime()
     }
 
     /// quantum D3: the Hart's local time `L` of the installed domain.
-    #[cfg(any(test, feature = "capi"))]
+    #[cfg(test)]
     pub(crate) fn platform_local_time(&self) -> Result<u64, MachineError> {
         self.domain().platform.read_local_time()
+    }
+
+    /// Monotonic committed scheduling virtual time of the installed domain
+    /// (ADR-0004 §4.1/§4.4), unaffected by guest/debug MMIO stores to `mtime`.
+    #[cfg(feature = "capi")]
+    pub(crate) fn platform_virtual_time(&self) -> Result<u64, MachineError> {
+        self.domain().platform.read_virtual_time()
+    }
+
+    /// Monotonic local scheduling virtual time (`virtual_time + local_offset`).
+    #[cfg(feature = "capi")]
+    pub(crate) fn platform_local_virtual_time(&self) -> Result<u64, MachineError> {
+        self.domain().platform.read_local_virtual_time()
     }
 
     /// quantum D3: the installed domain's local offset `O`.

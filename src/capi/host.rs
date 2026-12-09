@@ -31,9 +31,7 @@ use crate::core::commits::CommitLogger;
 use crate::core::{SimulatorFailure, StepOutcome};
 use crate::elf::LoadImage;
 use crate::executor::{is_host_view_failure, try_extract_exit_code, RunControl};
-use crate::machine::{
-    Lifecycle, MachineConfig, MachineError, MachineTurn, OwnedMachine, PlatformEvent,
-};
+use crate::machine::{Lifecycle, MachineConfig, MachineError, MachineTurn, PlatformEvent};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -67,6 +65,41 @@ fn finalize_horizon(
     }
     if facts.deadline_blocked || facts.deadline_reached || facts.budget_exhausted {
         facts.residual_slack_fs = max_end_fs.saturating_sub(caller_end);
+    }
+}
+
+/// Grant-scoped wrapper over `crate::machine::OwnedMachine` that routes
+/// time-authority queries to the monotonic scheduling cursor (`virtual_time` /
+/// `local_virtual_time`) so guest or debug MMIO stores to CLINT `mtime` cannot
+/// erase elapsed grant time or desynchronize external host clocks
+/// (ADR-0004 §4.1/§4.4, issue #207).
+struct OwnedMachine(crate::machine::OwnedMachine);
+
+impl OwnedMachine {
+    fn new(config: MachineConfig, image: Arc<LoadImage>) -> Result<Self, MachineError> {
+        crate::machine::OwnedMachine::new(config, image).map(Self)
+    }
+
+    fn platform_mtime(&self) -> Result<u64, MachineError> {
+        self.0.platform_virtual_time()
+    }
+
+    fn platform_local_time(&self) -> Result<u64, MachineError> {
+        self.0.platform_local_virtual_time()
+    }
+}
+
+impl std::ops::Deref for OwnedMachine {
+    type Target = crate::machine::OwnedMachine;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for OwnedMachine {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
     }
 }
 
@@ -894,6 +927,44 @@ impl Session {
         code.map_or(Exit::Absent, Exit::Code)
     }
 
+    /// Populates `committed_end_fs`, `consumed_fs`, and `host_elapsed_fs` for
+    /// a grant return and enforces the nb D5 invariant
+    /// `host_elapsed_fs <= consumed_fs` before any grant facts are published.
+    fn finalize_grant_times(
+        &self,
+        machine: &OwnedMachine,
+        facts: &mut GrantFacts,
+        host_elapsed_start: u64,
+    ) -> Result<(), ApiError> {
+        if machine.transport_host_elapsed_overflowed() {
+            return Err(ApiError::new(
+                Status::TimeAuthority,
+                "the grant's host elapsed time overflows u64 femtoseconds",
+            ));
+        }
+        facts.committed_end_fs = self.grant_end_fs(machine)?;
+        facts.consumed_fs = facts
+            .committed_end_fs
+            .checked_sub(facts.committed_start_fs)
+            .ok_or_else(|| {
+                ApiError::new(
+                    Status::TimeAuthority,
+                    "the grant's committed time moved backwards",
+                )
+            })?;
+        facts.host_elapsed_fs = self.grant_host_elapsed(machine, host_elapsed_start);
+        if facts.consumed_fs < facts.host_elapsed_fs {
+            return Err(ApiError::new(
+                Status::TimeAuthority,
+                format!(
+                    "the grant's committed time ({} fs) cannot represent its host elapsed time ({} fs)",
+                    facts.consumed_fs, facts.host_elapsed_fs
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Classifies a terminal failure and records it as the grant result.
     // The grant window and the Machine are both required: the caller's clock
     // and the horizon are not derivable from the Machine cursor.
@@ -910,20 +981,37 @@ impl Session {
         message: String,
         unknown: bool,
     ) -> Result<(), ApiError> {
-        facts.committed_end_fs = self.grant_end_fs(machine)?;
-        facts.consumed_fs = facts.committed_end_fs - facts.committed_start_fs;
-        facts.host_elapsed_fs = self.grant_host_elapsed(machine, host_elapsed_start);
-        facts.turns = self.facts.turns + completed_turns;
-        facts.failed = true;
-        facts.uncertain |= unknown;
-        facts.budget_exhausted |= budget_exhausted;
-        // The caller's grant context, not the Machine cursor, gives its
-        // committed time; the coincident horizon facts are retained too.  A
-        // failed attempt never adds `budget_exhausted` merely because it used
-        // the last slot (ADR-0004 §7.1).
-        let caller_end = start_fs
-            .checked_add(facts.consumed_fs)
-            .ok_or_else(|| ApiError::new(Status::TimeAuthority, "the caller clock overflows"))?;
+        let accounted = (|| -> Result<u64, ApiError> {
+            self.finalize_grant_times(machine, &mut facts, host_elapsed_start)?;
+            facts.turns = self.facts.turns + completed_turns;
+            facts.failed = true;
+            facts.uncertain |= unknown;
+            facts.budget_exhausted |= budget_exhausted;
+            // The caller's grant context, not the Machine cursor, gives its
+            // committed time; the coincident horizon facts are retained too.  A
+            // failed attempt never adds `budget_exhausted` merely because it used
+            // the last slot (ADR-0004 §7.1).
+            start_fs
+                .checked_add(facts.consumed_fs)
+                .ok_or_else(|| ApiError::new(Status::TimeAuthority, "the caller clock overflows"))
+        })();
+        let caller_end = match accounted {
+            Ok(caller_end) => caller_end,
+            Err(error) => {
+                // Never publish inconsistent grant facts, but still record the
+                // terminal failure on the session so result/diagnostic queries
+                // and subsequent grants observe the failed Machine.
+                let combined = match error.message() {
+                    Some(detail) => format!("{message}; {detail}"),
+                    None => message,
+                };
+                self.state = RunState::Failed;
+                self.exit_code = 0;
+                self.unknown = unknown;
+                self.failure = Some(combined);
+                return Err(error);
+            }
+        };
         finalize_horizon(&mut facts, caller_end, max_end_fs, false);
         self.refresh_quantum_syncs(machine, &mut facts)?;
         self.facts = facts;

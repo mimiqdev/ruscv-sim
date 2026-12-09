@@ -901,6 +901,7 @@ impl Installed {
         // acceptance sample. An idle jump republishes and uses that same
         // sample again. It is not a second Hart entry point.
         self.platform.begin_transport_turn()?;
+        let host_elapsed_before = self.platform.transport_host_elapsed_femtoseconds();
         let mut idle_stop = (false, false);
         let mut jumped = false;
         #[cfg(feature = "capi")]
@@ -1012,6 +1013,8 @@ impl Installed {
             Vec::new()
         };
         let mut clock_failure = None;
+        #[cfg(test)]
+        let mut fallback_ticks = 0u64;
         let mut quantum_reached = false;
         if self.quantum == 0 {
             if advance != 0 {
@@ -1029,7 +1032,33 @@ impl Installed {
                     // and the machine lines on the post-tick device so a host
                     // inspect matches the store plus the tick.
                     Ok(_) => self.publish_platform_time()?,
-                    Err(error) => clock_failure = Some(error),
+                    Err(error) => {
+                        // When the full delay advance overflows virtual time on
+                        // a suspending turn, preserve the host elapsed time
+                        // that already passed if it fits, so committed time
+                        // never trails real host time (nb D5).
+                        let turn_host_elapsed = self
+                            .platform
+                            .transport_host_elapsed_femtoseconds()
+                            .saturating_sub(host_elapsed_before);
+                        if turn_host_elapsed != 0 {
+                            if let Ok(elapsed_ticks) =
+                                crate::blocking::Femtoseconds::new(turn_host_elapsed)
+                                    .to_platform_ticks(self.platform.tick_period())
+                            {
+                                if elapsed_ticks != 0
+                                    && self.platform.advance_mtime_by(elapsed_ticks).is_ok()
+                                {
+                                    #[cfg(test)]
+                                    {
+                                        fallback_ticks = elapsed_ticks;
+                                    }
+                                    self.publish_platform_time()?;
+                                }
+                            }
+                        }
+                        clock_failure = Some(error);
+                    }
                 }
             }
         } else {
@@ -1091,11 +1120,16 @@ impl Installed {
             }
         }
         // quantum D9: charged ticks, the completed tick and no idle jump here.
-        // A turn refused by the D4 clock check adds nothing.
+        // A turn refused by the D4 clock check adds nothing beyond any
+        // preserved host-elapsed fallback.
         #[cfg(test)]
         if clock_failure.is_none() {
             let mut ledger = self.ledger.get();
             ledger.charge_turn(delay.ticks, completed_turn);
+            self.ledger.set(ledger);
+        } else if fallback_ticks != 0 {
+            let mut ledger = self.ledger.get();
+            ledger.charge_turn(fallback_ticks, false);
             self.ledger.set(ledger);
         }
         if let Some(error) = clock_failure {
@@ -1197,8 +1231,8 @@ impl Installed {
         else {
             return false;
         };
-        self.platform.read_mtime().is_ok_and(|mtime| {
-            mtime
+        self.platform.read_virtual_time().is_ok_and(|vtime| {
+            vtime
                 .checked_add(reserve)
                 .is_some_and(|end| end <= deadline)
         })
@@ -1213,8 +1247,8 @@ impl Installed {
             return false;
         };
         self.platform
-            .read_mtime()
-            .is_ok_and(|mtime| mtime >= deadline)
+            .read_virtual_time()
+            .is_ok_and(|vtime| vtime >= deadline)
     }
 
     /// Returns true if a WFI-waiting hart can now wake (either `mip & mie` is
@@ -1273,28 +1307,34 @@ impl Installed {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        let deadline = self.virtual_deadline;
-        let (target, settlement) = match (timer, deadline) {
-            (Some(compare), Some(deadline)) if deadline < compare => {
-                (deadline, WaitSettlement::Deadline)
+        let Ok(vtime) = self.platform.read_virtual_time() else {
+            return WaitSettlement::NoProgress;
+        };
+        let timer_delta = timer.map(|compare| compare - mtime);
+        let deadline_delta = self
+            .virtual_deadline
+            .map(|deadline| deadline.saturating_sub(vtime));
+        let (jump_delta, settlement) = match (timer_delta, deadline_delta) {
+            (Some(t_delta), Some(d_delta)) if d_delta < t_delta => {
+                (d_delta, WaitSettlement::Deadline)
             }
-            (Some(compare), _) => (compare, WaitSettlement::Jumped),
-            (None, Some(deadline)) => (deadline, WaitSettlement::Deadline),
+            (Some(t_delta), _) => (t_delta, WaitSettlement::Jumped),
+            (None, Some(d_delta)) => (d_delta, WaitSettlement::Deadline),
             (None, None) => return WaitSettlement::NoProgress,
         };
-        // A deadline that is not strictly ahead of `mtime` has already
-        // arrived. Stop there. Do not store a smaller `mtime`.
-        if settlement == WaitSettlement::Deadline && target <= mtime {
+        // A deadline that is not strictly ahead of the scheduling cursor has
+        // already arrived. Stop there without advancing or rewinding clocks.
+        if settlement == WaitSettlement::Deadline && jump_delta == 0 {
             return WaitSettlement::Deadline;
         }
-        if self.platform.set_mtime(target).is_err() {
+        if self.platform.advance_idle_jump(jump_delta).is_err() {
             return WaitSettlement::NoProgress;
         }
         // quantum D9: the idle jump is charged as its distance in ticks.
         #[cfg(test)]
         {
             let mut ledger = self.ledger.get();
-            ledger.charge_jump(target.saturating_sub(mtime));
+            ledger.charge_jump(jump_delta);
             self.ledger.set(ledger);
         }
         let _ = self.platform.read_mtime().map(|mtime| {

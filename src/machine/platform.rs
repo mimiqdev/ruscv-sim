@@ -61,6 +61,8 @@ pub(super) struct Platform {
     bus: Option<Arc<Mutex<SystemBus>>>,
     /// Flat `mtime`. Native time lives in the CLINT.
     flat_mtime: u64,
+    /// Configured Platform tick period for transport delay conversion.
+    tick_period: crate::blocking::TickPeriod,
 }
 impl Platform {
     pub fn build(config: &MachineConfig, image: &LoadImage) -> Result<Self, MachineError> {
@@ -466,6 +468,7 @@ impl Platform {
             events,
             bus,
             flat_mtime: 0,
+            tick_period: config.tick_period,
         })
     }
 
@@ -527,6 +530,18 @@ impl Platform {
     /// debug work's validated but uncharged time stays out of it.
     pub(super) fn transport_host_elapsed_femtoseconds(&self) -> u64 {
         self.ram.host_elapsed().as_u64()
+    }
+
+    /// True if a counted suspending transaction reported nonzero host elapsed
+    /// time that overflowed u64 accounting totals.
+    #[cfg(feature = "capi")]
+    pub(super) fn transport_host_elapsed_overflowed(&self) -> bool {
+        self.ram.host_elapsed_overflowed()
+    }
+
+    /// Configured Platform tick period for transport delay conversion.
+    pub(super) fn tick_period(&self) -> crate::blocking::TickPeriod {
+        self.tick_period
     }
 
     /// Opens one guest turn's transport-delay accounting and clears the F1
@@ -666,6 +681,7 @@ impl Platform {
     }
 
     /// Replace `mtime`. Does not tick `mcycle` or `minstret`.
+    #[cfg(test)]
     pub(super) fn set_mtime(&mut self, value: u64) -> Result<u64, MachineError> {
         if let Some(bus) = &self.bus {
             let mut bus = bus.lock().map_err(|_| MachineError::Poisoned)?;
@@ -673,6 +689,47 @@ impl Platform {
             return Ok(bus.mtime());
         }
         self.flat_mtime = value;
+        Ok(self.flat_mtime)
+    }
+
+    /// Monotonic committed scheduling virtual time in Platform ticks.
+    pub(super) fn read_virtual_time(&self) -> Result<u64, MachineError> {
+        if let Some(bus) = &self.bus {
+            let bus = bus.lock().map_err(|_| MachineError::Poisoned)?;
+            return Ok(bus.virtual_time());
+        }
+        Ok(self.flat_mtime)
+    }
+
+    /// Monotonic local scheduling virtual time (`virtual_time + local_offset`).
+    #[cfg(feature = "capi")]
+    pub(super) fn read_local_virtual_time(&self) -> Result<u64, MachineError> {
+        if let Some(bus) = &self.bus {
+            let bus = bus.lock().map_err(|_| MachineError::Poisoned)?;
+            return Ok(bus.local_virtual_time());
+        }
+        Ok(self.flat_mtime)
+    }
+
+    /// Advance both CLINT `mtime` and the monotonic scheduling cursor by one
+    /// WFI idle-jump delta `jump_ticks`, without touching `mcycle`/`minstret`.
+    pub(super) fn advance_idle_jump(&mut self, jump_ticks: u64) -> Result<u64, MachineError> {
+        if let Some(bus) = &self.bus {
+            let mut bus = bus.lock().map_err(|_| MachineError::Poisoned)?;
+            bus.virtual_time().checked_add(jump_ticks).ok_or_else(|| {
+                MachineError::Placement(format!(
+                    "Platform virtual time overflow jumping by {jump_ticks} ticks"
+                ))
+            })?;
+            let next_mtime = bus.mtime().wrapping_add(jump_ticks);
+            bus.set_mtime(next_mtime);
+            return Ok(bus.mtime());
+        }
+        self.flat_mtime = self.flat_mtime.checked_add(jump_ticks).ok_or_else(|| {
+            MachineError::Placement(format!(
+                "Platform virtual time overflow jumping by {jump_ticks} ticks"
+            ))
+        })?;
         Ok(self.flat_mtime)
     }
 
@@ -696,11 +753,12 @@ impl Platform {
     pub(super) fn advance_mtime_by(&mut self, ticks: u64) -> Result<u64, MachineError> {
         if let Some(bus) = &self.bus {
             let mut bus = bus.lock().map_err(|_| MachineError::Poisoned)?;
-            let next = bus.mtime().checked_add(ticks).ok_or_else(|| {
+            bus.virtual_time().checked_add(ticks).ok_or_else(|| {
                 MachineError::Placement(format!(
                     "Platform mtime overflow advancing by {ticks} ticks"
                 ))
             })?;
+            let next = bus.mtime().wrapping_add(ticks);
             bus.set_mtime(next);
             return Ok(bus.mtime());
         }

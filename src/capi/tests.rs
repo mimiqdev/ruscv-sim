@@ -5713,3 +5713,496 @@ fn host_interrupts_uart_rx_and_fromhost_capi_end_to_end_and_refusals() {
     let _ = std::fs::remove_file(elf_with_fh);
     let _ = std::fs::remove_file(elf_no_fh);
 }
+
+/// Guest that advances `mtime` via leading NOPs, lowers CLINT `mtime` (`0x0200_BFF8`)
+/// to zero, reads back CLINT `mtime` (encoding `observed` as the HTIF exit code
+/// so tests verify `mtime` actually rewound while scheduling time stayed monotonic),
+/// and exits.
+fn lower_mtime_exit_guest(leading_nops: usize, trailing_nops: usize) -> Vec<u32> {
+    let mut program = vec![elf::nop(); leading_nops];
+    // t0 (x5) = 0x0200_C000; CLINT mtime is at -8(t0) = 0x0200_BFF8.
+    program.push(elf::lui(5, 0x0200c));
+    program.push(elf::sd(0, 5, -8));
+    program.extend(std::iter::repeat_n(elf::nop(), trailing_nops));
+    // Read back rewound mtime into x6 (t1), then write ((x6 << 1) | 1) to tohost.
+    // Expected exit code = observed rewound mtime (1 after store + trailing_nops).
+    program.push(elf::ld(6, 5, -8));
+    program.push(elf::slli(6, 6, 1));
+    program.push(elf::addi(6, 6, 1));
+    program.push(elf::lui(4, 0x80));
+    program.push(elf::addi(4, 4, 1));
+    program.push(elf::slli(4, 4, 12));
+    program.push(elf::sd(6, 4, 0));
+    program.push(0x0000_006f);
+    program
+}
+
+#[test]
+fn lowering_mtime_inside_a_grant_preserves_monotonic_scheduling_time() {
+    // Regression for issue #207 (ADR-0004 §4.1/§4.4): a guest store that lowers
+    // CLINT `mtime` inside a grant changes the guest-visible CLINT register, but
+    // the Machine's monotonic scheduling cursor must keep advancing on every
+    // completed turn, charged delay, and WFI idle jump so elapsed grant time is
+    // never erased and external host clocks stay synchronized.
+    let program = lower_mtime_exit_guest(60, 2);
+
+    // Case 1: plain grant (`quantum = 0`) — guest lowers `mtime` to 0 and exits.
+    // Guest observes rewound `mtime == 3`, while grant reports exact elapsed turns.
+    let plain = Harness::new(IsaProfile::Rv64imafdc as i32, &program, 0);
+    let g1 = plain
+        .grant(0, 1_000 * TICK_FS, 60)
+        .expect("grant 1 advances cursor to 60");
+    assert_eq!(g1.committed_end_fs, 60 * TICK_FS);
+    let g2 = plain
+        .grant(
+            g1.committed_end_fs,
+            g1.committed_end_fs + 1_000 * TICK_FS,
+            50,
+        )
+        .expect("grant 2 lowers mtime and exits cleanly");
+    let g2_turns = g2.facts.turns - g1.facts.turns;
+    assert_eq!(g2.consumed_fs, g2_turns * TICK_FS);
+    assert_eq!(g2.committed_end_fs, g2.committed_start_fs + g2.consumed_fs);
+    assert_eq!(g2.host_elapsed_fs, 0);
+    let res = plain.result();
+    assert_eq!(res.state, RunState::Exited.code());
+    assert_eq!(
+        res.exit_code, 3,
+        "guest should observe rewound CLINT mtime (1 after store + 2 NOPs)"
+    );
+
+    // Case 2: quantum 1 and quantum 1024 — monotonic cursor stays aligned across
+    // the F1 device-sync boundary and follow-up grants (matching SystemC clock).
+    for q in [1u64, 1024u64] {
+        let qh = Harness::quantum(IsaProfile::Rv64imafdc as i32, &program, 0, q);
+        let mut cursor = 0u64;
+        for _ in 0..100 {
+            let g = qh
+                .grant(cursor, cursor + 1_000 * TICK_FS, 60)
+                .expect("quantum grant succeeds across mtime rewind");
+            assert_eq!(g.committed_start_fs, cursor);
+            assert_eq!(g.committed_end_fs, g.committed_start_fs + g.consumed_fs);
+            assert!(g.consumed_fs > 0, "quantum {q} erased elapsed grant time");
+            cursor += g.consumed_fs;
+            assert_eq!(cursor, g.committed_end_fs);
+            if qh.result().state != RunState::Running.code() {
+                break;
+            }
+        }
+        let qres = qh.result();
+        assert_eq!(qres.state, RunState::Exited.code());
+        assert_eq!(qres.exit_code, 3);
+    }
+
+    // Case 3: suspending target — elapsed grant time includes both completed
+    // turns and charged delays, and stays >= host_elapsed_fs.
+    let suspending = Harness::suspending(
+        IsaProfile::Rv64imafdc as i32,
+        &program,
+        ELAPSED_HALF_TICK,
+        ELAPSED_HALF_TICK,
+        ELAPSED_HALF_TICK,
+    );
+    let s1 = suspending
+        .grant(0, 1_000 * TICK_FS, 60)
+        .expect("suspending grant 1");
+    let s2 = suspending
+        .grant(
+            s1.committed_end_fs,
+            s1.committed_end_fs + 1_000 * TICK_FS,
+            50,
+        )
+        .expect("suspending grant 2 lowers mtime");
+    assert_eq!(s2.committed_end_fs, s2.committed_start_fs + s2.consumed_fs);
+    assert!(s2.host_elapsed_fs > 0);
+    assert!(
+        s2.consumed_fs > s2.host_elapsed_fs,
+        "consumed_fs ({}) must reflect turns + rounded delays above host_elapsed_fs ({})",
+        s2.consumed_fs,
+        s2.host_elapsed_fs
+    );
+    assert_eq!(suspending.result().state, RunState::Exited.code());
+    assert!(suspending.result().exit_code < 60);
+
+    // Case 4: repeated `mtime = 0` rewind loop inside a 10-tick grant with
+    // unbounded turns must retire at most 10 turns and stop at the horizon.
+    let mut rewind_loop = vec![elf::nop(); 60];
+    rewind_loop.push(elf::lui(5, 0x0200c));
+    rewind_loop.push(elf::sd(0, 5, -8));
+    // `jal x0, -4`: repeatedly zero `mtime` on every loop iteration.
+    rewind_loop.push(0xffdff06f);
+    let loop_harness = Harness::new(IsaProfile::Rv64imafdc as i32, &rewind_loop, 0);
+    let l1 = loop_harness
+        .grant(0, 1_000 * TICK_FS, 60)
+        .expect("loop grant 1");
+    assert_eq!(l1.committed_end_fs, 60 * TICK_FS);
+    let l2 = loop_harness
+        .grant(
+            l1.committed_end_fs,
+            l1.committed_end_fs + 10 * TICK_FS,
+            u64::MAX,
+        )
+        .expect("loop grant 2 stops at 10-tick horizon");
+    let l2_turns = l2.facts.turns - l1.facts.turns;
+    // ADR-0004 §7.2 lookahead reserves GRANT_STEP_TURNS (2) ticks, so a 10-tick
+    // grant stops after 9 turns with 1 tick of residual slack and `deadline_blocked`.
+    assert_eq!(
+        l2_turns, 9,
+        "rewind loop must stop at the 10-tick grant bound"
+    );
+    assert_eq!(l2.consumed_fs, 9 * TICK_FS);
+    assert_eq!(l2.committed_end_fs, 69 * TICK_FS);
+    assert_eq!(l2.facts.deadline_blocked, 1);
+    assert_eq!(l2.facts.residual_slack_fs, TICK_FS);
+
+    // Case 5: rewind `mtime` to 0 before `WFI` with `mtimecmp = 110` inside a
+    // 6-tick grant (`61 -> 67`). Must jump only the remaining 4 ticks to the
+    // 67-tick deadline, never to timer tick 110.
+    let mut wfi_rewind = vec![elf::nop(); 55];
+    wfi_rewind.push(elf::lui(5, 0x0200c));
+    wfi_rewind.push(elf::lui(6, 0x02004));
+    wfi_rewind.push(elf::addi(7, 0, 110));
+    wfi_rewind.push(elf::sd(7, 6, 0));
+    wfi_rewind.push(elf::addi(7, 0, 0x80));
+    wfi_rewind.push(0x3043_9073); // csrw mie, x7 (MTIE)
+    wfi_rewind.push(elf::sd(0, 5, -8)); // mtime = 0
+    wfi_rewind.push(0x1050_0073); // wfi
+    wfi_rewind.extend(exit_guest(0));
+    let wfi_h = Harness::new(IsaProfile::Rv64imafdc as i32, &wfi_rewind, 0);
+    let w1 = wfi_h
+        .grant(0, 1_000 * TICK_FS, 61)
+        .expect("wfi grant 1 arms mtimecmp=110 and MTIE");
+    assert_eq!(w1.committed_end_fs, 61 * TICK_FS);
+    let w2 = wfi_h
+        .grant(w1.committed_end_fs, w1.committed_end_fs + 6 * TICK_FS, 50)
+        .expect("wfi grant 2 stops at grant deadline despite mtime rewind");
+    assert_eq!(w2.committed_end_fs, 67 * TICK_FS);
+    assert_eq!(w2.consumed_fs, 6 * TICK_FS);
+    assert_eq!(w2.facts.deadline_reached, 1);
+    assert_eq!(w2.facts.residual_slack_fs, 0);
+    assert_eq!(wfi_h.result().state, RunState::Running.code());
+
+    // Case 6: guest lowers `mtime` and then hits a transport failure inside
+    // the same grant (`finish_failure` reports exact elapsed scheduling time).
+    let mut lower_then_fail = vec![elf::nop(); 60];
+    lower_then_fail.push(elf::lui(5, 0x0200c));
+    lower_then_fail.push(elf::sd(0, 5, -8));
+    lower_then_fail.push(elf::lui(6, 0x80));
+    lower_then_fail.push(elf::slli(6, 6, 12));
+    lower_then_fail.push(elf::ld(7, 6, 0));
+    lower_then_fail.extend(exit_guest(0));
+    let same_fail = Harness::new(IsaProfile::Rv64imafdc as i32, &lower_then_fail, 0);
+    let sf1 = same_fail
+        .grant(0, 1_000 * TICK_FS, 60)
+        .expect("same_fail grant 1");
+    same_fail
+        .target
+        .unknown_on_data_read
+        .store(true, Ordering::SeqCst);
+    let sf2 = same_fail
+        .grant(
+            sf1.committed_end_fs,
+            sf1.committed_end_fs + 1_000 * TICK_FS,
+            50,
+        )
+        .expect("same_fail grant 2 lowers mtime then fails cleanly");
+    assert_eq!(
+        sf2.committed_end_fs,
+        sf2.committed_start_fs + sf2.consumed_fs
+    );
+    assert!(sf2.consumed_fs > 0);
+    assert_eq!(sf2.facts.failed, 1);
+    assert_eq!(same_fail.result().state, RunState::Failed.code());
+
+    // Case 7: suspending target with one-turn grants where the guest rewinds
+    // CLINT `mtime` near `u64::MAX` (`u64::MAX - 1` -> `u64::MAX - 2`) and the
+    // next delayed turn wraps `clint.mtime` modulo 2^64. Because monotonic
+    // `virtual_time` is far below `u64::MAX`, the turn must not falsely fail
+    // with `mtime` overflow or drop `consumed_fs` below `host_elapsed_fs`.
+    let mut near_max_wrap = vec![
+        // x5 (t0) = 0x0200_C000 (CLINT mtime at -8(t0))
+        elf::lui(5, 0x0200c),
+        // x6 (t1) = -2 = u64::MAX - 1; write mtime = u64::MAX - 1
+        elf::addi(6, 0, -2),
+        elf::sd(6, 5, -8),
+        // x6 (t1) = -3 = u64::MAX - 2; rewind mtime to u64::MAX - 2
+        elf::addi(6, 0, -3),
+        elf::sd(6, 5, -8),
+        // Next turn fetches & runs a RAM load so the suspending target incurs
+        // 2 × 1.5 ns = 3 ns host_elapsed_fs and a 5-tick advance that wraps mtime.
+        elf::lui(7, 0x80),
+        elf::slli(7, 7, 12),
+        elf::ld(8, 7, 0),
+    ];
+    near_max_wrap.extend(exit_guest(0));
+    let wrap_h = Harness::suspending(
+        IsaProfile::Rv64imafdc as i32,
+        &near_max_wrap,
+        ELAPSED_HALF_TICK,
+        ELAPSED_HALF_TICK,
+        ELAPSED_HALF_TICK,
+    );
+    let mut wrap_cursor = 0u64;
+    for _ in 0..32 {
+        let g = wrap_h
+            .grant(wrap_cursor, wrap_cursor + 1_000 * TICK_FS, 1)
+            .expect("one-turn grant across u64::MAX mtime wrap succeeds");
+        assert_eq!(g.committed_start_fs, wrap_cursor);
+        assert_eq!(g.committed_end_fs, g.committed_start_fs + g.consumed_fs);
+        assert!(
+            g.consumed_fs >= g.host_elapsed_fs,
+            "grant consumed_fs ({}) fell below host_elapsed_fs ({}): {g:?}",
+            g.consumed_fs,
+            g.host_elapsed_fs
+        );
+        wrap_cursor += g.consumed_fs;
+        if wrap_h.result().state != RunState::Running.code() {
+            break;
+        }
+    }
+    assert_eq!(wrap_h.result().state, RunState::Exited.code());
+    assert_eq!(wrap_h.result().exit_code, 0);
+}
+
+#[test]
+fn failed_suspending_grant_never_reports_consumed_below_host_elapsed() {
+    // Helper that creates a suspending C ABI handle with an arbitrary tick period.
+    let make_handle = |code: &[u32],
+                       tick_period_fs: u64,
+                       max_delay_fs: u64,
+                       delay_fs: u64,
+                       host_elapsed_fs: u64| {
+        let mut target = Box::new(TestTarget::new(elf::BASE, 0x1_0000));
+        target.set_delay(delay_fs);
+        target.set_host_elapsed(host_elapsed_fs);
+        target.set_suspends(true);
+        let table = target.quantum_table(max_delay_fs, 0);
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: the table and its user pointer stay alive in the returned Harness.
+        let status = unsafe {
+            ruscv_machine_create(
+                &table,
+                IsaProfile::Rv64imafdc as i32,
+                tick_period_fs,
+                &mut handle,
+            )
+        };
+        assert_eq!(status, Status::Ok as i32, "create");
+        let harness = Harness {
+            handle,
+            target,
+            _elf: elf_file(code),
+        };
+        harness.target.handle.store(handle, Ordering::SeqCst);
+        let path = c_text(harness._elf.path());
+        // SAFETY: handle is live and path is NUL-terminated.
+        let loaded = unsafe { ruscv_machine_load_elf(handle, path.as_ptr()) };
+        assert_eq!(loaded, Status::Ok as i32, "load_elf");
+        harness
+    };
+
+    let prog = [elf::addi(1, 0, 1), elf::addi(2, 0, 2), elf::addi(3, 0, 3)];
+
+    // Sub-case A: 1 fs tick, declared_max = 2 fs. Grant 1 ends at 1 fs.
+    // Grant 2's fetch reports delay_fs = u64::MAX and host_elapsed_fs = 2.
+    // Full advance overflows virtual_time, so the turn preserves the 2 fs
+    // host elapsed time (`consumed_fs == 2 == host_elapsed_fs`, zero underflow).
+    let a = make_handle(&prog, 1, 2, 0, 0);
+    let a1 = a.grant(0, 1_000, 1).expect("sub-case A grant 1");
+    assert_eq!(a1.committed_end_fs, 1);
+    a.target.set_delay(u64::MAX);
+    a.target.set_host_elapsed(2);
+    let a2 = a.grant(1, 1_000, 1).expect("sub-case A grant 2");
+    assert_eq!(a2.facts.failed, 1);
+    assert_eq!(a2.committed_start_fs, 1);
+    assert_eq!(a2.committed_end_fs, 3);
+    assert_eq!(a2.consumed_fs, 2);
+    assert_eq!(a2.host_elapsed_fs, 2);
+    assert_eq!(a2.consumed_fs - a2.host_elapsed_fs, 0);
+    assert_eq!(a2.committed_end_fs - a2.host_elapsed_fs, 1);
+    let diag_a = a.diagnostic();
+    assert!(
+        diag_a.contains("overshoot") && diag_a.contains("overflow"),
+        "expected both overshoot and overflow in diagnostic: {diag_a}"
+    );
+    assert_eq!(a.result().state, RunState::Failed.code());
+
+    // Sub-case B: same 1 fs tick and declared_max = 2 fs, but Grant 1 already
+    // accumulated nonzero transport delay (two 16-bit fetches under RV64GC:
+    // `state.delay = 4`, turn tick + 4 = 5 fs, `host_elapsed_fs = 2`), so
+    // Grant 2's `delay_fs = u64::MAX` overflows `state.delay` inside
+    // `account_delay`. The 2 fs host elapsed time must still be preserved.
+    let b = make_handle(&prog, 1, 2, 2, 1);
+    let b1 = b.grant(0, 1_000, 1).expect("sub-case B grant 1");
+    assert_eq!(b1.committed_end_fs, 5);
+    assert_eq!(b1.host_elapsed_fs, 2);
+    b.target.set_delay(u64::MAX);
+    b.target.set_host_elapsed(2);
+    let b2 = b
+        .grant(b1.committed_end_fs, b1.committed_end_fs + 1_000, 1)
+        .expect("sub-case B grant 2");
+    assert_eq!(b2.facts.failed, 1);
+    assert_eq!(b2.host_elapsed_fs, 2);
+    assert_eq!(b2.consumed_fs, 2);
+    assert_eq!(b2.committed_end_fs, b2.committed_start_fs + b2.consumed_fs);
+    assert_eq!(b.result().state, RunState::Failed.code());
+
+    // Sub-case C: 1 ns tick (`TICK_FS`), declared_max = 2 ns. Grant 2's
+    // `delay_fs = u64::MAX` fits in `virtual_time` ticks, but `virtual_time *
+    // period` overflows `u64` in `grant_end_fs`. The C ABI must return
+    // `Status::TimeAuthority` without publishing inconsistent grant facts,
+    // while recording the failed session state and diagnostic.
+    let c = make_handle(&prog, TICK_FS, 2 * TICK_FS, 0, 0);
+    let c1 = c.grant(0, 1_000 * TICK_FS, 1).expect("sub-case C grant 1");
+    assert_eq!(c1.committed_end_fs, TICK_FS);
+    c.target.set_delay(u64::MAX);
+    c.target.set_host_elapsed(ELAPSED_HALF_TICK);
+    let mut out_c = CGrant {
+        consumed_fs: 99,
+        committed_start_fs: 99,
+        committed_end_fs: 99,
+        boundary_reached: 1,
+        facts: CBoundary::default(),
+        host_elapsed_fs: 99,
+    };
+    // SAFETY: handle and out_c are valid for the duration of the call.
+    let status_c = unsafe {
+        ruscv_machine_run_grant(
+            c.handle,
+            c1.committed_end_fs,
+            c1.committed_end_fs + 1_000 * TICK_FS,
+            1,
+            &mut out_c,
+        )
+    };
+    assert_eq!(status_c, Status::TimeAuthority as i32);
+    assert_eq!(out_c.consumed_fs, 0);
+    assert_eq!(out_c.host_elapsed_fs, 0);
+    assert_eq!(c.result().state, RunState::Failed.code());
+    assert!(
+        c.diagnostic().contains("committed time overflows"),
+        "expected time-authority detail in diagnostic: {}",
+        c.diagnostic()
+    );
+
+    // Sub-case D: 1 fs tick, declared_max = 2 fs (RV64GC turn bound = 36,
+    // grant step bound = 2 * (36 + 1) = 74). Jump `virtual_time` to
+    // `u64::MAX - 74` via WFI + `mtimecmp`, then trigger `delay_fs = u64::MAX`
+    // and `host_elapsed_fs = 75` so even the host-elapsed fallback overflows
+    // `virtual_time`. `finalize_grant_times` must reject `consumed_fs <
+    // host_elapsed_fs` with `Status::TimeAuthority` and keep `out` zeroed.
+    const STEP_BOUND: i32 = 74;
+    let wfi_jump_prog = [
+        // x5 (t0) = 0x0200_4000 (CLINT mtimecmp)
+        elf::lui(5, 0x02004),
+        // x6 (t1) = -75 = u64::MAX - 74
+        elf::addi(6, 0, -(STEP_BOUND + 1)),
+        elf::sd(6, 5, 0),
+        // Enable mie.MTIE (bit 7 = 0x80) so WFI wakes on mtime >= mtimecmp.
+        elf::addi(7, 0, 0x80),
+        // csrs mie, x7 (csr 0x304)
+        0x3043_a073,
+        // wfi
+        0x1050_0073,
+        // Wake instruction (fetched in Grant 2).
+        elf::addi(8, 0, 1),
+    ];
+    let d = make_handle(&wfi_jump_prog, 1, 2, 0, 0);
+    let jump_target = u64::MAX - STEP_BOUND as u64;
+    let d1 = d
+        .grant(0, jump_target, 100)
+        .expect("sub-case D WFI jump grant");
+    assert_eq!(d1.committed_end_fs, jump_target);
+    assert_eq!(d.result().state, RunState::Running.code());
+    d.target.set_delay(u64::MAX);
+    d.target.set_host_elapsed(STEP_BOUND as u64 + 1);
+    let mut out_d = CGrant {
+        consumed_fs: 99,
+        committed_start_fs: 99,
+        committed_end_fs: 99,
+        boundary_reached: 1,
+        facts: CBoundary::default(),
+        host_elapsed_fs: 99,
+    };
+    // SAFETY: handle and out_d are valid for the duration of the call.
+    let status_d =
+        unsafe { ruscv_machine_run_grant(d.handle, jump_target, u64::MAX, 1, &mut out_d) };
+    assert_eq!(status_d, Status::TimeAuthority as i32);
+    assert_eq!(out_d.consumed_fs, 0);
+    assert_eq!(out_d.host_elapsed_fs, 0);
+    assert_eq!(d.result().state, RunState::Failed.code());
+    let diag_d = d.diagnostic();
+    assert!(
+        diag_d.contains("cannot represent its host elapsed time"),
+        "expected host-elapsed time-authority detail: {diag_d}"
+    );
+
+    // Sub-case E: 1 fs tick, declared_max = 2 fs. Grant 1 accumulates 4 fs of
+    // transport delay with zero host elapsed time (`committed_end_fs = 5`).
+    // Grant 2 reports `delay_fs = host_elapsed_fs = u64::MAX`, so the fallback
+    // cumulative `state.delay + host_elapsed` overflows in `accumulate_counted`.
+    // The ABI must return `Status::TimeAuthority` with `out` zeroed rather than
+    // publishing `RUSCV_OK` with `host_elapsed_fs = 0`.
+    let e = make_handle(&prog, 1, 2, 2, 0);
+    let e1 = e.grant(0, 1_000, 1).expect("sub-case E grant 1");
+    assert_eq!(e1.committed_end_fs, 5);
+    assert_eq!(e1.host_elapsed_fs, 0);
+    e.target.set_delay(u64::MAX);
+    e.target.set_host_elapsed(u64::MAX);
+    let mut out_e = CGrant {
+        consumed_fs: 99,
+        committed_start_fs: 99,
+        committed_end_fs: 99,
+        boundary_reached: 1,
+        facts: CBoundary::default(),
+        host_elapsed_fs: 99,
+    };
+    // SAFETY: handle and out_e are valid for the duration of the call.
+    let status_e =
+        unsafe { ruscv_machine_run_grant(e.handle, e1.committed_end_fs, 1_000, 1, &mut out_e) };
+    assert_eq!(status_e, Status::TimeAuthority as i32);
+    assert_eq!(out_e.consumed_fs, 0);
+    assert_eq!(out_e.committed_end_fs, 0);
+    assert_eq!(out_e.host_elapsed_fs, 0);
+    assert_eq!(e.result().state, RunState::Failed.code());
+    assert!(
+        e.diagnostic()
+            .contains("host elapsed time overflows u64 femtoseconds"),
+        "expected host-elapsed overflow detail: {}",
+        e.diagnostic()
+    );
+
+    // Sub-case F: 1 fs tick, declared_max = 2 fs. Grant 1 accumulates 2 fs of
+    // prior host elapsed time (`committed_end_fs = 5`). Grant 2 reports
+    // `delay_fs = host_elapsed_fs = u64::MAX`, hitting the cumulative
+    // `state.host_elapsed.checked_add` overflow before delay checks. The ABI
+    // must likewise return `Status::TimeAuthority` with `out` zeroed.
+    let f = make_handle(&prog, 1, 2, 2, 1);
+    let f1 = f.grant(0, 1_000, 1).expect("sub-case F grant 1");
+    assert_eq!(f1.committed_end_fs, 5);
+    assert_eq!(f1.host_elapsed_fs, 2);
+    f.target.set_delay(u64::MAX);
+    f.target.set_host_elapsed(u64::MAX);
+    let mut out_f = CGrant {
+        consumed_fs: 99,
+        committed_start_fs: 99,
+        committed_end_fs: 99,
+        boundary_reached: 1,
+        facts: CBoundary::default(),
+        host_elapsed_fs: 99,
+    };
+    // SAFETY: handle and out_f are valid for the duration of the call.
+    let status_f =
+        unsafe { ruscv_machine_run_grant(f.handle, f1.committed_end_fs, 1_000, 1, &mut out_f) };
+    assert_eq!(status_f, Status::TimeAuthority as i32);
+    assert_eq!(out_f.consumed_fs, 0);
+    assert_eq!(out_f.committed_end_fs, 0);
+    assert_eq!(out_f.host_elapsed_fs, 0);
+    assert_eq!(f.result().state, RunState::Failed.code());
+    assert!(
+        f.diagnostic()
+            .contains("host elapsed time overflows u64 femtoseconds"),
+        "expected cumulative host-elapsed overflow detail: {}",
+        f.diagnostic()
+    );
+}

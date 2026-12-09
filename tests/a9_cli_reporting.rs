@@ -17,6 +17,19 @@ fn write_exit_elf(dir: &std::path::Path, tohost: u64) -> std::path::PathBuf {
     elf_path
 }
 
+/// Filters out LLVM coverage-runtime profile write diagnostics emitted when a
+/// child runs under `ulimit -f 0` inside `cargo llvm-cov` (issue #238).
+fn unexpected_stderr(stderr: &str, coverage_active: bool) -> Vec<&str> {
+    stderr
+        .lines()
+        .filter(|line| !(coverage_active && line.trim_start().starts_with("LLVM Profile Error:")))
+        .collect()
+}
+
+fn coverage_env_active() -> bool {
+    std::env::var_os("LLVM_PROFILE_FILE").is_some() || std::env::var_os("CARGO_LLVM_COV").is_some()
+}
+
 fn run_zero_exit(failing_sink: bool) -> Output {
     let temp = tempfile::tempdir().unwrap();
     let elf_path = write_exit_elf(temp.path(), 1);
@@ -46,11 +59,9 @@ fn run_zero_exit(failing_sink: bool) -> Output {
         .arg(&log_path)
         .output()
         .unwrap();
-    assert!(
-        output.stderr.is_empty(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let unexpected = unexpected_stderr(&stderr, failing_sink && coverage_env_active());
+    assert!(unexpected.is_empty(), "unexpected stderr: {stderr}");
     if failing_sink {
         assert_eq!(std::fs::metadata(log_path).unwrap().len(), 0);
     } else {
@@ -113,4 +124,17 @@ fn failing_guest_code_with_zero_low_byte_exits_nonzero() {
         assert!(!stdout.contains("SUCCESS"), "{stdout}");
         assert_eq!(output.status.code(), Some(1), "{code:#x}: {stdout}");
     }
+}
+
+#[test]
+fn coverage_stderr_filter_ignores_only_llvm_profile_errors() {
+    let prof_err =
+        "LLVM Profile Error: Failed to write file \"/tmp/ruscv-sim.profraw\": File too large\n";
+    assert!(unexpected_stderr(prof_err, true).is_empty());
+    assert_eq!(unexpected_stderr(prof_err, false).len(), 1);
+    let mixed = format!("{prof_err}error: real simulator diagnostic\n");
+    assert_eq!(
+        unexpected_stderr(&mixed, true),
+        vec!["error: real simulator diagnostic"]
+    );
 }
