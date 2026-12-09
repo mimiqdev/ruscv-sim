@@ -1,6 +1,6 @@
 --- a/src/core/mod.rs
 +++ b/src/core/mod.rs
-@@ -1623,14 +1623,5 @@
+@@ -1622,15 +1622,6 @@
          }
  
 -        if self
