@@ -172,6 +172,15 @@ pub mod mstatus {
     pub const SPP: u64 = 1 << 8;
     pub const MPP: u64 = 0b11 << 11;
     pub const MPP_SHIFT: u32 = 11;
+    /// Vector extension state, bits 10:9: Off (0), Initial (1), Clean (2),
+    /// Dirty (3). Writable only when a ratified `VectorVs` module is installed;
+    /// Off on reset (ADR-0005 §2.2.5).
+    pub const VS: u64 = 0b11 << 9;
+    pub const VS_SHIFT: u32 = 9;
+    pub const VS_OFF: u64 = 0;
+    pub const VS_INITIAL: u64 = 1 << 9;
+    pub const VS_CLEAN: u64 = 2 << 9;
+    pub const VS_DIRTY: u64 = 3 << 9;
     /// Floating-point state, bits 14:13: Off (0), Initial (1), Clean (2),
     /// Dirty (3).  Writable only under an FP profile; Off on reset.
     pub const FS: u64 = 0b11 << 13;
@@ -557,11 +566,33 @@ impl CsrFile {
         }
         let mut agg = crate::ext::ExtensionStatus::Off;
         for (ext, state) in reg.extensions().iter().zip(self.ext_states.iter()) {
-            if ext.descriptor().tracks_xs {
+            if ext.descriptor().tracks_xs() {
                 agg = agg.aggregate(state.xs_status());
             }
         }
         agg
+    }
+
+    /// True if a ratified `ContextStatusClass::VectorVs` module is installed.
+    #[inline]
+    pub(crate) fn has_vector_vs(&self) -> bool {
+        self.extensions
+            .as_ref()
+            .is_some_and(|reg| reg.has_vector_vs())
+    }
+
+    /// True when a `VectorVs` module is installed and Hart-owned `mstatus.VS != Off`.
+    #[inline]
+    pub(crate) fn vector_state_enabled(&self) -> bool {
+        self.has_vector_vs() && (self.csrs.mstatus & mstatus::VS) != mstatus::VS_OFF
+    }
+
+    /// Transitions Hart-owned `mstatus.VS` to `Dirty` and updates `SD` (ADR-0005 §2.2.5).
+    pub(crate) fn mark_vs_dirty(&mut self) {
+        if self.has_vector_vs() {
+            let status = (self.csrs.mstatus & !mstatus::VS) | mstatus::VS_DIRTY;
+            self.csrs.mstatus = self.legal_mstatus(self.csrs.mstatus, status);
+        }
     }
 
     /// Re-synthesizes read-only `mstatus.XS` and `mstatus.SD` into `self.csrs.mstatus`.
@@ -577,6 +608,9 @@ impl CsrFile {
         }
         if effects.invalidate_fast_cache {
             self.pending_fast_cache_invalidation = true;
+        }
+        if effects.vs_status_changed {
+            self.mark_vs_dirty();
         }
         if effects.xs_status_changed {
             self.sync_xs_sd();
@@ -667,20 +701,28 @@ impl CsrFile {
 
     /// `mstatus` fields software can change in the selected profile.
     fn writable_mstatus(&self) -> u64 {
-        if self.fp_enabled {
+        let mut mask = if self.fp_enabled {
             mstatus::WRITABLE_FP
         } else {
             mstatus::WRITABLE
+        };
+        if self.has_vector_vs() {
+            mask |= mstatus::VS;
         }
+        mask
     }
 
     /// `sstatus` fields software can change in the selected profile.
     fn writable_sstatus(&self) -> u64 {
-        if self.fp_enabled {
+        let mut mask = if self.fp_enabled {
             mstatus::SSTATUS_WRITABLE_FP
         } else {
             mstatus::SSTATUS_WRITABLE
+        };
+        if self.has_vector_vs() {
+            mask |= mstatus::VS;
         }
+        mask
     }
 
     /// The mask `mepc` and `sepc` apply to a written value (contract D5).
@@ -856,14 +898,22 @@ impl CsrFile {
         }
         let xs = self.synthesized_xs();
         let xs_bits = (xs as u64) << mstatus::XS_SHIFT;
-        next | mstatus::XLEN_FIELDS | xs_bits | Self::sd_field(self.fp_enabled, next, xs)
+        next | mstatus::XLEN_FIELDS
+            | xs_bits
+            | Self::sd_field(self.fp_enabled, self.has_vector_vs(), next, xs)
     }
 
-    /// The read-only `SD` bit implied by `FS` and synthesized `XS`.
-    fn sd_field(fp_enabled: bool, value: u64, xs: crate::ext::ExtensionStatus) -> u64 {
+    /// The read-only `SD` bit implied by `FS`, Hart-owned `VS`, and synthesized `XS`.
+    fn sd_field(
+        fp_enabled: bool,
+        vs_enabled: bool,
+        value: u64,
+        xs: crate::ext::ExtensionStatus,
+    ) -> u64 {
         let fs_dirty = fp_enabled && value & mstatus::FS == mstatus::FS_DIRTY;
+        let vs_dirty = vs_enabled && value & mstatus::VS == mstatus::VS_DIRTY;
         let xs_dirty = xs == crate::ext::ExtensionStatus::Dirty;
-        if fs_dirty || xs_dirty {
+        if fs_dirty || vs_dirty || xs_dirty {
             mstatus::SD
         } else {
             0
@@ -1132,14 +1182,16 @@ impl CsrFile {
             .and_then(|reg| reg.lookup_csr_owner(addr))
             .ok_or(CsrError::InvalidAddress(addr))?;
         let reg = self.extensions.as_ref().unwrap().clone();
-        if self.in_debug_program_buffer
-            && !reg.extensions()[owner].descriptor().program_buffer_eligible
-        {
+        let owner_desc = reg.extensions()[owner].descriptor();
+        if self.in_debug_program_buffer && !owner_desc.program_buffer_eligible {
+            return Err(CsrError::InvalidAddress(addr));
+        }
+        if owner_desc.tracks_vs() && !self.vector_state_enabled() {
             return Err(CsrError::InvalidAddress(addr));
         }
         let ctx = self.access_context(false);
         let val = reg.extensions()[owner].read_csr(self.ext_states[owner].as_mut(), addr, ctx)?;
-        if reg.extensions()[owner].descriptor().tracks_xs {
+        if owner_desc.tracks_xs() {
             self.sync_xs_sd();
         }
         Ok(val)
@@ -1208,15 +1260,20 @@ impl CsrFile {
             .and_then(|reg| reg.lookup_csr_owner(addr))
             .ok_or(CsrError::InvalidAddress(addr))?;
         let reg = self.extensions.as_ref().unwrap().clone();
-        if self.in_debug_program_buffer
-            && !is_debug_abstract
-            && !reg.extensions()[owner].descriptor().program_buffer_eligible
+        let owner_desc = reg.extensions()[owner].descriptor();
+        if self.in_debug_program_buffer && !is_debug_abstract && !owner_desc.program_buffer_eligible
         {
+            return Err(CsrError::InvalidAddress(addr));
+        }
+        if !is_debug_abstract && owner_desc.tracks_vs() && !self.vector_state_enabled() {
             return Err(CsrError::InvalidAddress(addr));
         }
         let ctx = self.access_context(is_debug_abstract);
         let outcome =
             reg.extensions()[owner].write_csr(self.ext_states[owner].as_mut(), addr, value, ctx)?;
+        if owner_desc.tracks_vs() && !is_debug_abstract {
+            self.mark_vs_dirty();
+        }
         self.apply_side_effects(outcome.side_effects);
         if let Some(writes) = &mut self.observed_writes {
             writes.push(CsrAccess {

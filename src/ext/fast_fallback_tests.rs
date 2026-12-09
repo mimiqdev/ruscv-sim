@@ -49,7 +49,7 @@ impl FastTestExt {
                 ],
                 csrs: vec![CsrRange::single(CSR_FAST_CTRL)],
                 has_state: true,
-                tracks_xs: false,
+                context_status: ContextStatusClass::None,
                 program_buffer_eligible: true,
                 budget: TransactionBudget {
                     max_data_translations: 1,
@@ -138,7 +138,7 @@ impl IsaExtension for FastTestExt {
                 side_effects: CsrSideEffects {
                     translation_epoch_changed: true,
                     invalidate_fast_cache: true,
-                    xs_status_changed: false,
+                    ..Default::default()
                 },
             })
         } else {

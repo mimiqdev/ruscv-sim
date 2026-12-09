@@ -589,56 +589,85 @@ impl RiscvCore {
         self.software_tlb.as_deref().map(|tlb| tlb.stats())
     }
 
+    /// Active [`crate::machine::IsaProfile`] of this Hart.
+    pub const fn isa_profile(&self) -> crate::machine::IsaProfile {
+        self.isa
+    }
+
+    /// Installed validated [`crate::ext::ExtensionRegistry`], if any extensions are active.
+    pub fn extensions(&self) -> Option<&Arc<crate::ext::ExtensionRegistry>> {
+        self.extensions.as_ref()
+    }
+
+    /// Atomically composes `(isa recipe + caller_extensions + route)` on this Hart (ADR-0005 §2.1.2).
+    ///
+    /// Validates the full candidate set before mutating any live state. On error, the previous
+    /// profile, extension registry, per-Hart extension states, `misa`, and caches remain intact.
+    /// An empty `caller_extensions` list retains all built-in recipe modules for `isa`.
+    pub fn compose_isa(
+        &mut self,
+        isa: crate::machine::IsaProfile,
+        caller_extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
+        route: crate::ext::CompositionRoute,
+    ) -> Result<(), crate::ext::ExtensionConfigError> {
+        let built = crate::ext::ExtensionRegistry::build(isa, route, caller_extensions)?;
+        let installed = if built.is_empty() {
+            None
+        } else {
+            Some(Arc::new(built))
+        };
+        self.isa = isa;
+        self.debug.compressed = isa.allows_compressed();
+        self.extensions = installed.clone();
+        self.state.csr.set_extensions(installed);
+        self.state.csr.set_isa(isa);
+        self.invalidate_fast_cache();
+        Ok(())
+    }
+
+    /// Fallibly switches the Hart's ISA profile while re-validating any installed caller
+    /// extensions transactionally (ADR-0005 §2.1.2). On error, the previous composition stays intact.
+    pub fn try_set_isa_profile(
+        &mut self,
+        isa: crate::machine::IsaProfile,
+    ) -> Result<(), crate::ext::ExtensionConfigError> {
+        let (caller_exts, route) = match &self.extensions {
+            Some(reg) => {
+                if reg.isa() == isa {
+                    self.isa = isa;
+                    self.debug.compressed = isa.allows_compressed();
+                    self.state.csr.set_isa(isa);
+                    self.invalidate_fast_cache();
+                    return Ok(());
+                }
+                (reg.extensions().to_vec(), reg.route())
+            }
+            None => (Vec::new(), crate::ext::CompositionRoute::Bounded),
+        };
+        self.compose_isa(isa, caller_exts, route)
+    }
+
     /// Install the Machine-selected ISA profile (contract D3).
     ///
     /// The Machine calls this at Hart construction, before any reset or
-    /// step. It selects `misa`, the `xepc`/`dpc` legality mask, parcel fetch,
-    /// and compressed decode for the Hart's lifetime; `reset` preserves it.
+    /// step. If extensions are already installed and incompatible with `isa`,
+    /// the previous valid composition is left intact (use [`Self::try_set_isa_profile`]
+    /// to inspect the validation error).
     pub fn set_isa_profile(&mut self, isa: crate::machine::IsaProfile) {
-        self.isa = isa;
-        self.debug.compressed = isa.allows_compressed();
-        if let Some(reg) = self.extensions.take() {
-            if reg.isa() == isa {
-                self.extensions = Some(reg);
-            } else if let Ok(rebuilt) =
-                crate::ext::ExtensionRegistry::build(isa, reg.route(), reg.extensions().to_vec())
-            {
-                let rebuilt = Arc::new(rebuilt);
-                self.extensions = Some(rebuilt.clone());
-                self.state.csr.set_extensions(Some(rebuilt));
-            } else {
-                self.state.csr.set_extensions(None);
-            }
-        }
-        self.state.csr.set_isa(isa);
-        self.invalidate_fast_cache();
+        let _ = self.try_set_isa_profile(isa);
     }
 
     /// Composes and installs pluggable ISA/CSR extensions on this Hart (ADR-0005 §2.1).
     ///
-    /// Validates space ownership, instruction-length prefixes, base-profile exact-encoding
-    /// and CSR disjointness, pairwise disjointness, and per-turn physical transaction budgets
-    /// against the active [`crate::machine::IsaProfile`]. Once installed, the extension set is immutable while
-    /// running and preserved across [`Self::reset`].
+    /// Delegates to [`Self::compose_isa`] with the active [`crate::machine::IsaProfile`];
+    /// an empty list retains built-in recipe modules, and validation failure leaves the
+    /// previous composition intact.
     pub fn set_extensions(
         &mut self,
         extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
         route: crate::ext::CompositionRoute,
     ) -> Result<(), crate::ext::ExtensionConfigError> {
-        if extensions.is_empty() {
-            self.extensions = None;
-            self.state.csr.set_extensions(None);
-            self.state.csr.set_isa(self.isa);
-            self.invalidate_fast_cache();
-            return Ok(());
-        }
-        let registry = Arc::new(crate::ext::ExtensionRegistry::build(
-            self.isa, route, extensions,
-        )?);
-        self.extensions = Some(registry.clone());
-        self.state.csr.set_extensions(Some(registry));
-        self.invalidate_fast_cache();
-        Ok(())
+        self.compose_isa(self.isa, extensions, route)
     }
 
     pub(crate) fn verbose(&self) -> bool {

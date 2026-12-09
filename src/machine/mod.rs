@@ -62,6 +62,12 @@ pub enum IsaProfile {
 }
 
 impl IsaProfile {
+    /// Built-in extension modules enabled by default for this profile's composition recipe
+    /// (ADR-0005 §2.1.1). Empty in Phase 1; Phase 2+ migrates incremental standard modules here.
+    pub fn builtin_extensions(self) -> Vec<Arc<dyn crate::ext::IsaExtension>> {
+        Vec::new()
+    }
+
     /// Read-only `misa` for this profile (contract D3).
     pub fn misa_value(self) -> u64 {
         match self {
@@ -628,19 +634,16 @@ impl Installed {
             platform.fetch.clone(),
             platform.data.clone(),
         );
-        // The Machine owns the ISA profile and passes it to the Hart at
-        // construction (contract D3, ADR-0003 2026-11-03).
-        core.set_isa_profile(config.isa);
-        if !config.extensions.is_empty() {
-            let route = if config.allow_unbounded_native_extensions
-                && matches!(config.transport, Transport::Native)
-            {
-                crate::ext::CompositionRoute::UnboundedNative
-            } else {
-                crate::ext::CompositionRoute::Bounded
-            };
-            core.set_extensions(config.extensions.clone(), route)?;
-        }
+        // The Machine owns the ISA profile + extension recipe and composes them
+        // transactionally at Hart construction (ADR-0003, ADR-0005 §2.1.2).
+        let route = if config.allow_unbounded_native_extensions
+            && matches!(config.transport, Transport::Native)
+        {
+            crate::ext::CompositionRoute::UnboundedNative
+        } else {
+            crate::ext::CompositionRoute::Bounded
+        };
+        core.compose_isa(config.isa, config.extensions.clone(), route)?;
         core.set_ram_window(image.base_addr(), platform.ram_size());
         if config.platform == PlatformKind::Native {
             core.set_physical_storage_alignment(image.base_addr(), platform.ram_size());

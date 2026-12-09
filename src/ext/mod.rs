@@ -100,6 +100,35 @@ pub enum InstructionKind {
     PrivilegeChanging,
 }
 
+/// Per-encoding execution atomicity policy (ADR-0005 §2.1.3, §2.2.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ExecutionAtomicity {
+    /// Whole-instruction atomic rollback on any architectural trap (default).
+    #[default]
+    AtomicInstruction,
+    /// Precise element-granularity `vstart` resumable vector memory (Phase 3 RVV;
+    /// rejected at composition time in Phase 1 and unconditionally on bounded/TLM routes
+    /// until an ADR-0004 vector `TurnCompletionBound` amendment lands).
+    ElementResumable,
+    /// RVV fault-only-first load shortening `vl` on non-zero element faults (Phase 3 RVV;
+    /// rejected at composition time in Phase 1 and unconditionally on bounded/TLM routes
+    /// until an ADR-0004 amendment lands).
+    FaultOnlyFirst,
+}
+
+/// Architectural context-status domain owned or participated in by an extension (ADR-0005 §2.1.3, §2.2.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ContextStatusClass {
+    /// Extension does not participate in `mstatus.XS` or `mstatus.VS`.
+    #[default]
+    None,
+    /// Custom user-context state aggregated read-only into `mstatus.XS`/`sstatus.XS`.
+    UserCustomXs,
+    /// Vector context state bound to the single Hart-owned writable `mstatus.VS`/`sstatus.VS`
+    /// (permitted only for one authorized ratified RVV module).
+    VectorVs,
+}
+
 /// One fixed-length `(mask, match_bits)` instruction encoding claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EncodingClaim {
@@ -111,32 +140,42 @@ pub struct EncodingClaim {
     pub match_bits: u32,
     /// Semantic class for Debug Mode program-buffer eligibility.
     pub kind: InstructionKind,
+    /// Per-encoding execution atomicity policy.
+    pub atomicity: ExecutionAtomicity,
 }
 
 impl EncodingClaim {
-    /// Creates a 32-bit `RegisterCsrData` encoding claim.
+    /// Creates a 32-bit `RegisterCsrData` / `AtomicInstruction` encoding claim.
     pub const fn new_32(mask: u32, match_bits: u32) -> Self {
         Self {
             length: InstructionLength::Len32,
             mask,
             match_bits,
             kind: InstructionKind::RegisterCsrData,
+            atomicity: ExecutionAtomicity::AtomicInstruction,
         }
     }
 
-    /// Creates a 16-bit `RegisterCsrData` encoding claim.
+    /// Creates a 16-bit `RegisterCsrData` / `AtomicInstruction` encoding claim.
     pub const fn new_16(mask: u16, match_bits: u16) -> Self {
         Self {
             length: InstructionLength::Len16,
             mask: mask as u32,
             match_bits: match_bits as u32,
             kind: InstructionKind::RegisterCsrData,
+            atomicity: ExecutionAtomicity::AtomicInstruction,
         }
     }
 
     /// Overrides the instruction semantic kind (for example, `ControlTransfer` or `PcDependent`).
     pub const fn with_kind(mut self, kind: InstructionKind) -> Self {
         self.kind = kind;
+        self
+    }
+
+    /// Overrides the per-encoding execution atomicity policy.
+    pub const fn with_atomicity(mut self, atomicity: ExecutionAtomicity) -> Self {
+        self.atomicity = atomicity;
         self
     }
 
@@ -253,6 +292,8 @@ pub struct CsrSideEffects {
     pub invalidate_fast_cache: bool,
     /// Signals that extension `XS` status may have changed (re-synthesizes `mstatus`/`sstatus` `XS` and `SD`).
     pub xs_status_changed: bool,
+    /// Signals that vector architectural state was mutated (marks Hart-owned `mstatus.VS`/`sstatus.VS` `Dirty` and updates `SD`).
+    pub vs_status_changed: bool,
 }
 
 /// Result of a routed CSR bank write (ADR-0005 §2.3.3).
@@ -294,13 +335,27 @@ pub struct ExtensionDescriptor {
     pub csrs: Vec<CsrRange>,
     /// Whether this extension owns per-Hart architectural state.
     pub has_state: bool,
-    /// Whether this extension's state participates in `mstatus.XS`/`sstatus.XS` tracking.
-    pub tracks_xs: bool,
+    /// Context-status domain (`None`, `UserCustomXs`, or `VectorVs`).
+    pub context_status: ContextStatusClass,
     /// Whether `RegisterCsrData` instructions in this extension are eligible in Debug Mode
     /// program buffers (`false` marks the extension guest-only).
     pub program_buffer_eligible: bool,
     /// Per-instruction worst-case physical-access footprint.
     pub budget: TransactionBudget,
+}
+
+impl ExtensionDescriptor {
+    /// True if this extension participates in read-only `mstatus.XS` aggregation.
+    #[inline]
+    pub const fn tracks_xs(&self) -> bool {
+        matches!(self.context_status, ContextStatusClass::UserCustomXs)
+    }
+
+    /// True if this extension is bound to Hart-owned writable `mstatus.VS`.
+    #[inline]
+    pub const fn tracks_vs(&self) -> bool {
+        matches!(self.context_status, ContextStatusClass::VectorVs)
+    }
 }
 
 /// Per-Hart architectural extension state stored inside `CoreState`/`CsrFile` (ADR-0005 §2.2.3).
@@ -595,6 +650,26 @@ pub enum ExtensionConfigError {
         ext_b: String,
         addr: u16,
     },
+    #[error("extension `{ext}` declares unauthorized standard misa bit {bit}")]
+    UnauthorizedMisaBit { ext: String, bit: u8 },
+    #[error("duplicate standard misa bit {bit} claimed by `{first}` and `{second}`")]
+    DuplicateMisaBit {
+        first: String,
+        second: String,
+        bit: u8,
+    },
+    #[error("extension `{ext}` requires ratified StandardOrDraft class to claim ContextStatusClass::VectorVs")]
+    VectorVsRequiresRatifiedStandard { ext: String },
+    #[error(
+        "multiple ContextStatusClass::VectorVs extensions registered (`{first}` and `{second}`)"
+    )]
+    DuplicateVectorVsExtension { first: String, second: String },
+    #[error("extension `{ext}` claim #{claim_index} declares unsupported execution atomicity {atomicity:?} (Phase 3 RVV only)")]
+    UnsupportedExecutionAtomicity {
+        ext: String,
+        claim_index: usize,
+        atomicity: ExecutionAtomicity,
+    },
     #[error("extension `{ext}` worst-case transaction total ({total:?}) exceeds bounded limit {limit} for profile `{profile}`")]
     TransactionBudgetExceeded {
         ext: String,
@@ -630,15 +705,20 @@ pub struct ExtensionRegistry {
     extra_misa_bits: u64,
     /// True if at least one extension tracks `mstatus.XS`.
     has_xs_extensions: bool,
+    /// Index of the sole `ContextStatusClass::VectorVs` extension, if registered.
+    vector_vs_ext_index: Option<usize>,
 }
 
 impl ExtensionRegistry {
-    /// Builds and validates an [`ExtensionRegistry`] for `isa` and `route`.
+    /// Builds and validates an [`ExtensionRegistry`] for `isa` and `route`, prepending any
+    /// built-in recipe modules for `isa` so an empty caller list retains recipe defaults.
     pub fn build(
         isa: IsaProfile,
         route: CompositionRoute,
-        extensions: Vec<Arc<dyn IsaExtension>>,
+        caller_extensions: Vec<Arc<dyn IsaExtension>>,
     ) -> Result<Self, ExtensionConfigError> {
+        let mut extensions = isa.builtin_extensions();
+        extensions.extend(caller_extensions);
         oracle::validate_extensions(isa, route, &extensions)?;
 
         let mut csr_map = Box::new([None; 4096]);
@@ -647,6 +727,7 @@ impl ExtensionRegistry {
         let mut has_custom = false;
         let mut extra_misa_bits = 0u64;
         let mut has_xs_extensions = false;
+        let mut vector_vs_ext_index = None;
 
         for (ext_idx, ext) in extensions.iter().enumerate() {
             let desc = ext.descriptor();
@@ -660,8 +741,11 @@ impl ExtensionRegistry {
                 }
                 ExtensionClass::StandardOrDraft { misa_bit: None, .. } => {}
             }
-            if desc.tracks_xs {
+            if desc.tracks_xs() {
                 has_xs_extensions = true;
+            }
+            if desc.tracks_vs() {
+                vector_vs_ext_index = Some(ext_idx);
             }
             for (claim_idx, &claim) in desc.encodings.iter().enumerate() {
                 match claim.length {
@@ -686,6 +770,7 @@ impl ExtensionRegistry {
             has_custom,
             extra_misa_bits,
             has_xs_extensions,
+            vector_vs_ext_index,
         })
     }
 
@@ -726,6 +811,16 @@ impl ExtensionRegistry {
     /// True when at least one registered extension participates in `mstatus.XS`.
     pub const fn has_xs_extensions(&self) -> bool {
         self.has_xs_extensions
+    }
+
+    /// True when a ratified `ContextStatusClass::VectorVs` extension is registered.
+    pub const fn has_vector_vs(&self) -> bool {
+        self.vector_vs_ext_index.is_some()
+    }
+
+    /// Extension index of the registered `VectorVs` module, if any.
+    pub const fn vector_vs_ext_index(&self) -> Option<usize> {
+        self.vector_vs_ext_index
     }
 
     /// Allocates fresh per-Hart extension states for all registered extensions.

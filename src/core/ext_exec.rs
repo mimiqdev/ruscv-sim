@@ -37,6 +37,9 @@ struct HartExtensionHost<'a> {
     data_transactions_used: u64,
     gpr_destinations: u32,
     wrote_ram: bool,
+    /// True once a non-reversible (MMIO/device) load has been issued; any subsequent fallible
+    /// access or handler-reported trap latches `SimulatorFailure` (ADR-0005 §2.2.3).
+    issued_non_reversible_read: bool,
     /// Deferred `host.store` requests committed only if the instruction retires.
     pending_stores: Vec<(u64, u64, PhysicalWidth, [u8; 8])>,
     /// Snapshots of already-written chunks (from `store_multi_chunk`) for whole-instruction rollback.
@@ -92,13 +95,18 @@ impl<'a> HartExtensionHost<'a> {
         Ok(())
     }
 
-    fn check_can_issue_access(&self) -> Result<(), ExtensionExecError> {
+    fn check_can_issue_access(&mut self) -> Result<(), ExtensionExecError> {
         self.check_not_latched()?;
         if let Some((cause, tval)) = self.latched_trap {
             return Err(ExtensionExecError::Trap {
                 cause,
                 tval: Some(tval),
             });
+        }
+        if self.issued_non_reversible_read {
+            return Err(self.latch_failure(
+                "extension issued a fallible access after a non-reversible device read".to_string(),
+            ));
         }
         Ok(())
     }
@@ -234,12 +242,6 @@ impl<'a> HartExtensionHost<'a> {
             );
         }
         false
-    }
-
-    fn has_non_reversible_pending_store(&self) -> bool {
-        self.pending_stores
-            .iter()
-            .any(|&(_, st_paddr, st_width, _)| !self.is_reversible_target(st_paddr, st_width))
     }
 
     fn require_reversible_target(
@@ -604,17 +606,24 @@ impl ExtensionHost for HartExtensionHost<'_> {
             return Err(self.latch_trap(ExceptionCause::LoadAddressMisaligned, vaddr));
         }
         let paddr = self.translate_data(vaddr, translation::AccessKind::Load)?;
-        // Overlapping load-after-store or non-reversible load after a deferred non-reversible
-        // store (e.g. UART LCR write followed by RBR read) cannot preserve device ordering
-        // without flushing before retirement; reject before issuing any destructive device read.
-        if self.has_overlapping_pending_store(paddr, width)
-            || (!self.is_reversible_target(paddr, width) && self.has_non_reversible_pending_store())
-        {
+        let reversible = self.is_reversible_target(paddr, width);
+        // Non-reversible device reads (e.g., UART RBR) are inadmissible while ANY deferred
+        // store is pending (including reversible RAM stores that could fail at retirement, or
+        // MMIO stores at another register offset such as UART LCR -> RBR), and overlapping
+        // load-after-store is only defined on reversible RAM (ADR-0005 §2.2.3).
+        if !reversible && !self.pending_stores.is_empty() {
+            return Err(self.latch_trap(ExceptionCause::LoadAccessFault, vaddr));
+        }
+        if self.has_overlapping_pending_store(paddr, width) {
             self.require_reversible_target(vaddr, paddr, width, ExceptionCause::LoadAccessFault)?;
         }
         // Forward overlapping deferred stores in-memory instead of flushing to the backend,
         // so non-reversible targets (such as MMIO/UART) never emit side effects before retirement.
-        self.raw_read(vaddr, paddr, width, true, ExceptionCause::LoadAccessFault)
+        let bytes = self.raw_read(vaddr, paddr, width, true, ExceptionCause::LoadAccessFault)?;
+        if !reversible {
+            self.issued_non_reversible_read = true;
+        }
+        Ok(bytes)
     }
 
     fn store(
@@ -760,7 +769,23 @@ impl RiscvCore {
         let ext = registry.extensions()[matched.ext_index].clone();
         let desc = ext.descriptor();
 
-        // Debug Mode program-buffer eligibility (ADR-0005 §2.2.4):
+        // Centralized `mstatus.VS == Off` gate for VectorVs modules before any callback or side
+        // effect (ADR-0005 §2.2.5).
+        if self.debug_word.is_none() && desc.tracks_vs() && !self.state.csr.vector_state_enabled() {
+            let illegal_tval = if instruction_length == 2 {
+                u64::from(instruction)
+            } else {
+                self.illegal_word_tval(instruction)
+            };
+            return self.enter_trap(
+                Trap::Exception(ExceptionCause::IllegalInstruction),
+                pc_before,
+                illegal_tval,
+                Some(instruction),
+            );
+        }
+
+        // Debug Mode program-buffer eligibility (ADR-0005 §2.2.6):
         // Default excludes control transfers, PC-dependent, privilege-changing, and guest-only extensions.
         if self.debug_word.is_some()
             && (!desc.program_buffer_eligible
@@ -820,6 +845,7 @@ impl RiscvCore {
                 data_transactions_used: 0,
                 gpr_destinations: 0,
                 wrote_ram: false,
+                issued_non_reversible_read: false,
                 pending_stores: Vec::new(),
                 committed_rollbacks: Vec::new(),
                 staged_memory_effects: Vec::new(),
@@ -833,7 +859,12 @@ impl RiscvCore {
             // take strict precedence over whatever the extension handler returned (ADR-0005 §2.1.6, §2.2.2).
             if host.latched_unknown_completion.is_none() && host.latched_simulator_failure.is_none()
             {
-                if host.latched_trap.is_none() && res.is_ok() {
+                if host.issued_non_reversible_read && (res.is_err() || host.latched_trap.is_some())
+                {
+                    let _ = host.latch_failure(
+                        "extension trapped after issuing a non-reversible device read".to_string(),
+                    );
+                } else if host.latched_trap.is_none() && res.is_ok() {
                     if let Err(commit_err) = host.commit_pending_stores() {
                         res = Err(commit_err);
                         if !host.committed_rollbacks.is_empty()

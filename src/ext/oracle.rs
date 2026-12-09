@@ -2,8 +2,8 @@
 //! (ADR-0005 §2.1.4–2.1.6).
 
 use super::{
-    CompositionRoute, EncodingClaim, ExtensionClass, ExtensionConfigError, InstructionLength,
-    IsaExtension,
+    CompositionRoute, ContextStatusClass, EncodingClaim, ExecutionAtomicity, ExtensionClass,
+    ExtensionConfigError, InstructionLength, IsaExtension,
 };
 use crate::blocking::{
     MAX_GUEST_TRANSACTIONS_PER_TURN, RVA23_SCALAR_MAX_GUEST_TRANSACTIONS_PER_TURN,
@@ -398,6 +398,8 @@ pub(crate) fn validate_extensions(
 ) -> Result<(), ExtensionConfigError> {
     let mut seen_ids = HashSet::new();
     let mut seen_csrs: HashMap<u16, String> = HashMap::new();
+    let mut seen_misa_bits: HashMap<u8, String> = HashMap::new();
+    let mut vector_vs_owner: Option<String> = None;
     let mut all_claims: Vec<(String, usize, EncodingClaim)> = Vec::new();
 
     let fetch_tx = worst_case_fetch_transactions(isa);
@@ -413,7 +415,30 @@ pub(crate) fn validate_extensions(
             return Err(ExtensionConfigError::DuplicateExtensionId(ext_label));
         }
 
-        // Validate standard/draft specification citation and misa bit rules (ADR-0005 §§2.1.4, 2.1.7).
+        // Validate ContextStatusClass::VectorVs ownership (ADR-0005 §2.1.3, §2.2.5).
+        if desc.context_status == ContextStatusClass::VectorVs {
+            let is_ratified_standard = matches!(
+                desc.class,
+                ExtensionClass::StandardOrDraft { ratified: true, .. }
+            );
+            if !is_ratified_standard {
+                return Err(ExtensionConfigError::VectorVsRequiresRatifiedStandard {
+                    ext: ext_label,
+                });
+            }
+            if let Some(first) = &vector_vs_owner {
+                return Err(ExtensionConfigError::DuplicateVectorVsExtension {
+                    first: first.clone(),
+                    second: ext_label,
+                });
+            }
+            vector_vs_owner = Some(ext_label.clone());
+        }
+
+        // Validate standard/draft specification citation and authoritative misa letter ownership
+        // (ADR-0005 §2.1.4): nucleus letters (`I/M/A/F/D/C/S/U`) and `X` are never claimable by
+        // extensions (even when inactive on `isa`); optional standard letters are allowlisted
+        // (`V` = 21 requires ratified `StandardOrDraft` + `ContextStatusClass::VectorVs`).
         if let ExtensionClass::StandardOrDraft {
             spec_name,
             spec_version,
@@ -431,17 +456,42 @@ pub(crate) fn validate_extensions(
                         bit: *bit,
                     });
                 }
-                if *bit >= 26 || *bit == 23 || (isa.misa_value() & (1u64 << (*bit as u32))) != 0 {
+                if *bit >= 26 || *bit == 23 {
                     return Err(ExtensionConfigError::InvalidMisaBit {
                         ext: ext_label,
+                        bit: *bit,
+                    });
+                }
+                // Nucleus / privilege letters: A(0), C(2), D(3), F(5), I(8), M(12), S(18), U(20).
+                const AUTHORIZED_OPTIONAL_MISA_V: u8 = b'V' - b'A'; // 21
+                if *bit != AUTHORIZED_OPTIONAL_MISA_V
+                    || desc.context_status != ContextStatusClass::VectorVs
+                    || (isa.misa_value() & (1u64 << (*bit as u32))) != 0
+                {
+                    return Err(ExtensionConfigError::UnauthorizedMisaBit {
+                        ext: ext_label,
+                        bit: *bit,
+                    });
+                }
+                if let Some(first) = seen_misa_bits.insert(*bit, ext_label.clone()) {
+                    return Err(ExtensionConfigError::DuplicateMisaBit {
+                        first,
+                        second: ext_label,
                         bit: *bit,
                     });
                 }
             }
         }
 
-        // 1. Validate individual encoding claims: mask/match, length prefix, space, base oracle.
+        // 1. Validate individual encoding claims: atomicity, mask/match, length prefix, space, base oracle.
         for (claim_idx, &claim) in desc.encodings.iter().enumerate() {
+            if claim.atomicity != ExecutionAtomicity::AtomicInstruction {
+                return Err(ExtensionConfigError::UnsupportedExecutionAtomicity {
+                    ext: ext_label,
+                    claim_index: claim_idx,
+                    atomicity: claim.atomicity,
+                });
+            }
             if (claim.match_bits & !claim.mask) != 0 {
                 return Err(ExtensionConfigError::InvalidMaskMatch {
                     ext: ext_label,

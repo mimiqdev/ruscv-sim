@@ -11,9 +11,10 @@ use ruscv_sim::core::{DebugExecOutcome, PrivilegeMode, RiscvCore, StepOutcome};
 use ruscv_sim::csr::{machine, mstatus, supervisor, CsrError};
 use ruscv_sim::elf::LoadImage;
 use ruscv_sim::ext::{
-    CompositionRoute, CsrAccessContext, CsrRange, CsrSideEffects, CsrWriteOutcome, EncodingClaim,
-    ExtensionClass, ExtensionDescriptor, ExtensionExecError, ExtensionExecOutcome, ExtensionHost,
-    ExtensionId, ExtensionInstruction, ExtensionState, ExtensionStatus, ExtensionStoreChunk,
+    CompositionRoute, ContextStatusClass, CsrAccessContext, CsrRange, CsrSideEffects,
+    CsrWriteOutcome, EncodingClaim, ExecutionAtomicity, ExtensionClass, ExtensionConfigError,
+    ExtensionDescriptor, ExtensionExecError, ExtensionExecOutcome, ExtensionHost, ExtensionId,
+    ExtensionInstruction, ExtensionRegistry, ExtensionState, ExtensionStatus, ExtensionStoreChunk,
     InstructionKind, IsaExtension, TransactionBudget,
 };
 use ruscv_sim::machine::{IsaProfile, Machine, MachineConfig, MachineError, PlatformKind};
@@ -113,7 +114,7 @@ impl RefExtension {
                 CsrRange::single(CSR_M_SECRET),
             ],
             has_state: true,
-            tracks_xs: true,
+            context_status: ContextStatusClass::UserCustomXs,
             program_buffer_eligible: true,
             budget,
         };
@@ -325,6 +326,7 @@ impl IsaExtension for RefExtension {
                         translation_epoch_changed: (legal & 0b100) != 0,
                         invalidate_fast_cache: (legal & 0b1000) != 0,
                         xs_status_changed: true,
+                        vs_status_changed: false,
                     },
                 })
             }
@@ -420,7 +422,7 @@ fn e1_shared_major_opcode_routes_only_unclaimed_subencoding_to_overlay() {
             encodings: vec![EncodingClaim::new_32(0xFE00_707F, 0x0400_0033)],
             csrs: vec![],
             has_state: false,
-            tracks_xs: false,
+            context_status: ContextStatusClass::None,
             program_buffer_eligible: true,
             budget: TransactionBudget::ZERO,
         },
@@ -771,7 +773,7 @@ fn e2_two_stateful_banks_aggregate_xs_and_fs_dirty_preserves_sd_and_misa_warl() 
             encodings: vec![],
             csrs: vec![CsrRange::single(0x810)],
             has_state: true,
-            tracks_xs: true,
+            context_status: ContextStatusClass::UserCustomXs,
             program_buffer_eligible: true,
             budget: TransactionBudget::ZERO,
         },
@@ -1337,7 +1339,7 @@ fn e3_store_followed_by_trap_leaves_backing_bytes_and_observation_unchanged() {
         encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
         csrs: vec![],
         has_state: false,
-        tracks_xs: false,
+        context_status: ContextStatusClass::None,
         program_buffer_eligible: true,
         budget: TransactionBudget {
             max_data_translations: 1,
@@ -1423,7 +1425,7 @@ fn e3_swallowed_budget_or_unknown_completion_still_fails_and_blocks_machine_gran
         ],
         csrs: vec![],
         has_state: false,
-        tracks_xs: false,
+        context_status: ContextStatusClass::None,
         program_buffer_eligible: true,
         budget: TransactionBudget {
             max_data_translations: 1,
@@ -1618,7 +1620,7 @@ fn e3_dm_dmi_program_buffer_cmderr_3_for_pc_dep_and_guest_only_csr() {
         encodings: vec![],
         csrs: vec![CsrRange::single(0x820)],
         has_state: false,
-        tracks_xs: false,
+        context_status: ContextStatusClass::None,
         program_buffer_eligible: false,
         budget: TransactionBudget::ZERO,
     }));
@@ -1736,7 +1738,7 @@ fn e3_late_snapshot_fault_rolls_back_earlier_store_and_reports_store_access_faul
         encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
         csrs: vec![],
         has_state: false,
-        tracks_xs: false,
+        context_status: ContextStatusClass::None,
         program_buffer_eligible: true,
         budget: TransactionBudget {
             max_data_translations: 2,
@@ -1850,7 +1852,7 @@ fn e3_unknown_completion_blocks_further_same_turn_backend_requests() {
         encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
         csrs: vec![],
         has_state: false,
-        tracks_xs: false,
+        context_status: ContextStatusClass::None,
         program_buffer_eligible: true,
         budget: TransactionBudget {
             max_data_translations: 2,
@@ -1923,7 +1925,7 @@ fn e3_store_ordering_and_multiple_gpr_writes_in_commit_record() {
         encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
         csrs: vec![],
         has_state: false,
-        tracks_xs: false,
+        context_status: ContextStatusClass::None,
         program_buffer_eligible: true,
         budget: TransactionBudget {
             max_data_translations: 4,
@@ -2065,7 +2067,7 @@ fn e2_non_fp_profile_standard_extension_reaches_fflags_and_read_side_effect_upda
         encodings: vec![],
         csrs: vec![CsrRange::single(0x001)],
         has_state: true,
-        tracks_xs: true,
+        context_status: ContextStatusClass::UserCustomXs,
         program_buffer_eligible: true,
         budget: TransactionBudget::ZERO,
     }));
@@ -2300,7 +2302,7 @@ fn e3_swallowed_translation_trap_rolls_back_earlier_store_and_preserves_trap_obs
             encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
             csrs: vec![],
             has_state: false,
-            tracks_xs: false,
+            context_status: ContextStatusClass::None,
             program_buffer_eligible: false,
             budget: TransactionBudget {
                 max_data_translations: 4,
@@ -2458,7 +2460,7 @@ fn e3_extension_access_enforces_physical_storage_alignment_like_standard_hart() 
         ],
         csrs: vec![],
         has_state: false,
-        tracks_xs: false,
+        context_status: ContextStatusClass::None,
         program_buffer_eligible: false,
         budget: TransactionBudget {
             max_data_translations: 1,
@@ -2587,7 +2589,7 @@ fn e3_failed_rollback_after_translation_trap_preserves_original_hart_state_on_si
         encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
         csrs: vec![],
         has_state: false,
-        tracks_xs: false,
+        context_status: ContextStatusClass::None,
         program_buffer_eligible: false,
         budget: TransactionBudget {
             max_data_translations: 3,
@@ -2780,7 +2782,7 @@ fn e3_swallowed_target_rejected_load_rolls_back_earlier_store_and_traps() {
             encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
             csrs: vec![],
             has_state: false,
-            tracks_xs: false,
+            context_status: ContextStatusClass::None,
             program_buffer_eligible: false,
             budget: TransactionBudget {
                 max_data_translations: 4,
@@ -2908,7 +2910,7 @@ fn e3_swallowed_set_next_pc_faults_block_subsequent_accesses_and_do_not_retire()
         ],
         csrs: vec![],
         has_state: false,
-        tracks_xs: false,
+        context_status: ContextStatusClass::None,
         program_buffer_eligible: true,
         budget: TransactionBudget {
             max_data_translations: 3,
@@ -3048,7 +3050,7 @@ fn e3_short_store_payload_latches_simulator_failure_with_zero_backend_requests()
         encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
         csrs: vec![],
         has_state: false,
-        tracks_xs: false,
+        context_status: ContextStatusClass::None,
         program_buffer_eligible: false,
         budget: TransactionBudget {
             max_data_translations: 2,
@@ -3158,7 +3160,7 @@ fn e3_trapping_extension_store_to_uart_transmits_zero_bytes() {
         ],
         csrs: vec![],
         has_state: false,
-        tracks_xs: false,
+        context_status: ContextStatusClass::None,
         program_buffer_eligible: false,
         budget: TransactionBudget {
             max_data_translations: 2,
@@ -3263,7 +3265,7 @@ fn e3_ram_multi_chunk_then_uart_store_rolls_back_ram_on_trap() {
         encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
         csrs: vec![],
         has_state: false,
-        tracks_xs: false,
+        context_status: ContextStatusClass::None,
         program_buffer_eligible: false,
         budget: TransactionBudget {
             max_data_translations: 2,
@@ -3387,7 +3389,7 @@ fn e3_public_hart_without_ram_window_rejects_mmio_multi_chunk_with_zero_requests
         encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
         csrs: vec![],
         has_state: false,
-        tracks_xs: false,
+        context_status: ContextStatusClass::None,
         program_buffer_eligible: false,
         budget: TransactionBudget {
             max_data_translations: 1,
@@ -3474,7 +3476,7 @@ fn e3_store_then_load_at_uart_traps_without_consuming_rbr_or_transmitting() {
         ],
         csrs: vec![],
         has_state: false,
-        tracks_xs: false,
+        context_status: ContextStatusClass::None,
         program_buffer_eligible: false,
         budget: TransactionBudget {
             max_data_translations: 2,
@@ -3616,7 +3618,7 @@ fn e3_store_forwarding_handles_u64_max_single_byte_boundary() {
         encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
         csrs: vec![],
         has_state: false,
-        tracks_xs: false,
+        context_status: ContextStatusClass::None,
         program_buffer_eligible: false,
         budget: TransactionBudget {
             max_data_translations: 2,
@@ -3848,7 +3850,7 @@ fn e3_uart_lcr_store_then_rbr_load_traps_without_consuming_rbr() {
         ],
         csrs: vec![],
         has_state: false,
-        tracks_xs: false,
+        context_status: ContextStatusClass::None,
         program_buffer_eligible: false,
         budget: TransactionBudget {
             max_data_translations: 2,
@@ -4020,7 +4022,7 @@ fn e3_legacy_core_without_ram_window_rejects_multi_chunk_with_zero_requests() {
         encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
         csrs: vec![],
         has_state: false,
-        tracks_xs: false,
+        context_status: ContextStatusClass::None,
         program_buffer_eligible: false,
         budget: TransactionBudget {
             max_data_translations: 1,
@@ -4118,7 +4120,7 @@ fn e3_storage_alignment_fallback_uses_issued_address_with_nonzero_base() {
         encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
         csrs: vec![],
         has_state: false,
-        tracks_xs: false,
+        context_status: ContextStatusClass::None,
         program_buffer_eligible: false,
         budget: TransactionBudget {
             max_data_translations: 1,
@@ -4181,4 +4183,693 @@ fn e3_storage_alignment_fallback_uses_issued_address_with_nonzero_base() {
         data_ram.lock().unwrap().read_dword(0).unwrap(),
         0xCAFE_BABE_1234_5678
     );
+}
+
+#[test]
+fn e1_authoritative_misa_ownership_and_phase1_resumable_atomicity_rejection() {
+    #[derive(Debug)]
+    struct DummyExt(ExtensionDescriptor);
+    impl IsaExtension for DummyExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.0
+        }
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            _host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            Ok(ExtensionExecOutcome::default())
+        }
+    }
+
+    // 1. Inactive nucleus letter `F` on `rv64ima` is rejected even with `ratified: true`.
+    let claim_f = Arc::new(DummyExt(ExtensionDescriptor {
+        id: ExtensionId::new("fake-f", "1.0"),
+        class: ExtensionClass::StandardOrDraft {
+            spec_name: "F".into(),
+            spec_version: "2.2".into(),
+            ratified: true,
+            misa_bit: Some(b'F' - b'A'),
+        },
+        encodings: vec![EncodingClaim::new_32(0x0000_007F, 0x0000_0057)],
+        csrs: vec![],
+        has_state: false,
+        context_status: ContextStatusClass::None,
+        program_buffer_eligible: false,
+        budget: TransactionBudget::ZERO,
+    }));
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64ima,
+            CompositionRoute::Bounded,
+            vec![claim_f]
+        ),
+        Err(ExtensionConfigError::UnauthorizedMisaBit { .. })
+    ));
+
+    // 2. `misa.V` without `ContextStatusClass::VectorVs` is rejected.
+    let v_without_vs = Arc::new(DummyExt(ExtensionDescriptor {
+        id: ExtensionId::new("v-no-vs", "1.0"),
+        class: ExtensionClass::StandardOrDraft {
+            spec_name: "RVV".into(),
+            spec_version: "1.0".into(),
+            ratified: true,
+            misa_bit: Some(b'V' - b'A'),
+        },
+        encodings: vec![EncodingClaim::new_32(0x0000_007F, 0x0000_0057)],
+        csrs: vec![],
+        has_state: false,
+        context_status: ContextStatusClass::None,
+        program_buffer_eligible: false,
+        budget: TransactionBudget::ZERO,
+    }));
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::Bounded,
+            vec![v_without_vs]
+        ),
+        Err(ExtensionConfigError::UnauthorizedMisaBit { .. })
+    ));
+
+    // 3. `ContextStatusClass::VectorVs` on a draft (`ratified: false`) is rejected.
+    let draft_vs = Arc::new(DummyExt(ExtensionDescriptor {
+        id: ExtensionId::new("draft-vs", "0.9"),
+        class: ExtensionClass::StandardOrDraft {
+            spec_name: "RVV".into(),
+            spec_version: "0.9".into(),
+            ratified: false,
+            misa_bit: None,
+        },
+        encodings: vec![EncodingClaim::new_32(0x0000_007F, 0x0000_0057)],
+        csrs: vec![],
+        has_state: false,
+        context_status: ContextStatusClass::VectorVs,
+        program_buffer_eligible: false,
+        budget: TransactionBudget::ZERO,
+    }));
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::Bounded,
+            vec![draft_vs]
+        ),
+        Err(ExtensionConfigError::VectorVsRequiresRatifiedStandard { .. })
+    ));
+
+    // 4. Duplicate `VectorVs` extensions are rejected.
+    let vs1 = Arc::new(DummyExt(ExtensionDescriptor {
+        id: ExtensionId::new("vs-a", "1.0"),
+        class: ExtensionClass::StandardOrDraft {
+            spec_name: "RVV".into(),
+            spec_version: "1.0".into(),
+            ratified: true,
+            misa_bit: Some(b'V' - b'A'),
+        },
+        encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_0057)],
+        csrs: vec![],
+        has_state: false,
+        context_status: ContextStatusClass::VectorVs,
+        program_buffer_eligible: false,
+        budget: TransactionBudget::ZERO,
+    }));
+    let vs2 = Arc::new(DummyExt(ExtensionDescriptor {
+        id: ExtensionId::new("vs-b", "1.0"),
+        class: ExtensionClass::StandardOrDraft {
+            spec_name: "RVV".into(),
+            spec_version: "1.0".into(),
+            ratified: true,
+            misa_bit: None,
+        },
+        encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_1057)],
+        csrs: vec![],
+        has_state: false,
+        context_status: ContextStatusClass::VectorVs,
+        program_buffer_eligible: false,
+        budget: TransactionBudget::ZERO,
+    }));
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::Bounded,
+            vec![vs1, vs2]
+        ),
+        Err(ExtensionConfigError::DuplicateVectorVsExtension { .. })
+    ));
+
+    // 5. Phase 1 rejects `ElementResumable` and `FaultOnlyFirst` on both Bounded & UnboundedNative.
+    for atomicity in [
+        ExecutionAtomicity::ElementResumable,
+        ExecutionAtomicity::FaultOnlyFirst,
+    ] {
+        for route in [CompositionRoute::Bounded, CompositionRoute::UnboundedNative] {
+            let ext = Arc::new(DummyExt(ExtensionDescriptor {
+                id: ExtensionId::new("resumable-test", "1.0"),
+                class: ExtensionClass::StandardOrDraft {
+                    spec_name: "RVV".into(),
+                    spec_version: "1.0".into(),
+                    ratified: true,
+                    misa_bit: Some(b'V' - b'A'),
+                },
+                encodings: vec![
+                    EncodingClaim::new_32(0x0000_707F, 0x0000_0057).with_atomicity(atomicity)
+                ],
+                csrs: vec![],
+                has_state: false,
+                context_status: ContextStatusClass::VectorVs,
+                program_buffer_eligible: false,
+                budget: TransactionBudget::ZERO,
+            }));
+            assert!(matches!(
+                ExtensionRegistry::build(IsaProfile::Rv64imafdc, route, vec![ext]),
+                Err(ExtensionConfigError::UnsupportedExecutionAtomicity { .. })
+            ));
+        }
+    }
+}
+
+#[test]
+fn e1_transactional_composition_preserves_prior_state_on_failure_and_empty_caller_list() {
+    #[derive(Debug)]
+    struct Compressed16Ext(ExtensionDescriptor);
+    impl IsaExtension for Compressed16Ext {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.0
+        }
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            _host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            Ok(ExtensionExecOutcome::default())
+        }
+    }
+
+    // Valid 16-bit standard/draft claim in reserved compressed slot (0x0000? use 0x0001? no,
+    // use quadrant 00 with funct3=0b100 which is reserved on RV64C: bits[15:13]=100, bits[1:0]=00 -> 0x8000).
+    let ext16 = Arc::new(Compressed16Ext(ExtensionDescriptor {
+        id: ExtensionId::new("c16-draft", "0.1"),
+        class: ExtensionClass::StandardOrDraft {
+            spec_name: "ZcDraft".into(),
+            spec_version: "0.1".into(),
+            ratified: false,
+            misa_bit: None,
+        },
+        encodings: vec![EncodingClaim::new_16(0xE003, 0x8000)],
+        csrs: vec![],
+        has_state: false,
+        context_status: ContextStatusClass::None,
+        program_buffer_eligible: false,
+        budget: TransactionBudget::ZERO,
+    }));
+
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    let mut core = RiscvCore::new(ram.clone(), ram);
+    core.compose_isa(
+        IsaProfile::Rv64imac,
+        vec![ext16.clone()],
+        CompositionRoute::Bounded,
+    )
+    .unwrap();
+    let misa_before = core.state().csr.read_as_machine(machine::MISA).unwrap();
+    assert_eq!(core.isa_profile(), IsaProfile::Rv64imac);
+
+    // Switching to IALIGN=32 (`Rv64ima`) fails because `ext16` has a 16-bit claim,
+    // and MUST leave the previous profile (`Rv64imac`), registry, and `misa` completely intact!
+    assert!(matches!(
+        core.try_set_isa_profile(IsaProfile::Rv64ima),
+        Err(ExtensionConfigError::CompressedOnIalign32 { .. })
+    ));
+    assert_eq!(core.isa_profile(), IsaProfile::Rv64imac);
+    assert_eq!(
+        core.state().csr.read_as_machine(machine::MISA).unwrap(),
+        misa_before
+    );
+    assert!(core.extensions().is_some());
+
+    // Passing an empty caller list composes cleanly against the profile recipe.
+    core.compose_isa(IsaProfile::Rv64imafdc, vec![], CompositionRoute::Bounded)
+        .unwrap();
+    assert_eq!(core.isa_profile(), IsaProfile::Rv64imafdc);
+}
+
+#[test]
+fn e2_hart_owned_writable_mstatus_vs_sstatus_vs_and_centralized_off_gate() {
+    const VCSR_TEST: u16 = 0x008; // U-mode R/W standard vector CSR slot (vstart)
+    const OP_V_TEST: u32 = 0x0000_0057; // OP-V major opcode
+
+    #[derive(Debug, Default, Clone)]
+    struct VecTestState {
+        vreg: u64,
+    }
+    impl ExtensionState for VecTestState {
+        fn clone_box(&self) -> Box<dyn ExtensionState> {
+            Box::new(self.clone())
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    #[derive(Debug)]
+    struct VectorVsTestExt {
+        desc: ExtensionDescriptor,
+        exec_calls: Arc<AtomicUsize>,
+        csr_calls: Arc<AtomicUsize>,
+    }
+    impl IsaExtension for VectorVsTestExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.desc
+        }
+        fn init_state(&self) -> Box<dyn ExtensionState> {
+            Box::new(VecTestState::default())
+        }
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            self.exec_calls.fetch_add(1, Ordering::SeqCst);
+            let v = {
+                let st = host
+                    .state_mut()
+                    .as_any_mut()
+                    .downcast_mut::<VecTestState>()
+                    .unwrap();
+                st.vreg = st.vreg.wrapping_add(1);
+                st.vreg
+            };
+            host.write_gpr(10, v);
+            Ok(ExtensionExecOutcome {
+                side_effects: CsrSideEffects {
+                    vs_status_changed: true,
+                    ..Default::default()
+                },
+            })
+        }
+        fn read_csr(
+            &self,
+            state: &mut dyn ExtensionState,
+            addr: u16,
+            _ctx: CsrAccessContext,
+        ) -> Result<u64, CsrError> {
+            if addr != VCSR_TEST {
+                return Err(CsrError::InvalidAddress(addr));
+            }
+            self.csr_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(state.as_any().downcast_ref::<VecTestState>().unwrap().vreg)
+        }
+        fn write_csr(
+            &self,
+            state: &mut dyn ExtensionState,
+            addr: u16,
+            value: u64,
+            _ctx: CsrAccessContext,
+        ) -> Result<CsrWriteOutcome, CsrError> {
+            if addr != VCSR_TEST {
+                return Err(CsrError::InvalidAddress(addr));
+            }
+            self.csr_calls.fetch_add(1, Ordering::SeqCst);
+            let st = state.as_any_mut().downcast_mut::<VecTestState>().unwrap();
+            st.vreg = value & 0xFFFF;
+            Ok(CsrWriteOutcome {
+                new_value: st.vreg,
+                side_effects: CsrSideEffects::default(),
+            })
+        }
+    }
+
+    // 1. Without a VectorVs module, mstatus.VS / sstatus.VS are read-zero and ignore writes.
+    {
+        let mut core = core_with_code(&[enc_addi(0, 0, 0)], IsaProfile::Rv64imafdc, vec![]);
+        core.state_mut()
+            .csr
+            .write(machine::MSTATUS, mstatus::VS_INITIAL)
+            .unwrap();
+        assert_eq!(
+            core.state().csr.read(machine::MSTATUS).unwrap() & mstatus::VS,
+            0
+        );
+        assert_eq!(
+            core.state().csr.read(supervisor::SSTATUS).unwrap() & mstatus::VS,
+            0
+        );
+    }
+
+    // 2. With an authorized ratified VectorVs module:
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let csr_calls = Arc::new(AtomicUsize::new(0));
+    let ext = Arc::new(VectorVsTestExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("rvv-test", "1.0"),
+            class: ExtensionClass::StandardOrDraft {
+                spec_name: "RVV".into(),
+                spec_version: "1.0".into(),
+                ratified: true,
+                misa_bit: Some(b'V' - b'A'),
+            },
+            encodings: vec![EncodingClaim::new_32(0x0000_707F, OP_V_TEST)],
+            csrs: vec![CsrRange::single(VCSR_TEST)],
+            has_state: true,
+            context_status: ContextStatusClass::VectorVs,
+            program_buffer_eligible: false,
+            budget: TransactionBudget::ZERO,
+        },
+        exec_calls: exec_calls.clone(),
+        csr_calls: csr_calls.clone(),
+    });
+
+    let program = [
+        OP_V_TEST,                        // 0x00: vector op
+        enc_csr(0b010, 11, VCSR_TEST, 0), // 0x04: CSRRS x11, vstart, x0
+        enc_csr(0b101, 0, VCSR_TEST, 7),  // 0x08: CSRRWI x0, vstart, 7
+    ];
+    let mut core = core_with_code(&program, IsaProfile::Rv64imafdc, vec![ext]);
+
+    // misa.V == 1 and misa.X == 0
+    let misa = core.state().csr.read(machine::MISA).unwrap();
+    assert_ne!(misa & (1u64 << (b'V' - b'A')), 0);
+    assert_eq!(misa & ruscv_sim::csr::MISA_X_BIT, 0);
+
+    // On reset, VS == Off -> both vector op and vector CSR trap IllegalInstruction with 0 callbacks!
+    assert_eq!(
+        core.state().csr.read(machine::MSTATUS).unwrap() & mstatus::VS,
+        mstatus::VS_OFF
+    );
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::TrapEntered(t) if t.cause == Trap::Exception(ExceptionCause::IllegalInstruction)
+    ));
+    core.state_mut().pc = 0x04;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::TrapEntered(t) if t.cause == Trap::Exception(ExceptionCause::IllegalInstruction)
+    ));
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(csr_calls.load(Ordering::SeqCst), 0);
+
+    // OS enables VS via sstatus.VS = Initial -> both mstatus.VS & sstatus.VS read Initial, SD == 0.
+    core.state_mut()
+        .csr
+        .write(supervisor::SSTATUS, mstatus::VS_INITIAL)
+        .unwrap();
+    assert_eq!(
+        core.state().csr.read(machine::MSTATUS).unwrap() & mstatus::VS,
+        mstatus::VS_INITIAL
+    );
+    assert_eq!(
+        core.state().csr.read(supervisor::SSTATUS).unwrap() & mstatus::VS,
+        mstatus::VS_INITIAL
+    );
+    assert_eq!(
+        core.state().csr.read(machine::MSTATUS).unwrap() & mstatus::SD,
+        0
+    );
+
+    // Execute vector op -> succeeds and marks VS = Dirty & SD = 1 in both mstatus and sstatus!
+    core.state_mut().pc = 0x00;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.state().regs[10], 1);
+    assert_eq!(
+        core.state().csr.read(machine::MSTATUS).unwrap() & mstatus::VS,
+        mstatus::VS_DIRTY
+    );
+    assert_eq!(
+        core.state().csr.read(supervisor::SSTATUS).unwrap() & mstatus::VS,
+        mstatus::VS_DIRTY
+    );
+    assert_ne!(
+        core.state().csr.read(machine::MSTATUS).unwrap() & mstatus::SD,
+        0
+    );
+    assert_ne!(
+        core.state().csr.read(supervisor::SSTATUS).unwrap() & mstatus::SD,
+        0
+    );
+
+    // OS marks VS = Clean while FS = Dirty -> VS is Clean, SD stays 1!
+    core.state_mut()
+        .csr
+        .write(machine::MSTATUS, mstatus::VS_CLEAN | mstatus::FS_DIRTY)
+        .unwrap();
+    assert_eq!(
+        core.state().csr.read(machine::MSTATUS).unwrap() & mstatus::VS,
+        mstatus::VS_CLEAN
+    );
+    assert_ne!(
+        core.state().csr.read(machine::MSTATUS).unwrap() & mstatus::SD,
+        0
+    );
+
+    // Writing vector CSR at 0x08 transitions VS back to Dirty!
+    core.state_mut().pc = 0x08;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(
+        core.state().csr.read(machine::MSTATUS).unwrap() & mstatus::VS,
+        mstatus::VS_DIRTY
+    );
+
+    // OS disables VS via sstatus.VS = Off -> vector op traps again with zero new callbacks.
+    let calls_before = exec_calls.load(Ordering::SeqCst);
+    core.state_mut()
+        .csr
+        .write(supervisor::SSTATUS, mstatus::VS_OFF)
+        .unwrap();
+    core.state_mut().pc = 0x00;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::TrapEntered(t) if t.cause == Trap::Exception(ExceptionCause::IllegalInstruction)
+    ));
+    assert_eq!(exec_calls.load(Ordering::SeqCst), calls_before);
+}
+
+#[test]
+fn e3_queued_ram_store_then_uart_rbr_load_and_post_rbr_trap_guard() {
+    const UART_BASE: u64 = 0x1000_0000;
+
+    #[derive(Debug)]
+    struct DestructiveReadGuardExt(ExtensionDescriptor);
+    impl IsaExtension for DestructiveReadGuardExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.0
+        }
+        fn execute(
+            &self,
+            instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            match instr.claim_index {
+                // 0: queue a reversible RAM store, then try to load UART RBR -> must trap
+                //    LoadAccessFault BEFORE reading RBR so 'R' remains available!
+                0 => {
+                    let ram_addr = host.pc().wrapping_add(0x200) & !7;
+                    host.store(
+                        ram_addr,
+                        PhysicalWidth::Doubleword,
+                        &0x1234u64.to_le_bytes(),
+                    )?;
+                    let _ = host.load(UART_BASE, PhysicalWidth::Byte)?;
+                    Ok(ExtensionExecOutcome::default())
+                }
+                // 1: plain load UART RBR -> x10
+                1 => {
+                    let bytes = host.load(UART_BASE, PhysicalWidth::Byte)?;
+                    host.write_gpr(10, u64::from(bytes[0]));
+                    Ok(ExtensionExecOutcome::default())
+                }
+                // 2: load UART RBR (consumes byte), then handler raises IllegalInstruction ->
+                //    must latch SimulatorFailure (cannot undo consumed device byte)!
+                2 => {
+                    let _ = host.load(UART_BASE, PhysicalWidth::Byte)?;
+                    Err(ExtensionExecError::illegal_instruction())
+                }
+                _ => Err(ExtensionExecError::illegal_instruction()),
+            }
+        }
+    }
+
+    let ext = Arc::new(DestructiveReadGuardExt(ExtensionDescriptor {
+        id: ExtensionId::new("rbr-guard-ext", "1.0"),
+        class: ExtensionClass::Custom,
+        encodings: vec![
+            EncodingClaim::new_32(0x0000_707F, 0x0000_000B),
+            EncodingClaim::new_32(0x0000_707F, 0x0000_100B),
+            EncodingClaim::new_32(0x0000_707F, 0x0000_200B),
+        ],
+        csrs: vec![],
+        has_state: false,
+        context_status: ContextStatusClass::None,
+        program_buffer_eligible: false,
+        budget: TransactionBudget {
+            max_data_translations: 2,
+            max_data_transactions: 2,
+        },
+    }));
+
+    // Case A: queued RAM store followed by UART RBR load -> LoadAccessFault, RBR 'R' intact!
+    {
+        let program = [
+            (1u32 << 7) | 0x17,
+            enc_addi(1, 1, 16),
+            enc_csr(0b001, 0, machine::MTVEC, 1),
+            enc_custom0(0, 0, 0, 0),
+            enc_custom0(1, 0, 0, 0),
+            (11u32 << 7) | 0x17,
+            ((0x1ECu32 >> 5) << 25)
+                | (10u32 << 20)
+                | (11u32 << 15)
+                | ((0x1ECu32 & 0x1F) << 7)
+                | 0x23,
+        ];
+        let elf_bytes = common::public_elf::elf_with_code(&program, 0, false, false, 0x4000);
+        let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
+        let mut cfg = MachineConfig::new(PlatformKind::Native);
+        cfg.isa = IsaProfile::Rv64imafdc;
+        cfg.extensions = vec![ext.clone()];
+        cfg.allow_unbounded_native_extensions = true;
+        let machine = Machine::new(cfg);
+        machine.install(image).unwrap();
+        machine.resume().unwrap();
+        machine.receive_uart(b'R').unwrap();
+
+        for _ in 0..3 {
+            assert!(matches!(
+                machine.step(false).unwrap().hart().outcome,
+                StepOutcome::InstructionRetired(_)
+            ));
+        }
+        let t0 = machine.step(true).unwrap();
+        assert!(matches!(
+            t0.hart().outcome,
+            StepOutcome::TrapEntered(t) if t.cause == Trap::Exception(ExceptionCause::LoadAccessFault)
+        ));
+        drop(t0);
+        for _ in 0..3 {
+            assert!(matches!(
+                machine.step(false).unwrap().hart().outcome,
+                StepOutcome::InstructionRetired(_)
+            ));
+        }
+        assert_eq!(
+            machine.read_mem(0x200, 1).unwrap()[0],
+            b'R',
+            "UART RBR byte must remain intact when a deferred RAM store blocks the destructive read"
+        );
+    }
+
+    // Case B: UART RBR load followed by handler IllegalInstruction -> SimulatorFailure!
+    {
+        let program = [enc_custom0(2, 0, 0, 0)];
+        let elf_bytes = common::public_elf::elf_with_code(&program, 0, false, false, 0x4000);
+        let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
+        let mut cfg = MachineConfig::new(PlatformKind::Native);
+        cfg.isa = IsaProfile::Rv64imafdc;
+        cfg.extensions = vec![ext];
+        cfg.allow_unbounded_native_extensions = true;
+        let machine = Machine::new(cfg);
+        machine.install(image).unwrap();
+        machine.resume().unwrap();
+        machine.receive_uart(b'Q').unwrap();
+
+        let turn = machine.step(true).unwrap();
+        assert!(
+            matches!(turn.hart().outcome, StepOutcome::SimulatorFailure(_)),
+            "trapping after issuing a non-reversible UART RBR read must latch SimulatorFailure, got {:?}",
+            turn.hart().outcome
+        );
+    }
+}
+
+#[test]
+fn e1_oracle_agrees_with_primary_decoder_across_all_profiles() {
+    use ruscv_sim::ext::oracle::find_base_encoding_collision;
+
+    #[derive(Debug)]
+    struct ProbeExt {
+        desc: ExtensionDescriptor,
+        hits: Arc<AtomicUsize>,
+    }
+    impl IsaExtension for ProbeExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.desc
+        }
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            _host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            Ok(ExtensionExecOutcome::default())
+        }
+    }
+
+    // Sample non-custom 32-bit candidate words spanning OP-V, OP/OP-IMM/LOAD-FP/STORE-FP
+    // unoccupied sub-encodings across all five profiles.
+    let candidates: &[u32] = &[
+        0x0000_0057, // OP-V (unoccupied on all 5 scalar profiles)
+        0x0400_0033, // OP funct7=0x02 (unoccupied on all 5 profiles)
+        0x0200_2053, // OP-FP funct7=0x01, rm=2 (FADD.D: occupied on FP profiles, free on IMA/IMAC)
+        0x2000_5033, // Zbb MIN/MAX slot (occupied on Rva23Scalar, free on Rv64imafdc)
+    ];
+
+    for profile in [
+        IsaProfile::Rv64ima,
+        IsaProfile::Rv64imac,
+        IsaProfile::Rv64imafd,
+        IsaProfile::Rv64imafdc,
+        IsaProfile::Rva23Scalar,
+    ] {
+        for &word in candidates {
+            let claim = EncodingClaim::new_32(0xFFFF_FFFF, word);
+            let oracle_occupied = find_base_encoding_collision(profile, claim).is_some();
+            if oracle_occupied {
+                continue;
+            }
+            let hits = Arc::new(AtomicUsize::new(0));
+            let ext = Arc::new(ProbeExt {
+                desc: ExtensionDescriptor {
+                    id: ExtensionId::new("oracle-probe", "1.0"),
+                    class: ExtensionClass::StandardOrDraft {
+                        spec_name: "Probe".into(),
+                        spec_version: "1.0".into(),
+                        ratified: false,
+                        misa_bit: None,
+                    },
+                    encodings: vec![claim],
+                    csrs: vec![],
+                    has_state: false,
+                    context_status: ContextStatusClass::None,
+                    program_buffer_eligible: false,
+                    budget: TransactionBudget::ZERO,
+                },
+                hits: hits.clone(),
+            });
+            let mut core = core_with_code(&[word], profile, vec![ext]);
+            if profile.has_fp() {
+                core.state_mut()
+                    .csr
+                    .write(machine::MSTATUS, mstatus::FS_DIRTY)
+                    .unwrap();
+            }
+            let out = core.step_outcome();
+            assert!(
+                matches!(out, StepOutcome::InstructionRetired(_)),
+                "profile {profile:?}: oracle marked {word:#010x} free, so overlay must retire it, got {out:?}"
+            );
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "profile {profile:?}: oracle-free word {word:#010x} must reach overlay exactly once"
+            );
+        }
+    }
 }
