@@ -21,10 +21,14 @@ pub fn exec_op_imm_32(
     let shamt = imm & 0x1F;
     let res = match funct3 {
         Funct3::AddSub => a.wrapping_add(((imm as i32) << 20 >> 20) as u32),
-        Funct3::Sll => a.wrapping_shl(shamt),
+        Funct3::Sll => match instr.funct7 {
+            Some(f7) if f7 != 0 => return Err(ExecuteError::IllegalInstruction),
+            _ => a.wrapping_shl(shamt),
+        },
         Funct3::SrlSra => match instr.funct7 {
-            Some(f7) if (f7 & 0x20) == 0 => a.wrapping_shr(shamt),
-            Some(_) => (a as i32).wrapping_shr(shamt) as u32,
+            Some(0) => a.wrapping_shr(shamt),
+            Some(0x20) => (a as i32).wrapping_shr(shamt) as u32,
+            Some(_) => return Err(ExecuteError::IllegalInstruction),
             None => return Err(ExecuteError::InvalidOperation),
         },
         _ => return Err(ExecuteError::InvalidOperation),
@@ -55,9 +59,12 @@ pub fn exec_op_32(
     let res = match (funct3, funct7) {
         (Funct3::AddSub, 0) => a.wrapping_add(b),
         (Funct3::AddSub, 0x20) => a.wrapping_sub(b),
-        (Funct3::Sll, _) => a.wrapping_shl(shamt),
+        (Funct3::Sll, 0) => a.wrapping_shl(shamt),
         (Funct3::SrlSra, 0) => a.wrapping_shr(shamt),
         (Funct3::SrlSra, 0x20) => (a as i32).wrapping_shr(shamt) as u32,
+        (Funct3::AddSub | Funct3::Sll | Funct3::SrlSra, _) => {
+            return Err(ExecuteError::IllegalInstruction);
+        }
         _ => return Err(ExecuteError::InvalidOperation),
     };
 

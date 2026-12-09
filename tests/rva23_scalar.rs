@@ -2228,10 +2228,15 @@ fn rva23_component_executor_gates_on_isa_profile() {
     let mut executor = Executor::new();
     let mut mem = SimpleMemory::new(4096);
 
-    // Integer RVA23 instructions (`wrs.nto`, `sh1add`) AND floating-point RVA23
-    // instructions (`fli.s`, `flh`, `fsh`, `fmv.x.h`, `fcvt.s.h`) must ALL be
-    // rejected by the public component `Executor::execute` on default `CoreState`
+    // Integer RVA23 instructions (`wrs.nto`, `sh1add`, `clz`, `slli.uw`, `roriw`, `rolw`)
+    // AND floating-point RVA23 instructions (`fli.s`, `flh`, `fsh`, `fmv.x.h`, `fcvt.s.h`)
+    // must ALL be rejected by the public component `Executor::execute` on default `CoreState`
     // (not `IsaProfile::Rva23Scalar`), even when decoded with `decode_with_rva23(..., true)`.
+    let sh1add = enc_r(0x10, 2, 1, 2, 5, 0x33); // sh1add x5, x1, x2
+    let clz = 0x6000_9293u32; // clz x5, x1
+    let slli_uw = 0x0820_929Bu32; // slli.uw x5, x1, 2
+    let roriw = 0x6010_D29Bu32; // roriw x5, x1, 1
+    let rolw = enc_r(0x30, 2, 1, 1, 5, 0x3B); // rolw x5, x1, x2
     let fli_s = 0xF018_00D3u32; // fli.s f1, 16 (1.0f)
     let flh = enc_i(0, 1, 1, 1, 0x07); // flh f1, 0(x1)
     let fsh = enc_s(0, 1, 1, 1, 0x27); // fsh f1, 0(x1)
@@ -2239,22 +2244,44 @@ fn rva23_component_executor_gates_on_isa_profile() {
     let fcvt_s_h = enc_r(0x20, 2, 1, 0, 2, 0x53); // fcvt.s.h f2, f1
 
     for raw in [
-        WRS_NTO,
-        enc_r(0x10, 2, 1, 2, 5, 0x33),
-        fli_s,
-        flh,
-        fsh,
-        fmv_x_h,
-        fcvt_s_h,
+        WRS_NTO, sh1add, clz, slli_uw, roriw, rolw, fli_s, flh, fsh, fmv_x_h, fcvt_s_h,
     ] {
         let decoded = decoder.decode_with_rva23(raw, true).unwrap();
         let mut default_state = CoreState::default();
+        default_state.regs[1] = 1;
+        default_state.regs[2] = 3;
         assert!(
             matches!(
                 executor.execute(&decoded, &mut default_state, &mut mem),
                 Err(ExecuteError::IllegalInstruction)
             ),
             "component Executor::execute must reject RVA23 instruction {raw:#010x} without Rva23Scalar profile"
+        );
+        assert_eq!(default_state.regs[5], 0);
+    }
+
+    // With `IsaProfile::Rva23Scalar` active on `CoreState`, migrated integer plugins must
+    // execute with their exact architectural results through `Executor::execute`.
+    let mut rva_core = ruscv_sim::RiscvCore::new_with_memory(4096);
+    rva_core.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
+    let mut rva_state = rva_core.state().clone();
+    rva_state.regs[1] = 1;
+    rva_state.regs[2] = 3;
+    for (raw, expected_x5) in [
+        (clz, 63u64),
+        (sh1add, 5u64),
+        (slli_uw, 4u64),
+        (roriw, 0xFFFF_FFFF_8000_0000u64),
+        (rolw, 8u64),
+        (WRS_NTO, 8u64),
+    ] {
+        let decoded = decoder.decode_with_rva23(raw, true).unwrap();
+        executor
+            .execute(&decoded, &mut rva_state, &mut mem)
+            .unwrap();
+        assert_eq!(
+            rva_state.regs[5], expected_x5,
+            "component Executor::execute mismatch for RVA23 instruction {raw:#010x}"
         );
     }
 }
