@@ -28,6 +28,8 @@ struct HartExtensionHost<'a> {
     staged: &'a mut CoreState,
     ext_index: usize,
     pc_before: u64,
+    instruction: u32,
+    instruction_length: u8,
     declared_data_budget: u64,
     bounded_turn_limit: Option<u64>,
     fetch_tx_worst_case: u64,
@@ -502,14 +504,17 @@ impl ExtensionHost for HartExtensionHost<'_> {
     }
 
     fn set_next_pc(&mut self, target: u64) -> Result<(), ExtensionExecError> {
+        self.check_can_issue_access()?;
         if self.core.debug_word.is_some() {
-            return Err(ExtensionExecError::illegal_instruction());
+            let illegal_tval = if self.instruction_length == 2 {
+                u64::from(self.instruction)
+            } else {
+                self.core.illegal_word_tval(self.instruction)
+            };
+            return Err(self.latch_trap(ExceptionCause::IllegalInstruction, illegal_tval));
         }
         if target & (self.core.isa.ialign_bytes() - 1) != 0 {
-            return Err(ExtensionExecError::Trap {
-                cause: ExceptionCause::InstructionAddressMisaligned,
-                tval: Some(target),
-            });
+            return Err(self.latch_trap(ExceptionCause::InstructionAddressMisaligned, target));
         }
         self.staged.pc = target;
         self.staged.branch_taken = true;
@@ -545,11 +550,17 @@ impl ExtensionHost for HartExtensionHost<'_> {
         bytes: &[u8],
     ) -> Result<(), ExtensionExecError> {
         self.check_can_issue_access()?;
-        if !vaddr.is_multiple_of(width.bytes() as u64) {
+        let n = width.bytes();
+        if bytes.len() < n {
+            return Err(self.latch_failure(format!(
+                "extension store payload too short for {width:?}: got {} bytes, need {n}",
+                bytes.len()
+            )));
+        }
+        if !vaddr.is_multiple_of(n as u64) {
             return Err(self.latch_trap(ExceptionCause::StoreAddressMisaligned, vaddr));
         }
         let paddr = self.translate_data(vaddr, translation::AccessKind::Store)?;
-        let n = width.bytes();
         let mut padded = [0u8; 8];
         padded[..n].copy_from_slice(&bytes[..n]);
         // Defer physical write until instruction retirement (or an ordering-sensitive load /
@@ -708,6 +719,8 @@ impl RiscvCore {
                 staged: &mut staged,
                 ext_index: matched.ext_index,
                 pc_before,
+                instruction,
+                instruction_length,
                 declared_data_budget,
                 bounded_turn_limit,
                 fetch_tx_worst_case,

@@ -2833,3 +2833,253 @@ fn e3_swallowed_target_rejected_load_rolls_back_earlier_store_and_traps() {
         trap_rec.effects.memory
     );
 }
+
+#[test]
+fn e3_swallowed_set_next_pc_faults_block_subsequent_accesses_and_do_not_retire() {
+    use ruscv_sim::physical::{
+        AtomicAccess, AtomicAccessError, AtomicRequest, AtomicResponse, NativeRamBackend,
+        PhysicalAccess, PhysicalAccessError, PhysicalRequest, PhysicalResponse,
+        ValidatedPhysicalAccess,
+    };
+
+    struct CountingDataPort {
+        inner: ValidatedPhysicalAccess<NativeRamBackend>,
+        requests: Arc<AtomicUsize>,
+    }
+    impl PhysicalAccess for CountingDataPort {
+        fn access(
+            &mut self,
+            request: PhysicalRequest,
+        ) -> Result<PhysicalResponse, PhysicalAccessError> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            self.inner.access(request)
+        }
+    }
+    impl AtomicAccess for CountingDataPort {
+        fn access_atomic(
+            &mut self,
+            request: AtomicRequest<'_>,
+        ) -> Result<AtomicResponse, AtomicAccessError> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            self.inner.access_atomic(request)
+        }
+    }
+
+    #[derive(Debug)]
+    struct SwallowedSetNextPcExt(ExtensionDescriptor);
+    impl IsaExtension for SwallowedSetNextPcExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.0
+        }
+        fn execute(
+            &self,
+            instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            let addr = host.read_gpr(1);
+            host.store(
+                addr,
+                PhysicalWidth::Doubleword,
+                &0x1111_2222_3333_4444u64.to_le_bytes(),
+            )?;
+            let target = if instr.claim_index == 0 { 2 } else { 4 };
+            let _ = host.set_next_pc(target);
+            let _ = host.load(addr.wrapping_add(8), PhysicalWidth::Doubleword);
+            Ok(ExtensionExecOutcome::default())
+        }
+    }
+
+    let ext = Arc::new(SwallowedSetNextPcExt(ExtensionDescriptor {
+        id: ExtensionId::new("swallowed-set-next-pc", "1.0"),
+        class: ExtensionClass::Custom,
+        encodings: vec![
+            EncodingClaim::new_32(0x0000_707F, 0x0000_000B),
+            EncodingClaim::new_32(0x0000_707F, 0x0000_100B),
+        ],
+        csrs: vec![],
+        has_state: false,
+        tracks_xs: false,
+        program_buffer_eligible: true,
+        budget: TransactionBudget {
+            max_data_translations: 3,
+            max_data_transactions: 4,
+        },
+    }));
+
+    // 1. Misaligned target (2) on IALIGN=4 (Rv64ima): swallowed error must still trap,
+    //    leave RAM untouched, and block the subsequent load from reaching the backend.
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    {
+        let mut m = ram.lock().unwrap();
+        m.write_word(0, enc_custom0(0, 0, 1, 0)).unwrap();
+        m.write_dword(0x1000, 0xAAAA_BBBB_CCCC_DDDD).unwrap();
+    }
+    let data_requests = Arc::new(AtomicUsize::new(0));
+    let port_i = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
+        NativeRamBackend::new(ram.clone(), 0, 0x4000),
+    )));
+    let port_d = Arc::new(Mutex::new(CountingDataPort {
+        inner: ValidatedPhysicalAccess::new(NativeRamBackend::new(ram.clone(), 0, 0x4000)),
+        requests: data_requests.clone(),
+    }));
+    let mut core = RiscvCore::new_with_physical_ports(ram.clone(), ram.clone(), port_i, port_d);
+    core.set_isa_profile(IsaProfile::Rv64ima);
+    core.set_extensions(vec![ext.clone()], CompositionRoute::UnboundedNative)
+        .unwrap();
+    core.reset(0, 0);
+    core.state_mut().regs[1] = 0x1000;
+
+    let out = core.step_outcome();
+    let StepOutcome::TrapEntered(trap) = out else {
+        panic!("expected InstructionAddressMisaligned trap, got {out:?}");
+    };
+    assert_eq!(
+        trap.cause,
+        Trap::Exception(ExceptionCause::InstructionAddressMisaligned)
+    );
+    assert_eq!(trap.mtval, 2);
+    assert_eq!(
+        data_requests.load(Ordering::SeqCst),
+        0,
+        "latched set_next_pc misalignment must block subsequent backend requests"
+    );
+    assert_eq!(
+        ram.lock().unwrap().read_dword(0x1000).unwrap(),
+        0xAAAA_BBBB_CCCC_DDDD,
+        "deferred store before misaligned set_next_pc must not commit"
+    );
+
+    // 2. Debug Mode program buffer: swallowed set_next_pc rejection must still return
+    //    DebugExecOutcome::Exception (cmderr=3), preserve guest trap CSRs, and issue zero backend requests.
+    let progbuf_instr = enc_custom0(1, 0, 1, 0);
+    core.reset(0, 0);
+    core.state_mut().regs[1] = 0x1000;
+    core.state_mut().csr.write(machine::MCAUSE, 0x77).unwrap();
+    core.state_mut().csr.write(machine::MEPC, 0x88).unwrap();
+    core.state_mut().csr.write(machine::MTVAL, 0x99).unwrap();
+    core.set_haltreq(true);
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::DebugHalted { .. }
+    ));
+    assert_eq!(
+        core.debug_execute(progbuf_instr),
+        DebugExecOutcome::Exception
+    );
+    assert_eq!(core.state().csr.read(machine::MCAUSE).unwrap(), 0x77);
+    assert_eq!(core.state().csr.read(machine::MEPC).unwrap(), 0x88);
+    assert_eq!(core.state().csr.read(machine::MTVAL).unwrap(), 0x99);
+    assert_eq!(
+        data_requests.load(Ordering::SeqCst),
+        0,
+        "latched Debug Mode set_next_pc rejection must block subsequent backend requests"
+    );
+    assert_eq!(
+        ram.lock().unwrap().read_dword(0x1000).unwrap(),
+        0xAAAA_BBBB_CCCC_DDDD,
+        "deferred store before Debug Mode set_next_pc rejection must not commit"
+    );
+}
+
+#[test]
+fn e3_short_store_payload_latches_simulator_failure_with_zero_backend_requests() {
+    use ruscv_sim::physical::{
+        AtomicAccess, AtomicAccessError, AtomicRequest, AtomicResponse, NativeRamBackend,
+        PhysicalAccess, PhysicalAccessError, PhysicalRequest, PhysicalResponse,
+        ValidatedPhysicalAccess,
+    };
+
+    struct CountingDataPort {
+        inner: ValidatedPhysicalAccess<NativeRamBackend>,
+        requests: Arc<AtomicUsize>,
+    }
+    impl PhysicalAccess for CountingDataPort {
+        fn access(
+            &mut self,
+            request: PhysicalRequest,
+        ) -> Result<PhysicalResponse, PhysicalAccessError> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            self.inner.access(request)
+        }
+    }
+    impl AtomicAccess for CountingDataPort {
+        fn access_atomic(
+            &mut self,
+            request: AtomicRequest<'_>,
+        ) -> Result<AtomicResponse, AtomicAccessError> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            self.inner.access_atomic(request)
+        }
+    }
+
+    #[derive(Debug)]
+    struct ShortStorePayloadExt(ExtensionDescriptor);
+    impl IsaExtension for ShortStorePayloadExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.0
+        }
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            let addr = host.read_gpr(1);
+            // 4 bytes for a Doubleword store: must latch SimulatorFailure without panicking,
+            // and ignoring the error must still block subsequent loads and prevent retirement.
+            let _ = host.store(addr, PhysicalWidth::Doubleword, &[1, 2, 3, 4]);
+            let _ = host.load(addr, PhysicalWidth::Doubleword);
+            Ok(ExtensionExecOutcome::default())
+        }
+    }
+
+    let ext = Arc::new(ShortStorePayloadExt(ExtensionDescriptor {
+        id: ExtensionId::new("short-store-payload", "1.0"),
+        class: ExtensionClass::Custom,
+        encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
+        csrs: vec![],
+        has_state: false,
+        tracks_xs: false,
+        program_buffer_eligible: false,
+        budget: TransactionBudget {
+            max_data_translations: 2,
+            max_data_transactions: 2,
+        },
+    }));
+
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    {
+        let mut m = ram.lock().unwrap();
+        m.write_word(0, enc_custom0(0, 0, 1, 0)).unwrap();
+        m.write_dword(0x1000, 0xAAAA_BBBB_CCCC_DDDD).unwrap();
+    }
+    let data_requests = Arc::new(AtomicUsize::new(0));
+    let port_i = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
+        NativeRamBackend::new(ram.clone(), 0, 0x4000),
+    )));
+    let port_d = Arc::new(Mutex::new(CountingDataPort {
+        inner: ValidatedPhysicalAccess::new(NativeRamBackend::new(ram.clone(), 0, 0x4000)),
+        requests: data_requests.clone(),
+    }));
+    let mut core = RiscvCore::new_with_physical_ports(ram.clone(), ram.clone(), port_i, port_d);
+    core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_extensions(vec![ext], CompositionRoute::Bounded)
+        .unwrap();
+    core.reset(0, 0);
+    core.state_mut().regs[1] = 0x1000;
+
+    let out = core.step_outcome();
+    assert!(
+        matches!(out, StepOutcome::SimulatorFailure(_)),
+        "short store payload must latch SimulatorFailure even when handler returns Ok, got {out:?}"
+    );
+    assert_eq!(
+        data_requests.load(Ordering::SeqCst),
+        0,
+        "malformed short store payload must fail before issuing any backend request"
+    );
+    assert_eq!(
+        ram.lock().unwrap().read_dword(0x1000).unwrap(),
+        0xAAAA_BBBB_CCCC_DDDD,
+        "backing RAM must remain untouched"
+    );
+}
