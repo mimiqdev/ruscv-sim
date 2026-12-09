@@ -273,7 +273,10 @@ impl OwnedMachine {
             // Borrowed compatibility edits may retain the current reservation,
             // but cannot introduce an opaque LR snapshot from another domain.
             if self.state().reservation != self.edit_reservation {
-                self.domain_mut().core.state_mut().reservation = None;
+                if let Some(prev) = self.edit_reservation.take() {
+                    self.domain_mut().core.release_ram_reservation(&prev);
+                }
+                self.domain_mut().core.clear_reservation();
             }
             self.edited = false;
             self.edit_reservation = None;
@@ -427,6 +430,13 @@ impl OwnedMachine {
     #[cfg(test)]
     pub(crate) fn test_software_tlb_stats(&self) -> Option<crate::core::SoftwareTlbStats> {
         self.domain().core.software_tlb_stats()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_native_ram(
+        &self,
+    ) -> Option<Arc<std::sync::Mutex<crate::memory::SimpleMemory>>> {
+        self.domain().platform.native_ram()
     }
     #[cfg(test)]
     pub(crate) fn test_before_turn(&mut self, hook: Arc<dyn Fn() + Send + Sync>) {

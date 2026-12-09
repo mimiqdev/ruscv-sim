@@ -2258,3 +2258,154 @@ fn rva23_component_executor_gates_on_isa_profile() {
         );
     }
 }
+
+#[test]
+fn rva23_fast_vs_single_step_unaligned_ram_base_traps_identically() {
+    // Regression: on an unaligned RAM base (e.g. `0x8000_0004` or `0x8000_0002`),
+    // RVA23 fast execution must preserve single-step's storage-alignment
+    // access-fault semantics for naturally aligned integer/FP loads & stores
+    // (`LD`/`SD`/`FLD`/`FSD` at `0x8000_0008`, storage offset `4`) AND for
+    // guest-misaligned accesses whose single-step physical sub-chunks exceed
+    // `ram_base` alignment (`LD`/`SD` at `0x8000_0004` with `ram_base = 0x8000_0002`).
+    let run_pair = |ram_base: u64, code: &[u32], tohost: Option<u64>, max_cycles: u64| {
+        let elf_bytes = elf::elf_with_placement(code, 0, ram_base, tohost, 0x4000);
+        let img = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
+
+        let mut fast_cfg = MachineConfig::new(PlatformKind::Flat);
+        fast_cfg.isa = IsaProfile::Rva23Scalar;
+        fast_cfg.tohost_override = tohost;
+        let fast = load_and_run_image_with_config_and_rx(
+            Arc::clone(&img),
+            fast_cfg,
+            Some(max_cycles),
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let mut step_cfg = MachineConfig::new(PlatformKind::Flat);
+        step_cfg.isa = IsaProfile::Rva23Scalar;
+        step_cfg.tohost_override = tohost;
+        let step = load_and_run_image_with_config_and_rx(
+            img,
+            step_cfg,
+            Some(max_cycles),
+            None,
+            None,
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        (fast, step)
+    };
+
+    // 1. Exact 3-turn trap check with `ram_base = 0x8000_0004` and default `mtvec = 0`:
+    //    `addi x1, x0, 1; slli x1, x1, 31; ld/sd x2, 8(x1)` targets `0x0000_0000_8000_0008`
+    //    (naturally aligned in guest VA, storage offset `4`) and must trap to PC 0 on both
+    //    fast and single-step.
+    let base_4 = 0x8000_0004u64;
+    for (name, mem_op) in [("ld", ld(2, 1, 8)), ("sd", sd(2, 1, 8))] {
+        let code = [addi(1, 0, 1), slli(1, 1, 31), mem_op, addi(3, 0, 1)];
+        let (fast, step) = run_pair(base_4, &code, None, 3);
+        assert_eq!(step.final_pc, 0, "{name} single-step must trap to mtvec=0");
+        assert_eq!(
+            fast.final_pc, step.final_pc,
+            "{name} fast path must match single-step trap PC on unaligned ram_base"
+        );
+        assert_eq!(fast.cycles, step.cycles, "{name} cycle count mismatch");
+    }
+
+    // 2. Full trap-handler verification (`mcause`, `mtval`, `mepc`) for `LD`, `SD`,
+    //    `FLD`, and `FSD` on `ram_base = 0x8000_0004` (including FP-capable fast loop).
+    //    The handler spins at `pass_pc` iff `mcause`, `mtval`, and `mepc` all match,
+    //    and spins at `fail_pc` otherwise (or if the faulting op ever retired).
+    let handler_off = 0x100usize;
+    let handler_pc = base_4 + handler_off as u64;
+    // `fadd.d f0, f0, f0` warms `FastBlockCache::fp_hint` so the batch enters the FP loop.
+    let fadd_d = enc_r(0x01, 0, 0, 0, 0, 0x53);
+
+    for (name, mem_op, expected_cause, warm_fp) in [
+        ("ld", ld(2, 1, 8), 5i32, false),
+        ("sd", sd(2, 1, 8), 7i32, false),
+        ("fld", fld(2, 1, 8), 5i32, true),
+        ("fsd", fsd(2, 1, 8), 7i32, true),
+    ] {
+        let mut code = Vec::new();
+        // x1 = 0x0000_0000_8000_0000 (cannot use `lui` in RV64 because bit 31 sign-extends).
+        code.push(addi(1, 0, 1));
+        code.push(slli(1, 1, 31));
+        // Set mtvec = handler_pc = x1 + (handler_pc - 0x8000_0000).
+        code.push(addi(5, 1, (handler_pc - 0x8000_0000) as i32));
+        code.push(csrrw(0, CSR_MTVEC, 5));
+        if warm_fp {
+            // Enable mstatus.FS = Initial (bit 13 = 0x2000).
+            code.push(lui(6, 2)); // 0x2000
+            code.push(csrrs(0, CSR_MSTATUS, 6));
+            code.push(fadd_d);
+        }
+        let fault_pc = base_4 + (code.len() * 4) as u64;
+        code.push(mem_op);
+        // Must never retire past `mem_op`: spin at a distinct fall-through PC.
+        code.push(jal(0, 0));
+
+        assert!(code.len() * 4 <= handler_off);
+        while code.len() * 4 < handler_off {
+            code.push(0x0000_0013);
+        }
+        // Trap handler: verify mcause == expected_cause, mtval == 0x8000_0008, mepc == fault_pc.
+        code.push(csrrs(10, CSR_MCAUSE, 0)); // +0
+        code.push(addi(11, 0, expected_cause)); // +4
+        code.push(bne(10, 11, 32)); // +8 -> +40 (fail_pc)
+        code.push(csrrs(12, CSR_MTVAL, 0)); // +12
+        code.push(addi(13, 1, 8)); // +16
+        code.push(bne(12, 13, 20)); // +20 -> +40 (fail_pc)
+        code.push(csrrs(14, CSR_MEPC, 0)); // +24
+        code.push(addi(15, 1, (fault_pc - 0x8000_0000) as i32)); // +28
+        code.push(bne(14, 15, 8)); // +32 -> +40 (fail_pc)
+        let pass_pc = base_4 + (code.len() * 4) as u64;
+        code.push(jal(0, 0)); // +36 (pass_pc)
+        code.push(jal(0, 0)); // +40 (fail_pc)
+
+        let (fast, step) = run_pair(base_4, &code, None, 40);
+        assert_eq!(
+            step.final_pc, pass_pc,
+            "{name} single-step handler did not reach pass_pc ({pass_pc:#x}): {step:?}"
+        );
+        assert_eq!(
+            fast.final_pc, pass_pc,
+            "{name} fast path did not match single-step trap ({pass_pc:#x}): {fast:?}"
+        );
+        assert_eq!(
+            fast.cycles, step.cycles,
+            "{name} fast vs single-step cycle drift"
+        );
+    }
+
+    // 3. `ram_base = 0x8000_0002`: naturally aligned `LW`/`SW` at `0x8000_0004`
+    //    (storage offset `2`) must trap to `mtvec=0` on both fast and single-step,
+    //    while guest-misaligned `LD`/`SD` at `0x8000_0004` retires identically on
+    //    both paths (bailing cleanly to `execute_misaligned_scalar`).
+    let base_2 = 0x8000_0002u64;
+    for (name, mem_op, expected_pc) in [
+        ("misaligned_ld_base2", ld(2, 1, 4), base_2 + 12),
+        ("misaligned_sd_base2", sd(2, 1, 4), base_2 + 12),
+        ("aligned_lw_base2", lw(2, 1, 4), 0),
+        ("aligned_sw_base2", sw(2, 1, 4), 0),
+    ] {
+        let code = [addi(1, 0, 1), slli(1, 1, 31), mem_op, addi(3, 0, 1)];
+        let (fast, step) = run_pair(base_2, &code, None, 3);
+        assert_eq!(
+            step.final_pc, expected_pc,
+            "{name} single-step ended at unexpected PC"
+        );
+        assert_eq!(
+            fast.final_pc, step.final_pc,
+            "{name} fast path must match single-step PC on ram_base=0x8000_0002"
+        );
+        assert_eq!(fast.cycles, step.cycles, "{name} cycle count mismatch");
+    }
+}

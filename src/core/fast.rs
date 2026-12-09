@@ -229,7 +229,8 @@ pub(crate) struct FastBlockCache {
     /// cached block.
     cached_pages: Vec<u64>,
     /// Current live invalidation epoch (`>= 1`). Bumping `epoch` invalidates
-    /// all 4096 slots in O(1) without striding across the 852 KiB block array.
+    /// all 4096 block slots in O(1) without striding across the 852 KiB block
+    /// array (`cached_pages` is cleared separately).
     epoch: u32,
     ram_base: u64,
     ram_size: usize,
@@ -1016,6 +1017,37 @@ fn slow_translate_fetch(
     Some(hit.paddr)
 }
 
+/// Returns whether a RAM load/store of `width = align_mask + 1` bytes at
+/// `(vaddr, off)` matches the single-step engine's non-faulting RAM access
+/// rules and stays inside one 4 KiB virtual and RAM-storage page.
+///
+/// Naturally aligned guest accesses (`(vaddr & align_mask) == 0`) bypass
+/// `execute_misaligned_scalar` in single-step and require backing-storage
+/// alignment (`(off & align_mask) == 0`) even under `Rva23Scalar`, and
+/// `execute_misaligned_scalar` issues power-of-two aligned physical chunks
+/// up to `width / 2` that also rely on `ram_base` alignment. Bailing whenever
+/// `(ram_base & align_mask) != 0` preserves exact single-step fault parity.
+#[inline(always)]
+fn fast_ram_access_allowed(
+    vaddr: u64,
+    off: u64,
+    align_mask: u64,
+    ram_max: u64,
+    allow_misaligned: bool,
+    ram_base: u64,
+) -> bool {
+    if off > ram_max || (ram_base & align_mask) != 0 {
+        return false;
+    }
+    if (vaddr & align_mask) == 0 {
+        (off & align_mask) == 0
+    } else {
+        allow_misaligned
+            && ((vaddr & 0xFFFu64) + (align_mask + 1)) <= 4096
+            && ((off & 0xFFFu64) + (align_mask + 1)) <= 4096
+    }
+}
+
 /// Cold Sv39 load TLB miss path for `run_fast_batch_impl`: resolves `vaddr`,
 /// validates RAM bounds, and rotates the 2-entry superpage-aware `load_mini`
 /// cache clipped to 4 KiB-aligned native RAM bounds.
@@ -1042,10 +1074,7 @@ fn slow_translate_load(
     let pa_page = hit.paddr & !0xFFFu64;
     let paddr = pa_page | (vaddr & 0xFFFu64);
     let off = paddr.checked_sub(ram_base)?;
-    if (!allow_misaligned && (off & align_mask) != 0)
-        || (allow_misaligned && ((off & 0xFFFu64) + (align_mask + 1)) > 4096)
-        || off > ram_max
-    {
+    if !fast_ram_access_allowed(vaddr, off, align_mask, ram_max, allow_misaligned, ram_base) {
         return None;
     }
     if ram_page_aligned && effective_ram_len >= 4096 {
@@ -1096,10 +1125,7 @@ fn slow_translate_store(
     let pa_page = hit.paddr & !0xFFFu64;
     let paddr = pa_page | (vaddr & 0xFFFu64);
     let off = paddr.checked_sub(ram_base)?;
-    if (!allow_misaligned && (off & align_mask) != 0)
-        || (allow_misaligned && ((off & 0xFFFu64) + (align_mask + 1)) > 4096)
-        || off > ram_max
-    {
+    if !fast_ram_access_allowed(vaddr, off, align_mask, ram_max, allow_misaligned, ram_base) {
         return None;
     }
     let is_pt = tlb_ref.is_page_table_page(pa_page >> 12);
@@ -1487,10 +1513,14 @@ impl RiscvCore {
                         let Some(off) = vaddr.checked_sub(ram_base) else {
                             bail_before_op!($idx, $op);
                         };
-                        if (!allow_misaligned && ((vaddr | off) & $align_mask) != 0)
-                            || (allow_misaligned && ((off & 0xFFFu64) + ($align_mask + 1)) > 4096)
-                            || off > $ram_max
-                        {
+                        if !fast_ram_access_allowed(
+                            vaddr,
+                            off,
+                            $align_mask,
+                            $ram_max,
+                            allow_misaligned,
+                            ram_base,
+                        ) {
                             bail_before_op!($idx, $op);
                         }
                         off
@@ -1586,10 +1616,14 @@ impl RiscvCore {
                         let Some(off) = vaddr.checked_sub(ram_base) else {
                             bail_before_op!($idx, $op);
                         };
-                        if (!allow_misaligned && ((vaddr | off) & $align_mask) != 0)
-                            || (allow_misaligned && ((off & 0xFFFu64) + ($align_mask + 1)) > 4096)
-                            || off > $ram_max
-                        {
+                        if !fast_ram_access_allowed(
+                            vaddr,
+                            off,
+                            $align_mask,
+                            $ram_max,
+                            allow_misaligned,
+                            ram_base,
+                        ) {
                             bail_before_op!($idx, $op);
                         }
                         (off, false)
@@ -2268,5 +2302,62 @@ mod tests {
             });
         assert_eq!(out_gc.executed, 2);
         assert_eq!(gc_core.state().pc, BASE + 8);
+    }
+
+    #[test]
+    fn fast_ram_access_allowed_enforces_storage_alignment_for_rva23() {
+        // Naturally aligned LD/SD on unaligned ram_base=0x8000_0004 must bail even with RVA23.
+        assert!(!fast_ram_access_allowed(
+            0x8000_0008,
+            4,
+            7,
+            0x1000,
+            true,
+            0x8000_0004
+        ));
+        // Naturally aligned LW/SW on ram_base=0x8000_0004 is storage-aligned and allowed.
+        assert!(fast_ram_access_allowed(
+            0x8000_0008,
+            4,
+            3,
+            0x1000,
+            true,
+            0x8000_0004
+        ));
+        // Guest-misaligned LD/SD on ram_base=0x8000_0002 must bail (single-step 4B sub-chunk faults).
+        assert!(!fast_ram_access_allowed(
+            0x8000_0004,
+            2,
+            7,
+            0x1000,
+            true,
+            0x8000_0002
+        ));
+        // Aligned ram_base=0x8000_0008: intra-page misaligned allowed, storage-page-straddling bails.
+        assert!(fast_ram_access_allowed(
+            0x8000_000b,
+            3,
+            7,
+            0x2000,
+            true,
+            0x8000_0008
+        ));
+        assert!(!fast_ram_access_allowed(
+            0x8000_1004,
+            0x0ffc,
+            7,
+            0x2000,
+            true,
+            0x8000_0008
+        ));
+        // Legacy profile always rejects misaligned guest addresses.
+        assert!(!fast_ram_access_allowed(
+            0x8000_0003,
+            3,
+            7,
+            0x2000,
+            false,
+            0x8000_0000
+        ));
     }
 }

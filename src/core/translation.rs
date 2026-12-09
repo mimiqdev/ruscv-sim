@@ -1370,6 +1370,7 @@ impl RiscvCore {
         };
         let current = u64::from_le_bytes(bytes);
         if current != checked {
+            self.release_ram_reservation_span(reserved, &snapshot);
             return AdUpdate::Retry { pte: Some(current) };
         }
         let payload = updated.to_le_bytes();
@@ -1392,18 +1393,27 @@ impl RiscvCore {
         };
         let stored = match port.access_atomic(sc) {
             Ok(response) => response,
-            Err(error) => return AdUpdate::Fault(classify_ad_update(error)),
+            Err(error) => {
+                self.release_ram_reservation_span(reserved, &snapshot);
+                return AdUpdate::Fault(classify_ad_update(error));
+            }
         };
         match stored.conditional_status() {
             Some(ConditionalStatus::Success) => {
                 self.record_ad_effect(pte_addr, current, updated);
                 AdUpdate::Committed
             }
-            Some(ConditionalStatus::Failure) => AdUpdate::Retry { pte: None },
-            None => AdUpdate::Fault(Walk::Failure(
-                SimulatorFailureKind::Invariant,
-                "Sv39 A/D store-conditional returned no conditional status".into(),
-            )),
+            Some(ConditionalStatus::Failure) => {
+                self.release_ram_reservation_span(reserved, &snapshot);
+                AdUpdate::Retry { pte: None }
+            }
+            None => {
+                self.release_ram_reservation_span(reserved, &snapshot);
+                AdUpdate::Fault(Walk::Failure(
+                    SimulatorFailureKind::Invariant,
+                    "Sv39 A/D store-conditional returned no conditional status".into(),
+                ))
+            }
         }
     }
 

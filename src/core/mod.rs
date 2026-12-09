@@ -453,6 +453,10 @@ pub struct RiscvCore {
     /// route (dev-plan D2). Absent on TLM and custom physical-port routes so
     /// those never bypass walks.
     native_ram_tlb: Option<translation::NativeRamTlbBinding>,
+    /// Direct handle to native guest RAM so superseded or discarded Hart
+    /// reservations release their committed-write watches immediately instead
+    /// of lingering in `SimpleMemory`'s watch table.
+    native_ram_handle: Option<Arc<Mutex<crate::memory::SimpleMemory>>>,
     /// Hart-owned software TLB for unobserved native RAM execution (dev-plan D2).
     software_tlb: Option<Box<translation::SoftwareTlb>>,
 }
@@ -503,6 +507,7 @@ impl RiscvCore {
             current_instruction_length: 4,
             fast_cache: None,
             native_ram_tlb: None,
+            native_ram_handle: None,
             software_tlb: None,
         };
         core.set_isa_profile(crate::machine::IsaProfile::Rv64ima);
@@ -533,6 +538,53 @@ impl RiscvCore {
             satp,
             mstatus_ctrl,
         )));
+    }
+
+    /// Attaches the native `SimpleMemory` backing handle so superseded or
+    /// cleared reservations release their watched spans in O(1).
+    pub(crate) fn attach_native_ram_handle(
+        &mut self,
+        ram: Arc<Mutex<crate::memory::SimpleMemory>>,
+    ) {
+        self.native_ram_handle = Some(ram);
+    }
+
+    pub(crate) fn release_ram_reservation_span(
+        &self,
+        span: crate::physical::PhysicalSpan,
+        snapshot: &crate::physical::CommittedWriteSnapshot,
+    ) {
+        let Some(ram) = self.native_ram_handle.as_ref() else {
+            return;
+        };
+        let ram_base = self
+            .native_ram_tlb
+            .as_ref()
+            .map(|b| b.ram_base)
+            .unwrap_or(self.base_addr);
+        let guest_pa = span.paddr.wrapping_add(self.base_addr);
+        let Some(offset) = guest_pa.checked_sub(ram_base) else {
+            return;
+        };
+        if let Ok(guard) = ram.lock() {
+            guard.release_reservation_snapshot(offset, span.width.bytes(), snapshot.as_bytes());
+        }
+    }
+
+    pub(crate) fn release_ram_reservation(
+        &self,
+        reservation: &crate::isa::rv64a::lr_sc::ReservationSet,
+    ) {
+        if let Some(snapshot) = reservation.snapshot.as_ref() {
+            self.release_ram_reservation_span(reservation.reserved, snapshot);
+        }
+    }
+
+    /// Clears the Hart's reservation and releases its backing native-RAM watch.
+    pub(crate) fn clear_reservation(&mut self) {
+        if let Some(discarded) = self.state.reservation.take() {
+            self.release_ram_reservation(&discarded);
+        }
     }
 
     #[cfg(test)]
@@ -612,6 +664,7 @@ impl RiscvCore {
         self.instruction_access = Some(instruction_access);
         self.data_access = Some(data_access);
         self.native_ram_tlb = None;
+        self.native_ram_handle = None;
         self.software_tlb = None;
     }
 
@@ -1175,7 +1228,7 @@ impl RiscvCore {
         self.debug.cause = Some(cause);
         self.debug.prv = self.state.privilege;
         self.debug.dpc = debug_mode::legal_dpc(dpc, self.isa.allows_compressed());
-        self.state.reservation = None;
+        self.clear_reservation();
         self.wfi_wait = false;
         StepOutcome::DebugHalted {
             cause,
@@ -1855,6 +1908,13 @@ impl RiscvCore {
         let privilege = self.state.privilege;
         let next_privilege = staged.privilege;
         let next_pc = staged.pc;
+        if self.state.reservation.is_some()
+            && (Self::is_load_reserved(&decoded) || staged.reservation.is_none())
+        {
+            if let Some(discarded) = self.state.reservation.take() {
+                self.release_ram_reservation(&discarded);
+            }
+        }
         self.state = staged;
 
         if Self::is_sfence_vma(instruction) {
@@ -2402,6 +2462,7 @@ impl RiscvCore {
     /// entry_point: virtual address of entry point
     /// base_addr: base address of loaded ELF (used for VA -> PA translation)
     pub fn reset(&mut self, entry_point: u64, base_addr: u64) {
+        self.clear_reservation();
         self.state = CoreState::default();
         self.state.pc = entry_point;
         // The selected ISA profile is fixed for the Hart's lifetime, so a
