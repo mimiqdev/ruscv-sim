@@ -109,11 +109,18 @@ const fn watch_bloom_index(line: u64) -> usize {
 /// The structure lives under the same `RwLock` as the bytes themselves, so a
 /// commit and its bookkeeping update are one lock-held sequence with no
 /// observable gap.
+#[derive(Debug, Clone, Copy)]
+struct WatchEntry {
+    token: u64,
+    epoch: u64,
+    refs: u64,
+    overflowed: bool,
+}
+
 #[derive(Debug, Default)]
 struct CommittedWriteBookkeeping {
-    /// Active (not-yet-overwritten) watched spans
-    /// `(start, end) -> (token, wrap_epoch, refcount)`.
-    active: BTreeMap<(u64, u64), (u64, u64, u32)>,
+    /// Active (not-yet-overwritten) watched spans `(start, end) -> WatchEntry`.
+    active: BTreeMap<(u64, u64), WatchEntry>,
     /// 4,096-bucket counting bloom filter over 64-byte line indices `(addr >> 6)`
     /// covered by `active`. Lazily allocated on first `snapshot`.
     watch_bloom: Option<Box<[u8; WATCH_BLOOM_SLOTS]>>,
@@ -240,15 +247,30 @@ impl CommittedWriteBookkeeping {
         }
     }
 
+    #[inline(always)]
+    const fn snapshot_byte_len(len: usize) -> usize {
+        if len == 0 {
+            0
+        } else if len == 1 {
+            16
+        } else {
+            len * 8
+        }
+    }
+
     /// Registers a watched span `[offset, offset + len)` and returns an opaque
-    /// `len * 8`-byte snapshot encoding `(token, instance_id)`.
+    /// `max(len, 2) * 8`-byte snapshot encoding the full 128-bit `(token, wrap_epoch)`.
     fn snapshot(&mut self, offset: u64, len: usize) -> Vec<u8> {
         let end = offset.checked_add(len as u64).unwrap_or(offset);
-        let (token, inst) = if len == 0 || end == offset {
+        let (token, epoch) = if len == 0 || end == offset {
             (INVALID_RESERVATION_TOKEN, 0)
         } else if let Some(existing) = self.active.get_mut(&(offset, end)) {
-            existing.2 = existing.2.saturating_add(1);
-            (existing.0, existing.1)
+            if let Some(next) = existing.refs.checked_add(1) {
+                existing.refs = next;
+            } else {
+                existing.overflowed = true;
+            }
+            (existing.token, existing.epoch)
         } else {
             match self.next_token.checked_add(1) {
                 Some(next) => self.next_token = next,
@@ -270,46 +292,56 @@ impl CommittedWriteBookkeeping {
                 bloom[idx] = bloom[idx].saturating_add(1);
             }
             self.max_watch_len = self.max_watch_len.max(end - offset);
-            self.active.insert((offset, end), (pair.0, pair.1, 1));
+            self.active.insert(
+                (offset, end),
+                WatchEntry {
+                    token: pair.0,
+                    epoch: pair.1,
+                    refs: 1,
+                    overflowed: false,
+                },
+            );
             pair
         };
-        let mut bytes = Vec::with_capacity(len * 8);
-        if len == 1 {
-            bytes.extend_from_slice(&(token ^ inst.rotate_left(32)).to_le_bytes());
-        } else if len >= 2 {
-            let mixed = token ^ inst;
+        let byte_len = Self::snapshot_byte_len(len);
+        let mut bytes = Vec::with_capacity(byte_len);
+        if byte_len >= 16 {
+            let mixed = token ^ epoch;
             bytes.extend_from_slice(&token.to_le_bytes());
-            bytes.extend_from_slice(&inst.to_le_bytes());
+            bytes.extend_from_slice(&epoch.to_le_bytes());
             let mixed_bytes = mixed.to_le_bytes();
-            for _ in 2..len {
+            let lanes = byte_len / 8;
+            for _ in 2..lanes {
                 bytes.extend_from_slice(&mixed_bytes);
             }
         }
         bytes
     }
 
-    fn snapshot_matches(len: usize, snapshot: &[u8], live_token: u64, live_inst: u64) -> bool {
-        if live_token == INVALID_RESERVATION_TOKEN {
+    fn snapshot_matches(len: usize, snapshot: &[u8], live_token: u64, live_epoch: u64) -> bool {
+        let expected_len = Self::snapshot_byte_len(len);
+        if live_token == INVALID_RESERVATION_TOKEN
+            || expected_len < 16
+            || snapshot.len() != expected_len
+        {
             return false;
         }
         let lane0 = u64::from_le_bytes(
             snapshot[0..8]
                 .try_into()
-                .expect("snapshot is a multiple of eight bytes"),
+                .expect("snapshot is at least sixteen bytes"),
         );
-        if len == 1 {
-            return lane0 == (live_token ^ live_inst.rotate_left(32));
-        }
         let lane1 = u64::from_le_bytes(
             snapshot[8..16]
                 .try_into()
-                .expect("snapshot is a multiple of eight bytes"),
+                .expect("snapshot is at least sixteen bytes"),
         );
-        if lane0 != live_token || lane1 != live_inst {
+        if lane0 != live_token || lane1 != live_epoch {
             return false;
         }
-        let expected_mixed = live_token ^ live_inst;
-        for i in 2..len {
+        let expected_mixed = live_token ^ live_epoch;
+        let lanes = expected_len / 8;
+        for i in 2..lanes {
             let lane = u64::from_le_bytes(
                 snapshot[i * 8..i * 8 + 8]
                     .try_into()
@@ -325,22 +357,22 @@ impl CommittedWriteBookkeeping {
     /// Releases one caller's hold on a previously issued reservation snapshot
     /// (for example when the Hart replaces an `LR` with a new `LR` or discards
     /// its reservation on a failed `SC`/reset). Only decrements/removes the
-    /// exact matching `(token, instance_id)` watch so other callers' watches
+    /// exact matching `(token, wrap_epoch)` watch so other callers' watches
     /// remain intact.
     fn release_snapshot(&mut self, offset: u64, len: usize, snapshot: &[u8]) {
-        if len == 0 || snapshot.len() != len * 8 {
+        if len == 0 || snapshot.len() != Self::snapshot_byte_len(len) {
             return;
         }
         let Some(end) = offset.checked_add(len as u64) else {
             return;
         };
         let should_remove = match self.active.get_mut(&(offset, end)) {
-            Some(entry) if Self::snapshot_matches(len, snapshot, entry.0, entry.1) => {
-                if entry.2 == u32::MAX {
+            Some(entry) if Self::snapshot_matches(len, snapshot, entry.token, entry.epoch) => {
+                if entry.overflowed {
                     false
                 } else {
-                    entry.2 -= 1;
-                    entry.2 == 0
+                    entry.refs -= 1;
+                    entry.refs == 0
                 }
             }
             _ => false,
@@ -384,7 +416,7 @@ impl CommittedWriteBookkeeping {
         len: usize,
         snapshot: &[u8],
     ) -> Result<bool, MemoryError> {
-        if snapshot.is_empty() || snapshot.len() != len * 8 {
+        if len == 0 || snapshot.len() != Self::snapshot_byte_len(len) {
             return Err(MemoryError::Protocol(
                 "committed-write snapshot does not match the reserved span".into(),
             ));
@@ -392,11 +424,14 @@ impl CommittedWriteBookkeeping {
         let Some(end) = offset.checked_add(len as u64) else {
             return Ok(true);
         };
-        let Some(&(live_token, live_inst, _)) = self.active.get(&(offset, end)) else {
+        let Some(&entry) = self.active.get(&(offset, end)) else {
             return Ok(true);
         };
         Ok(!Self::snapshot_matches(
-            len, snapshot, live_token, live_inst,
+            len,
+            snapshot,
+            entry.token,
+            entry.epoch,
         ))
     }
 }
@@ -1062,19 +1097,63 @@ mod tests {
         assert!(!bk.span_overwritten(0x2100, 1, &local_1).unwrap());
         assert!(bk.span_overwritten(0x2100, 1, &stale_1).unwrap());
 
-        // Forcing token counter wrap through u64::MAX advances wrap_epoch so
-        // an overwritten pre-wrap snapshot never matches a post-wrap watch.
-        bk.next_token = u64::MAX;
-        let pre_wrap = bk.snapshot(0x3000, 8);
-        bk.commit(0x3000, 8);
-        assert!(bk.span_overwritten(0x3000, 8, &pre_wrap).unwrap());
-        let post_wrap = bk.snapshot(0x3000, 8);
-        assert!(!bk.span_overwritten(0x3000, 8, &post_wrap).unwrap());
-        assert!(bk.span_overwritten(0x3000, 8, &pre_wrap).unwrap());
+        // True rollover check for both width=8 and width=1: capture token 1 in
+        // epoch 0 BEFORE rollover (plus token 0x1_0000_0001 in epoch 0 for
+        // width=1), invalidate them, force u64::MAX rollover to (token=1, epoch=1),
+        // and verify stale pre-rollover snapshots neither validate nor release
+        // the live post-rollover watch.
+        let mut roll8 = CommittedWriteBookkeeping::default();
+        let pre_wrap_8 = roll8.snapshot(0x3000, 8); // (token=1, epoch=0)
+        roll8.commit(0x3000, 8);
+        assert!(roll8.span_overwritten(0x3000, 8, &pre_wrap_8).unwrap());
+        roll8.next_token = u64::MAX;
+        let post_wrap_8 = roll8.snapshot(0x3000, 8); // (token=1, epoch=1)
+        assert!(!roll8.span_overwritten(0x3000, 8, &post_wrap_8).unwrap());
+        assert!(roll8.span_overwritten(0x3000, 8, &pre_wrap_8).unwrap());
+        roll8.release_snapshot(0x3000, 8, &pre_wrap_8); // wrong epoch: no-op
+        assert!(!roll8.span_overwritten(0x3000, 8, &post_wrap_8).unwrap());
+
+        let mut roll1 = CommittedWriteBookkeeping::default();
+        let pre_wrap_1_tok1 = roll1.snapshot(0x3100, 1); // (token=1, epoch=0)
+        roll1.commit(0x3100, 1);
+        roll1.next_token = 0x1_0000_0000;
+        let pre_wrap_1_hi = roll1.snapshot(0x3100, 1); // (token=0x1_0000_0001, epoch=0)
+        roll1.commit(0x3100, 1);
+        roll1.next_token = u64::MAX;
+        let post_wrap_1 = roll1.snapshot(0x3100, 1); // (token=1, epoch=1)
+        assert!(!roll1.span_overwritten(0x3100, 1, &post_wrap_1).unwrap());
+        assert!(roll1.span_overwritten(0x3100, 1, &pre_wrap_1_tok1).unwrap());
+        assert!(roll1.span_overwritten(0x3100, 1, &pre_wrap_1_hi).unwrap());
+        roll1.release_snapshot(0x3100, 1, &pre_wrap_1_tok1);
+        roll1.release_snapshot(0x3100, 1, &pre_wrap_1_hi);
+        assert!(!roll1.span_overwritten(0x3100, 1, &post_wrap_1).unwrap());
+
+        // Reaching exact `u64::MAX` holds without overflow still decrements on
+        // release; only an actual overflow past `u64::MAX` latches fail-safe.
+        let mut rc_bk = CommittedWriteBookkeeping::default();
+        let rc_snap = rc_bk.snapshot(0x4000, 8);
+        rc_bk.active.get_mut(&(0x4000, 0x4008)).unwrap().refs = u64::MAX - 1;
+        let _ = rc_bk.snapshot(0x4000, 8); // exact u64::MAX, not overflowed
+        assert_eq!(rc_bk.active.get(&(0x4000, 0x4008)).unwrap().refs, u64::MAX);
+        assert!(!rc_bk.active.get(&(0x4000, 0x4008)).unwrap().overflowed);
+        rc_bk.release_snapshot(0x4000, 8, &rc_snap);
+        assert_eq!(
+            rc_bk.active.get(&(0x4000, 0x4008)).unwrap().refs,
+            u64::MAX - 1
+        );
+        // Overflow past u64::MAX stays sticky until an overlapping commit.
+        let _ = rc_bk.snapshot(0x4000, 8);
+        let _ = rc_bk.snapshot(0x4000, 8);
+        assert!(rc_bk.active.get(&(0x4000, 0x4008)).unwrap().overflowed);
+        rc_bk.release_snapshot(0x4000, 8, &rc_snap);
+        assert!(!rc_bk.span_overwritten(0x4000, 8, &rc_snap).unwrap());
+        rc_bk.commit(0x4000, 8);
+        assert!(!rc_bk.has_active_watches());
 
         // Releasing a snapshot removes only its own refcount and leaves
         // mismatched/other-caller watches intact; once all holders release,
         // `has_active_watches()` drops back to false.
+        let post_wrap = bk.snapshot(0x3000, 8);
         let dup_a = bk.snapshot(0x3000, 8);
         assert_eq!(dup_a, post_wrap);
         bk.release_snapshot(0x3000, 8, &stale_8); // wrong token: no-op
