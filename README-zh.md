@@ -103,6 +103,7 @@ machine.teardown()?;
 ## 测试与合规验证
 
 - **本地与 CI 门禁**：[`scripts/check.sh`](scripts/check.sh) 执行 `cargo fmt --check`、`cargo clippy -- -D warnings`、全部单元/集成/策略/文档测试与 `cargo doc`。
+- **真实 OpenSBI + Linux 端到端启动**：[`scripts/verify_linux_boot.sh`](scripts/verify_linux_boot.sh) 基于 [`docs/platforms/`](docs/platforms/) 设备树与 SHA-256 固定的上游 OpenSBI v1.9 + Linux 6.12 LTS（`riscv64`）+ BusyBox，验证 RV64GC、`--isa rva23-scalar`、`--transport tlm --dmi`、交互式串口 stdin 与 ext4 VirtIO-blk 冷重启持久化，详见 [`docs/verification/linux-boot.md`](docs/verification/linux-boot.md)。
 - **裸机 ELF 套件**：[`scripts/run_elf_tests.sh`](scripts/run_elf_tests.sh) 现场编译并运行 107 个 RISC-V 裸机 ELF 用例（覆盖 RV64I/M/A/F/D/C、陷阱、特权与 Sv39），每例验证 5 遍（`native`、`tlm`、`tlm --dmi`、`tlm --quantum 1`、`tlm --quantum 1024`）并逐字节校验 commit log 一致性，详见 [`tests/bare-metal-riscv-test/README.md`](tests/bare-metal-riscv-test/README.md)。
 - **ACT4 4.0.0（固定基线 `a7c9930`）**：手动触发的 [`.github/workflows/a5-feasibility.yml`](.github/workflows/a5-feasibility.yml) 与 [`scripts/a5/`](scripts/a5/) 在 fail-closed 记账下覆盖 7 个冻结选择集（`proposal`、`m`、`a`、`zca`、`fd`、`zcd`、`priv`）。
 - **变异控制回归**：[`scripts/debug/stage6-mutations/`](scripts/debug/stage6-mutations/) 下共 183 个回归补丁在 CI 分片作业中运行。

@@ -548,7 +548,7 @@ impl SystemBus {
     /// The device adapter has already rejected an event on a read, a second
     /// event, another window's event and, on the HTIF window, a value other than
     /// the request's eight data bytes (htif D10), so a failure never reaches
-    /// this site and an accepted access publishes exactly one.
+    /// this site and an accepted access publishes at most one.
     ///
     /// delay D4/D5: the charge is taken first, through the guest-RAM slot's one
     /// ledger, so a charge that fails returns the host failure and publishes

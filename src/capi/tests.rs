@@ -5713,3 +5713,167 @@ fn host_interrupts_uart_rx_and_fromhost_capi_end_to_end_and_refusals() {
     let _ = std::fs::remove_file(elf_with_fh);
     let _ = std::fs::remove_file(elf_no_fh);
 }
+
+/// Guest that advances `mtime` via leading NOPs, lowers CLINT `mtime` (`0x0200_BFF8`)
+/// to zero, runs additional instructions, and exits cleanly with code 0.
+fn lower_mtime_exit_guest(leading_nops: usize, trailing_nops: usize) -> Vec<u32> {
+    let mut program = vec![elf::nop(); leading_nops];
+    // 0x0200_C000 - 8 = 0x0200_BFF8 (CLINT mtime)
+    program.push(elf::lui(5, 0x0200c));
+    program.push(elf::sd(0, 5, -8));
+    program.extend(std::iter::repeat_n(elf::nop(), trailing_nops));
+    program.extend(exit_guest(0));
+    program
+}
+
+#[test]
+fn lowering_mtime_inside_a_grant_does_not_underflow_consumed_time() {
+    // Regression for issue #207: a guest store that lowers CLINT `mtime` inside
+    // a grant must never underflow `consumed_fs` or the loop's elapsed check,
+    // must keep `consumed_fs >= host_elapsed_fs` under suspension, and must let
+    // a subsequent grant continue monotonically.
+    let program = lower_mtime_exit_guest(60, 2);
+
+    // Case 1: non-suspending grant where guest lowers `mtime` mid-grant and exits.
+    let plain = Harness::new(IsaProfile::Rv64imafdc as i32, &program, 0);
+    let g1 = plain
+        .grant(0, 1_000 * TICK_FS, 60)
+        .expect("grant 1 advances mtime to 60");
+    assert_eq!(g1.committed_end_fs, 60 * TICK_FS);
+    let g2 = plain
+        .grant(
+            g1.committed_end_fs,
+            g1.committed_end_fs + 1_000 * TICK_FS,
+            50,
+        )
+        .expect("grant 2 lowers mtime and exits without underflow");
+    assert!(
+        g2.committed_end_fs < g2.committed_start_fs,
+        "guest store should have lowered committed mtime: {g2:?}"
+    );
+    assert_eq!(g2.consumed_fs, 0);
+    assert_eq!(g2.host_elapsed_fs, 0);
+    let res = plain.result();
+    assert_eq!(res.state, RunState::Exited.code());
+    assert_eq!(res.exit_code, 0);
+
+    // Case 2: non-suspending grant that ends still Running after lowering `mtime`,
+    // followed by a third grant starting at the caller's monotonic clock.
+    let multi = Harness::new(IsaProfile::Rv64imafdc as i32, &program, 0);
+    let m1 = multi
+        .grant(0, 1_000 * TICK_FS, 60)
+        .expect("multi grant 1 advances mtime");
+    let m2 = multi
+        .grant(
+            m1.committed_end_fs,
+            m1.committed_end_fs + 1_000 * TICK_FS,
+            4,
+        )
+        .expect("multi grant 2 lowers mtime and stays running");
+    assert!(m2.committed_end_fs < m2.committed_start_fs);
+    assert_eq!(m2.consumed_fs, 0);
+    let caller_clock = m1.committed_end_fs + m2.consumed_fs;
+    let m3 = multi
+        .grant(caller_clock, caller_clock + 1_000 * TICK_FS, 50)
+        .expect("multi grant 3 resumes monotonically to exit");
+    assert!(m3.consumed_fs > 0);
+    assert_eq!(multi.result().state, RunState::Exited.code());
+
+    // Case 3: suspending target where host time passes inside the same grant
+    // that lowers `mtime`; `consumed_fs` must remain >= `host_elapsed_fs` so
+    // the host's `wait(consumed_fs - host_elapsed_fs)` never underflows.
+    let suspending = Harness::suspending(
+        IsaProfile::Rv64imafdc as i32,
+        &program,
+        ELAPSED_HALF_TICK,
+        ELAPSED_HALF_TICK,
+        ELAPSED_HALF_TICK,
+    );
+    let s1 = suspending
+        .grant(0, 1_000 * TICK_FS, 60)
+        .expect("suspending grant 1");
+    let s2 = suspending
+        .grant(
+            s1.committed_end_fs,
+            s1.committed_end_fs + 1_000 * TICK_FS,
+            50,
+        )
+        .expect("suspending grant 2 lowers mtime");
+    assert!(
+        s2.committed_end_fs < s2.committed_start_fs,
+        "suspending grant should end with lower mtime: {s2:?}"
+    );
+    assert!(s2.host_elapsed_fs > 0);
+    assert!(
+        s2.consumed_fs >= s2.host_elapsed_fs,
+        "consumed_fs ({}) must not fall below host_elapsed_fs ({})",
+        s2.consumed_fs,
+        s2.host_elapsed_fs
+    );
+    assert_eq!(suspending.result().state, RunState::Exited.code());
+
+    // Case 4: guest lowers `mtime` and then hits a transport failure inside
+    // the same grant (`finish_failure` path must not underflow).
+    let mut lower_then_fail = vec![elf::nop(); 60];
+    lower_then_fail.push(elf::lui(5, 0x0200c));
+    lower_then_fail.push(elf::sd(0, 5, -8));
+    // Trigger an unknown completion on a data load at 0x8000_0000 right after
+    // lowering `mtime` (build 0x8000_0000 without sign-extension).
+    lower_then_fail.push(elf::lui(6, 0x80));
+    lower_then_fail.push(elf::slli(6, 6, 12));
+    lower_then_fail.push(elf::ld(7, 6, 0));
+    lower_then_fail.extend(exit_guest(0));
+    let same_fail = Harness::new(IsaProfile::Rv64imafdc as i32, &lower_then_fail, 0);
+    let sf1 = same_fail
+        .grant(0, 1_000 * TICK_FS, 60)
+        .expect("same_fail grant 1");
+    same_fail
+        .target
+        .unknown_on_data_read
+        .store(true, Ordering::SeqCst);
+    let sf2 = same_fail
+        .grant(
+            sf1.committed_end_fs,
+            sf1.committed_end_fs + 1_000 * TICK_FS,
+            50,
+        )
+        .expect("same_fail grant 2 lowers mtime then fails cleanly without underflow");
+    assert!(sf2.committed_end_fs < sf2.committed_start_fs);
+    assert_eq!(sf2.consumed_fs, 0);
+    assert_eq!(sf2.facts.failed, 1);
+    assert_eq!(same_fail.result().state, RunState::Failed.code());
+
+    // Case 5: suspending target with a tight horizon where the guest keeps
+    // lowering `mtime` inside an infinite loop; the caller-clock horizon check
+    // must stop the grant without overshooting `max_end_fs`.
+    let mut rewind_loop = vec![elf::nop(); 60];
+    rewind_loop.push(elf::lui(5, 0x0200c));
+    rewind_loop.push(elf::sd(0, 5, -8));
+    // `jal x0, -4`: repeatedly re-execute `sd x0, -8(t0)` forever.
+    rewind_loop.push(0xffdff06f);
+    let bounded = Harness::suspending(
+        IsaProfile::Rv64imafdc as i32,
+        &rewind_loop,
+        ELAPSED_HALF_TICK,
+        ELAPSED_HALF_TICK,
+        ELAPSED_HALF_TICK,
+    );
+    let b1 = bounded
+        .grant(0, 1_000 * TICK_FS, 60)
+        .expect("bounded grant 1");
+    let max_end = b1.committed_end_fs + 120 * TICK_FS;
+    let b2 = bounded
+        .grant(b1.committed_end_fs, max_end, u64::MAX)
+        .expect("bounded grant 2 stops at caller horizon despite mtime rewind loop");
+    assert!(b2.committed_end_fs < b2.committed_start_fs);
+    assert!(b2.consumed_fs >= b2.host_elapsed_fs);
+    assert!(
+        b1.committed_end_fs + b2.consumed_fs <= max_end,
+        "grant overshot max_end_fs: start={} consumed={} max_end={}",
+        b1.committed_end_fs,
+        b2.consumed_fs,
+        max_end
+    );
+    assert_eq!(b2.facts.deadline_blocked, 1);
+    assert_eq!(bounded.result().state, RunState::Running.code());
+}
