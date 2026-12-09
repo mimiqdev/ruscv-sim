@@ -622,12 +622,30 @@ enum RustToken<'a> {
     Punct(char),
 }
 
+/// Rust `Pattern_White_Space` (Rust Reference §Whitespace).
+fn is_rust_whitespace(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0020}'
+            | '\u{0085}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{2028}'
+            | '\u{2029}'
+    )
+}
+
 fn is_ident_start(ch: char) -> bool {
-    ch == '_' || ch.is_ascii_alphabetic() || (!ch.is_ascii() && !ch.is_whitespace())
+    ch == '_' || ch.is_ascii_alphabetic() || (!ch.is_ascii() && !is_rust_whitespace(ch))
 }
 
 fn is_ident_continue(ch: char) -> bool {
-    ch == '_' || ch.is_ascii_alphanumeric() || (!ch.is_ascii() && !ch.is_whitespace())
+    ch == '_' || ch.is_ascii_alphanumeric() || (!ch.is_ascii() && !is_rust_whitespace(ch))
 }
 
 fn is_rust_keyword(ident: &str) -> bool {
@@ -689,7 +707,7 @@ fn rust_tokens(stripped: &str) -> Vec<(RustToken<'_>, usize)> {
         if ch == '\n' {
             line += 1;
             i += 1;
-        } else if ch.is_whitespace() {
+        } else if is_rust_whitespace(ch) {
             i += ch.len_utf8();
         } else if ch == 'r'
             && rest.starts_with("r#")
@@ -1073,13 +1091,24 @@ fn inline_test_scanner_catches_unicode_and_raw_idents_and_ignores_macro_401_line
         vec![("r#type".to_string(), 2, MAX_INLINE_TEST_LINES + 1)]
     );
 
-    // Unary `!` after control-flow keywords must not be mistaken for a macro.
+    // Pattern_White_Space separators U+200E (LRM) and U+200F (RLM) are valid
+    // Rust token separators between `mod` and its name.
+    for sep in ['\u{200E}', '\u{200F}'] {
+        let sep_src = format!("#[cfg(test)]\nmod{sep}bidi_sep {{\n{body}}}\n");
+        assert_eq!(
+            inline_cfg_test_modules(&sep_src),
+            vec![("bidi_sep".to_string(), 2, MAX_INLINE_TEST_LINES + 1)]
+        );
+    }
+
+    // Unary `!` after control-flow keywords must not be mistaken for a macro,
+    // including when the module lives inside the parenthesized negated block.
     let if_bang_src = format!("fn f(flag: bool) {{\n    if !flag {{\n        #[cfg(test)]\n        mod local {{\n{body}        }}\n    }}\n}}\n");
     assert_eq!(
         inline_cfg_test_modules(&if_bang_src),
         vec![("local".to_string(), 4, MAX_INLINE_TEST_LINES + 1)]
     );
-    let if_bang_paren_src = format!("fn f(flag: bool) {{\n    if !(flag) {{\n        #[cfg(test)]\n        mod local_paren {{\n{body}        }}\n    }}\n}}\n");
+    let if_bang_paren_src = format!("fn f(flag: bool) {{\n    if !({{\n        #[cfg(test)]\n        mod local_paren {{\n{body}        }}\n        flag\n    }}) {{}}\n}}\n");
     assert_eq!(
         inline_cfg_test_modules(&if_bang_paren_src),
         vec![("local_paren".to_string(), 4, MAX_INLINE_TEST_LINES + 1)]
