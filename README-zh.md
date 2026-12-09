@@ -1,0 +1,149 @@
+# ruscv-sim
+
+[![CI](https://github.com/mimiqdev/ruscv-sim/actions/workflows/ci.yml/badge.svg)](https://github.com/mimiqdev/ruscv-sim/actions)
+[![Codecov](https://codecov.io/gh/mimiqdev/ruscv-sim/branch/main/graph/badge.svg)](https://codecov.io/gh/mimiqdev/ruscv-sim)
+
+[English](README.md) | 简体中文
+
+Rust 实现的 RV64 RISC-V 指令集模拟器与虚拟原型平台，提供公开 ELF64 / 原始二进制 CLI、Rust 库 API、RISC-V Debug Spec 1.0 调试服务、SystemC/TLM-2.0 协同仿真传输以及追加式 C ABI。
+
+## 核心能力
+
+- **ISA Profile**：默认 `rv64imafdc`（RV64GC，`IALIGN=16`，`misa = 0x800000000014112D`）；可选 `rv64ima`、`rv64imac`、`rv64imafd` 以及 opt-in 的 `rva23-scalar`（`Zba`、`Zbb`、`Zbs`、`Zicond`、`Zcb`、`Zfa`、`Zfhmin`、`Zicbom`、`Zicboz`、`Zicbop`/`Zic64b`、`Zimop`、`Zcmop`、`Zawrs`、`Zihintpause`、`Zihintntl`、`Zicclsm`）。
+- **特权架构与虚拟内存**：M/S/U 三级特权、可写 `medeleg`/`mideleg`、S 模式异常与中断委派、`Zicntr` 计数器门控、`Sstc`（`menvcfg.STCE`、`stimecmp`），以及带硬件 A/D 原子更新与未观察软件 TLB 的 Sv39 分页。
+- **执行引擎**：精确单步核心 + 面向未观察原生 RAM 路径的 4096 槽 PA 标记基本块缓存（覆盖 RV64I/M/F/D/Zca/Zcd 与 RVA23 标量）；异常、MMIO、CSR、调试模式与 commit log 自动回落精确单步。
+- **原生平台与 OS 启动**：CLINT（`0x0200_0000`）、PLIC 1.0.0（`0x0C00_0000`，源 `1..=31`）、NS16550A UART（`0x1000_0000`，PLIC 10，`--console`）、VirtIO-MMIO v2 `virtio-blk`（`0x1000_1000`，PLIC 8，`--disk`/`--disk-ro`）、SiFive Test Finisher syscon（`0x0010_0000`）、HTIF（`0x4000_8000` + `fromhost`），以及原始二进制与 DTB/内核/initrd 装载和 `a0`/`a1` 启动交接。
+- **调试与协同仿真**：RISC-V Debug Spec 1.0（`--rbb-port` OpenOCD `remote_bitbang`、program buffer、SBA）、CLI 可选 TLM RAM 传输（`--transport tlm`、`--dmi`、`--quantum`）、独立 Accellera SystemC 3.0.2 宿主（`integration/systemc/`，支持 `--nb` 非阻塞 AT 与 `--device-delay-fs` 设备延迟）以及追加式 C ABI（`include/ruscv_sim.h`）。
+
+当前里程碑合同见 [`docs/dev-plan.md`](docs/dev-plan.md)，已接受的架构决策见 [`docs/architecture/decisions/`](docs/architecture/decisions/)。
+
+## 快速开始
+
+需要 Stable Rust（含 `rustfmt` / `clippy`）。编译裸机 ELF 测试套件还需要 `riscv64-unknown-elf` 工具链。
+
+```bash
+git config core.hooksPath .githooks   # 启用提交前/推送前检查钩子
+cargo build --release
+cargo test --all-features
+./scripts/check.sh                    # 与 CI 一致的完整本地检查
+```
+
+仓库提供预构建开发容器镜像（支持 `linux/amd64` 与 `linux/arm64`，内置 Rust、`riscv64-unknown-elf`、OpenOCD 0.12.0、`gdb-multiarch`、Spike 与 SystemC 3.0.2，见 [`Dockerfile`](Dockerfile)）：
+
+```bash
+docker pull ghcr.io/mimiqdev/ruscv-sim-dev:main
+docker run --rm -it --init -v "$PWD:/workspace" ghcr.io/mimiqdev/ruscv-sim-dev:main
+```
+
+### 运行示例
+
+```bash
+# 运行裸机 ELF64
+cargo run --release -- run path/to/program.elf --max-cycles 100000
+
+# 启用 RVA23 标量扩展并输出 Spike 风格 commit log
+cargo run --release -- run program.elf --isa rva23-scalar --log-commits commits.log
+
+# 启动 OpenSBI + Linux，连接交互式串口与 VirtIO 块设备磁盘
+cargo run --release -- run fw_jump.bin --raw --ram-size 128M \
+  --kernel Image --dtb virt.dtb --disk rootfs.img --console
+
+# 复位暂停并启动 OpenOCD remote_bitbang 调试端口
+cargo run --release -- run program.elf --rbb-port 9824 --halted
+```
+
+## CLI 选项（`ruscv-sim run`）
+
+| 选项 | 说明 |
+| --- | --- |
+| `-m, --max-cycles <N>` | 最大执行周期/指令预算 |
+| `-t, --tohost <ADDR>` | 覆盖 HTIF `tohost` 退出探测地址（如 `0x40008000`） |
+| `-v, --verbose` | 启用详细日志 |
+| `--log-commits <FILE>` | 输出 Spike 兼容 commit log（FP profile 下包含 FPR/`fflags`/`frm`） |
+| `--isa <PROFILE>` | 选择 ISA profile：`rv64imafdc`（默认）、`rv64ima`、`rv64imac`、`rv64imafd` 或 `rva23-scalar` |
+| `--transport <KIND>` | Guest RAM 传输：`native`（默认）或 `tlm`（内置零延迟 blocking TLM target） |
+| `--dmi` | 启用 TLM Direct Memory Interface（需搭配 `--transport tlm`） |
+| `--quantum <TICKS>` | 启用以 Platform tick 为单位的时间解耦 quantum（需搭配 `--transport tlm`） |
+| `--rbb-port <PORT>` | 在 TCP `<PORT>` 提供 OpenOCD `remote_bitbang` 调试服务 |
+| `--halted` | 复位后在第一条指令前进入 Debug Mode（需搭配 `--rbb-port`） |
+| `--raw` / `--load-addr <ADDR>` | 按平坦原始二进制装载到 `<ADDR>`（默认 `0x80000000`） |
+| `--ram-size <SIZE>` | 覆盖 Guest RAM 大小（如 `128M`、`64MiB`、`0x8000000`） |
+| `--dtb <FILE>` / `--dtb-addr <ADDR>` | 装载设备树 DTB（默认靠近 RAM 顶端 4 KiB 对齐）并设置 `a0=0`、`a1=dtb_addr` |
+| `--kernel <FILE>` / `--kernel-addr <ADDR>` | 装载原始内核镜像（默认 `ram_base + 0x200000`） |
+| `--initrd <FILE>` / `--initrd-addr <ADDR>` | 装载 initrd/initramfs 镜像（默认位于 DTB 之下 4 KiB 对齐） |
+| `--console` | 将宿主 `stdin`/`stdout` 桥接到 UART 16550A（输入可唤醒 `WFI`） |
+| `--disk <FILE>` / `--disk-ro` | 将 512 字节整数倍原始磁盘镜像挂载为 VirtIO-MMIO `virtio-blk`（`--disk-ro` 为只读） |
+
+进程退出码为 `0` 当且仅当执行结果为 `Status:     SUCCESS`。
+
+## 库接口、C ABI 与 SystemC 集成
+
+Rust [`Machine`](src/machine/mod.rs) 统一管理单个 Hart 与 Native/Flat 平台的装载、步进、静止排空、复位与销毁：
+
+```rust,ignore
+use ruscv_sim::elf::LoadImage;
+use ruscv_sim::machine::{Machine, MachineConfig, PlatformKind};
+use std::sync::Arc;
+
+let image = Arc::new(LoadImage::parse(&elf_bytes)?);
+let machine = Machine::new(MachineConfig::new(PlatformKind::Native));
+machine.install(image)?;
+machine.resume()?;
+let turn = machine.step(false)?;
+drop(turn);
+machine.request_quiesce()?;
+machine.try_drain()?;
+machine.teardown()?;
+```
+
+- **C ABI（`--features capi`）**：手写头文件 [`include/ruscv_sim.h`](include/ruscv_sim.h)，涵盖 blocking TLM RAM/设备回调、DMI grant 与失效、时间解耦（`quantum_ticks`）、可挂起非阻塞 target（`suspends_host_time`）、设备延迟标注及宿主 IRQ/UART/HTIF 注入，由 [`scripts/test_capi_smoke.sh`](scripts/test_capi_smoke.sh) 与 [`tests/capi/smoke.c`](tests/capi/smoke.c) 验证。
+- **SystemC 3.0.2 宿主**：[`integration/systemc/`](integration/systemc/) 提供参考 C++17 initiator 与 RAM/UART/HTIF target，支持 `--dmi`、`--quantum`、`--nb`（TLM-2.0 AT 非阻塞）、`--uart-target`、`--htif-target` 与 `--device-delay-fs`。规范边界见 [`docs/integration/systemc-tlm.md`](docs/integration/systemc-tlm.md)，由 [`scripts/test_systemc_smoke.sh`](scripts/test_systemc_smoke.sh) 验证（Linux x86-64）。
+- **OpenOCD / GDB 调试接入**：通过 [`scripts/debug_attach.sh`](scripts/debug_attach.sh) 与 Spike 端到端对拍验证。
+
+## 测试与合规验证
+
+- **本地与 CI 门禁**：[`scripts/check.sh`](scripts/check.sh) 执行 `cargo fmt --check`、`cargo clippy -- -D warnings`、全部单元/集成/策略/文档测试与 `cargo doc`。
+- **裸机 ELF 套件**：[`scripts/run_elf_tests.sh`](scripts/run_elf_tests.sh) 现场编译并运行 107 个 RISC-V 裸机 ELF 用例（覆盖 RV64I/M/A/F/D/C、陷阱、特权与 Sv39），每例验证 5 遍（`native`、`tlm`、`tlm --dmi`、`tlm --quantum 1`、`tlm --quantum 1024`）并逐字节校验 commit log 一致性，详见 [`tests/bare-metal-riscv-test/README.md`](tests/bare-metal-riscv-test/README.md)。
+- **ACT4 4.0.0（固定基线 `a7c9930`）**：手动触发的 [`.github/workflows/a5-feasibility.yml`](.github/workflows/a5-feasibility.yml) 与 [`scripts/a5/`](scripts/a5/) 在 fail-closed 记账下覆盖 7 个冻结选择集（`proposal`、`m`、`a`、`zca`、`fd`、`zcd`、`priv`）。
+- **变异控制回归**：[`scripts/debug/stage6-mutations/`](scripts/debug/stage6-mutations/) 下共 183 个回归补丁在 CI 分片作业中运行。
+
+## 仓库结构
+
+```text
+ruscv-sim/
+├── src/
+│   ├── main.rs          # CLI 入口（`ruscv-sim run`）
+│   ├── machine/         # Machine 生命周期、Platform 组装、HostView 与调度边界
+│   ├── executor/        # 系统总线、Native/TLM Runner、调试接入与交互终端
+│   ├── elf.rs           # ELF64 与原始二进制装载
+│   ├── core/            # Hart 架构状态、精确步进、Sv39 翻译、fast-path 块缓存与 RVA23 访存
+│   ├── decode/          # 32 位与 RVA23 译码
+│   ├── execute/         # 组件指令执行分发
+│   ├── isa/             # RV64I/M/A/F/D/C 与 RVA23 标量指令实现
+│   ├── csr/             # 特权 CSR（委派、计数器、Sstc、CBO 门控）
+│   ├── fpu/             # 位精确 IEEE-754 单/双精度算术、binary16 转换（Zfhmin）、NaN boxing 与 FCSR
+│   ├── dm/ & jtag/      # RISC-V Debug Module 1.0、Program Buffer、SBA 与 remote_bitbang
+│   ├── memory/ & ram.rs # 平坦内存与 Native/TLM RAM 抽象
+│   ├── mmu/             # 独立 Sv39 / TLB 组件
+│   ├── physical/        # 统一物理访问与原子 envelope 协议
+│   ├── tlm/             # TLM 风格总线抽象
+│   ├── blocking/        # blocking TLM 适配器、DMI、quantum 与设备目标
+│   ├── capi/            # C ABI facade（`capi` feature）
+│   └── peripherals/     # CLINT、PLIC、UART 16550A、SiFive Syscon、VirtIO-MMIO blk
+├── include/             # 手写 C 头文件（`ruscv_sim.h`）
+├── integration/systemc/ # pinned SystemC 3.0.2 宿主与 RAM/UART/HTIF target
+├── tests/               # Rust 集成测试、C ABI smoke 与自建裸机 RISC-V 程序
+├── benches/             # Criterion 基准测试
+├── docs/                # 开发计划、ADR、验证记录与 SystemC/TLM 规范
+└── scripts/             # 门禁、ELF 套件、C ABI/SystemC smoke、ACT4 与变异控制脚本
+```
+
+## 参考
+
+- [RISC-V ISA 手册](https://github.com/riscv/riscv-isa-manual)
+- [RVA23 Profile](https://github.com/riscv/riscv-profiles)
+- [Spike](https://github.com/riscv-software-src/riscv-isa-sim)
+
+## 许可证
+
+[MIT License](LICENSE)
