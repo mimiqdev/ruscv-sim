@@ -1,18 +1,18 @@
 # Development Plan
 
-**Proposed milestone:** Pluggable ISA & CSR Extension Architecture ([ADR-0005](architecture/decisions/0005-pluggable-isa-csr-and-fast-path-boundaries.md) Implementation)
+**Current milestone:** Pluggable ISA & CSR Extension Architecture ([ADR-0005](architecture/decisions/0005-pluggable-isa-csr-and-fast-path-boundaries.md) Implementation)
 
-**Status:** Draft
+**Status:** Current
 
-**Authority:** Proposed next milestone contract for implementing the pluggable ISA decode overlay, table-driven CSR routing, and fast-path eligibility boundaries specified in [ADR-0005](architecture/decisions/0005-pluggable-isa-csr-and-fast-path-boundaries.md), constrained by accepted ADR-0001–0004. No implementation milestone is active on `main` until owner approval flips both this plan and ADR-0005 to `Current` / `Accepted`. Source code and passing tests establish implemented behavior; completed milestone contracts—including Real OpenSBI + Linux 6.12 Boot Verification & Issue Cleanup (`7270a04` / PR #274), Linux Boot Fast-Path Optimization (`41dacd4` / PR #275), RVA23 Scalar Extensions (`9ff2530` / PR #271), VirtIO-MMIO Block Device (`c9b16aa` / PR #270), OS Boot (`cdfc108` / PR #269), and Post-RVA23 Housekeeping (`f182c82` / PR #272, `8b45b54` / PR #273)—remain in Git history.
+**Authority:** Normative milestone contract for implementing the pluggable ISA decode overlay, table-driven CSR routing, and fast-path eligibility boundaries specified in accepted [ADR-0005](architecture/decisions/0005-pluggable-isa-csr-and-fast-path-boundaries.md), constrained by accepted ADR-0001–0004. Source code and passing tests establish implemented behavior; completed milestone contracts—including Real OpenSBI + Linux 6.12 Boot Verification & Issue Cleanup (`7270a04` / PR #274), Linux Boot Fast-Path Optimization (`41dacd4` / PR #275), RVA23 Scalar Extensions (`9ff2530` / PR #271), VirtIO-MMIO Block Device (`c9b16aa` / PR #270), OS Boot (`cdfc108` / PR #269), and Post-RVA23 Housekeeping (`f182c82` / PR #272, `8b45b54` / PR #273)—remain in Git history.
 
-**Approved:** Pending owner acceptance of [ADR-0005](architecture/decisions/0005-pluggable-isa-csr-and-fast-path-boundaries.md) and this plan (owner selected Pluggable ISA/CSR as the next milestone direction on 2026-12-09).
+**Approved:** 2026-12-09. Owner accepted [ADR-0005](architecture/decisions/0005-pluggable-isa-csr-and-fast-path-boundaries.md) and approved Pluggable ISA & CSR Extension Architecture as the current milestone contract.
 
 ## 1. Objective
 
 Refactor the Hart's monolithic decode (`src/decode/mod.rs`), CSR (`src/csr/mod.rs`), and instruction dispatch (`src/execute/mod.rs`, `src/core/mod.rs`) seams into the composable, conflict-checked architecture specified by [ADR-0005](architecture/decisions/0005-pluggable-isa-csr-and-fast-path-boundaries.md) (public Rust Machine/Hart composition API) so future optional standard extensions (RVV 1.0, RVA23S64), versioned draft extensions (P-extension drafts), and chip-specific `custom-0..3` extensions plug in cleanly without editing core match trees or drifting from `src/core/fast.rs`, while preserving 100% behavioral and performance parity on all existing standard profiles and Linux 6.12 LTS boot (~120 MIPS on native RAM).
 
-Once accepted, all implementation work preserves [ADR-0001](architecture/decisions/0001-hart-execution-outcome-and-observation.md), [ADR-0002](architecture/decisions/0002-physical-access-transaction-and-fault.md), [ADR-0003](architecture/decisions/0003-runner-machine-and-platform-ownership.md), [ADR-0004](architecture/decisions/0004-interrupt-time-scheduling-and-stop-boundaries.md), and [ADR-0005](architecture/decisions/0005-pluggable-isa-csr-and-fast-path-boundaries.md).
+All work preserves [ADR-0001](architecture/decisions/0001-hart-execution-outcome-and-observation.md), [ADR-0002](architecture/decisions/0002-physical-access-transaction-and-fault.md), [ADR-0003](architecture/decisions/0003-runner-machine-and-platform-ownership.md), [ADR-0004](architecture/decisions/0004-interrupt-time-scheduling-and-stop-boundaries.md), and [ADR-0005](architecture/decisions/0005-pluggable-isa-csr-and-fast-path-boundaries.md).
 
 ## 2. Scope and acceptance
 
@@ -28,7 +28,7 @@ Once accepted, all implementation work preserves [ADR-0001](architecture/decisio
 
 Exclusions for this milestone:
 
-- No concrete RVV 1.0, RVA23S64 (`PMP`/`Sv48`/`Sv57`/`H`), P-extension draft, or vendor-proprietary ISA implementations (only a test-only reference extension for verification).
+- No concrete RVV 1.0, RVA23S64 (`PMP`/`Sv48`/`Sv57`/`H`), P-extension draft, or vendor-proprietary ISA implementations (only test-only reference extension(s) for verification).
 - No CLI `--isa` additions, C ABI / RVVI surface changes, SystemC transport changes, or bus/interconnect topology changes (the additive public Rust Machine/Hart extension registration API, the Rust-only observation refinement `CsrAccess::old_value: Option<u64>`, and removal of unused `pub use ruscv_macros::*;` are the only public Rust surface changes).
 - No custom or draft extension execution inside `src/core/fast.rs` (all custom/draft instructions bail to single-step) and no rewrite of the grandfathered standard instruction implementations already in `src/core/fast.rs` / `src/core/fast_fp.rs`.
 - No modification to existing standard `IsaProfile` defaults or memory maps.

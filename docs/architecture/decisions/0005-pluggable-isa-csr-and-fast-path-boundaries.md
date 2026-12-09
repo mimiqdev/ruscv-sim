@@ -2,12 +2,13 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Draft |
-| Authority | Proposed normative semantic contract; not an implementation-status claim |
+| Status | Accepted |
+| Authority | Normative semantic contract; not an implementation-status claim |
 | Date | 2026-12-09 |
+| Accepted | 2026-12-09 |
 | Owner | Hart ISA, decode, and CSR architecture |
 | Related decisions | [ADR-0001](0001-hart-execution-outcome-and-observation.md), [ADR-0002](0002-physical-access-transaction-and-fault.md), [ADR-0003](0003-runner-machine-and-platform-ownership.md), [ADR-0004](0004-interrupt-time-scheduling-and-stop-boundaries.md) |
-| Supersedes | None (extends [ADR-0003](0003-runner-machine-and-platform-ownership.md) Machine composition additively via a Rust-only registration seam once accepted) |
+| Supersedes | None (extends [ADR-0003](0003-runner-machine-and-platform-ownership.md) Machine composition additively via a Rust-only registration seam) |
 
 > This is a documentation-only decision. It defines semantic boundaries,
 > registration and conflict rules, CSR routing guarantees, fast-path
@@ -199,12 +200,13 @@ RVA23S64 `PMP`/`Sv48`/`Sv57`/`H`, P-extension drafts, or vendor custom ISAs).
      amendment (for example, before mounting RVV on bounded routes).
    - **Runtime enforcement & unbounded native routes:** on bounded/TLM routes,
      the physical-access / grant accounting layer stops with `SimulatorFailure`
-     if a turn exceeds either the extension's declared per-instruction budget
-     or the active per-turn profile limit (`18` or `33`), whichever is tighter.
-     On unbounded native routes (where no `TurnCompletionBound` applies), an
-     extension whose declared total exceeds the bounded limit may run only when
-     explicitly composed for native-only execution; bounded/TLM composition
-     rejects it deterministically.
+     if a turn exceeds either the extension's declared data-side transaction
+     budget (`max_data_translations * 5 + max_data_transactions`) or the active
+     per-turn profile limit (`18` or `33`). On unbounded native routes (where
+     no `TurnCompletionBound` applies), an extension whose declared total
+     exceeds the bounded limit may run only when explicitly composed for
+     native-only execution; bounded/TLM composition rejects it
+     deterministically.
 7. **Deterministic `misa` synthesis and WARL immutability.**
    - **`misa.X` (bit 23):** derived deterministically at composition time as `1`
      if and only if at least one **custom (non-standard)** extension is
@@ -478,7 +480,9 @@ RVA23S64 `PMP`/`Sv48`/`Sv57`/`H`, P-extension drafts, or vendor custom ISAs).
   independent modules without modifying core match trees or risking `fast.rs`
   drift; standard instructions retain zero overlay overhead and full ~120 MIPS
   native Linux boot throughput.
-- **Trade-offs & explicit breaks:**
+- **Trade-offs & explicit public Rust API changes:**
+  - Adds a public Rust-only Machine/Hart composition API for registering
+    pluggable ISA extensions and CSR banks (no CLI `--isa` or C ABI changes).
   - `CsrAccess::old_value` changes from `u64` to `Option<u64>` in the Rust
     observation API (C ABI unaffected).
   - Removing `pub use ruscv_macros::*;` removes nine unused legacy proc-macro
