@@ -137,7 +137,7 @@ fn ported_core(isa: IsaProfile) -> (RiscvCore, Arc<Mutex<SimpleMemory>>) {
         )))
     };
     let mut core = RiscvCore::new_with_physical_ports(typed.clone(), typed, port(), port());
-    core.set_isa_profile(isa);
+    core.set_isa_profile(isa).unwrap();
     core.reset(0, 0);
     (core, ram)
 }

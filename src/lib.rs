@@ -12,6 +12,7 @@ pub mod dm;
 pub mod elf;
 pub mod execute;
 pub mod executor;
+pub mod ext;
 pub mod fpu;
 pub mod hart_amods;
 mod image;
@@ -57,6 +58,13 @@ pub use executor::{
     SYSTEM_BUS_SYSCON_BASE, SYSTEM_BUS_SYSCON_SIZE, SYSTEM_BUS_UART_BASE, SYSTEM_BUS_UART_WINDOW,
     SYSTEM_BUS_VIRTIO_BLK_BASE, SYSTEM_BUS_VIRTIO_BLK_SIZE,
 };
+pub use ext::{
+    CompositionRoute, CsrAccessContext, CsrRange, CsrSideEffects, CsrWriteOutcome,
+    EmptyExtensionState, EncodingClaim, ExtensionClass, ExtensionConfigError, ExtensionDescriptor,
+    ExtensionExecError, ExtensionExecOutcome, ExtensionHost, ExtensionId, ExtensionInstruction,
+    ExtensionRegistry, ExtensionState, ExtensionStatus, ExtensionStoreChunk, InstructionKind,
+    InstructionLength, IsaExtension, TransactionBudget,
+};
 pub use fpu::{Fcsr, Fpr, FpuRegisterFile};
 pub use hart_amods::{AmoArithmeticError, AmoOperation};
 pub use jtag::{BitbangReply, DmiBus, DmiFault, JtagDtm, RemoteBitbangConfig, TapState};
@@ -81,7 +89,6 @@ pub use physical::{
     RawPhysicalBytes, SharedNativeBackend, SystemBusPhysicalBackend, ValidatedAtomicAccess,
     ValidatedPhysicalAccess, MAX_COMMITTED_WRITE_SNAPSHOT_BYTES, MAX_PHYSICAL_ACCESS_BYTES,
 };
-pub use ruscv_macros::*;
 
 // TLM2.0 导出
 pub use tlm::{

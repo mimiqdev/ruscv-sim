@@ -1,0 +1,562 @@
+//! Unit tests for ADR-0005 E1: extension registry, base oracle, space/length/budget validation.
+
+use super::oracle::{
+    bounded_turn_transaction_limit, find_base_encoding_collision, is_base_csr_occupied,
+    is_custom_csr_address, worst_case_fetch_transactions,
+};
+use super::*;
+use crate::machine::IsaProfile;
+
+#[derive(Debug)]
+struct DummyExt {
+    desc: ExtensionDescriptor,
+}
+
+impl DummyExt {
+    fn custom(
+        name: &str,
+        encodings: Vec<EncodingClaim>,
+        csrs: Vec<CsrRange>,
+        budget: TransactionBudget,
+    ) -> Arc<dyn IsaExtension> {
+        Arc::new(Self {
+            desc: ExtensionDescriptor {
+                id: ExtensionId::new(name, "1.0"),
+                class: ExtensionClass::Custom,
+                encodings,
+                csrs,
+                has_state: false,
+                context_status: ContextStatusClass::None,
+                program_buffer_eligible: true,
+                budget,
+            },
+        })
+    }
+
+    fn draft(
+        name: &str,
+        encodings: Vec<EncodingClaim>,
+        csrs: Vec<CsrRange>,
+        budget: TransactionBudget,
+        misa_bit: Option<u8>,
+    ) -> Arc<dyn IsaExtension> {
+        Arc::new(Self {
+            desc: ExtensionDescriptor {
+                id: ExtensionId::new(name, "0.1-draft"),
+                class: ExtensionClass::StandardOrDraft {
+                    spec_name: name.to_string(),
+                    spec_version: "0.1".to_string(),
+                    ratified: false,
+                    misa_bit,
+                },
+                encodings,
+                csrs,
+                has_state: false,
+                context_status: ContextStatusClass::None,
+                program_buffer_eligible: true,
+                budget,
+            },
+        })
+    }
+}
+
+impl IsaExtension for DummyExt {
+    fn descriptor(&self) -> &ExtensionDescriptor {
+        &self.desc
+    }
+}
+
+#[test]
+fn disjoint_custom_and_draft_registration_succeeds() {
+    let custom = DummyExt::custom(
+        "vendor_a",
+        vec![EncodingClaim::new_32(0xFE00_707F, 0x0000_000B)], // custom-0, funct7=0, funct3=0
+        vec![CsrRange::inclusive(0x800, 0x803)],
+        TransactionBudget {
+            max_data_translations: 1,
+            max_data_transactions: 1,
+        },
+    );
+    let draft = DummyExt::draft(
+        "p_draft",
+        vec![EncodingClaim::new_32(0xFE00_707F, 0x0400_0033)], // OP major opcode, unclaimed funct7=0x02, funct3=0
+        vec![CsrRange::single(0x7A0)],                         // Sdtrig-like standard CSR
+        TransactionBudget::ZERO,
+        None,
+    );
+
+    let reg = ExtensionRegistry::build(
+        IsaProfile::Rv64imafdc,
+        CompositionRoute::Bounded,
+        vec![custom, draft],
+    )
+    .expect("disjoint custom + draft extensions must compose");
+    assert_eq!(reg.len(), 2);
+    assert_ne!(reg.composed_misa() & crate::csr::MISA_X_BIT, 0);
+    assert_eq!(reg.lookup_csr_owner(0x800), Some(0));
+    assert_eq!(reg.lookup_csr_owner(0x7A0), Some(1));
+    assert_eq!(reg.lookup_csr_owner(0x804), None);
+}
+
+#[test]
+fn draft_extension_alone_leaves_misa_x_clear() {
+    let draft = DummyExt::draft(
+        "p_draft",
+        vec![EncodingClaim::new_32(0xFE00_707F, 0x0400_0033)],
+        vec![],
+        TransactionBudget::ZERO,
+        None,
+    );
+    let reg = ExtensionRegistry::build(
+        IsaProfile::Rv64imafdc,
+        CompositionRoute::Bounded,
+        vec![draft],
+    )
+    .unwrap();
+    assert_eq!(reg.composed_misa() & crate::csr::MISA_X_BIT, 0);
+    assert_eq!(reg.composed_misa(), IsaProfile::Rv64imafdc.misa_value());
+}
+
+#[test]
+fn rejects_custom_opcode_outside_custom_0_to_3() {
+    // Attempt to claim unclaimed OP sub-encoding as Custom (not StandardOrDraft).
+    let bad_op = DummyExt::custom(
+        "bad_op",
+        vec![EncodingClaim::new_32(0xFE00_707F, 0x0400_0033)],
+        vec![],
+        TransactionBudget::ZERO,
+    );
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::Bounded,
+            vec![bad_op]
+        ),
+        Err(ExtensionConfigError::CustomOpcodeOutOfSpace { .. })
+    ));
+
+    // Attempt to claim disabled FP opcode (FLW) on rv64ima as Custom.
+    let bad_disabled_fp = DummyExt::custom(
+        "bad_fp",
+        vec![EncodingClaim::new_32(0x0000_707F, 0x0000_2007)],
+        vec![],
+        TransactionBudget::ZERO,
+    );
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64ima,
+            CompositionRoute::Bounded,
+            vec![bad_disabled_fp]
+        ),
+        Err(ExtensionConfigError::CustomOpcodeOutOfSpace { .. })
+    ));
+
+    // Attempt to claim RV64I HINT (ORI rd=x0) as Custom.
+    let bad_hint = DummyExt::custom(
+        "bad_hint",
+        vec![EncodingClaim::new_32(0x0000_7FFF, 0x0000_6013)],
+        vec![],
+        TransactionBudget::ZERO,
+    );
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::Bounded,
+            vec![bad_hint]
+        ),
+        Err(ExtensionConfigError::CustomOpcodeOutOfSpace { .. })
+    ));
+}
+
+#[test]
+fn rejects_custom_16bit_and_ialign32_16bit_and_mixed_length_masks() {
+    // Custom 16-bit claim on RV64 is always rejected.
+    let custom_16 = DummyExt::custom(
+        "c16",
+        vec![EncodingClaim::new_16(0xE003, 0x0000)],
+        vec![],
+        TransactionBudget::ZERO,
+    );
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::Bounded,
+            vec![custom_16]
+        ),
+        Err(ExtensionConfigError::CustomCompressedNotAllowed { .. })
+    ));
+
+    // Standard/draft 16-bit claim on IALIGN=32 profile (rv64ima, rv64imafd) is rejected.
+    // 0x0000 is illegal in RV64C (all-zeros), so pick an unclaimed 16-bit slot: 0x0000.
+    let draft_16 = DummyExt::draft(
+        "d16",
+        vec![EncodingClaim::new_16(0xFFFF, 0x0000)],
+        vec![],
+        TransactionBudget::ZERO,
+        None,
+    );
+    for ialign32 in [IsaProfile::Rv64ima, IsaProfile::Rv64imafd] {
+        assert!(matches!(
+            ExtensionRegistry::build(ialign32, CompositionRoute::Bounded, vec![draft_16.clone()]),
+            Err(ExtensionConfigError::CompressedOnIalign32 { .. })
+        ));
+    }
+
+    // Mixed-length 16-bit mask allowing bits[1:0] == 0b11.
+    let mixed_16 = DummyExt::draft(
+        "mixed16",
+        vec![EncodingClaim::new_16(0x0001, 0x0001)],
+        vec![],
+        TransactionBudget::ZERO,
+        None,
+    );
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::Bounded,
+            vec![mixed_16]
+        ),
+        Err(ExtensionConfigError::InvalidLengthPrefix { .. })
+    ));
+
+    // Mixed-length 32-bit mask not constraining bits[1:0] == 0b11.
+    let mixed_32_low2 = DummyExt::draft(
+        "mixed32a",
+        vec![EncodingClaim::new_32(0x0000_007E, 0x0000_000A)],
+        vec![],
+        TransactionBudget::ZERO,
+        None,
+    );
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::Bounded,
+            vec![mixed_32_low2]
+        ),
+        Err(ExtensionConfigError::InvalidLengthPrefix { .. })
+    ));
+
+    // 32-bit mask allowing bits[4:2] == 0b111 (>32-bit length prefix).
+    let mixed_32_gt32 = DummyExt::draft(
+        "mixed32b",
+        vec![EncodingClaim::new_32(0x0000_001F, 0x0000_001F)],
+        vec![],
+        TransactionBudget::ZERO,
+        None,
+    );
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::Bounded,
+            vec![mixed_32_gt32]
+        ),
+        Err(ExtensionConfigError::InvalidLengthPrefix { .. })
+    ));
+}
+
+#[test]
+fn rejects_invalid_csr_space_debug_trigger_hvs_and_base_collisions() {
+    // Custom CSR cannot claim debug/trigger CSRs 0x7A0..=0x7BF or standard CSRs.
+    for addr in [0x7A0u16, 0x7B0, 0x300, 0x200] {
+        let ext = DummyExt::custom(
+            "bad_csr",
+            vec![],
+            vec![CsrRange::single(addr)],
+            TransactionBudget::ZERO,
+        );
+        assert!(
+            matches!(
+                ExtensionRegistry::build(
+                    IsaProfile::Rv64imafdc,
+                    CompositionRoute::Bounded,
+                    vec![ext]
+                ),
+                Err(ExtensionConfigError::CsrOutOfSpace { .. })
+            ),
+            "custom CSR {addr:#x} must be rejected"
+        );
+    }
+
+    // Standard/draft cannot claim Debug Module CSRs 0x7B0..=0x7BF or H/VS CSRs (addr[9:8] == 0b10).
+    for addr in [0x7B0u16, 0x7B3, 0x200, 0x600, 0xA00, 0xE00] {
+        let ext = DummyExt::draft(
+            "bad_std_csr",
+            vec![],
+            vec![CsrRange::single(addr)],
+            TransactionBudget::ZERO,
+            None,
+        );
+        assert!(
+            matches!(
+                ExtensionRegistry::build(
+                    IsaProfile::Rv64imafdc,
+                    CompositionRoute::Bounded,
+                    vec![ext]
+                ),
+                Err(ExtensionConfigError::CsrOutOfSpace { .. })
+            ),
+            "standard/draft CSR {addr:#x} must be rejected"
+        );
+    }
+
+    // Standard/draft cannot claim base-occupied CSR (e.g., mstatus 0x300 or fcsr 0x003 on FP profile).
+    let base_csr = DummyExt::draft(
+        "base_csr",
+        vec![],
+        vec![CsrRange::single(0x300)],
+        TransactionBudget::ZERO,
+        None,
+    );
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::Bounded,
+            vec![base_csr]
+        ),
+        Err(ExtensionConfigError::BaseCsrCollision { addr: 0x300, .. })
+    ));
+
+    // Standard/draft cannot claim base-occupied encoding (e.g., ADD or RV64I HINT ORI rd=x0).
+    let base_add = DummyExt::draft(
+        "base_add",
+        vec![EncodingClaim::new_32(0xFE00_707F, 0x0000_0033)],
+        vec![],
+        TransactionBudget::ZERO,
+        None,
+    );
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::Bounded,
+            vec![base_add]
+        ),
+        Err(ExtensionConfigError::BaseEncodingCollision { .. })
+    ));
+
+    let base_hint = DummyExt::draft(
+        "base_hint",
+        vec![EncodingClaim::new_32(0x0000_7FFF, 0x0000_6013)], // ORI rd=x0
+        vec![],
+        TransactionBudget::ZERO,
+        None,
+    );
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::Bounded,
+            vec![base_hint]
+        ),
+        Err(ExtensionConfigError::BaseEncodingCollision { .. })
+    ));
+}
+
+#[test]
+fn rejects_pairwise_encoding_and_csr_overlap_regardless_of_order() {
+    let a = DummyExt::custom(
+        "ext_a",
+        vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
+        vec![CsrRange::single(0x800)],
+        TransactionBudget::ZERO,
+    );
+    let b = DummyExt::custom(
+        "ext_b",
+        vec![EncodingClaim::new_32(0xFE00_707F, 0x0200_000B)], // overlaps ext_a
+        vec![CsrRange::single(0x801)],
+        TransactionBudget::ZERO,
+    );
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::Bounded,
+            vec![a.clone(), b.clone()]
+        ),
+        Err(ExtensionConfigError::EncodingConflict { .. })
+    ));
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::Bounded,
+            vec![b, a]
+        ),
+        Err(ExtensionConfigError::EncodingConflict { .. })
+    ));
+
+    let c1 = DummyExt::custom(
+        "csr_a",
+        vec![],
+        vec![CsrRange::inclusive(0x800, 0x805)],
+        TransactionBudget::ZERO,
+    );
+    let c2 = DummyExt::custom(
+        "csr_b",
+        vec![],
+        vec![CsrRange::single(0x803)],
+        TransactionBudget::ZERO,
+    );
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::Bounded,
+            vec![c1, c2]
+        ),
+        Err(ExtensionConfigError::CsrConflict { addr: 0x803, .. })
+    ));
+}
+
+#[test]
+fn enforces_transaction_budget_on_bounded_routes_including_repeated_same_page_walks() {
+    // ADR-0005 §6.1 example: three independent loads on one page on IALIGN=32 (rv64ima)
+    // cost 6 + 3 * 5 + 3 = 24 > 18 -> MUST be rejected on bounded route!
+    let three_loads = DummyExt::custom(
+        "three_loads",
+        vec![EncodingClaim::new_32(0xFE00_707F, 0x0000_000B)],
+        vec![],
+        TransactionBudget {
+            max_data_translations: 3,
+            max_data_transactions: 3,
+        },
+    );
+    assert_eq!(worst_case_fetch_transactions(IsaProfile::Rv64ima), 6);
+    assert_eq!(bounded_turn_transaction_limit(IsaProfile::Rv64ima), 18);
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64ima,
+            CompositionRoute::Bounded,
+            vec![three_loads.clone()]
+        ),
+        Err(ExtensionConfigError::TransactionBudgetExceeded {
+            total: Some(24),
+            limit: 18,
+            ..
+        })
+    ));
+
+    // Same extension on rva23-scalar (IALIGN=16 -> fetch 12, + 18 = 30 <= 33) succeeds!
+    assert_eq!(worst_case_fetch_transactions(IsaProfile::Rva23Scalar), 12);
+    assert_eq!(bounded_turn_transaction_limit(IsaProfile::Rva23Scalar), 33);
+    assert!(ExtensionRegistry::build(
+        IsaProfile::Rva23Scalar,
+        CompositionRoute::Bounded,
+        vec![three_loads.clone()]
+    )
+    .is_ok());
+
+    // On unbounded native route, even over-budget extensions are allowed when explicitly requested.
+    assert!(ExtensionRegistry::build(
+        IsaProfile::Rv64ima,
+        CompositionRoute::UnboundedNative,
+        vec![three_loads]
+    )
+    .is_ok());
+}
+
+#[test]
+fn base_oracle_distinguishes_profile_specific_encodings_and_csrs() {
+    // FLW (LOAD-FP funct3=2): base-occupied on rv64imafd, NOT occupied on rv64ima.
+    let flw_claim = EncodingClaim::new_32(0x0000_707F, 0x0000_2007);
+    assert!(find_base_encoding_collision(IsaProfile::Rv64imafd, flw_claim).is_some());
+    assert!(find_base_encoding_collision(IsaProfile::Rv64ima, flw_claim).is_none());
+
+    // RVA23 sh1add (OP funct7=0x10, funct3=2): occupied on rva23-scalar, NOT on rv64imafdc.
+    let sh1add_claim = EncodingClaim::new_32(0xFE00_707F, 0x2000_2033);
+    assert!(find_base_encoding_collision(IsaProfile::Rva23Scalar, sh1add_claim).is_some());
+    assert!(find_base_encoding_collision(IsaProfile::Rv64imafdc, sh1add_claim).is_none());
+
+    // Custom CSR ranges check.
+    assert!(is_custom_csr_address(0x800));
+    assert!(is_custom_csr_address(0xCC0));
+    assert!(is_custom_csr_address(0x5C0));
+    assert!(is_custom_csr_address(0x7C0));
+    assert!(is_custom_csr_address(0xFC0));
+    assert!(!is_custom_csr_address(0x7A0));
+    assert!(!is_custom_csr_address(0x7B0));
+    assert!(!is_custom_csr_address(0x300));
+
+    // FP CSRs occupied iff profile has FP.
+    assert!(is_base_csr_occupied(IsaProfile::Rv64imafd, 0x003));
+    assert!(!is_base_csr_occupied(IsaProfile::Rv64ima, 0x003));
+}
+
+#[test]
+fn rejects_draft_misa_bit_missing_spec_and_standard_claims_in_custom_space() {
+    // Draft extension cannot claim a standard misa letter bit (ADR-0005 §2.1.7).
+    let draft_with_misa = DummyExt::draft(
+        "p_draft_misa",
+        vec![EncodingClaim::new_32(0xFE00_707F, 0x0400_0033)],
+        vec![],
+        TransactionBudget::ZERO,
+        Some(15), // 'P' bit
+    );
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::Bounded,
+            vec![draft_with_misa]
+        ),
+        Err(ExtensionConfigError::DraftMisaBitNotAllowed { bit: 15, .. })
+    ));
+
+    // Standard/draft extension must cite non-empty spec_name and spec_version.
+    let missing_spec = Arc::new(DummyExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("no_spec", "0.1"),
+            class: ExtensionClass::StandardOrDraft {
+                spec_name: String::new(),
+                spec_version: "0.1".to_string(),
+                ratified: false,
+                misa_bit: None,
+            },
+            encodings: vec![EncodingClaim::new_32(0xFE00_707F, 0x0400_0033)],
+            csrs: vec![],
+            has_state: false,
+            context_status: ContextStatusClass::None,
+            program_buffer_eligible: true,
+            budget: TransactionBudget::ZERO,
+        },
+    });
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::Bounded,
+            vec![missing_spec]
+        ),
+        Err(ExtensionConfigError::MissingSpecCitation { .. })
+    ));
+
+    // Standard/draft extension cannot claim custom-0..3 opcode space.
+    let std_in_custom_op = DummyExt::draft(
+        "std_custom_op",
+        vec![EncodingClaim::new_32(0xFE00_707F, 0x0000_000B)],
+        vec![],
+        TransactionBudget::ZERO,
+        None,
+    );
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::Bounded,
+            vec![std_in_custom_op]
+        ),
+        Err(ExtensionConfigError::StandardOpcodeInCustomSpace {
+            example_opcode: 0x0B,
+            ..
+        })
+    ));
+
+    // Standard/draft extension cannot claim Privileged §2.1 custom CSR ranges.
+    let std_in_custom_csr = DummyExt::draft(
+        "std_custom_csr",
+        vec![],
+        vec![CsrRange::single(0x800)],
+        TransactionBudget::ZERO,
+        None,
+    );
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::Bounded,
+            vec![std_in_custom_csr]
+        ),
+        Err(ExtensionConfigError::CsrOutOfSpace { addr: 0x800, .. })
+    ));
+}

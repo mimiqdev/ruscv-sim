@@ -131,7 +131,7 @@ impl Hart {
             NativeRamBackend::new(ram.clone(), 0, RAM_SIZE),
         )));
         let mut core = RiscvCore::new_with_physical_ports(typed.clone(), typed, fetch, data);
-        core.set_isa_profile(IsaProfile::Rv64imafd);
+        core.set_isa_profile(IsaProfile::Rv64imafd).unwrap();
         core.reset(0, 0);
         core.state_mut()
             .csr

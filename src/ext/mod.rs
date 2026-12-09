@@ -1,0 +1,871 @@
+//! Pluggable ISA extension, decode overlay, and routed CSR bank architecture (ADR-0005).
+//!
+//! Extensions attach to a Machine or Hart at composition time through [`ExtensionRegistry`].
+//! Composition validates space ownership, instruction-length prefixes, exact-encoding and CSR
+//! disjointness against the selected [`IsaProfile`] base oracle and all peer extensions, and
+//! per-turn physical transaction budgets before execution begins.
+
+pub mod oracle;
+
+use crate::core::trap::ExceptionCause;
+use crate::core::PrivilegeMode;
+use crate::csr::CsrError;
+use crate::machine::IsaProfile;
+use crate::physical::PhysicalWidth;
+use std::any::Any;
+use std::fmt;
+use std::ops::RangeInclusive;
+use std::sync::Arc;
+use thiserror::Error;
+
+/// Unique identifier for a registered extension.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ExtensionId {
+    /// Extension name (for example, `"vendor_crypto"` or `"p_draft"`).
+    pub name: String,
+    /// Version or draft tag (for example, `"1.0"` or `"0.9.11"`).
+    pub version: String,
+}
+
+impl ExtensionId {
+    /// Constructs a new [`ExtensionId`].
+    pub fn new(name: impl Into<String>, version: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            version: version.into(),
+        }
+    }
+}
+
+impl fmt::Display for ExtensionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}@{}", self.name, self.version)
+    }
+}
+
+/// Architectural classification of a pluggable extension (ADR-0005 §2.1.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtensionClass {
+    /// Non-standard / vendor custom extension.
+    ///
+    /// Sets `misa.X` (bit 23). Instruction claims must stay wholly within RV64 32-bit
+    /// `custom-0..3` major opcodes and CSR claims within Privileged Spec §2.1 custom CSR ranges.
+    Custom,
+    /// Named ratified standard or draft standard extension.
+    ///
+    /// Draft extensions (`ratified: false`) must leave `misa_bit: None` (so `misa.X` and all
+    /// standard `misa` letter bits remain unaffected). Ratified optional standard extensions
+    /// (`ratified: true`) may declare their authorized standard `misa` letter bit (`0..26`,
+    /// excluding `X`). Standard/draft extensions must not claim `custom-0..3` opcodes or
+    /// Privileged Spec §2.1 custom CSR ranges.
+    StandardOrDraft {
+        spec_name: String,
+        spec_version: String,
+        ratified: bool,
+        misa_bit: Option<u8>,
+    },
+}
+
+/// Fixed instruction length of a single encoding claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InstructionLength {
+    /// 16-bit compressed encoding (only valid on `IALIGN = 16` profiles and non-custom extensions).
+    Len16,
+    /// 32-bit standard-length encoding (`bits[1:0] == 0b11` and `bits[4:2] != 0b111`).
+    Len32,
+}
+
+impl InstructionLength {
+    /// Length in bytes (`2` or `4`).
+    pub const fn bytes(self) -> u8 {
+        match self {
+            Self::Len16 => 2,
+            Self::Len32 => 4,
+        }
+    }
+}
+
+/// Semantic class of a claimed instruction for Debug Mode program-buffer eligibility (ADR-0005 §2.2.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum InstructionKind {
+    /// Register, CSR, or data-memory operation (eligible in Debug Mode program buffer unless
+    /// the extension itself is marked guest-only).
+    #[default]
+    RegisterCsrData,
+    /// Control-transfer operation (excluded from program buffer).
+    ControlTransfer,
+    /// PC-dependent operation such as `AUIPC`-like encodings (excluded from program buffer).
+    PcDependent,
+    /// Privilege-changing operation (excluded from program buffer).
+    PrivilegeChanging,
+}
+
+/// Per-encoding execution atomicity policy (ADR-0005 §2.1.3, §2.2.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ExecutionAtomicity {
+    /// Whole-instruction atomic rollback on any architectural trap (default).
+    #[default]
+    AtomicInstruction,
+    /// Precise element-granularity `vstart` resumable vector memory (Phase 3 RVV;
+    /// rejected at composition time in Phase 1 and unconditionally on bounded/TLM routes
+    /// until an ADR-0004 vector `TurnCompletionBound` amendment lands).
+    ElementResumable,
+    /// RVV fault-only-first load shortening `vl` on non-zero element faults (Phase 3 RVV;
+    /// rejected at composition time in Phase 1 and unconditionally on bounded/TLM routes
+    /// until an ADR-0004 amendment lands).
+    FaultOnlyFirst,
+}
+
+/// Architectural context-status domain owned or participated in by an extension (ADR-0005 §2.1.3, §2.2.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ContextStatusClass {
+    /// Extension does not participate in `mstatus.XS` or `mstatus.VS`.
+    #[default]
+    None,
+    /// Custom user-context state aggregated read-only into `mstatus.XS`/`sstatus.XS`.
+    UserCustomXs,
+    /// Vector context state bound to the single Hart-owned writable `mstatus.VS`/`sstatus.VS`
+    /// (permitted only for one authorized ratified RVV module).
+    VectorVs,
+}
+
+/// One fixed-length `(mask, match_bits)` instruction encoding claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EncodingClaim {
+    /// Fixed instruction length (`16-bit` or `32-bit`).
+    pub length: InstructionLength,
+    /// Bit mask specifying constrained bits.
+    pub mask: u32,
+    /// Required values for bits set in `mask` (`match_bits & !mask == 0`).
+    pub match_bits: u32,
+    /// Semantic class for Debug Mode program-buffer eligibility.
+    pub kind: InstructionKind,
+    /// Per-encoding execution atomicity policy.
+    pub atomicity: ExecutionAtomicity,
+}
+
+impl EncodingClaim {
+    /// Creates a 32-bit `RegisterCsrData` / `AtomicInstruction` encoding claim.
+    pub const fn new_32(mask: u32, match_bits: u32) -> Self {
+        Self {
+            length: InstructionLength::Len32,
+            mask,
+            match_bits,
+            kind: InstructionKind::RegisterCsrData,
+            atomicity: ExecutionAtomicity::AtomicInstruction,
+        }
+    }
+
+    /// Creates a 16-bit `RegisterCsrData` / `AtomicInstruction` encoding claim.
+    pub const fn new_16(mask: u16, match_bits: u16) -> Self {
+        Self {
+            length: InstructionLength::Len16,
+            mask: mask as u32,
+            match_bits: match_bits as u32,
+            kind: InstructionKind::RegisterCsrData,
+            atomicity: ExecutionAtomicity::AtomicInstruction,
+        }
+    }
+
+    /// Overrides the instruction semantic kind (for example, `ControlTransfer` or `PcDependent`).
+    pub const fn with_kind(mut self, kind: InstructionKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    /// Overrides the per-encoding execution atomicity policy.
+    pub const fn with_atomicity(mut self, atomicity: ExecutionAtomicity) -> Self {
+        self.atomicity = atomicity;
+        self
+    }
+
+    /// True if `raw` matches this claim's `(mask, match_bits)` pattern.
+    #[inline]
+    pub const fn matches(self, raw: u32) -> bool {
+        (raw & self.mask) == self.match_bits
+    }
+}
+
+/// Inclusive 12-bit CSR address range claimed by an extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CsrRange {
+    pub start: u16,
+    pub end: u16,
+}
+
+impl CsrRange {
+    /// Single CSR address claim.
+    pub const fn single(addr: u16) -> Self {
+        Self {
+            start: addr,
+            end: addr,
+        }
+    }
+
+    /// Inclusive CSR address range claim.
+    pub const fn inclusive(start: u16, end: u16) -> Self {
+        Self { start, end }
+    }
+
+    /// Iterates over all addresses in the range.
+    pub fn iter(self) -> RangeInclusive<u16> {
+        self.start..=self.end
+    }
+}
+
+/// Worst-case per-instruction physical-access footprint declared by an extension (ADR-0005 §2.1.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TransactionBudget {
+    /// Maximum number of data-side Sv39 translation invocations one instruction can perform,
+    /// counting every invocation including repeated walks to the same page.
+    pub max_data_translations: u64,
+    /// Maximum explicit data-access, snapshot, and rollback physical transactions one instruction
+    /// can issue.
+    pub max_data_transactions: u64,
+}
+
+impl TransactionBudget {
+    /// Pure register/CSR extension with zero data-side physical accesses.
+    pub const ZERO: Self = Self {
+        max_data_translations: 0,
+        max_data_transactions: 0,
+    };
+
+    /// Worst-case data-side physical transactions: `max_data_translations * 5 + max_data_transactions`.
+    pub const fn data_side_transactions(self) -> Option<u64> {
+        match self.max_data_translations.checked_mul(5) {
+            Some(walks) => walks.checked_add(self.max_data_transactions),
+            None => None,
+        }
+    }
+}
+
+/// Route policy for composition-time transaction-budget enforcement (ADR-0005 §2.1.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompositionRoute {
+    /// Bounded / TLM route: enforces `worst_case_fetch + data_side <= 18 / 33`.
+    #[default]
+    Bounded,
+    /// Explicitly opted-in unbounded native-only route (never valid on TLM).
+    UnboundedNative,
+}
+
+/// Two-bit user-context extension status (`mstatus.XS` / `sstatus.XS`, Privileged Spec §3.1.6.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[repr(u8)]
+pub enum ExtensionStatus {
+    #[default]
+    Off = 0,
+    Initial = 1,
+    Clean = 2,
+    Dirty = 3,
+}
+
+impl ExtensionStatus {
+    /// Converts a 2-bit encoding (`0..=3`) to [`ExtensionStatus`].
+    pub const fn from_bits(bits: u64) -> Self {
+        match bits & 0b11 {
+            0 => Self::Off,
+            1 => Self::Initial,
+            2 => Self::Clean,
+            _ => Self::Dirty,
+        }
+    }
+
+    /// Aggregates two extension statuses per Privileged Spec §3.1.6.6:
+    /// `Dirty > Clean > Initial > Off`.
+    pub const fn aggregate(self, other: Self) -> Self {
+        if (self as u8) >= (other as u8) {
+            self
+        } else {
+            other
+        }
+    }
+}
+
+/// Structured side-effect flags returned by a routed CSR bank write or extension instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CsrSideEffects {
+    /// Bumps the Hart's translation epoch, invalidating cached software-TLB entries.
+    pub translation_epoch_changed: bool,
+    /// Invalidates the Hart's fast basic-block cache.
+    pub invalidate_fast_cache: bool,
+    /// Signals that extension `XS` status may have changed (re-synthesizes `mstatus`/`sstatus` `XS` and `SD`).
+    pub xs_status_changed: bool,
+    /// Signals that vector architectural state was mutated (marks Hart-owned `mstatus.VS`/`sstatus.VS` `Dirty` and updates `SD`).
+    pub vs_status_changed: bool,
+}
+
+/// Result of a routed CSR bank write (ADR-0005 §2.3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CsrWriteOutcome {
+    /// WARL-legalized value stored by the bank (recorded directly without a post-write re-read).
+    pub new_value: u64,
+    /// Structured Hart side-effect flags.
+    pub side_effects: CsrSideEffects,
+}
+
+/// Context passed to a routed CSR bank on read/write dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CsrAccessContext {
+    /// Effective privilege mode of the access.
+    pub privilege: PrivilegeMode,
+    /// True for Debug Module abstract CSR access (`debug_read_csr`/`debug_write_csr`).
+    pub is_debug_abstract: bool,
+    /// Current `menvcfg` value.
+    pub menvcfg: u64,
+    /// Current `senvcfg` value.
+    pub senvcfg: u64,
+    /// Current `mcounteren` value.
+    pub mcounteren: u64,
+    /// Current `scounteren` value.
+    pub scounteren: u64,
+}
+
+/// Immutable composition-time descriptor for a pluggable ISA/CSR extension (ADR-0005 §2.1.3).
+#[derive(Debug, Clone)]
+pub struct ExtensionDescriptor {
+    /// Unique name and version/draft tag.
+    pub id: ExtensionId,
+    /// Custom vs standard/draft classification.
+    pub class: ExtensionClass,
+    /// Claimed fixed-length instruction encoding domains.
+    pub encodings: Vec<EncodingClaim>,
+    /// Claimed 12-bit CSR address ranges.
+    pub csrs: Vec<CsrRange>,
+    /// Whether this extension owns per-Hart architectural state.
+    pub has_state: bool,
+    /// Context-status domain (`None`, `UserCustomXs`, or `VectorVs`).
+    pub context_status: ContextStatusClass,
+    /// Whether `RegisterCsrData` instructions in this extension are eligible in Debug Mode
+    /// program buffers (`false` marks the extension guest-only).
+    pub program_buffer_eligible: bool,
+    /// Per-instruction worst-case physical-access footprint.
+    pub budget: TransactionBudget,
+}
+
+impl ExtensionDescriptor {
+    /// True if this extension participates in read-only `mstatus.XS` aggregation.
+    #[inline]
+    pub const fn tracks_xs(&self) -> bool {
+        matches!(self.context_status, ContextStatusClass::UserCustomXs)
+    }
+
+    /// True if this extension is bound to Hart-owned writable `mstatus.VS`.
+    #[inline]
+    pub const fn tracks_vs(&self) -> bool {
+        matches!(self.context_status, ContextStatusClass::VectorVs)
+    }
+}
+
+/// Per-Hart architectural extension state stored inside `CoreState`/`CsrFile` (ADR-0005 §2.2.3).
+///
+/// Cloning is used for atomic staged-step snapshots and trap rollback; resetting creates a
+/// fresh instance via [`IsaExtension::init_state`].
+pub trait ExtensionState: Any + Send + Sync + fmt::Debug {
+    /// Clones this per-Hart state for atomic staged-step rollback.
+    fn clone_box(&self) -> Box<dyn ExtensionState>;
+
+    /// Upcasts to `&dyn Any` for concrete downcasting inside the owning extension.
+    fn as_any(&self) -> &dyn Any;
+
+    /// Upcasts to `&mut dyn Any` for concrete downcasting inside the owning extension.
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+
+    /// Current 2-bit `XS` user-context status (only consulted when `descriptor.tracks_xs` is true).
+    fn xs_status(&self) -> ExtensionStatus {
+        ExtensionStatus::Off
+    }
+}
+
+/// Default empty state for stateless extensions.
+#[derive(Debug, Clone, Default)]
+pub struct EmptyExtensionState;
+
+impl ExtensionState for EmptyExtensionState {
+    fn clone_box(&self) -> Box<dyn ExtensionState> {
+        Box::new(self.clone())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Decoded extension instruction passed to [`IsaExtension::execute`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtensionInstruction {
+    /// Raw fetched bits (16-bit zero-extended in low half for `Len16`, full 32-bit for `Len32`).
+    pub raw: u32,
+    /// Fetched instruction length (`Len16` or `Len32`).
+    pub length: InstructionLength,
+    /// Index of the matched [`EncodingClaim`] within the extension's descriptor.
+    pub claim_index: usize,
+}
+
+/// Outcome returned by a retired extension instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExtensionExecOutcome {
+    /// Optional Hart-level side-effect flags (e.g., TLB/fast-cache invalidation, `XS` change).
+    pub side_effects: CsrSideEffects,
+}
+
+/// Error returned by an extension instruction during execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtensionExecError {
+    /// Architectural exception trap. For `IllegalInstruction`, `tval: None` uses the Hart's
+    /// profile-specific `illegal_word_tval(raw)`.
+    Trap {
+        cause: ExceptionCause,
+        tval: Option<u64>,
+    },
+    /// Deterministic simulator failure (e.g., budget overshoot, failed multi-chunk rollback,
+    /// or backend/protocol error). Emits no guest trap or retirement record.
+    SimulatorFailure(String),
+    /// Unknown external completion on a physical access. Latches the Hart's sticky terminal
+    /// quarantine, emits no guest trap or retirement record, and blocks subsequent grants.
+    UnknownCompletion(String),
+}
+
+impl ExtensionExecError {
+    /// Convenience constructor for an illegal-instruction trap using the profile-compliant `tval`.
+    pub const fn illegal_instruction() -> Self {
+        Self::Trap {
+            cause: ExceptionCause::IllegalInstruction,
+            tval: None,
+        }
+    }
+}
+
+/// One chunk in a multi-chunk physical store executed with snapshot/rollback protection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtensionStoreChunk {
+    /// Guest virtual address of this chunk.
+    pub vaddr: u64,
+    /// Access width (1, 2, 4, or 8 bytes; must be naturally aligned or handled per chunk).
+    pub width: PhysicalWidth,
+    /// Little-endian payload bytes (only the first `width.bytes()` bytes are used).
+    pub bytes: [u8; 8],
+}
+
+/// Hart-mediated execution context passed to [`IsaExtension::execute`].
+///
+/// Extensions never access host RAM pointers directly; every memory access traverses Sv39
+/// translation, permission checks, `PhysicalDataAccess`, observation journaling, and
+/// transaction-budget enforcement.
+pub trait ExtensionHost {
+    /// Architectural PC of the currently executing instruction.
+    fn pc(&self) -> u64;
+    /// Current privilege mode (always `Machine` inside Debug Mode program buffer).
+    fn privilege(&self) -> PrivilegeMode;
+    /// Active base [`IsaProfile`].
+    fn isa(&self) -> IsaProfile;
+    /// True when executing inside a Debug Mode program buffer.
+    fn in_debug_program_buffer(&self) -> bool;
+
+    /// Reads GPR `x0..x31` (`x0` always returns `0`).
+    fn read_gpr(&self, index: u8) -> u64;
+    /// Writes GPR `x0..x31` (`x0` writes are ignored; non-zero writes are recorded for observation).
+    fn write_gpr(&mut self, index: u8, value: u64);
+
+    /// Sets the next architectural PC (marks `branch_taken = true`). Checks `IALIGN` legality
+    /// and rejects control transfers in Debug Mode program buffers.
+    fn set_next_pc(&mut self, target: u64) -> Result<(), ExtensionExecError>;
+
+    /// Borrows this extension's staged per-Hart architectural state.
+    fn state(&self) -> &dyn ExtensionState;
+    /// Mutably borrows this extension's staged per-Hart architectural state.
+    fn state_mut(&mut self) -> &mut dyn ExtensionState;
+
+    /// Translates `vaddr` and loads `width` bytes through the Hart's physical data port.
+    fn load(&mut self, vaddr: u64, width: PhysicalWidth) -> Result<[u8; 8], ExtensionExecError>;
+
+    /// Translates `vaddr` and stores `width` bytes through the Hart's physical data port.
+    fn store(
+        &mut self,
+        vaddr: u64,
+        width: PhysicalWidth,
+        bytes: &[u8],
+    ) -> Result<(), ExtensionExecError>;
+
+    /// Executes a multi-chunk store with snapshot-read + write + rollback-on-late-rejection
+    /// semantics per ADR-0002 / ADR-0005 §2.2.2.
+    ///
+    /// - Translates every chunk first (preserving committed Sv39 PTE A/D updates if a later chunk
+    ///   faults).
+    /// - Snapshots original backing bytes before writing.
+    /// - On late `TargetRejected`, restores prior chunks from snapshots; if restoration succeeds,
+    ///   returns `StoreAccessFault` with zero explicit staged write observations; if restoration
+    ///   fails, returns `SimulatorFailure`.
+    /// - On any `UnknownCompletion` (including the first write), returns `UnknownCompletion`.
+    fn store_multi_chunk(
+        &mut self,
+        chunks: &[ExtensionStoreChunk],
+    ) -> Result<(), ExtensionExecError>;
+}
+
+/// Pluggable ISA and/or CSR extension trait (ADR-0005).
+pub trait IsaExtension: Send + Sync + fmt::Debug {
+    /// Returns the immutable composition-time descriptor for this extension.
+    fn descriptor(&self) -> &ExtensionDescriptor;
+
+    /// Creates fresh per-Hart architectural state (called at composition and on every reset).
+    fn init_state(&self) -> Box<dyn ExtensionState> {
+        Box::new(EmptyExtensionState)
+    }
+
+    /// Executes one matched instruction inside the Hart's staged transition boundary.
+    fn execute(
+        &self,
+        _instr: ExtensionInstruction,
+        _host: &mut dyn ExtensionHost,
+    ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+        Err(ExtensionExecError::illegal_instruction())
+    }
+
+    /// Architectural CSR read dispatched after centralized privilege checks.
+    ///
+    /// Takes `&mut dyn ExtensionState` so read-side-effecting CSRs (or read-counting banks)
+    /// can update state accurately on architectural Zicsr reads.
+    fn read_csr(
+        &self,
+        _state: &mut dyn ExtensionState,
+        addr: u16,
+        _ctx: CsrAccessContext,
+    ) -> Result<u64, CsrError> {
+        Err(CsrError::InvalidAddress(addr))
+    }
+
+    /// Non-mutating CSR inspection used by `CsrFile::read(&self, ...)` and `debug_read_csr(&self, ...)`.
+    fn inspect_csr(
+        &self,
+        _state: &dyn ExtensionState,
+        addr: u16,
+        _ctx: CsrAccessContext,
+    ) -> Result<u64, CsrError> {
+        Err(CsrError::InvalidAddress(addr))
+    }
+
+    /// Architectural CSR write dispatched after centralized privilege and read-only checks.
+    ///
+    /// Returns the WARL-legalized `new_value` stored by the bank and any structured side effects,
+    /// eliminating any post-write re-read.
+    fn write_csr(
+        &self,
+        _state: &mut dyn ExtensionState,
+        addr: u16,
+        _value: u64,
+        _ctx: CsrAccessContext,
+    ) -> Result<CsrWriteOutcome, CsrError> {
+        Err(CsrError::InvalidAddress(addr))
+    }
+}
+
+/// Deterministic composition-time validation error (ADR-0005 §2.1.4–2.1.6).
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ExtensionConfigError {
+    #[error("extension identifier must have non-empty name and version")]
+    InvalidIdentifier,
+    #[error("duplicate extension identifier `{0}`")]
+    DuplicateExtensionId(String),
+    #[error("extension `{ext}` claim #{claim_index} has bits set in match_bits ({match_bits:#010x}) outside mask ({mask:#010x})")]
+    InvalidMaskMatch {
+        ext: String,
+        claim_index: usize,
+        mask: u32,
+        match_bits: u32,
+    },
+    #[error("extension `{ext}` claim #{claim_index} has invalid {length:?} prefix for mask={mask:#010x} match={match_bits:#010x}")]
+    InvalidLengthPrefix {
+        ext: String,
+        claim_index: usize,
+        length: InstructionLength,
+        mask: u32,
+        match_bits: u32,
+    },
+    #[error("extension `{ext}` claim #{claim_index} claims a 16-bit encoding on IALIGN=32 profile `{profile}`")]
+    CompressedOnIalign32 {
+        ext: String,
+        claim_index: usize,
+        profile: &'static str,
+    },
+    #[error("custom extension `{ext}` claim #{claim_index} cannot claim 16-bit encodings on RV64")]
+    CustomCompressedNotAllowed { ext: String, claim_index: usize },
+    #[error("custom extension `{ext}` claim #{claim_index} falls outside RV64 custom-0..3 major opcodes (example opcode {example_opcode:#04x})")]
+    CustomOpcodeOutOfSpace {
+        ext: String,
+        claim_index: usize,
+        example_opcode: u8,
+    },
+    #[error("extension `{ext}` CSR range {start:#05x}..={end:#05x} is invalid")]
+    InvalidCsrRange { ext: String, start: u16, end: u16 },
+    #[error("extension `{ext}` claims CSR {addr:#05x} which is outside its permitted CSR space ({reason})")]
+    CsrOutOfSpace {
+        ext: String,
+        addr: u16,
+        reason: &'static str,
+    },
+    #[error("extension `{ext}` declares invalid misa bit {bit}")]
+    InvalidMisaBit { ext: String, bit: u8 },
+    #[error("draft extension `{ext}` cannot declare a standard misa bit ({bit})")]
+    DraftMisaBitNotAllowed { ext: String, bit: u8 },
+    #[error("standard/draft extension `{ext}` must cite non-empty spec_name and spec_version")]
+    MissingSpecCitation { ext: String },
+    #[error("standard/draft extension `{ext}` claim #{claim_index} cannot claim custom opcode space (example opcode {example_opcode:#04x})")]
+    StandardOpcodeInCustomSpace {
+        ext: String,
+        claim_index: usize,
+        example_opcode: u8,
+    },
+    #[error("extension `{ext}` claim #{claim_index} collides with base profile `{profile}` encoding (example {example_word:#010x})")]
+    BaseEncodingCollision {
+        ext: String,
+        claim_index: usize,
+        profile: &'static str,
+        example_word: u32,
+    },
+    #[error(
+        "extension `{ext}` claims CSR {addr:#05x} already occupied by base profile `{profile}`"
+    )]
+    BaseCsrCollision {
+        ext: String,
+        addr: u16,
+        profile: &'static str,
+    },
+    #[error("encoding conflict between `{ext_a}` (claim #{claim_a}) and `{ext_b}` (claim #{claim_b}) (example {example_word:#010x})")]
+    EncodingConflict {
+        ext_a: String,
+        claim_a: usize,
+        ext_b: String,
+        claim_b: usize,
+        example_word: u32,
+    },
+    #[error("CSR conflict at {addr:#05x} between `{ext_a}` and `{ext_b}`")]
+    CsrConflict {
+        ext_a: String,
+        ext_b: String,
+        addr: u16,
+    },
+    #[error("extension `{ext}` declares unauthorized standard misa bit {bit}")]
+    UnauthorizedMisaBit { ext: String, bit: u8 },
+    #[error("duplicate standard misa bit {bit} claimed by `{first}` and `{second}`")]
+    DuplicateMisaBit {
+        first: String,
+        second: String,
+        bit: u8,
+    },
+    #[error("extension `{ext}` requires ratified StandardOrDraft class to claim ContextStatusClass::VectorVs")]
+    VectorVsRequiresRatifiedStandard { ext: String },
+    #[error(
+        "multiple ContextStatusClass::VectorVs extensions registered (`{first}` and `{second}`)"
+    )]
+    DuplicateVectorVsExtension { first: String, second: String },
+    #[error("extension `{ext}` claim #{claim_index} declares unsupported execution atomicity {atomicity:?} (Phase 3 RVV only)")]
+    UnsupportedExecutionAtomicity {
+        ext: String,
+        claim_index: usize,
+        atomicity: ExecutionAtomicity,
+    },
+    #[error("extension `{ext}` worst-case transaction total ({total:?}) exceeds bounded limit {limit} for profile `{profile}`")]
+    TransactionBudgetExceeded {
+        ext: String,
+        profile: &'static str,
+        total: Option<u64>,
+        limit: u64,
+    },
+}
+
+/// Resolved match in the decode overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MatchedExtension {
+    pub ext_index: usize,
+    pub claim_index: usize,
+    pub claim: EncodingClaim,
+}
+
+/// Immutable, validated set of pluggable ISA/CSR extensions composed for one [`IsaProfile`].
+#[derive(Debug)]
+pub struct ExtensionRegistry {
+    isa: IsaProfile,
+    route: CompositionRoute,
+    extensions: Vec<Arc<dyn IsaExtension>>,
+    /// Direct 12-bit CSR address -> extension index lookup table (`None` = unmapped).
+    csr_map: Box<[Option<u16>; 4096]>,
+    /// Precomputed 16-bit claims: `(ext_index, claim_index, claim)`.
+    claims_16: Vec<(usize, usize, EncodingClaim)>,
+    /// Precomputed 32-bit claims: `(ext_index, claim_index, claim)`.
+    claims_32: Vec<(usize, usize, EncodingClaim)>,
+    /// True if at least one `ExtensionClass::Custom` extension is registered (`misa.X == 1`).
+    has_custom: bool,
+    /// Additional ratified standard `misa` bits declared by `StandardOrDraft` extensions.
+    extra_misa_bits: u64,
+    /// True if at least one extension tracks `mstatus.XS`.
+    has_xs_extensions: bool,
+    /// Index of the sole `ContextStatusClass::VectorVs` extension, if registered.
+    vector_vs_ext_index: Option<usize>,
+}
+
+impl ExtensionRegistry {
+    /// Builds and validates an [`ExtensionRegistry`] for `isa` and `route`, prepending any
+    /// built-in recipe modules for `isa` so an empty caller list retains recipe defaults.
+    pub fn build(
+        isa: IsaProfile,
+        route: CompositionRoute,
+        caller_extensions: Vec<Arc<dyn IsaExtension>>,
+    ) -> Result<Self, ExtensionConfigError> {
+        let mut extensions = isa.builtin_extensions();
+        extensions.extend(caller_extensions);
+        oracle::validate_extensions(isa, route, &extensions)?;
+
+        let mut csr_map = Box::new([None; 4096]);
+        let mut claims_16 = Vec::new();
+        let mut claims_32 = Vec::new();
+        let mut has_custom = false;
+        let mut extra_misa_bits = 0u64;
+        let mut has_xs_extensions = false;
+        let mut vector_vs_ext_index = None;
+
+        for (ext_idx, ext) in extensions.iter().enumerate() {
+            let desc = ext.descriptor();
+            match &desc.class {
+                ExtensionClass::Custom => has_custom = true,
+                ExtensionClass::StandardOrDraft {
+                    misa_bit: Some(bit),
+                    ..
+                } => {
+                    extra_misa_bits |= 1u64 << (*bit as u32);
+                }
+                ExtensionClass::StandardOrDraft { misa_bit: None, .. } => {}
+            }
+            if desc.tracks_xs() {
+                has_xs_extensions = true;
+            }
+            if desc.tracks_vs() {
+                vector_vs_ext_index = Some(ext_idx);
+            }
+            for (claim_idx, &claim) in desc.encodings.iter().enumerate() {
+                match claim.length {
+                    InstructionLength::Len16 => claims_16.push((ext_idx, claim_idx, claim)),
+                    InstructionLength::Len32 => claims_32.push((ext_idx, claim_idx, claim)),
+                }
+            }
+            for range in &desc.csrs {
+                for addr in range.iter() {
+                    csr_map[addr as usize] = Some(ext_idx as u16);
+                }
+            }
+        }
+
+        Ok(Self {
+            isa,
+            route,
+            extensions,
+            csr_map,
+            claims_16,
+            claims_32,
+            has_custom,
+            extra_misa_bits,
+            has_xs_extensions,
+            vector_vs_ext_index,
+        })
+    }
+
+    /// Base [`IsaProfile`] this registry was validated against.
+    pub const fn isa(&self) -> IsaProfile {
+        self.isa
+    }
+
+    /// Composition route policy used to validate transaction budgets.
+    pub const fn route(&self) -> CompositionRoute {
+        self.route
+    }
+
+    /// True if no extensions are registered.
+    pub fn is_empty(&self) -> bool {
+        self.extensions.is_empty()
+    }
+
+    /// Number of registered extensions.
+    pub fn len(&self) -> usize {
+        self.extensions.len()
+    }
+
+    /// Registered extension slice.
+    pub fn extensions(&self) -> &[Arc<dyn IsaExtension>] {
+        &self.extensions
+    }
+
+    /// Composed `misa` value for this profile + extension set (ADR-0005 §2.1.7).
+    pub fn composed_misa(&self) -> u64 {
+        let mut misa = self.isa.misa_value() | self.extra_misa_bits;
+        if self.has_custom {
+            misa |= crate::csr::MISA_X_BIT;
+        }
+        misa
+    }
+
+    /// True when at least one registered extension participates in `mstatus.XS`.
+    pub const fn has_xs_extensions(&self) -> bool {
+        self.has_xs_extensions
+    }
+
+    /// True when a ratified `ContextStatusClass::VectorVs` extension is registered.
+    pub const fn has_vector_vs(&self) -> bool {
+        self.vector_vs_ext_index.is_some()
+    }
+
+    /// Extension index of the registered `VectorVs` module, if any.
+    pub const fn vector_vs_ext_index(&self) -> Option<usize> {
+        self.vector_vs_ext_index
+    }
+
+    /// Allocates fresh per-Hart extension states for all registered extensions.
+    pub(crate) fn init_states(&self) -> Vec<Box<dyn ExtensionState>> {
+        self.extensions.iter().map(|ext| ext.init_state()).collect()
+    }
+
+    /// Looks up the owning extension index for a 12-bit CSR address.
+    #[inline]
+    pub(crate) fn lookup_csr_owner(&self, addr: u16) -> Option<usize> {
+        if addr > 0xFFF {
+            return None;
+        }
+        self.csr_map[addr as usize].map(usize::from)
+    }
+
+    /// Looks up an instruction in the decode overlay (called only when the raw bits are not
+    /// claimed as an enabled base-profile instruction).
+    #[inline]
+    pub(crate) fn lookup_instruction(
+        &self,
+        raw: u32,
+        length_bytes: u8,
+    ) -> Option<MatchedExtension> {
+        let claims = if length_bytes == 2 {
+            &self.claims_16
+        } else {
+            &self.claims_32
+        };
+        for &(ext_index, claim_index, claim) in claims {
+            if claim.matches(raw) {
+                return Some(MatchedExtension {
+                    ext_index,
+                    claim_index,
+                    claim,
+                });
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+#[path = "fast_fallback_tests.rs"]
+mod fast_fallback_tests;
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;

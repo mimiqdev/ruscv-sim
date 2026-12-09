@@ -607,13 +607,13 @@ fn capture_fact(
     let counters = [
         ruscv_sim::csr::CsrAccess {
             addr: MINSTRET,
-            old_value: index as u64,
+            old_value: Some(index as u64),
             new_value: index as u64 + 1,
             wrote: true,
         },
         ruscv_sim::csr::CsrAccess {
             addr: MCYCLE,
-            old_value: mcycle_old,
+            old_value: Some(mcycle_old),
             new_value: mcycle_old + 1,
             wrote: true,
         },
@@ -762,7 +762,14 @@ impl ObservationSink for FactSink {
                 .effects
                 .csr
                 .iter()
-                .map(|a| [a.addr as u64, a.old_value, a.new_value, u64::from(a.wrote)])
+                .map(|a| {
+                    [
+                        a.addr as u64,
+                        a.old_value.unwrap_or(0),
+                        a.new_value,
+                        u64::from(a.wrote),
+                    ]
+                })
                 .collect(),
             fpr: c
                 .effects

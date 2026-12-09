@@ -1,11 +1,11 @@
 --- a/src/core/mod.rs
 +++ b/src/core/mod.rs
-@@ -1644,7 +1644,7 @@
-         if self.is_illegal_encoding(&decoded)
-             || self
-                 .debug_word
--                .is_some_and(|_| Self::debug_forbidden(&decoded))
-+                .is_some_and(|_| instruction_length == 4 && Self::debug_forbidden(&decoded))
+@@ -1622,7 +1622,7 @@
+ 
+         if self
+             .debug_word
+-            .is_some_and(|_| Self::debug_forbidden(&decoded))
++            .is_some_and(|_| instruction_length == 4 && Self::debug_forbidden(&decoded))
          {
              return self.enter_trap(
                  Trap::Exception(ExceptionCause::IllegalInstruction),

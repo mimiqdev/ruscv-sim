@@ -1,9 +1,9 @@
---- i/src/core/mod.rs
-+++ w/src/core/mod.rs
-@@ -1066,6 +1066,10 @@
-             software_tlb: None,
+--- a/src/core/mod.rs
++++ b/src/core/mod.rs
+@@ -515,6 +515,10 @@
+             extensions: None,
          };
-         core.set_isa_profile(crate::machine::IsaProfile::Rv64ima);
+         let _ = core.set_isa_profile(crate::machine::IsaProfile::Rv64ima);
 +        // The intended defect: the CSR state is rebuilt from a different
 +        // profile than the one this constructor selected, so `misa`
 +        // advertises GC while `self.isa` stays `rv64ima` until `reset()`.

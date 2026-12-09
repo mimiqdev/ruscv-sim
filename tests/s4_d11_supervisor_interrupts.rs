@@ -413,11 +413,11 @@ fn interrupt_entry_fetches_nothing_and_matches_with_observation_off() {
             .map(|write| (write.addr, write.old_value, write.new_value))
             .collect::<Vec<_>>(),
         vec![
-            (machine::MEPC, 0, 0),
-            (machine::MCAUSE, 0, (1 << 63) | 9),
-            (machine::MTVAL, 0, 0),
-            (machine::MSTATUS, 0xA_0000_0000, 0xA_0000_0000),
-            (machine::MCYCLE, 0, 1),
+            (machine::MEPC, Some(0), 0),
+            (machine::MCAUSE, Some(0), (1 << 63) | 9),
+            (machine::MTVAL, Some(0), 0),
+            (machine::MSTATUS, Some(0xA_0000_0000), 0xA_0000_0000),
+            (machine::MCYCLE, Some(0), 1),
         ]
     );
 }

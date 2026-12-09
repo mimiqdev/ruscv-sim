@@ -167,7 +167,7 @@ fn ported_core_at(isa: IsaProfile, base: u64) -> (RiscvCore, Arc<Mutex<SimpleMem
         NativeRamBackend::new(ram.clone(), 0, RAM_SIZE),
     )));
     let mut core = RiscvCore::new_with_physical_ports(typed.clone(), typed, fetch, data);
-    core.set_isa_profile(isa);
+    core.set_isa_profile(isa).unwrap();
     core.reset(0, base);
     (core, ram)
 }
@@ -1259,7 +1259,7 @@ fn traced_core(isa: IsaProfile) -> (RiscvCore, SharedRam, TraceCalls) {
         calls: calls.clone(),
     })));
     let mut core = RiscvCore::new_with_physical_ports(typed.clone(), typed, fetch, data);
-    core.set_isa_profile(isa);
+    core.set_isa_profile(isa).unwrap();
     core.reset(0, 0);
     (core, ram, calls)
 }

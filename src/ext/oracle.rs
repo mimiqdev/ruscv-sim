@@ -1,0 +1,706 @@
+//! Authoritative per-profile base-occupied encoding/CSR oracle and composition-time validation
+//! (ADR-0005 §2.1.4–2.1.6).
+
+use super::{
+    CompositionRoute, ContextStatusClass, EncodingClaim, ExecutionAtomicity, ExtensionClass,
+    ExtensionConfigError, InstructionLength, IsaExtension,
+};
+use crate::blocking::{
+    MAX_GUEST_TRANSACTIONS_PER_TURN, RVA23_SCALAR_MAX_GUEST_TRANSACTIONS_PER_TURN,
+};
+use crate::machine::IsaProfile;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+/// Designated RV64 32-bit custom major opcodes (Unprivileged Spec).
+const CUSTOM_OPCODES: [u8; 4] = [0x0B, 0x2B, 0x5B, 0x7B];
+
+/// Worst-case instruction fetch transactions per turn for `isa` (ADR-0005 §2.1.6).
+///
+/// - `IALIGN = 16` (`rv64imac`, `rv64imafdc`, `rva23-scalar`): 2 straddling parcels × 6 tx = 12.
+/// - `IALIGN = 32` (`rv64ima`, `rv64imafd`): 1 aligned word × 6 tx = 6.
+pub fn worst_case_fetch_transactions(isa: IsaProfile) -> u64 {
+    if isa.allows_compressed() {
+        12
+    } else {
+        6
+    }
+}
+
+/// Bounded per-turn guest physical-transaction limit for `isa` (ADR-0004 / ADR-0005 §2.1.6).
+pub fn bounded_turn_transaction_limit(isa: IsaProfile) -> u64 {
+    if isa.has_rva23_scalar() {
+        RVA23_SCALAR_MAX_GUEST_TRANSACTIONS_PER_TURN
+    } else {
+        MAX_GUEST_TRANSACTIONS_PER_TURN
+    }
+}
+
+/// Returns true iff `addr` lies in the RISC-V Privileged Spec §2.1 designated custom CSR ranges.
+pub const fn is_custom_csr_address(addr: u16) -> bool {
+    matches!(
+        addr,
+        // U-mode R/W
+        0x800..=0x8FF
+        // U-mode RO
+        | 0xCC0..=0xCFF
+        // S-mode R/W
+        | 0x5C0..=0x5FF
+        | 0x9C0..=0x9FF
+        // S-mode RO
+        | 0xDC0..=0xDFF
+        // M-mode R/W
+        | 0x7C0..=0x7FF
+        | 0xBC0..=0xBFF
+        // M-mode RO
+        | 0xFC0..=0xFFF
+    )
+}
+
+/// Returns true iff `addr` is occupied by the selected base `IsaProfile` (or exclusively owned
+/// by the Debug Module `0x7B0..=0x7BF`).
+pub fn is_base_csr_occupied(isa: IsaProfile, addr: u16) -> bool {
+    // Internal Debug Module CSRs (0x7B0..=0x7BF) are always owned by Debug Mode.
+    if (0x7B0..=0x7BF).contains(&addr) {
+        return true;
+    }
+    // Floating-point CSRs exist when the base profile has FP state.
+    if isa.has_fp() && crate::csr::is_fp_csr(addr) {
+        return true;
+    }
+    // Standard backed CSRs + views + read-only-zero CSRs in CsrFile.
+    matches!(
+        addr,
+        crate::csr::machine::MVENDORID
+            | crate::csr::machine::MARCHID
+            | crate::csr::machine::MIMPID
+            | crate::csr::machine::MHARTID
+            | crate::csr::machine::MCONFIGPTR
+            | crate::csr::machine::MSTATUS
+            | crate::csr::machine::MISA
+            | crate::csr::machine::MEDELEG
+            | crate::csr::machine::MIDELEG
+            | crate::csr::machine::MIE
+            | crate::csr::machine::MTVEC
+            | crate::csr::machine::MCOUNTEREN
+            | crate::csr::machine::MENVCFG
+            | crate::csr::machine::MCOUNTINHIBIT
+            | crate::csr::machine::MCYCLE
+            | crate::csr::machine::MINSTRET
+            | crate::csr::machine::MSCRATCH
+            | crate::csr::machine::MEPC
+            | crate::csr::machine::MCAUSE
+            | crate::csr::machine::MTVAL
+            | crate::csr::machine::MIP
+            | crate::csr::supervisor::SSTATUS
+            | crate::csr::supervisor::SIE
+            | crate::csr::supervisor::STVEC
+            | crate::csr::supervisor::SCOUNTEREN
+            | crate::csr::supervisor::SENVCFG
+            | crate::csr::supervisor::SSCRATCH
+            | crate::csr::supervisor::SEPC
+            | crate::csr::supervisor::SCAUSE
+            | crate::csr::supervisor::STVAL
+            | crate::csr::supervisor::SIP
+            | crate::csr::supervisor::SATP
+            | crate::csr::supervisor::STIMECMP
+            | crate::csr::unprivileged::CYCLE
+            | crate::csr::unprivileged::TIME
+            | crate::csr::unprivileged::INSTRET
+            // pmpaddr0..pmpaddr63
+            | 0x3B0..=0x3EF
+            // mhpmcounter3..mhpmcounter31
+            | 0xB03..=0xB1F
+            // mhpmevent3..mhpmevent31
+            | 0x323..=0x33F
+    ) || ((0x3A0..=0x3AF).contains(&addr) && (addr & 1) == 0)
+}
+
+/// Checks whether two valid `(mask, match_bits)` domains overlap, returning one colliding word
+/// when they do.
+#[inline]
+pub const fn pattern_overlap_example(m1: u32, v1: u32, m2: u32, v2: u32) -> Option<u32> {
+    if ((m1 & m2) & (v1 ^ v2)) == 0 {
+        Some(v1 | v2)
+    } else {
+        None
+    }
+}
+
+/// Exact-encoding `(mask, match_bits)` patterns occupied by RV64IMA + Zicsr + Zifencei (all profiles).
+const BASE_RV64IMA_32: &[(u32, u32)] = &[
+    // LUI, AUIPC, JAL
+    (0x0000_007F, 0x0000_0037),
+    (0x0000_007F, 0x0000_0017),
+    (0x0000_007F, 0x0000_006F),
+    // JALR (funct3 == 0)
+    (0x0000_707F, 0x0000_0067),
+    // BRANCH (funct3 in {0,1,4,5,6,7})
+    (0x0000_707F, 0x0000_0063),
+    (0x0000_707F, 0x0000_1063),
+    (0x0000_707F, 0x0000_4063),
+    (0x0000_707F, 0x0000_5063),
+    (0x0000_707F, 0x0000_6063),
+    (0x0000_707F, 0x0000_7063),
+    // LOAD (funct3 in 0..=6)
+    (0x0000_707F, 0x0000_0003),
+    (0x0000_707F, 0x0000_1003),
+    (0x0000_707F, 0x0000_2003),
+    (0x0000_707F, 0x0000_3003),
+    (0x0000_707F, 0x0000_4003),
+    (0x0000_707F, 0x0000_5003),
+    (0x0000_707F, 0x0000_6003),
+    // STORE (funct3 in 0..=3)
+    (0x0000_707F, 0x0000_0023),
+    (0x0000_707F, 0x0000_1023),
+    (0x0000_707F, 0x0000_2023),
+    (0x0000_707F, 0x0000_3023),
+    // OP-IMM (ADDI, SLTI, SLTIU, XORI, ORI, ANDI: funct3 in {0,2,3,4,6,7})
+    (0x0000_707F, 0x0000_0013),
+    (0x0000_707F, 0x0000_2013),
+    (0x0000_707F, 0x0000_3013),
+    (0x0000_707F, 0x0000_4013),
+    (0x0000_707F, 0x0000_6013),
+    (0x0000_707F, 0x0000_7013),
+    // OP-IMM shifts (RV64I 6-bit shamt: bits[31:26] = 0x00 or 0x10)
+    (0xFC00_707F, 0x0000_1013), // SLLI
+    (0xFC00_707F, 0x0000_5013), // SRLI
+    (0xFC00_707F, 0x4000_5013), // SRAI
+    // OP-IMM-32 (ADDIW, SLLIW, SRLIW, SRAIW)
+    (0x0000_707F, 0x0000_001B),
+    (0xFE00_707F, 0x0000_101B),
+    (0xFE00_707F, 0x0000_501B),
+    (0xFE00_707F, 0x4000_501B),
+    // OP (RV64I funct7=0x00 all funct3, funct7=0x20 funct3={0,5}, RV64M funct7=0x01 all funct3)
+    (0xFE00_007F, 0x0000_0033),
+    (0xFE00_707F, 0x4000_0033), // SUB
+    (0xFE00_707F, 0x4000_5033), // SRA
+    (0xFE00_007F, 0x0200_0033), // RV64M MUL/DIV/REM
+    // OP-32 (ADDW, SUBW, SLLW, SRLW, SRAW, MULW, DIVW, DIVUW, REMW, REMUW)
+    (0xFE00_707F, 0x0000_003B),
+    (0xFE00_707F, 0x4000_003B),
+    (0xFE00_707F, 0x0000_103B),
+    (0xFE00_707F, 0x0000_503B),
+    (0xFE00_707F, 0x4000_503B),
+    (0xFE00_707F, 0x0200_003B),
+    (0xFE00_707F, 0x0200_403B),
+    (0xFE00_707F, 0x0200_503B),
+    (0xFE00_707F, 0x0200_603B),
+    (0xFE00_707F, 0x0200_703B),
+    // MISC-MEM: FENCE (funct3=0) and FENCE.I (funct3=1)
+    (0x0000_707F, 0x0000_000F),
+    (0x0000_707F, 0x0000_100F),
+    // SYSTEM: ECALL, EBREAK, SRET, MRET, WFI, SFENCE.VMA, Zicsr
+    (0xFFFF_FFFF, 0x0000_0073),
+    (0xFFFF_FFFF, 0x0010_0073),
+    (0xFFFF_FFFF, 0x1020_0073),
+    (0xFFFF_FFFF, 0x3020_0073),
+    (0xFFFF_FFFF, 0x1050_0073),
+    (0xFE00_7FFF, 0x1200_0073), // SFENCE.VMA
+    (0x0000_707F, 0x0000_1073), // CSRRW
+    (0x0000_707F, 0x0000_2073), // CSRRS
+    (0x0000_707F, 0x0000_3073), // CSRRC
+    (0x0000_707F, 0x0000_5073), // CSRRWI
+    (0x0000_707F, 0x0000_6073), // CSRRSI
+    (0x0000_707F, 0x0000_7073), // CSRRCI
+    // AMO (RV64A: funct3 in {2,3}, funct5 in {0,1,3,4,8,12,16,20,24,28} and LR funct5=2 with rs2=0)
+    // funct3 = 2 (W) and 3 (D) -> mask 0x0000_6000 == 0x0000_2000 covers both 0b010 and 0b011!
+    (0xF800_607F, 0x0000_202F), // AMOADD.{W,D}
+    (0xF800_607F, 0x0800_202F), // AMOSWAP.{W,D}
+    (0xF9F0_607F, 0x1000_202F), // LR.{W,D} (rs2 == 0)
+    (0xF800_607F, 0x1800_202F), // SC.{W,D}
+    (0xF800_607F, 0x2000_202F), // AMOXOR.{W,D}
+    (0xF800_607F, 0x4000_202F), // AMOOR.{W,D}
+    (0xF800_607F, 0x6000_202F), // AMOAND.{W,D}
+    (0xF800_607F, 0x8000_202F), // AMOMIN.{W,D}
+    (0xF800_607F, 0xA000_202F), // AMOMAX.{W,D}
+    (0xF800_607F, 0xC000_202F), // AMOMINU.{W,D}
+    (0xF800_607F, 0xE000_202F), // AMOMAXU.{W,D}
+];
+
+/// Exact-encoding `(mask, match_bits)` patterns occupied by RV64F + RV64D (`isa.has_fp()`).
+const BASE_FD_32: &[(u32, u32)] = &[
+    // LOAD-FP: FLW (funct3=2), FLD (funct3=3)
+    (0x0000_707F, 0x0000_2007),
+    (0x0000_707F, 0x0000_3007),
+    // STORE-FP: FSW (funct3=2), FSD (funct3=3)
+    (0x0000_707F, 0x0000_2027),
+    (0x0000_707F, 0x0000_3027),
+    // R4 FMA (MADD, MSUB, NMSUB, NMADD) with fmt in {00 (S), 01 (D)} -> bits[26:25] & 0b10 == 0
+    (0x0400_007F, 0x0000_0043),
+    (0x0400_007F, 0x0000_0047),
+    (0x0400_007F, 0x0000_004B),
+    (0x0400_007F, 0x0000_004F),
+    // OP-FP (opcode 0x53), fmt in {00, 01} (bit 26 == 0, bit 25 don't care -> mask 0xFC00_007F):
+    (0xFC00_007F, 0x0000_0053), // FADD.{S,D}
+    (0xFC00_007F, 0x0800_0053), // FSUB.{S,D}
+    (0xFC00_007F, 0x1000_0053), // FMUL.{S,D}
+    (0xFC00_007F, 0x1800_0053), // FDIV.{S,D}
+    (0xFDF0_007F, 0x5800_0053), // FSQRT.{S,D} (rs2 == 0)
+    // FSGNJ/N/X.{S,D}: funct7[6:2]=0x04, funct3 in {0,1,2}
+    (0xFC00_707F, 0x2000_0053),
+    (0xFC00_707F, 0x2000_1053),
+    (0xFC00_707F, 0x2000_2053),
+    // FMIN/FMAX.{S,D}: funct7[6:2]=0x05, funct3 in {0,1}
+    (0xFC00_707F, 0x2800_0053),
+    (0xFC00_707F, 0x2800_1053),
+    // FLE/FLT/FEQ.{S,D}: funct7[6:2]=0x14, funct3 in {0,1,2}
+    (0xFC00_707F, 0xA000_0053),
+    (0xFC00_707F, 0xA000_1053),
+    (0xFC00_707F, 0xA000_2053),
+    // FCVT.{W,WU,L,LU}.{S,D}: funct7[6:2]=0x18, rs2 in 0..=3 (bits[24:22] == 0)
+    (0xFDC0_007F, 0xC000_0053),
+    // FCVT.{S,D}.{W,WU,L,LU}: funct7[6:2]=0x1A, rs2 in 0..=3 (bits[24:22] == 0)
+    (0xFDC0_007F, 0xD000_0053),
+    // FCVT.S.D (funct7=0x20, rs2=1) and FCVT.D.S (funct7=0x21, rs2=0)
+    (0xFFF0_007F, 0x4010_0053),
+    (0xFFF0_007F, 0x4200_0053),
+    // FMV.X.{W,D} (funct7[6:2]=0x1C, rs2=0, funct3=0) and FCLASS.{S,D} (funct3=1)
+    (0xFDF0_707F, 0xE000_0053),
+    (0xFDF0_707F, 0xE000_1053),
+    // FMV.{W,D}.X (funct7[6:2]=0x1E, rs2=0, funct3=0)
+    (0xFDF0_707F, 0xF000_0053),
+];
+
+/// Exact-encoding `(mask, match_bits)` patterns added by `IsaProfile::Rva23Scalar`.
+const BASE_RVA23_SCALAR_32: &[(u32, u32)] = &[
+    // Zba/Zbb/Zbs/Zicond on OP
+    (0xFE00_707F, 0x2000_2033), // sh1add
+    (0xFE00_707F, 0x2000_4033), // sh2add
+    (0xFE00_707F, 0x2000_6033), // sh3add
+    (0xFE00_707F, 0x4000_7033), // andn
+    (0xFE00_707F, 0x4000_6033), // orn
+    (0xFE00_707F, 0x4000_4033), // xnor
+    (0xFE00_707F, 0x0A00_4033), // min
+    (0xFE00_707F, 0x0A00_5033), // minu
+    (0xFE00_707F, 0x0A00_6033), // max
+    (0xFE00_707F, 0x0A00_7033), // maxu
+    (0xFE00_707F, 0x6000_1033), // rol
+    (0xFE00_707F, 0x6000_5033), // ror
+    (0xFE00_707F, 0x4800_1033), // bclr
+    (0xFE00_707F, 0x4800_5033), // bext
+    (0xFE00_707F, 0x6800_1033), // binv
+    (0xFE00_707F, 0x2800_1033), // bset
+    (0xFE00_707F, 0x0E00_5033), // czero.eqz
+    (0xFE00_707F, 0x0E00_7033), // czero.nez
+    // Zba/Zbb on OP-32
+    (0xFE00_707F, 0x0800_003B), // add.uw
+    (0xFE00_707F, 0x2000_203B), // sh1add.uw
+    (0xFE00_707F, 0x2000_403B), // sh2add.uw
+    (0xFE00_707F, 0x2000_603B), // sh3add.uw
+    (0xFFF0_707F, 0x0800_403B), // zext.h (rs2 == 0)
+    (0xFE00_707F, 0x6000_103B), // rolw
+    (0xFE00_707F, 0x6000_503B), // rorw
+    // Zbb/Zbs on OP-IMM
+    (0xFFF0_707F, 0x6000_1013), // clz
+    (0xFFF0_707F, 0x6010_1013), // ctz
+    (0xFFF0_707F, 0x6020_1013), // cpop
+    (0xFFF0_707F, 0x6040_1013), // sext.b
+    (0xFFF0_707F, 0x6050_1013), // sext.h
+    (0xFC00_707F, 0x4800_1013), // bclri
+    (0xFC00_707F, 0x6800_1013), // binvi
+    (0xFC00_707F, 0x2800_1013), // bseti
+    (0xFFF0_707F, 0x2870_5013), // orc.b
+    (0xFFF0_707F, 0x6B80_5013), // rev8
+    (0xFC00_707F, 0x6000_5013), // rori
+    (0xFC00_707F, 0x4800_5013), // bexti
+    // Zba/Zbb on OP-IMM-32
+    (0xFFF0_707F, 0x6000_101B), // clzw
+    (0xFFF0_707F, 0x6010_101B), // ctzw
+    (0xFFF0_707F, 0x6020_101B), // cpopw
+    (0xFC00_707F, 0x0800_101B), // slli.uw
+    (0xFE00_707F, 0x6000_501B), // roriw
+    // Zawrs
+    (0xFFFF_FFFF, 0x00D0_0073), // wrs.nto
+    (0xFFFF_FFFF, 0x01D0_0073), // wrs.sto
+    // Zimop
+    (0xB3C0_707F, 0x81C0_4073), // mop.r.N
+    (0xB200_707F, 0x8200_4073), // mop.rr.N
+    // Zicbom / Zicboz (MISC-MEM funct3=2, rd=0, imm12 in {0,1,2,4})
+    (0xFFF0_7FFF, 0x0000_200F), // cbo.inval
+    (0xFFF0_7FFF, 0x0010_200F), // cbo.clean
+    (0xFFF0_7FFF, 0x0020_200F), // cbo.flush
+    (0xFFF0_7FFF, 0x0040_200F), // cbo.zero
+    // Zfhmin: FLH, FSH, FMV.X.H, FMV.H.X, FCVT.{S,D}.H, FCVT.H.{S,D}
+    (0x0000_707F, 0x0000_1007), // FLH
+    (0x0000_707F, 0x0000_1027), // FSH
+    (0xFFF0_707F, 0xE400_0053), // FMV.X.H (funct7=0x72, rs2=0, funct3=0)
+    (0xFFF0_707F, 0xF400_0053), // FMV.H.X (funct7=0x7A, rs2=0, funct3=0)
+    (0xFFF0_007F, 0x4020_0053), // FCVT.S.H
+    (0xFFF0_007F, 0x4220_0053), // FCVT.D.H
+    (0xFFF0_007F, 0x4400_0053), // FCVT.H.S
+    (0xFFF0_007F, 0x4410_0053), // FCVT.H.D
+    // Zfa: FLI.{S,D}, FMINM/FMAXM.{S,D}, FROUND/FROUNDNX.{S,D}, FCVTMOD.W.D, FLEQ/FLTQ.{S,D}
+    (0xFDF0_707F, 0xF010_0053), // FLI.{S,D} (funct7[6:2]=0x1E, rs2=1, funct3=0)
+    (0xFC00_707F, 0x2800_2053), // FMINM.{S,D}
+    (0xFC00_707F, 0x2800_3053), // FMAXM.{S,D}
+    (0xFDF0_007F, 0x4040_0053), // FROUND.{S,D} (rs2=4)
+    (0xFDF0_007F, 0x4050_0053), // FROUNDNX.{S,D} (rs2=5)
+    (0xFFF0_707F, 0xC280_1053), // FCVTMOD.W.D (Double, rs2=8, rm=RTZ=1)
+    (0xFC00_707F, 0xA000_4053), // FLEQ.{S,D}
+    (0xFC00_707F, 0xA000_5053), // FLTQ.{S,D}
+];
+
+/// Checks whether a 16-bit or 32-bit encoding claim overlaps ANY exact encoding occupied by `isa`.
+/// Returns an example colliding instruction word if a collision exists.
+pub fn find_base_encoding_collision(isa: IsaProfile, claim: EncodingClaim) -> Option<u32> {
+    match claim.length {
+        InstructionLength::Len16 => {
+            if !isa.allows_compressed() {
+                return None;
+            }
+            let compressed = if isa.has_zcd() {
+                crate::isa::rv64c::CompressedDecoder::with_profile(
+                    crate::isa::rv64c::ZcaProfile::Zcd,
+                )
+                .with_rva23_scalar(isa.has_rva23_scalar())
+            } else {
+                crate::isa::rv64c::CompressedDecoder::new()
+            };
+            for raw in 0..=u16::MAX {
+                let word = u32::from(raw);
+                if claim.matches(word) && compressed.decode_16bit(raw).is_ok() {
+                    return Some(word);
+                }
+            }
+            None
+        }
+        InstructionLength::Len32 => {
+            for &(m, v) in BASE_RV64IMA_32 {
+                if let Some(ex) = pattern_overlap_example(claim.mask, claim.match_bits, m, v) {
+                    return Some(ex);
+                }
+            }
+            if isa.has_fp() {
+                for &(m, v) in BASE_FD_32 {
+                    if let Some(ex) = pattern_overlap_example(claim.mask, claim.match_bits, m, v) {
+                        return Some(ex);
+                    }
+                }
+            }
+            if isa.has_rva23_scalar() {
+                for &(m, v) in BASE_RVA23_SCALAR_32 {
+                    if let Some(ex) = pattern_overlap_example(claim.mask, claim.match_bits, m, v) {
+                        return Some(ex);
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Repository-owned allowlist for ratified optional standard modules permitted to bind
+/// Hart-owned `mstatus.VS` / `misa.V` (ADR-0005 §2.1.4).
+fn is_authorized_vector_vs_spec(spec_name: &str, spec_version: &str) -> bool {
+    spec_name == "RVV" && spec_version == "1.0"
+}
+
+/// Validates a list of extensions against ADR-0005 §2.1.4–2.1.6 rules.
+pub(crate) fn validate_extensions(
+    isa: IsaProfile,
+    route: CompositionRoute,
+    extensions: &[Arc<dyn IsaExtension>],
+) -> Result<(), ExtensionConfigError> {
+    let mut seen_ids = HashSet::new();
+    let mut seen_csrs: HashMap<u16, String> = HashMap::new();
+    let mut seen_misa_bits: HashMap<u8, String> = HashMap::new();
+    let mut vector_vs_owner: Option<String> = None;
+    let mut all_claims: Vec<(String, usize, EncodingClaim)> = Vec::new();
+
+    let fetch_tx = worst_case_fetch_transactions(isa);
+    let turn_limit = bounded_turn_transaction_limit(isa);
+
+    for ext in extensions {
+        let desc = ext.descriptor();
+        if desc.id.name.trim().is_empty() || desc.id.version.trim().is_empty() {
+            return Err(ExtensionConfigError::InvalidIdentifier);
+        }
+        let ext_label = desc.id.to_string();
+        if !seen_ids.insert(desc.id.clone()) {
+            return Err(ExtensionConfigError::DuplicateExtensionId(ext_label));
+        }
+
+        // Validate ContextStatusClass::VectorVs ownership against repository allowlist (ADR-0005 §2.1.3, §2.1.4).
+        if desc.context_status == ContextStatusClass::VectorVs {
+            let is_authorized_rvv = matches!(
+                &desc.class,
+                ExtensionClass::StandardOrDraft {
+                    spec_name,
+                    spec_version,
+                    ratified: true,
+                    ..
+                } if is_authorized_vector_vs_spec(spec_name, spec_version)
+            );
+            if !is_authorized_rvv {
+                return Err(ExtensionConfigError::VectorVsRequiresRatifiedStandard {
+                    ext: ext_label,
+                });
+            }
+            if let Some(first) = &vector_vs_owner {
+                return Err(ExtensionConfigError::DuplicateVectorVsExtension {
+                    first: first.clone(),
+                    second: ext_label,
+                });
+            }
+            vector_vs_owner = Some(ext_label.clone());
+        }
+
+        // Validate standard/draft specification citation and authoritative misa letter ownership
+        // (ADR-0005 §2.1.4): nucleus letters (`I/M/A/F/D/C/S/U`) and `X` are never claimable by
+        // extensions (even when inactive on `isa`); optional standard letters are allowlisted
+        // (`V` = 21 requires the repository-authorized ratified RVV 1.0 spec + `VectorVs`).
+        if let ExtensionClass::StandardOrDraft {
+            spec_name,
+            spec_version,
+            ratified,
+            misa_bit,
+        } = &desc.class
+        {
+            if spec_name.trim().is_empty() || spec_version.trim().is_empty() {
+                return Err(ExtensionConfigError::MissingSpecCitation { ext: ext_label });
+            }
+            if let Some(bit) = misa_bit {
+                if !ratified {
+                    return Err(ExtensionConfigError::DraftMisaBitNotAllowed {
+                        ext: ext_label,
+                        bit: *bit,
+                    });
+                }
+                if *bit >= 26 || *bit == 23 {
+                    return Err(ExtensionConfigError::InvalidMisaBit {
+                        ext: ext_label,
+                        bit: *bit,
+                    });
+                }
+                // Nucleus / privilege letters: A(0), C(2), D(3), F(5), I(8), M(12), S(18), U(20).
+                const AUTHORIZED_OPTIONAL_MISA_V: u8 = b'V' - b'A'; // 21
+                if *bit != AUTHORIZED_OPTIONAL_MISA_V
+                    || !is_authorized_vector_vs_spec(spec_name, spec_version)
+                    || desc.context_status != ContextStatusClass::VectorVs
+                    || (isa.misa_value() & (1u64 << (*bit as u32))) != 0
+                {
+                    return Err(ExtensionConfigError::UnauthorizedMisaBit {
+                        ext: ext_label,
+                        bit: *bit,
+                    });
+                }
+                if let Some(first) = seen_misa_bits.insert(*bit, ext_label.clone()) {
+                    return Err(ExtensionConfigError::DuplicateMisaBit {
+                        first,
+                        second: ext_label,
+                        bit: *bit,
+                    });
+                }
+            }
+        }
+
+        // 1. Validate individual encoding claims: atomicity, mask/match, length prefix, space, base oracle.
+        for (claim_idx, &claim) in desc.encodings.iter().enumerate() {
+            if claim.atomicity != ExecutionAtomicity::AtomicInstruction {
+                return Err(ExtensionConfigError::UnsupportedExecutionAtomicity {
+                    ext: ext_label,
+                    claim_index: claim_idx,
+                    atomicity: claim.atomicity,
+                });
+            }
+            if (claim.match_bits & !claim.mask) != 0 {
+                return Err(ExtensionConfigError::InvalidMaskMatch {
+                    ext: ext_label,
+                    claim_index: claim_idx,
+                    mask: claim.mask,
+                    match_bits: claim.match_bits,
+                });
+            }
+
+            match claim.length {
+                InstructionLength::Len16 => {
+                    if claim.mask > 0xFFFF || claim.match_bits > 0xFFFF {
+                        return Err(ExtensionConfigError::InvalidLengthPrefix {
+                            ext: ext_label,
+                            claim_index: claim_idx,
+                            length: claim.length,
+                            mask: claim.mask,
+                            match_bits: claim.match_bits,
+                        });
+                    }
+                    if matches!(desc.class, ExtensionClass::Custom) {
+                        return Err(ExtensionConfigError::CustomCompressedNotAllowed {
+                            ext: ext_label,
+                            claim_index: claim_idx,
+                        });
+                    }
+                    if !isa.allows_compressed() {
+                        return Err(ExtensionConfigError::CompressedOnIalign32 {
+                            ext: ext_label,
+                            claim_index: claim_idx,
+                            profile: isa.name(),
+                        });
+                    }
+                    // Every matching 16-bit word must satisfy bits[1:0] != 0b11.
+                    if ((claim.mask & 0b11) & !claim.match_bits) == 0 {
+                        return Err(ExtensionConfigError::InvalidLengthPrefix {
+                            ext: ext_label,
+                            claim_index: claim_idx,
+                            length: claim.length,
+                            mask: claim.mask,
+                            match_bits: claim.match_bits,
+                        });
+                    }
+                }
+                InstructionLength::Len32 => {
+                    // Every matching 32-bit word must satisfy bits[1:0] == 0b11 and bits[4:2] != 0b111.
+                    let low2_ok = (claim.mask & 0b11) == 0b11 && (claim.match_bits & 0b11) == 0b11;
+                    let bits4_2_ok = ((claim.mask & 0b1_1100) & !claim.match_bits) != 0;
+                    if !low2_ok || !bits4_2_ok {
+                        return Err(ExtensionConfigError::InvalidLengthPrefix {
+                            ext: ext_label,
+                            claim_index: claim_idx,
+                            length: claim.length,
+                            mask: claim.mask,
+                            match_bits: claim.match_bits,
+                        });
+                    }
+                    if matches!(desc.class, ExtensionClass::Custom) {
+                        // Every reachable 7-bit major opcode under (mask, match_bits) must be in custom-0..3.
+                        let op_mask = (claim.mask & 0x7F) as u8;
+                        let op_match = (claim.match_bits & 0x7F) as u8;
+                        for op in 0..=0x7Fu8 {
+                            if (op & op_mask) == op_match && !CUSTOM_OPCODES.contains(&op) {
+                                return Err(ExtensionConfigError::CustomOpcodeOutOfSpace {
+                                    ext: ext_label,
+                                    claim_index: claim_idx,
+                                    example_opcode: op,
+                                });
+                            }
+                        }
+                    } else {
+                        // Standard/draft extensions must not claim custom-0..3 opcode space.
+                        let op_mask = (claim.mask & 0x7F) as u8;
+                        let op_match = (claim.match_bits & 0x7F) as u8;
+                        for op in CUSTOM_OPCODES {
+                            if (op & op_mask) == op_match {
+                                return Err(ExtensionConfigError::StandardOpcodeInCustomSpace {
+                                    ext: ext_label,
+                                    claim_index: claim_idx,
+                                    example_opcode: op,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Check against authoritative base-profile exact-encoding oracle.
+            if let Some(example_word) = find_base_encoding_collision(isa, claim) {
+                return Err(ExtensionConfigError::BaseEncodingCollision {
+                    ext: ext_label,
+                    claim_index: claim_idx,
+                    profile: isa.name(),
+                    example_word,
+                });
+            }
+
+            // Check pairwise disjointness against all previously accepted claims (including same extension).
+            for (prev_ext, prev_idx, prev_claim) in &all_claims {
+                if prev_claim.length == claim.length {
+                    if let Some(example_word) = pattern_overlap_example(
+                        prev_claim.mask,
+                        prev_claim.match_bits,
+                        claim.mask,
+                        claim.match_bits,
+                    ) {
+                        return Err(ExtensionConfigError::EncodingConflict {
+                            ext_a: prev_ext.clone(),
+                            claim_a: *prev_idx,
+                            ext_b: ext_label,
+                            claim_b: claim_idx,
+                            example_word,
+                        });
+                    }
+                }
+            }
+            all_claims.push((ext_label.clone(), claim_idx, claim));
+        }
+
+        // 2. Validate individual CSR claims: range, space ownership, base oracle, pairwise disjointness.
+        for range in &desc.csrs {
+            if range.start > range.end || range.end > 0xFFF {
+                return Err(ExtensionConfigError::InvalidCsrRange {
+                    ext: ext_label,
+                    start: range.start,
+                    end: range.end,
+                });
+            }
+            for addr in range.iter() {
+                // Hypervisor/VS CSRs (addr[9:8] == 0b10) are always disallowed until H-mode milestone.
+                if ((addr >> 8) & 0b11) == 0b10 {
+                    return Err(ExtensionConfigError::CsrOutOfSpace {
+                        ext: ext_label,
+                        addr,
+                        reason: "Hypervisor/VS CSRs (addr[9:8] == 0b10) are unavailable",
+                    });
+                }
+                // Debug Module CSRs 0x7B0..=0x7BF are exclusively owned by Debug Mode.
+                if (0x7B0..=0x7BF).contains(&addr) {
+                    return Err(ExtensionConfigError::CsrOutOfSpace {
+                        ext: ext_label,
+                        addr,
+                        reason: "Debug Module CSRs 0x7B0..=0x7BF are reserved for Debug Mode",
+                    });
+                }
+                if matches!(desc.class, ExtensionClass::Custom) {
+                    if !is_custom_csr_address(addr) {
+                        return Err(ExtensionConfigError::CsrOutOfSpace {
+                            ext: ext_label,
+                            addr,
+                            reason:
+                                "custom CSR must fall within Privileged Spec §2.1 custom ranges",
+                        });
+                    }
+                } else if is_custom_csr_address(addr) {
+                    return Err(ExtensionConfigError::CsrOutOfSpace {
+                        ext: ext_label,
+                        addr,
+                        reason: "standard/draft extension cannot claim Privileged Spec §2.1 custom CSR ranges",
+                    });
+                }
+                if is_base_csr_occupied(isa, addr) {
+                    return Err(ExtensionConfigError::BaseCsrCollision {
+                        ext: ext_label,
+                        addr,
+                        profile: isa.name(),
+                    });
+                }
+                if let Some(prev_ext) = seen_csrs.insert(addr, ext_label.clone()) {
+                    return Err(ExtensionConfigError::CsrConflict {
+                        ext_a: prev_ext,
+                        ext_b: ext_label,
+                        addr,
+                    });
+                }
+            }
+        }
+
+        // 3. Validate per-turn physical transaction budget (ADR-0005 §2.1.6).
+        let total = desc
+            .budget
+            .data_side_transactions()
+            .and_then(|d| fetch_tx.checked_add(d));
+        if route == CompositionRoute::Bounded {
+            match total {
+                Some(t) if t <= turn_limit => {}
+                other => {
+                    return Err(ExtensionConfigError::TransactionBudgetExceeded {
+                        ext: ext_label,
+                        profile: isa.name(),
+                        total: other,
+                        limit: turn_limit,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(())
+}

@@ -5,6 +5,7 @@
 mod adapters;
 pub mod commits;
 mod debug_mode;
+mod ext_exec;
 pub(crate) mod fast;
 pub mod observation;
 mod observed_memory;
@@ -340,10 +341,7 @@ impl CoreState {
     /// has the ordinary M-mode abstract CSR semantics.
     pub(crate) fn debug_read_csr(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
         use crate::csr::CsrError;
-        if crate::csr::is_fp_csr(addr) {
-            if !self.fp_state_enabled() {
-                return Err(CsrError::InvalidAddress(addr));
-            }
+        if self.fp_state_enabled() && crate::csr::is_fp_csr(addr) {
             return self
                 .fp_csr_value(addr)
                 .ok_or(CsrError::InvalidAddress(addr));
@@ -363,11 +361,7 @@ impl CoreState {
         addr: u16,
         value: u64,
     ) -> Result<(), crate::csr::CsrError> {
-        use crate::csr::CsrError;
-        if crate::csr::is_fp_csr(addr) {
-            if !self.fp_state_enabled() {
-                return Err(CsrError::InvalidAddress(addr));
-            }
+        if self.fp_state_enabled() && crate::csr::is_fp_csr(addr) {
             self.set_fp_csr_value(addr, value);
             return Ok(());
         }
@@ -418,7 +412,7 @@ pub struct RiscvCore {
     /// Internal per-call demand/journals, never an external observer callback.
     observation_demand: bool,
     memory_journal: Option<MemoryJournal>,
-    gpr_destination: Option<u8>,
+    gpr_destinations: u32,
     /// Machine-mode synchronous trap handler.
     trap_handler: TrapHandler,
     /// TLM interface（可选）
@@ -459,6 +453,8 @@ pub struct RiscvCore {
     native_ram_handle: Option<Arc<Mutex<crate::memory::SimpleMemory>>>,
     /// Hart-owned software TLB for unobserved native RAM execution (dev-plan D2).
     software_tlb: Option<Box<translation::SoftwareTlb>>,
+    /// Immutable validated pluggable ISA/CSR extension registry (ADR-0005).
+    extensions: Option<Arc<crate::ext::ExtensionRegistry>>,
 }
 
 impl RiscvCore {
@@ -491,7 +487,7 @@ impl RiscvCore {
             unresolved_physical_access: None,
             observation_demand: false,
             memory_journal: None,
-            gpr_destination: None,
+            gpr_destinations: 0,
             trap_handler: TrapHandler::new(),
             tlm_interface: None,
             base_addr: 0,
@@ -509,8 +505,9 @@ impl RiscvCore {
             native_ram_tlb: None,
             native_ram_handle: None,
             software_tlb: None,
+            extensions: None,
         };
-        core.set_isa_profile(crate::machine::IsaProfile::Rv64ima);
+        let _ = core.set_isa_profile(crate::machine::IsaProfile::Rv64ima);
         core
     }
 
@@ -592,16 +589,76 @@ impl RiscvCore {
         self.software_tlb.as_deref().map(|tlb| tlb.stats())
     }
 
-    /// Install the Machine-selected ISA profile (contract D3).
+    /// Active [`crate::machine::IsaProfile`] of this Hart.
+    pub const fn isa_profile(&self) -> crate::machine::IsaProfile {
+        self.isa
+    }
+
+    /// Installed validated [`crate::ext::ExtensionRegistry`], if any extensions are active.
+    pub fn extensions(&self) -> Option<&Arc<crate::ext::ExtensionRegistry>> {
+        self.extensions.as_ref()
+    }
+
+    /// Atomically composes `(isa recipe + caller_extensions + route)` on this Hart (ADR-0005 §2.1.2).
     ///
-    /// The Machine calls this at Hart construction, before any reset or
-    /// step. It selects `misa`, the `xepc`/`dpc` legality mask, parcel fetch,
-    /// and compressed decode for the Hart's lifetime; `reset` preserves it.
-    pub fn set_isa_profile(&mut self, isa: crate::machine::IsaProfile) {
+    /// Validates the full candidate set before mutating any live state. On error, the previous
+    /// profile, extension registry, per-Hart extension states, `misa`, and caches remain intact.
+    /// An empty `caller_extensions` list retains all built-in recipe modules for `isa`.
+    pub fn compose_isa(
+        &mut self,
+        isa: crate::machine::IsaProfile,
+        caller_extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
+        route: crate::ext::CompositionRoute,
+    ) -> Result<(), crate::ext::ExtensionConfigError> {
+        let built = crate::ext::ExtensionRegistry::build(isa, route, caller_extensions)?;
+        let installed = if built.is_empty() {
+            None
+        } else {
+            Some(Arc::new(built))
+        };
         self.isa = isa;
         self.debug.compressed = isa.allows_compressed();
+        self.extensions = installed.clone();
+        self.state.csr.set_extensions(installed);
         self.state.csr.set_isa(isa);
         self.invalidate_fast_cache();
+        Ok(())
+    }
+
+    /// Atomically switches the Hart's ISA profile while re-validating any installed caller
+    /// extensions transactionally (ADR-0005 §2.1.2). On error, returns `Err(...)` and leaves the
+    /// previous profile, registry, extension state, `misa`, and caches completely intact.
+    pub fn set_isa_profile(
+        &mut self,
+        isa: crate::machine::IsaProfile,
+    ) -> Result<(), crate::ext::ExtensionConfigError> {
+        let (caller_exts, route) = match &self.extensions {
+            Some(reg) => {
+                if reg.isa() == isa {
+                    self.isa = isa;
+                    self.debug.compressed = isa.allows_compressed();
+                    self.state.csr.set_isa(isa);
+                    self.invalidate_fast_cache();
+                    return Ok(());
+                }
+                (reg.extensions().to_vec(), reg.route())
+            }
+            None => (Vec::new(), crate::ext::CompositionRoute::Bounded),
+        };
+        self.compose_isa(isa, caller_exts, route)
+    }
+
+    /// Composes and installs pluggable ISA/CSR extensions on this Hart (ADR-0005 §2.1).
+    ///
+    /// Delegates to [`Self::compose_isa`] with the active [`crate::machine::IsaProfile`];
+    /// an empty list retains built-in recipe modules, and validation failure leaves the
+    /// previous composition intact.
+    pub fn set_extensions(
+        &mut self,
+        extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
+        route: crate::ext::CompositionRoute,
+    ) -> Result<(), crate::ext::ExtensionConfigError> {
+        self.compose_isa(self.isa, extensions, route)
     }
 
     pub(crate) fn verbose(&self) -> bool {
@@ -866,7 +923,11 @@ impl RiscvCore {
     /// A write to `fflags`, `frm` or `fcsr` takes effect under an FP profile
     /// regardless of `mstatus.FS` and leaves FS unchanged.
     pub fn debug_write_csr(&mut self, addr: u16, value: u64) -> Result<(), crate::csr::CsrError> {
-        self.state.debug_write_csr(addr, value)
+        let res = self.state.debug_write_csr(addr, value);
+        if self.state.csr.take_fast_cache_invalidation() {
+            self.invalidate_fast_cache();
+        }
+        res
     }
 
     /// Physical load for Abstract Access Memory.
@@ -1007,13 +1068,18 @@ impl RiscvCore {
         let saved_privilege = self.state.privilege;
         let saved_wfi = self.wfi_wait;
         let saved_observation = self.observation_demand;
+        self.state
+            .csr
+            .ensure_extensions_synced(&self.extensions, self.isa);
         self.observation_demand = false;
         self.memory_journal = None;
         self.state.privilege = PrivilegeMode::Machine;
         self.state.csr.set_privilege(PrivilegeMode::Machine);
+        self.state.csr.set_debug_program_buffer(true);
         self.debug_word = Some(word);
         let outcome = self.execute_instruction();
         self.debug_word = None;
+        self.state.csr.set_debug_program_buffer(false);
         self.state.pc = saved_pc;
         self.state.privilege = saved_privilege;
         self.state.csr.set_privilege(saved_privilege);
@@ -1108,7 +1174,7 @@ impl RiscvCore {
         let minstret_before = self.state.csr.minstret_value();
         self.observation_demand = observe;
         self.memory_journal = observe.then(|| RefCell::new(Vec::new()));
-        self.gpr_destination = None;
+        self.gpr_destinations = 0;
         let (outcome, instruction_attempted, stepped) = self.execute_turn();
         // A single-step publishes DebugHalted. The retirement or trap that
         // D9 already counted is still the control fact and the observation.
@@ -1130,7 +1196,7 @@ impl RiscvCore {
                 &before,
                 &mut self.state,
                 fact,
-                self.gpr_destination,
+                self.gpr_destinations,
                 memory.unwrap_or_default(),
             )
         });
@@ -1138,7 +1204,7 @@ impl RiscvCore {
         self.state.csr.begin_fp_csr_observation(false);
         self.state.fpr.begin_observation(false);
         self.observation_demand = false;
-        self.gpr_destination = None;
+        self.gpr_destinations = 0;
         HartTransition {
             outcome,
             control,
@@ -1159,6 +1225,9 @@ impl RiscvCore {
         if self.state.csr.get_privilege() != self.state.privilege {
             self.state.csr.set_privilege(self.state.privilege);
         }
+        self.state
+            .csr
+            .ensure_extensions_synced(&self.extensions, self.isa);
 
         // Debug Mode does not retire. A repeated call keeps the recorded cause.
         if self.debug.halted {
@@ -1501,12 +1570,24 @@ impl RiscvCore {
             match compressed.decode_16bit(instruction as u16) {
                 Ok(decoded) => decoded,
                 Err(_) => {
+                    if let Some(matched) = self
+                        .extensions
+                        .as_ref()
+                        .and_then(|reg| reg.lookup_instruction(instruction, 2))
+                    {
+                        return self.execute_extension_instruction(
+                            matched,
+                            pc_before,
+                            instruction,
+                            2,
+                        );
+                    }
                     return self.enter_trap(
                         Trap::Exception(ExceptionCause::IllegalInstruction),
                         pc_before,
                         u64::from(instruction),
                         Some(instruction),
-                    )
+                    );
                 }
             }
         } else {
@@ -1518,6 +1599,18 @@ impl RiscvCore {
                 Err(error) => {
                     return match error {
                         DecodeError::InvalidInstruction(_) | DecodeError::ReservedInstruction => {
+                            if let Some(matched) = self
+                                .extensions
+                                .as_ref()
+                                .and_then(|reg| reg.lookup_instruction(instruction, 4))
+                            {
+                                return self.execute_extension_instruction(
+                                    matched,
+                                    pc_before,
+                                    instruction,
+                                    4,
+                                );
+                            }
                             self.enter_trap(
                                 Trap::Exception(ExceptionCause::IllegalInstruction),
                                 pc_before,
@@ -1535,10 +1628,36 @@ impl RiscvCore {
             }
         };
 
-        if self.is_illegal_encoding(&decoded)
-            || self
-                .debug_word
-                .is_some_and(|_| Self::debug_forbidden(&decoded))
+        if self.is_illegal_encoding(&decoded) {
+            // If the raw bits are NOT an enabled base-profile instruction (e.g., an unclaimed
+            // sub-encoding inside a shared standard major opcode like OP or LOAD-FP), consult
+            // the registered extension decode overlay (ADR-0005 §2.2.1). Enabled base FP
+            // instructions trapping solely because `mstatus.FS == Off` remain base-owned.
+            if !self.is_base_profile_fp_encoding(&decoded) {
+                if let Some(matched) = self
+                    .extensions
+                    .as_ref()
+                    .and_then(|reg| reg.lookup_instruction(instruction, instruction_length))
+                {
+                    return self.execute_extension_instruction(
+                        matched,
+                        pc_before,
+                        instruction,
+                        instruction_length,
+                    );
+                }
+            }
+            return self.enter_trap(
+                Trap::Exception(ExceptionCause::IllegalInstruction),
+                pc_before,
+                self.illegal_word_tval(instruction),
+                Some(instruction),
+            );
+        }
+
+        if self
+            .debug_word
+            .is_some_and(|_| Self::debug_forbidden(&decoded))
         {
             return self.enter_trap(
                 Trap::Exception(ExceptionCause::IllegalInstruction),
@@ -1733,7 +1852,7 @@ impl RiscvCore {
 
             let minstret = self.state.csr.increment_minstret();
             self.state.csr.increment_mcycle();
-            self.gpr_destination = destination;
+            self.gpr_destinations = destination.filter(|&d| d != 0).map_or(0, |d| 1u32 << d);
             let privilege = self.state.privilege;
             let next_pc = self.state.pc;
 
@@ -1904,7 +2023,7 @@ impl RiscvCore {
         if !explicit_mcycle_write && !debugging {
             staged.csr.increment_mcycle();
         }
-        self.gpr_destination = destination;
+        self.gpr_destinations = destination.filter(|&d| d != 0).map_or(0, |d| 1u32 << d);
         let privilege = self.state.privilege;
         let next_privilege = staged.privilege;
         let next_pc = staged.pc;
@@ -1915,7 +2034,11 @@ impl RiscvCore {
                 self.release_ram_reservation(&discarded);
             }
         }
+        let invalidate_fast_from_csr = staged.csr.take_fast_cache_invalidation();
         self.state = staged;
+        if invalidate_fast_from_csr {
+            self.invalidate_fast_cache();
+        }
 
         if Self::is_sfence_vma(instruction) {
             let rs1 = ((instruction >> 15) & 0x1F) as usize;
@@ -2043,7 +2166,11 @@ impl RiscvCore {
             };
         staged.csr.increment_mcycle();
         let handler_privilege = staged.privilege;
+        let invalidate_fast_from_csr = staged.csr.take_fast_cache_invalidation();
         self.state = staged;
+        if invalidate_fast_from_csr {
+            self.invalidate_fast_cache();
+        }
         StepOutcome::TrapEntered(TrapEntered {
             cause: trap,
             faulting_pc,
@@ -2458,6 +2585,35 @@ impl RiscvCore {
         !fp.op.requires_rva23_scalar() || self.isa.has_rva23_scalar()
     }
 
+    /// True when `instruction` is an FP encoding owned by the active base profile,
+    /// independent of dynamic `mstatus.FS == Off` gating (ADR-0005 §2.2.1).
+    fn is_base_profile_fp_encoding(&self, instruction: &DecodedInstruction) -> bool {
+        if !matches!(
+            instruction.opcode,
+            Opcode::LoadFp
+                | Opcode::StoreFp
+                | Opcode::OpFp
+                | Opcode::Madd
+                | Opcode::Msub
+                | Opcode::Nmsub
+                | Opcode::Nmadd
+        ) {
+            return false;
+        }
+        let Some(fp) = instruction.fp.as_ref() else {
+            return false;
+        };
+        if !self.state.csr.has_fp() {
+            return false;
+        }
+        let fmt_ok = match fp.fmt {
+            crate::decode::FpFormat::Half => self.isa.has_rva23_scalar(),
+            crate::decode::FpFormat::Single => self.isa.has_f(),
+            crate::decode::FpFormat::Double => self.isa.has_d(),
+        };
+        fmt_ok && (!fp.op.requires_rva23_scalar() || self.isa.has_rva23_scalar())
+    }
+
     /// Reset core. Clears the `haltreq` latch.
     /// entry_point: virtual address of entry point
     /// base_addr: base address of loaded ELF (used for VA -> PA translation)
@@ -2465,9 +2621,13 @@ impl RiscvCore {
         self.clear_reservation();
         self.state = CoreState::default();
         self.state.pc = entry_point;
-        // The selected ISA profile is fixed for the Hart's lifetime, so a
-        // fresh architectural state reinstates its `misa` and IALIGN mask.
+        // The selected ISA profile and composed extensions are fixed for the
+        // Hart's lifetime, so a fresh architectural state reinstates `misa`,
+        // IALIGN, and fresh per-Hart extension state atomically (ADR-0005 §2.2.3).
         self.state.csr.set_isa(self.isa);
+        if self.extensions.is_some() {
+            self.state.csr.set_extensions(self.extensions.clone());
+        }
         self.base_addr = base_addr;
         self.wfi_wait = false;
         self.debug = debug_mode::HartDebug {

@@ -48,7 +48,7 @@ fn core_with(isa: IsaProfile) -> (RiscvCore, Arc<Mutex<SimpleMemory>>) {
     let ram = Arc::new(Mutex::new(SimpleMemory::new(RAM_SIZE)));
     let typed: Arc<Mutex<dyn MemoryInterface + Send + Sync>> = ram.clone();
     let mut core = RiscvCore::new(typed.clone(), typed);
-    core.set_isa_profile(isa);
+    core.set_isa_profile(isa).unwrap();
     core.reset(0, 0);
     (core, ram)
 }

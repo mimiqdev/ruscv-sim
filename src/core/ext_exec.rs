@@ -1,0 +1,1000 @@
+//! Single-source architectural execution for pluggable ISA extensions (ADR-0005 §2.2, §2.4).
+//!
+//! Extension instructions run inside the Hart's staged transition boundary under ADR-0001 and
+//! ADR-0002: GPR/FPR/CSR/extension state mutations are staged and discarded atomically on trap,
+//! memory accesses traverse Sv39 translation and `PhysicalDataAccess` with Hart-latched runtime
+//! transaction budget enforcement, implicit PTE A/D updates persist on late data faults,
+//! stores are deferred or snapshot-rolled-back across the whole instruction, unknown completions
+//! latch sticky quarantine regardless of handler return values, and Debug Mode program buffers
+//! enforce `debug_forbidden`-equivalent exclusions with zero guest retirement records.
+
+use super::observation::MemoryEffect;
+use super::trap::{ExceptionCause, Trap};
+use super::{
+    translation, CoreState, InstructionRetired, PrivilegeMode, RiscvCore, SimulatorFailureKind,
+    StepOutcome,
+};
+use crate::ext::oracle::{bounded_turn_transaction_limit, worst_case_fetch_transactions};
+use crate::ext::{
+    CompositionRoute, ExtensionExecError, ExtensionHost, ExtensionInstruction, ExtensionState,
+    ExtensionStoreChunk, InstructionKind, InstructionLength, MatchedExtension,
+};
+use crate::machine::IsaProfile;
+use crate::memory::MemoryError;
+use crate::physical::{PhysicalAccessError, PhysicalRequest, PhysicalWidth};
+
+struct HartExtensionHost<'a> {
+    core: &'a mut RiscvCore,
+    staged: &'a mut CoreState,
+    ext_index: usize,
+    pc_before: u64,
+    instruction: u32,
+    instruction_length: u8,
+    declared_data_budget: u64,
+    bounded_turn_limit: Option<u64>,
+    fetch_tx_worst_case: u64,
+    data_translations_used: u64,
+    data_transactions_used: u64,
+    gpr_destinations: u32,
+    wrote_ram: bool,
+    /// True once a non-reversible (MMIO/device) load has been issued; any subsequent fallible
+    /// access or handler-reported trap latches `SimulatorFailure` (ADR-0005 §2.2.3).
+    issued_non_reversible_read: bool,
+    /// Deferred `host.store` requests committed only if the instruction retires.
+    pending_stores: Vec<(u64, u64, PhysicalWidth, [u8; 8])>,
+    /// Snapshots of already-written chunks (from `store_multi_chunk`) for whole-instruction rollback.
+    committed_rollbacks: Vec<(u64, u64, PhysicalWidth, [u8; 8])>,
+    /// Explicit memory effects buffered until the instruction retires.
+    staged_memory_effects: Vec<MemoryEffect>,
+    /// Sticky Hart-level latches that override any handler return value.
+    latched_unknown_completion: Option<String>,
+    latched_simulator_failure: Option<(SimulatorFailureKind, String)>,
+    latched_trap: Option<(ExceptionCause, u64)>,
+}
+
+impl<'a> HartExtensionHost<'a> {
+    fn latch_failure_kind(
+        &mut self,
+        kind: SimulatorFailureKind,
+        msg: String,
+    ) -> ExtensionExecError {
+        if self.latched_simulator_failure.is_none() {
+            self.latched_simulator_failure = Some((kind, msg.clone()));
+        }
+        ExtensionExecError::SimulatorFailure(msg)
+    }
+
+    fn latch_failure(&mut self, msg: String) -> ExtensionExecError {
+        self.latch_failure_kind(SimulatorFailureKind::Invariant, msg)
+    }
+
+    fn latch_unknown(&mut self, msg: String) -> ExtensionExecError {
+        if self.latched_unknown_completion.is_none() {
+            self.latched_unknown_completion = Some(msg.clone());
+        }
+        ExtensionExecError::UnknownCompletion(msg)
+    }
+
+    fn latch_trap(&mut self, cause: ExceptionCause, tval: u64) -> ExtensionExecError {
+        if self.latched_trap.is_none() {
+            self.latched_trap = Some((cause, tval));
+        }
+        ExtensionExecError::Trap {
+            cause,
+            tval: Some(tval),
+        }
+    }
+
+    fn check_not_latched(&self) -> Result<(), ExtensionExecError> {
+        if let Some(msg) = &self.latched_unknown_completion {
+            return Err(ExtensionExecError::UnknownCompletion(msg.clone()));
+        }
+        if let Some((_, msg)) = &self.latched_simulator_failure {
+            return Err(ExtensionExecError::SimulatorFailure(msg.clone()));
+        }
+        Ok(())
+    }
+
+    fn check_can_issue_access(&mut self) -> Result<(), ExtensionExecError> {
+        self.check_not_latched()?;
+        if let Some((cause, tval)) = self.latched_trap {
+            return Err(ExtensionExecError::Trap {
+                cause,
+                tval: Some(tval),
+            });
+        }
+        if self.issued_non_reversible_read {
+            return Err(self.latch_failure(
+                "extension issued a fallible access after a non-reversible device read".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_budget(
+        &mut self,
+        add_translations: u64,
+        add_transactions: u64,
+    ) -> Result<(), ExtensionExecError> {
+        self.check_not_latched()?;
+        let Some(next_tr) = self.data_translations_used.checked_add(add_translations) else {
+            return Err(
+                self.latch_failure("extension data translation counter overflow".to_string())
+            );
+        };
+        let Some(next_tx) = self.data_transactions_used.checked_add(add_transactions) else {
+            return Err(
+                self.latch_failure("extension data transaction counter overflow".to_string())
+            );
+        };
+        let Some(data_used) = next_tr.checked_mul(5).and_then(|w| w.checked_add(next_tx)) else {
+            return Err(
+                self.latch_failure("extension transaction budget arithmetic overflow".to_string())
+            );
+        };
+        if data_used > self.declared_data_budget {
+            return Err(self.latch_failure(format!(
+                "extension exceeded declared data transaction budget ({data_used} > {})",
+                self.declared_data_budget
+            )));
+        }
+        if let Some(limit) = self.bounded_turn_limit {
+            let total = self.fetch_tx_worst_case.saturating_add(data_used);
+            if total > limit {
+                return Err(self.latch_failure(format!(
+                    "extension exceeded bounded per-turn transaction limit ({total} > {limit})"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn charge_translation(&mut self) -> Result<(), ExtensionExecError> {
+        self.check_budget(1, 0)?;
+        self.data_translations_used += 1;
+        Ok(())
+    }
+
+    fn charge_transaction(&mut self) -> Result<(), ExtensionExecError> {
+        self.check_budget(0, 1)?;
+        self.data_transactions_used += 1;
+        Ok(())
+    }
+
+    fn translate_data(
+        &mut self,
+        vaddr: u64,
+        kind: translation::AccessKind,
+    ) -> Result<u64, ExtensionExecError> {
+        self.charge_translation()?;
+        match self.core.translate_address_deferred(vaddr, kind) {
+            Ok(paddr) => Ok(paddr),
+            Err(translation::DeferredTranslationError::Trap(cause, tval)) => {
+                Err(self.latch_trap(cause, tval))
+            }
+            Err(translation::DeferredTranslationError::Failure(kind, msg)) => {
+                Err(self.latch_failure_kind(kind, msg))
+            }
+            Err(translation::DeferredTranslationError::Unresolved(msg)) => {
+                Err(self.latch_unknown(msg))
+            }
+        }
+    }
+
+    fn issued_address(
+        &mut self,
+        paddr: u64,
+        width: PhysicalWidth,
+        fault: ExceptionCause,
+        vaddr: u64,
+    ) -> Result<u64, ExtensionExecError> {
+        match super::adapters::hart_issued_paddr(
+            paddr,
+            self.core.base_addr,
+            self.core.physical_storage_alignment,
+            width,
+        ) {
+            Ok(issued) => Ok(issued),
+            Err(_) => Err(self.latch_trap(fault, vaddr)),
+        }
+    }
+
+    fn map_physical_error(
+        &mut self,
+        err: PhysicalAccessError,
+        fault: ExceptionCause,
+        vaddr: u64,
+    ) -> ExtensionExecError {
+        match err {
+            PhysicalAccessError::TargetRejected(_) => self.latch_trap(fault, vaddr),
+            PhysicalAccessError::BackendFailure(failure) => self.latch_failure(failure.context),
+            PhysicalAccessError::Protocol(err) => self.latch_failure(err.to_string()),
+            PhysicalAccessError::UnknownCompletion(unknown) => self.latch_unknown(unknown.context),
+        }
+    }
+
+    fn map_memory_error(
+        &mut self,
+        err: MemoryError,
+        fault: ExceptionCause,
+        vaddr: u64,
+    ) -> ExtensionExecError {
+        match err {
+            MemoryError::Backend(msg) | MemoryError::Protocol(msg) => self.latch_failure(msg),
+            MemoryError::Unknown(msg) => self.latch_unknown(msg),
+            _ => self.latch_trap(fault, vaddr),
+        }
+    }
+
+    fn is_reversible_target(&self, paddr: u64, width: PhysicalWidth) -> bool {
+        if let Some((ram_base, ram_size)) = self.core.ram_window {
+            return crate::memory::contains_range(ram_base, ram_size, paddr, width.bytes());
+        }
+        if let Some((storage_base, storage_size)) = self.core.physical_storage_alignment {
+            let Some(issued) = paddr.checked_sub(self.core.base_addr) else {
+                return false;
+            };
+            return crate::memory::contains_range(
+                storage_base,
+                storage_size,
+                issued,
+                width.bytes(),
+            );
+        }
+        false
+    }
+
+    fn require_reversible_target(
+        &mut self,
+        vaddr: u64,
+        paddr: u64,
+        width: PhysicalWidth,
+        fault: ExceptionCause,
+    ) -> Result<(), ExtensionExecError> {
+        if !self.is_reversible_target(paddr, width) {
+            return Err(self.latch_trap(fault, vaddr));
+        }
+        Ok(())
+    }
+
+    fn has_overlapping_pending_store(&self, paddr: u64, width: PhysicalWidth) -> bool {
+        let load_last = paddr.saturating_add(width.bytes() as u64 - 1);
+        self.pending_stores
+            .iter()
+            .any(|&(_, st_paddr, st_width, _)| {
+                let st_last = st_paddr.saturating_add(st_width.bytes() as u64 - 1);
+                paddr.max(st_paddr) <= load_last.min(st_last)
+            })
+    }
+
+    fn overlay_pending_stores(&self, paddr: u64, width: PhysicalWidth, buf: &mut [u8; 8]) {
+        let load_last = paddr.saturating_add(width.bytes() as u64 - 1);
+        for &(_, st_paddr, st_width, st_bytes) in &self.pending_stores {
+            let st_last = st_paddr.saturating_add(st_width.bytes() as u64 - 1);
+            let overlap_start = paddr.max(st_paddr);
+            let overlap_last = load_last.min(st_last);
+            if overlap_start <= overlap_last {
+                for addr in overlap_start..=overlap_last {
+                    buf[(addr - paddr) as usize] = st_bytes[(addr - st_paddr) as usize];
+                }
+            }
+        }
+    }
+
+    fn raw_read(
+        &mut self,
+        vaddr: u64,
+        paddr: u64,
+        width: PhysicalWidth,
+        record_journal: bool,
+        fault: ExceptionCause,
+    ) -> Result<[u8; 8], ExtensionExecError> {
+        self.charge_transaction()?;
+        let issued = self.issued_address(paddr, width, fault, vaddr)?;
+
+        let mut bytes = if let Some(access) = self.core.data_access.clone() {
+            let mut port = match access.lock() {
+                Ok(port) => port,
+                Err(_) => {
+                    return Err(
+                        self.latch_failure("failed to lock physical data access".to_string())
+                    );
+                }
+            };
+            let request = match PhysicalRequest::data_read(issued, width) {
+                Ok(req) => req,
+                Err(err) => {
+                    return Err(
+                        self.latch_failure(format!("malformed extension read request: {err}"))
+                    );
+                }
+            };
+            let resp = match port.access(request) {
+                Ok(resp) => resp,
+                Err(err) => return Err(self.map_physical_error(err, fault, vaddr)),
+            };
+            let Some(raw) = resp.read_bytes() else {
+                return Err(
+                    self.latch_failure("extension read returned non-data response".to_string())
+                );
+            };
+            let mut out = [0u8; 8];
+            out[..raw.len()].copy_from_slice(raw);
+            out
+        } else {
+            let data_mem = self.core.data_mem.clone();
+            let read_res = match data_mem.lock() {
+                Ok(mem) => {
+                    let mut out = [0u8; 8];
+                    let res = match width {
+                        PhysicalWidth::Byte => mem.read_byte(issued).map(|v| {
+                            out[0] = v;
+                        }),
+                        PhysicalWidth::Halfword => mem.read_half(issued).map(|v| {
+                            out[..2].copy_from_slice(&v.to_le_bytes());
+                        }),
+                        PhysicalWidth::Word => mem.read_word(issued).map(|v| {
+                            out[..4].copy_from_slice(&v.to_le_bytes());
+                        }),
+                        PhysicalWidth::Doubleword => mem.read_dword(issued).map(|v| {
+                            out.copy_from_slice(&v.to_le_bytes());
+                        }),
+                    };
+                    res.map(|()| out)
+                }
+                Err(_) => {
+                    return Err(self.latch_failure("failed to lock data memory".to_string()));
+                }
+            };
+            match read_res {
+                Ok(out) => out,
+                Err(err) => return Err(self.map_memory_error(err, fault, vaddr)),
+            }
+        };
+
+        if record_journal {
+            if self.is_reversible_target(paddr, width) {
+                self.overlay_pending_stores(paddr, width, &mut bytes);
+            }
+            if self.core.memory_journal.is_some() {
+                self.staged_memory_effects.push(MemoryEffect {
+                    guest_address: vaddr,
+                    issued_address: Some(issued),
+                    width,
+                    read: Some(bytes),
+                    write: None,
+                    atomic: None,
+                    implicit: false,
+                });
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn raw_write(
+        &mut self,
+        vaddr: u64,
+        paddr: u64,
+        width: PhysicalWidth,
+        bytes: &[u8],
+    ) -> Result<(u64, [u8; 8]), ExtensionExecError> {
+        self.charge_transaction()?;
+        let fault = ExceptionCause::StoreAccessFault;
+        let issued = self.issued_address(paddr, width, fault, vaddr)?;
+        let n = width.bytes();
+        let mut padded = [0u8; 8];
+        padded[..n].copy_from_slice(&bytes[..n]);
+
+        if let Some(access) = self.core.data_access.clone() {
+            let mut port = match access.lock() {
+                Ok(port) => port,
+                Err(_) => {
+                    return Err(
+                        self.latch_failure("failed to lock physical data access".to_string())
+                    );
+                }
+            };
+            let request = match PhysicalRequest::data_write(issued, width, &padded[..n]) {
+                Ok(req) => req,
+                Err(err) => {
+                    return Err(
+                        self.latch_failure(format!("malformed extension write request: {err}"))
+                    );
+                }
+            };
+            let resp = match port.access(request) {
+                Ok(resp) => resp,
+                Err(err) => return Err(self.map_physical_error(err, fault, vaddr)),
+            };
+            if !resp.is_write_acknowledgement() {
+                return Err(self.latch_failure(
+                    "extension write returned non-acknowledgement response".to_string(),
+                ));
+            }
+        } else {
+            let data_mem = self.core.data_mem.clone();
+            let write_res = match data_mem.lock() {
+                Ok(mut mem) => match width {
+                    PhysicalWidth::Byte => mem.write_byte(issued, padded[0]),
+                    PhysicalWidth::Halfword => {
+                        mem.write_half(issued, u16::from_le_bytes(padded[..2].try_into().unwrap()))
+                    }
+                    PhysicalWidth::Word => {
+                        mem.write_word(issued, u32::from_le_bytes(padded[..4].try_into().unwrap()))
+                    }
+                    PhysicalWidth::Doubleword => {
+                        mem.write_dword(issued, u64::from_le_bytes(padded))
+                    }
+                },
+                Err(_) => {
+                    return Err(self.latch_failure("failed to lock data memory".to_string()));
+                }
+            };
+            if let Err(err) = write_res {
+                return Err(self.map_memory_error(err, fault, vaddr));
+            }
+        }
+
+        Ok((issued, padded))
+    }
+
+    /// Restores all already-committed chunks in reverse order. Returns `Err` (and latches
+    /// `SimulatorFailure` / `UnknownCompletion`) if any restoration write fails.
+    fn rollback_committed(&mut self) -> Result<(), ExtensionExecError> {
+        let rollbacks = std::mem::take(&mut self.committed_rollbacks);
+        for (j, (vaddr, paddr, width, orig)) in rollbacks.into_iter().enumerate().rev() {
+            match self.raw_write(vaddr, paddr, width, &orig) {
+                Ok(_) => {}
+                Err(ExtensionExecError::UnknownCompletion(msg)) => {
+                    return Err(self.latch_unknown(msg));
+                }
+                Err(other) => {
+                    return Err(self.latch_failure(format!(
+                        "extension store rollback failed at chunk {j}: {other:?}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Flushes all pending deferred `host.store` requests in program order, snapshotting
+    /// backing bytes first so any subsequent failure (including a snapshot fault or later
+    /// handler trap) rolls back every committed write cleanly and reports `StoreAccessFault`.
+    fn flush_pending_stores_with_snapshots(&mut self) -> Result<(), ExtensionExecError> {
+        let stores = std::mem::take(&mut self.pending_stores);
+        if stores.is_empty() {
+            return Ok(());
+        }
+        for &(vaddr, paddr, width, _) in &stores {
+            self.require_reversible_target(vaddr, paddr, width, ExceptionCause::StoreAccessFault)?;
+        }
+        let mut snapshots = Vec::with_capacity(stores.len());
+        for &(vaddr, paddr, width, _) in &stores {
+            match self.raw_read(vaddr, paddr, width, false, ExceptionCause::StoreAccessFault) {
+                Ok(orig) => snapshots.push(orig),
+                Err(ExtensionExecError::Trap { cause, tval }) => {
+                    self.rollback_committed()?;
+                    return Err(ExtensionExecError::Trap { cause, tval });
+                }
+                Err(other) => return Err(other),
+            }
+        }
+
+        for (i, &(vaddr, paddr, width, bytes)) in stores.iter().enumerate() {
+            match self.raw_write(vaddr, paddr, width, &bytes) {
+                Ok((issued, padded)) => {
+                    self.committed_rollbacks
+                        .push((vaddr, paddr, width, snapshots[i]));
+                    if self.core.memory_journal.is_some() {
+                        self.staged_memory_effects.push(MemoryEffect {
+                            guest_address: vaddr,
+                            issued_address: Some(issued),
+                            width,
+                            read: None,
+                            write: Some(padded),
+                            atomic: None,
+                            implicit: false,
+                        });
+                    }
+                }
+                Err(ExtensionExecError::UnknownCompletion(msg)) => {
+                    return Err(self.latch_unknown(msg));
+                }
+                Err(ExtensionExecError::Trap { cause, tval }) => {
+                    self.rollback_committed()?;
+                    return Err(ExtensionExecError::Trap { cause, tval });
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        self.wrote_ram = true;
+        Ok(())
+    }
+
+    /// Commits deferred `host.store` requests upon instruction retirement.
+    ///
+    /// - A single deferred store with no prior committed chunks issues one physical write
+    ///   directly (preserving the 18-tx legacy bounded turn budget without an extra snapshot).
+    /// - Multiple deferred stores (or stores combined with earlier `store_multi_chunk`)
+    ///   snapshot original backing bytes first and roll back in reverse order on any fault.
+    fn commit_pending_stores(&mut self) -> Result<(), ExtensionExecError> {
+        if self.pending_stores.len() == 1 && self.committed_rollbacks.is_empty() {
+            let (vaddr, paddr, width, bytes) = self.pending_stores.pop().unwrap();
+            let (issued, padded) = self.raw_write(vaddr, paddr, width, &bytes)?;
+            self.wrote_ram = true;
+            if self.core.memory_journal.is_some() {
+                self.staged_memory_effects.push(MemoryEffect {
+                    guest_address: vaddr,
+                    issued_address: Some(issued),
+                    width,
+                    read: None,
+                    write: Some(padded),
+                    atomic: None,
+                    implicit: false,
+                });
+            }
+            return Ok(());
+        }
+        self.flush_pending_stores_with_snapshots()
+    }
+}
+
+impl ExtensionHost for HartExtensionHost<'_> {
+    fn pc(&self) -> u64 {
+        self.pc_before
+    }
+
+    fn privilege(&self) -> PrivilegeMode {
+        self.staged.privilege
+    }
+
+    fn isa(&self) -> IsaProfile {
+        self.core.isa
+    }
+
+    fn in_debug_program_buffer(&self) -> bool {
+        self.core.debug_word.is_some()
+    }
+
+    fn read_gpr(&self, index: u8) -> u64 {
+        let idx = (index & 0x1f) as usize;
+        if idx == 0 {
+            0
+        } else {
+            self.staged.regs[idx]
+        }
+    }
+
+    fn write_gpr(&mut self, index: u8, value: u64) {
+        let idx = (index & 0x1f) as usize;
+        if idx != 0 {
+            self.staged.regs[idx] = value;
+            self.gpr_destinations |= 1u32 << idx;
+        }
+    }
+
+    fn set_next_pc(&mut self, target: u64) -> Result<(), ExtensionExecError> {
+        self.check_can_issue_access()?;
+        if self.core.debug_word.is_some() {
+            let illegal_tval = if self.instruction_length == 2 {
+                u64::from(self.instruction)
+            } else {
+                self.core.illegal_word_tval(self.instruction)
+            };
+            return Err(self.latch_trap(ExceptionCause::IllegalInstruction, illegal_tval));
+        }
+        if target & (self.core.isa.ialign_bytes() - 1) != 0 {
+            return Err(self.latch_trap(ExceptionCause::InstructionAddressMisaligned, target));
+        }
+        self.staged.pc = target;
+        self.staged.branch_taken = true;
+        Ok(())
+    }
+
+    fn state(&self) -> &dyn ExtensionState {
+        self.staged.csr.ext_state(self.ext_index)
+    }
+
+    fn state_mut(&mut self) -> &mut dyn ExtensionState {
+        self.staged.csr.ext_state_mut(self.ext_index)
+    }
+
+    fn load(&mut self, vaddr: u64, width: PhysicalWidth) -> Result<[u8; 8], ExtensionExecError> {
+        self.check_can_issue_access()?;
+        if !vaddr.is_multiple_of(width.bytes() as u64) {
+            return Err(self.latch_trap(ExceptionCause::LoadAddressMisaligned, vaddr));
+        }
+        let paddr = self.translate_data(vaddr, translation::AccessKind::Load)?;
+        let reversible = self.is_reversible_target(paddr, width);
+        // Non-reversible device reads (e.g., UART RBR) are inadmissible while ANY deferred
+        // store is pending (including reversible RAM stores that could fail at retirement, or
+        // MMIO stores at another register offset such as UART LCR -> RBR), and overlapping
+        // load-after-store is only defined on reversible RAM (ADR-0005 §2.2.3).
+        if !reversible && !self.pending_stores.is_empty() {
+            return Err(self.latch_trap(ExceptionCause::LoadAccessFault, vaddr));
+        }
+        if self.has_overlapping_pending_store(paddr, width) {
+            self.require_reversible_target(vaddr, paddr, width, ExceptionCause::LoadAccessFault)?;
+        }
+        // Forward overlapping deferred stores in-memory instead of flushing to the backend,
+        // so non-reversible targets (such as MMIO/UART) never emit side effects before retirement.
+        let bytes = self.raw_read(vaddr, paddr, width, true, ExceptionCause::LoadAccessFault)?;
+        if !reversible {
+            self.issued_non_reversible_read = true;
+        }
+        Ok(bytes)
+    }
+
+    fn store(
+        &mut self,
+        vaddr: u64,
+        width: PhysicalWidth,
+        bytes: &[u8],
+    ) -> Result<(), ExtensionExecError> {
+        self.check_can_issue_access()?;
+        let n = width.bytes();
+        if bytes.len() < n {
+            return Err(self.latch_failure(format!(
+                "extension store payload too short for {width:?}: got {} bytes, need {n}",
+                bytes.len()
+            )));
+        }
+        if !vaddr.is_multiple_of(n as u64) {
+            return Err(self.latch_trap(ExceptionCause::StoreAddressMisaligned, vaddr));
+        }
+        let paddr = self.translate_data(vaddr, translation::AccessKind::Store)?;
+        let _ = self.issued_address(paddr, width, ExceptionCause::StoreAccessFault, vaddr)?;
+        let mut padded = [0u8; 8];
+        padded[..n].copy_from_slice(&bytes[..n]);
+        // Defer physical write until instruction retirement (or a reversible RAM
+        // store_multi_chunk) so a subsequent fault or handler rejection leaves zero
+        // partial backing-memory or MMIO side effects (ADR-0005 §2.2.2).
+        self.pending_stores.push((vaddr, paddr, width, padded));
+        Ok(())
+    }
+
+    fn store_multi_chunk(
+        &mut self,
+        chunks: &[ExtensionStoreChunk],
+    ) -> Result<(), ExtensionExecError> {
+        self.check_can_issue_access()?;
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        // Snapshot-and-restore is only valid on reversible RAM targets (never MMIO devices).
+        let pending_check: Vec<(u64, u64, PhysicalWidth)> = self
+            .pending_stores
+            .iter()
+            .map(|&(v, p, w, _)| (v, p, w))
+            .collect();
+        for (vaddr, paddr, width) in pending_check {
+            self.require_reversible_target(vaddr, paddr, width, ExceptionCause::StoreAccessFault)?;
+        }
+
+        // Phase 1: alignment + translation + reversibility check for all chunks before any write
+        // (preserves Sv39 PTE A/D updates on late fault while guaranteeing zero MMIO side effects).
+        let mut translated = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            if !chunk.vaddr.is_multiple_of(chunk.width.bytes() as u64) {
+                return Err(self.latch_trap(ExceptionCause::StoreAddressMisaligned, chunk.vaddr));
+            }
+            let paddr = self.translate_data(chunk.vaddr, translation::AccessKind::Store)?;
+            self.require_reversible_target(
+                chunk.vaddr,
+                paddr,
+                chunk.width,
+                ExceptionCause::StoreAccessFault,
+            )?;
+            translated.push((chunk, paddr));
+        }
+
+        // Preserve program order: flush any earlier deferred RAM `host.store` calls first.
+        if !self.pending_stores.is_empty() {
+            self.flush_pending_stores_with_snapshots()?;
+        }
+
+        // Phase 2: snapshot original bytes before mutating backing storage.
+        let mut snapshots = Vec::with_capacity(chunks.len());
+        for &(chunk, paddr) in &translated {
+            match self.raw_read(
+                chunk.vaddr,
+                paddr,
+                chunk.width,
+                false,
+                ExceptionCause::StoreAccessFault,
+            ) {
+                Ok(orig) => snapshots.push(orig),
+                Err(ExtensionExecError::Trap { cause, tval }) => {
+                    self.rollback_committed()?;
+                    return Err(ExtensionExecError::Trap { cause, tval });
+                }
+                Err(other) => return Err(other),
+            }
+        }
+
+        // Phase 3: write chunks with atomic rollback on late TargetRejected.
+        let mut local_effects = Vec::with_capacity(chunks.len());
+        for (i, &(chunk, paddr)) in translated.iter().enumerate() {
+            match self.raw_write(chunk.vaddr, paddr, chunk.width, &chunk.bytes) {
+                Ok((issued, padded)) => {
+                    self.committed_rollbacks
+                        .push((chunk.vaddr, paddr, chunk.width, snapshots[i]));
+                    local_effects.push(MemoryEffect {
+                        guest_address: chunk.vaddr,
+                        issued_address: Some(issued),
+                        width: chunk.width,
+                        read: None,
+                        write: Some(padded),
+                        atomic: None,
+                        implicit: false,
+                    });
+                }
+                Err(ExtensionExecError::UnknownCompletion(msg)) => {
+                    return Err(self.latch_unknown(msg));
+                }
+                Err(ExtensionExecError::Trap { cause, tval }) => {
+                    self.rollback_committed()?;
+                    return Err(ExtensionExecError::Trap { cause, tval });
+                }
+                Err(other) => return Err(other),
+            }
+        }
+
+        // Phase 4: buffer effects until whole-instruction retirement.
+        self.wrote_ram = true;
+        if self.core.memory_journal.is_some() {
+            self.staged_memory_effects.extend(local_effects);
+        }
+        Ok(())
+    }
+}
+
+impl RiscvCore {
+    pub(super) fn execute_extension_instruction(
+        &mut self,
+        matched: MatchedExtension,
+        pc_before: u64,
+        instruction: u32,
+        instruction_length: u8,
+    ) -> StepOutcome {
+        let Some(registry) = self.extensions.clone() else {
+            return self.enter_trap(
+                Trap::Exception(ExceptionCause::IllegalInstruction),
+                pc_before,
+                self.illegal_word_tval(instruction),
+                Some(instruction),
+            );
+        };
+        let ext = registry.extensions()[matched.ext_index].clone();
+        let desc = ext.descriptor();
+
+        // Centralized `mstatus.VS == Off` gate for VectorVs modules before any callback or side
+        // effect — applies in both guest and Debug Mode program-buffer execution (ADR-0005 §2.2.5).
+        if desc.tracks_vs() && !self.state.csr.vector_state_enabled() {
+            let illegal_tval = if instruction_length == 2 {
+                u64::from(instruction)
+            } else {
+                self.illegal_word_tval(instruction)
+            };
+            return self.enter_trap(
+                Trap::Exception(ExceptionCause::IllegalInstruction),
+                pc_before,
+                illegal_tval,
+                Some(instruction),
+            );
+        }
+
+        // Debug Mode program-buffer eligibility (ADR-0005 §2.2.6):
+        // Default excludes control transfers, PC-dependent, privilege-changing, and guest-only extensions.
+        if self.debug_word.is_some()
+            && (!desc.program_buffer_eligible
+                || matched.claim.kind != InstructionKind::RegisterCsrData)
+        {
+            return self.enter_trap(
+                Trap::Exception(ExceptionCause::IllegalInstruction),
+                pc_before,
+                self.illegal_word_tval(instruction),
+                Some(instruction),
+            );
+        }
+
+        let declared_data_budget = desc.budget.data_side_transactions().unwrap_or(u64::MAX);
+        let bounded_turn_limit = (registry.route() == CompositionRoute::Bounded)
+            .then(|| bounded_turn_transaction_limit(self.isa));
+        let fetch_tx_worst_case = worst_case_fetch_transactions(self.isa);
+
+        let mut staged = self.state.clone();
+        staged.instruction_length = instruction_length;
+        if self.observation_demand {
+            staged.csr.begin_observation(true);
+            staged.csr.begin_fp_csr_observation(true);
+            staged.fpr.begin_observation(true);
+        }
+
+        let ext_instr = ExtensionInstruction {
+            raw: instruction,
+            length: if instruction_length == 2 {
+                InstructionLength::Len16
+            } else {
+                InstructionLength::Len32
+            },
+            claim_index: matched.claim_index,
+        };
+
+        let (
+            exec_result,
+            gpr_destinations,
+            wrote_ram,
+            latched_unknown,
+            latched_failure,
+            latched_trap,
+            staged_effects,
+        ) = {
+            let mut host = HartExtensionHost {
+                core: self,
+                staged: &mut staged,
+                ext_index: matched.ext_index,
+                pc_before,
+                instruction,
+                instruction_length,
+                declared_data_budget,
+                bounded_turn_limit,
+                fetch_tx_worst_case,
+                data_translations_used: 0,
+                data_transactions_used: 0,
+                gpr_destinations: 0,
+                wrote_ram: false,
+                issued_non_reversible_read: false,
+                pending_stores: Vec::new(),
+                committed_rollbacks: Vec::new(),
+                staged_memory_effects: Vec::new(),
+                latched_unknown_completion: None,
+                latched_simulator_failure: None,
+                latched_trap: None,
+            };
+            let mut res = ext.execute(ext_instr, &mut host);
+
+            // Hart-latched unknown completion, simulator failure, and architectural host faults
+            // take strict precedence over whatever the extension handler returned (ADR-0005 §2.1.6, §2.2.2).
+            if host.latched_unknown_completion.is_none() && host.latched_simulator_failure.is_none()
+            {
+                if host.issued_non_reversible_read {
+                    if let Err(ExtensionExecError::UnknownCompletion(ref msg)) = res {
+                        let _ = host.latch_unknown(msg.clone());
+                    } else if matches!(res, Err(ExtensionExecError::Trap { .. }))
+                        || host.latched_trap.is_some()
+                    {
+                        let _ = host.latch_failure(
+                            "extension trapped after issuing a non-reversible device read"
+                                .to_string(),
+                        );
+                    }
+                }
+                if host.latched_unknown_completion.is_none()
+                    && host.latched_simulator_failure.is_none()
+                {
+                    if host.latched_trap.is_none() && res.is_ok() {
+                        if let Err(commit_err) = host.commit_pending_stores() {
+                            res = Err(commit_err);
+                            if !host.committed_rollbacks.is_empty()
+                                && host.latched_unknown_completion.is_none()
+                                && host.latched_simulator_failure.is_none()
+                            {
+                                if let Err(rb_err) = host.rollback_committed() {
+                                    res = Err(rb_err);
+                                }
+                            }
+                        }
+                    } else if !host.committed_rollbacks.is_empty() {
+                        // Handler failed or a host architectural fault was latched after an earlier
+                        // committed store: roll back the whole instruction before entering any guest trap.
+                        if let Err(rb_err) = host.rollback_committed() {
+                            res = Err(rb_err);
+                        }
+                    }
+                }
+            }
+
+            (
+                res,
+                host.gpr_destinations,
+                host.wrote_ram,
+                host.latched_unknown_completion,
+                host.latched_simulator_failure,
+                host.latched_trap,
+                host.staged_memory_effects,
+            )
+        };
+
+        if let Some(msg) = latched_unknown {
+            return self.unresolved_physical_failure(pc_before, msg);
+        }
+        if let Some((kind, msg)) = latched_failure {
+            return self.simulator_failure(pc_before, kind, msg);
+        }
+        if let Some((cause, tval)) = latched_trap {
+            // Rollback has already succeeded; now enter the guest trap cleanly so
+            // `self.state` is never mutated into a trap handler on rollback failure.
+            return self.enter_trap(Trap::Exception(cause), pc_before, tval, Some(instruction));
+        }
+
+        let exec_outcome = match exec_result {
+            Ok(outcome) => outcome,
+            Err(ExtensionExecError::Trap { cause, tval }) => {
+                let resolved_tval = match (cause, tval) {
+                    (ExceptionCause::IllegalInstruction, None) => {
+                        if instruction_length == 2 {
+                            u64::from(instruction)
+                        } else {
+                            self.illegal_word_tval(instruction)
+                        }
+                    }
+                    (_, Some(v)) => v,
+                    (_, None) => 0,
+                };
+                return self.enter_trap(
+                    Trap::Exception(cause),
+                    pc_before,
+                    resolved_tval,
+                    Some(instruction),
+                );
+            }
+            Err(ExtensionExecError::SimulatorFailure(msg)) => {
+                return self.simulator_failure(pc_before, SimulatorFailureKind::Invariant, msg);
+            }
+            Err(ExtensionExecError::UnknownCompletion(msg)) => {
+                return self.unresolved_physical_failure(pc_before, msg);
+            }
+        };
+
+        if let Some(journal) = &self.memory_journal {
+            journal.borrow_mut().extend(staged_effects);
+        }
+
+        staged.csr.apply_side_effects_for(
+            exec_outcome.side_effects,
+            desc.tracks_xs(),
+            desc.tracks_vs(),
+        );
+        staged.csr.sync_xs_sd();
+        if !staged.branch_taken {
+            staged.pc = staged.pc.wrapping_add(u64::from(instruction_length));
+        }
+        staged.regs[0] = 0;
+
+        let debugging = self.debug_word.is_some();
+        let minstret = if debugging {
+            staged.csr.minstret_value()
+        } else {
+            staged.csr.increment_minstret()
+        };
+        if !debugging {
+            staged.csr.increment_mcycle();
+        }
+        let invalidate_fast = staged.csr.take_fast_cache_invalidation() || wrote_ram;
+        let privilege = self.state.privilege;
+        let next_privilege = staged.privilege;
+        let next_pc = staged.pc;
+        self.gpr_destinations = gpr_destinations;
+        self.state = staged;
+
+        if invalidate_fast {
+            self.invalidate_fast_cache();
+        }
+        if wrote_ram {
+            self.invalidate_tlb();
+        }
+
+        StepOutcome::InstructionRetired(InstructionRetired {
+            pc: pc_before,
+            next_pc,
+            instruction,
+            instruction_length,
+            privilege,
+            next_privilege,
+            minstret,
+            explicit_minstret_write: false,
+        })
+    }
+}

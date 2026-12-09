@@ -70,7 +70,7 @@ fn hart_with(isa: IsaProfile) -> RiscvCore {
     let memory: Arc<Mutex<dyn MemoryInterface + Send + Sync>> =
         Arc::new(Mutex::new(SimpleMemory::new(RAM_SIZE)));
     let mut hart = RiscvCore::new(Arc::clone(&memory), memory);
-    hart.set_isa_profile(isa);
+    hart.set_isa_profile(isa).unwrap();
     hart.reset(BASE, BASE);
     hart
 }

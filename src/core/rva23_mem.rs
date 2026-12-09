@@ -118,7 +118,7 @@ impl RiscvCore {
         if !debugging {
             self.state.csr.increment_mcycle();
         }
-        self.gpr_destination = gpr_destination;
+        self.gpr_destinations = gpr_destination.filter(|&d| d != 0).map_or(0, |d| 1u32 << d);
         let privilege = self.state.privilege;
         StepOutcome::InstructionRetired(InstructionRetired {
             pc: pc_before,

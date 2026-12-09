@@ -157,7 +157,10 @@ fn every_csr_form_obeys_counter_write_precedence() {
                         1,
                         "an explicit write replaces the implicit increment"
                     );
-                    assert_eq!((changes[0].old_value, changes[0].new_value), (40, expected));
+                    assert_eq!(
+                        (changes[0].old_value, changes[0].new_value),
+                        (Some(40), expected)
+                    );
                 } else {
                     assert!(turn.observation.is_none());
                 }
@@ -273,7 +276,7 @@ fn completed_turns_wrap_counters_and_journal_trap_cycles() {
                         counter_effects[0].old_value,
                         counter_effects[0].new_value
                     ),
-                    (machine::MCYCLE, 0, 1)
+                    (machine::MCYCLE, Some(0), 1)
                 );
             }
         }

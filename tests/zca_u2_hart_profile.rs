@@ -298,7 +298,7 @@ fn raw_core(isa: IsaProfile) -> (RiscvCore, Arc<Mutex<SimpleMemory>>) {
         )))
     };
     let mut core = RiscvCore::new_with_physical_ports(typed.clone(), typed, port(), port());
-    core.set_isa_profile(isa);
+    core.set_isa_profile(isa).unwrap();
     core.reset(BASE, BASE);
     (core, ram)
 }
@@ -320,7 +320,7 @@ fn bus_core(isa: IsaProfile, ram_size: usize) -> (RiscvCore, Arc<Mutex<SimpleMem
     };
     let typed: Arc<Mutex<dyn MemoryInterface + Send + Sync>> = bus.clone();
     let mut core = RiscvCore::new_with_physical_ports(typed.clone(), typed, port(), port());
-    core.set_isa_profile(isa);
+    core.set_isa_profile(isa).unwrap();
     core.reset(BASE, BASE);
     (core, ram)
 }
@@ -400,7 +400,7 @@ fn traced_imac_core(ram_size: usize) -> (RiscvCore, Arc<Mutex<SimpleMemory>>, Fe
         NativeRamBackend::new(ram.clone(), 0, ram_size),
     )));
     let mut core = RiscvCore::new_with_physical_ports(typed.clone(), typed, fetch, data);
-    core.set_isa_profile(IsaProfile::Rv64imac);
+    core.set_isa_profile(IsaProfile::Rv64imac).unwrap();
     core.reset(BASE, BASE);
     (core, ram, calls)
 }
@@ -673,7 +673,7 @@ fn misaligned_control_target_uses_bit0_only_under_imac() {
     // The same target traps under rv64ima.
     let (mut ima, ram2, _) = {
         let (mut c, r, cl) = traced_imac_core(RAM_SIZE);
-        c.set_isa_profile(IsaProfile::Rv64ima);
+        c.set_isa_profile(IsaProfile::Rv64ima).unwrap();
         c.reset(BASE, BASE);
         (c, r, cl)
     };
@@ -840,7 +840,7 @@ fn commit_log_formats_16bit_instruction_as_4_hex_digits() {
 fn commit_log_keeps_8_digit_format_for_32bit_under_ima() {
     let (mut ima, ram, _) = {
         let (mut c, r, cl) = traced_imac_core(RAM_SIZE);
-        c.set_isa_profile(IsaProfile::Rv64ima);
+        c.set_isa_profile(IsaProfile::Rv64ima).unwrap();
         c.reset(BASE, BASE);
         (c, r, cl)
     };

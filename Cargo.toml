@@ -25,9 +25,6 @@ serde_json = "1.0"
 # 枚举转换
 num_enum = "0.7"
 
-# 代码生成
-ruscv-macros = { path = "ruscv-macros" }
-
 # FPU support
 bitflags = "2"
 

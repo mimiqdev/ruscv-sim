@@ -63,7 +63,7 @@ fn raw_core(isa: IsaProfile) -> (RiscvCore, Arc<Mutex<SimpleMemory>>) {
     let ram = Arc::new(Mutex::new(SimpleMemory::new(RAM_SIZE)));
     let typed: Arc<Mutex<dyn MemoryInterface + Send + Sync>> = ram.clone();
     let mut core = RiscvCore::new(typed.clone(), typed);
-    core.set_isa_profile(isa);
+    core.set_isa_profile(isa).unwrap();
     core.reset(BASE, BASE);
     (core, ram)
 }
@@ -257,7 +257,7 @@ fn harness(isa: IsaProfile) -> Harness {
         NativeSystemBusBackend::new(bus.clone()),
     )));
     let mut hart = RiscvCore::new_with_physical_ports(typed(bus.clone()), typed(bus), fetch, data);
-    hart.set_isa_profile(isa);
+    hart.set_isa_profile(isa).unwrap();
     Harness {
         dm: DebugModule::new(),
         hart,
