@@ -218,6 +218,38 @@ impl<'a> HartExtensionHost<'a> {
         }
     }
 
+    fn require_reversible_store_target(
+        &mut self,
+        vaddr: u64,
+        paddr: u64,
+        width: PhysicalWidth,
+    ) -> Result<(), ExtensionExecError> {
+        let ram_window = self
+            .core
+            .ram_window
+            .or(self.core.physical_storage_alignment);
+        if let Some((ram_base, ram_size)) = ram_window {
+            if !crate::memory::contains_range(ram_base, ram_size, paddr, width.bytes()) {
+                return Err(self.latch_trap(ExceptionCause::StoreAccessFault, vaddr));
+            }
+        }
+        Ok(())
+    }
+
+    fn overlay_pending_stores(&self, paddr: u64, width: PhysicalWidth, buf: &mut [u8; 8]) {
+        let load_end = paddr.saturating_add(width.bytes() as u64);
+        for &(_, st_paddr, st_width, st_bytes) in &self.pending_stores {
+            let st_end = st_paddr.saturating_add(st_width.bytes() as u64);
+            let overlap_start = paddr.max(st_paddr);
+            let overlap_end = load_end.min(st_end);
+            if overlap_start < overlap_end {
+                for addr in overlap_start..overlap_end {
+                    buf[(addr - paddr) as usize] = st_bytes[(addr - st_paddr) as usize];
+                }
+            }
+        }
+    }
+
     fn raw_read(
         &mut self,
         vaddr: u64,
@@ -229,7 +261,7 @@ impl<'a> HartExtensionHost<'a> {
         self.charge_transaction()?;
         let issued = self.issued_address(paddr, width, fault, vaddr)?;
 
-        let bytes = if let Some(access) = self.core.data_access.clone() {
+        let mut bytes = if let Some(access) = self.core.data_access.clone() {
             let mut port = match access.lock() {
                 Ok(port) => port,
                 Err(_) => {
@@ -289,16 +321,19 @@ impl<'a> HartExtensionHost<'a> {
             }
         };
 
-        if record_journal && self.core.memory_journal.is_some() {
-            self.staged_memory_effects.push(MemoryEffect {
-                guest_address: vaddr,
-                issued_address: Some(issued),
-                width,
-                read: Some(bytes),
-                write: None,
-                atomic: None,
-                implicit: false,
-            });
+        if record_journal {
+            self.overlay_pending_stores(paddr, width, &mut bytes);
+            if self.core.memory_journal.is_some() {
+                self.staged_memory_effects.push(MemoryEffect {
+                    guest_address: vaddr,
+                    issued_address: Some(issued),
+                    width,
+                    read: Some(bytes),
+                    write: None,
+                    atomic: None,
+                    implicit: false,
+                });
+            }
         }
         Ok(bytes)
     }
@@ -397,6 +432,9 @@ impl<'a> HartExtensionHost<'a> {
         let stores = std::mem::take(&mut self.pending_stores);
         if stores.is_empty() {
             return Ok(());
+        }
+        for &(vaddr, paddr, width, _) in &stores {
+            self.require_reversible_store_target(vaddr, paddr, width)?;
         }
         let mut snapshots = Vec::with_capacity(stores.len());
         for &(vaddr, paddr, width, _) in &stores {
@@ -531,15 +569,12 @@ impl ExtensionHost for HartExtensionHost<'_> {
 
     fn load(&mut self, vaddr: u64, width: PhysicalWidth) -> Result<[u8; 8], ExtensionExecError> {
         self.check_can_issue_access()?;
-        // Flush any earlier deferred stores in program order before loading so a load
-        // overlapping an earlier store observes the stored bytes.
-        if !self.pending_stores.is_empty() {
-            self.flush_pending_stores_with_snapshots()?;
-        }
         if !vaddr.is_multiple_of(width.bytes() as u64) {
             return Err(self.latch_trap(ExceptionCause::LoadAddressMisaligned, vaddr));
         }
         let paddr = self.translate_data(vaddr, translation::AccessKind::Load)?;
+        // Forward overlapping deferred stores in-memory instead of flushing to the backend,
+        // so non-reversible targets (such as MMIO/UART) never emit side effects before retirement.
         self.raw_read(vaddr, paddr, width, true, ExceptionCause::LoadAccessFault)
     }
 
@@ -561,11 +596,12 @@ impl ExtensionHost for HartExtensionHost<'_> {
             return Err(self.latch_trap(ExceptionCause::StoreAddressMisaligned, vaddr));
         }
         let paddr = self.translate_data(vaddr, translation::AccessKind::Store)?;
+        let _ = self.issued_address(paddr, width, ExceptionCause::StoreAccessFault, vaddr)?;
         let mut padded = [0u8; 8];
         padded[..n].copy_from_slice(&bytes[..n]);
-        // Defer physical write until instruction retirement (or an ordering-sensitive load /
-        // store_multi_chunk) so a subsequent fault or handler rejection leaves zero partial
-        // backing-memory mutations (ADR-0005 §2.2.2).
+        // Defer physical write until instruction retirement (or a reversible RAM
+        // store_multi_chunk) so a subsequent fault or handler rejection leaves zero
+        // partial backing-memory or MMIO side effects (ADR-0005 §2.2.2).
         self.pending_stores.push((vaddr, paddr, width, padded));
         Ok(())
     }
@@ -578,19 +614,31 @@ impl ExtensionHost for HartExtensionHost<'_> {
         if chunks.is_empty() {
             return Ok(());
         }
-        // Preserve program order: flush any earlier deferred `host.store` calls first.
-        if !self.pending_stores.is_empty() {
-            self.flush_pending_stores_with_snapshots()?;
+        // Snapshot-and-restore is only valid on reversible RAM targets (never MMIO devices).
+        let pending_check: Vec<(u64, u64, PhysicalWidth)> = self
+            .pending_stores
+            .iter()
+            .map(|&(v, p, w, _)| (v, p, w))
+            .collect();
+        for (vaddr, paddr, width) in pending_check {
+            self.require_reversible_store_target(vaddr, paddr, width)?;
         }
 
-        // Phase 1: alignment + translation for all chunks (preserves Sv39 PTE A/D updates on late fault).
+        // Phase 1: alignment + translation + reversibility check for all chunks before any write
+        // (preserves Sv39 PTE A/D updates on late fault while guaranteeing zero MMIO side effects).
         let mut translated = Vec::with_capacity(chunks.len());
         for chunk in chunks {
             if !chunk.vaddr.is_multiple_of(chunk.width.bytes() as u64) {
                 return Err(self.latch_trap(ExceptionCause::StoreAddressMisaligned, chunk.vaddr));
             }
             let paddr = self.translate_data(chunk.vaddr, translation::AccessKind::Store)?;
+            self.require_reversible_store_target(chunk.vaddr, paddr, chunk.width)?;
             translated.push((chunk, paddr));
+        }
+
+        // Preserve program order: flush any earlier deferred RAM `host.store` calls first.
+        if !self.pending_stores.is_empty() {
+            self.flush_pending_stores_with_snapshots()?;
         }
 
         // Phase 2: snapshot original bytes before mutating backing storage.

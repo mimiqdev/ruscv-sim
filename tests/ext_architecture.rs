@@ -2563,11 +2563,11 @@ fn e3_failed_rollback_after_translation_trap_preserves_original_hart_state_on_si
         ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
             let mapped = host.read_gpr(1);
             let unmapped = host.read_gpr(2);
-            host.store(
-                mapped,
-                PhysicalWidth::Doubleword,
-                &0x1111_2222_3333_4444u64.to_le_bytes(),
-            )?;
+            host.store_multi_chunk(&[ExtensionStoreChunk {
+                vaddr: mapped,
+                width: PhysicalWidth::Doubleword,
+                bytes: 0x1111_2222_3333_4444u64.to_le_bytes(),
+            }])?;
             let _ = host.load(unmapped, PhysicalWidth::Doubleword)?;
             Ok(ExtensionExecOutcome::default())
         }
@@ -2749,11 +2749,11 @@ fn e3_swallowed_target_rejected_load_rolls_back_earlier_store_and_traps() {
         ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
             let store_addr = host.read_gpr(1);
             let bad_load_addr = host.read_gpr(2);
-            host.store(
-                store_addr,
-                PhysicalWidth::Doubleword,
-                &0x1111_2222_3333_4444u64.to_le_bytes(),
-            )?;
+            host.store_multi_chunk(&[ExtensionStoreChunk {
+                vaddr: store_addr,
+                width: PhysicalWidth::Doubleword,
+                bytes: 0x1111_2222_3333_4444u64.to_le_bytes(),
+            }])?;
             let _ = host.load(bad_load_addr, PhysicalWidth::Doubleword);
             self.counting.store(true, Ordering::SeqCst);
             let _ = host.load(store_addr.wrapping_add(8), PhysicalWidth::Doubleword);
@@ -3064,22 +3064,158 @@ fn e3_short_store_payload_latches_simulator_failure_with_zero_backend_requests()
     core.set_isa_profile(IsaProfile::Rva23Scalar);
     core.set_extensions(vec![ext], CompositionRoute::Bounded)
         .unwrap();
-    core.reset(0, 0);
-    core.state_mut().regs[1] = 0x1000;
+    for (label, test_addr) in [("aligned", 0x1000u64), ("misaligned", 0x1001u64)] {
+        core.reset(0, 0);
+        core.state_mut().regs[1] = test_addr;
+        data_requests.store(0, Ordering::SeqCst);
 
-    let out = core.step_outcome();
-    assert!(
-        matches!(out, StepOutcome::SimulatorFailure(_)),
-        "short store payload must latch SimulatorFailure even when handler returns Ok, got {out:?}"
-    );
-    assert_eq!(
-        data_requests.load(Ordering::SeqCst),
-        0,
-        "malformed short store payload must fail before issuing any backend request"
-    );
-    assert_eq!(
-        ram.lock().unwrap().read_dword(0x1000).unwrap(),
-        0xAAAA_BBBB_CCCC_DDDD,
-        "backing RAM must remain untouched"
-    );
+        let out = core.step_outcome();
+        assert!(
+            matches!(out, StepOutcome::SimulatorFailure(_)),
+            "{label}: short store payload must latch SimulatorFailure even when handler returns Ok, got {out:?}"
+        );
+        assert_eq!(
+            data_requests.load(Ordering::SeqCst),
+            0,
+            "{label}: malformed short store payload must fail before issuing any backend request"
+        );
+        assert_eq!(
+            ram.lock().unwrap().read_dword(0x1000).unwrap(),
+            0xAAAA_BBBB_CCCC_DDDD,
+            "{label}: backing RAM must remain untouched"
+        );
+    }
+}
+
+#[test]
+fn e3_trapping_extension_store_to_uart_transmits_zero_bytes() {
+    const UART_THR: u64 = 0x1000_0000;
+
+    #[derive(Debug)]
+    struct UartStoreExt(ExtensionDescriptor);
+    impl IsaExtension for UartStoreExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.0
+        }
+        fn execute(
+            &self,
+            instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            match instr.claim_index {
+                // 0: store to UART THR, then misaligned load (must trap LoadAddressMisaligned with 0 UART bytes)
+                0 => {
+                    host.store(UART_THR, PhysicalWidth::Byte, b"A")?;
+                    let _ = host.load(1, PhysicalWidth::Word)?;
+                    Ok(ExtensionExecOutcome::default())
+                }
+                // 1: store to UART THR, then valid RAM load, then handler trap (must trap IllegalInstruction with 0 UART bytes)
+                1 => {
+                    host.store(UART_THR, PhysicalWidth::Byte, b"B")?;
+                    let _ = host.load(host.pc(), PhysicalWidth::Word)?;
+                    Err(ExtensionExecError::illegal_instruction())
+                }
+                // 2: store_multi_chunk targeting non-reversible UART THR (must trap StoreAccessFault with 0 UART bytes)
+                2 => {
+                    let mut bytes = [0u8; 8];
+                    bytes[0] = b'C';
+                    host.store_multi_chunk(&[ExtensionStoreChunk {
+                        vaddr: UART_THR,
+                        width: PhysicalWidth::Byte,
+                        bytes,
+                    }])?;
+                    Ok(ExtensionExecOutcome::default())
+                }
+                // 3: single retiring store to UART THR (positive control: transmits exactly b'Z')
+                3 => {
+                    host.store(UART_THR, PhysicalWidth::Byte, b"Z")?;
+                    Ok(ExtensionExecOutcome::default())
+                }
+                _ => Err(ExtensionExecError::illegal_instruction()),
+            }
+        }
+    }
+
+    let ext = Arc::new(UartStoreExt(ExtensionDescriptor {
+        id: ExtensionId::new("uart-store-ext", "1.0"),
+        class: ExtensionClass::Custom,
+        encodings: vec![
+            EncodingClaim::new_32(0x0000_707F, 0x0000_000B),
+            EncodingClaim::new_32(0x0000_707F, 0x0000_100B),
+            EncodingClaim::new_32(0x0000_707F, 0x0000_200B),
+            EncodingClaim::new_32(0x0000_707F, 0x0000_300B),
+        ],
+        csrs: vec![],
+        has_state: false,
+        tracks_xs: false,
+        program_buffer_eligible: false,
+        budget: TransactionBudget {
+            max_data_translations: 2,
+            max_data_transactions: 4,
+        },
+    }));
+
+    for (label, funct3, expected_cause) in [
+        (
+            "store UART then misaligned load",
+            0u32,
+            Some(ExceptionCause::LoadAddressMisaligned),
+        ),
+        (
+            "store UART then valid load then handler trap",
+            1u32,
+            Some(ExceptionCause::IllegalInstruction),
+        ),
+        (
+            "store_multi_chunk to UART",
+            2u32,
+            Some(ExceptionCause::StoreAccessFault),
+        ),
+        ("single retiring store to UART", 3u32, None),
+    ] {
+        let program = [enc_custom0(funct3, 0, 0, 0)];
+        let elf_bytes = common::public_elf::elf_with_code(&program, 0, false, false, 0x4000);
+        let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
+        let uart_bytes = Arc::new(Mutex::new(Vec::new()));
+        let sink = uart_bytes.clone();
+        let mut cfg = MachineConfig::new(PlatformKind::Native);
+        cfg.isa = IsaProfile::Rv64imafdc;
+        cfg.extensions = vec![ext.clone()];
+        cfg.allow_unbounded_native_extensions = true;
+        cfg.uart_output = Some(Arc::new(move |byte| sink.lock().unwrap().push(byte)));
+        let machine = Machine::new(cfg);
+        machine.install(image).unwrap();
+        machine.resume().unwrap();
+
+        let turn = machine.step(true).unwrap();
+        match expected_cause {
+            Some(cause) => {
+                assert!(
+                    matches!(
+                        turn.hart().outcome,
+                        StepOutcome::TrapEntered(t) if t.cause == Trap::Exception(cause)
+                    ),
+                    "{label}: expected trap {cause:?}, got {:?}",
+                    turn.hart().outcome
+                );
+                assert!(
+                    uart_bytes.lock().unwrap().is_empty(),
+                    "{label}: trapping extension must transmit zero UART bytes, got {:?}",
+                    *uart_bytes.lock().unwrap()
+                );
+            }
+            None => {
+                assert!(
+                    matches!(turn.hart().outcome, StepOutcome::InstructionRetired(_)),
+                    "{label}: expected retirement, got {:?}",
+                    turn.hart().outcome
+                );
+                assert_eq!(
+                    *uart_bytes.lock().unwrap(),
+                    vec![b'Z'],
+                    "{label}: retiring single UART store must transmit exactly one byte"
+                );
+            }
+        }
+    }
 }
