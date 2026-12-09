@@ -4736,6 +4736,22 @@ fn e2_hart_owned_writable_mstatus_vs_sstatus_vs_and_centralized_off_gate() {
         0
     );
 
+    // While VS == Clean (vector_state_enabled() == true), unrelated custom op AND routed CSR
+    // writes returning `vs_status_changed: true` MUST leave VS == Clean! This independently
+    // exercises `owner_tracks_vs` when `vector_state_enabled()` is true.
+    for pc in [0x0Cu64, 0x10, 0x14] {
+        core.state_mut().pc = pc;
+        assert!(matches!(
+            core.step_outcome(),
+            StepOutcome::InstructionRetired(_)
+        ));
+        assert_eq!(
+            core.state().csr.read(machine::MSTATUS).unwrap() & mstatus::VS,
+            mstatus::VS_CLEAN,
+            "unrelated module at pc={pc:#x} must never flip mstatus.VS from Clean to Dirty"
+        );
+    }
+
     // Writing vector CSR at 0x08 transitions VS back to Dirty!
     core.state_mut().pc = 0x08;
     assert!(matches!(
@@ -4976,18 +4992,17 @@ fn e3_queued_ram_store_then_uart_rbr_load_and_post_rbr_trap_guard() {
         let turn1 = machine.step(true).unwrap();
         assert!(matches!(
             turn1.hart().outcome,
-            StepOutcome::SimulatorFailure(_)
+            StepOutcome::SimulatorFailure(ref f)
+                if f.kind == ruscv_sim::core::SimulatorFailureKind::HostBackend
         ));
         drop(turn1);
-        // Sticky quarantine MUST block the next grant!
+        // Sticky quarantine MUST reject the next grant specifically with
+        // MachineError::UnknownCompletion (not ordinary NeedsFreshReset)!
         let next = machine.step(true);
         assert!(
-            next.is_err()
-                || matches!(
-                    next.as_ref().unwrap().hart().outcome,
-                    StepOutcome::SimulatorFailure(_)
-                ),
-            "post-RBR UnknownCompletion must preserve sticky quarantine across the next grant"
+            matches!(next, Err(ruscv_sim::machine::MachineError::UnknownCompletion)),
+            "post-RBR UnknownCompletion must preserve sticky quarantine (MachineError::UnknownCompletion), got {:?}",
+            next.err()
         );
     }
 }
@@ -5015,10 +5030,16 @@ fn e1_oracle_agrees_with_primary_decoder_across_all_profiles() {
         }
     }
 
-    // Independently known (word, expected_occupied_fn) pairs covering always-free,
-    // FP-profile-dependent (`FADD.D`), and RVA23-profile-dependent (`Zbb MAXU`) encodings.
+    // Independently known (word, expected_occupied_fn) pairs covering always-occupied
+    // (`ADDI x0, x0, 0`), always-free, FP-profile-dependent (`FADD.D`), and
+    // RVA23-profile-dependent (`Zbb MAXU`) encodings across all five profiles.
     type OracleCase = (u32, fn(IsaProfile) -> bool, &'static str);
     let cases: &[OracleCase] = &[
+        (
+            0x0000_0013,
+            |_| true,
+            "ADDI x0, x0, 0 (always occupied on all profiles)",
+        ),
         (
             0x0000_0057,
             |_| false,
