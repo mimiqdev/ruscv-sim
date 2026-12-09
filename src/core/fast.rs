@@ -106,14 +106,19 @@ enum FastOpKind {
     Bgeu,
     Jal,
     Jalr,
-    // Scalar floating-point loads/stores (RV64F/D + compressed Zcd)
+    // Scalar floating-point loads/stores (RV64F/D + Zfhmin + compressed Zcd)
+    Flh,
     Flw,
     Fld,
+    Fsh,
     Fsw,
     Fsd,
     // Scalar floating-point compute / convert / compare / classify / GPR move
     // (dispatched out-of-line via `FpSubOp` stored in `FastOp.imm`)
     FpCompute,
+    // RVA23 scalar pure-register ALU / bit-manip / conditional / Zimop
+    // (`Rva23IntOp` tag in `FastOp.rm`, optional shamt in `FastOp.imm`)
+    Rva23Int,
 }
 
 impl FastOpKind {
@@ -207,6 +212,29 @@ enum FpSubOp {
     FmvXD = 55,
     FmvWX = 56,
     FmvDX = 57,
+    // Zfa
+    FliS = 58,
+    FliD = 59,
+    FminmS = 60,
+    FmaxmS = 61,
+    FminmD = 62,
+    FmaxmD = 63,
+    FroundS = 64,
+    FroundNxS = 65,
+    FroundD = 66,
+    FroundNxD = 67,
+    FcvtModWD = 68,
+    FleqS = 69,
+    FltqS = 70,
+    FleqD = 71,
+    FltqD = 72,
+    // Zfhmin
+    FcvtSH = 73,
+    FcvtDH = 74,
+    FcvtHS = 75,
+    FcvtHD = 76,
+    FmvXH = 77,
+    FmvHX = 78,
 }
 
 impl FpSubOp {
@@ -271,6 +299,27 @@ impl FpSubOp {
             55 => Some(Self::FmvXD),
             56 => Some(Self::FmvWX),
             57 => Some(Self::FmvDX),
+            58 => Some(Self::FliS),
+            59 => Some(Self::FliD),
+            60 => Some(Self::FminmS),
+            61 => Some(Self::FmaxmS),
+            62 => Some(Self::FminmD),
+            63 => Some(Self::FmaxmD),
+            64 => Some(Self::FroundS),
+            65 => Some(Self::FroundNxS),
+            66 => Some(Self::FroundD),
+            67 => Some(Self::FroundNxD),
+            68 => Some(Self::FcvtModWD),
+            69 => Some(Self::FleqS),
+            70 => Some(Self::FltqS),
+            71 => Some(Self::FleqD),
+            72 => Some(Self::FltqD),
+            73 => Some(Self::FcvtSH),
+            74 => Some(Self::FcvtDH),
+            75 => Some(Self::FcvtHS),
+            76 => Some(Self::FcvtHD),
+            77 => Some(Self::FmvXH),
+            78 => Some(Self::FmvHX),
             _ => None,
         }
     }
@@ -484,8 +533,9 @@ impl FastBlockCache {
             return false;
         }
         let allows_compressed = self.isa.allows_compressed();
+        let rva23_scalar = self.isa.has_rva23_scalar();
         let compressed_decoder = if self.isa.has_zcd() {
-            CompressedDecoder::with_profile(ZcaProfile::Zcd)
+            CompressedDecoder::with_profile(ZcaProfile::Zcd).with_rva23_scalar(rva23_scalar)
         } else {
             CompressedDecoder::new()
         };
@@ -529,7 +579,7 @@ impl FastBlockCache {
                     ram[cur_off + 2],
                     ram[cur_off + 3],
                 ]);
-                match decoder.decode(word) {
+                match decoder.decode_with_rva23(word, rva23_scalar) {
                     Ok(d) => (d, 4u8),
                     Err(_) => break,
                 }
@@ -538,13 +588,15 @@ impl FastBlockCache {
             if is_illegal(&decoded) {
                 break;
             }
-            let Some(op) = lower_decoded(&decoded, instr_len, byte_off as u8) else {
+            let Some(op) = lower_decoded(&decoded, instr_len, byte_off as u8, rva23_scalar) else {
                 break;
             };
             if matches!(
                 op.kind,
-                FastOpKind::Flw
+                FastOpKind::Flh
+                    | FastOpKind::Flw
                     | FastOpKind::Fld
+                    | FastOpKind::Fsh
                     | FastOpKind::Fsw
                     | FastOpKind::Fsd
                     | FastOpKind::FpCompute
@@ -575,12 +627,34 @@ impl FastBlockCache {
 
 /// Lower a validated `DecodedInstruction` into a compact `FastOp`.
 /// Returns `None` for opcodes that stay on the exact single-step path.
-fn lower_decoded(instr: &DecodedInstruction, len: u8, pc_offset: u8) -> Option<FastOp> {
+fn lower_decoded(
+    instr: &DecodedInstruction,
+    len: u8,
+    pc_offset: u8,
+    rva23_scalar: bool,
+) -> Option<FastOp> {
     let rd = instr.rd.unwrap_or(0);
     let rs1 = instr.rs1.unwrap_or(0);
     let rs2 = instr.rs2.unwrap_or(0);
     let mut rs3 = 0u8;
     let mut rm = 0u8;
+
+    if rva23_scalar {
+        if let Some(rva_op) = crate::isa::rva23::decode_rva23_int(instr) {
+            let (tag, imm) = rva_op.encode_fast()?;
+            return Some(FastOp {
+                imm,
+                kind: FastOpKind::Rva23Int,
+                rd,
+                rs1,
+                rs2,
+                len,
+                pc_offset,
+                rs3: 0,
+                rm: tag,
+            });
+        }
+    }
 
     let (kind, imm) = match instr.opcode {
         Opcode::Lui => (FastOpKind::Lui, instr.imm? as i32),
@@ -739,6 +813,7 @@ fn lower_decoded(instr: &DecodedInstruction, len: u8, pc_offset: u8) -> Option<F
             let raw_imm = instr.imm?;
             let sext = (raw_imm as i32) << 20 >> 20;
             let kind = match fp.fmt {
+                FpFormat::Half => FastOpKind::Flh,
                 FpFormat::Single => FastOpKind::Flw,
                 FpFormat::Double => FastOpKind::Fld,
             };
@@ -749,6 +824,7 @@ fn lower_decoded(instr: &DecodedInstruction, len: u8, pc_offset: u8) -> Option<F
             let raw_imm = instr.imm?;
             let sext = (raw_imm as i32) << 20 >> 20;
             let kind = match fp.fmt {
+                FpFormat::Half => FastOpKind::Fsh,
                 FpFormat::Single => FastOpKind::Fsw,
                 FpFormat::Double => FastOpKind::Fsd,
             };
@@ -917,11 +993,32 @@ fn lower_decoded(instr: &DecodedInstruction, len: u8, pc_offset: u8) -> Option<F
                 ) => FpSubOp::FcvtDLu,
                 (FpOp::CvtToSingle, _) => FpSubOp::FcvtSD,
                 (FpOp::CvtToDouble, _) => FpSubOp::FcvtDS,
+                (FpOp::MoveToGpr, FpFormat::Half) => FpSubOp::FmvXH,
                 (FpOp::MoveToGpr, FpFormat::Single) => FpSubOp::FmvXW,
                 (FpOp::MoveToGpr, FpFormat::Double) => FpSubOp::FmvXD,
+                (FpOp::MoveFromGpr, FpFormat::Half) => FpSubOp::FmvHX,
                 (FpOp::MoveFromGpr, FpFormat::Single) => FpSubOp::FmvWX,
                 (FpOp::MoveFromGpr, FpFormat::Double) => FpSubOp::FmvDX,
-                (FpOp::Load | FpOp::Store, _) => return None,
+                (FpOp::Fli, FpFormat::Single) => FpSubOp::FliS,
+                (FpOp::Fli, FpFormat::Double) => FpSubOp::FliD,
+                (FpOp::Minm, FpFormat::Single) => FpSubOp::FminmS,
+                (FpOp::Maxm, FpFormat::Single) => FpSubOp::FmaxmS,
+                (FpOp::Minm, FpFormat::Double) => FpSubOp::FminmD,
+                (FpOp::Maxm, FpFormat::Double) => FpSubOp::FmaxmD,
+                (FpOp::Round, FpFormat::Single) => FpSubOp::FroundS,
+                (FpOp::RoundNx, FpFormat::Single) => FpSubOp::FroundNxS,
+                (FpOp::Round, FpFormat::Double) => FpSubOp::FroundD,
+                (FpOp::RoundNx, FpFormat::Double) => FpSubOp::FroundNxD,
+                (FpOp::CvtModW, FpFormat::Double) => FpSubOp::FcvtModWD,
+                (FpOp::Leq, FpFormat::Single) => FpSubOp::FleqS,
+                (FpOp::Ltq, FpFormat::Single) => FpSubOp::FltqS,
+                (FpOp::Leq, FpFormat::Double) => FpSubOp::FleqD,
+                (FpOp::Ltq, FpFormat::Double) => FpSubOp::FltqD,
+                (FpOp::CvtHalfToSingle, FpFormat::Single) => FpSubOp::FcvtSH,
+                (FpOp::CvtHalfToDouble, FpFormat::Double) => FpSubOp::FcvtDH,
+                (FpOp::CvtSingleToHalf, FpFormat::Half) => FpSubOp::FcvtHS,
+                (FpOp::CvtDoubleToHalf, FpFormat::Half) => FpSubOp::FcvtHD,
+                _ => return None,
             };
             (FastOpKind::FpCompute, sub as u8 as i32)
         }
@@ -1217,6 +1314,121 @@ fn exec_fp_compute(
         }
         FpSubOp::FmvDX => {
             write_double(fpr, fs_dirty, rd, regs[rs1]);
+        }
+        FpSubOp::FliS => {
+            write_single(fpr, fs_dirty, rd, arith::rva23_fp::FLI_S_TABLE[rs1]);
+        }
+        FpSubOp::FliD => {
+            write_double(fpr, fs_dirty, rd, arith::rva23_fp::FLI_D_TABLE[rs1]);
+        }
+        FpSubOp::FminmS | FpSubOp::FmaxmS => {
+            let (a, b) = (fpr.read_single_bits(rs1), fpr.read_single_bits(rs2));
+            let (result, flags) = if sub == FpSubOp::FminmS {
+                arith::rva23_fp::fminm_s(a, b)
+            } else {
+                arith::rva23_fp::fmaxm_s(a, b)
+            };
+            write_single(fpr, fs_dirty, rd, result);
+            accrue(fcsr, fs_dirty, flags);
+        }
+        FpSubOp::FminmD | FpSubOp::FmaxmD => {
+            let (a, b) = (fpr.read(rs1).bits(), fpr.read(rs2).bits());
+            let (result, flags) = if sub == FpSubOp::FminmD {
+                arith::rva23_fp::fminm_d(a, b)
+            } else {
+                arith::rva23_fp::fmaxm_d(a, b)
+            };
+            write_double(fpr, fs_dirty, rd, result);
+            accrue(fcsr, fs_dirty, flags);
+        }
+        FpSubOp::FroundS | FpSubOp::FroundNxS => {
+            let Some(rm) = resolve_rm(op.rm, fcsr) else {
+                return false;
+            };
+            let (result, flags) =
+                arith::rva23_fp::fround_s(fpr.read_single_bits(rs1), rm, sub == FpSubOp::FroundNxS);
+            write_single(fpr, fs_dirty, rd, result);
+            accrue(fcsr, fs_dirty, flags);
+        }
+        FpSubOp::FroundD | FpSubOp::FroundNxD => {
+            let Some(rm) = resolve_rm(op.rm, fcsr) else {
+                return false;
+            };
+            let (result, flags) =
+                arith::rva23_fp::fround_d(fpr.read(rs1).bits(), rm, sub == FpSubOp::FroundNxD);
+            write_double(fpr, fs_dirty, rd, result);
+            accrue(fcsr, fs_dirty, flags);
+        }
+        FpSubOp::FcvtModWD => {
+            let (value, flags) = arith::rva23_fp::fcvtmod_w_d(fpr.read(rs1).bits());
+            regs[rd] = value;
+            regs[0] = 0;
+            accrue(fcsr, fs_dirty, flags);
+        }
+        FpSubOp::FleqS | FpSubOp::FltqS => {
+            let (a, b) = (fpr.read_single_bits(rs1), fpr.read_single_bits(rs2));
+            let (value, flags) = if sub == FpSubOp::FleqS {
+                arith::rva23_fp::fleq_s(a, b)
+            } else {
+                arith::rva23_fp::fltq_s(a, b)
+            };
+            regs[rd] = u64::from(value);
+            regs[0] = 0;
+            accrue(fcsr, fs_dirty, flags);
+        }
+        FpSubOp::FleqD | FpSubOp::FltqD => {
+            let (a, b) = (fpr.read(rs1).bits(), fpr.read(rs2).bits());
+            let (value, flags) = if sub == FpSubOp::FleqD {
+                arith::rva23_fp::fleq_d(a, b)
+            } else {
+                arith::rva23_fp::fltq_d(a, b)
+            };
+            regs[rd] = u64::from(value);
+            regs[0] = 0;
+            accrue(fcsr, fs_dirty, flags);
+        }
+        FpSubOp::FcvtSH => {
+            let Some(_rm) = resolve_rm(op.rm, fcsr) else {
+                return false;
+            };
+            let (result, flags) = arith::rva23_fp::f16_to_f32(fpr.read_half_bits(rs1));
+            write_single(fpr, fs_dirty, rd, result);
+            accrue(fcsr, fs_dirty, flags);
+        }
+        FpSubOp::FcvtDH => {
+            let Some(_rm) = resolve_rm(op.rm, fcsr) else {
+                return false;
+            };
+            let (result, flags) = arith::rva23_fp::f16_to_f64(fpr.read_half_bits(rs1));
+            write_double(fpr, fs_dirty, rd, result);
+            accrue(fcsr, fs_dirty, flags);
+        }
+        FpSubOp::FcvtHS => {
+            let Some(rm) = resolve_rm(op.rm, fcsr) else {
+                return false;
+            };
+            let (result, flags) = arith::rva23_fp::f32_to_f16(fpr.read_single_bits(rs1), rm);
+            fpr.write_u16(rd, result);
+            *fs_dirty = true;
+            accrue(fcsr, fs_dirty, flags);
+        }
+        FpSubOp::FcvtHD => {
+            let Some(rm) = resolve_rm(op.rm, fcsr) else {
+                return false;
+            };
+            let (result, flags) = arith::rva23_fp::f64_to_f16(fpr.read(rs1).bits(), rm);
+            fpr.write_u16(rd, result);
+            *fs_dirty = true;
+            accrue(fcsr, fs_dirty, flags);
+        }
+        FpSubOp::FmvXH => {
+            let raw = fpr.read_raw_u16(rs1);
+            regs[rd] = (raw as i16 as i64) as u64;
+            regs[0] = 0;
+        }
+        FpSubOp::FmvHX => {
+            fpr.write_u16(rd, regs[rs1] as u16);
+            *fs_dirty = true;
         }
     }
 
@@ -2120,14 +2332,23 @@ impl RiscvCore {
                         ram[off as usize] = regs[op.rs2 as usize] as u8;
                         finish_store!(i, op, off, 1, pt_write);
                     }
-                    FastOpKind::Flw
+                    FastOpKind::Flh
+                    | FastOpKind::Flw
                     | FastOpKind::Fld
+                    | FastOpKind::Fsh
                     | FastOpKind::Fsw
                     | FastOpKind::Fsd
                     | FastOpKind::FpCompute
                         if !FP_CAPABLE =>
                     {
                         bail_before_op!(i, op);
+                    }
+                    FastOpKind::Flh => {
+                        let off = load_ram_off!(i, op, 1, ram_max_2);
+                        let o = off as usize;
+                        let v = u16::from_le_bytes(ram[o..o + 2].try_into().unwrap());
+                        fpr.write_u16(op.rd as usize, v);
+                        fs_dirty = true;
                     }
                     FastOpKind::Flw => {
                         let off = load_ram_off!(i, op, 3, ram_max_4);
@@ -2142,6 +2363,13 @@ impl RiscvCore {
                         let v = u64::from_le_bytes(ram[o..o + 8].try_into().unwrap());
                         fpr.write(op.rd as usize, Fpr::from_bits(v));
                         fs_dirty = true;
+                    }
+                    FastOpKind::Fsh => {
+                        let (off, pt_write) = store_ram_off!(i, op, 1, ram_max_2);
+                        let o = off as usize;
+                        let v = fpr.read_raw_u16(op.rs2 as usize);
+                        ram[o..o + 2].copy_from_slice(&v.to_le_bytes());
+                        finish_store!(i, op, off, 2, pt_write);
                     }
                     FastOpKind::Fsw => {
                         let (off, pt_write) = store_ram_off!(i, op, 3, ram_max_4);
@@ -2160,6 +2388,19 @@ impl RiscvCore {
                     FastOpKind::FpCompute => {
                         if !exec_fp_compute(op, regs, fpr, fcsr, &mut fs_dirty) {
                             bail_before_op!(i, op);
+                        }
+                    }
+                    FastOpKind::Rva23Int => {
+                        let Some(rva_op) =
+                            crate::isa::rva23::Rva23IntOp::decode_fast(op.rm, op.imm)
+                        else {
+                            bail_before_op!(i, op);
+                        };
+                        let a = regs[op.rs1 as usize];
+                        let b = regs[op.rs2 as usize];
+                        if let Some(val) = crate::isa::rva23::eval_rva23_int(rva_op, a, b) {
+                            regs[op.rd as usize] = val;
+                            regs[0] = 0;
                         }
                     }
                     FastOpKind::Beq

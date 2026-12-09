@@ -69,6 +69,7 @@ pub fn execute(
                     write_double(state, rd, result);
                     accrue(state, flags);
                 }
+                FpFormat::Half => return Err(ExecuteError::IllegalInstruction),
             }
         }
         FpOp::Madd | FpOp::Msub | FpOp::Nmsub | FpOp::Nmadd => {
@@ -105,6 +106,7 @@ pub fn execute(
                     write_double(state, rd, result);
                     accrue(state, flags);
                 }
+                FpFormat::Half => return Err(ExecuteError::IllegalInstruction),
             }
         }
         FpOp::Sgnj | FpOp::Sgnjn | FpOp::Sgnjx => match fp.fmt {
@@ -126,6 +128,7 @@ pub fn execute(
                 };
                 write_double(state, rd, result);
             }
+            FpFormat::Half => return Err(ExecuteError::IllegalInstruction),
         },
         FpOp::Min | FpOp::Max => match fp.fmt {
             FpFormat::Single => {
@@ -148,6 +151,7 @@ pub fn execute(
                 write_double(state, rd, result);
                 accrue(state, flags);
             }
+            FpFormat::Half => return Err(ExecuteError::IllegalInstruction),
         },
         FpOp::Eq | FpOp::Lt | FpOp::Le => {
             let (value, flags) = match fp.fmt {
@@ -167,6 +171,7 @@ pub fn execute(
                         _ => arith::double::le(a, b),
                     }
                 }
+                FpFormat::Half => return Err(ExecuteError::IllegalInstruction),
             };
             state.regs[rd as usize] = u64::from(value);
             accrue(state, flags);
@@ -175,6 +180,7 @@ pub fn execute(
             state.regs[rd as usize] = match fp.fmt {
                 FpFormat::Single => u64::from(arith::single::classify(single_operand(state, rs1))),
                 FpFormat::Double => arith::double::classify(double_operand(state, rs1)),
+                FpFormat::Half => return Err(ExecuteError::IllegalInstruction),
             };
             // FCLASS raises no exception and writes no FPR, so FS is
             // unchanged (contract D6).
@@ -201,6 +207,7 @@ pub fn execute(
                         (IntWidth::Long, false) => arith::double::to_ui64(a, rm),
                     }
                 }
+                FpFormat::Half => return Err(ExecuteError::IllegalInstruction),
             };
             state.regs[rd as usize] = value;
             accrue(state, flags);
@@ -229,6 +236,7 @@ pub fn execute(
                     write_double(state, rd, result);
                     accrue(state, flags);
                 }
+                FpFormat::Half => return Err(ExecuteError::IllegalInstruction),
             }
         }
         FpOp::CvtToSingle => {
@@ -245,6 +253,11 @@ pub fn execute(
             accrue(state, flags);
         }
         FpOp::MoveToGpr => match fp.fmt {
+            FpFormat::Half => {
+                // FMV.X.H is a transfer: raw low 16 bits, sign-extended to XLEN.
+                let raw = state.fpr.read_raw_u16(rs1 as usize);
+                state.regs[rd as usize] = (raw as i16 as i64) as u64;
+            }
             FpFormat::Single => {
                 // FMV.X.W is a transfer: raw low 32 bits, sign-extended to
                 // XLEN (contract D5).
@@ -256,12 +269,17 @@ pub fn execute(
             }
         },
         FpOp::MoveFromGpr => match fp.fmt {
+            FpFormat::Half => write_half(state, rd, state.regs[rs1 as usize] as u16),
             FpFormat::Single => write_single(state, rd, state.regs[rs1 as usize] as u32),
             FpFormat::Double => write_double(state, rd, state.regs[rs1 as usize]),
         },
         FpOp::Load => {
             let address = effective_address(instr, state)?;
             match fp.fmt {
+                FpFormat::Half => {
+                    // FLH NaN-boxes its 16-bit result into bits 63:16 = all 1s.
+                    write_half(state, rd, mem.read_half(address)?);
+                }
                 FpFormat::Single => {
                     // FLW NaN-boxes its result (contract D5).
                     write_single(state, rd, mem.read_word(address)?);
@@ -274,6 +292,10 @@ pub fn execute(
         FpOp::Store => {
             let address = effective_address(instr, state)?;
             match fp.fmt {
+                FpFormat::Half => {
+                    // FSH is a transfer: the raw low 16 bits.
+                    mem.write_half(address, state.fpr.read_raw_u16(rs2 as usize))?;
+                }
                 FpFormat::Single => {
                     // FSW is a transfer: the raw low 32 bits (contract D5).
                     mem.write_word(address, state.fpr.read_raw_u32(rs2 as usize))?;
@@ -283,6 +305,108 @@ pub fn execute(
                 }
             }
             // A store writes no FPR and raises no flag, so FS is unchanged.
+        }
+        FpOp::Fli => match fp.fmt {
+            FpFormat::Single => {
+                write_single(state, rd, arith::rva23_fp::FLI_S_TABLE[rs1 as usize]);
+            }
+            FpFormat::Double => {
+                write_double(state, rd, arith::rva23_fp::FLI_D_TABLE[rs1 as usize]);
+            }
+            FpFormat::Half => return Err(ExecuteError::IllegalInstruction),
+        },
+        FpOp::Minm | FpOp::Maxm => match fp.fmt {
+            FpFormat::Single => {
+                let (a, b) = (single_operand(state, rs1), single_operand(state, rs2));
+                let (result, flags) = if fp.op == FpOp::Minm {
+                    arith::rva23_fp::fminm_s(a, b)
+                } else {
+                    arith::rva23_fp::fmaxm_s(a, b)
+                };
+                write_single(state, rd, result);
+                accrue(state, flags);
+            }
+            FpFormat::Double => {
+                let (a, b) = (double_operand(state, rs1), double_operand(state, rs2));
+                let (result, flags) = if fp.op == FpOp::Minm {
+                    arith::rva23_fp::fminm_d(a, b)
+                } else {
+                    arith::rva23_fp::fmaxm_d(a, b)
+                };
+                write_double(state, rd, result);
+                accrue(state, flags);
+            }
+            FpFormat::Half => return Err(ExecuteError::IllegalInstruction),
+        },
+        FpOp::Round | FpOp::RoundNx => {
+            let rm = rounding.expect("FROUND/FROUNDNX carries an rm field");
+            let exact = fp.op == FpOp::RoundNx;
+            match fp.fmt {
+                FpFormat::Single => {
+                    let (result, flags) =
+                        arith::rva23_fp::fround_s(single_operand(state, rs1), rm, exact);
+                    write_single(state, rd, result);
+                    accrue(state, flags);
+                }
+                FpFormat::Double => {
+                    let (result, flags) =
+                        arith::rva23_fp::fround_d(double_operand(state, rs1), rm, exact);
+                    write_double(state, rd, result);
+                    accrue(state, flags);
+                }
+                FpFormat::Half => return Err(ExecuteError::IllegalInstruction),
+            }
+        }
+        FpOp::CvtModW => {
+            let (value, flags) = arith::rva23_fp::fcvtmod_w_d(double_operand(state, rs1));
+            state.regs[rd as usize] = value;
+            accrue(state, flags);
+        }
+        FpOp::Leq | FpOp::Ltq => {
+            let (value, flags) = match fp.fmt {
+                FpFormat::Single => {
+                    let (a, b) = (single_operand(state, rs1), single_operand(state, rs2));
+                    if fp.op == FpOp::Leq {
+                        arith::rva23_fp::fleq_s(a, b)
+                    } else {
+                        arith::rva23_fp::fltq_s(a, b)
+                    }
+                }
+                FpFormat::Double => {
+                    let (a, b) = (double_operand(state, rs1), double_operand(state, rs2));
+                    if fp.op == FpOp::Leq {
+                        arith::rva23_fp::fleq_d(a, b)
+                    } else {
+                        arith::rva23_fp::fltq_d(a, b)
+                    }
+                }
+                FpFormat::Half => return Err(ExecuteError::IllegalInstruction),
+            };
+            state.regs[rd as usize] = u64::from(value);
+            accrue(state, flags);
+        }
+        FpOp::CvtHalfToSingle => {
+            // FCVT.S.H is exact; `rm` was validated above before mutating state.
+            let (result, flags) = arith::rva23_fp::f16_to_f32(half_operand(state, rs1));
+            write_single(state, rd, result);
+            accrue(state, flags);
+        }
+        FpOp::CvtHalfToDouble => {
+            let (result, flags) = arith::rva23_fp::f16_to_f64(half_operand(state, rs1));
+            write_double(state, rd, result);
+            accrue(state, flags);
+        }
+        FpOp::CvtSingleToHalf => {
+            let rm = rounding.expect("FCVT.H.S carries an rm field");
+            let (result, flags) = arith::rva23_fp::f32_to_f16(single_operand(state, rs1), rm);
+            write_half(state, rd, result);
+            accrue(state, flags);
+        }
+        FpOp::CvtDoubleToHalf => {
+            let rm = rounding.expect("FCVT.H.D carries an rm field");
+            let (result, flags) = arith::rva23_fp::f64_to_f16(double_operand(state, rs1), rm);
+            write_half(state, rd, result);
+            accrue(state, flags);
         }
     }
 
@@ -330,6 +454,19 @@ fn write_single(state: &mut CoreState, rd: u8, result: u32) {
 /// Write a 64-bit result and mark `mstatus.FS` Dirty.
 fn write_double(state: &mut CoreState, rd: u8, result: u64) {
     state.fpr.write(rd as usize, Fpr::from_bits(result));
+    state.mark_fs_dirty();
+}
+
+/// Computational half-precision operand read (Zfhmin).
+///
+/// An FPR whose upper 48 bits are not all ones yields the canonical f16 NaN.
+fn half_operand(state: &CoreState, reg: u8) -> u16 {
+    state.fpr.read_half_bits(reg as usize)
+}
+
+/// Write a 16-bit result, NaN-boxed, and mark `mstatus.FS` Dirty.
+fn write_half(state: &mut CoreState, rd: u8, result: u16) {
+    state.fpr.write_u16(rd as usize, result);
     state.mark_fs_dirty();
 }
 

@@ -33,6 +33,7 @@
 
 mod common;
 pub mod double;
+pub mod rva23_fp;
 pub mod single;
 
 #[cfg(test)]

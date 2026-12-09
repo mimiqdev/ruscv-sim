@@ -9,11 +9,10 @@ diff --git i/src/machine/mod.rs w/src/machine/mod.rs
      Rv64ima,
      /// The `rv64ima` profile plus Zca, IALIGN=16, `misa` `0x8000000000141105`.
      Rv64imac,
-@@ -51,7 +52,6 @@
+@@ -51,6 +52,5 @@
      Rv64imafd,
      /// `rv64imafd` plus Zca and Zcd, IALIGN=16, `misa`
      /// `0x800000000014112D`. The Machine composition default (contract D2).
 -    #[default]
      Rv64imafdc,
- }
- 
+     /// `rv64imafdc` plus the RVA23 non-vector mandatory scalar extensions

@@ -3,7 +3,7 @@
 @@ -64,7 +64,7 @@
  
          /// Machine ISA profile: `rv64imafdc` (default), `rv64ima`,
-         /// `rv64imac` or `rv64imafd`
+         /// `rv64imac`, `rv64imafd` or `rva23-scalar`
 -        #[arg(long, value_name = "PROFILE", default_value = "rv64imafdc")]
 +        #[arg(long, value_name = "PROFILE", default_value = "rv64ima")]
          isa: IsaProfileArg,

@@ -90,12 +90,30 @@ pub mod supervisor {
 pub mod envcfg {
     /// Fence of I/O implies Memory (bit 0).
     pub const FIOM: u64 = 1 << 0;
+    /// Cache Block Invalidate instruction Enable (`Zicbom`, bits 5:4: 00=illegal, 01=flush, 11=inval; 10 reserved).
+    pub const CBIE: u64 = 0b11 << 4;
+    pub const CBIE_SHIFT: u32 = 4;
+    /// Cache Block Clean and Flush instruction Enable (`Zicbom`, bit 6).
+    pub const CBCFE: u64 = 1 << 6;
+    /// Cache Block Zero instruction Enable (`Zicboz`, bit 7).
+    pub const CBZE: u64 = 1 << 7;
+    /// Writable CBO control bits enabled under `IsaProfile::Rva23Scalar`.
+    pub const CBO_MASK: u64 = CBIE | CBCFE | CBZE;
     /// Supervisor Timer Compare Enable (Sstc, `menvcfg` bit 63).
     pub const STCE: u64 = 1 << 63;
-    /// Writable bits in `menvcfg`.
+    /// Writable bits in `menvcfg` (base profiles).
     pub const MENVCFG_WRITABLE: u64 = FIOM | STCE;
-    /// Writable bits in `senvcfg`.
+    /// Writable bits in `senvcfg` (base profiles).
     pub const SENVCFG_WRITABLE: u64 = FIOM;
+}
+
+/// Effective behavior of `cbo.inval` under current privilege and `menvcfg`/`senvcfg`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CboInvalMode {
+    /// `CBIE == 0b01`: execute as flush (requires read or write permission).
+    Flush,
+    /// `CBIE == 0b11` (or M-mode): execute as invalidate (requires write permission).
+    Inval,
 }
 
 /// Unprivileged counter addresses.  `cycle` and `instret` are read-only
@@ -398,6 +416,9 @@ pub struct CsrFile {
     /// It makes `mstatus.FS` writable and derives the read-only `SD` from it
     /// (contract D6).
     fp_enabled: bool,
+    /// True when `IsaProfile::Rva23Scalar` is active, enabling writable
+    /// `menvcfg`/`senvcfg` CBO control bits (`CBIE`, `CBCFE`, `CBZE`).
+    rva23_scalar: bool,
     /// Monotonic counter bumped on `satp` writes and on `mstatus`/`sstatus`
     /// writes that change any translation-control bit (`SUM`, `MXR`, `MPRV`,
     /// `MPP`). Consumed by the Hart's software TLB for deterministic
@@ -448,6 +469,7 @@ impl CsrFile {
             seip_external: false,
             epc_ialign32: true,
             fp_enabled: false,
+            rva23_scalar: false,
             translation_epoch: 0,
         }
     }
@@ -460,12 +482,17 @@ impl CsrFile {
     pub(crate) fn set_isa(&mut self, isa: crate::machine::IsaProfile) {
         self.epc_ialign32 = !isa.allows_compressed();
         self.fp_enabled = isa.has_fp();
+        self.rva23_scalar = isa.has_rva23_scalar();
         self.csrs.misa = isa.misa_value();
         // A profile installed on live state (a fresh Hart, or a test helper
         // that rebuilds the profile) must not keep `FS`/`SD` bits the new
         // profile does not implement (contract D6).
         let status = self.csrs.mstatus;
         self.csrs.mstatus = self.legal_mstatus(status, status);
+        if !self.rva23_scalar {
+            self.csrs.menvcfg &= envcfg::MENVCFG_WRITABLE;
+            self.csrs.senvcfg &= envcfg::SENVCFG_WRITABLE;
+        }
     }
 
     /// True when the selected profile has architectural floating-point state.
@@ -619,8 +646,31 @@ impl CsrFile {
                 // An unsupported MODE leaves the whole register unchanged.
                 _ => (addr, old),
             },
-            machine::MENVCFG => (addr, value & envcfg::MENVCFG_WRITABLE),
-            supervisor::SENVCFG => (addr, value & envcfg::SENVCFG_WRITABLE),
+            machine::MENVCFG => {
+                let mask = if self.rva23_scalar {
+                    envcfg::MENVCFG_WRITABLE | envcfg::CBO_MASK
+                } else {
+                    envcfg::MENVCFG_WRITABLE
+                };
+                let mut next = value & mask;
+                // CBIE = 0b10 is reserved (WARL); legalize to 0b00.
+                if ((next & envcfg::CBIE) >> envcfg::CBIE_SHIFT) == 0b10 {
+                    next &= !envcfg::CBIE;
+                }
+                (addr, next)
+            }
+            supervisor::SENVCFG => {
+                let mask = if self.rva23_scalar {
+                    envcfg::SENVCFG_WRITABLE | envcfg::CBO_MASK
+                } else {
+                    envcfg::SENVCFG_WRITABLE
+                };
+                let mut next = value & mask;
+                if ((next & envcfg::CBIE) >> envcfg::CBIE_SHIFT) == 0b10 {
+                    next &= !envcfg::CBIE;
+                }
+                (addr, next)
+            }
             _ => (addr, value),
         }
     }
@@ -736,6 +786,51 @@ impl CsrFile {
     #[inline]
     pub(crate) fn sstc_enabled(&self) -> bool {
         (self.csrs.menvcfg & envcfg::STCE) != 0
+    }
+
+    /// True when `cbo.zero` (`Zicboz`) is permitted in the current privilege mode.
+    #[inline]
+    pub(crate) fn cbo_zero_allowed(&self) -> bool {
+        match self.privilege {
+            PrivilegeMode::Machine => true,
+            PrivilegeMode::Supervisor => (self.csrs.menvcfg & envcfg::CBZE) != 0,
+            PrivilegeMode::User => {
+                (self.csrs.menvcfg & envcfg::CBZE) != 0 && (self.csrs.senvcfg & envcfg::CBZE) != 0
+            }
+        }
+    }
+
+    /// True when `cbo.clean` / `cbo.flush` (`Zicbom`) is permitted in the current privilege mode.
+    #[inline]
+    pub(crate) fn cbo_clean_flush_allowed(&self) -> bool {
+        match self.privilege {
+            PrivilegeMode::Machine => true,
+            PrivilegeMode::Supervisor => (self.csrs.menvcfg & envcfg::CBCFE) != 0,
+            PrivilegeMode::User => {
+                (self.csrs.menvcfg & envcfg::CBCFE) != 0 && (self.csrs.senvcfg & envcfg::CBCFE) != 0
+            }
+        }
+    }
+
+    /// Resolves `cbo.inval` (`Zicbom`) permission and flush-vs-invalidate mode for the
+    /// current privilege mode; returns `None` when `cbo.inval` must raise `IllegalInstruction`.
+    #[inline]
+    pub(crate) fn cbo_inval_mode(&self) -> Option<CboInvalMode> {
+        let m_cbie = (self.csrs.menvcfg & envcfg::CBIE) >> envcfg::CBIE_SHIFT;
+        let s_cbie = (self.csrs.senvcfg & envcfg::CBIE) >> envcfg::CBIE_SHIFT;
+        match self.privilege {
+            PrivilegeMode::Machine => Some(CboInvalMode::Inval),
+            PrivilegeMode::Supervisor => match m_cbie {
+                0b01 => Some(CboInvalMode::Flush),
+                0b11 => Some(CboInvalMode::Inval),
+                _ => None,
+            },
+            PrivilegeMode::User => match (m_cbie, s_cbie) {
+                (0b00, _) | (_, 0b00) | (0b10, _) | (_, 0b10) => None,
+                (0b01, _) | (_, 0b01) => Some(CboInvalMode::Flush),
+                _ => Some(CboInvalMode::Inval),
+            },
+        }
     }
 
     /// The `stimecmp` register value (Sstc).

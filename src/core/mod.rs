@@ -1994,6 +1994,7 @@ impl RiscvCore {
                 crate::isa::rv64c::CompressedDecoder::with_profile(
                     crate::isa::rv64c::ZcaProfile::Zcd,
                 )
+                .with_rva23_scalar(self.isa.has_rva23_scalar())
             } else {
                 crate::isa::rv64c::CompressedDecoder::new()
             };
@@ -2009,7 +2010,10 @@ impl RiscvCore {
                 }
             }
         } else {
-            match self.decoder.decode(instruction) {
+            match self
+                .decoder
+                .decode_with_rva23(instruction, self.isa.has_rva23_scalar())
+            {
                 Ok(decoded) => decoded,
                 Err(error) => {
                     return match error {
@@ -2044,14 +2048,41 @@ impl RiscvCore {
             );
         }
 
+        // Zicbom / Zicboz cache-block operations (`cbo.clean`, `cbo.flush`,
+        // `cbo.inval`, `cbo.zero`) under `Rva23Scalar`.
+        if self.isa.has_rva23_scalar()
+            && decoded.opcode == Opcode::MiscMem
+            && decoded.funct3 == Some(crate::decode::Funct3::Slt)
+        {
+            return self.execute_cbo(&decoded, pc_before, instruction, instruction_length);
+        }
+
         // Architectural alignment is a Hart check on the virtual effective
         // address.  It runs before translation and before the memory adapter
         // is called (D6), so a misaligned load/store/AMO produces no physical
         // transaction, no walk, and no leaked destination or store side
-        // effect.
+        // effect.  Under `Rva23Scalar` (`Zicclsm`), ordinary scalar integer
+        // and FP loads/stores decompose across regular RAM (never atomics or
+        // MMIO); all other profiles keep the architectural misaligned trap.
         let data_access = Self::data_access(&decoded, &self.state);
         if let Some((is_store, address, width)) = data_access {
             if address % width != 0 {
+                let allow_misaligned = self.isa.has_rva23_scalar()
+                    && matches!(
+                        decoded.opcode,
+                        Opcode::Load | Opcode::Store | Opcode::LoadFp | Opcode::StoreFp
+                    );
+                if allow_misaligned {
+                    return self.execute_misaligned_scalar(
+                        &decoded,
+                        is_store,
+                        address,
+                        width as usize,
+                        pc_before,
+                        instruction,
+                        instruction_length,
+                    );
+                }
                 return self.enter_trap(
                     Trap::Exception(if is_store {
                         ExceptionCause::StoreAddressMisaligned
@@ -2722,11 +2753,13 @@ impl RiscvCore {
                 _ => return None,
             },
             Opcode::LoadFp => match instruction.funct3? as u8 {
+                1 => 2,
                 2 => 4,
                 3 => 8,
                 _ => return None,
             },
             Opcode::StoreFp => match instruction.funct3? as u8 {
+                1 => 2,
                 2 => 4,
                 3 => 8,
                 _ => return None,
@@ -2795,6 +2828,10 @@ impl RiscvCore {
     }
 
     fn is_illegal_encoding(&self, instruction: &DecodedInstruction) -> bool {
+        if self.isa.has_rva23_scalar() && crate::isa::rva23::decode_rva23_int(instruction).is_some()
+        {
+            return false;
+        }
         let funct3 = instruction.funct3.map(|value| value as u8);
         let funct7 = instruction.funct7;
         match instruction.opcode {
@@ -2872,9 +2909,15 @@ impl RiscvCore {
             | Opcode::Msub
             | Opcode::Nmsub
             | Opcode::Nmadd => !self.fp_encoding_is_legal(instruction),
-            // Base FENCE and Zifencei FENCE.I (funct3 0 and 1). Other MISC-MEM
-            // funct3 values are reserved.
-            Opcode::MiscMem => !matches!(funct3, Some(0 | 1)),
+            // Base FENCE and Zifencei FENCE.I (funct3 0 and 1), plus Zicbom/Zicboz
+            // (`funct3 == 2`) when `Rva23Scalar` is selected.
+            Opcode::MiscMem => match funct3 {
+                Some(0 | 1) => false,
+                Some(2) if self.isa.has_rva23_scalar() => {
+                    crate::isa::rva23::decode_cbo(instruction.raw).is_none()
+                }
+                _ => true,
+            },
             // AMO/LR/SC legality is the approved §2 table: `funct5` selects
             // the operation (AMOSWAP included), `funct3` selects W or D, and
             // every reserved `funct5` value plus LR with `rs2 != 0` is an
@@ -2900,9 +2943,13 @@ impl RiscvCore {
             return false;
         }
         match fp.fmt {
+            crate::decode::FpFormat::Half if self.isa.has_rva23_scalar() => {}
             crate::decode::FpFormat::Single if self.isa.has_f() => {}
             crate::decode::FpFormat::Double if self.isa.has_d() => {}
             _ => return false,
+        }
+        if fp.op.requires_rva23_scalar() && !self.isa.has_rva23_scalar() {
+            return false;
         }
         true
     }
@@ -2977,6 +3024,906 @@ impl RiscvCore {
         if let Some(tlb) = self.software_tlb.as_deref_mut() {
             tlb.note_hart_ram_write(paddr, width, pre_gen, post_gen);
         }
+    }
+
+    fn finish_hart_multi_store_tlb_tracking(
+        &mut self,
+        pre_gen: Option<u64>,
+        first_pa: u64,
+        first_len: usize,
+        second_span: Option<(u64, usize)>,
+        writes: u64,
+    ) {
+        let Some(pre_gen) = pre_gen else {
+            return;
+        };
+        let Some(binding) = self.native_ram_tlb.as_ref() else {
+            return;
+        };
+        if !binding.contains_span(first_pa, first_len) {
+            return;
+        }
+        if let Some((pa1, len1)) = second_span {
+            if !binding.contains_span(pa1, len1) {
+                return;
+            }
+        }
+        let post_gen = binding.write_gen.load(std::sync::atomic::Ordering::Acquire);
+        if let Some(tlb) = self.software_tlb.as_deref_mut() {
+            tlb.note_hart_multi_ram_write(
+                first_pa >> 12,
+                second_span.map(|(pa1, _)| pa1 >> 12),
+                writes,
+                pre_gen,
+                post_gen,
+            );
+        }
+    }
+
+    /// Selects the largest naturally aligned physical transaction width
+    /// satisfying both raw issued-address alignment and storage-offset alignment.
+    fn largest_aligned_width(&self, paddr: u64, issued: u64, rem: usize) -> PhysicalWidth {
+        let storage_addr = self
+            .physical_storage_alignment
+            .map_or(issued, |(ram_base, _)| paddr.wrapping_sub(ram_base));
+        if rem >= 8 && issued.is_multiple_of(8) && storage_addr.is_multiple_of(8) {
+            PhysicalWidth::Doubleword
+        } else if rem >= 4 && issued.is_multiple_of(4) && storage_addr.is_multiple_of(4) {
+            PhysicalWidth::Word
+        } else if rem >= 2 && issued.is_multiple_of(2) && storage_addr.is_multiple_of(2) {
+            PhysicalWidth::Halfword
+        } else {
+            PhysicalWidth::Byte
+        }
+    }
+
+    /// Executes one `Zicbom` / `Zicboz` cache-block operation (`cbo.clean`,
+    /// `cbo.flush`, `cbo.inval`, `cbo.zero`) over a 64-byte (`Zic64b`) block.
+    fn execute_cbo(
+        &mut self,
+        decoded: &DecodedInstruction,
+        pc_before: u64,
+        instruction: u32,
+        instruction_length: u8,
+    ) -> StepOutcome {
+        use crate::csr::CboInvalMode;
+        use crate::isa::rva23::{decode_cbo, CboOp};
+
+        let Some(cbo_op) = decode_cbo(decoded.raw) else {
+            return self.enter_trap(
+                Trap::Exception(ExceptionCause::IllegalInstruction),
+                pc_before,
+                self.illegal_word_tval(instruction),
+                Some(instruction),
+            );
+        };
+
+        let require_write = match cbo_op {
+            CboOp::Zero => {
+                if !self.state.csr.cbo_zero_allowed() {
+                    return self.enter_trap(
+                        Trap::Exception(ExceptionCause::IllegalInstruction),
+                        pc_before,
+                        self.illegal_word_tval(instruction),
+                        Some(instruction),
+                    );
+                }
+                true
+            }
+            CboOp::Clean | CboOp::Flush => {
+                if !self.state.csr.cbo_clean_flush_allowed() {
+                    return self.enter_trap(
+                        Trap::Exception(ExceptionCause::IllegalInstruction),
+                        pc_before,
+                        self.illegal_word_tval(instruction),
+                        Some(instruction),
+                    );
+                }
+                false
+            }
+            CboOp::Inval => match self.state.csr.cbo_inval_mode() {
+                None => {
+                    return self.enter_trap(
+                        Trap::Exception(ExceptionCause::IllegalInstruction),
+                        pc_before,
+                        self.illegal_word_tval(instruction),
+                        Some(instruction),
+                    );
+                }
+                Some(CboInvalMode::Flush) => false,
+                Some(CboInvalMode::Inval) => true,
+            },
+        };
+
+        let rs1 = decoded.rs1.unwrap_or(0) as usize;
+        let va = self.state.regs[rs1];
+        let block_va = va & !63u64;
+        let block_pa = match self.translate_cbo_address(
+            va,
+            block_va,
+            require_write,
+            pc_before,
+            Some(instruction),
+        ) {
+            Ok(pa) => pa,
+            Err(outcome) => return outcome,
+        };
+
+        // On platforms with a declared RAM window (all Native/TLM platforms),
+        // cache-block operations target regular RAM only; MMIO and unmapped
+        // addresses raise Store/AMO access fault with `tval = rs1`.
+        if let Some((ram_base, ram_size)) = self.physical_storage_alignment {
+            if !crate::memory::contains_range(ram_base, ram_size, block_pa, 64) {
+                return self.enter_trap(
+                    Trap::Exception(ExceptionCause::StoreAccessFault),
+                    pc_before,
+                    va,
+                    Some(instruction),
+                );
+            }
+        }
+
+        if cbo_op == CboOp::Zero {
+            let pre_store_gen = self.begin_hart_store_tlb_tracking(Some((true, block_va, 64)));
+            let mut writes_issued: u64 = 0;
+            if let Some(access) = self.data_access.clone() {
+                let mut port = match access.lock() {
+                    Ok(port) => port,
+                    Err(_) => {
+                        return self.simulator_failure(
+                            pc_before,
+                            SimulatorFailureKind::HostBackend,
+                            "failed to lock physical data access",
+                        );
+                    }
+                };
+                let zeros = [0u8; 8];
+                let mut off = 0usize;
+                while off < 64 {
+                    let cur_pa = block_pa.wrapping_add(off as u64);
+                    let Some(issued) = cur_pa.checked_sub(self.base_addr) else {
+                        return self.enter_trap(
+                            Trap::Exception(ExceptionCause::StoreAccessFault),
+                            pc_before,
+                            va,
+                            Some(instruction),
+                        );
+                    };
+                    let width = self.largest_aligned_width(cur_pa, issued, 64 - off);
+                    let wbytes = width.bytes();
+                    let request = match PhysicalRequest::data_write(issued, width, &zeros[..wbytes])
+                    {
+                        Ok(req) => req,
+                        Err(err) => {
+                            return self.simulator_failure(
+                                pc_before,
+                                SimulatorFailureKind::Invariant,
+                                format!("malformed cbo.zero write request: {err}"),
+                            );
+                        }
+                    };
+                    match port.access(request) {
+                        Ok(resp) if resp.is_write_acknowledgement() => {
+                            writes_issued += 1;
+                            if let Some(journal) = &self.memory_journal {
+                                journal.borrow_mut().push(MemoryEffect {
+                                    guest_address: block_va.wrapping_add(off as u64),
+                                    issued_address: Some(issued),
+                                    width,
+                                    read: None,
+                                    write: Some([0u8; 8]),
+                                    atomic: None,
+                                    implicit: false,
+                                });
+                            }
+                        }
+                        Ok(_) => {
+                            return self.simulator_failure(
+                                pc_before,
+                                SimulatorFailureKind::HostBackend,
+                                "cbo.zero write returned non-acknowledgement response",
+                            );
+                        }
+                        Err(PhysicalAccessError::TargetRejected(_)) => {
+                            return self.enter_trap(
+                                Trap::Exception(ExceptionCause::StoreAccessFault),
+                                pc_before,
+                                va,
+                                Some(instruction),
+                            );
+                        }
+                        Err(PhysicalAccessError::BackendFailure(failure)) => {
+                            return self.simulator_failure(
+                                pc_before,
+                                SimulatorFailureKind::HostBackend,
+                                failure.context,
+                            );
+                        }
+                        Err(PhysicalAccessError::Protocol(err)) => {
+                            return self.simulator_failure(
+                                pc_before,
+                                SimulatorFailureKind::HostBackend,
+                                err.to_string(),
+                            );
+                        }
+                        Err(PhysicalAccessError::UnknownCompletion(unknown)) => {
+                            return self.unresolved_physical_failure(pc_before, unknown.context);
+                        }
+                    }
+                    off += wbytes;
+                }
+            } else {
+                let data_mem = self.data_mem.clone();
+                let mut mem = match data_mem.lock() {
+                    Ok(mem) => mem,
+                    Err(_) => {
+                        return self.simulator_failure(
+                            pc_before,
+                            SimulatorFailureKind::HostBackend,
+                            "failed to lock data memory",
+                        );
+                    }
+                };
+                for off in (0..64u64).step_by(8) {
+                    let cur_pa = block_pa.wrapping_add(off);
+                    let Some(issued) = cur_pa.checked_sub(self.base_addr) else {
+                        drop(mem);
+                        return self.enter_trap(
+                            Trap::Exception(ExceptionCause::StoreAccessFault),
+                            pc_before,
+                            va,
+                            Some(instruction),
+                        );
+                    };
+                    if let Err(err) = mem.write_dword(issued, 0) {
+                        drop(mem);
+                        return match err {
+                            MemoryError::Backend(msg) | MemoryError::Protocol(msg) => self
+                                .simulator_failure(
+                                    pc_before,
+                                    SimulatorFailureKind::HostBackend,
+                                    msg,
+                                ),
+                            MemoryError::Unknown(msg) => {
+                                self.unresolved_physical_failure(pc_before, msg)
+                            }
+                            _ => self.enter_trap(
+                                Trap::Exception(ExceptionCause::StoreAccessFault),
+                                pc_before,
+                                va,
+                                Some(instruction),
+                            ),
+                        };
+                    }
+                }
+            }
+            self.finish_hart_multi_store_tlb_tracking(
+                pre_store_gen,
+                block_pa,
+                64,
+                None,
+                writes_issued,
+            );
+            self.invalidate_fast_cache();
+        } else if self.physical_storage_alignment.is_none() {
+            // Flat/custom-port addressability check for cbo.clean/flush/inval.
+            if let Some(access) = self.data_access.clone() {
+                let Some(issued) = block_pa.checked_sub(self.base_addr) else {
+                    return self.enter_trap(
+                        Trap::Exception(ExceptionCause::StoreAccessFault),
+                        pc_before,
+                        va,
+                        Some(instruction),
+                    );
+                };
+                let mut port = match access.lock() {
+                    Ok(port) => port,
+                    Err(_) => {
+                        return self.simulator_failure(
+                            pc_before,
+                            SimulatorFailureKind::HostBackend,
+                            "failed to lock physical data access",
+                        );
+                    }
+                };
+                let request = match PhysicalRequest::data_read(issued, PhysicalWidth::Byte) {
+                    Ok(req) => req,
+                    Err(err) => {
+                        return self.simulator_failure(
+                            pc_before,
+                            SimulatorFailureKind::Invariant,
+                            format!("malformed cbo probe request: {err}"),
+                        );
+                    }
+                };
+                match port.access(request) {
+                    Ok(_) => {}
+                    Err(PhysicalAccessError::TargetRejected(_)) => {
+                        return self.enter_trap(
+                            Trap::Exception(ExceptionCause::StoreAccessFault),
+                            pc_before,
+                            va,
+                            Some(instruction),
+                        );
+                    }
+                    Err(PhysicalAccessError::BackendFailure(failure)) => {
+                        return self.simulator_failure(
+                            pc_before,
+                            SimulatorFailureKind::HostBackend,
+                            failure.context,
+                        );
+                    }
+                    Err(PhysicalAccessError::Protocol(err)) => {
+                        return self.simulator_failure(
+                            pc_before,
+                            SimulatorFailureKind::HostBackend,
+                            err.to_string(),
+                        );
+                    }
+                    Err(PhysicalAccessError::UnknownCompletion(unknown)) => {
+                        return self.unresolved_physical_failure(pc_before, unknown.context);
+                    }
+                }
+            }
+        }
+
+        let debugging = self.debug_word.is_some();
+        if self.observation_demand {
+            self.state.csr.begin_observation(true);
+            self.state.csr.begin_fp_csr_observation(true);
+            self.state.fpr.begin_observation(true);
+        }
+        self.state.instruction_length = instruction_length;
+        self.state.pc = self.state.pc.wrapping_add(u64::from(instruction_length));
+        self.state.regs[0] = 0;
+        let minstret = if debugging {
+            self.state.csr.minstret_value()
+        } else {
+            self.state.csr.increment_minstret()
+        };
+        if !debugging {
+            self.state.csr.increment_mcycle();
+        }
+        self.gpr_destination = None;
+        let privilege = self.state.privilege;
+        let next_pc = self.state.pc;
+        StepOutcome::InstructionRetired(InstructionRetired {
+            pc: pc_before,
+            next_pc,
+            instruction,
+            instruction_length,
+            privilege,
+            next_privilege: privilege,
+            minstret,
+            explicit_minstret_write: false,
+        })
+    }
+
+    /// Executes one `Zicclsm` misaligned scalar integer or FP load/store.
+    ///
+    /// Translates all spanned 4 KiB pages and validates RAM-window membership
+    /// before issuing any write so second-page faults and MMIO targets leave
+    /// zero partial architectural or memory side effects.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_misaligned_scalar(
+        &mut self,
+        decoded: &DecodedInstruction,
+        is_store: bool,
+        va: u64,
+        width: usize,
+        pc_before: u64,
+        instruction: u32,
+        instruction_length: u8,
+    ) -> StepOutcome {
+        let access_fault = if is_store {
+            ExceptionCause::StoreAccessFault
+        } else {
+            ExceptionCause::LoadAccessFault
+        };
+        let kind = if is_store {
+            translation::AccessKind::Store
+        } else {
+            translation::AccessKind::Load
+        };
+
+        let page0_off = (va & 0xFFF) as usize;
+        let first_len = width.min(4096 - page0_off);
+        let second_len = width - first_len;
+        let va1 = va.wrapping_add(first_len as u64);
+
+        let pa0 = match self.translate_address(va, kind, pc_before, Some(instruction)) {
+            Ok(pa) => pa,
+            Err(outcome) => return outcome,
+        };
+        let pa1 = if second_len > 0 {
+            match self.translate_address(va1, kind, pc_before, Some(instruction)) {
+                Ok(pa) => Some(pa),
+                Err(outcome) => return outcome,
+            }
+        } else {
+            None
+        };
+
+        // Pre-check regular RAM membership for all spanned bytes before any
+        // physical write: MMIO misaligned accesses and unmapped tails trap
+        // cleanly with zero partial writes.
+        if let Some((ram_base, ram_size)) = self.physical_storage_alignment {
+            if !crate::memory::contains_range(ram_base, ram_size, pa0, first_len) {
+                return self.enter_trap(
+                    Trap::Exception(access_fault),
+                    pc_before,
+                    va,
+                    Some(instruction),
+                );
+            }
+            if let Some(pa1) = pa1 {
+                if !crate::memory::contains_range(ram_base, ram_size, pa1, second_len) {
+                    return self.enter_trap(
+                        Trap::Exception(access_fault),
+                        pc_before,
+                        va1,
+                        Some(instruction),
+                    );
+                }
+            }
+        }
+
+        let spans: [(u64, u64, usize); 2] =
+            [(va, pa0, first_len), (va1, pa1.unwrap_or(0), second_len)];
+
+        let mut buf = [0u8; 8];
+        if is_store {
+            let rs2 = decoded.rs2.unwrap_or(0) as usize;
+            let funct3 = decoded.funct3.map(|f| f as u8).unwrap_or(0);
+            match decoded.opcode {
+                Opcode::Store => {
+                    buf.copy_from_slice(&self.state.regs[rs2].to_le_bytes());
+                }
+                Opcode::StoreFp => match funct3 {
+                    1 => buf[..2].copy_from_slice(&self.state.fpr.read_raw_u16(rs2).to_le_bytes()),
+                    2 => buf[..4].copy_from_slice(&self.state.fpr.read_raw_u32(rs2).to_le_bytes()),
+                    3 => buf.copy_from_slice(&self.state.fpr.read(rs2).bits().to_le_bytes()),
+                    _ => {
+                        return self.enter_trap(
+                            Trap::Exception(ExceptionCause::IllegalInstruction),
+                            pc_before,
+                            self.illegal_word_tval(instruction),
+                            Some(instruction),
+                        );
+                    }
+                },
+                _ => unreachable!("misaligned scalar checked above"),
+            }
+
+            let pre_store_gen = self.begin_hart_store_tlb_tracking(Some((true, va, width as u64)));
+            let mut writes_issued: u64 = 0;
+
+            if let Some(access) = self.data_access.clone() {
+                let mut port = match access.lock() {
+                    Ok(port) => port,
+                    Err(_) => {
+                        return self.simulator_failure(
+                            pc_before,
+                            SimulatorFailureKind::HostBackend,
+                            "failed to lock physical data access",
+                        );
+                    }
+                };
+                let mut buf_pos = 0usize;
+                for &(span_va, span_pa, span_len) in &spans {
+                    let mut off = 0usize;
+                    while off < span_len {
+                        let cur_pa = span_pa.wrapping_add(off as u64);
+                        let Some(issued) = cur_pa.checked_sub(self.base_addr) else {
+                            return self.enter_trap(
+                                Trap::Exception(access_fault),
+                                pc_before,
+                                span_va,
+                                Some(instruction),
+                            );
+                        };
+                        let chunk_w = self.largest_aligned_width(cur_pa, issued, span_len - off);
+                        let wbytes = chunk_w.bytes();
+                        let slice = &buf[buf_pos..buf_pos + wbytes];
+                        let request = match PhysicalRequest::data_write(issued, chunk_w, slice) {
+                            Ok(req) => req,
+                            Err(err) => {
+                                return self.simulator_failure(
+                                    pc_before,
+                                    SimulatorFailureKind::Invariant,
+                                    format!("malformed misaligned store request: {err}"),
+                                );
+                            }
+                        };
+                        match port.access(request) {
+                            Ok(resp) if resp.is_write_acknowledgement() => {
+                                writes_issued += 1;
+                                if let Some(journal) = &self.memory_journal {
+                                    let mut wbuf = [0u8; 8];
+                                    wbuf[..wbytes].copy_from_slice(slice);
+                                    journal.borrow_mut().push(MemoryEffect {
+                                        guest_address: span_va.wrapping_add(off as u64),
+                                        issued_address: Some(issued),
+                                        width: chunk_w,
+                                        read: None,
+                                        write: Some(wbuf),
+                                        atomic: None,
+                                        implicit: false,
+                                    });
+                                }
+                            }
+                            Ok(_) => {
+                                return self.simulator_failure(
+                                    pc_before,
+                                    SimulatorFailureKind::HostBackend,
+                                    "misaligned store returned non-acknowledgement response",
+                                );
+                            }
+                            Err(PhysicalAccessError::TargetRejected(_)) => {
+                                return self.enter_trap(
+                                    Trap::Exception(access_fault),
+                                    pc_before,
+                                    span_va,
+                                    Some(instruction),
+                                );
+                            }
+                            Err(PhysicalAccessError::BackendFailure(failure)) => {
+                                return self.simulator_failure(
+                                    pc_before,
+                                    SimulatorFailureKind::HostBackend,
+                                    failure.context,
+                                );
+                            }
+                            Err(PhysicalAccessError::Protocol(err)) => {
+                                return self.simulator_failure(
+                                    pc_before,
+                                    SimulatorFailureKind::HostBackend,
+                                    err.to_string(),
+                                );
+                            }
+                            Err(PhysicalAccessError::UnknownCompletion(unknown)) => {
+                                return self
+                                    .unresolved_physical_failure(pc_before, unknown.context);
+                            }
+                        }
+                        off += wbytes;
+                        buf_pos += wbytes;
+                    }
+                }
+            } else {
+                let data_mem = self.data_mem.clone();
+                let mut mem = match data_mem.lock() {
+                    Ok(mem) => mem,
+                    Err(_) => {
+                        return self.simulator_failure(
+                            pc_before,
+                            SimulatorFailureKind::HostBackend,
+                            "failed to lock data memory",
+                        );
+                    }
+                };
+                let mut buf_pos = 0usize;
+                for &(span_va, span_pa, span_len) in &spans {
+                    for off in 0..span_len {
+                        let cur_pa = span_pa.wrapping_add(off as u64);
+                        let Some(issued) = cur_pa.checked_sub(self.base_addr) else {
+                            drop(mem);
+                            return self.enter_trap(
+                                Trap::Exception(access_fault),
+                                pc_before,
+                                span_va,
+                                Some(instruction),
+                            );
+                        };
+                        if let Err(err) = mem.write_byte(issued, buf[buf_pos]) {
+                            drop(mem);
+                            return match err {
+                                MemoryError::Backend(msg) | MemoryError::Protocol(msg) => self
+                                    .simulator_failure(
+                                        pc_before,
+                                        SimulatorFailureKind::HostBackend,
+                                        msg,
+                                    ),
+                                MemoryError::Unknown(msg) => {
+                                    self.unresolved_physical_failure(pc_before, msg)
+                                }
+                                _ => self.enter_trap(
+                                    Trap::Exception(access_fault),
+                                    pc_before,
+                                    span_va,
+                                    Some(instruction),
+                                ),
+                            };
+                        }
+                        buf_pos += 1;
+                    }
+                }
+            }
+
+            self.finish_hart_multi_store_tlb_tracking(
+                pre_store_gen,
+                pa0,
+                first_len,
+                pa1.map(|p| (p, second_len)),
+                writes_issued,
+            );
+            let debugging = self.debug_word.is_some();
+            if self.observation_demand {
+                self.state.csr.begin_observation(true);
+                self.state.csr.begin_fp_csr_observation(true);
+                self.state.fpr.begin_observation(true);
+            }
+            self.state.instruction_length = instruction_length;
+            self.state.pc = self.state.pc.wrapping_add(u64::from(instruction_length));
+            self.state.regs[0] = 0;
+            let minstret = if debugging {
+                self.state.csr.minstret_value()
+            } else {
+                self.state.csr.increment_minstret()
+            };
+            if !debugging {
+                self.state.csr.increment_mcycle();
+            }
+            self.gpr_destination = None;
+            let privilege = self.state.privilege;
+            let next_pc = self.state.pc;
+            return StepOutcome::InstructionRetired(InstructionRetired {
+                pc: pc_before,
+                next_pc,
+                instruction,
+                instruction_length,
+                privilege,
+                next_privilege: privilege,
+                minstret,
+                explicit_minstret_write: false,
+            });
+        }
+
+        // Misaligned scalar load path.
+        if let Some(access) = self.data_access.clone() {
+            let mut port = match access.lock() {
+                Ok(port) => port,
+                Err(_) => {
+                    return self.simulator_failure(
+                        pc_before,
+                        SimulatorFailureKind::HostBackend,
+                        "failed to lock physical data access",
+                    );
+                }
+            };
+            let mut buf_pos = 0usize;
+            for &(span_va, span_pa, span_len) in &spans {
+                let mut off = 0usize;
+                while off < span_len {
+                    let cur_pa = span_pa.wrapping_add(off as u64);
+                    let Some(issued) = cur_pa.checked_sub(self.base_addr) else {
+                        return self.enter_trap(
+                            Trap::Exception(access_fault),
+                            pc_before,
+                            span_va,
+                            Some(instruction),
+                        );
+                    };
+                    let chunk_w = self.largest_aligned_width(cur_pa, issued, span_len - off);
+                    let wbytes = chunk_w.bytes();
+                    let request = match PhysicalRequest::data_read(issued, chunk_w) {
+                        Ok(req) => req,
+                        Err(err) => {
+                            return self.simulator_failure(
+                                pc_before,
+                                SimulatorFailureKind::Invariant,
+                                format!("malformed misaligned load request: {err}"),
+                            );
+                        }
+                    };
+                    match port.access(request) {
+                        Ok(resp) => {
+                            let Some(bytes) = resp.read_bytes() else {
+                                return self.simulator_failure(
+                                    pc_before,
+                                    SimulatorFailureKind::HostBackend,
+                                    "misaligned load returned no read completion",
+                                );
+                            };
+                            if bytes.len() != wbytes {
+                                return self.simulator_failure(
+                                    pc_before,
+                                    SimulatorFailureKind::HostBackend,
+                                    format!(
+                                        "misaligned load returned {} bytes, expected {wbytes}",
+                                        bytes.len()
+                                    ),
+                                );
+                            }
+                            buf[buf_pos..buf_pos + wbytes].copy_from_slice(bytes);
+                            if let Some(journal) = &self.memory_journal {
+                                let mut rbuf = [0u8; 8];
+                                rbuf[..wbytes].copy_from_slice(bytes);
+                                journal.borrow_mut().push(MemoryEffect {
+                                    guest_address: span_va.wrapping_add(off as u64),
+                                    issued_address: Some(issued),
+                                    width: chunk_w,
+                                    read: Some(rbuf),
+                                    write: None,
+                                    atomic: None,
+                                    implicit: false,
+                                });
+                            }
+                        }
+                        Err(PhysicalAccessError::TargetRejected(_)) => {
+                            return self.enter_trap(
+                                Trap::Exception(access_fault),
+                                pc_before,
+                                span_va,
+                                Some(instruction),
+                            );
+                        }
+                        Err(PhysicalAccessError::BackendFailure(failure)) => {
+                            return self.simulator_failure(
+                                pc_before,
+                                SimulatorFailureKind::HostBackend,
+                                failure.context,
+                            );
+                        }
+                        Err(PhysicalAccessError::Protocol(err)) => {
+                            return self.simulator_failure(
+                                pc_before,
+                                SimulatorFailureKind::HostBackend,
+                                err.to_string(),
+                            );
+                        }
+                        Err(PhysicalAccessError::UnknownCompletion(unknown)) => {
+                            return self.unresolved_physical_failure(pc_before, unknown.context);
+                        }
+                    }
+                    off += wbytes;
+                    buf_pos += wbytes;
+                }
+            }
+        } else {
+            let data_mem = self.data_mem.clone();
+            let mem = match data_mem.lock() {
+                Ok(mem) => mem,
+                Err(_) => {
+                    return self.simulator_failure(
+                        pc_before,
+                        SimulatorFailureKind::HostBackend,
+                        "failed to lock data memory",
+                    );
+                }
+            };
+            let mut buf_pos = 0usize;
+            for &(span_va, span_pa, span_len) in &spans {
+                for off in 0..span_len {
+                    let cur_pa = span_pa.wrapping_add(off as u64);
+                    let Some(issued) = cur_pa.checked_sub(self.base_addr) else {
+                        drop(mem);
+                        return self.enter_trap(
+                            Trap::Exception(access_fault),
+                            pc_before,
+                            span_va,
+                            Some(instruction),
+                        );
+                    };
+                    match mem.read_byte(issued) {
+                        Ok(byte) => buf[buf_pos] = byte,
+                        Err(MemoryError::Backend(msg) | MemoryError::Protocol(msg)) => {
+                            drop(mem);
+                            return self.simulator_failure(
+                                pc_before,
+                                SimulatorFailureKind::HostBackend,
+                                msg,
+                            );
+                        }
+                        Err(MemoryError::Unknown(msg)) => {
+                            drop(mem);
+                            return self.unresolved_physical_failure(pc_before, msg);
+                        }
+                        Err(_) => {
+                            drop(mem);
+                            return self.enter_trap(
+                                Trap::Exception(access_fault),
+                                pc_before,
+                                span_va,
+                                Some(instruction),
+                            );
+                        }
+                    }
+                    buf_pos += 1;
+                }
+            }
+        }
+
+        let mut staged = self.state.clone();
+        staged.instruction_length = instruction_length;
+        if self.observation_demand {
+            staged.csr.begin_observation(true);
+            staged.csr.begin_fp_csr_observation(true);
+            staged.fpr.begin_observation(true);
+        }
+        let rd = decoded.rd.unwrap_or(0);
+        let funct3 = decoded.funct3.map(|f| f as u8).unwrap_or(0);
+        let destination = match decoded.opcode {
+            Opcode::Load => {
+                let value = match funct3 {
+                    1 => i16::from_le_bytes([buf[0], buf[1]]) as i64 as u64,
+                    5 => u16::from_le_bytes([buf[0], buf[1]]) as u64,
+                    2 => i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as i64 as u64,
+                    6 => u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64,
+                    3 => u64::from_le_bytes(buf),
+                    _ => {
+                        return self.enter_trap(
+                            Trap::Exception(ExceptionCause::IllegalInstruction),
+                            pc_before,
+                            self.illegal_word_tval(instruction),
+                            Some(instruction),
+                        );
+                    }
+                };
+                staged.regs[rd as usize] = value;
+                Some(rd)
+            }
+            Opcode::LoadFp => {
+                match funct3 {
+                    1 => {
+                        staged
+                            .fpr
+                            .write_u16(rd as usize, u16::from_le_bytes([buf[0], buf[1]]));
+                        staged.mark_fs_dirty();
+                    }
+                    2 => {
+                        staged.fpr.write_u32(
+                            rd as usize,
+                            u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+                        );
+                        staged.mark_fs_dirty();
+                    }
+                    3 => {
+                        staged.fpr.write(
+                            rd as usize,
+                            crate::fpu::Fpr::from_bits(u64::from_le_bytes(buf)),
+                        );
+                        staged.mark_fs_dirty();
+                    }
+                    _ => {
+                        return self.enter_trap(
+                            Trap::Exception(ExceptionCause::IllegalInstruction),
+                            pc_before,
+                            self.illegal_word_tval(instruction),
+                            Some(instruction),
+                        );
+                    }
+                }
+                None
+            }
+            _ => unreachable!("misaligned scalar checked above"),
+        };
+
+        let debugging = self.debug_word.is_some();
+        staged.pc = staged.pc.wrapping_add(u64::from(instruction_length));
+        staged.regs[0] = 0;
+        let minstret = if debugging {
+            staged.csr.minstret_value()
+        } else {
+            staged.csr.increment_minstret()
+        };
+        if !debugging {
+            staged.csr.increment_mcycle();
+        }
+        self.gpr_destination = destination;
+        let privilege = self.state.privilege;
+        let next_pc = staged.pc;
+        self.state = staged;
+        StepOutcome::InstructionRetired(InstructionRetired {
+            pc: pc_before,
+            next_pc,
+            instruction,
+            instruction_length,
+            privilege,
+            next_privilege: privilege,
+            minstret,
+            explicit_minstret_write: false,
+        })
     }
 
     /// Run until the core budget is exhausted.  This compatibility method

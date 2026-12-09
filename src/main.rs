@@ -102,7 +102,7 @@ enum Commands {
         halted: bool,
 
         /// Machine ISA profile: `rv64imafdc` (default), `rv64ima`,
-        /// `rv64imac` or `rv64imafd`
+        /// `rv64imac`, `rv64imafd` or `rva23-scalar`
         #[arg(long, value_name = "PROFILE", default_value = "rv64imafdc")]
         isa: IsaProfileArg,
 
@@ -208,7 +208,7 @@ impl std::str::FromStr for IsaProfileArg {
     fn from_str(name: &str) -> Result<Self, Self::Err> {
         IsaProfile::parse(name).map(Self).ok_or_else(|| {
             format!(
-                "invalid ISA profile '{name}': expected rv64ima, rv64imac, rv64imafd or rv64imafdc"
+                "invalid ISA profile '{name}': expected rv64ima, rv64imac, rv64imafd, rv64imafdc or rva23-scalar"
             )
         })
     }
