@@ -218,32 +218,50 @@ impl<'a> HartExtensionHost<'a> {
         }
     }
 
-    fn require_reversible_store_target(
+    fn is_reversible_target(&self, paddr: u64, width: PhysicalWidth) -> bool {
+        if self.core.data_access.is_none() {
+            // Legacy `SimpleMemory`-only Hart has no MMIO devices on the data path.
+            return true;
+        }
+        self.core
+            .ram_window
+            .or(self.core.physical_storage_alignment)
+            .is_some_and(|(ram_base, ram_size)| {
+                crate::memory::contains_range(ram_base, ram_size, paddr, width.bytes())
+            })
+    }
+
+    fn require_reversible_target(
         &mut self,
         vaddr: u64,
         paddr: u64,
         width: PhysicalWidth,
+        fault: ExceptionCause,
     ) -> Result<(), ExtensionExecError> {
-        let ram_window = self
-            .core
-            .ram_window
-            .or(self.core.physical_storage_alignment);
-        if let Some((ram_base, ram_size)) = ram_window {
-            if !crate::memory::contains_range(ram_base, ram_size, paddr, width.bytes()) {
-                return Err(self.latch_trap(ExceptionCause::StoreAccessFault, vaddr));
-            }
+        if !self.is_reversible_target(paddr, width) {
+            return Err(self.latch_trap(fault, vaddr));
         }
         Ok(())
     }
 
+    fn has_overlapping_pending_store(&self, paddr: u64, width: PhysicalWidth) -> bool {
+        let load_last = paddr.saturating_add(width.bytes() as u64 - 1);
+        self.pending_stores
+            .iter()
+            .any(|&(_, st_paddr, st_width, _)| {
+                let st_last = st_paddr.saturating_add(st_width.bytes() as u64 - 1);
+                paddr.max(st_paddr) <= load_last.min(st_last)
+            })
+    }
+
     fn overlay_pending_stores(&self, paddr: u64, width: PhysicalWidth, buf: &mut [u8; 8]) {
-        let load_end = paddr.saturating_add(width.bytes() as u64);
+        let load_last = paddr.saturating_add(width.bytes() as u64 - 1);
         for &(_, st_paddr, st_width, st_bytes) in &self.pending_stores {
-            let st_end = st_paddr.saturating_add(st_width.bytes() as u64);
+            let st_last = st_paddr.saturating_add(st_width.bytes() as u64 - 1);
             let overlap_start = paddr.max(st_paddr);
-            let overlap_end = load_end.min(st_end);
-            if overlap_start < overlap_end {
-                for addr in overlap_start..overlap_end {
+            let overlap_last = load_last.min(st_last);
+            if overlap_start <= overlap_last {
+                for addr in overlap_start..=overlap_last {
                     buf[(addr - paddr) as usize] = st_bytes[(addr - st_paddr) as usize];
                 }
             }
@@ -322,7 +340,9 @@ impl<'a> HartExtensionHost<'a> {
         };
 
         if record_journal {
-            self.overlay_pending_stores(paddr, width, &mut bytes);
+            if self.is_reversible_target(paddr, width) {
+                self.overlay_pending_stores(paddr, width, &mut bytes);
+            }
             if self.core.memory_journal.is_some() {
                 self.staged_memory_effects.push(MemoryEffect {
                     guest_address: vaddr,
@@ -434,7 +454,7 @@ impl<'a> HartExtensionHost<'a> {
             return Ok(());
         }
         for &(vaddr, paddr, width, _) in &stores {
-            self.require_reversible_store_target(vaddr, paddr, width)?;
+            self.require_reversible_target(vaddr, paddr, width, ExceptionCause::StoreAccessFault)?;
         }
         let mut snapshots = Vec::with_capacity(stores.len());
         for &(vaddr, paddr, width, _) in &stores {
@@ -573,6 +593,12 @@ impl ExtensionHost for HartExtensionHost<'_> {
             return Err(self.latch_trap(ExceptionCause::LoadAddressMisaligned, vaddr));
         }
         let paddr = self.translate_data(vaddr, translation::AccessKind::Load)?;
+        // Overlapping load-after-store is only defined on reversible RAM; reject non-reversible
+        // MMIO sequences (such as UART THR write followed by RBR read at the same address) before
+        // issuing a destructive device read.
+        if self.has_overlapping_pending_store(paddr, width) {
+            self.require_reversible_target(vaddr, paddr, width, ExceptionCause::LoadAccessFault)?;
+        }
         // Forward overlapping deferred stores in-memory instead of flushing to the backend,
         // so non-reversible targets (such as MMIO/UART) never emit side effects before retirement.
         self.raw_read(vaddr, paddr, width, true, ExceptionCause::LoadAccessFault)
@@ -621,7 +647,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
             .map(|&(v, p, w, _)| (v, p, w))
             .collect();
         for (vaddr, paddr, width) in pending_check {
-            self.require_reversible_store_target(vaddr, paddr, width)?;
+            self.require_reversible_target(vaddr, paddr, width, ExceptionCause::StoreAccessFault)?;
         }
 
         // Phase 1: alignment + translation + reversibility check for all chunks before any write
@@ -632,7 +658,12 @@ impl ExtensionHost for HartExtensionHost<'_> {
                 return Err(self.latch_trap(ExceptionCause::StoreAddressMisaligned, chunk.vaddr));
             }
             let paddr = self.translate_data(chunk.vaddr, translation::AccessKind::Store)?;
-            self.require_reversible_store_target(chunk.vaddr, paddr, chunk.width)?;
+            self.require_reversible_target(
+                chunk.vaddr,
+                paddr,
+                chunk.width,
+                ExceptionCause::StoreAccessFault,
+            )?;
             translated.push((chunk, paddr));
         }
 
@@ -792,6 +823,14 @@ impl RiscvCore {
                 if host.latched_trap.is_none() && res.is_ok() {
                     if let Err(commit_err) = host.commit_pending_stores() {
                         res = Err(commit_err);
+                        if !host.committed_rollbacks.is_empty()
+                            && host.latched_unknown_completion.is_none()
+                            && host.latched_simulator_failure.is_none()
+                        {
+                            if let Err(rb_err) = host.rollback_committed() {
+                                res = Err(rb_err);
+                            }
+                        }
                     }
                 } else if !host.committed_rollbacks.is_empty() {
                     // Handler failed or a host architectural fault was latched after an earlier

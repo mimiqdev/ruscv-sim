@@ -1148,6 +1148,7 @@ fn e3_multi_chunk_rollback_failure_and_first_write_unknown_completion() {
     let mut core_b =
         RiscvCore::new_with_physical_ports(dummy.clone(), dummy.clone(), port_b.clone(), port_b);
     core_b.set_isa_profile(IsaProfile::Rva23Scalar);
+    core_b.set_ram_window(0, 0x4000);
     core_b
         .set_extensions(vec![ext.clone()], CompositionRoute::Bounded)
         .unwrap();
@@ -1174,6 +1175,7 @@ fn e3_multi_chunk_rollback_failure_and_first_write_unknown_completion() {
     let mut core_c =
         RiscvCore::new_with_physical_ports(dummy.clone(), dummy, port_c.clone(), port_c);
     core_c.set_isa_profile(IsaProfile::Rva23Scalar);
+    core_c.set_ram_window(0, 0x4000);
     core_c
         .set_extensions(vec![ext], CompositionRoute::Bounded)
         .unwrap();
@@ -1259,6 +1261,7 @@ fn e3_sv39_late_data_fault_preserves_pte_ad_update_while_rolling_back_ext_state(
 
     let mut core = RiscvCore::new_with_physical_ports(ram.clone(), ram.clone(), port_i, port_d);
     core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_ram_window(0, 0x20000);
     core.set_extensions(vec![ext], CompositionRoute::Bounded)
         .unwrap();
     core.reset(0, 0);
@@ -1864,6 +1867,7 @@ fn e3_unknown_completion_blocks_further_same_turn_backend_requests() {
     let mut core =
         RiscvCore::new_with_physical_ports(dummy.clone(), dummy, port.clone(), port.clone());
     core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_ram_window(0, 0x4000);
     core.set_extensions(vec![ext], CompositionRoute::Bounded)
         .unwrap();
     core.reset(0, 0);
@@ -2334,6 +2338,7 @@ fn e3_swallowed_translation_trap_rolls_back_earlier_store_and_preserves_trap_obs
     }));
     let mut core = RiscvCore::new_with_physical_ports(ram.clone(), ram.clone(), port_i, port_d);
     core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_ram_window(0, 0x20000);
     core.set_extensions(vec![ext], CompositionRoute::UnboundedNative)
         .unwrap();
     core.reset(0, 0);
@@ -2611,6 +2616,7 @@ fn e3_failed_rollback_after_translation_trap_preserves_original_hart_state_on_si
     }));
     let mut core = RiscvCore::new_with_physical_ports(ram.clone(), ram, port_i, port_d);
     core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_ram_window(0, 0x20000);
     core.set_extensions(vec![ext], CompositionRoute::UnboundedNative)
         .unwrap();
     core.reset(0, 0);
@@ -2798,6 +2804,7 @@ fn e3_swallowed_target_rejected_load_rolls_back_earlier_store_and_traps() {
     }));
     let mut core = RiscvCore::new_with_physical_ports(ram.clone(), ram.clone(), port_i, port_d);
     core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_ram_window(0, 0x4000);
     core.set_extensions(vec![ext], CompositionRoute::UnboundedNative)
         .unwrap();
     core.reset(0, 0);
@@ -3062,6 +3069,7 @@ fn e3_short_store_payload_latches_simulator_failure_with_zero_backend_requests()
     }));
     let mut core = RiscvCore::new_with_physical_ports(ram.clone(), ram.clone(), port_i, port_d);
     core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_ram_window(0, 0x20000);
     core.set_extensions(vec![ext], CompositionRoute::Bounded)
         .unwrap();
     for (label, test_addr) in [("aligned", 0x1000u64), ("misaligned", 0x1001u64)] {
@@ -3217,5 +3225,557 @@ fn e3_trapping_extension_store_to_uart_transmits_zero_bytes() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn e3_ram_multi_chunk_then_uart_store_rolls_back_ram_on_trap() {
+    const UART_THR: u64 = 0x1000_0000;
+
+    #[derive(Debug)]
+    struct RamChunkThenUartStoreExt(ExtensionDescriptor);
+    impl IsaExtension for RamChunkThenUartStoreExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.0
+        }
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            let ram_addr = host.read_gpr(1).wrapping_add(0x200);
+            host.store_multi_chunk(&[ExtensionStoreChunk {
+                vaddr: ram_addr,
+                width: PhysicalWidth::Doubleword,
+                bytes: 0xDEAD_BEEF_CAFE_BABEu64.to_le_bytes(),
+            }])?;
+            host.store(UART_THR, PhysicalWidth::Byte, b"X")?;
+            Ok(ExtensionExecOutcome::default())
+        }
+    }
+
+    let ext = Arc::new(RamChunkThenUartStoreExt(ExtensionDescriptor {
+        id: ExtensionId::new("ram-chunk-then-uart", "1.0"),
+        class: ExtensionClass::Custom,
+        encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
+        csrs: vec![],
+        has_state: false,
+        tracks_xs: false,
+        program_buffer_eligible: false,
+        budget: TransactionBudget {
+            max_data_translations: 2,
+            max_data_transactions: 6,
+        },
+    }));
+
+    // Seed RAM offset 0x200 via a standard store first, then run the extension instruction.
+    let program = [
+        // auipc x1, 0 (PC = ram_base)
+        (1u32 << 7) | 0x17,
+        // addi x2, x0, 0x55
+        enc_addi(2, 0, 0x55),
+        // sd x2, 0x200(x1)
+        ((0x200u32 >> 5) << 25) | (2u32 << 20) | (1u32 << 15) | (0b011u32 << 12) | 0x23,
+        // custom0 at PC = ram_base + 0x0C -> targets ram_base + 0x20C? Use ram_base + 0x200 by
+        // reading x1 in the extension! Actually let's just read offset 0x20C before & after!
+        enc_custom0(0, 0, 0, 0),
+    ];
+    let elf_bytes = common::public_elf::elf_with_code(&program, 0, false, false, 0x4000);
+    let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
+    let uart_bytes = Arc::new(Mutex::new(Vec::new()));
+    let sink = uart_bytes.clone();
+    let mut cfg = MachineConfig::new(PlatformKind::Native);
+    cfg.isa = IsaProfile::Rv64imafdc;
+    cfg.extensions = vec![ext];
+    cfg.allow_unbounded_native_extensions = true;
+    cfg.uart_output = Some(Arc::new(move |byte| sink.lock().unwrap().push(byte)));
+    let machine = Machine::new(cfg);
+    machine.install(image).unwrap();
+    machine.resume().unwrap();
+
+    // Advance past auipc, addi, sd
+    for _ in 0..3 {
+        assert!(matches!(
+            machine.step(false).unwrap().hart().outcome,
+            StepOutcome::InstructionRetired(_)
+        ));
+    }
+    let before = u64::from_le_bytes(machine.read_mem(0x200, 8).unwrap().try_into().unwrap());
+    assert_eq!(before, 0x55);
+
+    // Step extension: RAM chunk writes 0x200, then queued UART store fails reversibility at
+    // retirement -> MUST trap StoreAccessFault, restore RAM 0x200 to 0x55, and transmit 0 UART bytes!
+    let turn = machine.step(true).unwrap();
+    assert!(
+        matches!(
+            turn.hart().outcome,
+            StepOutcome::TrapEntered(t) if t.cause == Trap::Exception(ExceptionCause::StoreAccessFault)
+        ),
+        "expected StoreAccessFault, got {:?}",
+        turn.hart().outcome
+    );
+    let after = u64::from_le_bytes(machine.read_mem(0x200, 8).unwrap().try_into().unwrap());
+    assert_eq!(
+        after, before,
+        "RAM write from store_multi_chunk must be rolled back when queued UART store traps at retirement"
+    );
+    assert!(
+        uart_bytes.lock().unwrap().is_empty(),
+        "zero UART bytes may be transmitted when retirement rejects non-reversible store"
+    );
+}
+
+#[test]
+fn e3_public_hart_without_ram_window_rejects_mmio_multi_chunk_with_zero_requests() {
+    use ruscv_sim::physical::{
+        AtomicAccess, AtomicAccessError, AtomicRequest, AtomicResponse, NativeRamBackend,
+        PhysicalAccess, PhysicalAccessError, PhysicalRequest, PhysicalResponse,
+        ValidatedPhysicalAccess,
+    };
+
+    struct CountingPort {
+        inner: ValidatedPhysicalAccess<NativeRamBackend>,
+        requests: Arc<AtomicUsize>,
+    }
+    impl PhysicalAccess for CountingPort {
+        fn access(
+            &mut self,
+            request: PhysicalRequest,
+        ) -> Result<PhysicalResponse, PhysicalAccessError> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            self.inner.access(request)
+        }
+    }
+    impl AtomicAccess for CountingPort {
+        fn access_atomic(
+            &mut self,
+            request: AtomicRequest<'_>,
+        ) -> Result<AtomicResponse, AtomicAccessError> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            self.inner.access_atomic(request)
+        }
+    }
+
+    #[derive(Debug)]
+    struct MultiChunkExt(ExtensionDescriptor);
+    impl IsaExtension for MultiChunkExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.0
+        }
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            let mut bytes = [0u8; 8];
+            bytes[0] = b'U';
+            host.store_multi_chunk(&[ExtensionStoreChunk {
+                vaddr: 0x1000,
+                width: PhysicalWidth::Byte,
+                bytes,
+            }])?;
+            Err(ExtensionExecError::illegal_instruction())
+        }
+    }
+
+    let ext = Arc::new(MultiChunkExt(ExtensionDescriptor {
+        id: ExtensionId::new("no-ram-window-multi", "1.0"),
+        class: ExtensionClass::Custom,
+        encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
+        csrs: vec![],
+        has_state: false,
+        tracks_xs: false,
+        program_buffer_eligible: false,
+        budget: TransactionBudget {
+            max_data_translations: 1,
+            max_data_transactions: 4,
+        },
+    }));
+
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    ram.lock()
+        .unwrap()
+        .write_word(0, enc_custom0(0, 0, 0, 0))
+        .unwrap();
+    let data_requests = Arc::new(AtomicUsize::new(0));
+    let port_i = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
+        NativeRamBackend::new(ram.clone(), 0, 0x4000),
+    )));
+    let port_d = Arc::new(Mutex::new(CountingPort {
+        inner: ValidatedPhysicalAccess::new(NativeRamBackend::new(ram.clone(), 0, 0x4000)),
+        requests: data_requests.clone(),
+    }));
+    // Public Hart with physical access and NO configured ram_window: must NOT assume reversibility.
+    let mut core = RiscvCore::new_with_physical_access(ram.clone(), ram, port_i, port_d);
+    core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_extensions(vec![ext], CompositionRoute::Bounded)
+        .unwrap();
+    core.reset(0, 0);
+
+    let out = core.step_outcome();
+    assert!(
+        matches!(
+            out,
+            StepOutcome::TrapEntered(t) if t.cause == Trap::Exception(ExceptionCause::StoreAccessFault)
+        ),
+        "expected StoreAccessFault when ram_window is unset, got {out:?}"
+    );
+    assert_eq!(
+        data_requests.load(Ordering::SeqCst),
+        0,
+        "non-reversible target must be rejected before issuing any snapshot read or write"
+    );
+}
+
+#[test]
+fn e3_store_then_load_at_uart_traps_without_consuming_rbr_or_transmitting() {
+    const UART_BASE: u64 = 0x1000_0000;
+
+    #[derive(Debug)]
+    struct UartStoreThenLoadExt(ExtensionDescriptor);
+    impl IsaExtension for UartStoreThenLoadExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.0
+        }
+        fn execute(
+            &self,
+            instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            match instr.claim_index {
+                0 => {
+                    // Store 'T' to UART THR then load UART RBR at the same address:
+                    // must trap LoadAccessFault BEFORE popping 'R' from RBR!
+                    host.store(UART_BASE, PhysicalWidth::Byte, b"T")?;
+                    let bytes = host.load(UART_BASE, PhysicalWidth::Byte)?;
+                    host.write_gpr(10, u64::from(bytes[0]));
+                    Ok(ExtensionExecOutcome::default())
+                }
+                1 => {
+                    // Plain load from UART RBR: must still observe the queued 'R'!
+                    let bytes = host.load(UART_BASE, PhysicalWidth::Byte)?;
+                    host.write_gpr(10, u64::from(bytes[0]));
+                    Ok(ExtensionExecOutcome::default())
+                }
+                _ => Err(ExtensionExecError::illegal_instruction()),
+            }
+        }
+    }
+
+    let ext = Arc::new(UartStoreThenLoadExt(ExtensionDescriptor {
+        id: ExtensionId::new("uart-store-load", "1.0"),
+        class: ExtensionClass::Custom,
+        encodings: vec![
+            EncodingClaim::new_32(0x0000_707F, 0x0000_000B),
+            EncodingClaim::new_32(0x0000_707F, 0x0000_100B),
+        ],
+        csrs: vec![],
+        has_state: false,
+        tracks_xs: false,
+        program_buffer_eligible: false,
+        budget: TransactionBudget {
+            max_data_translations: 2,
+            max_data_transactions: 2,
+        },
+    }));
+
+    // Program:
+    //   0x00: auipc x1, 0
+    //   0x04: addi x1, x1, 16 (points to 0x10 = custom0(1))
+    //   0x08: csrrw x0, mtvec, x1
+    //   0x0C: custom0(0) -> store THR + load RBR -> traps LoadAccessFault to mtvec (0x10)
+    //   0x10: custom0(1) -> plain load RBR -> x10 = 'R'
+    //   0x14: auipc x11, 0; sb x10, 0x1EC(x11) -> RAM offset 0x200
+    let program = [
+        (1u32 << 7) | 0x17,
+        enc_addi(1, 1, 16),
+        enc_csr(0b001, 0, machine::MTVEC, 1),
+        enc_custom0(0, 0, 0, 0),
+        enc_custom0(1, 0, 0, 0),
+        (11u32 << 7) | 0x17,
+        ((0x1ECu32 >> 5) << 25) | (10u32 << 20) | (11u32 << 15) | ((0x1ECu32 & 0x1F) << 7) | 0x23,
+    ];
+    let elf_bytes = common::public_elf::elf_with_code(&program, 0, false, false, 0x4000);
+    let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
+    let uart_tx = Arc::new(Mutex::new(Vec::new()));
+    let sink = uart_tx.clone();
+    let mut cfg = MachineConfig::new(PlatformKind::Native);
+    cfg.isa = IsaProfile::Rv64imafdc;
+    cfg.extensions = vec![ext];
+    cfg.allow_unbounded_native_extensions = true;
+    cfg.uart_output = Some(Arc::new(move |byte| sink.lock().unwrap().push(byte)));
+    let machine = Machine::new(cfg);
+    machine.install(image).unwrap();
+    machine.resume().unwrap();
+    machine.receive_uart(b'R').unwrap();
+
+    // Advance past auipc, addi, csrw mtvec
+    for _ in 0..3 {
+        assert!(matches!(
+            machine.step(false).unwrap().hart().outcome,
+            StepOutcome::InstructionRetired(_)
+        ));
+    }
+
+    let t0 = machine.step(true).unwrap();
+    assert!(
+        matches!(
+            t0.hart().outcome,
+            StepOutcome::TrapEntered(t) if t.cause == Trap::Exception(ExceptionCause::LoadAccessFault)
+        ),
+        "store-then-load on non-reversible UART must trap LoadAccessFault, got {:?}",
+        t0.hart().outcome
+    );
+    assert!(
+        uart_tx.lock().unwrap().is_empty(),
+        "trapping UART store-then-load must transmit zero bytes"
+    );
+    drop(t0);
+
+    // Next instruction reads UART RBR and stores it to RAM offset 0x200: 'R' must still be intact!
+    for _ in 0..3 {
+        assert!(matches!(
+            machine.step(false).unwrap().hart().outcome,
+            StepOutcome::InstructionRetired(_)
+        ));
+    }
+    assert_eq!(
+        machine.read_mem(0x200, 1).unwrap()[0],
+        b'R',
+        "UART RX byte must not have been destructively consumed by the trapping store-then-load"
+    );
+}
+
+#[test]
+fn e3_store_forwarding_handles_u64_max_single_byte_boundary() {
+    use ruscv_sim::physical::{
+        AtomicAccess, AtomicAccessError, AtomicRequest, AtomicResponse, NativeRamBackend,
+        PhysicalAccess, PhysicalAccessError, PhysicalRequest, PhysicalResponse,
+        PhysicalTargetRejection, PhysicalTargetRejectionReason, ValidatedPhysicalAccess,
+    };
+
+    struct MaxAddrBytePort {
+        byte: u8,
+    }
+    impl PhysicalAccess for MaxAddrBytePort {
+        fn access(
+            &mut self,
+            request: PhysicalRequest,
+        ) -> Result<PhysicalResponse, PhysicalAccessError> {
+            let desc = request.descriptor();
+            if desc.paddr != u64::MAX || desc.width != PhysicalWidth::Byte {
+                return Err(PhysicalAccessError::TargetRejected(
+                    PhysicalTargetRejection::new(
+                        desc,
+                        PhysicalTargetRejectionReason::Unmapped,
+                        "only u64::MAX byte is mapped",
+                    ),
+                ));
+            }
+            if let Some(payload) = request.write_payload() {
+                self.byte = payload[0];
+                Ok(PhysicalResponse::write_ack_for(&request))
+            } else {
+                Ok(PhysicalResponse::read_for(&request, &[self.byte]))
+            }
+        }
+    }
+    impl AtomicAccess for MaxAddrBytePort {
+        fn access_atomic(
+            &mut self,
+            _request: AtomicRequest<'_>,
+        ) -> Result<AtomicResponse, AtomicAccessError> {
+            unreachable!("no atomic requests expected in u64::MAX byte test")
+        }
+    }
+
+    #[derive(Debug)]
+    struct MaxAddrForwardExt(ExtensionDescriptor);
+    impl IsaExtension for MaxAddrForwardExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.0
+        }
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            host.store(u64::MAX, PhysicalWidth::Byte, &[0x5A])?;
+            let read = host.load(u64::MAX, PhysicalWidth::Byte)?;
+            host.write_gpr(10, u64::from(read[0]));
+            Ok(ExtensionExecOutcome::default())
+        }
+    }
+
+    let ext = Arc::new(MaxAddrForwardExt(ExtensionDescriptor {
+        id: ExtensionId::new("u64-max-fwd", "1.0"),
+        class: ExtensionClass::Custom,
+        encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
+        csrs: vec![],
+        has_state: false,
+        tracks_xs: false,
+        program_buffer_eligible: false,
+        budget: TransactionBudget {
+            max_data_translations: 2,
+            max_data_transactions: 2,
+        },
+    }));
+
+    let code_ram = Arc::new(Mutex::new(SimpleMemory::new(0x1000)));
+    code_ram
+        .lock()
+        .unwrap()
+        .write_word(0, enc_custom0(0, 0, 0, 0))
+        .unwrap();
+    let port_i = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
+        NativeRamBackend::new(code_ram.clone(), 0, 0x1000),
+    )));
+    let port_d = Arc::new(Mutex::new(MaxAddrBytePort { byte: 0x11 }));
+    let mut core =
+        RiscvCore::new_with_physical_access(code_ram.clone(), code_ram, port_i, port_d.clone());
+    core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_ram_window(u64::MAX, 1);
+    core.set_extensions(vec![ext], CompositionRoute::UnboundedNative)
+        .unwrap();
+    core.reset(0, 0);
+
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(
+        core.state().regs[10],
+        0x5A,
+        "load at u64::MAX must observe forwarded byte from earlier deferred store"
+    );
+    assert_eq!(
+        port_d.lock().unwrap().byte,
+        0x5A,
+        "deferred store at u64::MAX must commit on retirement"
+    );
+}
+
+#[test]
+fn e3_public_elf_fast_vs_single_step_ab_parity_with_reference_extension() {
+    use ruscv_sim::executor::RiscVSimulator;
+
+    for profile in [IsaProfile::Rv64imafdc, IsaProfile::Rva23Scalar] {
+        // Loop 40 times mixing standard ALU, custom MAC, custom STORE_TWO, standard load, and
+        // custom CSR write, then halt via ecall/tohost.
+        let mut program = vec![
+            // x1 = 40 (loop counter)
+            enc_addi(1, 0, 40),
+            // x2 = 3, x3 = 5
+            enc_addi(2, 0, 3),
+            enc_addi(3, 0, 5),
+            // x4 = 0 (running sum)
+            enc_addi(4, 0, 0),
+            // x5 = pc + 0x1000 (RAM scratch target)
+            (5u32 << 7) | 0x17, // auipc x5, 0 (PC = base + 0x10)
+            enc_addi(5, 5, 0x300),
+            // loop (index 6, offset +0x18):
+            //   x4 = x4 + x1
+            (1u32 << 20) | (4u32 << 15) | (4u32 << 7) | 0x33, // add x4, x4, x1
+            //   custom MAC: CSR_ACC += x2 * x3, x6 = CSR_ACC
+            enc_custom0(0, 6, 2, 3),
+            //   sd x6, 8(x5)
+            (6u32 << 20) | (5u32 << 15) | (0b011u32 << 12) | (8u32 << 7) | 0x23,
+            //   ld x7, 8(x5)
+            (8u32 << 20) | (5u32 << 15) | (0b011u32 << 12) | (7u32 << 7) | 0x03,
+            //   add x4, x4, x7
+            (7u32 << 20) | (4u32 << 15) | (4u32 << 7) | 0x33,
+            //   CSRRWI x8, CSR_ACC, 9
+            enc_csr(0b101, 8, CSR_ACC, 9),
+            //   addi x1, x1, -1
+            enc_addi(1, 1, -1),
+            //   bne x1, x0, -28 (back to index 6: 7 instructions * 4 = 28 bytes)
+            {
+                let imm = (-28i32) as u32;
+                (((imm >> 12) & 1) << 31)
+                    | (((imm >> 5) & 0x3F) << 25)
+                    | (1u32 << 15)
+                    | (0b001u32 << 12)
+                    | (((imm >> 1) & 0xF) << 8)
+                    | (((imm >> 11) & 1) << 7)
+                    | 0x63
+            },
+        ];
+        // Write 1 to tohost (at RAM offset 0x2000) to terminate cleanly.
+        let tohost_off = 0x2000u64;
+        program.push(enc_addi(9, 0, 1));
+        // auipc x10, 0 -> PC = base + 15*4 = base + 0x3C
+        program.push((10u32 << 7) | 0x17);
+        // addi x10, x10, 0x7C4 (0x3C + 0x7C4 = 0x800), then add 0x800 + 0x800 + 0x800 -> simpler:
+        // set tohost at base + 0x400 directly!
+        let _ = tohost_off;
+        program.pop();
+        program.push((10u32 << 7) | 0x17); // x10 = base + 0x3C
+        program.push(enc_addi(10, 10, 0x3C4)); // x10 = base + 0x400
+        program.push(
+            (9u32 << 20) | (10u32 << 15) | (0b011u32 << 12) | 0x23, // sd x9, 0(x10)
+        );
+        program.push(enc_addi(0, 0, 0));
+
+        let elf_bytes = common::public_elf::elf_with_code(&program, 0, false, false, 0x4000);
+        let budget = TransactionBudget {
+            max_data_translations: 1,
+            max_data_transactions: 1,
+        };
+
+        // Run A: fast path (`RiscVSimulator::run`)
+        let (ext_a, _, _) = RefExtension::new(budget);
+        let mut sim_a = RiscVSimulator::new_with_extensions(0x4000, profile, vec![ext_a]).unwrap();
+        let entry = sim_a.load_elf(&elf_bytes).unwrap();
+        sim_a.set_tohost(entry + 0x400);
+        let res_a = sim_a.run(Some(2000)).unwrap();
+
+        // Run B: pure single-step (`RiscVSimulator::step` loop)
+        let (ext_b, _, _) = RefExtension::new(budget);
+        let mut sim_b = RiscVSimulator::new_with_extensions(0x4000, profile, vec![ext_b]).unwrap();
+        let entry_b = sim_b.load_elf(&elf_bytes).unwrap();
+        assert_eq!(entry, entry_b);
+        sim_b.set_tohost(entry_b + 0x400);
+        for _ in 0..res_a.cycles {
+            sim_b.step().unwrap();
+        }
+
+        assert_eq!(
+            sim_a.state().pc,
+            sim_b.state().pc,
+            "{profile:?}: PC must match between fast run and single-step"
+        );
+        assert_eq!(
+            sim_a.state().regs,
+            sim_b.state().regs,
+            "{profile:?}: all 32 GPRs must match between fast run and single-step"
+        );
+        assert_eq!(
+            sim_a
+                .state()
+                .csr
+                .read_as_machine(machine::MINSTRET)
+                .unwrap(),
+            sim_b
+                .state()
+                .csr
+                .read_as_machine(machine::MINSTRET)
+                .unwrap(),
+            "{profile:?}: minstret must match"
+        );
+        assert_eq!(
+            sim_a.state().csr.read_as_machine(machine::MCYCLE).unwrap(),
+            sim_b.state().csr.read_as_machine(machine::MCYCLE).unwrap(),
+            "{profile:?}: mcycle must match"
+        );
+        assert_eq!(
+            sim_a.state().csr.read_as_machine(CSR_ACC).unwrap(),
+            sim_b.state().csr.read_as_machine(CSR_ACC).unwrap(),
+            "{profile:?}: extension CSR_ACC must match"
+        );
+        assert_eq!(
+            sim_a.read_mem(0x310, 16).unwrap(),
+            sim_b.read_mem(0x310, 16).unwrap(),
+            "{profile:?}: RAM contents must match"
+        );
     }
 }

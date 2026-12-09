@@ -29,6 +29,7 @@ Implement `IsaExtension` and `ExtensionState`:
    - Report `ExtensionStatus` (`Off`, `Initial`, `Clean`, `Dirty`) when `tracks_xs` is true; `CsrFile` synthesizes `mstatus.XS`, `sstatus.XS`, `mstatus.SD`, and `sstatus.SD` automatically.
 3. **Execute through `ExtensionHost`:**
    - Use `host.read_gpr` / `host.write_gpr`, `host.load` / `host.store`, and `host.store_multi_chunk` (for atomic snapshot/rollback multi-chunk stores). Never bypass Sv39 translation or access host RAM pointers directly.
+   - Misaligned `host.load`/`host.store` trap (`LoadAddressMisaligned` / `StoreAddressMisaligned`), `host.store` writes are deferred until instruction retirement (and forwarded in-memory to overlapping reversible RAM loads), multi-store/`store_multi_chunk`/overlapping load-after-store require a reversible RAM target (non-reversible MMIO targets trap with zero side effects), and snapshot/rollback transactions count against `max_data_transactions`.
 4. **Implement routed CSRs with independent read/write intent:**
    - `read_csr` is invoked only when the Zicsr instruction performs an architectural read (never on `CSRRW[I] rd == x0`).
    - `write_csr` returns `CsrWriteOutcome { new_value, side_effects }` with the WARL-legalized stored value and explicit `CsrSideEffects` (`translation_epoch_changed`, `invalidate_fast_cache`, `xs_status_changed`).

@@ -267,7 +267,12 @@ fn e4_translation_changing_custom_csr_invalidates_warmed_software_tlb() {
     //   0x00: LD x1, 0(x10)               (warms SoftwareTlb for data page VA BASE+0x1000!)
     //   0x04: CSRRWI x0, CSR_FAST_CTRL, 1 (signals translation_epoch_changed = true!)
     //   0x08: LD x2, 0(x10)               (must miss SoftwareTlb and re-walk!)
-    let code = [ld(1, 10, 0), csrrwi(0, CSR_FAST_CTRL, 1), ld(2, 10, 0)];
+    let code = [
+        ld(1, 10, 0),
+        csrrwi(0, CSR_FAST_CTRL, 1),
+        ld(2, 10, 0),
+        addi(3, 0, 99),
+    ];
     let mut bytes = vec![0u8; 0x10000];
     for (i, &w) in code.iter().enumerate() {
         bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
@@ -310,9 +315,7 @@ fn e4_translation_changing_custom_csr_invalidates_warmed_software_tlb() {
     owned.step(false).unwrap();
     assert!(owned.state().csr.translation_epoch() > epoch_before);
 
-    // 3. Fast batch at 0x08: SoftwareTlb was invalidated by the CSR epoch bump, so fast batch
-    //    bails on cold TLB miss (executed == 0), then single-step re-walks and succeeds,
-    //    proving stale translations were evicted!
+    // 3. Fast batch at 0x08 bails on cold TLB miss (executed == 0), then single-step re-walks.
     let b_cold = owned.run_fast_batch(1, TOHOST).unwrap();
     assert_eq!(
         b_cold.outcome.executed, 0,
@@ -322,4 +325,75 @@ fn e4_translation_changing_custom_csr_invalidates_warmed_software_tlb() {
 
     owned.step(false).unwrap();
     assert_eq!(owned.state().regs[2], 0x1122_3344_5566_7788);
+
+    // 4. After single-step re-warms SoftwareTlb, fast batch resumes on subsequent standard ops.
+    let b_resumed = owned.run_fast_batch(1, TOHOST).unwrap();
+    assert!(
+        b_resumed.outcome.executed > 0,
+        "fast path must resume after single-step re-warms SoftwareTlb"
+    );
+}
+
+#[test]
+fn e3_run_fast_batch_vs_single_step_ab_parity() {
+    const BASE: u64 = 0x8000_0000;
+    const TOHOST: u64 = 0x8000_8000;
+    let program: [u32; 10] = [
+        addi(1, 0, 20),
+        addi(2, 0, 0),
+        addi(3, 0, 7),
+        (1u32 << 20) | (2u32 << 15) | (2u32 << 7) | 0x33, // add x2, x2, x1
+        custom0(0, 5, 2, 0),                              // custom op (bails fast)
+        csrrwi(0, CSR_FAST_CTRL, 5),                      // custom CSR write (bails fast)
+        addi(1, 1, -1),
+        0xFE00_98E3, // bne x1, x0, -16 -> add
+        addi(4, 5, 1),
+        addi(0, 0, 0),
+    ];
+    let mut bytes = vec![0u8; 0x1000];
+    for (i, w) in program.iter().enumerate() {
+        bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let image = Arc::new(LoadImage::from_raw_binary(BASE, BASE, &bytes).unwrap());
+
+    for profile in [IsaProfile::Rv64imafdc, IsaProfile::Rva23Scalar] {
+        let mk = || {
+            let mut cfg = MachineConfig::new(PlatformKind::Native);
+            cfg.isa = profile;
+            cfg.extensions = vec![FastTestExt::new()];
+            OwnedMachine::new(cfg, image.clone()).unwrap()
+        };
+        let (mut fast, mut step) = (mk(), mk());
+        let (total, mut done, mut fast_executed) = (105u64, 0u64, 0u64);
+        while done < total {
+            let n = fast
+                .run_fast_batch(total - done, TOHOST)
+                .unwrap()
+                .outcome
+                .executed;
+            if n > 0 {
+                fast_executed += n;
+                done += n;
+            } else {
+                fast.step(false).unwrap();
+                done += 1;
+            }
+        }
+        assert!(fast_executed > 0, "{profile:?}: fast path must execute");
+        for _ in 0..total {
+            step.step(false).unwrap();
+        }
+        assert_eq!(fast.state().pc, step.state().pc);
+        assert_eq!(fast.state().regs, step.state().regs);
+        for csr in [
+            crate::csr::machine::MINSTRET,
+            crate::csr::machine::MCYCLE,
+            CSR_FAST_CTRL,
+        ] {
+            assert_eq!(
+                fast.state().csr.read_as_machine(csr).unwrap(),
+                step.state().csr.read_as_machine(csr).unwrap()
+            );
+        }
+    }
 }
