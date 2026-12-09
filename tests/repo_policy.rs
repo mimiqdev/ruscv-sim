@@ -617,34 +617,62 @@ enum RustToken<'a> {
     Punct(char),
 }
 
+fn is_ident_start(ch: char) -> bool {
+    ch == '_' || ch.is_alphabetic()
+}
+
+fn is_ident_continue(ch: char) -> bool {
+    ch == '_' || ch.is_alphanumeric()
+}
+
 fn rust_tokens(stripped: &str) -> Vec<(RustToken<'_>, usize)> {
-    let bytes = stripped.as_bytes();
-    let len = bytes.len();
     let mut tokens = Vec::new();
     let mut line = 1usize;
     let mut i = 0;
 
-    while i < len {
-        let b = bytes[i];
-        if b == b'\n' {
+    while i < stripped.len() {
+        let rest = &stripped[i..];
+        let ch = rest.chars().next().unwrap();
+        if ch == '\n' {
             line += 1;
             i += 1;
-        } else if b.is_ascii_whitespace() {
-            i += 1;
-        } else if b.is_ascii_alphabetic() || b == b'_' {
+        } else if ch.is_whitespace() {
+            i += ch.len_utf8();
+        } else if ch == 'r'
+            && rest.starts_with("r#")
+            && rest[2..].chars().next().is_some_and(is_ident_start)
+        {
             let start = i;
-            i += 1;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
+            i += 2;
+            while let Some(c) = stripped[i..].chars().next() {
+                if is_ident_continue(c) {
+                    i += c.len_utf8();
+                } else {
+                    break;
+                }
             }
             tokens.push((RustToken::Ident(&stripped[start..i]), line));
-        } else if b.is_ascii_digit() {
+        } else if is_ident_start(ch) {
+            let start = i;
+            i += ch.len_utf8();
+            while let Some(c) = stripped[i..].chars().next() {
+                if is_ident_continue(c) {
+                    i += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            tokens.push((RustToken::Ident(&stripped[start..i]), line));
+        } else if ch.is_ascii_digit() {
             i += 1;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
+            while let Some(c) = stripped[i..].chars().next() {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    i += c.len_utf8();
+                } else {
+                    break;
+                }
             }
         } else {
-            let ch = stripped[i..].chars().next().unwrap();
             tokens.push((RustToken::Punct(ch), line));
             i += ch.len_utf8();
         }
@@ -653,9 +681,75 @@ fn rust_tokens(stripped: &str) -> Vec<(RustToken<'_>, usize)> {
     tokens
 }
 
+/// Evaluates a Rust `cfg(...)` predicate in Kleene 3-valued logic where bare
+/// `test` has truth value `test_val` and all other predicates are unknown (`None`).
+fn eval_cfg_predicate(
+    tokens: &[(RustToken<'_>, usize)],
+    pos: &mut usize,
+    test_val: bool,
+) -> Option<bool> {
+    let (RustToken::Ident(name), _) = *tokens.get(*pos)? else {
+        return None;
+    };
+    *pos += 1;
+
+    // Key-value predicate: `ident = ...` (string values were stripped to spaces).
+    if matches!(tokens.get(*pos), Some((RustToken::Punct('='), _))) {
+        *pos += 1;
+        while *pos < tokens.len() && !matches!(tokens[*pos].0, RustToken::Punct(',' | ')')) {
+            *pos += 1;
+        }
+        return None;
+    }
+
+    // Compound predicate: `all(...)`, `any(...)`, `not(...)`.
+    if matches!(tokens.get(*pos), Some((RustToken::Punct('('), _))) {
+        *pos += 1;
+        let mut args = Vec::new();
+        while *pos < tokens.len() && tokens[*pos].0 != RustToken::Punct(')') {
+            args.push(eval_cfg_predicate(tokens, pos, test_val));
+            if matches!(tokens.get(*pos), Some((RustToken::Punct(','), _))) {
+                *pos += 1;
+            } else {
+                break;
+            }
+        }
+        if matches!(tokens.get(*pos), Some((RustToken::Punct(')'), _))) {
+            *pos += 1;
+        }
+        return match name {
+            "not" => args.first().copied().flatten().map(|b| !b),
+            "all" => {
+                if args.contains(&Some(false)) {
+                    Some(false)
+                } else if args.iter().all(|v| *v == Some(true)) {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            "any" => {
+                if args.contains(&Some(true)) {
+                    Some(true)
+                } else if args.iter().all(|v| *v == Some(false)) {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+    }
+
+    if name == "test" {
+        Some(test_val)
+    } else {
+        None
+    }
+}
+
 /// Returns true if an outer attribute body inside `#[ ... ]` is a `cfg(...)`
-/// predicate that only compiles under `test` (i.e. `cfg(test)` or
-/// `cfg(all(..., test, ...))`, ignoring `not(...)` and `any(...)`).
+/// predicate that can only evaluate true when `test` is enabled.
 fn attr_enables_cfg_test(tokens: &[(RustToken<'_>, usize)]) -> bool {
     let Some((RustToken::Ident("cfg"), _)) = tokens.first() else {
         return false;
@@ -663,38 +757,30 @@ fn attr_enables_cfg_test(tokens: &[(RustToken<'_>, usize)]) -> bool {
     let Some((RustToken::Punct('('), _)) = tokens.get(1) else {
         return false;
     };
-    let mut idx = 2usize;
-    let mut excluded_depths: Vec<usize> = Vec::new();
-    let mut paren_depth = 1usize;
+    let mut pos_false = 2usize;
+    let when_false = eval_cfg_predicate(tokens, &mut pos_false, false);
+    let mut pos_true = 2usize;
+    let when_true = eval_cfg_predicate(tokens, &mut pos_true, true);
+    when_false == Some(false) && when_true != Some(false)
+}
 
-    while idx < tokens.len() && paren_depth > 0 {
-        match tokens[idx].0 {
-            RustToken::Ident("not" | "any")
-                if matches!(tokens.get(idx + 1), Some((RustToken::Punct('('), _))) =>
-            {
-                paren_depth += 1;
-                excluded_depths.push(paren_depth);
-                idx += 2;
-                continue;
-            }
-            RustToken::Punct('(') => {
-                paren_depth += 1;
-            }
-            RustToken::Punct(')') => {
-                if excluded_depths.last().copied() == Some(paren_depth) {
-                    excluded_depths.pop();
-                }
-                paren_depth -= 1;
-            }
-            RustToken::Ident("test") if excluded_depths.is_empty() => {
-                return true;
-            }
+fn skip_balanced(
+    tokens: &[(RustToken<'_>, usize)],
+    start: usize,
+    open: char,
+    close: char,
+) -> usize {
+    let mut j = start + 1;
+    let mut depth = 1usize;
+    while j < tokens.len() && depth > 0 {
+        match tokens[j].0 {
+            RustToken::Punct(c) if c == open => depth += 1,
+            RustToken::Punct(c) if c == close => depth -= 1,
             _ => {}
         }
-        idx += 1;
+        j += 1;
     }
-
-    false
+    j
 }
 
 /// Finds inline `#[cfg(test)] mod <name> { ... }` blocks and returns
@@ -722,11 +808,39 @@ fn inline_cfg_test_modules(text: &str) -> Vec<(String, usize, usize)> {
                 }
                 j += 1;
             }
-            let attr_end = j.saturating_sub(1);
-            if attr_enables_cfg_test(&tokens[attr_start..attr_end]) {
-                has_cfg_test = true;
+            if depth == 0 {
+                let attr_end = j - 1;
+                if attr_enables_cfg_test(&tokens[attr_start..attr_end]) {
+                    has_cfg_test = true;
+                }
             }
             i = j;
+            continue;
+        }
+
+        // Skip macro invocations (`foo!(...)`, `foo![...]`, `foo!{...}`, and
+        // `macro_rules! foo { ... }`) so macro inputs are not misread as items.
+        if matches!(tokens[i].0, RustToken::Ident(_))
+            && matches!(tokens.get(i + 1), Some((RustToken::Punct('!'), _)))
+        {
+            has_cfg_test = false;
+            let mut delim_idx = i + 2;
+            if matches!(tokens.get(delim_idx), Some((RustToken::Ident(_), _))) {
+                delim_idx += 1;
+            }
+            if let Some((RustToken::Punct(open), _)) = tokens.get(delim_idx) {
+                let close = match open {
+                    '(' => Some(')'),
+                    '[' => Some(']'),
+                    '{' => Some('}'),
+                    _ => None,
+                };
+                if let Some(close) = close {
+                    i = skip_balanced(&tokens, delim_idx, *open, close);
+                    continue;
+                }
+            }
+            i += 2;
             continue;
         }
 
@@ -735,16 +849,7 @@ fn inline_cfg_test_modules(text: &str) -> Vec<(String, usize, usize)> {
             if tokens[i].0 == RustToken::Ident("pub") {
                 i += 1;
                 if matches!(tokens.get(i), Some((RustToken::Punct('('), _))) {
-                    let mut depth = 1usize;
-                    i += 1;
-                    while i < tokens.len() && depth > 0 {
-                        match tokens[i].0 {
-                            RustToken::Punct('(') => depth += 1,
-                            RustToken::Punct(')') => depth -= 1,
-                            _ => {}
-                        }
-                        i += 1;
-                    }
+                    i = skip_balanced(&tokens, i, '(', ')');
                 }
                 continue;
             }
@@ -814,6 +919,10 @@ mod shared_with_feature {
 mod feature_named_test {
     fn h() {}
 }
+#[cfg(test = "enabled")]
+mod kv_named_test {
+    fn k() {}
+}
 #[cfg(test)]
 fn helper_not_a_mod() {}
 
@@ -821,9 +930,36 @@ fn helper_not_a_mod() {}
 #[path = "foo_tests.rs"]
 mod external_tests;
 
+discard!(
+    #[cfg(test)]
+    mod macro_arg_parens {
+        fn ignored() {}
+    }
+);
+discard![
+    #[cfg(test)]
+    mod macro_arg_brackets {
+        fn ignored() {}
+    }
+];
+discard! {
+    #[cfg(test)]
+    mod macro_arg_braces {
+        fn ignored() {}
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod compound_tests {
     fn linux_only() {}
+}
+#[cfg(any(test))]
+mod singleton_any_tests {
+    fn ok() {}
+}
+#[cfg(not(not(test)))]
+mod double_neg_tests {
+    fn ok() {}
 }
 
 #[cfg(test)]
@@ -843,10 +979,39 @@ pub(crate) mod inline_tests {
     assert_eq!(
         mods,
         vec![
-            ("compound_tests".to_string(), 24, 3),
-            ("inline_tests".to_string(), 30, 10),
+            ("compound_tests".to_string(), 47, 3),
+            ("singleton_any_tests".to_string(), 51, 3),
+            ("double_neg_tests".to_string(), 55, 3),
+            ("inline_tests".to_string(), 61, 10),
         ]
     );
+}
+
+#[test]
+fn inline_test_scanner_catches_unicode_and_raw_idents_and_ignores_macro_401_lines() {
+    let body = "    fn pad() {}\n".repeat(MAX_INLINE_TEST_LINES - 1);
+
+    let unicode_src = format!("#[cfg(test)]\nmod café {{\n{body}}}\n");
+    let unicode_mods = inline_cfg_test_modules(&unicode_src);
+    assert_eq!(
+        unicode_mods,
+        vec![("café".to_string(), 2, MAX_INLINE_TEST_LINES + 1)]
+    );
+
+    let raw_ident_src = format!("#[cfg(test)]\nmod r#type {{\n{body}}}\n");
+    let raw_ident_mods = inline_cfg_test_modules(&raw_ident_src);
+    assert_eq!(
+        raw_ident_mods,
+        vec![("r#type".to_string(), 2, MAX_INLINE_TEST_LINES + 1)]
+    );
+
+    let macro_src = format!("discard!(\n#[cfg(test)]\nmod example {{\n{body}}}\n);\n");
+    assert!(inline_cfg_test_modules(&macro_src).is_empty());
+
+    // Malformed / truncated inputs must never panic.
+    for truncated in ["#[", "#[cfg(", "#[cfg(test)] mod unclosed {", "r#"] {
+        let _ = inline_cfg_test_modules(truncated);
+    }
 }
 
 #[test]
