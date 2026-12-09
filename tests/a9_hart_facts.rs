@@ -227,7 +227,7 @@ fn gpr_csr_counter_write_intent_and_branch_identity_are_hart_owned() {
                 .csr
                 .iter()
                 .any(|write| write.addr == machine::MSCRATCH
-                    && write.old_value == 5
+                    && write.old_value == Some(5)
                     && write.new_value == 5));
         }
         if index == 5 {
@@ -239,7 +239,8 @@ fn gpr_csr_counter_write_intent_and_branch_identity_are_hart_owned() {
                 .iter()
                 .find(|access| access.addr == machine::MINSTRET)
                 .expect("explicit minstret write");
-            assert_eq!((minstret.old_value, minstret.new_value), (5, 5));
+            // CSRRW with rd == x0 performs zero architectural reads (ADR-0005 §2.3.3).
+            assert_eq!((minstret.old_value, minstret.new_value), (None, 5));
             assert_eq!(turn.control.minstret_before, turn.control.minstret_after);
         }
         if index == 6 {

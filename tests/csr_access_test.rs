@@ -358,7 +358,7 @@ fn test_minstret_csr_write_classification_exposes_precedence_fact() {
     let access = exec_system_with_csr_access(&set_with_zero, &mut state, &mut mem)
         .unwrap()
         .unwrap();
-    assert_eq!(access.old_value, 0x100);
+    assert_eq!(access.old_value, Some(0x100));
     assert_eq!(access.new_value, 0x100);
     assert!(access.wrote);
     assert_eq!(state.csr.read(machine::MINSTRET).unwrap(), 0x100);
@@ -368,7 +368,7 @@ fn test_minstret_csr_write_classification_exposes_precedence_fact() {
     let access = exec_system_with_csr_access(&read_only, &mut state, &mut mem)
         .unwrap()
         .unwrap();
-    assert_eq!(access.old_value, 0x100);
+    assert_eq!(access.old_value, Some(0x100));
     assert_eq!(access.new_value, 0x100);
     assert!(!access.wrote);
 
@@ -377,7 +377,7 @@ fn test_minstret_csr_write_classification_exposes_precedence_fact() {
     let access = exec_system_with_csr_access(&swap_zero, &mut state, &mut mem)
         .unwrap()
         .unwrap();
-    assert_eq!(access.old_value, 0x100);
+    assert_eq!(access.old_value, Some(0x100));
     assert_eq!(access.new_value, 0);
     assert!(access.wrote);
 
@@ -386,7 +386,7 @@ fn test_minstret_csr_write_classification_exposes_precedence_fact() {
     let access = exec_system_with_csr_access(&swap_immediate_zero, &mut state, &mut mem)
         .unwrap()
         .unwrap();
-    assert_eq!(access.old_value, 0x200);
+    assert_eq!(access.old_value, Some(0x200));
     assert_eq!(access.new_value, 0);
     assert!(access.wrote);
 }
@@ -411,7 +411,7 @@ fn test_minstret_immediate_set_clear_classification() {
         .unwrap()
         .unwrap();
     assert!(access.wrote);
-    assert_eq!(access.old_value, 0xF0);
+    assert_eq!(access.old_value, Some(0xF0));
     assert_eq!(access.new_value, 0xFF);
 
     let clear = create_csr_instr(0b111, 12, 0x0F, machine::MINSTRET);
@@ -419,7 +419,7 @@ fn test_minstret_immediate_set_clear_classification() {
         .unwrap()
         .unwrap();
     assert!(access.wrote);
-    assert_eq!(access.old_value, 0xFF);
+    assert_eq!(access.old_value, Some(0xFF));
     assert_eq!(access.new_value, 0xF0);
 }
 
@@ -435,7 +435,7 @@ fn test_csrrc_write_classification_preserves_identity_fact() {
     let access = exec_system_with_csr_access(&read_only, &mut state, &mut mem)
         .unwrap()
         .unwrap();
-    assert_eq!(access.old_value, initial);
+    assert_eq!(access.old_value, Some(initial));
     assert_eq!(access.new_value, initial);
     assert!(!access.wrote);
     assert_eq!(state.regs[10], initial);
@@ -448,7 +448,7 @@ fn test_csrrc_write_classification_preserves_identity_fact() {
     let access = exec_system_with_csr_access(&explicit, &mut state, &mut mem)
         .unwrap()
         .unwrap();
-    assert_eq!(access.old_value, initial);
+    assert_eq!(access.old_value, Some(initial));
     assert_eq!(access.new_value, initial);
     assert!(access.wrote);
     assert_eq!(state.regs[11], initial);
@@ -467,7 +467,7 @@ fn test_csrrci_zero_zimm_is_read_only() {
     let access = exec_system_with_csr_access(&instr, &mut state, &mut mem)
         .unwrap()
         .unwrap();
-    assert_eq!(access.old_value, initial);
+    assert_eq!(access.old_value, Some(initial));
     assert_eq!(access.new_value, initial);
     assert!(!access.wrote);
     assert_eq!(state.regs[12], initial);

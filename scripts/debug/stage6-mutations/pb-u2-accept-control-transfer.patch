@@ -1,15 +1,20 @@
 --- a/src/core/mod.rs
 +++ b/src/core/mod.rs
-@@ -1707,11 +1707,7 @@
-             }
-         };
+@@ -1623,14 +1623,5 @@
+         }
  
--        if self.is_illegal_encoding(&decoded)
--            || self
--                .debug_word
--                .is_some_and(|_| Self::debug_forbidden(&decoded))
+-        if self
+-            .debug_word
+-            .is_some_and(|_| Self::debug_forbidden(&decoded))
 -        {
-+        if self.is_illegal_encoding(&decoded) {
-             return self.enter_trap(
-                 Trap::Exception(ExceptionCause::IllegalInstruction),
-                 pc_before,
+-            return self.enter_trap(
+-                Trap::Exception(ExceptionCause::IllegalInstruction),
+-                pc_before,
+-                self.illegal_word_tval(instruction),
+-                Some(instruction),
+-            );
+-        }
++        // Intended defect: program-buffer control-transfer rejection omitted.
++        let _ = Self::debug_forbidden(&decoded);
+ 
+         // Zicbom / Zicboz cache-block operations (`cbo.clean`, `cbo.flush`,

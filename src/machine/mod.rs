@@ -254,6 +254,12 @@ pub struct MachineConfig {
     pub boot_regs: Option<BootRegs>,
     /// Optional VirtIO-MMIO block device attached at `0x1000_1000` (PLIC source `8`).
     pub virtio_blk: Option<VirtioBlkConfig>,
+    /// Pluggable ISA/CSR extensions composed at Machine build time (ADR-0005 §2.1).
+    pub extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
+    /// Explicitly opts native-only composition into extensions whose declared worst-case
+    /// transaction budget exceeds the bounded per-turn limit (`18` / `33`). Ignored on
+    /// TLM/bounded routes, which always enforce the bounded limit (ADR-0005 §2.1.6).
+    pub allow_unbounded_native_extensions: bool,
 }
 impl MachineConfig {
     pub fn new(platform: PlatformKind) -> Self {
@@ -275,6 +281,8 @@ impl MachineConfig {
             boot_blobs: Vec::new(),
             boot_regs: None,
             virtio_blk: None,
+            extensions: Vec::new(),
+            allow_unbounded_native_extensions: false,
         }
     }
 }
@@ -323,6 +331,8 @@ pub enum MachineError {
     NoRamFromhost,
     #[error("{0}")]
     Debug(String),
+    #[error(transparent)]
+    Extension(#[from] crate::ext::ExtensionConfigError),
     #[error(transparent)]
     Memory(#[from] MemoryError),
 }
@@ -621,6 +631,16 @@ impl Installed {
         // The Machine owns the ISA profile and passes it to the Hart at
         // construction (contract D3, ADR-0003 2026-11-03).
         core.set_isa_profile(config.isa);
+        if !config.extensions.is_empty() {
+            let route = if config.allow_unbounded_native_extensions
+                && matches!(config.transport, Transport::Native)
+            {
+                crate::ext::CompositionRoute::UnboundedNative
+            } else {
+                crate::ext::CompositionRoute::Bounded
+            };
+            core.set_extensions(config.extensions.clone(), route)?;
+        }
         core.set_ram_window(image.base_addr(), platform.ram_size());
         if config.platform == PlatformKind::Native {
             core.set_physical_storage_alignment(image.base_addr(), platform.ram_size());

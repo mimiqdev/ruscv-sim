@@ -7,8 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Pluggable ISA & CSR Extension Architecture ([ADR-0005](docs/architecture/decisions/0005-pluggable-isa-csr-and-fast-path-boundaries.md))**
+  - Added public Rust composition API in `src/ext/` (`IsaExtension`, `ExtensionDescriptor`, `ExtensionRegistry`, `ExtensionState`, `ExtensionHost`, `EncodingClaim`, `CsrRange`, `TransactionBudget`, `CompositionRoute`) wired through `MachineConfig::extensions`, `RiscvCore::set_extensions`, and `RiscVSimulator::new_with_extensions`.
+  - Added exact-encoding per-`IsaProfile` base-occupied oracle and composition-time validation for custom vs standard/draft space ownership, 16/32-bit length prefixes, `IALIGN` compatibility, pairwise `(mask, match)` and CSR disjointness, and per-turn guest physical-transaction budgets (`18` / `33`).
+  - Split CSR dispatch into the ratified standard CSR core and a routed 12-bit CSR bank table with centralized architectural privilege (`addr[9:8]`) and read-only (`addr[11:10] == 0b11`) enforcement, independent Zicsr read/write intent (zero reads on `CSRRW[I] rd == x0`), returned WARL-legalized values without post-write re-reads, deterministic `misa.X` and `mstatus`/`sstatus` `XS` & `SD` synthesis, and structured side-effect flags (`translation_epoch_changed`, `invalidate_fast_cache`, `xs_status_changed`).
+  - Wired single-source extension execution through the Hart staged transition boundary, Sv39 translation and `PhysicalDataAccess` with runtime budget enforcement, multi-chunk snapshot/rollback and `UnknownCompletion` quarantine, atomic per-Hart reset/rollback across `RiscvCore::reset`, `Machine::fresh_reset`, and `ndmreset`, and Debug Mode program-buffer eligibility.
+  - Added contributor authoring guide in [docs/architecture/extensions.md](docs/architecture/extensions.md).
+
+### Changed
+
+- **Rust observation API (`CsrAccess::old_value`):** Refined `CsrAccess::old_value` from `u64` to `Option<u64>` (`None` when unread on `CSRRW`/`CSRRWI` with `rd == x0`, `Some(v)` when read) so observation never issues extra reads on side-effecting CSR banks. The C ABI does not expose `CsrAccess` and is unchanged.
+
 ### Removed
 
+- **Retired legacy `ruscv-macros` prototype (ADR-0005 §2.5):** Removed the unused `ruscv-macros` workspace crate and its unused `pub use ruscv_macros::*;` glob re-export from `src/lib.rs`.
 - **删除未被引用的代码（不改变运行时行为）**
   - 公开模块 `ruscv_sim::dispatch`（HashMap + LRU 分派表）与 `ruscv_sim::codegen`（宏演示）：仓库内没有任何使用者，
     实际分派走 `execute` 与 `isa`

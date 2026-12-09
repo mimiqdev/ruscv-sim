@@ -1,0 +1,39 @@
+# Pluggable ISA and CSR Extension Authoring Guide
+
+| Field | Value |
+| --- | --- |
+| Status | Current |
+| Authority | Contributor guide for implementing extensions under accepted [ADR-0005](decisions/0005-pluggable-isa-csr-and-fast-path-boundaries.md) |
+
+## 1. Composition Seam
+
+Attach extensions at Machine or Hart composition time through the public Rust API in [`src/ext/mod.rs`](../../src/ext/mod.rs):
+
+- `MachineConfig::extensions` (plus `MachineConfig::allow_unbounded_native_extensions` for explicitly native-only over-budget extensions; TLM/bounded routes always enforce the bounded turn limit).
+- `RiscvCore::set_extensions(extensions, route)` for direct core tests.
+- `RiscVSimulator::new_with_extensions(mem_size, isa, extensions)` for flat ELF runs.
+
+Once composed, the extension set is immutable while running and preserved across `RiscvCore::reset`, `Machine::fresh_reset`, and Debug Module `ndmreset`.
+
+## 2. Implementing `IsaExtension`
+
+Implement `IsaExtension` and `ExtensionState`:
+
+1. **Declare `ExtensionDescriptor`:**
+   - `ExtensionClass::Custom`: sets `misa.X = 1`; instruction claims must be 32-bit wholly inside `custom-0..3` (`0x0B`, `0x2B`, `0x5B`, `0x7B`); CSR claims must fall wholly inside Privileged Spec §2.1 custom CSR ranges.
+   - `ExtensionClass::StandardOrDraft`: leaves `misa.X = 0` unless a ratified standard `misa_bit` is declared; may claim unclaimed sub-encodings inside shared standard opcodes (for example `OP` or `LOAD-FP`) that are not occupied by the active `IsaProfile` exact-encoding oracle. Debug Module CSRs (`0x7B0–0x7BF`) and Hypervisor/VS CSRs (`addr[9:8] == 0b10`) are always rejected.
+   - Declare exact `InstructionKind` (`RegisterCsrData`, `ControlTransfer`, `PcDependent`, `PrivilegeChanging`) and `program_buffer_eligible` for Debug Mode program-buffer admission.
+   - Declare `TransactionBudget { max_data_translations, max_data_transactions }`. Bounded/TLM composition checks `worst_case_fetch + max_data_translations * 5 + max_data_transactions <= 18` (`33` on `rva23-scalar`), and runtime execution aborts with `SimulatorFailure` on overshoot.
+2. **Keep per-Hart state inside `ExtensionState`:**
+   - Never use process-global statics or thread locals. `CsrFile` owns `Vec<Box<dyn ExtensionState>>`, so staged execution clones and rolls back extension state atomically on traps and resets it atomically on `reset`/`fresh_reset`/`ndmreset`.
+   - Report `ExtensionStatus` (`Off`, `Initial`, `Clean`, `Dirty`) when `tracks_xs` is true; `CsrFile` synthesizes `mstatus.XS`, `sstatus.XS`, `mstatus.SD`, and `sstatus.SD` automatically.
+3. **Execute through `ExtensionHost`:**
+   - Use `host.read_gpr` / `host.write_gpr`, `host.load` / `host.store`, and `host.store_multi_chunk` (for atomic snapshot/rollback multi-chunk stores). Never bypass Sv39 translation or access host RAM pointers directly.
+4. **Implement routed CSRs with independent read/write intent:**
+   - `read_csr` is invoked only when the Zicsr instruction performs an architectural read (never on `CSRRW[I] rd == x0`).
+   - `write_csr` returns `CsrWriteOutcome { new_value, side_effects }` with the WARL-legalized stored value and explicit `CsrSideEffects` (`translation_epoch_changed`, `invalidate_fast_cache`, `xs_status_changed`).
+
+## 3. Fast-Path Boundary and Declarative Code Generation
+
+- **Fast-path exclusion (`src/core/fast.rs`):** All custom and draft extensions, CSR instructions, traps, and privileged/atomic ops always bail to single-step. Do not duplicate extension semantics inside `src/core/fast.rs`.
+- **Declarative tables + `build.rs`:** When large decode or CSR matrices (such as P-extension drafts, RVV tables, or vendor opcode catalogs) require code generation, use declarative data tables compiled by `build.rs` into inspectable Rust tables rather than procedural macros (`ruscv-macros` is retired).

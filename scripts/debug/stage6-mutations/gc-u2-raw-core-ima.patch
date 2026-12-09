@@ -1,7 +1,8 @@
 --- i/src/core/mod.rs
 +++ w/src/core/mod.rs
-@@ -1066,6 +1066,10 @@
+@@ -512,6 +512,10 @@
              software_tlb: None,
+             extensions: None,
          };
          core.set_isa_profile(crate::machine::IsaProfile::Rv64ima);
 +        // The intended defect: the CSR state is rebuilt from a different

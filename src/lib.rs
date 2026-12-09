@@ -12,6 +12,7 @@ pub mod dm;
 pub mod elf;
 pub mod execute;
 pub mod executor;
+pub mod ext;
 pub mod fpu;
 pub mod hart_amods;
 mod image;
@@ -56,6 +57,13 @@ pub use executor::{
     SYSTEM_BUS_PLIC_SIZE, SYSTEM_BUS_PLIC_UART_SOURCE, SYSTEM_BUS_PLIC_VIRTIO_BLK_SOURCE,
     SYSTEM_BUS_SYSCON_BASE, SYSTEM_BUS_SYSCON_SIZE, SYSTEM_BUS_UART_BASE, SYSTEM_BUS_UART_WINDOW,
     SYSTEM_BUS_VIRTIO_BLK_BASE, SYSTEM_BUS_VIRTIO_BLK_SIZE,
+};
+pub use ext::{
+    CompositionRoute, CsrAccessContext, CsrRange, CsrSideEffects, CsrWriteOutcome,
+    EmptyExtensionState, EncodingClaim, ExtensionClass, ExtensionConfigError, ExtensionDescriptor,
+    ExtensionExecError, ExtensionExecOutcome, ExtensionHost, ExtensionId, ExtensionInstruction,
+    ExtensionRegistry, ExtensionState, ExtensionStatus, ExtensionStoreChunk, InstructionKind,
+    InstructionLength, IsaExtension, TransactionBudget,
 };
 pub use fpu::{Fcsr, Fpr, FpuRegisterFile};
 pub use hart_amods::{AmoArithmeticError, AmoOperation};

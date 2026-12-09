@@ -1,0 +1,1237 @@
+//! End-to-end integration tests for ADR-0005 (Pluggable ISA, Decode Overlay, CSR Routing,
+//! Reset/Rollback, Fault/Unknown-Completion Fidelity, and Debug Mode Program Buffer).
+
+#[allow(dead_code)]
+mod common;
+
+use ruscv_sim::blocking::{Transport, ZeroDelayRam};
+use ruscv_sim::core::observation::{Observation, TrapRecord};
+use ruscv_sim::core::trap::{ExceptionCause, Trap};
+use ruscv_sim::core::{DebugExecOutcome, PrivilegeMode, RiscvCore, StepOutcome};
+use ruscv_sim::csr::{machine, mstatus, supervisor, CsrError};
+use ruscv_sim::elf::LoadImage;
+use ruscv_sim::ext::{
+    CompositionRoute, CsrAccessContext, CsrRange, CsrSideEffects, CsrWriteOutcome, EncodingClaim,
+    ExtensionClass, ExtensionDescriptor, ExtensionExecError, ExtensionExecOutcome, ExtensionHost,
+    ExtensionId, ExtensionInstruction, ExtensionState, ExtensionStatus, ExtensionStoreChunk,
+    InstructionKind, IsaExtension, TransactionBudget,
+};
+use ruscv_sim::machine::{IsaProfile, Machine, MachineConfig, MachineError, PlatformKind};
+use ruscv_sim::memory::{MemoryInterface, SimpleMemory};
+use ruscv_sim::physical::{
+    AtomicAccess, AtomicAccessError, AtomicRequest, AtomicResponse, PhysicalAccess,
+    PhysicalAccessError, PhysicalRequest, PhysicalResponse, PhysicalTargetRejection,
+    PhysicalTargetRejectionReason, PhysicalUnknownCompletion, PhysicalWidth,
+};
+use std::any::Any;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+// ============================================================================
+// Reference test extension (custom-0..3 + custom CSRs + per-Hart state)
+// ============================================================================
+
+/// Custom CSRs in Privileged Spec §2.1 ranges:
+/// - `0x800`: U-mode R/W accumulator (WARL masks to low 32 bits)
+/// - `0x801`: U-mode R/W control (bit 0 = enable, bit 1 = clean XS, bit 2 = bump translation epoch, bit 3 = invalidate fast cache)
+/// - `0xCC0`: U-mode RO constant (`0xCAFE_BABE`)
+/// - `0x7C0`: M-mode R/W secret register
+const CSR_ACC: u16 = 0x800;
+const CSR_CTRL: u16 = 0x801;
+const CSR_RO_ID: u16 = 0xCC0;
+const CSR_M_SECRET: u16 = 0x7C0;
+
+#[derive(Debug, Clone)]
+struct RefExtState {
+    acc: u64,
+    ctrl: u64,
+    m_secret: u64,
+    xs: ExtensionStatus,
+}
+
+impl Default for RefExtState {
+    fn default() -> Self {
+        Self {
+            acc: 0,
+            ctrl: 1, // enabled by default
+            m_secret: 0x1234,
+            xs: ExtensionStatus::Initial,
+        }
+    }
+}
+
+impl ExtensionState for RefExtState {
+    fn clone_box(&self) -> Box<dyn ExtensionState> {
+        Box::new(self.clone())
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+    fn xs_status(&self) -> ExtensionStatus {
+        self.xs
+    }
+}
+
+#[derive(Debug)]
+struct RefExtension {
+    desc: ExtensionDescriptor,
+    csr_reads: Arc<AtomicUsize>,
+    csr_writes: Arc<AtomicUsize>,
+}
+
+impl RefExtension {
+    fn new(budget: TransactionBudget) -> (Arc<Self>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let csr_reads = Arc::new(AtomicUsize::new(0));
+        let csr_writes = Arc::new(AtomicUsize::new(0));
+        // custom-0 (0x0B):
+        //   claim 0: funct3=0 -> MAC_ACC: state.acc += rs1 + rs2; rd = state.acc (RegisterCsrData)
+        //   claim 1: funct3=1 -> LOAD_ACC: load u64 from [rs1], add to acc, rd = acc (RegisterCsrData)
+        //   claim 2: funct3=2 -> STORE_TWO: 2-chunk store to [rs1] and [rs1+8] (RegisterCsrData)
+        //   claim 3: funct3=3 -> OVERSHOOT: attempts 2 loads (exceeds budget=1 load) (RegisterCsrData)
+        //   claim 4: funct3=4 -> MUTATE_THEN_TRAP: mutates state.acc then traps IllegalInstruction (RegisterCsrData)
+        //   claim 5: funct3=5 -> PC_DEP: rd = pc + 4 (PcDependent -> excluded from DM program buffer)
+        //   claim 6: funct3=6 -> STORE_ONE: 1-chunk store of rs2 to [rs1] (RegisterCsrData)
+        let desc = ExtensionDescriptor {
+            id: ExtensionId::new("ref_custom", "1.0"),
+            class: ExtensionClass::Custom,
+            encodings: vec![
+                EncodingClaim::new_32(0x0000_707F, 0x0000_000B),
+                EncodingClaim::new_32(0x0000_707F, 0x0000_100B),
+                EncodingClaim::new_32(0x0000_707F, 0x0000_200B),
+                EncodingClaim::new_32(0x0000_707F, 0x0000_300B),
+                EncodingClaim::new_32(0x0000_707F, 0x0000_400B),
+                EncodingClaim::new_32(0x0000_707F, 0x0000_500B)
+                    .with_kind(InstructionKind::PcDependent),
+                EncodingClaim::new_32(0x0000_707F, 0x0000_600B),
+            ],
+            csrs: vec![
+                CsrRange::inclusive(CSR_ACC, CSR_CTRL),
+                CsrRange::single(CSR_RO_ID),
+                CsrRange::single(CSR_M_SECRET),
+            ],
+            has_state: true,
+            tracks_xs: true,
+            program_buffer_eligible: true,
+            budget,
+        };
+        (
+            Arc::new(Self {
+                desc,
+                csr_reads: csr_reads.clone(),
+                csr_writes: csr_writes.clone(),
+            }),
+            csr_reads,
+            csr_writes,
+        )
+    }
+}
+
+impl IsaExtension for RefExtension {
+    fn descriptor(&self) -> &ExtensionDescriptor {
+        &self.desc
+    }
+
+    fn init_state(&self) -> Box<dyn ExtensionState> {
+        Box::new(RefExtState::default())
+    }
+
+    fn execute(
+        &self,
+        instr: ExtensionInstruction,
+        host: &mut dyn ExtensionHost,
+    ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+        let rd = ((instr.raw >> 7) & 0x1f) as u8;
+        let rs1 = ((instr.raw >> 15) & 0x1f) as u8;
+        let rs2 = ((instr.raw >> 20) & 0x1f) as u8;
+
+        // Check enable bit in ctrl CSR.
+        {
+            let st = host.state().as_any().downcast_ref::<RefExtState>().unwrap();
+            if (st.ctrl & 1) == 0 {
+                return Err(ExtensionExecError::illegal_instruction());
+            }
+        }
+
+        match instr.claim_index {
+            // MAC_ACC
+            0 => {
+                let a = host.read_gpr(rs1);
+                let b = host.read_gpr(rs2);
+                let st = host
+                    .state_mut()
+                    .as_any_mut()
+                    .downcast_mut::<RefExtState>()
+                    .unwrap();
+                st.acc = st.acc.wrapping_add(a).wrapping_add(b);
+                st.xs = ExtensionStatus::Dirty;
+                let res = st.acc;
+                host.write_gpr(rd, res);
+                Ok(ExtensionExecOutcome {
+                    side_effects: CsrSideEffects {
+                        xs_status_changed: true,
+                        ..Default::default()
+                    },
+                })
+            }
+            // LOAD_ACC
+            1 => {
+                let vaddr = host.read_gpr(rs1);
+                let bytes = host.load(vaddr, PhysicalWidth::Doubleword)?;
+                let val = u64::from_le_bytes(bytes);
+                let st = host
+                    .state_mut()
+                    .as_any_mut()
+                    .downcast_mut::<RefExtState>()
+                    .unwrap();
+                st.acc = st.acc.wrapping_add(val);
+                st.xs = ExtensionStatus::Dirty;
+                let res = st.acc;
+                host.write_gpr(rd, res);
+                Ok(ExtensionExecOutcome {
+                    side_effects: CsrSideEffects {
+                        xs_status_changed: true,
+                        ..Default::default()
+                    },
+                })
+            }
+            // STORE_TWO (2-chunk atomic-rollback store)
+            2 => {
+                let base = host.read_gpr(rs1);
+                let val = host.read_gpr(rs2);
+                let chunks = [
+                    ExtensionStoreChunk {
+                        vaddr: base,
+                        width: PhysicalWidth::Doubleword,
+                        bytes: val.to_le_bytes(),
+                    },
+                    ExtensionStoreChunk {
+                        vaddr: base.wrapping_add(8),
+                        width: PhysicalWidth::Doubleword,
+                        bytes: val.wrapping_add(1).to_le_bytes(),
+                    },
+                ];
+                // Mutate state before store to prove trap rollback restores extension state!
+                let st = host
+                    .state_mut()
+                    .as_any_mut()
+                    .downcast_mut::<RefExtState>()
+                    .unwrap();
+                st.acc = st.acc.wrapping_add(0x99);
+                st.xs = ExtensionStatus::Dirty;
+                host.store_multi_chunk(&chunks)?;
+                Ok(ExtensionExecOutcome {
+                    side_effects: CsrSideEffects {
+                        xs_status_changed: true,
+                        ..Default::default()
+                    },
+                })
+            }
+            // OVERSHOOT (attempts 2 loads)
+            3 => {
+                let base = host.read_gpr(rs1);
+                let _ = host.load(base, PhysicalWidth::Doubleword)?;
+                let _ = host.load(base.wrapping_add(8), PhysicalWidth::Doubleword)?;
+                Ok(ExtensionExecOutcome::default())
+            }
+            // MUTATE_THEN_TRAP
+            4 => {
+                let st = host
+                    .state_mut()
+                    .as_any_mut()
+                    .downcast_mut::<RefExtState>()
+                    .unwrap();
+                st.acc = 0xDEAD_BEEF;
+                st.xs = ExtensionStatus::Dirty;
+                Err(ExtensionExecError::illegal_instruction())
+            }
+            // PC_DEP
+            5 => {
+                let v = host.pc().wrapping_add(4);
+                host.write_gpr(rd, v);
+                Ok(ExtensionExecOutcome::default())
+            }
+            // STORE_ONE
+            6 => {
+                let vaddr = host.read_gpr(rs1);
+                let val = host.read_gpr(rs2);
+                host.store(vaddr, PhysicalWidth::Doubleword, &val.to_le_bytes())?;
+                Ok(ExtensionExecOutcome::default())
+            }
+            _ => Err(ExtensionExecError::illegal_instruction()),
+        }
+    }
+
+    fn read_csr(
+        &self,
+        state: &mut dyn ExtensionState,
+        addr: u16,
+        ctx: CsrAccessContext,
+    ) -> Result<u64, CsrError> {
+        self.csr_reads.fetch_add(1, Ordering::SeqCst);
+        self.inspect_csr(state, addr, ctx)
+    }
+
+    fn inspect_csr(
+        &self,
+        state: &dyn ExtensionState,
+        addr: u16,
+        _ctx: CsrAccessContext,
+    ) -> Result<u64, CsrError> {
+        let st = state.as_any().downcast_ref::<RefExtState>().unwrap();
+        match addr {
+            CSR_ACC => Ok(st.acc),
+            CSR_CTRL => Ok(st.ctrl),
+            CSR_RO_ID => Ok(0xCAFE_BABE),
+            CSR_M_SECRET => Ok(st.m_secret),
+            _ => Err(CsrError::InvalidAddress(addr)),
+        }
+    }
+
+    fn write_csr(
+        &self,
+        state: &mut dyn ExtensionState,
+        addr: u16,
+        value: u64,
+        _ctx: CsrAccessContext,
+    ) -> Result<CsrWriteOutcome, CsrError> {
+        self.csr_writes.fetch_add(1, Ordering::SeqCst);
+        let st = state.as_any_mut().downcast_mut::<RefExtState>().unwrap();
+        match addr {
+            CSR_ACC => {
+                // WARL masks to low 32 bits.
+                let legal = value & 0xFFFF_FFFF;
+                st.acc = legal;
+                st.xs = ExtensionStatus::Dirty;
+                Ok(CsrWriteOutcome {
+                    new_value: legal,
+                    side_effects: CsrSideEffects {
+                        xs_status_changed: true,
+                        ..Default::default()
+                    },
+                })
+            }
+            CSR_CTRL => {
+                let legal = value & 0xF;
+                st.ctrl = legal;
+                if (legal & 0b10) != 0 {
+                    st.xs = ExtensionStatus::Clean;
+                }
+                Ok(CsrWriteOutcome {
+                    new_value: legal,
+                    side_effects: CsrSideEffects {
+                        translation_epoch_changed: (legal & 0b100) != 0,
+                        invalidate_fast_cache: (legal & 0b1000) != 0,
+                        xs_status_changed: true,
+                    },
+                })
+            }
+            CSR_M_SECRET => {
+                st.m_secret = value;
+                Ok(CsrWriteOutcome {
+                    new_value: value,
+                    side_effects: CsrSideEffects::default(),
+                })
+            }
+            _ => Err(CsrError::InvalidAddress(addr)),
+        }
+    }
+}
+
+fn enc_custom0(funct3: u32, rd: u32, rs1: u32, rs2: u32) -> u32 {
+    (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | 0x0B
+}
+
+fn enc_csr(funct3: u32, rd: u32, csr: u16, rs1_or_uimm: u32) -> u32 {
+    (u32::from(csr) << 20) | (rs1_or_uimm << 15) | (funct3 << 12) | (rd << 7) | 0x73
+}
+
+fn enc_add(rd: u32, rs1: u32, rs2: u32) -> u32 {
+    (rs2 << 20) | (rs1 << 15) | (rd << 7) | 0x33
+}
+
+fn enc_addi(rd: u32, rs1: u32, imm: i32) -> u32 {
+    (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (rd << 7) | 0x13
+}
+
+fn core_with_code(words: &[u32], isa: IsaProfile, exts: Vec<Arc<dyn IsaExtension>>) -> RiscvCore {
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x10000)));
+    {
+        let mut mem = ram.lock().unwrap();
+        for (i, &w) in words.iter().enumerate() {
+            mem.write_word((i * 4) as u64, w).unwrap();
+        }
+    }
+    let mut core = RiscvCore::new(ram.clone(), ram);
+    core.set_isa_profile(isa);
+    core.set_extensions(exts, CompositionRoute::Bounded)
+        .unwrap();
+    core.reset(0, 0);
+    core
+}
+
+// ============================================================================
+// E1: Shared-major-opcode dispatch & runtime budget overshoot
+// ============================================================================
+
+#[test]
+fn e1_shared_major_opcode_routes_only_unclaimed_subencoding_to_overlay() {
+    #[derive(Debug)]
+    struct SharedOpDraft {
+        desc: ExtensionDescriptor,
+        hits: Arc<AtomicUsize>,
+    }
+    impl IsaExtension for SharedOpDraft {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.desc
+        }
+        fn execute(
+            &self,
+            instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            let rd = ((instr.raw >> 7) & 0x1f) as u8;
+            let rs1 = ((instr.raw >> 15) & 0x1f) as u8;
+            let rs2 = ((instr.raw >> 20) & 0x1f) as u8;
+            let res = host
+                .read_gpr(rs1)
+                .wrapping_mul(3)
+                .wrapping_add(host.read_gpr(rs2));
+            host.write_gpr(rd, res);
+            Ok(ExtensionExecOutcome::default())
+        }
+    }
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let draft = Arc::new(SharedOpDraft {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("p_draft_shared", "0.1"),
+            class: ExtensionClass::StandardOrDraft {
+                spec_name: "P-draft".into(),
+                spec_version: "0.1".into(),
+                misa_bit: None,
+            },
+            // Unclaimed OP sub-encoding: funct7 = 0x02, funct3 = 0, opcode = 0x33.
+            encodings: vec![EncodingClaim::new_32(0xFE00_707F, 0x0400_0033)],
+            csrs: vec![],
+            has_state: false,
+            tracks_xs: false,
+            program_buffer_eligible: true,
+            budget: TransactionBudget::ZERO,
+        },
+        hits: hits.clone(),
+    });
+
+    // Adjacent valid base encoding: ADD x3, x1, x2 (OP funct7=0x00, funct3=0)
+    // Followed by overlay encoding: OP funct7=0x02, funct3=0 -> x4 = 3*x1 + x2
+    let add_insn = enc_add(3, 1, 2);
+    let draft_insn = (0x02 << 25) | (2 << 20) | (1 << 15) | (4 << 7) | 0x33;
+
+    let mut core = core_with_code(&[add_insn, draft_insn], IsaProfile::Rv64imafdc, vec![draft]);
+    core.state_mut().regs[1] = 10;
+    core.state_mut().regs[2] = 7;
+
+    // 1. Base ADD stays on primary decoder (0 overlay hits).
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.state().regs[3], 17);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // 2. Unclaimed sub-encoding reaches overlay (1 overlay hit).
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.state().regs[4], 37);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn e1_runtime_transaction_budget_overshoot_returns_simulator_failure() {
+    // Declare budget for 1 load (1 translation + 1 tx = 6 <= 18 - 12), but execute OVERSHOOT (2 loads).
+    let (ext, _, _) = RefExtension::new(TransactionBudget {
+        max_data_translations: 1,
+        max_data_transactions: 1,
+    });
+    let overshoot = enc_custom0(3, 0, 1, 0);
+    let mut core = core_with_code(&[overshoot], IsaProfile::Rv64imafdc, vec![ext]);
+    core.state_mut().regs[1] = 0x1000;
+
+    let outcome = core.step_outcome();
+    assert!(
+        matches!(outcome, StepOutcome::SimulatorFailure(_)),
+        "expected SimulatorFailure on transaction budget overshoot, got {outcome:?}"
+    );
+    assert_eq!(core.state().pc, 0, "failed turn must not advance PC");
+}
+
+// ============================================================================
+// E2: Table-driven CSR routing, Zicsr read/write counts, misa/XS/SD synthesis
+// ============================================================================
+
+#[test]
+fn e2_zicsr_read_write_counts_and_old_value_with_observation_on_and_off() {
+    for observe in [false, true] {
+        let (ext, reads, writes) = RefExtension::new(TransactionBudget::ZERO);
+        let program = [
+            // 0: CSRRW x0, CSR_ACC, x1  -> (0 reads, 1 write), old_value = None, WARL masks to low 32 bits
+            enc_csr(0b001, 0, CSR_ACC, 1),
+            // 1: CSRRW x2, CSR_ACC, x3  -> (1 read, 1 write), old_value = Some(...)
+            enc_csr(0b001, 2, CSR_ACC, 3),
+            // 2: CSRRWI x0, CSR_ACC, 7  -> (0 reads, 1 write), old_value = None
+            enc_csr(0b101, 0, CSR_ACC, 7),
+            // 3: CSRRS x4, CSR_ACC, x0  -> (1 read, 0 writes)
+            enc_csr(0b010, 4, CSR_ACC, 0),
+            // 4: CSRRSI x5, CSR_ACC, 0  -> (1 read, 0 writes)
+            enc_csr(0b110, 5, CSR_ACC, 0),
+            // 5: CSRRS x6, CSR_ACC, x7 (with x7 == 0!) -> (1 read, 1 write)
+            enc_csr(0b010, 6, CSR_ACC, 7),
+            // 6: CSRRSI x8, CSR_ACC, 8 -> (1 read, 1 write)
+            enc_csr(0b110, 8, CSR_ACC, 8),
+            // 7: CSRRW x9, CSR_RO_ID, x1 -> RO rejection (0 reads, 0 writes)
+            enc_csr(0b001, 9, CSR_RO_ID, 1),
+            // 8: CSRRS x9, CSR_RO_ID, x7 (x7 == 0!) -> RO rejection (0 reads, 0 writes)
+            enc_csr(0b010, 9, CSR_RO_ID, 7),
+            // 9: CSRRSI x9, CSR_RO_ID, 1 -> RO rejection (0 reads, 0 writes)
+            enc_csr(0b110, 9, CSR_RO_ID, 1),
+            // 10: CSRRS x9, CSR_RO_ID, x0 -> RO read succeeds (1 read, 0 writes)
+            enc_csr(0b010, 9, CSR_RO_ID, 0),
+        ];
+
+        let mut core = core_with_code(&program, IsaProfile::Rv64imafdc, vec![ext]);
+        core.state_mut().regs[1] = 0xDEAD_0000_0000_1234;
+        core.state_mut().regs[3] = 0xBEEF_0000_0000_5678;
+        core.state_mut().regs[7] = 0;
+
+        let check_counts = |exp_r: usize, exp_w: usize, label: &str| {
+            assert_eq!(
+                (reads.load(Ordering::SeqCst), writes.load(Ordering::SeqCst)),
+                (exp_r, exp_w),
+                "{label} (observe={observe})"
+            );
+            reads.store(0, Ordering::SeqCst);
+            writes.store(0, Ordering::SeqCst);
+        };
+
+        // 0: CSRRW x0, CSR_ACC, x1
+        let t0 = core.step_transition(observe);
+        check_counts(0, 1, "CSRRW rd=x0");
+        if observe {
+            let Observation::Commit(rec) = t0.observation.unwrap() else {
+                panic!("expected commit");
+            };
+            let acc = rec.effects.csr.iter().find(|c| c.addr == CSR_ACC).unwrap();
+            assert_eq!(acc.old_value, None);
+            assert_eq!(acc.new_value, 0x1234);
+            assert!(acc.wrote);
+        }
+
+        // 1: CSRRW x2, CSR_ACC, x3
+        let t1 = core.step_transition(observe);
+        check_counts(1, 1, "CSRRW rd!=x0");
+        assert_eq!(core.state().regs[2], 0x1234);
+        if observe {
+            let Observation::Commit(rec) = t1.observation.unwrap() else {
+                panic!("expected commit");
+            };
+            let acc = rec.effects.csr.iter().find(|c| c.addr == CSR_ACC).unwrap();
+            assert_eq!(acc.old_value, Some(0x1234));
+            assert_eq!(acc.new_value, 0x5678);
+        }
+
+        // 2: CSRRWI x0, CSR_ACC, 7
+        let t2 = core.step_transition(observe);
+        check_counts(0, 1, "CSRRWI rd=x0");
+        if observe {
+            let Observation::Commit(rec) = t2.observation.unwrap() else {
+                panic!("expected commit");
+            };
+            let acc = rec.effects.csr.iter().find(|c| c.addr == CSR_ACC).unwrap();
+            assert_eq!(acc.old_value, None);
+            assert_eq!(acc.new_value, 7);
+        }
+
+        // 3: CSRRS x4, CSR_ACC, x0
+        core.step_transition(observe);
+        check_counts(1, 0, "CSRRS rs1=x0");
+        assert_eq!(core.state().regs[4], 7);
+
+        // 4: CSRRSI x5, CSR_ACC, 0
+        core.step_transition(observe);
+        check_counts(1, 0, "CSRRSI uimm=0");
+        assert_eq!(core.state().regs[5], 7);
+
+        // 5: CSRRS x6, CSR_ACC, x7 (x7 == 0)
+        core.step_transition(observe);
+        check_counts(1, 1, "CSRRS rs1!=x0 value=0");
+        assert_eq!(core.state().regs[6], 7);
+
+        // 6: CSRRSI x8, CSR_ACC, 8
+        core.step_transition(observe);
+        check_counts(1, 1, "CSRRSI uimm!=0");
+        assert_eq!(core.state().regs[8], 7);
+
+        // 7..=9: RO rejections at PCs 28, 32, 36
+        for (idx, pc) in [(7, 28u64), (8, 32u64), (9, 36u64)] {
+            core.state_mut().pc = pc;
+            let tr = core.step_transition(observe);
+            assert!(
+                matches!(
+                    tr.outcome,
+                    StepOutcome::TrapEntered(t) if t.cause == Trap::Exception(ExceptionCause::IllegalInstruction)
+                ),
+                "case {idx} must trap IllegalInstruction"
+            );
+            check_counts(0, 0, "RO CSR write rejection");
+        }
+
+        // 10: RO read succeeds
+        core.state_mut().pc = 40;
+        let tr = core.step_transition(observe);
+        assert!(matches!(tr.outcome, StepOutcome::InstructionRetired(_)));
+        check_counts(1, 0, "RO CSR read");
+        assert_eq!(core.state().regs[9], 0xCAFE_BABE);
+    }
+}
+
+#[test]
+fn e2_centralized_privilege_gate_rejects_before_bank_dispatch() {
+    let (ext, reads, writes) = RefExtension::new(TransactionBudget::ZERO);
+    let read_m_secret = enc_csr(0b010, 1, CSR_M_SECRET, 0);
+    let mut core = core_with_code(&[read_m_secret], IsaProfile::Rv64imafdc, vec![ext]);
+    core.state_mut().privilege = PrivilegeMode::User;
+
+    let out = core.step_outcome();
+    assert!(matches!(
+        out,
+        StepOutcome::TrapEntered(t) if t.cause == Trap::Exception(ExceptionCause::IllegalInstruction)
+    ));
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn e2_two_stateful_banks_aggregate_xs_and_fs_dirty_preserves_sd_and_misa_warl() {
+    #[derive(Debug, Clone)]
+    struct SecondBankState {
+        xs: ExtensionStatus,
+    }
+    impl ExtensionState for SecondBankState {
+        fn clone_box(&self) -> Box<dyn ExtensionState> {
+            Box::new(self.clone())
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+        fn xs_status(&self) -> ExtensionStatus {
+            self.xs
+        }
+    }
+    #[derive(Debug)]
+    struct SecondBank {
+        desc: ExtensionDescriptor,
+    }
+    impl IsaExtension for SecondBank {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.desc
+        }
+        fn init_state(&self) -> Box<dyn ExtensionState> {
+            Box::new(SecondBankState {
+                xs: ExtensionStatus::Off,
+            })
+        }
+        fn inspect_csr(
+            &self,
+            state: &dyn ExtensionState,
+            addr: u16,
+            _ctx: CsrAccessContext,
+        ) -> Result<u64, CsrError> {
+            let st = state.as_any().downcast_ref::<SecondBankState>().unwrap();
+            if addr == 0x810 {
+                Ok(st.xs as u64)
+            } else {
+                Err(CsrError::InvalidAddress(addr))
+            }
+        }
+        fn read_csr(
+            &self,
+            state: &mut dyn ExtensionState,
+            addr: u16,
+            ctx: CsrAccessContext,
+        ) -> Result<u64, CsrError> {
+            self.inspect_csr(state, addr, ctx)
+        }
+        fn write_csr(
+            &self,
+            state: &mut dyn ExtensionState,
+            addr: u16,
+            value: u64,
+            _ctx: CsrAccessContext,
+        ) -> Result<CsrWriteOutcome, CsrError> {
+            if addr == 0x810 {
+                let st = state
+                    .as_any_mut()
+                    .downcast_mut::<SecondBankState>()
+                    .unwrap();
+                st.xs = ExtensionStatus::from_bits(value);
+                Ok(CsrWriteOutcome {
+                    new_value: st.xs as u64,
+                    side_effects: CsrSideEffects {
+                        xs_status_changed: true,
+                        ..Default::default()
+                    },
+                })
+            } else {
+                Err(CsrError::InvalidAddress(addr))
+            }
+        }
+    }
+
+    let (ext1, _, _) = RefExtension::new(TransactionBudget::ZERO);
+    let ext2 = Arc::new(SecondBank {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("second_xs", "1.0"),
+            class: ExtensionClass::Custom,
+            encodings: vec![],
+            csrs: vec![CsrRange::single(0x810)],
+            has_state: true,
+            tracks_xs: true,
+            program_buffer_eligible: true,
+            budget: TransactionBudget::ZERO,
+        },
+    });
+
+    let mut core = core_with_code(&[], IsaProfile::Rv64imafdc, vec![ext1, ext2]);
+
+    // Initial state: ext1 = Initial, ext2 = Off -> aggregate XS = Initial, SD = 0.
+    let mstat = core.state().csr.read(machine::MSTATUS).unwrap();
+    let sstat = core.state().csr.read(supervisor::SSTATUS).unwrap();
+    assert_eq!(mstat & mstatus::XS, mstatus::XS_INITIAL);
+    assert_eq!(sstat & mstatus::XS, mstatus::XS_INITIAL);
+    assert_eq!(mstat & mstatus::SD, 0);
+    assert_eq!(sstat & mstatus::SD, 0);
+
+    // Bank 2 becomes Dirty -> XS = Dirty, SD = 1 in both mstatus and sstatus.
+    core.state_mut().csr.write(0x810, 3).unwrap();
+    let mstat = core.state().csr.read(machine::MSTATUS).unwrap();
+    let sstat = core.state().csr.read(supervisor::SSTATUS).unwrap();
+    assert_eq!(mstat & mstatus::XS, mstatus::XS_DIRTY);
+    assert_eq!(sstat & mstatus::XS, mstatus::XS_DIRTY);
+    assert_ne!(mstat & mstatus::SD, 0);
+    assert_ne!(sstat & mstatus::SD, 0);
+
+    // Set FS = Dirty in mstatus, then transition Bank 2 to Clean -> XS = Clean, SD MUST remain 1!
+    let cur = core.state().csr.read(machine::MSTATUS).unwrap();
+    core.state_mut()
+        .csr
+        .write(machine::MSTATUS, cur | mstatus::FS_DIRTY)
+        .unwrap();
+    core.state_mut().csr.write(0x810, 2).unwrap();
+    let mstat = core.state().csr.read(machine::MSTATUS).unwrap();
+    let sstat = core.state().csr.read(supervisor::SSTATUS).unwrap();
+    assert_eq!(mstat & mstatus::XS, mstatus::XS_CLEAN);
+    assert_eq!(sstat & mstatus::XS, mstatus::XS_CLEAN);
+    assert_ne!(
+        mstat & mstatus::SD,
+        0,
+        "FS == Dirty must keep mstatus.SD == 1"
+    );
+    assert_ne!(
+        sstat & mstatus::SD,
+        0,
+        "FS == Dirty must keep sstatus.SD == 1"
+    );
+
+    // Guest misa WARL write and RiscvCore::reset preserve composed misa.X == 1.
+    let expected_misa = IsaProfile::Rv64imafdc.misa_value() | ruscv_sim::csr::MISA_X_BIT;
+    assert_eq!(core.state().csr.read(machine::MISA).unwrap(), expected_misa);
+    core.state_mut().csr.write(machine::MISA, 0).unwrap();
+    assert_eq!(core.state().csr.read(machine::MISA).unwrap(), expected_misa);
+    core.reset(0, 0);
+    assert_eq!(core.state().csr.read(machine::MISA).unwrap(), expected_misa);
+}
+
+// ============================================================================
+// E3: Reset/rollback, page-straddling fetch fault, Sv39 PTE A/D preservation,
+//     multi-chunk rollback failure, first-write UnknownCompletion, Debug Mode
+// ============================================================================
+
+#[test]
+fn e3_x0_immutability_atomic_rollback_on_trap_and_reset_across_core_machine_ndmreset() {
+    let (ext, _, _) = RefExtension::new(TransactionBudget::ZERO);
+    let mac_rd0 = enc_custom0(0, 0, 1, 2); // MAC_ACC x0, x1, x2 (x0 stays 0, acc becomes 15)
+    let mutate_trap = enc_custom0(4, 3, 0, 0); // mutates acc to 0xDEAD_BEEF then traps IllegalInstruction
+    let mut core = core_with_code(
+        &[mac_rd0, mutate_trap],
+        IsaProfile::Rv64imafdc,
+        vec![ext.clone()],
+    );
+    core.state_mut().regs[1] = 10;
+    core.state_mut().regs[2] = 5;
+
+    // 1. MAC_ACC with rd=x0: x0 remains 0, acc == 15.
+    let t0 = core.step_transition(true);
+    assert!(matches!(t0.outcome, StepOutcome::InstructionRetired(_)));
+    assert_eq!(core.state().regs[0], 0);
+    assert_eq!(core.state().csr.read(CSR_ACC).unwrap(), 15);
+    let Observation::Commit(rec) = t0.observation.unwrap() else {
+        panic!("expected commit");
+    };
+    assert!(
+        rec.effects.gpr.is_empty(),
+        "x0 write must not appear in CommitRecord"
+    );
+
+    // 2. MUTATE_THEN_TRAP: traps IllegalInstruction, acc MUST remain 15 (atomic rollback!).
+    let t1 = core.step_transition(true);
+    let StepOutcome::TrapEntered(trap) = t1.outcome else {
+        panic!("expected trap");
+    };
+    assert_eq!(
+        trap.cause,
+        Trap::Exception(ExceptionCause::IllegalInstruction)
+    );
+    assert_eq!(trap.mtval, u64::from(mutate_trap));
+    assert_eq!(trap.instruction, Some(mutate_trap));
+    assert_eq!(trap.instruction_length, Some(4));
+    assert_eq!(
+        core.state().csr.read(CSR_ACC).unwrap(),
+        15,
+        "staged trap rollback must leave zero partial extension state mutation"
+    );
+
+    // 3. RiscvCore::reset atomically resets extension state.
+    core.reset(0, 0);
+    assert_eq!(core.state().csr.read(CSR_ACC).unwrap(), 0);
+
+    // 4. Machine::fresh_reset and ndmreset atomically reset extension state.
+    let mut cfg = MachineConfig::new(PlatformKind::Native);
+    cfg.isa = IsaProfile::Rv64imafdc;
+    cfg.extensions = vec![ext];
+    let mut bytes = vec![0u8; 0x1000];
+    let wr_acc = enc_csr(0b101, 0, CSR_ACC, 9); // CSRRWI x0, CSR_ACC, 9
+    bytes[0..4].copy_from_slice(&wr_acc.to_le_bytes());
+    let image = Arc::new(LoadImage::from_raw_binary(0x8000_0000, 0x8000_0000, &bytes).unwrap());
+    let machine = Machine::new(cfg);
+    machine.install(image).unwrap();
+    machine.resume().unwrap();
+    let _ = machine.step(false).unwrap();
+    assert_eq!(
+        machine.inspect().unwrap().hart.csr.read(CSR_ACC).unwrap(),
+        9
+    );
+
+    // Machine::fresh_reset resets CSR_ACC to 0.
+    machine.request_quiesce().unwrap();
+    machine.try_drain().unwrap();
+    machine.fresh_reset().unwrap();
+    assert_eq!(
+        machine.inspect().unwrap().hart.csr.read(CSR_ACC).unwrap(),
+        0
+    );
+
+    // 5. DM ndmreset rising edge atomically resets extension state via RiscVSimulator.
+    let (ext_dm, _, _) = RefExtension::new(TransactionBudget::ZERO);
+    let mut sim = ruscv_sim::RiscVSimulator::new_with_extensions(
+        0x4000,
+        IsaProfile::Rv64imafdc,
+        vec![ext_dm],
+    )
+    .unwrap();
+    let elf_bytes = common::public_elf::elf_with_code(
+        &[wr_acc, enc_addi(0, 0, 0)],
+        0,
+        false,
+        false,
+        0x8000_0000,
+    );
+    sim.load_elf(&elf_bytes).unwrap();
+    sim.step().unwrap();
+    assert_eq!(sim.state().csr.read(CSR_ACC).unwrap(), 9);
+    // dmactive=1 | ndmreset=1 (bit 1) -> triggers fresh_reset on rising edge
+    sim.dmi_write(0x10, 0x3).unwrap();
+    // release ndmreset (dmactive=1)
+    sim.dmi_write(0x10, 0x1).unwrap();
+    assert_eq!(
+        sim.state().csr.read(CSR_ACC).unwrap(),
+        0,
+        "ndmreset must atomically reset per-Hart extension state"
+    );
+}
+
+#[test]
+fn e3_page_straddling_32bit_custom_second_parcel_fetch_fault() {
+    let (ext, _, _) = RefExtension::new(TransactionBudget::ZERO);
+    // RAM size = 0x1000 (1 page). Place low 16 bits of a 32-bit custom-0 instruction at 0x0FFE;
+    // second parcel at 0x1000 is out of bounds -> InstructionAccessFault with xepc=0x0FFE, xtval=0x1000,
+    // instruction=None, instruction_length=None.
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x1000)));
+    let custom_word = enc_custom0(0, 1, 2, 3);
+    ram.lock()
+        .unwrap()
+        .write_half(0x0FFE, (custom_word & 0xFFFF) as u16)
+        .unwrap();
+    let mut core = RiscvCore::new(ram.clone(), ram);
+    core.set_isa_profile(IsaProfile::Rv64imafdc);
+    core.set_extensions(vec![ext], CompositionRoute::Bounded)
+        .unwrap();
+    core.reset(0x0FFE, 0);
+
+    let tr = core.step_transition(true);
+    let StepOutcome::TrapEntered(trap) = tr.outcome else {
+        panic!("expected second-parcel fetch fault, got {:?}", tr.outcome);
+    };
+    assert_eq!(
+        trap.cause,
+        Trap::Exception(ExceptionCause::InstructionAccessFault)
+    );
+    assert_eq!(trap.faulting_pc, 0x0FFE);
+    assert_eq!(trap.mtval, 0x1000);
+    assert_eq!(trap.instruction, None);
+    assert_eq!(trap.instruction_length, None);
+    let Observation::Trap(TrapRecord {
+        saved_pc,
+        instruction_length,
+        ..
+    }) = tr.observation.unwrap()
+    else {
+        panic!("expected TrapRecord");
+    };
+    assert_eq!(saved_pc, 0x0FFE);
+    assert_eq!(instruction_length, None);
+}
+
+#[test]
+fn e3_debug_mode_program_buffer_completion_and_rejection() {
+    let (ext, _, _) = RefExtension::new(TransactionBudget::ZERO);
+    let mac = enc_custom0(0, 3, 1, 2); // RegisterCsrData -> eligible
+    let pc_dep = enc_custom0(5, 4, 0, 0); // PcDependent -> excluded!
+    let wr_mcycle = enc_csr(0b101, 0, machine::MCYCLE, 11);
+
+    let mut core = core_with_code(&[enc_addi(0, 0, 0)], IsaProfile::Rv64imafdc, vec![ext]);
+    core.state_mut().regs[1] = 20;
+    core.state_mut().regs[2] = 22;
+    core.state_mut().csr.write(machine::MCAUSE, 0x77).unwrap();
+    core.state_mut().csr.write(machine::MEPC, 0x88).unwrap();
+    core.state_mut().csr.write(machine::MTVAL, 0x99).unwrap();
+
+    // Halt in Debug Mode.
+    core.set_haltreq(true);
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::DebugHalted { .. }
+    ));
+
+    let mcycle_before = core.state().csr.read(machine::MCYCLE).unwrap();
+    let minstret_before = core.state().csr.read(machine::MINSTRET).unwrap();
+
+    // 1. Eligible custom instruction completes in program buffer without auto-incrementing counters.
+    assert_eq!(core.debug_execute(mac), DebugExecOutcome::Completed);
+    assert_eq!(core.state().regs[3], 42);
+    assert_eq!(core.state().csr.read(CSR_ACC).unwrap(), 42);
+    assert_eq!(
+        core.state().csr.read(machine::MCYCLE).unwrap(),
+        mcycle_before
+    );
+    assert_eq!(
+        core.state().csr.read(machine::MINSTRET).unwrap(),
+        minstret_before
+    );
+
+    // 2. Explicit counter write in program buffer is preserved.
+    assert_eq!(core.debug_execute(wr_mcycle), DebugExecOutcome::Completed);
+    assert_eq!(core.state().csr.read(machine::MCYCLE).unwrap(), 11);
+
+    // 3. PcDependent custom instruction is rejected (Exception -> cmderr=3) and preserves guest trap CSRs & earlier effects.
+    assert_eq!(core.debug_execute(pc_dep), DebugExecOutcome::Exception);
+    assert_eq!(core.state().regs[3], 42);
+    assert_eq!(core.state().csr.read(machine::MCAUSE).unwrap(), 0x77);
+    assert_eq!(core.state().csr.read(machine::MEPC).unwrap(), 0x88);
+    assert_eq!(core.state().csr.read(machine::MTVAL).unwrap(), 0x99);
+}
+
+#[test]
+fn e3_multi_chunk_rollback_failure_and_first_write_unknown_completion() {
+    /// Scripted physical port that can reject a specific write index or return UnknownCompletion.
+    struct ScriptedPort {
+        ram: SimpleMemory,
+        write_count: usize,
+        fail_on_writes: Vec<(usize, &'static str)>,
+    }
+    impl PhysicalAccess for ScriptedPort {
+        fn access(
+            &mut self,
+            request: PhysicalRequest<'_>,
+        ) -> Result<PhysicalResponse, PhysicalAccessError> {
+            let desc = request.descriptor();
+            if let Some(bytes) = request.write_payload() {
+                self.write_count += 1;
+                let idx = self.write_count;
+                if let Some(&(_, mode)) = self.fail_on_writes.iter().find(|&&(w, _)| w == idx) {
+                    return match mode {
+                        "reject" => Err(PhysicalAccessError::TargetRejected(
+                            PhysicalTargetRejection::new(
+                                desc,
+                                PhysicalTargetRejectionReason::Unmapped,
+                                "scripted write rejection",
+                            ),
+                        )),
+                        "unknown" => Err(PhysicalAccessError::UnknownCompletion(
+                            PhysicalUnknownCompletion {
+                                request: desc,
+                                context: "scripted unknown write completion".into(),
+                            },
+                        )),
+                        _ => unreachable!(),
+                    };
+                }
+                for (i, &b) in bytes.iter().enumerate() {
+                    self.ram.write_byte(desc.paddr + i as u64, b).unwrap();
+                }
+                Ok(PhysicalResponse::write_ack_for(&request))
+            } else {
+                let mut buf = [0u8; 8];
+                let n = desc.width.bytes();
+                for (i, b) in buf[..n].iter_mut().enumerate() {
+                    *b = self.ram.read_byte(desc.paddr + i as u64).map_err(|_| {
+                        PhysicalAccessError::TargetRejected(PhysicalTargetRejection::new(
+                            desc,
+                            PhysicalTargetRejectionReason::Unmapped,
+                            "unmapped read",
+                        ))
+                    })?;
+                }
+                Ok(PhysicalResponse::read_for(&request, &buf[..n]))
+            }
+        }
+    }
+    impl AtomicAccess for ScriptedPort {
+        fn access_atomic(
+            &mut self,
+            _req: AtomicRequest<'_>,
+        ) -> Result<AtomicResponse, AtomicAccessError> {
+            unreachable!()
+        }
+    }
+
+    let (ext, _, _) = RefExtension::new(TransactionBudget {
+        max_data_translations: 2,
+        max_data_transactions: 6,
+    });
+
+    // Case A: Multi-chunk store succeeds rollback when 2nd write is rejected -> StoreAccessFault,
+    // original bytes restored, extension state untouched, zero explicit write observations.
+    let store_two = enc_custom0(2, 0, 1, 2);
+    let mut mem = SimpleMemory::new(0x4000);
+    mem.write_word(0, store_two).unwrap();
+    mem.write_dword(0x1000, 0xAAAA_AAAA_AAAA_AAAA).unwrap();
+    mem.write_dword(0x1008, 0xBBBB_BBBB_BBBB_BBBB).unwrap();
+    let port = Arc::new(Mutex::new(ScriptedPort {
+        ram: mem,
+        write_count: 0,
+        fail_on_writes: vec![(2, "reject")],
+    }));
+    let dummy = Arc::new(Mutex::new(SimpleMemory::new(0x10)));
+    let mut core = RiscvCore::new_with_physical_ports(
+        dummy.clone(),
+        dummy.clone(),
+        port.clone(),
+        port.clone(),
+    );
+    core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_extensions(vec![ext.clone()], CompositionRoute::Bounded)
+        .unwrap();
+    core.reset(0, 0);
+    core.state_mut().regs[1] = 0x1000;
+    core.state_mut().regs[2] = 0x1111_2222_3333_4444;
+    let tr = core.step_transition(true);
+    assert!(matches!(
+        tr.outcome,
+        StepOutcome::TrapEntered(t) if t.cause == Trap::Exception(ExceptionCause::StoreAccessFault)
+    ));
+    assert_eq!(
+        port.lock().unwrap().ram.read_dword(0x1000).unwrap(),
+        0xAAAA_AAAA_AAAA_AAAA
+    );
+    assert_eq!(core.state().csr.read(CSR_ACC).unwrap(), 0);
+    let Observation::Trap(trap_rec) = tr.observation.unwrap() else {
+        panic!("expected TrapRecord");
+    };
+    assert!(
+        trap_rec.effects.memory.iter().all(|m| m.write.is_none()),
+        "rolled-back multi-chunk store must emit zero explicit write observations"
+    );
+
+    // Case B: Failed rollback (2nd write rejected AND 3rd write [rollback] rejected) -> SimulatorFailure!
+    let mut mem_b = SimpleMemory::new(0x4000);
+    mem_b.write_word(0, store_two).unwrap();
+    let port_b = Arc::new(Mutex::new(ScriptedPort {
+        ram: mem_b,
+        write_count: 0,
+        fail_on_writes: vec![(2, "reject"), (3, "reject")],
+    }));
+    let mut core_b =
+        RiscvCore::new_with_physical_ports(dummy.clone(), dummy.clone(), port_b.clone(), port_b);
+    core_b.set_isa_profile(IsaProfile::Rva23Scalar);
+    core_b
+        .set_extensions(vec![ext.clone()], CompositionRoute::Bounded)
+        .unwrap();
+    core_b.reset(0, 0);
+    core_b.state_mut().regs[1] = 0x1000;
+    core_b.state_mut().regs[2] = 0x5555;
+    let tr_b = core_b.step_transition(true);
+    assert!(
+        matches!(tr_b.outcome, StepOutcome::SimulatorFailure(_)),
+        "failed multi-chunk rollback must return SimulatorFailure before guest trap"
+    );
+    assert!(tr_b.observation.is_none());
+
+    // Case C: First-write UnknownCompletion -> SimulatorFailure, zero guest trap/retirement,
+    // and blocks the next deterministic turn while unresolved!
+    let store_one = enc_custom0(6, 0, 1, 2);
+    let mut mem_c = SimpleMemory::new(0x4000);
+    mem_c.write_word(0, store_one).unwrap();
+    let port_c = Arc::new(Mutex::new(ScriptedPort {
+        ram: mem_c,
+        write_count: 0,
+        fail_on_writes: vec![(1, "unknown")],
+    }));
+    let mut core_c =
+        RiscvCore::new_with_physical_ports(dummy.clone(), dummy, port_c.clone(), port_c);
+    core_c.set_isa_profile(IsaProfile::Rva23Scalar);
+    core_c
+        .set_extensions(vec![ext], CompositionRoute::Bounded)
+        .unwrap();
+    core_c.reset(0, 0);
+    core_c.state_mut().regs[1] = 0x1000;
+    core_c.state_mut().regs[2] = 0x9999;
+    let tr_c1 = core_c.step_transition(true);
+    assert!(matches!(tr_c1.outcome, StepOutcome::SimulatorFailure(_)));
+    assert!(tr_c1.observation.is_none());
+    assert!(core_c.unresolved_physical_access().is_some());
+    // Next turn is blocked while unresolved.
+    let tr_c2 = core_c.step_transition(true);
+    assert!(matches!(tr_c2.outcome, StepOutcome::SimulatorFailure(_)));
+    assert!(!tr_c2.control.instruction_attempted);
+}
+
+#[test]
+fn e3_tlm_composition_rejects_over_budget_extension_even_with_native_opt_in() {
+    let (over_budget, _, _) = RefExtension::new(TransactionBudget {
+        max_data_translations: 3,
+        max_data_transactions: 3,
+    });
+    let target = Arc::new(ZeroDelayRam::new());
+    let mut cfg = MachineConfig::new(PlatformKind::Native);
+    cfg.isa = IsaProfile::Rv64ima; // limit = 18, fetch = 6, data = 18 -> total 24 > 18
+    cfg.transport = Transport::Tlm(target);
+    cfg.extensions = vec![over_budget];
+    cfg.allow_unbounded_native_extensions = true; // MUST be ignored on TLM!
+
+    let image =
+        Arc::new(LoadImage::from_raw_binary(0x8000_0000, 0x8000_0000, &vec![0u8; 0x1000]).unwrap());
+    let machine = Machine::new(cfg);
+    assert!(matches!(
+        machine.install(image),
+        Err(MachineError::Extension(
+            ruscv_sim::ext::ExtensionConfigError::TransactionBudgetExceeded { .. }
+        ))
+    ));
+}
+
+#[test]
+fn e3_sv39_late_data_fault_preserves_pte_ad_update_while_rolling_back_ext_state() {
+    use ruscv_sim::physical::{NativeRamBackend, ValidatedPhysicalAccess};
+
+    // Set up Sv39 1 GiB leaf PTEs in root page table at PA 0x2000:
+    // - VPN2 = 0 (VA 0x0000_0000..0x3FFF_FFFF): code+data page, V|R|W|X|U (A=1, D=1) -> PA 0x0
+    // - VPN2 = 1 (VA 0x4000_0000): valid leaf with A=0, D=0 (V|R|W|U = 0x17) -> PA 0x0
+    // - VPN2 = 2 (VA 0x8000_0000): invalid (0) -> StorePageFault!
+    // Execute STORE_TWO at VA 0x7FFF_FFF8? Even simpler: 2-level or 4 KiB pages at VA 0x10000 (page 0, A=0,D=0)
+    // and VA 0x11000 (page 1, invalid), with STORE_TWO targeting base = 0x10FF8 (chunk 0 at 0x10FF8 -> page 0,
+    // chunk 1 at 0x11000 -> page 1)!
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x20000)));
+    let store_two = enc_custom0(2, 0, 1, 2);
+    {
+        let mut m = ram.lock().unwrap();
+        // Code at PA 0x0000
+        m.write_word(0x0000, store_two).unwrap();
+        // Root L2 table at PA 0x2000: entry 0 -> L1 table at PA 0x3000 (V=1)
+        let l2_pte = ((0x3000u64 >> 12) << 10) | 0x1;
+        m.write_dword(0x2000, l2_pte).unwrap();
+        // L1 table at PA 0x3000: entry 0 -> L0 table at PA 0x4000 (V=1)
+        let l1_pte = ((0x4000u64 >> 12) << 10) | 0x1;
+        m.write_dword(0x3000, l1_pte).unwrap();
+        // L0 table at PA 0x4000:
+        //   VPN0 = 0 (VA 0x0000): V|R|W|X|A|D (0xCF, U=0 for S-mode execute) -> PA 0x0000 (code page)
+        m.write_dword(0x4000, 0xCF).unwrap();
+        //   VPN0 = 0x10 (VA 0x10000): V|R|W|U (0x17, A=0, D=0!) -> PA 0x10000
+        let data_pte = ((0x10000u64 >> 12) << 10) | 0x17;
+        m.write_dword(0x4000 + 0x10 * 8, data_pte).unwrap();
+        //   VPN0 = 0x11 (VA 0x11000): 0 (unmapped -> StorePageFault!)
+        m.write_dword(0x4000 + 0x11 * 8, 0).unwrap();
+    }
+
+    let backend_i = ValidatedPhysicalAccess::new(NativeRamBackend::new(ram.clone(), 0, 0x20000));
+    let backend_d = ValidatedPhysicalAccess::new(NativeRamBackend::new(ram.clone(), 0, 0x20000));
+    let port_i = Arc::new(Mutex::new(backend_i));
+    let port_d = Arc::new(Mutex::new(backend_d));
+
+    let (ext, _, _) = RefExtension::new(TransactionBudget {
+        max_data_translations: 2,
+        max_data_transactions: 6,
+    });
+
+    let mut core = RiscvCore::new_with_physical_ports(ram.clone(), ram.clone(), port_i, port_d);
+    core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_extensions(vec![ext], CompositionRoute::Bounded)
+        .unwrap();
+    core.reset(0, 0);
+    // Enable Sv39 pointing to root L2 table at PA 0x2000 (PPN = 2), run in S-mode with SUM=1.
+    let satp = (8u64 << 60) | (0x2000u64 >> 12);
+    core.state_mut().csr.write(supervisor::SATP, satp).unwrap();
+    let mstat = core.state().csr.read(machine::MSTATUS).unwrap();
+    core.state_mut()
+        .csr
+        .write(machine::MSTATUS, mstat | mstatus::SUM)
+        .unwrap();
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().regs[1] = 0x10FF8; // chunk 0 on VA 0x10000 (A=0,D=0), chunk 1 on VA 0x11000 (unmapped)
+    core.state_mut().regs[2] = 0x1234_5678;
+
+    let tr = core.step_transition(true);
+    let StepOutcome::TrapEntered(trap) = tr.outcome else {
+        panic!("expected StorePageFault on chunk 1, got {:?}", tr.outcome);
+    };
+    assert_eq!(trap.cause, Trap::Exception(ExceptionCause::StorePageFault));
+    assert_eq!(trap.mtval, 0x11000);
+
+    // 1. Explicit extension state MUST be rolled back (CSR_ACC still 0).
+    assert_eq!(
+        core.state().csr.read_as_machine(CSR_ACC).unwrap(),
+        0,
+        "explicit extension state must be untouched on late data fault"
+    );
+
+    // 2. Implicit Sv39 PTE A/D update for page 0 MUST persist in physical memory!
+    let updated_pte = ram.lock().unwrap().read_dword(0x4000 + 0x10 * 8).unwrap();
+    assert_ne!(updated_pte & (1 << 6), 0, "PTE A bit must be committed");
+    assert_ne!(updated_pte & (1 << 7), 0, "PTE D bit must be committed");
+
+    // 3. Observation TrapRecord MUST include the implicit PTE A/D write!
+    let Observation::Trap(trap_rec) = tr.observation.unwrap() else {
+        panic!("expected TrapRecord");
+    };
+    assert!(
+        trap_rec.effects.memory.iter().any(|m| m.implicit),
+        "TrapRecord must record the committed implicit Sv39 PTE A/D update"
+    );
+}

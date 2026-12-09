@@ -85,19 +85,31 @@ impl RiscVSimulator {
     /// The profile is Machine composition configuration fixed for the
     /// Machine's lifetime; it is not inferred from any loaded ELF.
     pub fn new_with_isa(mem_size: usize, isa: IsaProfile) -> Self {
+        Self::new_with_extensions(mem_size, isa, Vec::new())
+            .expect("flat compatibility constructor")
+    }
+
+    /// Creates a flat simulator with an explicit [`IsaProfile`] and validated pluggable
+    /// ISA/CSR extensions (ADR-0005 §2.1).
+    pub fn new_with_extensions(
+        mem_size: usize,
+        isa: IsaProfile,
+        extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
+    ) -> Result<Self, ExecutorError> {
         let mut config = MachineConfig::new(PlatformKind::Flat);
         config.isa = isa;
+        config.extensions = extensions;
         let machine = OwnedMachine::new(config, Arc::new(LoadImage::blank(mem_size)))
-            .expect("flat compatibility constructor");
+            .map_err(|err| ExecutorError::ExecutionError(err.to_string()))?;
         let memory = machine.memory().clone();
-        Self {
+        Ok(Self {
             machine,
             memory,
             manual_tohost: None,
             image: ImagePlacement::default(),
             max_cycles: DEFAULT_MAX_CYCLES,
             verbose: false,
-        }
+        })
     }
 
     /// Flat storage offset polled by [`RiscVSimulator::run`] for the exit signal.

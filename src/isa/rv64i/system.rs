@@ -147,19 +147,24 @@ fn exec_fp_csr(
         _ => state.regs[rs1],
     };
 
-    // Read (and legalize) before any write, so an FS-Off access traps with
-    // no `fcsr` or `mstatus.FS` effect.
-    let old_value = state
-        .read_fp_csr(csr_addr)
-        .map_err(ExecuteError::CsrError)?;
+    let skip_read = matches!(funct3, 0b001 | 0b101) && rd == 0;
+    let old_value = if skip_read {
+        None
+    } else {
+        Some(
+            state
+                .read_fp_csr(csr_addr)
+                .map_err(ExecuteError::CsrError)?,
+        )
+    };
 
     let (perform_write, candidate) = match funct3 {
-        0b001 => (true, source),                     // CSRRW
-        0b010 => (rs1 != 0, old_value | source),     // CSRRS
-        0b011 => (rs1 != 0, old_value & !source),    // CSRRC
-        0b101 => (true, source),                     // CSRRWI
-        0b110 => (source != 0, old_value | source),  // CSRRSI
-        0b111 => (source != 0, old_value & !source), // CSRRCI
+        0b001 => (true, source),                              // CSRRW
+        0b010 => (rs1 != 0, old_value.unwrap() | source),     // CSRRS
+        0b011 => (rs1 != 0, old_value.unwrap() & !source),    // CSRRC
+        0b101 => (true, source),                              // CSRRWI
+        0b110 => (source != 0, old_value.unwrap() | source),  // CSRRSI
+        0b111 => (source != 0, old_value.unwrap() & !source), // CSRRCI
         _ => return Err(ExecuteError::InvalidOperation),
     };
 
@@ -173,11 +178,13 @@ fn exec_fp_csr(
             .read_fp_csr(csr_addr)
             .map_err(ExecuteError::CsrError)?
     } else {
-        old_value
+        old_value.unwrap()
     };
 
-    if rd != 0 {
-        state.regs[rd] = old_value;
+    if let Some(old) = old_value {
+        if rd != 0 {
+            state.regs[rd] = old;
+        }
     }
     Ok(Some(CsrAccess {
         addr: csr_addr,
@@ -200,17 +207,21 @@ fn exec_csrrw(
     let rs1_value = state.regs[rs1];
 
     // CSRRW always performs an explicit write, including rs1=x0 and a
-    // zero-valued source.  The access fact is consumed by a later retirement
-    // layer; this helper does not increment minstret.
-    let access = state
-        .csr
-        .write_with_access(csr_addr, rs1_value)
-        .map_err(ExecuteError::CsrError)?;
-
-    // Write old value to rd (unless rd=x0).
-    if rd != 0 {
-        state.regs[rd] = access.old_value;
-    }
+    // zero-valued source. When rd == x0, Zicsr performs zero architectural
+    // reads (ADR-0005 §2.3.3).
+    let access = if rd == 0 {
+        state
+            .csr
+            .write_without_read(csr_addr, rs1_value)
+            .map_err(ExecuteError::CsrError)?
+    } else {
+        let access = state
+            .csr
+            .write_with_access(csr_addr, rs1_value)
+            .map_err(ExecuteError::CsrError)?;
+        state.regs[rd] = access.old_value.unwrap_or(0);
+        access
+    };
     Ok(access)
 }
 
@@ -235,7 +246,7 @@ fn exec_csrrs(
 
     // Write old value to rd (unless rd=x0).
     if rd != 0 {
-        state.regs[rd] = access.old_value;
+        state.regs[rd] = access.old_value.unwrap_or(0);
     }
     Ok(access)
 }
@@ -260,7 +271,7 @@ fn exec_csrrc(
 
     // Write old value to rd (unless rd=x0).
     if rd != 0 {
-        state.regs[rd] = access.old_value;
+        state.regs[rd] = access.old_value.unwrap_or(0);
     }
     Ok(access)
 }
@@ -275,16 +286,21 @@ fn exec_csrrwi(
     let zimm = instr.rs1.ok_or(ExecuteError::InvalidOperation)? as u64;
     let rd = instr.rd.ok_or(ExecuteError::InvalidOperation)? as usize;
 
-    // CSRRWI always performs an explicit write, including zimm=0.
-    let access = state
-        .csr
-        .write_with_access(csr_addr, zimm)
-        .map_err(ExecuteError::CsrError)?;
-
-    // Write old value to rd (unless rd=x0).
-    if rd != 0 {
-        state.regs[rd] = access.old_value;
-    }
+    // CSRRWI always performs an explicit write, including zimm=0. When rd == x0,
+    // Zicsr performs zero architectural reads (ADR-0005 §2.3.3).
+    let access = if rd == 0 {
+        state
+            .csr
+            .write_without_read(csr_addr, zimm)
+            .map_err(ExecuteError::CsrError)?
+    } else {
+        let access = state
+            .csr
+            .write_with_access(csr_addr, zimm)
+            .map_err(ExecuteError::CsrError)?;
+        state.regs[rd] = access.old_value.unwrap_or(0);
+        access
+    };
     Ok(access)
 }
 
@@ -306,7 +322,7 @@ fn exec_csrrsi(
 
     // Write old value to rd (unless rd=x0).
     if rd != 0 {
-        state.regs[rd] = access.old_value;
+        state.regs[rd] = access.old_value.unwrap_or(0);
     }
     Ok(access)
 }
@@ -329,7 +345,7 @@ fn exec_csrrci(
 
     // Write old value to rd (unless rd=x0).
     if rd != 0 {
-        state.regs[rd] = access.old_value;
+        state.regs[rd] = access.old_value.unwrap_or(0);
     }
     Ok(access)
 }
