@@ -361,18 +361,18 @@ assert sent, "never observed interactive prompt"
 PY
 T1="$(now_ns)"
 
-grep -q "Boot HART ISA Extensions    : sstc,zicntr,zicboz,zicbom,f,d" "$WORKDIR/rva23.log"
 for ext in zicbom zicboz zicond zba zbb zbs zcb zfa zfhmin zawrs zihintpause zihintntl zimop zcmop sstc; do
     if ! grep -E '^isa[[:space:]]*:' "$WORKDIR/rva23.log" | grep -q "$ext"; then
         echo "error: expected RVA23 extension '$ext' missing from Linux /proc/cpuinfo" >&2
         exit 1
     fi
 done
-# Verify standalone command output lines (stripping serial CRLF) so `GOT-CMD:[...]`
-# alone cannot satisfy the check if command execution is skipped.
+# Verify exact OpenSBI extension line and standalone command output lines
+# (stripping serial CRLF) so extra extensions or `GOT-CMD:[...]` alone cannot pass.
 python3 - "$WORKDIR/rva23.log" <<'PY'
 import pathlib, re, sys
 lines = [line.rstrip("\r") for line in pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()]
+assert "Boot HART ISA Extensions    : sstc,zicntr,zicboz,zicbom,f,d" in lines, "OpenSBI Boot HART ISA Extensions line mismatch"
 assert "GOT-CMD:[echo HELLO-INTERACTIVE-RVA23 && uname -r]" in lines, "missing echoed GOT-CMD line"
 assert "HELLO-INTERACTIVE-RVA23" in lines, "missing standalone HELLO-INTERACTIVE-RVA23 output line"
 assert any(re.fullmatch(r"6\.12\.[0-9]+-0-lts", l) for l in lines), "missing standalone uname -r release line"

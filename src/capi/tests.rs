@@ -5913,4 +5913,53 @@ fn lowering_mtime_inside_a_grant_preserves_monotonic_scheduling_time() {
     assert!(sf2.consumed_fs > 0);
     assert_eq!(sf2.facts.failed, 1);
     assert_eq!(same_fail.result().state, RunState::Failed.code());
+
+    // Case 7: suspending target with one-turn grants where the guest rewinds
+    // CLINT `mtime` near `u64::MAX` (`u64::MAX - 1` -> `u64::MAX - 2`) and the
+    // next delayed turn wraps `clint.mtime` modulo 2^64. Because monotonic
+    // `virtual_time` is far below `u64::MAX`, the turn must not falsely fail
+    // with `mtime` overflow or drop `consumed_fs` below `host_elapsed_fs`.
+    let mut near_max_wrap = vec![
+        // x5 (t0) = 0x0200_C000 (CLINT mtime at -8(t0))
+        elf::lui(5, 0x0200c),
+        // x6 (t1) = -2 = u64::MAX - 1; write mtime = u64::MAX - 1
+        elf::addi(6, 0, -2),
+        elf::sd(6, 5, -8),
+        // x6 (t1) = -3 = u64::MAX - 2; rewind mtime to u64::MAX - 2
+        elf::addi(6, 0, -3),
+        elf::sd(6, 5, -8),
+        // Next turn fetches & runs a RAM load so the suspending target incurs
+        // 2 × 1.5 ns = 3 ns host_elapsed_fs and a 5-tick advance that wraps mtime.
+        elf::lui(7, 0x80),
+        elf::slli(7, 7, 12),
+        elf::ld(8, 7, 0),
+    ];
+    near_max_wrap.extend(exit_guest(0));
+    let wrap_h = Harness::suspending(
+        IsaProfile::Rv64imafdc as i32,
+        &near_max_wrap,
+        ELAPSED_HALF_TICK,
+        ELAPSED_HALF_TICK,
+        ELAPSED_HALF_TICK,
+    );
+    let mut wrap_cursor = 0u64;
+    for _ in 0..32 {
+        let g = wrap_h
+            .grant(wrap_cursor, wrap_cursor + 1_000 * TICK_FS, 1)
+            .expect("one-turn grant across u64::MAX mtime wrap succeeds");
+        assert_eq!(g.committed_start_fs, wrap_cursor);
+        assert_eq!(g.committed_end_fs, g.committed_start_fs + g.consumed_fs);
+        assert!(
+            g.consumed_fs >= g.host_elapsed_fs,
+            "grant consumed_fs ({}) fell below host_elapsed_fs ({}): {g:?}",
+            g.consumed_fs,
+            g.host_elapsed_fs
+        );
+        wrap_cursor += g.consumed_fs;
+        if wrap_h.result().state != RunState::Running.code() {
+            break;
+        }
+    }
+    assert_eq!(wrap_h.result().state, RunState::Exited.code());
+    assert_eq!(wrap_h.result().exit_code, 0);
 }

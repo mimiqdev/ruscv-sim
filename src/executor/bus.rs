@@ -440,7 +440,7 @@ impl SystemBus {
                 .virtual_time()
                 .checked_add(self.local_offset)
                 .and_then(|local| local.checked_add(advance));
-            if fits.is_none() || vfits.is_none() {
+            if (self.virtual_time_bias == 0 && fits.is_none()) || vfits.is_none() {
                 return Err(format!(
                     "Platform local time overflow advancing by {advance} ticks"
                 ));

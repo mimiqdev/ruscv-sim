@@ -738,17 +738,12 @@ impl Platform {
     pub(super) fn advance_mtime_by(&mut self, ticks: u64) -> Result<u64, MachineError> {
         if let Some(bus) = &self.bus {
             let mut bus = bus.lock().map_err(|_| MachineError::Poisoned)?;
-            let next = bus.mtime().checked_add(ticks).ok_or_else(|| {
+            bus.virtual_time().checked_add(ticks).ok_or_else(|| {
                 MachineError::Placement(format!(
                     "Platform mtime overflow advancing by {ticks} ticks"
                 ))
             })?;
-            if bus.virtual_time() != bus.mtime() && bus.virtual_time().checked_add(ticks).is_none()
-            {
-                return Err(MachineError::Placement(format!(
-                    "Platform virtual time overflow advancing by {ticks} ticks"
-                )));
-            }
+            let next = bus.mtime().wrapping_add(ticks);
             bus.set_mtime(next);
             return Ok(bus.mtime());
         }
