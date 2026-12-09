@@ -557,6 +557,11 @@ impl ExtensionHost for HartExtensionHost<'_> {
         self.core.debug_word.is_some()
     }
 
+    fn fp_state_enabled(&self) -> bool {
+        self.staged.csr.has_fp()
+            && (self.staged.csr.mstatus() & crate::csr::mstatus::FS != crate::csr::mstatus::FS_OFF)
+    }
+
     fn read_gpr(&self, index: u8) -> u64 {
         let idx = (index & 0x1f) as usize;
         if idx == 0 {

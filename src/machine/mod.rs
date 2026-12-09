@@ -63,9 +63,12 @@ pub enum IsaProfile {
 
 impl IsaProfile {
     /// Built-in extension modules enabled by default for this profile's composition recipe
-    /// (ADR-0005 §2.1.1). Empty in Phase 1; Phase 2+ migrates incremental standard modules here.
+    /// (ADR-0005 §2.1.1). `Rva23Scalar` includes the migrated ratified `Zicond` 1.0 module.
     pub fn builtin_extensions(self) -> Vec<Arc<dyn crate::ext::IsaExtension>> {
-        Vec::new()
+        match self {
+            Self::Rva23Scalar => vec![crate::ext::zicond_extension()],
+            _ => Vec::new(),
+        }
     }
 
     /// Read-only `misa` for this profile (contract D3).

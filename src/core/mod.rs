@@ -641,7 +641,7 @@ impl RiscvCore {
                     self.invalidate_fast_cache();
                     return Ok(());
                 }
-                (reg.extensions().to_vec(), reg.route())
+                (reg.caller_extensions().to_vec(), reg.route())
             }
             None => (Vec::new(), crate::ext::CompositionRoute::Bounded),
         };

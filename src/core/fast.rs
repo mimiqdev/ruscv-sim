@@ -116,8 +116,9 @@ enum FastOpKind {
     // Scalar floating-point compute / convert / compare / classify / GPR move
     // (dispatched out-of-line via `FpSubOp` stored in `FastOp.imm`)
     FpCompute,
-    // RVA23 scalar pure-register ALU / bit-manip / conditional / Zimop
-    // (`Rva23IntOp` tag in `FastOp.rm`, optional shamt in `FastOp.imm`)
+    // RVA23 scalar pure-register ALU / bit-manip / Zimop (`op.rm < 128`) and
+    // Phase 2 ratified extension lowered scalar register-register ops (`op.rm >= 128`,
+    // `FastExecutionGuard` tag in `op.rs3`).
     Rva23Int,
 }
 
@@ -155,6 +156,10 @@ pub(super) struct FastOp {
 const _: () = assert!(std::mem::size_of::<FastOp>() == 12);
 
 impl FastOp {
+    /// `FastOp.rm` tag offset distinguishing Phase 2 `FastScalarRrOp` entries
+    /// inside `FastOpKind::Rva23Int` (`0..128` = `Rva23IntOp`, `128..` = `FastScalarRrOp`).
+    const EXT_SCALAR_RR_TAG_BASE: u8 = 128;
+
     const NOP: Self = Self {
         imm: 0,
         kind: FastOpKind::Addi,
@@ -243,6 +248,11 @@ pub(crate) struct FastBlockCache {
     /// Set for one immediate retry when a cold batch started on an FP op (`executed == 0`)
     /// so the caller transitions straight into the FP-capable loop on that same call.
     fp_retry: bool,
+    /// True when at least one cached block contains a Phase 2 lowered op whose admission
+    /// depended on mutable Hart status (`FS`/`VS`). Always `false` for `RV64GC` and `Zicond`.
+    has_guarded_ext_ops: bool,
+    /// `(fs_enabled << 1) | (vs_enabled << 2)` snapshot active when guarded ops were cached.
+    built_guard_mask: u8,
 }
 
 impl FastBlockCache {
@@ -263,6 +273,8 @@ impl FastBlockCache {
             isa,
             fp_hint: false,
             fp_retry: false,
+            has_guarded_ext_ops: false,
+            built_guard_mask: 0,
         }
     }
 
@@ -296,6 +308,8 @@ impl FastBlockCache {
         self.cached_pages.fill(0);
         self.fp_hint = false;
         self.fp_retry = false;
+        self.has_guarded_ext_ops = false;
+        self.built_guard_mask = 0;
     }
 
     #[inline]
@@ -403,12 +417,57 @@ impl FastBlockCache {
     /// fast-path op was cached at `slot_idx`.
     #[cold]
     #[inline(never)]
+    fn try_lower_ext_fast(
+        &mut self,
+        extensions: Option<&crate::ext::ExtensionRegistry>,
+        raw_bits: u32,
+        instr_len: u8,
+        pc_offset: u8,
+        guard_mask: u8,
+    ) -> Option<FastOp> {
+        let reg = extensions.filter(|r| r.has_fast_lowering())?;
+        let lowered = reg.lower_fast(raw_bits, instr_len)?;
+        match lowered {
+            crate::ext::FastLoweredOp::ScalarRr {
+                op,
+                rd,
+                rs1,
+                rs2,
+                guard,
+            } => {
+                let g = guard as u8;
+                if g != 0 {
+                    if (guard_mask & (1u8 << g)) == 0 {
+                        return None;
+                    }
+                    self.has_guarded_ext_ops = true;
+                    self.built_guard_mask = guard_mask;
+                }
+                Some(FastOp {
+                    imm: 0,
+                    kind: FastOpKind::Rva23Int,
+                    rd,
+                    rs1,
+                    rs2,
+                    len: instr_len,
+                    pc_offset,
+                    rs3: 0,
+                    rm: FastOp::EXT_SCALAR_RR_TAG_BASE + (op as u8),
+                })
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn build_block(
         &mut self,
         slot_idx: usize,
         start_pa: u64,
         ram: &[u8],
         decoder: &InstructionDecoder,
+        extensions: Option<&crate::ext::ExtensionRegistry>,
+        guard_mask: u8,
         is_illegal: impl Fn(&DecodedInstruction) -> bool,
     ) -> bool {
         let Some(start_off) = start_pa.checked_sub(self.ram_base) else {
@@ -452,10 +511,27 @@ impl FastBlockCache {
                 break;
             }
             let parcel = u16::from_le_bytes([ram[cur_off], ram[cur_off + 1]]);
-            let (decoded, instr_len) = if allows_compressed && (parcel & 0b11 != 0b11) {
+            let (op, instr_len) = if allows_compressed && (parcel & 0b11 != 0b11) {
                 match compressed_decoder.decode_16bit(parcel) {
-                    Ok(d) => (d, 2u8),
-                    Err(_) => break,
+                    Ok(decoded) if !is_illegal(&decoded) => {
+                        let Some(op) = lower_decoded(&decoded, 2, byte_off as u8, rva23_scalar)
+                        else {
+                            break;
+                        };
+                        (op, 2u8)
+                    }
+                    _ => {
+                        let Some(op) = self.try_lower_ext_fast(
+                            extensions,
+                            u32::from(parcel),
+                            2,
+                            byte_off as u8,
+                            guard_mask,
+                        ) else {
+                            break;
+                        };
+                        (op, 2u8)
+                    }
                 }
             } else {
                 // Keep 32-bit instructions strictly inside the same 4 KiB page
@@ -474,16 +550,26 @@ impl FastBlockCache {
                     ram[cur_off + 3],
                 ]);
                 match decoder.decode_with_rva23(word, rva23_scalar) {
-                    Ok(d) => (d, 4u8),
-                    Err(_) => break,
+                    Ok(decoded) if !is_illegal(&decoded) => {
+                        let Some(op) = lower_decoded(&decoded, 4, byte_off as u8, rva23_scalar)
+                        else {
+                            break;
+                        };
+                        (op, 4u8)
+                    }
+                    _ => {
+                        let Some(op) = self.try_lower_ext_fast(
+                            extensions,
+                            word,
+                            4,
+                            byte_off as u8,
+                            guard_mask,
+                        ) else {
+                            break;
+                        };
+                        (op, 4u8)
+                    }
                 }
-            };
-
-            if is_illegal(&decoded) {
-                break;
-            }
-            let Some(op) = lower_decoded(&decoded, instr_len, byte_off as u8, rva23_scalar) else {
-                break;
             };
             if matches!(
                 op.kind,
@@ -1220,6 +1306,18 @@ impl RiscvCore {
         let data_translated = self.translation_active(data_priv);
         let fp_enabled =
             self.state.csr.has_fp() && (self.state.csr.mstatus() & mstatus::FS != mstatus::FS_OFF);
+        if self
+            .fast_cache
+            .as_deref()
+            .is_some_and(|cache| cache.has_guarded_ext_ops)
+        {
+            let guard_mask = self.ext_fast_guard_mask();
+            if let Some(cache) = self.fast_cache.as_deref_mut() {
+                if cache.built_guard_mask != guard_mask {
+                    cache.invalidate();
+                }
+            }
+        }
         let use_fp_loop = fp_enabled
             && self
                 .fast_cache
@@ -1262,6 +1360,44 @@ impl RiscvCore {
             // equally active.
             (true, false, _) => FastBatchOutcome::ZERO,
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ext_fast_guard_mask(&self) -> u8 {
+        1u8 | (((self.state.csr.has_fp()
+            && (self.state.csr.mstatus() & mstatus::FS != mstatus::FS_OFF)) as u8)
+            << 1)
+            | ((self.state.csr.vector_state_enabled() as u8) << 2)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn build_fast_block(
+        &self,
+        cache: &mut FastBlockCache,
+        slot_idx: usize,
+        fetch_pa: u64,
+        ram: &[u8],
+    ) -> bool {
+        let guard_mask = if self
+            .extensions
+            .as_deref()
+            .is_some_and(crate::ext::ExtensionRegistry::has_fast_lowering)
+        {
+            self.ext_fast_guard_mask()
+        } else {
+            1u8
+        };
+        cache.build_block(
+            slot_idx,
+            fetch_pa,
+            ram,
+            &self.decoder,
+            self.extensions.as_deref(),
+            guard_mask,
+            |d| self.is_illegal_encoding(d),
+        )
     }
 
     #[inline(always)]
@@ -1433,13 +1569,10 @@ impl RiscvCore {
             };
 
             let slot_idx = FastBlockCache::slot_index(fetch_pa);
-            if !cache.slot_matches(slot_idx, fetch_pa) {
-                let ok = cache.build_block(slot_idx, fetch_pa, ram, &self.decoder, |d| {
-                    self.is_illegal_encoding(d)
-                });
-                if !ok {
-                    break;
-                }
+            if !cache.slot_matches(slot_idx, fetch_pa)
+                && !self.build_fast_block(&mut cache, slot_idx, fetch_pa, ram)
+            {
+                break;
             }
 
             let block = &cache.blocks[slot_idx];
@@ -1922,12 +2055,10 @@ impl RiscvCore {
                         }
                     }
                     FastOpKind::Rva23Int => {
-                        let Some(rva_op) =
-                            crate::isa::rva23::Rva23IntOp::decode_fast(op.rm, op.imm)
-                        else {
+                        let Some(res) = eval_fast_rva23_or_ext(op.rm, op.imm, r1, r2) else {
                             bail_before_op!(i, op);
                         };
-                        if let Some(val) = crate::isa::rva23::eval_rva23_int(rva_op, r1, r2) {
+                        if let Some(val) = res {
                             set_rd!(val);
                         }
                     }
@@ -2049,6 +2180,17 @@ impl RiscvCore {
     }
 }
 
+#[inline]
+fn eval_fast_rva23_or_ext(rm: u8, imm: i32, r1: u64, r2: u64) -> Option<Option<u64>> {
+    if rm >= FastOp::EXT_SCALAR_RR_TAG_BASE {
+        let scalar_op = crate::ext::FastScalarRrOp::from_u8(rm - FastOp::EXT_SCALAR_RR_TAG_BASE)?;
+        Some(Some(scalar_op.eval(r1, r2)))
+    } else {
+        let rva_op = crate::isa::rva23::Rva23IntOp::decode_fast(rm, imm)?;
+        Some(crate::isa::rva23::eval_rva23_int(rva_op, r1, r2))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2080,7 +2222,7 @@ mod tests {
                     "unexpected collision at page={page} b={b} pa={pa:#x} idx={idx}"
                 );
                 seen[idx] = true;
-                assert!(cache.build_block(idx, pa, &ram, &decoder, |_| false));
+                assert!(cache.build_block(idx, pa, &ram, &decoder, None, 1, |_| false));
                 assert_eq!(cache.blocks[idx].tag_pa, pa);
             }
         }
@@ -2119,7 +2261,7 @@ mod tests {
         let decoder = InstructionDecoder::new();
         let mut cache = FastBlockCache::new(IsaProfile::Rv64imafdc, BASE, ram.len(), 0);
         assert!(
-            !cache.build_block(0, BASE + 0x0FFE, &ram, &decoder, |_| false),
+            !cache.build_block(0, BASE + 0x0FFE, &ram, &decoder, None, 1, |_| false),
             "32-bit instruction straddling 0xFFE must not be cached"
         );
 
@@ -2128,7 +2270,7 @@ mod tests {
         let insn16 = 0x0085u16.to_le_bytes();
         ram[0x0FFE..0x1000].copy_from_slice(&insn16);
         assert!(
-            cache.build_block(0, BASE + 0x0FFE, &ram, &decoder, |_| false),
+            cache.build_block(0, BASE + 0x0FFE, &ram, &decoder, None, 1, |_| false),
             "16-bit compressed instruction at 0xFFE fits in one 4 KiB page"
         );
         assert_eq!(cache.blocks[0].len, 1);
@@ -2146,7 +2288,7 @@ mod tests {
         }
         let decoder = InstructionDecoder::new();
         let mut cache = FastBlockCache::new(IsaProfile::Rva23Scalar, BASE, ram.len(), 0);
-        assert!(cache.build_block(0, BASE, &ram, &decoder, |_| false));
+        assert!(cache.build_block(0, BASE, &ram, &decoder, None, 1, |_| false));
         assert_eq!(
             cache.blocks[0].len, 3,
             "pause must stay inside the basic block rather than breaking it"
@@ -2172,14 +2314,14 @@ mod tests {
         let decoder = InstructionDecoder::new();
         for profile in [IsaProfile::Rv64imafdc, IsaProfile::Rva23Scalar] {
             let mut cache = FastBlockCache::new(profile, BASE, ram.len(), 0);
-            assert!(cache.build_block(0, BASE, &ram, &decoder, |_| false));
+            assert!(cache.build_block(0, BASE, &ram, &decoder, None, 1, |_| false));
             assert_eq!(
                 cache.blocks[0].len, 4,
                 "fence and fence.tso must stay inside the basic block and stop before fence.i on {profile:?}"
             );
             // Starting directly on fence.i or cbo.zero must bail to single-step.
-            assert!(!cache.build_block(1, BASE + 16, &ram, &decoder, |_| false));
-            assert!(!cache.build_block(2, BASE + 20, &ram, &decoder, |_| false));
+            assert!(!cache.build_block(1, BASE + 16, &ram, &decoder, None, 1, |_| false));
+            assert!(!cache.build_block(2, BASE + 20, &ram, &decoder, None, 1, |_| false));
         }
     }
 
@@ -2191,7 +2333,7 @@ mod tests {
         let decoder = InstructionDecoder::new();
         let mut cache = FastBlockCache::new(IsaProfile::Rv64imafdc, BASE, ram.len(), 10);
         let idx = FastBlockCache::slot_index(BASE);
-        assert!(cache.build_block(idx, BASE, &ram, &decoder, |_| false));
+        assert!(cache.build_block(idx, BASE, &ram, &decoder, None, 1, |_| false));
         assert!(cache.slot_matches(idx, BASE));
 
         // Non-code write on page 1 preserves cached block on page 0 and advances write_gen.
@@ -2210,17 +2352,17 @@ mod tests {
         assert_eq!(cache.ram_write_gen, 25);
 
         // Rebuild and verify SMC on cached page 0 invalidates (both single and multi-write).
-        assert!(cache.build_block(idx, BASE, &ram, &decoder, |_| false));
+        assert!(cache.build_block(idx, BASE, &ram, &decoder, None, 1, |_| false));
         cache.note_hart_ram_write(BASE + 4, 4, 25, 26);
         assert!(!cache.slot_matches(idx, BASE));
 
-        assert!(cache.build_block(idx, BASE, &ram, &decoder, |_| false));
+        assert!(cache.build_block(idx, BASE, &ram, &decoder, None, 1, |_| false));
         cache.note_hart_multi_ram_write(BASE + 4096, 4, Some((BASE + 8, 4)), 2, 26, 28);
         assert!(!cache.slot_matches(idx, BASE));
 
         // Epoch wraparound from u32::MAX to 1 invalidates every slot cleanly.
         cache.epoch = u32::MAX;
-        assert!(cache.build_block(idx, BASE, &ram, &decoder, |_| false));
+        assert!(cache.build_block(idx, BASE, &ram, &decoder, None, 1, |_| false));
         assert!(cache.slot_matches(idx, BASE));
         cache.invalidate();
         assert_eq!(cache.epoch, 1);

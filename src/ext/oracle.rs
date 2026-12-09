@@ -281,8 +281,7 @@ const BASE_RVA23_SCALAR_32: &[(u32, u32)] = &[
     (0xFE00_707F, 0x4800_5033), // bext
     (0xFE00_707F, 0x6800_1033), // binv
     (0xFE00_707F, 0x2800_1033), // bset
-    (0xFE00_707F, 0x0E00_5033), // czero.eqz
-    (0xFE00_707F, 0x0E00_7033), // czero.nez
+    // (Zicond czero.eqz / czero.nez migrated to built-in `crate::ext::zicond` module)
     // Zba/Zbb on OP-32
     (0xFE00_707F, 0x0800_003B), // add.uw
     (0xFE00_707F, 0x2000_203B), // sh1add.uw

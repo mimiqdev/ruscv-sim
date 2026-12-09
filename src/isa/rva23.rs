@@ -6,8 +6,10 @@
 //! - `Zbb`: `andn`, `orn`, `xnor`, `clz[w]`, `ctz[w]`, `cpop[w]`, `max[u]`, `min[u]`,
 //!   `sext.{b,h}`, `zext.h`, `rol[w]`, `ror[i][w]`, `orc.b`, `rev8`
 //! - `Zbs`: `bclr[i]`, `bext[i]`, `binv[i]`, `bset[i]`
-//! - `Zicond`: `czero.eqz`, `czero.nez`
 //! - `Zimop`: `mop.r.0..31`, `mop.rr.0..7` (default: write 0 to `rd`)
+//!
+//! (`Zicond` (`czero.eqz`, `czero.nez`) is implemented as a built-in ratified
+//! `IsaExtension` module in `crate::ext::zicond` per ADR-0005 Phase 2.)
 //! - `Zawrs`: `wrs.nto`, `wrs.sto`
 //! - `Zicbom` / `Zicboz`: `cbo.inval`, `cbo.clean`, `cbo.flush`, `cbo.zero`
 
@@ -61,9 +63,6 @@ pub enum Rva23IntOp {
     Binvi(u32),
     Bset,
     Bseti(u32),
-    // Zicond
-    CzeroEqz,
-    CzeroNez,
     // Zimop (writes 0 to rd)
     Mop,
     // Zawrs (bounded wait-on-reservation-set; retires without clearing reservation)
@@ -109,9 +108,6 @@ pub fn decode_rva23_int(instr: &DecodedInstruction) -> Option<Rva23IntOp> {
             (0x24, 0b101) => Some(Rva23IntOp::Bext),
             (0x34, 0b001) => Some(Rva23IntOp::Binv),
             (0x14, 0b001) => Some(Rva23IntOp::Bset),
-            // Zicond
-            (0x07, 0b101) => Some(Rva23IntOp::CzeroEqz),
-            (0x07, 0b111) => Some(Rva23IntOp::CzeroNez),
             _ => None,
         },
         Opcode::Op32 => match (funct7, funct3, rs2) {
@@ -266,21 +262,6 @@ pub fn eval_rva23_int(op: Rva23IntOp, a: u64, b: u64) -> Option<u64> {
         Rva23IntOp::Binvi(shamt) => a ^ (1u64 << (shamt & 63)),
         Rva23IntOp::Bset => a | (1u64 << (b & 63)),
         Rva23IntOp::Bseti(shamt) => a | (1u64 << (shamt & 63)),
-        // Zicond
-        Rva23IntOp::CzeroEqz => {
-            if b == 0 {
-                0
-            } else {
-                a
-            }
-        }
-        Rva23IntOp::CzeroNez => {
-            if b != 0 {
-                0
-            } else {
-                a
-            }
-        }
         // Zimop: writes 0 to rd
         Rva23IntOp::Mop => 0,
         // Zawrs: no register destination
@@ -334,9 +315,7 @@ impl Rva23IntOp {
             Self::Binvi(s) => (37, s as i32),
             Self::Bset => (38, 0),
             Self::Bseti(s) => (39, s as i32),
-            Self::CzeroEqz => (40, 0),
-            Self::CzeroNez => (41, 0),
-            Self::Mop => (42, 0),
+            Self::Mop => (40, 0),
             Self::Wrs => return None,
         };
         Some((tag, imm))
@@ -387,9 +366,7 @@ impl Rva23IntOp {
             37 => Self::Binvi(s),
             38 => Self::Bset,
             39 => Self::Bseti(s),
-            40 => Self::CzeroEqz,
-            41 => Self::CzeroNez,
-            42 => Self::Mop,
+            40 => Self::Mop,
             _ => return None,
         })
     }
