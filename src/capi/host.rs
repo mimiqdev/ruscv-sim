@@ -616,7 +616,9 @@ impl Session {
             match self.observe_exit(machine, &mut turn) {
                 Exit::Code(code) => {
                     facts.turns = self.facts.turns + control.cycles();
-                    self.finalize_grant_times(machine, &mut facts, host_elapsed_start)?;
+                    facts.committed_end_fs = self.grant_end_fs(machine)?;
+                    facts.consumed_fs = facts.committed_end_fs - facts.committed_start_fs;
+                    facts.host_elapsed_fs = self.grant_host_elapsed(machine, host_elapsed_start);
                     let caller_end = caller_now(facts.consumed_fs)?;
                     // A terminal exit does not discard coincident bound facts.
                     facts.budget_exhausted = !control.may_execute();
@@ -661,7 +663,9 @@ impl Session {
             }
         }
 
-        self.finalize_grant_times(machine, &mut facts, host_elapsed_start)?;
+        facts.committed_end_fs = self.grant_end_fs(machine)?;
+        facts.consumed_fs = facts.committed_end_fs - facts.committed_start_fs;
+        facts.host_elapsed_fs = self.grant_host_elapsed(machine, host_elapsed_start);
         facts.turns = self.facts.turns + control.cycles();
         let caller_end = caller_now(facts.consumed_fs)?;
         finalize_horizon(&mut facts, caller_end, max_end_fs, deadline_stop_seen);
