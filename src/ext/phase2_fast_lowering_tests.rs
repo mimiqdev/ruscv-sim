@@ -142,7 +142,7 @@ fn phase2_warm_cache_execution_guard_bails_exactly_once_on_vs_and_fs_off() {
             host: &mut dyn ExtensionHost,
         ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
             self.slow_hits.fetch_add(1, Ordering::SeqCst);
-            if self.guard == FastExecutionGuard::RequiresFsEnabled {
+            if self.guard == FastExecutionGuard::RequiresFsEnabled && !host.fp_state_enabled() {
                 return Err(ExtensionExecError::illegal_instruction());
             }
             let rd = ((instr.raw >> 7) & 0x1F) as u8;
@@ -166,17 +166,38 @@ fn phase2_warm_cache_execution_guard_bails_exactly_once_on_vs_and_fs_off() {
     let run_guard_case = |ext: Arc<dyn IsaExtension>,
                           mask_bit: u64,
                           init_bit: u64,
-                          expected_hits: usize,
+                          expected_off_hits: usize,
                           hits: Arc<AtomicUsize>| {
+        // 1) Pure single-step with status enabled must retire with identical x3 == 11, x4 == 99.
+        let mut m_step = build_owned(IsaProfile::Rv64imafdc, &prog, vec![ext.clone()]);
+        {
+            let st = m_step.state_mut();
+            let cur = st.csr.read(machine::MSTATUS).unwrap();
+            st.csr.write(machine::MSTATUS, cur | init_bit).unwrap();
+        }
+        for _ in 0..5 {
+            assert!(matches!(
+                m_step.step(false).unwrap().hart().outcome,
+                StepOutcome::InstructionRetired(_)
+            ));
+        }
+        assert_eq!((m_step.state().regs[3], m_step.state().regs[4]), (11, 99));
+        hits.store(0, Ordering::SeqCst);
+
+        // 2) Warm fast-batch with status enabled -> 0 slow hits, identical x3 == 11, x4 == 99.
         let mut m = build_owned(IsaProfile::Rv64imafdc, &prog, vec![ext]);
         {
             let st = m.state_mut();
             let cur = st.csr.read(machine::MSTATUS).unwrap();
             st.csr.write(machine::MSTATUS, cur | init_bit).unwrap();
         }
-        m.step(false).unwrap(); // 0x00 -> 0x04, clears `edited`
+        m.step(false).unwrap();
         assert_eq!(m.run_fast_batch(4, TOHOST).unwrap().outcome.executed, 4);
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!((m.state().regs[3], m.state().regs[4]), (11, 99));
+
+        // 3) Flip status Off -> fast-batch retires prefix (2 ops) and bails at 0x0C;
+        //    single-step traps IllegalInstruction with unchanged x3/x4.
         {
             let st = m.state_mut();
             let cur = st.csr.read(machine::MSTATUS).unwrap();
@@ -185,17 +206,20 @@ fn phase2_warm_cache_execution_guard_bails_exactly_once_on_vs_and_fs_off() {
             st.regs[4] = 0xBEEF;
             st.pc = BASE;
         }
-        m.step(false).unwrap(); // 0x00 -> 0x04, keeps warm block at 0x04
+        m.step(false).unwrap();
         assert_eq!(m.run_fast_batch(4, TOHOST).unwrap().outcome.executed, 2);
-        assert_eq!(m.state().pc, BASE + 0x0C);
-        assert_eq!(m.state().regs[3], 0xDEAD);
-        assert_eq!(m.state().regs[4], 0xBEEF);
+        assert_eq!(
+            (m.state().pc, m.state().regs[3], m.state().regs[4]),
+            (BASE + 0x0C, 0xDEAD, 0xBEEF)
+        );
         let trap_turn = m.step(false).unwrap();
         assert!(matches!(
             trap_turn.hart().outcome,
-            StepOutcome::TrapEntered(ref t) if t.cause == Trap::Exception(ExceptionCause::IllegalInstruction)
+            StepOutcome::TrapEntered(ref t)
+                if t.cause == Trap::Exception(ExceptionCause::IllegalInstruction)
         ));
-        assert_eq!(hits.load(Ordering::SeqCst), expected_hits);
+        assert_eq!((m.state().regs[3], m.state().regs[4]), (0xDEAD, 0xBEEF));
+        assert_eq!(hits.load(Ordering::SeqCst), expected_off_hits);
     };
 
     let mk_guard_ext = |id: &str,

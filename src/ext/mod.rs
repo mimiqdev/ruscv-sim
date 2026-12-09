@@ -566,6 +566,8 @@ pub trait ExtensionHost {
     fn isa(&self) -> IsaProfile;
     /// True when executing inside a Debug Mode program buffer.
     fn in_debug_program_buffer(&self) -> bool;
+    /// True when base floating-point state is present and `mstatus.FS != Off`.
+    fn fp_state_enabled(&self) -> bool;
 
     /// Reads GPR `x0..x31` (`x0` always returns `0`).
     fn read_gpr(&self, index: u8) -> u64;

@@ -220,23 +220,26 @@ fn phase2_public_elf_native_fast_vs_single_step_ab_parity_with_migrated_zicond()
         // Enable mstatus.FS = Initial so FADD.D runs in fast mode and warms fp_hint.
         enc_u((mstatus::FS_INITIAL >> 12) as u32, 10, 0x37), // lui x10, FS_INITIAL
         enc_i(machine::MSTATUS as i32, 10, 0b010, 0, 0x73),  // csrrs x0, mstatus, x10
-        enc_i(64, 0, 0, 1, 0x13),                            // x1 = 64 (loop count)
-        enc_i(5, 0, 0, 2, 0x13),                             // x2 = 5 (acc)
+        enc_i(65, 0, 0, 1, 0x13),                            // x1 = 65 (odd loop count)
+        enc_i(5, 0, 0, 2, 0x13),                             // x2 = 5 (base value)
         enc_i(1, 0, 0, 3, 0x13),                             // x3 = 1
-        // Loop @ PC + 20:
-        enc_r(0x00, 1, 2, 0b000, 2, 0x33), // add x2, x2, x1
-        enc_r(0x05, 1, 2, 0b111, 4, 0x33), // maxu x4, x2, x1
-        enc_r(0x01, 0, 0, 0b000, 0, 0x53), // fadd.d f0, f0, f0 (fp_hint)
-        enc_i(1, 1, 0b111, 5, 0x13),       // andi x5, x1, 1
-        enc_r(0x07, 5, 4, 0b101, 6, 0x33), // czero.eqz x6, x4, x5
-        enc_r(0x07, 5, 4, 0b111, 7, 0x33), // czero.nez x7, x4, x5
-        enc_r(0x00, 6, 2, 0b100, 2, 0x33), // xor x2, x2, x6
-        enc_r(0x00, 7, 2, 0b100, 2, 0x33), // xor x2, x2, x7
-        enc_i(-1, 1, 0b000, 1, 0x13),      // addi x1, x1, -1
-        enc_b(-36, 0, 1, 0b001, 0x63),     // bne x1, x0, loop (-9 insns)
-        // Emit low byte of x2 to UART (0x1000_0000)
-        enc_u(0x10000, 8, 0x37),     // lui x8, 0x10000
-        enc_s(0, 2, 8, 0b000, 0x23), // sb x2, 0(x8)
+        enc_i(0, 0, 0, 11, 0x13),                            // x11 = 0 (czero.eqz accumulator)
+        enc_i(0, 0, 0, 12, 0x13),                            // x12 = 0 (czero.nez accumulator)
+        // Loop @ PC + 28:
+        enc_r(0x00, 1, 2, 0b000, 2, 0x33),   // add x2, x2, x1
+        enc_r(0x05, 1, 2, 0b111, 4, 0x33),   // maxu x4, x2, x1
+        enc_r(0x01, 0, 0, 0b000, 0, 0x53),   // fadd.d f0, f0, f0 (fp_hint)
+        enc_i(1, 1, 0b111, 5, 0x13),         // andi x5, x1, 1 (alternates 0 and 1)
+        enc_r(0x07, 5, 4, 0b101, 6, 0x33),   // czero.eqz x6, x4, x5 (kept on odd x1)
+        enc_r(0x07, 5, 4, 0b111, 7, 0x33),   // czero.nez x7, x4, x5 (kept on even x1)
+        enc_r(0x00, 6, 11, 0b000, 11, 0x33), // add x11, x11, x6
+        enc_r(0x00, 7, 12, 0b000, 12, 0x33), // add x12, x12, x7
+        enc_i(-1, 1, 0b000, 1, 0x13),        // addi x1, x1, -1
+        enc_b(-36, 0, 1, 0b001, 0x63),       // bne x1, x0, loop (-9 insns)
+        // Emit distinct low bytes of x11 (czero.eqz sum) and x12 (czero.nez sum) to UART
+        enc_u(0x10000, 8, 0x37),      // lui x8, 0x10000
+        enc_s(0, 11, 8, 0b000, 0x23), // sb x11, 0(x8)
+        enc_s(0, 12, 8, 0b000, 0x23), // sb x12, 0(x8)
     ];
     let auipc_off = (prog.len() * 4) as i32;
     prog.push(enc_u(0, 9, 0x17)); // auipc x9, 0 (BASE + auipc_off)
@@ -300,8 +303,27 @@ fn phase2_public_elf_native_fast_vs_single_step_ab_parity_with_migrated_zicond()
     assert_eq!(res_fast.exit_code, res_step.exit_code);
     assert_eq!(res_fast.cycles, res_step.cycles);
     assert_eq!(res_fast.final_pc, res_step.final_pc);
+    // Independently compute expected asymmetric czero.eqz (x11) and czero.nez (x12) sums.
+    let mut x2: u64 = 5;
+    let mut eqz_sum: u64 = 0;
+    let mut nez_sum: u64 = 0;
+    for x1 in (1u64..=65).rev() {
+        x2 = x2.wrapping_add(x1);
+        let x4 = x2.max(x1);
+        if (x1 & 1) != 0 {
+            eqz_sum = eqz_sum.wrapping_add(x4);
+        } else {
+            nez_sum = nez_sum.wrapping_add(x4);
+        }
+    }
+    let expected = vec![(eqz_sum & 0xFF) as u8, (nez_sum & 0xFF) as u8];
+    assert_ne!(
+        expected[0], expected[1],
+        "checksum bytes must distinguish eqz vs nez"
+    );
+
     let out_fast = uart_fast.lock().unwrap().clone();
     let out_step = uart_step.lock().unwrap().clone();
-    assert_eq!(out_fast.len(), 1);
-    assert_eq!(out_fast, out_step);
+    assert_eq!(out_fast, expected);
+    assert_eq!(out_step, expected);
 }
