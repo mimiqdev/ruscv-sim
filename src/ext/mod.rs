@@ -874,6 +874,10 @@ pub trait ExtensionHost {
     /// Translates `vaddr` and loads `width` bytes through the Hart's physical data port.
     fn load(&mut self, vaddr: u64, width: PhysicalWidth) -> Result<[u8; 8], ExtensionExecError>;
 
+    /// Translates both bytes of an unaligned halfword (`vaddr` and `vaddr + 1`), verifies both
+    /// lie in reversible RAM before issuing either read, and returns the little-endian `u16`.
+    fn load_misaligned_halfword(&mut self, vaddr: u64) -> Result<u16, ExtensionExecError>;
+
     /// Translates `vaddr` and stores `width` bytes through the Hart's physical data port.
     fn store(
         &mut self,

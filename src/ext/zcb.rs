@@ -142,9 +142,7 @@ impl IsaExtension for ZcbExtension {
             1 | 2 => {
                 let addr = base.wrapping_add(uimm1);
                 let val_u16 = if host.isa().has_rva23_scalar() && (addr & 1) != 0 {
-                    let b0 = host.load(addr, PhysicalWidth::Byte)?[0];
-                    let b1 = host.load(addr.wrapping_add(1), PhysicalWidth::Byte)?[0];
-                    u16::from_le_bytes([b0, b1])
+                    host.load_misaligned_halfword(addr)?
                 } else {
                     let raw = host.load(addr, PhysicalWidth::Halfword)?;
                     u16::from_le_bytes([raw[0], raw[1]])

@@ -314,9 +314,14 @@ fn try_exec_rva23_builtin_plugin(raw: u32, state: &mut CoreState) -> Option<Opti
         return Some(None);
     }
 
-    // `Zawrs` (`wrs.nto` / `wrs.sto`) is intentionally not fast-lowered and retires as a no-op.
-    if reg.lookup_instruction(raw, 4).is_some() {
-        return Some(None);
+    // Only `Zawrs` (`wrs.nto` / `wrs.sto`) is intentionally not fast-lowered and retires as a no-op
+    // in the standalone component executor. Other claimed encodings (such as `cbo.*`, or `Zfa` /
+    // `Zfhmin` instructions that already failed FP validation like reserved `frm`) must not
+    // silently succeed without executing.
+    if let Some(matched) = reg.lookup_instruction(raw, 4) {
+        if reg.extensions()[matched.ext_index].descriptor().id.name == "zawrs" {
+            return Some(None);
+        }
     }
     None
 }
