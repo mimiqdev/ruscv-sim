@@ -1,7 +1,8 @@
 //! White-box native `run_fast_batch` fallback & coherence tests for ADR-0005 E4.
 
 use super::*;
-use crate::csr::{machine, mstatus};
+use crate::core::PrivilegeMode;
+use crate::csr::{machine, mstatus, supervisor};
 use crate::elf::LoadImage;
 use crate::machine::{IsaProfile, MachineConfig, OwnedMachine, PlatformKind};
 use crate::physical::PhysicalWidth;
@@ -150,6 +151,19 @@ fn addi(rd: u32, rs1: u32, imm: i32) -> u32 {
     (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (rd << 7) | 0x13
 }
 
+fn jal(rd: u32, offset: i32) -> u32 {
+    let imm = offset as u32;
+    let b20 = (imm >> 20) & 1;
+    let b10_1 = (imm >> 1) & 0x3FF;
+    let b11 = (imm >> 11) & 1;
+    let b19_12 = (imm >> 12) & 0xFF;
+    (b20 << 31) | (b10_1 << 21) | (b11 << 20) | (b19_12 << 12) | (rd << 7) | 0x6F
+}
+
+fn ld(rd: u32, rs1: u32, imm: i32) -> u32 {
+    (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (0b011 << 12) | (rd << 7) | 0x03
+}
+
 fn custom0(funct3: u32, rd: u32, rs1: u32, rs2: u32) -> u32 {
     (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | 0x0B
 }
@@ -164,29 +178,24 @@ fn fadd_d(rd: u32, rs1: u32, rs2: u32) -> u32 {
 }
 
 #[test]
-fn e4_run_fast_batch_retires_prefix_bails_for_extension_with_fp_hint_and_resumes_across_smc_and_csr(
-) {
+fn e4_run_fast_batch_warms_block_cache_and_tlb_then_invalidates_across_smc_and_csr() {
     const BASE: u64 = 0x8000_0000;
     const TOHOST: u64 = 0x8000_8000;
 
     // Program layout:
-    //  0x00: ADDI x1, x0, 5        (standard prefix)
-    //  0x04: FADD.D f1, f2, f3     (sets fp_hint = true!)
-    //  0x08: CUSTOM0_ADD x2, x1    (extension op -> fast path MUST stop at 0x08!)
-    //  0x0C: ADDI x3, x2, 1        (standard suffix -> fast path resumes!)
-    //  0x10: CUSTOM0_STORE [x4]=x5 (SMC: overwrites instruction at 0x18 with ADDI x6, x0, 77!)
-    //  0x14: CSRRWI x0, CSR_FAST_CTRL, 1 (translation-changing custom CSR write!)
-    //  0x18: ADDI x6, x0, 11       (will be overwritten to ADDI x6, x0, 77 before execution!)
-    //  0x1C: ADDI x7, x6, 3        (standard suffix after SMC + CSR invalidation)
+    //  0x00: ADDI x1, x0, 5          (clears `edited` on first step)
+    //  0x04: FADD.D f1, f2, f3       (sets fp_hint = true inside fast batch)
+    //  0x08: ADDI x6, x0, 11         (WARMS FastBlockCache at 0x08 with `11`!)
+    //  0x0C: CUSTOM0_ADD x2, x1      (extension op -> fast batch MUST stop at 0x0C)
+    //  0x10: CUSTOM0_STORE [x4]=x5   (SMC: overwrites ALREADY-CACHED 0x08 with `ADDI x6, x0, 77`)
+    //  0x14: JAL x0, -12 (to 0x08)   (re-enters 0x08 in fast batch -> MUST execute 77, not stale 11!)
     let code = [
         addi(1, 0, 5),
         fadd_d(1, 2, 3),
-        custom0(0, 2, 1, 0),
-        addi(3, 2, 1),
-        custom0(1, 0, 4, 5),
-        csrrwi(0, CSR_FAST_CTRL, 1),
         addi(6, 0, 11),
-        addi(7, 6, 3),
+        custom0(0, 2, 1, 0),
+        custom0(1, 0, 4, 5),
+        jal(0, -12),
     ];
     let mut bytes = vec![0u8; 0x10000];
     for (i, &w) in code.iter().enumerate() {
@@ -199,78 +208,118 @@ fn e4_run_fast_batch_retires_prefix_bails_for_extension_with_fp_hint_and_resumes
     let image = Arc::new(LoadImage::from_raw_binary(BASE, BASE, &bytes).unwrap());
     let mut owned = OwnedMachine::new(cfg, image).unwrap();
 
-    // Enable mstatus.FS = Initial so FADD.D executes cleanly inside fast batch and sets fp_hint.
     {
         let st = owned.state_mut();
         let cur = st.csr.read(machine::MSTATUS).unwrap();
         st.csr
             .write(machine::MSTATUS, cur | mstatus::FS_INITIAL)
             .unwrap();
-        st.regs[4] = BASE + 0x18;
+        st.regs[4] = BASE + 0x08;
         st.regs[5] = u64::from(addi(6, 0, 77));
     }
-    // Single-step one dummy? No, clear `edited` by stepping? Wait: `owned.state_mut()` sets
-    // `owned.edited = true`, which causes `run_fast_batch` to return 0 until one `step` clears it!
-    // Let's put FS setup and x4/x5 setup in guest code OR do one step first:
-    // Actually, let's check: stepping once at 0x00 clears `edited` and executes ADDI x1, x0, 5;
-    // then `run_fast_batch` starts at 0x04 (FADD.D) -> retires FADD.D (`executed == 1`, `fp_hint = true`)
-    // and stops at 0x08 (CUSTOM0_ADD)!
     owned.step(false).unwrap();
     assert_eq!(owned.state().pc, BASE + 0x04);
-    assert_eq!(owned.state().regs[1], 5);
 
-    // 1. Fast batch retires standard FP prefix (FADD.D at 0x04 -> executed == 1) and stops at 0x08!
+    // 1. Fast batch retires standard prefix (FADD.D at 0x04 + ADDI x6=11 at 0x08),
+    //    warming FastBlockCache for 0x08 AND setting fp_hint, and stops at 0x0C!
     let b1 = owned.run_fast_batch(10, TOHOST).unwrap();
-    assert_eq!(
-        b1.outcome.executed, 1,
-        "standard FP prefix must retire in fast batch"
-    );
+    assert_eq!(b1.outcome.executed, 2);
     drop(b1);
-    assert_eq!(
-        owned.state().pc,
-        BASE + 0x08,
-        "fast batch must stop at extension PC"
-    );
+    assert_eq!(owned.state().regs[6], 11);
+    assert_eq!(owned.state().pc, BASE + 0x0C);
 
-    // 2. Calling run_fast_batch AT extension PC with fp_hint set returns executed == 0 (clean bail-out).
+    // 2. Fast batch AT extension PC with fp_hint set returns executed == 0 (clean bail-out).
     let b_ext = owned.run_fast_batch(10, TOHOST).unwrap();
-    assert_eq!(
-        b_ext.outcome.executed, 0,
-        "extension PC must bail to single-step even with fp_hint"
-    );
+    assert_eq!(b_ext.outcome.executed, 0);
     drop(b_ext);
 
-    // 3. Single-step executes CUSTOM0_ADD once.
+    // 3. Single-step CUSTOM0_ADD (0x0C) and CUSTOM0_STORE (0x10, SMC overwriting cached 0x08).
     owned.step(false).unwrap();
-    assert_eq!(owned.state().pc, BASE + 0x0C);
     assert_eq!(owned.state().regs[2], 105);
-
-    // 4. Fast batch resumes at 0x0C (ADDI x3, x2, 1) and stops at 0x10 (CUSTOM0_STORE).
-    let b2 = owned.run_fast_batch(10, TOHOST).unwrap();
-    assert_eq!(b2.outcome.executed, 1);
-    drop(b2);
-    assert_eq!(owned.state().regs[3], 106);
-    assert_eq!(owned.state().pc, BASE + 0x10);
-
-    // 5. Single-step executes CUSTOM0_STORE (rewrites 0x18 to ADDI x6, x0, 77) and CSRRWI (translation epoch bump).
-    let epoch_before = owned.state().csr.translation_epoch();
-    owned.step(false).unwrap(); // 0x10 CUSTOM0_STORE
+    owned.step(false).unwrap();
     assert_eq!(owned.state().pc, BASE + 0x14);
-    owned.step(false).unwrap(); // 0x14 CSRRWI CSR_FAST_CTRL
-    assert_eq!(owned.state().pc, BASE + 0x18);
-    assert!(
-        owned.state().csr.translation_epoch() > epoch_before,
-        "translation-changing custom CSR write must bump translation_epoch"
-    );
 
-    // 6. Fast batch resumes at 0x18 and executes the REWRITTEN instruction (77, not 11!) + 0x1C!
-    let b3 = owned.run_fast_batch(2, TOHOST).unwrap();
-    assert_eq!(b3.outcome.executed, 2);
-    drop(b3);
+    // 4. Fast batch resumes at 0x14 (JAL to 0x08), executes the REWRITTEN 0x08 (77, not stale 11!),
+    //    and stops again at 0x0C!
+    let b2 = owned.run_fast_batch(2, TOHOST).unwrap();
+    assert_eq!(b2.outcome.executed, 2);
+    drop(b2);
     assert_eq!(
         owned.state().regs[6],
         77,
-        "fast cache must observe rewritten code after extension store"
+        "previously warmed FastBlockCache entry at 0x08 must be invalidated after SMC store"
     );
-    assert_eq!(owned.state().regs[7], 80);
+    assert_eq!(owned.state().pc, BASE + 0x0C);
+}
+
+#[test]
+fn e4_translation_changing_custom_csr_invalidates_warmed_software_tlb() {
+    const BASE: u64 = 0x8000_0000;
+    const TOHOST: u64 = 0x8000_F000;
+
+    // Set up Sv39 4 KiB pages:
+    //   Root L2 table at PA BASE+0x2000 (VPN2 = 2 for VA 0x8000_0000)
+    //   L1 table at PA BASE+0x3000 (VPN1 = 0)
+    //   L0 table at PA BASE+0x4000:
+    //     VPN0 = 0 (VA BASE+0x0000): code page -> PA BASE+0x0000 (V|R|W|X|A|D = 0xCF)
+    //     VPN0 = 1 (VA BASE+0x1000): data page -> PA BASE+0x1000 (V|R|W|A|D = 0xC7)
+    // Program:
+    //   0x00: LD x1, 0(x10)               (warms SoftwareTlb for data page VA BASE+0x1000!)
+    //   0x04: CSRRWI x0, CSR_FAST_CTRL, 1 (signals translation_epoch_changed = true!)
+    //   0x08: LD x2, 0(x10)               (must miss SoftwareTlb and re-walk!)
+    let code = [ld(1, 10, 0), csrrwi(0, CSR_FAST_CTRL, 1), ld(2, 10, 0)];
+    let mut bytes = vec![0u8; 0x10000];
+    for (i, &w) in code.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    // Data value at PA BASE + 0x1000
+    bytes[0x1000..0x1008].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    // L2[2] -> L1 at BASE+0x3000
+    let l2_pte = (((BASE + 0x3000) >> 12) << 10) | 0x1;
+    bytes[0x2000 + 2 * 8..0x2000 + 2 * 8 + 8].copy_from_slice(&l2_pte.to_le_bytes());
+    // L1[0] -> L0 at BASE+0x4000
+    let l1_pte = (((BASE + 0x4000) >> 12) << 10) | 0x1;
+    bytes[0x3000..0x3008].copy_from_slice(&l1_pte.to_le_bytes());
+    // L0[0] -> code PA BASE+0x0000 (S-mode execute, U=0)
+    let l0_code = ((BASE >> 12) << 10) | 0xCF;
+    bytes[0x4000..0x4008].copy_from_slice(&l0_code.to_le_bytes());
+    // L0[1] -> data PA BASE+0x1000
+    let l0_data = (((BASE + 0x1000) >> 12) << 10) | 0xC7;
+    bytes[0x4008..0x4010].copy_from_slice(&l0_data.to_le_bytes());
+
+    let mut cfg = MachineConfig::new(PlatformKind::Native);
+    cfg.isa = IsaProfile::Rv64imafdc;
+    cfg.extensions = vec![FastTestExt::new()];
+    let image = Arc::new(LoadImage::from_raw_binary(BASE, BASE, &bytes).unwrap());
+    let mut owned = OwnedMachine::new(cfg, image).unwrap();
+
+    {
+        let st = owned.state_mut();
+        let satp = (8u64 << 60) | ((BASE + 0x2000) >> 12);
+        st.csr.write(supervisor::SATP, satp).unwrap();
+        st.privilege = PrivilegeMode::Supervisor;
+        st.regs[10] = BASE + 0x1000;
+    }
+
+    // 1. Step 0x00 (LD x1, 0(x10)): warms SoftwareTlb for both code page and data page!
+    owned.step(false).unwrap();
+    assert_eq!(owned.state().regs[1], 0x1122_3344_5566_7788);
+    let epoch_before = owned.state().csr.translation_epoch();
+
+    // 2. Step 0x04 (CSRRWI CSR_FAST_CTRL): bumps translation_epoch -> invalidates SoftwareTlb!
+    owned.step(false).unwrap();
+    assert!(owned.state().csr.translation_epoch() > epoch_before);
+
+    // 3. Fast batch at 0x08: SoftwareTlb was invalidated by the CSR epoch bump, so fast batch
+    //    bails on cold TLB miss (executed == 0), then single-step re-walks and succeeds,
+    //    proving stale translations were evicted!
+    let b_cold = owned.run_fast_batch(1, TOHOST).unwrap();
+    assert_eq!(
+        b_cold.outcome.executed, 0,
+        "warmed SoftwareTlb must be invalidated by translation-changing custom CSR write"
+    );
+    drop(b_cold);
+
+    owned.step(false).unwrap();
+    assert_eq!(owned.state().regs[2], 0x1122_3344_5566_7788);
 }

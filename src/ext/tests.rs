@@ -46,6 +46,7 @@ impl DummyExt {
                 class: ExtensionClass::StandardOrDraft {
                     spec_name: name.to_string(),
                     spec_version: "0.1".to_string(),
+                    ratified: false,
                     misa_bit,
                 },
                 encodings,
@@ -474,4 +475,88 @@ fn base_oracle_distinguishes_profile_specific_encodings_and_csrs() {
     // FP CSRs occupied iff profile has FP.
     assert!(is_base_csr_occupied(IsaProfile::Rv64imafd, 0x003));
     assert!(!is_base_csr_occupied(IsaProfile::Rv64ima, 0x003));
+}
+
+#[test]
+fn rejects_draft_misa_bit_missing_spec_and_standard_claims_in_custom_space() {
+    // Draft extension cannot claim a standard misa letter bit (ADR-0005 §2.1.7).
+    let draft_with_misa = DummyExt::draft(
+        "p_draft_misa",
+        vec![EncodingClaim::new_32(0xFE00_707F, 0x0400_0033)],
+        vec![],
+        TransactionBudget::ZERO,
+        Some(15), // 'P' bit
+    );
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::Bounded,
+            vec![draft_with_misa]
+        ),
+        Err(ExtensionConfigError::DraftMisaBitNotAllowed { bit: 15, .. })
+    ));
+
+    // Standard/draft extension must cite non-empty spec_name and spec_version.
+    let missing_spec = Arc::new(DummyExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("no_spec", "0.1"),
+            class: ExtensionClass::StandardOrDraft {
+                spec_name: String::new(),
+                spec_version: "0.1".to_string(),
+                ratified: false,
+                misa_bit: None,
+            },
+            encodings: vec![EncodingClaim::new_32(0xFE00_707F, 0x0400_0033)],
+            csrs: vec![],
+            has_state: false,
+            tracks_xs: false,
+            program_buffer_eligible: true,
+            budget: TransactionBudget::ZERO,
+        },
+    });
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::Bounded,
+            vec![missing_spec]
+        ),
+        Err(ExtensionConfigError::MissingSpecCitation { .. })
+    ));
+
+    // Standard/draft extension cannot claim custom-0..3 opcode space.
+    let std_in_custom_op = DummyExt::draft(
+        "std_custom_op",
+        vec![EncodingClaim::new_32(0xFE00_707F, 0x0000_000B)],
+        vec![],
+        TransactionBudget::ZERO,
+        None,
+    );
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::Bounded,
+            vec![std_in_custom_op]
+        ),
+        Err(ExtensionConfigError::StandardOpcodeInCustomSpace {
+            example_opcode: 0x0B,
+            ..
+        })
+    ));
+
+    // Standard/draft extension cannot claim Privileged §2.1 custom CSR ranges.
+    let std_in_custom_csr = DummyExt::draft(
+        "std_custom_csr",
+        vec![],
+        vec![CsrRange::single(0x800)],
+        TransactionBudget::ZERO,
+        None,
+    );
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::Bounded,
+            vec![std_in_custom_csr]
+        ),
+        Err(ExtensionConfigError::CsrOutOfSpace { addr: 0x800, .. })
+    ));
 }

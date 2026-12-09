@@ -413,17 +413,30 @@ pub(crate) fn validate_extensions(
             return Err(ExtensionConfigError::DuplicateExtensionId(ext_label));
         }
 
-        // Validate declared standard misa bit if present.
+        // Validate standard/draft specification citation and misa bit rules (ADR-0005 §§2.1.4, 2.1.7).
         if let ExtensionClass::StandardOrDraft {
-            misa_bit: Some(bit),
-            ..
+            spec_name,
+            spec_version,
+            ratified,
+            misa_bit,
         } = &desc.class
         {
-            if *bit >= 26 || *bit == 23 || (isa.misa_value() & (1u64 << (*bit as u32))) != 0 {
-                return Err(ExtensionConfigError::InvalidMisaBit {
-                    ext: ext_label,
-                    bit: *bit,
-                });
+            if spec_name.trim().is_empty() || spec_version.trim().is_empty() {
+                return Err(ExtensionConfigError::MissingSpecCitation { ext: ext_label });
+            }
+            if let Some(bit) = misa_bit {
+                if !ratified {
+                    return Err(ExtensionConfigError::DraftMisaBitNotAllowed {
+                        ext: ext_label,
+                        bit: *bit,
+                    });
+                }
+                if *bit >= 26 || *bit == 23 || (isa.misa_value() & (1u64 << (*bit as u32))) != 0 {
+                    return Err(ExtensionConfigError::InvalidMisaBit {
+                        ext: ext_label,
+                        bit: *bit,
+                    });
+                }
             }
         }
 
@@ -499,6 +512,19 @@ pub(crate) fn validate_extensions(
                                 });
                             }
                         }
+                    } else {
+                        // Standard/draft extensions must not claim custom-0..3 opcode space.
+                        let op_mask = (claim.mask & 0x7F) as u8;
+                        let op_match = (claim.match_bits & 0x7F) as u8;
+                        for op in CUSTOM_OPCODES {
+                            if (op & op_mask) == op_match {
+                                return Err(ExtensionConfigError::StandardOpcodeInCustomSpace {
+                                    ext: ext_label,
+                                    claim_index: claim_idx,
+                                    example_opcode: op,
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -561,11 +587,20 @@ pub(crate) fn validate_extensions(
                         reason: "Debug Module CSRs 0x7B0..=0x7BF are reserved for Debug Mode",
                     });
                 }
-                if matches!(desc.class, ExtensionClass::Custom) && !is_custom_csr_address(addr) {
+                if matches!(desc.class, ExtensionClass::Custom) {
+                    if !is_custom_csr_address(addr) {
+                        return Err(ExtensionConfigError::CsrOutOfSpace {
+                            ext: ext_label,
+                            addr,
+                            reason:
+                                "custom CSR must fall within Privileged Spec §2.1 custom ranges",
+                        });
+                    }
+                } else if is_custom_csr_address(addr) {
                     return Err(ExtensionConfigError::CsrOutOfSpace {
                         ext: ext_label,
                         addr,
-                        reason: "custom CSR must fall within Privileged Spec §2.1 custom ranges",
+                        reason: "standard/draft extension cannot claim Privileged Spec §2.1 custom CSR ranges",
                     });
                 }
                 if is_base_csr_occupied(isa, addr) {

@@ -604,6 +604,19 @@ impl RiscvCore {
     pub fn set_isa_profile(&mut self, isa: crate::machine::IsaProfile) {
         self.isa = isa;
         self.debug.compressed = isa.allows_compressed();
+        if let Some(reg) = self.extensions.take() {
+            if reg.isa() == isa {
+                self.extensions = Some(reg);
+            } else if let Ok(rebuilt) =
+                crate::ext::ExtensionRegistry::build(isa, reg.route(), reg.extensions().to_vec())
+            {
+                let rebuilt = Arc::new(rebuilt);
+                self.extensions = Some(rebuilt.clone());
+                self.state.csr.set_extensions(Some(rebuilt));
+            } else {
+                self.state.csr.set_extensions(None);
+            }
+        }
         self.state.csr.set_isa(isa);
         self.invalidate_fast_cache();
     }
@@ -1042,13 +1055,18 @@ impl RiscvCore {
         let saved_privilege = self.state.privilege;
         let saved_wfi = self.wfi_wait;
         let saved_observation = self.observation_demand;
+        self.state
+            .csr
+            .ensure_extensions_synced(&self.extensions, self.isa);
         self.observation_demand = false;
         self.memory_journal = None;
         self.state.privilege = PrivilegeMode::Machine;
         self.state.csr.set_privilege(PrivilegeMode::Machine);
+        self.state.csr.set_debug_program_buffer(true);
         self.debug_word = Some(word);
         let outcome = self.execute_instruction();
         self.debug_word = None;
+        self.state.csr.set_debug_program_buffer(false);
         self.state.pc = saved_pc;
         self.state.privilege = saved_privilege;
         self.state.csr.set_privilege(saved_privilege);
@@ -1194,6 +1212,9 @@ impl RiscvCore {
         if self.state.csr.get_privilege() != self.state.privilege {
             self.state.csr.set_privilege(self.state.privilege);
         }
+        self.state
+            .csr
+            .ensure_extensions_synced(&self.extensions, self.isa);
 
         // Debug Mode does not retire. A repeated call keeps the recorded cause.
         if self.debug.halted {

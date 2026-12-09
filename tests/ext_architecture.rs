@@ -412,6 +412,7 @@ fn e1_shared_major_opcode_routes_only_unclaimed_subencoding_to_overlay() {
             class: ExtensionClass::StandardOrDraft {
                 spec_name: "P-draft".into(),
                 spec_version: "0.1".into(),
+                ratified: false,
                 misa_bit: None,
             },
             // Unclaimed OP sub-encoding: funct7 = 0x02, funct3 = 0, opcode = 0x33.
@@ -501,6 +502,18 @@ fn e2_zicsr_read_write_counts_and_old_value_with_observation_on_and_off() {
             enc_csr(0b110, 9, CSR_RO_ID, 1),
             // 10: CSRRS x9, CSR_RO_ID, x0 -> RO read succeeds (1 read, 0 writes)
             enc_csr(0b010, 9, CSR_RO_ID, 0),
+            // 11: CSRRC x10, CSR_ACC, x0 -> (1 read, 0 writes)
+            enc_csr(0b011, 10, CSR_ACC, 0),
+            // 12: CSRRCI x11, CSR_ACC, 0 -> (1 read, 0 writes)
+            enc_csr(0b111, 11, CSR_ACC, 0),
+            // 13: CSRRC x12, CSR_ACC, x7 (with x7 == 0!) -> (1 read, 1 write)
+            enc_csr(0b011, 12, CSR_ACC, 7),
+            // 14: CSRRCI x13, CSR_ACC, 1 -> (1 read, 1 write)
+            enc_csr(0b111, 13, CSR_ACC, 1),
+            // 15: CSRRC x14, CSR_RO_ID, x7 (with x7 == 0!) -> RO rejection (0 reads, 0 writes)
+            enc_csr(0b011, 14, CSR_RO_ID, 7),
+            // 16: CSRRCI x14, CSR_RO_ID, 1 -> RO rejection (0 reads, 0 writes)
+            enc_csr(0b111, 14, CSR_RO_ID, 1),
         ];
 
         let mut core = core_with_code(&program, IsaProfile::Rv64imafdc, vec![ext]);
@@ -596,6 +609,41 @@ fn e2_zicsr_read_write_counts_and_old_value_with_observation_on_and_off() {
         assert!(matches!(tr.outcome, StepOutcome::InstructionRetired(_)));
         check_counts(1, 0, "RO CSR read");
         assert_eq!(core.state().regs[9], 0xCAFE_BABE);
+
+        // 11: CSRRC x10, CSR_ACC, x0 -> (1 read, 0 writes)
+        core.step_transition(observe);
+        check_counts(1, 0, "CSRRC rs1=x0");
+        assert_eq!(core.state().regs[10], 15);
+
+        // 12: CSRRCI x11, CSR_ACC, 0 -> (1 read, 0 writes)
+        core.step_transition(observe);
+        check_counts(1, 0, "CSRRCI uimm=0");
+        assert_eq!(core.state().regs[11], 15);
+
+        // 13: CSRRC x12, CSR_ACC, x7 (x7 == 0) -> (1 read, 1 write)
+        core.step_transition(observe);
+        check_counts(1, 1, "CSRRC rs1!=x0 value=0");
+        assert_eq!(core.state().regs[12], 15);
+
+        // 14: CSRRCI x13, CSR_ACC, 1 -> (1 read, 1 write), clears bit 0 (15 -> 14)
+        core.step_transition(observe);
+        check_counts(1, 1, "CSRRCI uimm!=0");
+        assert_eq!(core.state().regs[13], 15);
+        assert_eq!(core.state().csr.read(CSR_ACC).unwrap(), 14);
+
+        // 15..=16: CSRRC / CSRRCI RO rejections at PCs 60, 64
+        for (idx, pc) in [(15, 60u64), (16, 64u64)] {
+            core.state_mut().pc = pc;
+            let tr = core.step_transition(observe);
+            assert!(
+                matches!(
+                    tr.outcome,
+                    StepOutcome::TrapEntered(t) if t.cause == Trap::Exception(ExceptionCause::IllegalInstruction)
+                ),
+                "case {idx} must trap IllegalInstruction"
+            );
+            check_counts(0, 0, "RO CSRRC/CSRRCI rejection");
+        }
     }
 }
 
@@ -1234,4 +1282,354 @@ fn e3_sv39_late_data_fault_preserves_pte_ad_update_while_rolling_back_ext_state(
         trap_rec.effects.memory.iter().any(|m| m.implicit),
         "TrapRecord must record the committed implicit Sv39 PTE A/D update"
     );
+}
+
+#[test]
+fn e3_store_followed_by_trap_leaves_backing_bytes_and_observation_unchanged() {
+    #[derive(Debug)]
+    struct StoreThenTrapExt(ExtensionDescriptor);
+    impl IsaExtension for StoreThenTrapExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.0
+        }
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            let addr = host.read_gpr(1);
+            // Issue a valid store first, then trap IllegalInstruction.
+            host.store(
+                addr,
+                PhysicalWidth::Doubleword,
+                &0xDEAD_BEEF_CAFE_BABEu64.to_le_bytes(),
+            )?;
+            Err(ExtensionExecError::illegal_instruction())
+        }
+    }
+
+    let ext = Arc::new(StoreThenTrapExt(ExtensionDescriptor {
+        id: ExtensionId::new("store_then_trap", "1.0"),
+        class: ExtensionClass::Custom,
+        encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
+        csrs: vec![],
+        has_state: false,
+        tracks_xs: false,
+        program_buffer_eligible: true,
+        budget: TransactionBudget {
+            max_data_translations: 1,
+            max_data_transactions: 1,
+        },
+    }));
+
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    {
+        let mut m = ram.lock().unwrap();
+        m.write_word(0, enc_custom0(0, 0, 1, 0)).unwrap();
+        m.write_dword(0x1000, 0x1111_2222_3333_4444).unwrap();
+    }
+    let mut core = RiscvCore::new(ram.clone(), ram.clone());
+    core.set_isa_profile(IsaProfile::Rv64imafdc);
+    core.set_extensions(vec![ext], CompositionRoute::Bounded)
+        .unwrap();
+    core.reset(0, 0);
+    core.state_mut().regs[1] = 0x1000;
+
+    let tr = core.step_transition(true);
+    assert!(matches!(
+        tr.outcome,
+        StepOutcome::TrapEntered(t) if t.cause == Trap::Exception(ExceptionCause::IllegalInstruction)
+    ));
+    assert_eq!(
+        ram.lock().unwrap().read_dword(0x1000).unwrap(),
+        0x1111_2222_3333_4444,
+        "backing bytes must remain unchanged when a store is followed by a trap"
+    );
+    let Observation::Trap(trap_rec) = tr.observation.unwrap() else {
+        panic!("expected TrapRecord");
+    };
+    assert!(
+        trap_rec.effects.memory.iter().all(|m| m.write.is_none()),
+        "trap observation must contain zero explicit write effects"
+    );
+}
+
+#[test]
+fn e3_swallowed_budget_or_unknown_completion_still_fails_and_blocks_machine_grant() {
+    #[derive(Debug)]
+    struct SwallowingExt(ExtensionDescriptor);
+    impl IsaExtension for SwallowingExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.0
+        }
+        fn execute(
+            &self,
+            instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            let base = host.read_gpr(1);
+            match instr.claim_index {
+                // Attempts 2 loads (exceeding budget of 1), SWALLOWS the error, and returns Ok!
+                0 => {
+                    let _ = host.load(base, PhysicalWidth::Doubleword);
+                    let _ = host.load(base.wrapping_add(8), PhysicalWidth::Doubleword);
+                    Ok(ExtensionExecOutcome::default())
+                }
+                // Issues a 1-chunk store via store_multi_chunk (which hits UnknownCompletion),
+                // SWALLOWS the error, and returns Ok!
+                1 => {
+                    let _ = host.store_multi_chunk(&[ExtensionStoreChunk {
+                        vaddr: base,
+                        width: PhysicalWidth::Doubleword,
+                        bytes: 0x1234u64.to_le_bytes(),
+                    }]);
+                    Ok(ExtensionExecOutcome::default())
+                }
+                _ => Err(ExtensionExecError::illegal_instruction()),
+            }
+        }
+    }
+
+    let ext = Arc::new(SwallowingExt(ExtensionDescriptor {
+        id: ExtensionId::new("swallowing", "1.0"),
+        class: ExtensionClass::Custom,
+        encodings: vec![
+            EncodingClaim::new_32(0x0000_707F, 0x0000_000B),
+            EncodingClaim::new_32(0x0000_707F, 0x0000_100B),
+        ],
+        csrs: vec![],
+        has_state: false,
+        tracks_xs: false,
+        program_buffer_eligible: true,
+        budget: TransactionBudget {
+            max_data_translations: 1,
+            max_data_transactions: 2,
+        },
+    }));
+
+    // 1. Swallowed budget overshoot MUST still return SimulatorFailure!
+    let mut core = core_with_code(
+        &[enc_custom0(0, 0, 1, 0)],
+        IsaProfile::Rva23Scalar,
+        vec![ext.clone()],
+    );
+    core.state_mut().regs[1] = 0x1000;
+    assert!(
+        matches!(core.step_outcome(), StepOutcome::SimulatorFailure(_)),
+        "Hart-latched budget overshoot must override handler Ok return"
+    );
+
+    // 2. Swallowed UnknownCompletion at the deterministic Machine/TLM grant boundary:
+    //    returns SimulatorFailure, emits zero guest trap/retirement, and blocks the next grant!
+    use ruscv_sim::blocking::{
+        BlockingCommand, BlockingDebug, BlockingTarget, BlockingTransaction, Femtoseconds,
+    };
+    #[derive(Debug)]
+    struct UnknownOnWriteTarget(ZeroDelayRam);
+    impl BlockingTarget for UnknownOnWriteTarget {
+        fn b_transport(&self, tx: &mut BlockingTransaction<'_>) {
+            if tx.command() == BlockingCommand::Write {
+                tx.extension_mut().mark_outcome_unknown();
+                return;
+            }
+            self.0.b_transport(tx);
+        }
+        fn declared_max_delay(&self) -> Femtoseconds {
+            Femtoseconds::ZERO
+        }
+        fn transport_dbg(&self, dbg: &mut BlockingDebug<'_>) -> usize {
+            self.0.transport_dbg(dbg)
+        }
+        fn transport_reset(&self) -> bool {
+            self.0.transport_reset()
+        }
+    }
+
+    let mut bytes = vec![0u8; 0x2000];
+    // 0x00: ADDI x1, x0, 0 (actually load 0x8000_1000 via AUIPC + ADDI!)
+    let auipc_x1 = (1u32 << 12) | (1 << 7) | 0x17; // x1 = PC + 0x1000 = 0x8000_1000
+    let sw_ext = enc_custom0(1, 0, 1, 0);
+    bytes[0..4].copy_from_slice(&auipc_x1.to_le_bytes());
+    bytes[4..8].copy_from_slice(&sw_ext.to_le_bytes());
+
+    let mut cfg = MachineConfig::new(PlatformKind::Native);
+    cfg.isa = IsaProfile::Rva23Scalar;
+    cfg.transport = Transport::Tlm(Arc::new(UnknownOnWriteTarget(ZeroDelayRam::new())));
+    cfg.extensions = vec![ext];
+    let image = Arc::new(LoadImage::from_raw_binary(0x8000_0000, 0x8000_0000, &bytes).unwrap());
+    let machine = Machine::new(cfg);
+    machine.install(image).unwrap();
+    machine.resume().unwrap();
+
+    // Step 1: AUIPC x1, 1 -> retires cleanly.
+    let t0 = machine.step(true).unwrap();
+    assert!(matches!(
+        t0.hart().outcome,
+        StepOutcome::InstructionRetired(_)
+    ));
+    drop(t0);
+
+    // Step 2: sw_ext hits UnknownCompletion, swallows it, yet Machine MUST fail with SimulatorFailure
+    //         and zero guest observation, and block the next grant!
+    let t1 = machine.step(true).unwrap();
+    assert!(
+        matches!(t1.hart().outcome, StepOutcome::SimulatorFailure(_)),
+        "swallowed UnknownCompletion must still surface SimulatorFailure at Machine boundary"
+    );
+    assert!(t1.hart().observation.is_none());
+    assert!(t1.boundary().uncertain);
+    drop(t1);
+
+    // Step 3: Next deterministic grant MUST be blocked while unresolved!
+    assert!(
+        matches!(machine.step(true), Err(MachineError::UnknownCompletion)),
+        "unresolved UnknownCompletion must block the next deterministic Machine grant"
+    );
+}
+
+#[test]
+fn e1_e3_set_isa_profile_and_state_mut_replacement_keep_registry_and_state_synced() {
+    let (ext, _, _) = RefExtension::new(TransactionBudget::ZERO);
+    let mac = enc_custom0(0, 3, 1, 2);
+    let mut core = core_with_code(&[mac], IsaProfile::Rv64imafdc, vec![ext]);
+
+    // 1. Changing ISA profile after set_extensions re-validates and updates misa coherently.
+    core.set_isa_profile(IsaProfile::Rv64ima);
+    let expected_misa = IsaProfile::Rv64ima.misa_value() | ruscv_sim::csr::MISA_X_BIT;
+    assert_eq!(core.state().csr.read(machine::MISA).unwrap(), expected_misa);
+
+    // 2. Replacing CoreState via state_mut() with CoreState::default() must NOT panic on next step!
+    *core.state_mut() = ruscv_sim::CoreState::default();
+    core.state_mut().regs[1] = 10;
+    core.state_mut().regs[2] = 20;
+    let out = core.step_outcome();
+    assert!(
+        matches!(out, StepOutcome::InstructionRetired(_)),
+        "state_mut replacement must re-sync extension state without panicking, got {out:?}"
+    );
+    assert_eq!(core.state().regs[3], 30);
+}
+
+#[test]
+fn e3_dm_dmi_program_buffer_cmderr_3_for_pc_dep_and_guest_only_csr() {
+    // Guest-only extension with CSR 0x820 (`program_buffer_eligible: false`).
+    #[derive(Debug)]
+    struct GuestOnlyCsrExt(ExtensionDescriptor);
+    impl IsaExtension for GuestOnlyCsrExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.0
+        }
+        fn inspect_csr(
+            &self,
+            _state: &dyn ExtensionState,
+            addr: u16,
+            _ctx: CsrAccessContext,
+        ) -> Result<u64, CsrError> {
+            if addr == 0x820 {
+                Ok(0x42)
+            } else {
+                Err(CsrError::InvalidAddress(addr))
+            }
+        }
+        fn read_csr(
+            &self,
+            state: &mut dyn ExtensionState,
+            addr: u16,
+            ctx: CsrAccessContext,
+        ) -> Result<u64, CsrError> {
+            self.inspect_csr(state, addr, ctx)
+        }
+    }
+
+    let (ref_ext, _, _) = RefExtension::new(TransactionBudget::ZERO);
+    let guest_only_ext = Arc::new(GuestOnlyCsrExt(ExtensionDescriptor {
+        id: ExtensionId::new("guest_only_csr", "1.0"),
+        class: ExtensionClass::Custom,
+        encodings: vec![],
+        csrs: vec![CsrRange::single(0x820)],
+        has_state: false,
+        tracks_xs: false,
+        program_buffer_eligible: false,
+        budget: TransactionBudget::ZERO,
+    }));
+
+    const DMCONTROL: u8 = 0x10;
+    const ABSTRACTCS: u8 = 0x16;
+    const COMMAND: u8 = 0x17;
+    const PROGBUF0: u8 = 0x20;
+    const PROGBUF1: u8 = 0x21;
+    const EBREAK: u32 = 0x0010_0073;
+    // Abstract command: cmdtype=0, aarsize=3, postexec=1 (bit 18), transfer=0
+    const POSTEXEC_CMD: u32 = (3 << 20) | (1 << 18);
+
+    let mut core = core_with_code(
+        &[enc_addi(1, 0, 10), enc_addi(2, 0, 20), enc_addi(0, 0, 0)],
+        IsaProfile::Rv64imafdc,
+        vec![ref_ext, guest_only_ext],
+    );
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    core.state_mut().csr.write(machine::MCAUSE, 0x55).unwrap();
+    core.state_mut().csr.write(machine::MEPC, 0x66).unwrap();
+
+    let mut dm = ruscv_sim::DebugModule::new();
+    // Halt via DMCONTROL (dmactive=1 | haltreq=1<<31)
+    dm.dmi_write(&mut core, DMCONTROL, 1 | (1 << 31));
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::DebugHalted { .. }
+    ));
+    let mcycle_before = core.state().csr.read(machine::MCYCLE).unwrap();
+    let minstret_before = core.state().csr.read(machine::MINSTRET).unwrap();
+
+    let run_progbuf =
+        |dm: &mut ruscv_sim::DebugModule, core: &mut RiscvCore, w0: u32, w1: u32| -> u32 {
+            dm.dmi_write(core, PROGBUF0, w0);
+            dm.dmi_write(core, PROGBUF1, w1);
+            dm.dmi_write(core, COMMAND, POSTEXEC_CMD);
+            while dm.busy() {
+                let _ = dm.advance(core);
+            }
+            (dm.dmi_read(core, ABSTRACTCS) >> 8) & 0b111
+        };
+
+    // 1. Eligible custom instruction in PROGBUF0 completes with cmderr == 0 and counters unchanged.
+    let cmderr = run_progbuf(&mut dm, &mut core, enc_custom0(0, 3, 1, 2), EBREAK);
+    assert_eq!(cmderr, 0, "eligible custom op must complete with cmderr=0");
+    assert_eq!(core.state().regs[3], 30);
+    assert_eq!(
+        core.state().csr.read(machine::MCYCLE).unwrap(),
+        mcycle_before
+    );
+    assert_eq!(
+        core.state().csr.read(machine::MINSTRET).unwrap(),
+        minstret_before
+    );
+
+    // 2. PcDependent custom instruction in PROGBUF0 fails with cmderr == 3 and preserves guest trap CSRs.
+    let cmderr = run_progbuf(&mut dm, &mut core, enc_custom0(5, 4, 0, 0), EBREAK);
+    assert_eq!(
+        cmderr, 3,
+        "PcDependent custom op in program buffer must set cmderr=3"
+    );
+    assert_eq!(core.state().csr.read(machine::MCAUSE).unwrap(), 0x55);
+    assert_eq!(core.state().csr.read(machine::MEPC).unwrap(), 0x66);
+
+    // Clear cmderr (W1C bits 10:8).
+    dm.dmi_write(&mut core, ABSTRACTCS, 0b111 << 8);
+
+    // 3. Guest-only extension CSR (0x820) read via Zicsr in PROGBUF0 MUST also set cmderr == 3!
+    let cmderr = run_progbuf(&mut dm, &mut core, enc_csr(0b010, 5, 0x820, 0), EBREAK);
+    assert_eq!(
+        cmderr, 3,
+        "guest-only extension CSR in program buffer must set cmderr=3"
+    );
+    assert_eq!(core.state().csr.read(machine::MCAUSE).unwrap(), 0x55);
+    assert_eq!(core.state().csr.read(machine::MEPC).unwrap(), 0x66);
 }

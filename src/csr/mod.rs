@@ -447,6 +447,8 @@ pub struct CsrFile {
     ext_states: Vec<Box<dyn crate::ext::ExtensionState>>,
     /// Latched when a routed CSR bank write signals `invalidate_fast_cache`.
     pending_fast_cache_invalidation: bool,
+    /// True while executing a Debug Mode program-buffer instruction (`debug_execute`).
+    in_debug_program_buffer: bool,
 }
 
 impl Clone for CsrFile {
@@ -466,6 +468,7 @@ impl Clone for CsrFile {
             extensions: self.extensions.clone(),
             ext_states: self.ext_states.iter().map(|s| s.clone_box()).collect(),
             pending_fast_cache_invalidation: self.pending_fast_cache_invalidation,
+            in_debug_program_buffer: self.in_debug_program_buffer,
         }
     }
 }
@@ -518,6 +521,7 @@ impl CsrFile {
             extensions: None,
             ext_states: Vec::new(),
             pending_fast_cache_invalidation: false,
+            in_debug_program_buffer: false,
         }
     }
 
@@ -582,6 +586,29 @@ impl CsrFile {
     /// Drains any pending fast-cache invalidation signaled by a routed CSR write.
     pub(crate) fn take_fast_cache_invalidation(&mut self) -> bool {
         std::mem::replace(&mut self.pending_fast_cache_invalidation, false)
+    }
+
+    /// Marks whether CSR execution is currently inside a Debug Mode program buffer.
+    pub(crate) fn set_debug_program_buffer(&mut self, active: bool) {
+        self.in_debug_program_buffer = active;
+    }
+
+    /// Ensures `CsrFile`'s installed extension registry and per-Hart state vector stay
+    /// synchronized with the Hart's registry after control-plane state replacement (`state_mut`).
+    pub(crate) fn ensure_extensions_synced(
+        &mut self,
+        expected: &Option<std::sync::Arc<crate::ext::ExtensionRegistry>>,
+        isa: crate::machine::IsaProfile,
+    ) {
+        let in_sync = match (&self.extensions, expected) {
+            (None, None) => self.ext_states.is_empty(),
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b) && self.ext_states.len() == b.len(),
+            _ => false,
+        };
+        if !in_sync {
+            self.set_extensions(expected.clone());
+            self.set_isa(isa);
+        }
     }
 
     /// Borrows a registered extension's per-Hart state by index.
@@ -1104,8 +1131,13 @@ impl CsrFile {
             .as_ref()
             .and_then(|reg| reg.lookup_csr_owner(addr))
             .ok_or(CsrError::InvalidAddress(addr))?;
-        let ctx = self.access_context(false);
         let reg = self.extensions.as_ref().unwrap().clone();
+        if self.in_debug_program_buffer
+            && !reg.extensions()[owner].descriptor().program_buffer_eligible
+        {
+            return Err(CsrError::InvalidAddress(addr));
+        }
+        let ctx = self.access_context(false);
         reg.extensions()[owner].read_csr(self.ext_states[owner].as_mut(), addr, ctx)
     }
 
@@ -1171,8 +1203,14 @@ impl CsrFile {
             .as_ref()
             .and_then(|reg| reg.lookup_csr_owner(addr))
             .ok_or(CsrError::InvalidAddress(addr))?;
-        let ctx = self.access_context(is_debug_abstract);
         let reg = self.extensions.as_ref().unwrap().clone();
+        if self.in_debug_program_buffer
+            && !is_debug_abstract
+            && !reg.extensions()[owner].descriptor().program_buffer_eligible
+        {
+            return Err(CsrError::InvalidAddress(addr));
+        }
+        let ctx = self.access_context(is_debug_abstract);
         let outcome =
             reg.extensions()[owner].write_csr(self.ext_states[owner].as_mut(), addr, value, ctx)?;
         self.apply_side_effects(outcome.side_effects);
@@ -1342,8 +1380,13 @@ impl CsrFile {
             .as_ref()
             .and_then(|reg| reg.lookup_csr_owner(addr))
             .ok_or(CsrError::InvalidAddress(addr))?;
-        let ctx = self.access_context(false);
         let reg = self.extensions.as_ref().unwrap().clone();
+        if self.in_debug_program_buffer
+            && !reg.extensions()[owner].descriptor().program_buffer_eligible
+        {
+            return Err(CsrError::InvalidAddress(addr));
+        }
+        let ctx = self.access_context(false);
         let outcome =
             reg.extensions()[owner].write_csr(self.ext_states[owner].as_mut(), addr, value, ctx)?;
         self.apply_side_effects(outcome.side_effects);

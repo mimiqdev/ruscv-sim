@@ -53,11 +53,15 @@ pub enum ExtensionClass {
     Custom,
     /// Named ratified standard or draft standard extension.
     ///
-    /// Draft extensions leave `misa_bit: None` (so `misa.X` stays `0`). Ratified optional
-    /// standard extensions may declare their standard `misa` letter bit (`0..26`, excluding `X`).
+    /// Draft extensions (`ratified: false`) must leave `misa_bit: None` (so `misa.X` and all
+    /// standard `misa` letter bits remain unaffected). Ratified optional standard extensions
+    /// (`ratified: true`) may declare their authorized standard `misa` letter bit (`0..26`,
+    /// excluding `X`). Standard/draft extensions must not claim `custom-0..3` opcodes or
+    /// Privileged Spec §2.1 custom CSR ranges.
     StandardOrDraft {
         spec_name: String,
         spec_version: String,
+        ratified: bool,
         misa_bit: Option<u8>,
     },
 }
@@ -552,6 +556,16 @@ pub enum ExtensionConfigError {
     },
     #[error("extension `{ext}` declares invalid misa bit {bit}")]
     InvalidMisaBit { ext: String, bit: u8 },
+    #[error("draft extension `{ext}` cannot declare a standard misa bit ({bit})")]
+    DraftMisaBitNotAllowed { ext: String, bit: u8 },
+    #[error("standard/draft extension `{ext}` must cite non-empty spec_name and spec_version")]
+    MissingSpecCitation { ext: String },
+    #[error("standard/draft extension `{ext}` claim #{claim_index} cannot claim custom opcode space (example opcode {example_opcode:#04x})")]
+    StandardOpcodeInCustomSpace {
+        ext: String,
+        claim_index: usize,
+        example_opcode: u8,
+    },
     #[error("extension `{ext}` claim #{claim_index} collides with base profile `{profile}` encoding (example {example_word:#010x})")]
     BaseEncodingCollision {
         ext: String,
