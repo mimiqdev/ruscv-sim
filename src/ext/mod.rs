@@ -6,6 +6,9 @@
 //! per-turn physical transaction budgets before execution begins.
 
 pub mod oracle;
+pub mod zicond;
+
+pub use zicond::{zicond_extension, ZicondExtension};
 
 use crate::core::trap::ExceptionCause;
 use crate::core::PrivilegeMode;
@@ -356,6 +359,103 @@ impl ExtensionDescriptor {
     pub const fn tracks_vs(&self) -> bool {
         matches!(self.context_status, ContextStatusClass::VectorVs)
     }
+
+    /// True if this extension is a ratified standard extension (`StandardOrDraft { ratified: true, .. }`).
+    #[inline]
+    pub const fn is_ratified_standard(&self) -> bool {
+        matches!(
+            self.class,
+            ExtensionClass::StandardOrDraft { ratified: true, .. }
+        )
+    }
+}
+
+/// Mutable-state execution guard checked before a lowered fast op executes (ADR-0005 §2.4).
+///
+/// When a guard fails at execution time, `run_fast_batch` bails before the op with zero
+/// architectural effects so single-step executes that instruction exactly once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum FastExecutionGuard {
+    /// No mutable Hart status guard required (e.g., pure integer ops such as `Zicond`).
+    #[default]
+    None = 0,
+    /// Requires `mstatus.FS != Off` (and base FP enabled).
+    RequiresFsEnabled = 1,
+    /// Requires Hart-owned `mstatus.VS != Off`.
+    RequiresVsEnabled = 2,
+}
+
+impl FastExecutionGuard {
+    /// Decodes a compact `u8` tag stored inside `FastOp`.
+    #[inline]
+    pub const fn from_u8(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::None),
+            1 => Some(Self::RequiresFsEnabled),
+            2 => Some(Self::RequiresVsEnabled),
+            _ => None,
+        }
+    }
+}
+
+/// Closed set of side-effect-bounded scalar register-register primitives admitted by
+/// Phase 2 fast-path lowering (ADR-0005 §2.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FastScalarRrOp {
+    /// `Zicond` `czero.eqz`: `if rs2 == 0 { 0 } else { rs1 }`.
+    CzeroEqz = 0,
+    /// `Zicond` `czero.nez`: `if rs2 != 0 { 0 } else { rs1 }`.
+    CzeroNez = 1,
+}
+
+impl FastScalarRrOp {
+    /// Decodes a compact `u8` tag stored inside `FastOp`.
+    #[inline]
+    pub const fn from_u8(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::CzeroEqz),
+            1 => Some(Self::CzeroNez),
+            _ => None,
+        }
+    }
+
+    /// Single-source pure semantic evaluation shared between `IsaExtension::execute`
+    /// and `src/core/fast.rs`.
+    #[inline]
+    pub const fn eval(self, r1: u64, r2: u64) -> u64 {
+        match self {
+            Self::CzeroEqz => {
+                if r2 == 0 {
+                    0
+                } else {
+                    r1
+                }
+            }
+            Self::CzeroNez => {
+                if r2 != 0 {
+                    0
+                } else {
+                    r1
+                }
+            }
+        }
+    }
+}
+
+/// Closed, Hart-validated fast-path operation descriptor returned by a ratified
+/// `IsaExtension::lower_fast` hook (ADR-0005 §2.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastLoweredOp {
+    /// Pure scalar register-register op: `rd = op.eval(rs1, rs2)`.
+    ScalarRr {
+        op: FastScalarRrOp,
+        rd: u8,
+        rs1: u8,
+        rs2: u8,
+        guard: FastExecutionGuard,
+    },
 }
 
 /// Per-Hart architectural extension state stored inside `CoreState`/`CsrFile` (ADR-0005 §2.2.3).
@@ -516,6 +616,23 @@ pub trait IsaExtension: Send + Sync + fmt::Debug {
     /// Creates fresh per-Hart architectural state (called at composition and on every reset).
     fn init_state(&self) -> Box<dyn ExtensionState> {
         Box::new(EmptyExtensionState)
+    }
+
+    /// Returns `true` when this ratified standard module supplies optional fast-path
+    /// lowering via [`Self::lower_fast`] (ADR-0005 §2.4).
+    ///
+    /// Custom and unratified draft extensions are never admitted to the fast block cache
+    /// even if they override this method.
+    fn supports_fast_lowering(&self) -> bool {
+        false
+    }
+
+    /// Optional Phase 2 fast-path lowering hook for ratified standard modules (ADR-0005 §2.4).
+    ///
+    /// Returns a closed [`FastLoweredOp`] validated by the Hart's block builder, or `None`
+    /// to bail cleanly to single-step.
+    fn lower_fast(&self, _instr: ExtensionInstruction) -> Option<FastLoweredOp> {
+        None
     }
 
     /// Executes one matched instruction inside the Hart's staged transition boundary.
@@ -692,6 +809,8 @@ pub(crate) struct MatchedExtension {
 pub struct ExtensionRegistry {
     isa: IsaProfile,
     route: CompositionRoute,
+    /// Number of leading `extensions` entries originating from `isa.builtin_extensions()`.
+    builtin_count: usize,
     extensions: Vec<Arc<dyn IsaExtension>>,
     /// Direct 12-bit CSR address -> extension index lookup table (`None` = unmapped).
     csr_map: Box<[Option<u16>; 4096]>,
@@ -707,6 +826,8 @@ pub struct ExtensionRegistry {
     has_xs_extensions: bool,
     /// Index of the sole `ContextStatusClass::VectorVs` extension, if registered.
     vector_vs_ext_index: Option<usize>,
+    /// True if at least one ratified standard extension opted into Phase 2 fast-path lowering.
+    has_fast_lowering: bool,
 }
 
 impl ExtensionRegistry {
@@ -718,6 +839,7 @@ impl ExtensionRegistry {
         caller_extensions: Vec<Arc<dyn IsaExtension>>,
     ) -> Result<Self, ExtensionConfigError> {
         let mut extensions = isa.builtin_extensions();
+        let builtin_count = extensions.len();
         extensions.extend(caller_extensions);
         oracle::validate_extensions(isa, route, &extensions)?;
 
@@ -728,6 +850,7 @@ impl ExtensionRegistry {
         let mut extra_misa_bits = 0u64;
         let mut has_xs_extensions = false;
         let mut vector_vs_ext_index = None;
+        let mut has_fast_lowering = false;
 
         for (ext_idx, ext) in extensions.iter().enumerate() {
             let desc = ext.descriptor();
@@ -747,6 +870,9 @@ impl ExtensionRegistry {
             if desc.tracks_vs() {
                 vector_vs_ext_index = Some(ext_idx);
             }
+            if desc.is_ratified_standard() && ext.supports_fast_lowering() {
+                has_fast_lowering = true;
+            }
             for (claim_idx, &claim) in desc.encodings.iter().enumerate() {
                 match claim.length {
                     InstructionLength::Len16 => claims_16.push((ext_idx, claim_idx, claim)),
@@ -763,6 +889,7 @@ impl ExtensionRegistry {
         Ok(Self {
             isa,
             route,
+            builtin_count,
             extensions,
             csr_map,
             claims_16,
@@ -771,6 +898,7 @@ impl ExtensionRegistry {
             extra_misa_bits,
             has_xs_extensions,
             vector_vs_ext_index,
+            has_fast_lowering,
         })
     }
 
@@ -794,9 +922,67 @@ impl ExtensionRegistry {
         self.extensions.len()
     }
 
-    /// Registered extension slice.
+    /// Registered extension slice (built-in profile recipe modules followed by caller additions).
     pub fn extensions(&self) -> &[Arc<dyn IsaExtension>] {
         &self.extensions
+    }
+
+    /// Caller-supplied extension slice (excluding built-in recipe modules for `self.isa()`).
+    pub fn caller_extensions(&self) -> &[Arc<dyn IsaExtension>] {
+        &self.extensions[self.builtin_count..]
+    }
+
+    /// True if at least one ratified standard extension in this registry opted into Phase 2
+    /// fast-path lowering.
+    #[inline]
+    pub const fn has_fast_lowering(&self) -> bool {
+        self.has_fast_lowering
+    }
+
+    /// Attempts Hart-validated Phase 2 fast-path lowering for an unclaimed raw instruction
+    /// encoding (ADR-0005 §2.4).
+    ///
+    /// Returns `None` immediately when no ratified module opted into fast lowering, or when
+    /// the matched module is custom/draft, non-atomic, non-`RegisterCsrData`, returns out-of-range
+    /// register indices, or omits a required `VS` guard.
+    #[inline]
+    pub(crate) fn lower_fast(&self, raw: u32, length_bytes: u8) -> Option<FastLoweredOp> {
+        if !self.has_fast_lowering {
+            return None;
+        }
+        let matched = self.lookup_instruction(raw, length_bytes)?;
+        if matched.claim.atomicity != ExecutionAtomicity::AtomicInstruction
+            || matched.claim.kind != InstructionKind::RegisterCsrData
+        {
+            return None;
+        }
+        let ext = &self.extensions[matched.ext_index];
+        let desc = ext.descriptor();
+        if !desc.is_ratified_standard() || !ext.supports_fast_lowering() || desc.tracks_xs() {
+            return None;
+        }
+        let lowered = ext.lower_fast(ExtensionInstruction {
+            raw,
+            length: matched.claim.length,
+            claim_index: matched.claim_index,
+        })?;
+        match lowered {
+            FastLoweredOp::ScalarRr {
+                rd,
+                rs1,
+                rs2,
+                guard,
+                ..
+            } => {
+                if rd >= 32 || rs1 >= 32 || rs2 >= 32 {
+                    return None;
+                }
+                if desc.tracks_vs() && guard != FastExecutionGuard::RequiresVsEnabled {
+                    return None;
+                }
+                Some(lowered)
+            }
+        }
     }
 
     /// Composed `misa` value for this profile + extension set (ADR-0005 §2.1.7).
@@ -866,6 +1052,9 @@ impl ExtensionRegistry {
 #[cfg(test)]
 #[path = "fast_fallback_tests.rs"]
 mod fast_fallback_tests;
+#[cfg(test)]
+#[path = "phase2_fast_lowering_tests.rs"]
+mod phase2_fast_lowering_tests;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
