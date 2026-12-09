@@ -6,7 +6,7 @@
 //! and §5.5 (approved P2a-precise).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use thiserror::Error;
 
@@ -69,158 +69,384 @@ pub trait MemoryInterface {
     fn size(&self) -> usize;
 }
 
-/// The committed-write version recorded for bytes no write has covered yet.
-///
-/// The version clock starts above this sentinel, so version zero on a byte
-/// means exactly "no committed write has covered this byte".
-const NEVER_COMMITTED_VERSION: u64 = 0;
+/// Sentinel token reserved for invalid/never-issued reservation snapshots.
+const INVALID_RESERVATION_TOKEN: u64 = 0;
 
-/// Storage-level committed-write bookkeeping (dev-plan §5.2 M1, §5.5 P2a-precise).
+/// Number of 1-byte saturating buckets in the 4,096-slot counting bloom filter
+/// (4 KiB, O(1) insert/check/remove with zero rebuild unless a bucket saturates).
+const WATCH_BLOOM_SLOTS: usize = 4096;
+
+#[inline(always)]
+const fn watch_bloom_index(line: u64) -> usize {
+    (line.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize
+}
+
+/// Per-span watch metadata tracked inside [`CommittedWriteBookkeeping`].
+#[derive(Debug, Clone, Copy)]
+struct WatchEntry {
+    token: u64,
+    epoch: u64,
+    refs: u64,
+    overflowed: bool,
+}
+
+/// Byte-precise committed-write reservation bookkeeping for `SimpleMemory`
+/// (dev-plan §5.2 M1, §5.5 P2a-precise).
 ///
-/// Every write that commits bytes records the last committed-write version of
-/// each covered byte as a disjoint, sorted interval map keyed by span start.
-/// A load-reserved captures the exact per-byte versions of its span inside
-/// the same critical section as its read; a store-conditional re-checks them
-/// inside its own critical section, so a conditional store fails iff a
-/// committed write overlapped the reserved span.  This is the approved
-/// P2a-precise bookkeeping: a standalone coarse or global counter is
-/// deliberately not used, because it would fail a store-conditional whose
-/// reservation was never overlapped.
+/// Tracks only the currently live (not-yet-overwritten) `LR` watched spans in a
+/// `BTreeMap<(start, end), WatchEntry>`, fronted by a lazily allocated
+/// 4,096-bucket (4 KiB) counting 64-byte-line bloom filter:
+///
+/// * When no reservation is active (`active.is_empty()`), ordinary stores do
+///   zero bookkeeping work (`has_active_watches() == false`).
+/// * When reservations are active, a store checks one byte in `watch_bloom` in
+///   O(1) (~1 ns) and only queries `active` on a non-zero bucket, removing
+///   overlapped spans via a bounded range query `[offset - (max_watch_len - 1), end)`
+///   and decrementing their bloom buckets in O(1) (rebuilding only on the
+///   vanishingly rare `u8::MAX` bucket saturation).
+/// * Duplicate `LR` snapshots on the same span before an overlapping write
+///   reuse the existing `(token, wrap_epoch)` with a reference count, and
+///   superseded/discarded Hart reservations release their watches immediately.
+/// * Tokens use a deterministic 128-bit `(token, wrap_epoch)` counter per
+///   storage instance: identical runs produce byte-identical snapshots (as
+///   required by observation-off/on parity) while `u64::MAX` wraparound
+///   advances `wrap_epoch` so pre-wrap snapshots never alias post-wrap watches.
+/// * This preserves exact P2a byte-level precision: a `SC` fails iff a
+///   committed write overlapped its reserved byte span, with zero false
+///   invalidations from non-overlapping writes.
 ///
 /// The structure lives under the same `RwLock` as the bytes themselves, so a
-/// commit and its bookkeeping bump are one lock-held sequence with no
-/// observable gap, and reads never take a second lock while a critical
-/// section holds the first.
+/// commit and its bookkeeping update are one lock-held sequence with no
+/// observable gap.
 #[derive(Debug, Default)]
 struct CommittedWriteBookkeeping {
-    /// Disjoint sorted byte intervals `start -> (end_exclusive, version)`.
-    /// Every interval records the version of the most recent committed write
-    /// covering it; intervals never overlap and never touch with equal
-    /// versions coalesced across commits (versions differ per commit, so
-    /// adjacency carries no merge meaning).
-    versions: BTreeMap<u64, (u64, u64)>,
-    /// Monotonic committed-write clock.  `NEVER_COMMITTED_VERSION` is
-    /// reserved for never-written bytes; the first commit issues version 1.
-    next_version: u64,
+    /// Active (not-yet-overwritten) watched spans `(start, end) -> WatchEntry`.
+    active: BTreeMap<(u64, u64), WatchEntry>,
+    /// 4,096-bucket counting bloom filter over 64-byte line indices `(addr >> 6)`
+    /// covered by `active`. Lazily allocated on first `snapshot`.
+    watch_bloom: Option<Box<[u8; WATCH_BLOOM_SLOTS]>>,
+    /// Maximum byte length among entries in `active` (0 when `active` is empty).
+    max_watch_len: u64,
+    /// High 64 bits of the deterministic per-storage monotonic token counter
+    /// (incremented when `next_token` wraps `u64::MAX`).
+    wrap_epoch: u64,
+    /// Low 64 bits of the monotonic token counter (`INVALID_RESERVATION_TOKEN` = 0 is never issued).
+    next_token: u64,
 }
 
 impl CommittedWriteBookkeeping {
-    /// Returns the last committed-write version covering one byte offset, or
-    /// `NEVER_COMMITTED_VERSION` when no committed write has covered it.
-    fn byte_version(&self, offset: u64) -> u64 {
-        if let Some((_, &(end, version))) = self.versions.range(..=offset).next_back() {
-            if offset < end {
-                return version;
-            }
-        }
-        NEVER_COMMITTED_VERSION
+    #[inline(always)]
+    fn has_active_watches(&self) -> bool {
+        !self.active.is_empty()
     }
 
-    /// Records one committed byte span under a fresh version.
+    fn rebuild_bloom(&mut self) {
+        let mut max_len = 0u64;
+        if let Some(bloom) = self.watch_bloom.as_deref_mut() {
+            bloom.fill(0);
+            for &(start, end) in self.active.keys() {
+                max_len = max_len.max(end - start);
+                let line0 = start >> 6;
+                let line1 = (end - 1) >> 6;
+                for line in line0..=line1 {
+                    let idx = watch_bloom_index(line);
+                    bloom[idx] = bloom[idx].saturating_add(1);
+                }
+            }
+        }
+        self.max_watch_len = max_len;
+    }
+
+    /// Records one committed byte span `[offset, offset + len)` and invalidates
+    /// every active watched span overlapping it.
     ///
-    /// An empty or wrapping span commits no bytes and bumps nothing.  The
-    /// interval map is split at the span boundaries first, so the covered
-    /// intervals can be dropped without stranding a partial overlap.
+    /// An empty or wrapping span commits no bytes and invalidates nothing.
+    #[inline(always)]
     fn commit(&mut self, offset: u64, len: usize) {
-        if len == 0 {
+        if self.active.is_empty() || len == 0 {
             return;
         }
         let Some(end) = offset.checked_add(len as u64) else {
             return;
         };
-        self.next_version += 1;
-        let version = self.next_version;
-
-        // Split the interval containing the span start: keep only the prefix
-        // before the offset.  When that same interval extends past the span's
-        // exclusive end, record its suffix there; disjoint intervals mean no
-        // other key can occupy `end` yet, so this never overwrites a later
-        // interval.
-        if let Some((&start, &(existing_end, existing_version))) =
-            self.versions.range(..=offset).next_back()
-        {
-            if start < offset && offset < existing_end {
-                self.versions.insert(start, (offset, existing_version));
-                if existing_end > end {
-                    self.versions.insert(end, (existing_end, existing_version));
+        let line0 = offset >> 6;
+        let line1 = (end - 1) >> 6;
+        if line0 == line1 {
+            if let Some(bloom) = self.watch_bloom.as_deref() {
+                if bloom[watch_bloom_index(line0)] == 0 {
+                    return;
                 }
             }
         }
-        // Split the interval containing the exclusive span end so nothing
-        // crosses it.  An interval keyed exactly at `end` never contains the
-        // end byte and needs no split; `insert` here only fills the key this
-        // split itself creates, so it cannot clobber a live record.
-        if let Some((&start, &(existing_end, existing_version))) =
-            self.versions.range(..=end).next_back()
-        {
-            if start < end && end < existing_end {
-                self.versions.insert(start, (end, existing_version));
-                self.versions.insert(end, (existing_end, existing_version));
-            }
-        }
-        // Drop every interval fully covered by the new span, then insert the
-        // fresh record.  The splits above guarantee no interval crosses the
-        // boundaries, so every covered interval starts in `offset..end`.
-        // The bounded range scan costs `O(log N + k)` and removing `k` covered
-        // keys costs `O(k log N)` (`O(log N)` for disjoint/point writes),
-        // avoiding `O(N)` full-map scans on large OS workloads.
-        let mut stack_keys = [0u64; 8];
-        let mut stack_len = 0usize;
-        let mut overflow_keys: Vec<u64> = Vec::new();
-        for (&start, &(existing_end, _)) in self.versions.range(offset..end) {
-            if existing_end <= end {
-                if stack_len < stack_keys.len() {
-                    stack_keys[stack_len] = start;
-                    stack_len += 1;
-                } else {
-                    overflow_keys.push(start);
-                }
-            }
-        }
-        for &key in &stack_keys[..stack_len] {
-            self.versions.remove(&key);
-        }
-        for key in overflow_keys {
-            self.versions.remove(&key);
-        }
-        self.versions.insert(offset, (end, version));
+        self.commit_slow(offset, end);
     }
 
-    /// Returns the exact per-byte versions of `offset..offset + len` as
-    /// opaque little-endian version bytes (eight bytes per covered byte).
-    fn snapshot(&self, offset: u64, len: usize) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(len * 8);
-        for i in 0..len {
-            bytes.extend_from_slice(&self.byte_version(offset + i as u64).to_le_bytes());
+    #[cold]
+    #[inline(never)]
+    fn commit_slow(&mut self, offset: u64, end: u64) {
+        let lo = offset.saturating_sub(self.max_watch_len.saturating_sub(1));
+        let mut stack_keys = [(0u64, 0u64); 8];
+        let mut stack_len = 0usize;
+        let mut overflow_keys: Vec<(u64, u64)> = Vec::new();
+        for (&(start, span_end), _) in self.active.range((lo, 0)..(end, 0)) {
+            if offset < span_end && end > start {
+                if stack_len < stack_keys.len() {
+                    stack_keys[stack_len] = (start, span_end);
+                    stack_len += 1;
+                } else {
+                    overflow_keys.push((start, span_end));
+                }
+            }
+        }
+        if stack_len == 0 {
+            return;
+        }
+        let mut need_rebuild = false;
+        let mut removed_max_len = false;
+        let mut remove_span = |(start, span_end): (u64, u64)| {
+            if self.active.remove(&(start, span_end)).is_some() {
+                if span_end - start == self.max_watch_len {
+                    removed_max_len = true;
+                }
+                if let Some(bloom) = self.watch_bloom.as_deref_mut() {
+                    let line0 = start >> 6;
+                    let line1 = (span_end - 1) >> 6;
+                    for line in line0..=line1 {
+                        let idx = watch_bloom_index(line);
+                        if bloom[idx] == u8::MAX {
+                            need_rebuild = true;
+                        } else {
+                            bloom[idx] -= 1;
+                        }
+                    }
+                }
+            }
+        };
+        for &key in &stack_keys[..stack_len] {
+            remove_span(key);
+        }
+        for key in overflow_keys {
+            remove_span(key);
+        }
+        if self.active.is_empty() {
+            if let Some(bloom) = self.watch_bloom.as_deref_mut() {
+                if need_rebuild {
+                    bloom.fill(0);
+                }
+            }
+            self.max_watch_len = 0;
+        } else if need_rebuild {
+            self.rebuild_bloom();
+        } else if removed_max_len {
+            // Recompute `max_watch_len` only when an entry equal to the
+            // previous maximum was removed (for RISC-V LR.W/LR.D all spans are
+            // 4 or 8 bytes; keeping an upper bound is also safe, so cap the
+            // recomputation only when `active` is small).
+            if self.active.len() <= 16 {
+                self.max_watch_len = self.active.keys().map(|&(s, e)| e - s).max().unwrap_or(0);
+            }
+        }
+    }
+
+    #[inline(always)]
+    const fn snapshot_byte_len(len: usize) -> usize {
+        if len == 0 {
+            0
+        } else if len == 1 {
+            16
+        } else {
+            len * 8
+        }
+    }
+
+    /// Registers a watched span `[offset, offset + len)` and returns an opaque
+    /// `max(len, 2) * 8`-byte snapshot encoding the full 128-bit `(token, wrap_epoch)`.
+    fn snapshot(&mut self, offset: u64, len: usize) -> Vec<u8> {
+        let end = offset.checked_add(len as u64).unwrap_or(offset);
+        let (token, epoch) = if len == 0 || end == offset {
+            (INVALID_RESERVATION_TOKEN, 0)
+        } else if let Some(existing) = self.active.get_mut(&(offset, end)) {
+            if let Some(next) = existing.refs.checked_add(1) {
+                existing.refs = next;
+            } else {
+                existing.overflowed = true;
+            }
+            (existing.token, existing.epoch)
+        } else {
+            match self.next_token.checked_add(1) {
+                Some(next) => self.next_token = next,
+                None => {
+                    // Advance wrap_epoch on u64::MAX wrap so no pre-wrap
+                    // snapshot can ever alias a post-wrap watch.
+                    self.wrap_epoch = self.wrap_epoch.wrapping_add(1);
+                    self.next_token = 1;
+                }
+            }
+            let pair = (self.next_token, self.wrap_epoch);
+            let bloom = self
+                .watch_bloom
+                .get_or_insert_with(|| Box::new([0u8; WATCH_BLOOM_SLOTS]));
+            let line0 = offset >> 6;
+            let line1 = (end - 1) >> 6;
+            for line in line0..=line1 {
+                let idx = watch_bloom_index(line);
+                bloom[idx] = bloom[idx].saturating_add(1);
+            }
+            self.max_watch_len = self.max_watch_len.max(end - offset);
+            self.active.insert(
+                (offset, end),
+                WatchEntry {
+                    token: pair.0,
+                    epoch: pair.1,
+                    refs: 1,
+                    overflowed: false,
+                },
+            );
+            pair
+        };
+        let byte_len = Self::snapshot_byte_len(len);
+        let mut bytes = Vec::with_capacity(byte_len);
+        if byte_len >= 16 {
+            let mixed = token ^ epoch;
+            bytes.extend_from_slice(&token.to_le_bytes());
+            bytes.extend_from_slice(&epoch.to_le_bytes());
+            let mixed_bytes = mixed.to_le_bytes();
+            let lanes = byte_len / 8;
+            for _ in 2..lanes {
+                bytes.extend_from_slice(&mixed_bytes);
+            }
         }
         bytes
     }
 
-    /// Returns `Ok(true)` when the span's current per-byte versions differ
-    /// from the snapshot — the exact committed-overlap check — or `Err` when
-    /// the snapshot cannot describe the span.
+    fn snapshot_matches(len: usize, snapshot: &[u8], live_token: u64, live_epoch: u64) -> bool {
+        let expected_len = Self::snapshot_byte_len(len);
+        if live_token == INVALID_RESERVATION_TOKEN
+            || expected_len < 16
+            || snapshot.len() != expected_len
+        {
+            return false;
+        }
+        let lane0 = u64::from_le_bytes(
+            snapshot[0..8]
+                .try_into()
+                .expect("snapshot is at least sixteen bytes"),
+        );
+        let lane1 = u64::from_le_bytes(
+            snapshot[8..16]
+                .try_into()
+                .expect("snapshot is at least sixteen bytes"),
+        );
+        if lane0 != live_token || lane1 != live_epoch {
+            return false;
+        }
+        let expected_mixed = live_token ^ live_epoch;
+        let lanes = expected_len / 8;
+        for i in 2..lanes {
+            let lane = u64::from_le_bytes(
+                snapshot[i * 8..i * 8 + 8]
+                    .try_into()
+                    .expect("snapshot is a multiple of eight bytes"),
+            );
+            if lane != expected_mixed {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Releases one caller's hold on a previously issued reservation snapshot
+    /// (for example when the Hart replaces an `LR` with a new `LR` or discards
+    /// its reservation on a failed `SC`/reset). Only decrements/removes the
+    /// exact matching `(token, wrap_epoch)` watch so other callers' watches
+    /// remain intact.
+    fn release_snapshot(&mut self, offset: u64, len: usize, snapshot: &[u8]) {
+        if len == 0 || snapshot.len() != Self::snapshot_byte_len(len) {
+            return;
+        }
+        let Some(end) = offset.checked_add(len as u64) else {
+            return;
+        };
+        let should_remove = match self.active.get_mut(&(offset, end)) {
+            Some(entry) if Self::snapshot_matches(len, snapshot, entry.token, entry.epoch) => {
+                if entry.overflowed {
+                    false
+                } else {
+                    entry.refs -= 1;
+                    entry.refs == 0
+                }
+            }
+            _ => false,
+        };
+        if !should_remove {
+            return;
+        }
+        self.active.remove(&(offset, end));
+        let mut need_rebuild = false;
+        if let Some(bloom) = self.watch_bloom.as_deref_mut() {
+            let line0 = offset >> 6;
+            let line1 = (end - 1) >> 6;
+            for line in line0..=line1 {
+                let idx = watch_bloom_index(line);
+                if bloom[idx] == u8::MAX {
+                    need_rebuild = true;
+                } else {
+                    bloom[idx] -= 1;
+                }
+            }
+            if self.active.is_empty() && need_rebuild {
+                bloom.fill(0);
+                need_rebuild = false;
+            }
+        }
+        if self.active.is_empty() {
+            self.max_watch_len = 0;
+        } else if need_rebuild {
+            self.rebuild_bloom();
+        } else if end - offset == self.max_watch_len && self.active.len() <= 16 {
+            self.max_watch_len = self.active.keys().map(|&(s, e)| e - s).max().unwrap_or(0);
+        }
+    }
+
+    /// Returns `Ok(true)` when any committed write overlapped `[offset, offset + len)`
+    /// since `snapshot` was captured, `Ok(false)` when the span is still intact,
+    /// or `Err` when `snapshot` cannot describe the span.
     fn span_overwritten(
         &self,
         offset: u64,
         len: usize,
         snapshot: &[u8],
     ) -> Result<bool, MemoryError> {
-        if snapshot.is_empty() || snapshot.len() != len * 8 {
+        if len == 0 || snapshot.len() != Self::snapshot_byte_len(len) {
             return Err(MemoryError::Protocol(
                 "committed-write snapshot does not match the reserved span".into(),
             ));
         }
-        for i in 0..len {
-            let recorded = u64::from_le_bytes(
-                snapshot[i * 8..i * 8 + 8]
-                    .try_into()
-                    .expect("snapshot is a multiple of eight bytes"),
-            );
-            if recorded != self.byte_version(offset + i as u64) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let Some(end) = offset.checked_add(len as u64) else {
+            return Ok(true);
+        };
+        let Some(&entry) = self.active.get(&(offset, end)) else {
+            return Ok(true);
+        };
+        Ok(!Self::snapshot_matches(
+            len,
+            snapshot,
+            entry.token,
+            entry.epoch,
+        ))
+    }
+}
+
+/// Concrete zero-vtable hook passed into fast-path batched execution so
+/// `finish_store!` inlines the O(1) bloom check directly without `dyn FnMut`.
+pub(crate) struct FastWriteRecorder<'a> {
+    bookkeeping: &'a mut CommittedWriteBookkeeping,
+}
+
+impl FastWriteRecorder<'_> {
+    #[inline(always)]
+    pub(crate) fn record(&mut self, offset: u64, len: usize) {
+        self.bookkeeping.commit(offset, len);
     }
 }
 
@@ -258,9 +484,6 @@ pub struct SimpleMemory {
     storage: RwLock<MemoryStorage>,
     /// Memory size
     size: usize,
-    /// True once any load-reserved snapshot has been taken from this storage.
-    /// Before that, ordinary stores skip `BTreeMap` interval bookkeeping.
-    reservations_tracked: AtomicBool,
     /// Monotonic counter bumped on every committed write to this storage.
     write_generation: Arc<AtomicU64>,
 }
@@ -297,7 +520,6 @@ impl SimpleMemory {
                 bookkeeping: CommittedWriteBookkeeping::default(),
             }),
             size,
-            reservations_tracked: AtomicBool::new(false),
             write_generation: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -316,7 +538,6 @@ impl SimpleMemory {
                 bookkeeping: CommittedWriteBookkeeping::default(),
             }),
             size,
-            reservations_tracked: AtomicBool::new(false),
             write_generation: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -334,18 +555,14 @@ impl SimpleMemory {
     /// storage's `write_generation` is incremented by exactly 1.
     pub(crate) fn with_fast_slice<R>(
         &self,
-        f: impl FnOnce(&mut [u8], bool, u64, &mut dyn FnMut(u64, usize)) -> (R, bool),
+        f: impl FnOnce(&mut [u8], bool, u64, &mut FastWriteRecorder<'_>) -> (R, bool),
     ) -> R {
         let mut storage = self.storage.write().unwrap();
-        let track = self.reservations_tracked.load(Ordering::Acquire);
         let write_gen = self.write_generation.load(Ordering::Acquire);
         let MemoryStorage { data, bookkeeping } = &mut *storage;
-        let mut record_write = |offset: u64, len: usize| {
-            if track {
-                bookkeeping.commit(offset, len);
-            }
-        };
-        let (result, wrote_ram) = f(data, track, write_gen, &mut record_write);
+        let track = bookkeeping.has_active_watches();
+        let mut recorder = FastWriteRecorder { bookkeeping };
+        let (result, wrote_ram) = f(data, track, write_gen, &mut recorder);
         if wrote_ram {
             self.write_generation.fetch_add(1, Ordering::Release);
         }
@@ -355,9 +572,7 @@ impl SimpleMemory {
     #[inline]
     fn record_commit(&self, storage: &mut MemoryStorage, offset: u64, len: usize) {
         self.write_generation.fetch_add(1, Ordering::Release);
-        if self.reservations_tracked.load(Ordering::Acquire) {
-            storage.bookkeeping.commit(offset, len);
-        }
+        storage.bookkeeping.commit(offset, len);
     }
 
     // Bounds precede alignment; retain the original guest offset in errors.
@@ -523,8 +738,7 @@ impl SimpleMemory {
             .checked_add(width)
             .ok_or(MemoryError::InvalidAddress(offset))?;
 
-        let storage = self.storage.read().unwrap();
-        self.reservations_tracked.store(true, Ordering::Release);
+        let mut storage = self.storage.write().unwrap();
         let mut old = [0u8; 8];
         old[..width].copy_from_slice(&storage.data[index..end]);
         let snapshot = storage.bookkeeping.snapshot(offset, width);
@@ -597,6 +811,26 @@ impl SimpleMemory {
         storage.data[index..end].copy_from_slice(payload);
         self.record_commit(&mut storage, offset, width);
         Ok(true)
+    }
+
+    /// Releases one superseded or discarded reservation snapshot so its watch
+    /// does not linger in `active` or keep fast-path store tracking enabled.
+    pub(crate) fn release_reservation_snapshot(
+        &self,
+        reserved_offset: u64,
+        reserved_width: usize,
+        snapshot: &[u8],
+    ) {
+        let mut storage = self.storage.write().unwrap();
+        storage
+            .bookkeeping
+            .release_snapshot(reserved_offset, reserved_width, snapshot);
+    }
+
+    /// Returns the number of live reservation watches currently tracked.
+    #[cfg(test)]
+    pub(crate) fn active_reservation_watch_count(&self) -> usize {
+        self.storage.read().unwrap().bookkeeping.active.len()
     }
 
     /// Alias for [`Self::read_bytes`] for native raw-target callers.
@@ -777,48 +1011,164 @@ mod tests {
     }
 
     #[test]
-    fn committed_write_bookkeeping_handles_splits_overlaps_and_coalescing() {
+    fn committed_write_bookkeeping_handles_overlaps_disjoint_and_wide_writes() {
         let mut bk = CommittedWriteBookkeeping::default();
-        // Initial wide span [0, 64) -> v1
-        bk.commit(0, 64);
-        assert_eq!(bk.versions.len(), 1);
-        for off in 0..64 {
-            assert_eq!(bk.byte_version(off), 1);
-        }
-        // Interior split [16, 32) -> v2 produces 3 disjoint intervals: [0,16), [16,32), [32,64)
-        bk.commit(16, 16);
-        assert_eq!(bk.versions.len(), 3);
-        for off in 0..16 {
-            assert_eq!(bk.byte_version(off), 1);
-        }
-        for off in 16..32 {
-            assert_eq!(bk.byte_version(off), 2);
-        }
-        for off in 32..64 {
-            assert_eq!(bk.byte_version(off), 1);
-        }
-        // Boundary-crossing write [8, 48) -> v3 splits [0,16) and [32,64) and drops [16,32)
-        bk.commit(8, 40);
-        assert_eq!(bk.versions.len(), 3);
-        for off in 0..8 {
-            assert_eq!(bk.byte_version(off), 1);
-        }
-        for off in 8..48 {
-            assert_eq!(bk.byte_version(off), 3);
-        }
-        for off in 48..64 {
-            assert_eq!(bk.byte_version(off), 1);
-        }
-        // Full-cover write spanning >8 existing intervals exercises overflow_keys removal
-        for i in 0..16u64 {
-            bk.commit(100 + i * 4, 4);
-        }
-        assert_eq!(bk.versions.len(), 3 + 16);
-        bk.commit(100, 64);
-        assert_eq!(bk.versions.len(), 3 + 1);
-        let snap = bk.snapshot(100, 8);
-        assert!(!bk.span_overwritten(100, 8, &snap).unwrap());
+        assert!(!bk.has_active_watches());
+
+        // Watching [100, 108) registers one active span; duplicate snapshot
+        // before any overlapping write shares it without growing `active`.
+        let snap1 = bk.snapshot(100, 8);
+        let snap1_dup = bk.snapshot(100, 8);
+        assert_eq!(snap1, snap1_dup);
+        assert!(bk.has_active_watches());
+        assert_eq!(bk.active.len(), 1);
+
+        // Adjacent non-overlapping writes [92, 100) and [108, 116) keep it intact.
+        bk.commit(92, 8);
+        bk.commit(108, 8);
+        assert!(!bk.span_overwritten(100, 8, &snap1).unwrap());
+        assert!(!bk.span_overwritten(100, 8, &snap1_dup).unwrap());
+
+        // A second disjoint watched span [200, 204) is tracked independently.
+        let snap2 = bk.snapshot(200, 4);
+        assert_eq!(bk.active.len(), 2);
+
+        // A 1-byte interior write to [104, 105) invalidates snap1 (and its
+        // duplicate) while leaving snap2 intact.
         bk.commit(104, 1);
-        assert!(bk.span_overwritten(100, 8, &snap).unwrap());
+        assert!(bk.span_overwritten(100, 8, &snap1).unwrap());
+        assert!(bk.span_overwritten(100, 8, &snap1_dup).unwrap());
+        assert!(!bk.span_overwritten(200, 4, &snap2).unwrap());
+        assert_eq!(bk.active.len(), 1);
+
+        // A wide multi-line write [128, 256) invalidates snap2 and drains active.
+        bk.commit(128, 128);
+        assert!(bk.span_overwritten(200, 4, &snap2).unwrap());
+        assert!(!bk.has_active_watches());
+        assert!(bk
+            .watch_bloom
+            .as_deref()
+            .is_none_or(|b| b.iter().all(|&w| w == 0)));
+
+        // A cross-line 8-byte watch [60, 68) invalidates on either line.
+        let snap_cross = bk.snapshot(60, 8);
+        bk.commit(64, 4);
+        assert!(bk.span_overwritten(60, 8, &snap_cross).unwrap());
+        assert!(!bk.has_active_watches());
+
+        // Malformed snapshot length returns Protocol error.
+        assert!(matches!(
+            bk.span_overwritten(100, 8, &[0u8; 8]),
+            Err(MemoryError::Protocol(_))
+        ));
+
+        // Stress with 4,096 disjoint watched spans removed one by one:
+        // counting bloom decrements in O(1) and drains cleanly to all zeros.
+        let mut snaps = Vec::with_capacity(4096);
+        for i in 0..4096u64 {
+            let off = 0x1000 + i * 64;
+            snaps.push((off, bk.snapshot(off, 8)));
+        }
+        assert_eq!(bk.active.len(), 4096);
+        bk.commit(0x1000 + 250 * 64 + 7, 1);
+        assert!(bk.span_overwritten(snaps[250].0, 8, &snaps[250].1).unwrap());
+        assert!(!bk.span_overwritten(snaps[249].0, 8, &snaps[249].1).unwrap());
+        assert!(!bk.span_overwritten(snaps[251].0, 8, &snaps[251].1).unwrap());
+        assert_eq!(bk.active.len(), 4095);
+        for &(off, _) in &snaps {
+            bk.commit(off, 8);
+        }
+        assert!(!bk.has_active_watches());
+        assert!(bk
+            .watch_bloom
+            .as_deref()
+            .is_none_or(|b| b.iter().all(|&c| c == 0)));
+
+        // Identical instances produce deterministic byte-identical snapshots,
+        // while differing token sequences never alias.
+        let mut fresh_a = CommittedWriteBookkeeping::default();
+        let mut fresh_b = CommittedWriteBookkeeping::default();
+        assert_eq!(fresh_a.snapshot(0x2000, 8), fresh_b.snapshot(0x2000, 8));
+        let local_8 = bk.snapshot(0x2000, 8);
+        let stale_8 = fresh_a.snapshot(0x2000, 8);
+        assert!(!bk.span_overwritten(0x2000, 8, &local_8).unwrap());
+        assert!(bk.span_overwritten(0x2000, 8, &stale_8).unwrap());
+        let local_1 = bk.snapshot(0x2100, 1);
+        let stale_1 = fresh_a.snapshot(0x2100, 1);
+        assert!(!bk.span_overwritten(0x2100, 1, &local_1).unwrap());
+        assert!(bk.span_overwritten(0x2100, 1, &stale_1).unwrap());
+
+        // True rollover check for both width=8 and width=1: capture token 1 in
+        // epoch 0 BEFORE rollover (plus token 0x1_0000_0001 in epoch 0 for
+        // width=1), invalidate them, force u64::MAX rollover to (token=1, epoch=1),
+        // and verify stale pre-rollover snapshots neither validate nor release
+        // the live post-rollover watch.
+        let mut roll8 = CommittedWriteBookkeeping::default();
+        let pre_wrap_8 = roll8.snapshot(0x3000, 8); // (token=1, epoch=0)
+        roll8.commit(0x3000, 8);
+        assert!(roll8.span_overwritten(0x3000, 8, &pre_wrap_8).unwrap());
+        roll8.next_token = u64::MAX;
+        let post_wrap_8 = roll8.snapshot(0x3000, 8); // (token=1, epoch=1)
+        assert!(!roll8.span_overwritten(0x3000, 8, &post_wrap_8).unwrap());
+        assert!(roll8.span_overwritten(0x3000, 8, &pre_wrap_8).unwrap());
+        roll8.release_snapshot(0x3000, 8, &pre_wrap_8); // wrong epoch: no-op
+        assert!(!roll8.span_overwritten(0x3000, 8, &post_wrap_8).unwrap());
+
+        let mut roll1 = CommittedWriteBookkeeping::default();
+        let pre_wrap_1_tok1 = roll1.snapshot(0x3100, 1); // (token=1, epoch=0)
+        roll1.commit(0x3100, 1);
+        roll1.next_token = 0x1_0000_0000;
+        let pre_wrap_1_hi = roll1.snapshot(0x3100, 1); // (token=0x1_0000_0001, epoch=0)
+        roll1.commit(0x3100, 1);
+        roll1.next_token = u64::MAX;
+        let post_wrap_1 = roll1.snapshot(0x3100, 1); // (token=1, epoch=1)
+        assert!(!roll1.span_overwritten(0x3100, 1, &post_wrap_1).unwrap());
+        assert!(roll1.span_overwritten(0x3100, 1, &pre_wrap_1_tok1).unwrap());
+        assert!(roll1.span_overwritten(0x3100, 1, &pre_wrap_1_hi).unwrap());
+        roll1.release_snapshot(0x3100, 1, &pre_wrap_1_tok1);
+        roll1.release_snapshot(0x3100, 1, &pre_wrap_1_hi);
+        assert!(!roll1.span_overwritten(0x3100, 1, &post_wrap_1).unwrap());
+
+        // Reaching exact `u64::MAX` holds without overflow still decrements on
+        // release; only an actual overflow past `u64::MAX` latches fail-safe.
+        let mut rc_bk = CommittedWriteBookkeeping::default();
+        let rc_snap = rc_bk.snapshot(0x4000, 8);
+        rc_bk.active.get_mut(&(0x4000, 0x4008)).unwrap().refs = u64::MAX - 1;
+        let _ = rc_bk.snapshot(0x4000, 8); // exact u64::MAX, not overflowed
+        assert_eq!(rc_bk.active.get(&(0x4000, 0x4008)).unwrap().refs, u64::MAX);
+        assert!(!rc_bk.active.get(&(0x4000, 0x4008)).unwrap().overflowed);
+        rc_bk.release_snapshot(0x4000, 8, &rc_snap);
+        assert_eq!(
+            rc_bk.active.get(&(0x4000, 0x4008)).unwrap().refs,
+            u64::MAX - 1
+        );
+        // Overflow past u64::MAX stays sticky until an overlapping commit.
+        let _ = rc_bk.snapshot(0x4000, 8);
+        let _ = rc_bk.snapshot(0x4000, 8);
+        assert!(rc_bk.active.get(&(0x4000, 0x4008)).unwrap().overflowed);
+        rc_bk.release_snapshot(0x4000, 8, &rc_snap);
+        assert!(!rc_bk.span_overwritten(0x4000, 8, &rc_snap).unwrap());
+        rc_bk.commit(0x4000, 8);
+        assert!(!rc_bk.has_active_watches());
+
+        // Releasing a snapshot removes only its own refcount and leaves
+        // mismatched/other-caller watches intact; once all holders release,
+        // `has_active_watches()` drops back to false.
+        let post_wrap = bk.snapshot(0x3000, 8);
+        let dup_a = bk.snapshot(0x3000, 8);
+        assert_eq!(dup_a, post_wrap);
+        bk.release_snapshot(0x3000, 8, &stale_8); // wrong token: no-op
+        assert!(!bk.span_overwritten(0x3000, 8, &post_wrap).unwrap());
+        bk.release_snapshot(0x3000, 8, &dup_a); // refcount 2 -> 1
+        assert!(!bk.span_overwritten(0x3000, 8, &post_wrap).unwrap());
+        bk.release_snapshot(0x3000, 8, &post_wrap); // refcount 1 -> 0
+        assert!(bk.span_overwritten(0x3000, 8, &post_wrap).unwrap());
+        bk.release_snapshot(0x2000, 8, &local_8);
+        bk.release_snapshot(0x2100, 1, &local_1);
+        assert!(!bk.has_active_watches());
+        assert!(bk
+            .watch_bloom
+            .as_deref()
+            .is_none_or(|b| b.iter().all(|&c| c == 0)));
     }
 }

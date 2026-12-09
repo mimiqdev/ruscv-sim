@@ -660,6 +660,7 @@ impl Installed {
                 self.image.base_addr(),
                 self.platform.ram_size(),
             );
+            self.core.attach_native_ram_handle(ram);
         }
         Ok(())
     }
@@ -797,7 +798,7 @@ impl Installed {
                         track_writes,
                     },
                     limit,
-                    record_write,
+                    |off, len| record_write.record(off, len),
                 );
                 ((out, write_gen), out.wrote_ram)
             });
@@ -876,7 +877,7 @@ impl Installed {
                         track_writes,
                     },
                     limit,
-                    record_write,
+                    |off, len| record_write.record(off, len),
                 );
                 ((out, write_gen), out.wrote_ram)
             }),
@@ -1722,6 +1723,7 @@ impl Machine {
             .map_err(|_| MachineError::Poisoned)?;
         state.reservation = None;
         let core = &mut domain.as_mut().ok_or(MachineError::NoImage)?.core;
+        core.clear_reservation();
         *core.state_mut() = state;
         core.invalidate_tlb();
         Ok(())

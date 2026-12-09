@@ -10465,3 +10465,115 @@ fn virtio_blk_dma_pte_update_hits_then_invalidates_sv39_software_tlb() {
         "post-DMA load without sfence.vma must observe remapped PAGE_B"
     );
 }
+
+#[test]
+fn superseded_and_discarded_lr_watches_release_immediately_on_native_ram() {
+    const BASE: u64 = 0x8000_0000;
+    const RAM_SIZE: usize = 0x20000;
+
+    let addi = |rd: u32, rs1: u32, imm: i32| -> u32 {
+        (((imm as u32) & 0xfff) << 20) | (rs1 << 15) | (rd << 7) | 0x13
+    };
+    let slli = |rd: u32, rs1: u32, shamt: u32| -> u32 {
+        (shamt << 20) | (rs1 << 15) | (1 << 12) | (rd << 7) | 0x13
+    };
+    let lui = |rd: u32, imm20: u32| -> u32 { ((imm20 & 0xf_ffff) << 12) | (rd << 7) | 0x37 };
+    let add = |rd: u32, rs1: u32, rs2: u32| -> u32 { (rs2 << 20) | (rs1 << 15) | (rd << 7) | 0x33 };
+    let lr_d = |rd: u32, rs1: u32| -> u32 {
+        (0b0001000 << 25) | (rs1 << 15) | (3 << 12) | (rd << 7) | 0x2f
+    };
+    let sc_d = |rd: u32, rs2: u32, rs1: u32| -> u32 {
+        (0b0001100 << 25) | (rs2 << 20) | (rs1 << 15) | (3 << 12) | (rd << 7) | 0x2f
+    };
+    let sd = |rs2: u32, rs1: u32, imm: i32| -> u32 {
+        let u = (imm as u32) & 0xfff;
+        ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (3 << 12) | ((u & 0x1f) << 7) | 0x23
+    };
+    let bne = |rs1: u32, rs2: u32, imm: i32| -> u32 {
+        let u = imm as u32;
+        (((u >> 12) & 1) << 31)
+            | (((u >> 5) & 0x3f) << 25)
+            | (rs2 << 20)
+            | (rs1 << 15)
+            | (1 << 12)
+            | (((u >> 1) & 0xf) << 8)
+            | (((u >> 11) & 1) << 7)
+            | 0x63
+    };
+
+    // Program:
+    // 1. Run 128 consecutive LR.D at 128 distinct 64-byte lines (x1 = BASE+0x1000..).
+    // 2. Run a duplicate LR.D at the final address (x1 - 64).
+    // 3. Run a failing SC.D at a mismatched address (x2 = BASE+0x8000): consumes
+    //    reservation without writing the reserved span -> watches MUST drain to 0.
+    // 4. Run LR.D at x2, non-overlapping SD at x2+64, then SC.D at x2 -> SC succeeds
+    //    (x10 == 0) and watches drain back to 0.
+    let mut code = vec![
+        addi(1, 0, 1),
+        slli(1, 1, 31),  // x1 = 0x8000_0000
+        lui(2, 8),       // x2 = 0x8000
+        add(2, 1, 2),    // x2 = BASE + 0x8000
+        lui(3, 1),       // x3 = 0x1000
+        add(1, 1, 3),    // x1 = BASE + 0x1000
+        addi(4, 0, 128), // x4 = loop count 128
+        // loop:
+        lr_d(5, 1),
+        addi(1, 1, 64),
+        addi(4, 4, -1),
+        bne(4, 0, -12),
+        // duplicate LR at last address (x1 - 64), then failing SC at mismatched x2:
+        addi(1, 1, -64),
+        lr_d(5, 1),
+    ];
+    let after_lrs_pc = BASE + (code.len() * 4) as u64;
+    code.push(sc_d(9, 1, 2)); // fails (x9 = 1) and consumes reservation
+    let after_failed_sc_pc = BASE + (code.len() * 4) as u64;
+    // Live LR + non-overlapping SD + succeeding SC:
+    code.push(lr_d(5, 2));
+    code.push(sd(1, 2, 64));
+    code.push(sc_d(10, 1, 2)); // succeeds (x10 = 0)
+    let done_pc = BASE + (code.len() * 4) as u64;
+    code.push(addi(0, 0, 0));
+
+    let mut bytes = Vec::with_capacity(code.len() * 4);
+    for w in &code {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    let image = Arc::new(LoadImage::from_raw_binary(BASE, BASE, &bytes).unwrap());
+    let mut config = MachineConfig::new(PlatformKind::Native);
+    config.ram_size_override = Some(RAM_SIZE);
+    let mut owned = OwnedMachine::new(config, image).unwrap();
+    let ram = owned.test_native_ram().unwrap();
+    assert_eq!(ram.lock().unwrap().active_reservation_watch_count(), 0);
+
+    while owned.state().pc != after_lrs_pc {
+        owned.step(false).unwrap();
+    }
+    // Only the single live LR watch remains; 128 superseded ones were released.
+    assert_eq!(
+        ram.lock().unwrap().active_reservation_watch_count(),
+        1,
+        "128 superseded LRs + duplicate LR must keep exactly 1 active watch"
+    );
+
+    // Step the failing SC at a mismatched address: watches MUST immediately drain to 0.
+    owned.step(false).unwrap();
+    assert_eq!(owned.state().pc, after_failed_sc_pc);
+    assert_eq!(owned.state().regs[9], 1);
+    assert_eq!(
+        ram.lock().unwrap().active_reservation_watch_count(),
+        0,
+        "discarded reservation on failed SC must release watch and disable fast-store tracking"
+    );
+
+    // Step LR + non-overlapping SD + succeeding SC: SC must succeed and leave 0 watches.
+    while owned.state().pc != done_pc {
+        owned.step(false).unwrap();
+    }
+    assert_eq!(owned.state().regs[10], 0);
+    assert_eq!(
+        ram.lock().unwrap().active_reservation_watch_count(),
+        0,
+        "completed SC must leave zero active watches"
+    );
+}

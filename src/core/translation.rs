@@ -525,6 +525,35 @@ impl SoftwareTlb {
         self.pt_pages.contains(&ppn)
     }
 
+    /// Returns the largest 4 KiB-aligned inclusive physical sub-range
+    /// `[lo, hi_incl]` inside `[pa_lo, pa_hi_incl]` containing `pa_page` that
+    /// overlaps zero tracked page-table pages, or `None` if `pa_page` itself is
+    /// a tracked page-table page or tracking overflowed.
+    pub(crate) fn clean_store_subrange(
+        &self,
+        pa_lo: u64,
+        pa_hi_incl: u64,
+        pa_page: u64,
+    ) -> Option<(u64, u64)> {
+        if self.pt_pages_overflow || pa_page < pa_lo || pa_page > pa_hi_incl {
+            return None;
+        }
+        let mut lo = pa_lo;
+        let mut hi_incl = pa_hi_incl;
+        for &pt_ppn in &self.pt_pages {
+            let pt_pa = pt_ppn << 12;
+            if pt_pa == pa_page {
+                return None;
+            }
+            if pt_pa >= lo && pt_pa < pa_page {
+                lo = pt_pa.saturating_add(4096);
+            } else if pt_pa > pa_page && pt_pa <= hi_incl {
+                hi_incl = pt_pa - 1;
+            }
+        }
+        (lo <= pa_page && pa_page <= hi_incl).then_some((lo, hi_incl))
+    }
+
     /// Accounts for one Hart-originated RAM store at guest-physical address
     /// `paddr` of `width` bytes that bumped `SimpleMemory::write_generation`
     /// to `post_gen`. Invalidates the TLB if the store overlapped any tracked
@@ -1341,6 +1370,7 @@ impl RiscvCore {
         };
         let current = u64::from_le_bytes(bytes);
         if current != checked {
+            self.release_ram_reservation_span(reserved, &snapshot);
             return AdUpdate::Retry { pte: Some(current) };
         }
         let payload = updated.to_le_bytes();
@@ -1363,18 +1393,27 @@ impl RiscvCore {
         };
         let stored = match port.access_atomic(sc) {
             Ok(response) => response,
-            Err(error) => return AdUpdate::Fault(classify_ad_update(error)),
+            Err(error) => {
+                self.release_ram_reservation_span(reserved, &snapshot);
+                return AdUpdate::Fault(classify_ad_update(error));
+            }
         };
         match stored.conditional_status() {
             Some(ConditionalStatus::Success) => {
                 self.record_ad_effect(pte_addr, current, updated);
                 AdUpdate::Committed
             }
-            Some(ConditionalStatus::Failure) => AdUpdate::Retry { pte: None },
-            None => AdUpdate::Fault(Walk::Failure(
-                SimulatorFailureKind::Invariant,
-                "Sv39 A/D store-conditional returned no conditional status".into(),
-            )),
+            Some(ConditionalStatus::Failure) => {
+                self.release_ram_reservation_span(reserved, &snapshot);
+                AdUpdate::Retry { pte: None }
+            }
+            None => {
+                self.release_ram_reservation_span(reserved, &snapshot);
+                AdUpdate::Fault(Walk::Failure(
+                    SimulatorFailureKind::Invariant,
+                    "Sv39 A/D store-conditional returned no conditional status".into(),
+                ))
+            }
         }
     }
 
