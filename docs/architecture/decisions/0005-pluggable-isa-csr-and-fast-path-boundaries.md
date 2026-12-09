@@ -12,9 +12,10 @@
 > This is a documentation-only decision. It defines semantic boundaries,
 > registration and conflict rules, CSR routing guarantees, fast-path
 > eligibility invariants, and code-generation policy for extensible ISA/CSR
-> support. It does not change Rust code or public APIs, does not prescribe
-> concrete trait signatures or wire formats, and does not claim that these
-> boundaries are implemented yet.
+> support. This documentation PR changes no code (the public Rust API
+> additions and cleanups planned for the implementation milestone are
+> summarized in §5); it does not prescribe concrete trait signatures or wire
+> formats, and does not claim that these boundaries are implemented yet.
 
 ## 1. Context and scope
 
@@ -105,8 +106,10 @@ RVA23S64 `PMP`/`Sv48`/`Sv57`/`H`, P-extension drafts, or vendor custom ISAs).
      state participates in `mstatus.XS` user-context tracking;
    - its **Debug Mode program-buffer eligibility** (see §2.2.4);
    - its **per-instruction worst-case physical-access footprint**:
-     - `max_page_translations`: maximum distinct Sv39 page translations /
-       page crossings one instruction can trigger; and
+     - `max_data_translations`: maximum number of **data-side Sv39
+       translation invocations** one instruction can perform (counting every
+       invocation, including repeated walks to the same page on bounded/TLM
+       routes where no software TLB is active); and
      - `max_data_transactions`: maximum explicit data-access, snapshot, and
        rollback physical transactions one instruction can issue (see §2.1.6).
 4. **Authoritative base-occupied oracle, space ownership, and length validation (before pairwise overlap).**
@@ -141,12 +144,14 @@ RVA23S64 `PMP`/`Sv48`/`Sv57`/`H`, P-extension drafts, or vendor custom ISAs).
      its cited specification and version that are NOT already occupied by the
      selected base profile's exact-encoding / CSR oracle (allowing future
      ratified/draft modules such as RVV in `OP-V`/`LOAD-FP`/`STORE-FP`, P-draft
-     encodings in `OP`/`OP-IMM`, `Zicbop`/`Zihintntl` HINTs, or `Sdtrig`
-     trigger CSRs `0x7A0–0x7AF` to mount cleanly). Internal Debug Module CSRs
-     (`0x7B0–0x7BF`, e.g., `dcsr`/`dpc`/`dscratch0`/`dscratch1`) remain
-     exclusively owned by the Debug Module, and Hypervisor/VS CSRs
-     (`addr[9:8] == 0b10`) remain unavailable/illegal until a dedicated
-     Hypervisor milestone activates H-mode.
+     encodings in `OP`/`OP-IMM`, or `Sdtrig` trigger CSRs `0x7A0–0x7AF` to
+     mount cleanly; standard `HINT` encodings such as `ORI`/`ADD` with `rd=x0`
+     are base-occupied in the exact-encoding oracle and can be repurposed only
+     by a base-profile change). Internal Debug Module CSRs (`0x7B0–0x7BF`,
+     e.g., `dcsr`/`dpc`/`dscratch0`/`dscratch1`) remain exclusively owned by
+     the Debug Module, and Hypervisor/VS CSRs (`addr[9:8] == 0b10`) remain
+     unavailable/illegal until a dedicated Hypervisor milestone activates
+     H-mode.
    - **Instruction-length prefix and profile legality across the entire masked domain:**
      - A `16-bit` claim (permitted only for standard/draft compressed
        extensions on RV64) MUST constrain `bits[1:0] != 0b11` for every bit
@@ -178,11 +183,12 @@ RVA23S64 `PMP`/`Sv48`/`Sv57`/`H`, P-extension drafts, or vendor custom ISAs).
    `RVA23_SCALAR_MAX_GUEST_TRANSACTIONS_PER_TURN = 33` for `rva23-scalar`.
    - **Composition-time arithmetic:** for every registered extension, the
      Machine computes the worst-case physical-transaction total per turn:
-     `worst_case_fetch + max_page_translations * 5 + max_data_transactions`,
+     `worst_case_fetch + max_data_translations * 5 + max_data_transactions`,
      where `worst_case_fetch` is `12` on `IALIGN = 16` profiles (two straddling
      parcels, each up to 3 walk reads + 2 A/D LR/SC + 1 fetch read) or `6` on
-     `IALIGN = 32` profiles, and each distinct Sv39 page translation costs at
-     most `5` transactions (3 walk reads + 2 A/D LR/SC).
+     `IALIGN = 32` profiles, and each data-side Sv39 translation invocation
+     (including repeated walks to the same page) costs at most `5` transactions
+     (3 walk reads + 2 A/D LR/SC).
    - **Bounded / TLM routes:** composition MUST reject any extension whose
      computed total exceeds the selected profile's per-turn transaction limit
      (`18` or `33`). Note that on `IALIGN = 16` legacy profiles (`18`), a
@@ -192,12 +198,13 @@ RVA23S64 `PMP`/`Sv48`/`Sv57`/`H`, P-extension drafts, or vendor custom ISAs).
      [ADR-0004](0004-interrupt-time-scheduling-and-stop-boundaries.md)
      amendment (for example, before mounting RVV on bounded routes).
    - **Runtime enforcement & unbounded native routes:** on bounded/TLM routes,
-     the physical-access / grant accounting layer enforces the active per-turn
-     limit at runtime and stops with `SimulatorFailure` if a faulty extension
-     ever exceeds its declared budget. On unbounded native routes (where no
-     `TurnCompletionBound` applies), an extension whose declared total exceeds
-     the bounded limit may run only when explicitly composed for native-only
-     execution; bounded/TLM composition rejects it deterministically.
+     the physical-access / grant accounting layer stops with `SimulatorFailure`
+     if a turn exceeds either the extension's declared per-instruction budget
+     or the active per-turn profile limit (`18` or `33`), whichever is tighter.
+     On unbounded native routes (where no `TurnCompletionBound` applies), an
+     extension whose declared total exceeds the bounded limit may run only when
+     explicitly composed for native-only execution; bounded/TLM composition
+     rejects it deterministically.
 7. **Deterministic `misa` synthesis and WARL immutability.**
    - **`misa.X` (bit 23):** derived deterministically at composition time as `1`
      if and only if at least one **custom (non-standard)** extension is
@@ -368,10 +375,11 @@ RVA23S64 `PMP`/`Sv48`/`Sv57`/`H`, P-extension drafts, or vendor custom ISAs).
      architectural pre-write value; `CsrAccess` in the Rust observation surface
      ([`src/csr/mod.rs`](../../../src/csr/mod.rs),
      [`src/core/observation.rs`](../../../src/core/observation.rs)) records
-     `old_value` as `Option<u64>` (`None` when unread, `Some(v)` when read)
-     and `new_value` as the returned legalized write value (or `old_value` for
-     a read-only access). This is a Rust-only observation refinement; the C ABI
-     does not expose `CsrAccess` and remains unchanged.
+     `old_value` as `Option<u64>` (`None` when unread on `CSRRW[I] rd == x0`
+     uniformly across both standard-core CSRs and routed banks, `Some(v)` when
+     read) and `new_value` as the returned legalized write value (or `old_value`
+     for a read-only access). This is a Rust-only observation refinement; the
+     C ABI does not expose `CsrAccess` and remains unchanged.
 4. **Explicit side-effect signaling (no hidden back-doors).**
    A CSR bank write returns structured side-effect flags (such as
    `translation_epoch_changed`, `invalidate_fast_cache`, `xs_status_changed`)
@@ -443,7 +451,7 @@ RVA23S64 `PMP`/`Sv48`/`Sv57`/`H`, P-extension drafts, or vendor custom ISAs).
 | [ADR-0001](0001-hart-execution-outcome-and-observation.md) | Guest extension instructions and routed CSRs execute inside the atomic Hart step boundary, emit Hart-owned commit/trap facts (preserving committed implicit PTE A/D updates on late data faults, and refining Rust `CsrAccess::old_value` to `Option<u64>` so `CSRRW[I] rd=x0` performs zero reads), and leave zero partial explicit state on trap; program-buffer extension instructions follow the 2026-10-28 debug-execution rules with zero guest retirement records. |
 | [ADR-0002](0002-physical-access-transaction-and-fault.md) | Extension memory accesses traverse standard translation, permission checks, and `PhysicalDataAccess` / `PhysicalAtomic` ports with identical fault normalization, reservation visibility, and multi-chunk rollback / first-write unknown-completion `SimulatorFailure` quarantine. |
 | [ADR-0003](0003-runner-machine-and-platform-ownership.md) | Extension registration (Rust-only Machine/Hart composition API; standard CLI `--isa` profiles untouched), space/length validation, `misa` synthesis, and conflict checks happen at Machine/Hart composition time; Runners and Platforms remain unaware of extension decode/CSR internals. |
-| [ADR-0004](0004-interrupt-time-scheduling-and-stop-boundaries.md) | Every admitted extension's worst-case physical-transaction total (`fetch + max_page_translations * 5 + max_data_transactions`) fits within the selected profile's per-turn guest transaction limit (`18` or `33`) on bounded routes (or composition is rejected), preserving `TurnCompletionBound`, grant accounting, WFI, interrupt admission, and stop boundaries. |
+| [ADR-0004](0004-interrupt-time-scheduling-and-stop-boundaries.md) | Every admitted extension's worst-case physical-transaction total (`fetch + max_data_translations * 5 + max_data_transactions`) fits within the selected profile's per-turn guest transaction limit (`18` or `33`) on bounded routes (or composition is rejected), preserving `TurnCompletionBound`, grant accounting, WFI, interrupt admission, and stop boundaries. |
 
 ## 4. Alternatives considered
 
@@ -486,9 +494,14 @@ RVA23S64 `PMP`/`Sv48`/`Sv57`/`H`, P-extension drafts, or vendor custom ISAs).
 Implementation of this ADR is complete only when verified across component,
 Machine, public ELF, and real OS boot levels:
 
-1. **Composition, base-oracle, space-ownership, length, and transaction-budget proofs:**
-   unit and Machine tests proving disjoint registration succeeds, while all of
-   the following fail deterministically at composition time:
+1. **Composition, base-oracle, shared-opcode dispatch, space-ownership, length, and transaction-budget proofs:**
+   unit and Machine tests proving disjoint registration succeeds (including a
+   positive shared-major-opcode dispatch test exercising an adjacent valid base
+   encoding and an eligible test standard/draft overlay encoding under the same
+   major opcode such as `OP` or `LOAD-FP`, verifying that only the unclaimed
+   sub-encoding reaches the overlay while the valid base encoding stays on the
+   primary decoder), while all of the following fail deterministically at
+   composition time:
    - custom claim outside designated RV64 32-bit `custom-0..3` / Privileged
      Spec §2.1 custom CSR space (including custom 16-bit claims on RV64,
      protected debug/trigger CSRs `0x7A0–0x7BF`, `addr[9:8] == 0b10` H/VS CSRs,
@@ -500,10 +513,13 @@ Machine, public ELF, and real OS boot levels:
      oracle;
    - pairwise overlapping `(mask, match)` domains or duplicate 12-bit CSR
      addresses;
-   - an extension whose `worst_case_fetch + max_page_translations * 5 + max_data_transactions`
-     exceeds the selected profile's per-turn guest transaction limit (`18` or
-     `33`) on a bounded/TLM route, plus runtime `SimulatorFailure` enforcement
-     if an extension attempts to exceed its declared budget.
+   - an extension whose `worst_case_fetch + max_data_translations * 5 + max_data_transactions`
+     (including repeated data-side translation invocations to the same page,
+     e.g., three independent loads on one page on `IALIGN = 32` costing
+     `6 + 3 * 5 + 3 = 24 > 18`) exceeds the selected profile's per-turn guest
+     transaction limit (`18` or `33`) on a bounded/TLM route, plus runtime
+     `SimulatorFailure` enforcement if an extension attempts to exceed its
+     declared budget or the active per-turn limit.
 2. **CSR routing, Zicsr side-effect counts, and `misa`/`XS`/`SD` proofs:**
    - counting-bank tests verifying exact `(read_count, write_count)` with zero
      extra reads when observation is enabled, and verifying `CsrAccess::old_value`
