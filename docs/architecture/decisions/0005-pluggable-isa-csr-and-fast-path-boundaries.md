@@ -53,7 +53,7 @@ extensions — exposes three structural risks in the current Hart implementation
    divergence risk (already demonstrated by unaligned `ram_base` fault parity
    fixes in PR #275) that becomes unmanageable once custom or draft extensions
    are added.
-3. **Unused legacy proc-macro scaffolding.** [`ruscv-macros/src/lib.rs`](../../../ruscv-macros/src/lib.rs)
+3. **Unused legacy proc-macro scaffolding.** `ruscv-macros/src/lib.rs` (retired)
    is an early prototype targeting a superseded register/error API and is not
    used by any instruction in `src/` (only glob-re-exported by
    [`src/lib.rs`](../../../src/lib.rs)). Expanding a Rust proc-macro DSL for
@@ -433,7 +433,7 @@ RVA23S64 `PMP`/`Sv48`/`Sv57`/`H`, P-extension drafts, or vendor custom ISAs).
 ### 2.5 Data-driven code generation and retirement of `ruscv-macros`
 
 1. **Retire legacy `ruscv-macros` (explicit Rust public-surface cleanup).**
-   [`ruscv-macros/src/lib.rs`](../../../ruscv-macros/src/lib.rs) is an unused
+   `ruscv-macros/src/lib.rs` (retired) is an unused
    prototype targeting a superseded API and is currently re-exported only via
    `pub use ruscv_macros::*;` in [`src/lib.rs`](../../../src/lib.rs). The
    implementation milestone retires the crate and removes that unused public

@@ -81,7 +81,6 @@ pub use physical::{
     RawPhysicalBytes, SharedNativeBackend, SystemBusPhysicalBackend, ValidatedAtomicAccess,
     ValidatedPhysicalAccess, MAX_COMMITTED_WRITE_SNAPSHOT_BYTES, MAX_PHYSICAL_ACCESS_BYTES,
 };
-pub use ruscv_macros::*;
 
 // TLM2.0 导出
 pub use tlm::{
