@@ -601,18 +601,26 @@ impl CsrFile {
         self.csrs.mstatus = self.legal_mstatus(status, status);
     }
 
-    /// Applies structured side-effect flags returned by a routed CSR bank or extension instruction.
-    pub(crate) fn apply_side_effects(&mut self, effects: crate::ext::CsrSideEffects) {
+    /// Applies structured side-effect flags returned by a routed CSR bank or extension
+    /// instruction, gating `xs_status_changed` / `vs_status_changed` by the emitting module's
+    /// declared context-status ownership so an unrelated module can never flip `VS` from `Off`
+    /// to `Dirty` (ADR-0005 §2.2.5).
+    pub(crate) fn apply_side_effects_for(
+        &mut self,
+        effects: crate::ext::CsrSideEffects,
+        owner_tracks_xs: bool,
+        owner_tracks_vs: bool,
+    ) {
         if effects.translation_epoch_changed {
             self.translation_epoch = self.translation_epoch.wrapping_add(1);
         }
         if effects.invalidate_fast_cache {
             self.pending_fast_cache_invalidation = true;
         }
-        if effects.vs_status_changed {
+        if effects.vs_status_changed && owner_tracks_vs && self.vector_state_enabled() {
             self.mark_vs_dirty();
         }
-        if effects.xs_status_changed {
+        if effects.xs_status_changed && owner_tracks_xs {
             self.sync_xs_sd();
         }
     }
@@ -1274,7 +1282,11 @@ impl CsrFile {
         if owner_desc.tracks_vs() && !is_debug_abstract {
             self.mark_vs_dirty();
         }
-        self.apply_side_effects(outcome.side_effects);
+        self.apply_side_effects_for(
+            outcome.side_effects,
+            owner_desc.tracks_xs(),
+            owner_desc.tracks_vs(),
+        );
         if let Some(writes) = &mut self.observed_writes {
             writes.push(CsrAccess {
                 addr,
@@ -1442,15 +1454,24 @@ impl CsrFile {
             .and_then(|reg| reg.lookup_csr_owner(addr))
             .ok_or(CsrError::InvalidAddress(addr))?;
         let reg = self.extensions.as_ref().unwrap().clone();
-        if self.in_debug_program_buffer
-            && !reg.extensions()[owner].descriptor().program_buffer_eligible
-        {
+        let owner_desc = reg.extensions()[owner].descriptor();
+        if self.in_debug_program_buffer && !owner_desc.program_buffer_eligible {
+            return Err(CsrError::InvalidAddress(addr));
+        }
+        if owner_desc.tracks_vs() && !self.vector_state_enabled() {
             return Err(CsrError::InvalidAddress(addr));
         }
         let ctx = self.access_context(false);
         let outcome =
             reg.extensions()[owner].write_csr(self.ext_states[owner].as_mut(), addr, value, ctx)?;
-        self.apply_side_effects(outcome.side_effects);
+        if owner_desc.tracks_vs() {
+            self.mark_vs_dirty();
+        }
+        self.apply_side_effects_for(
+            outcome.side_effects,
+            owner_desc.tracks_xs(),
+            owner_desc.tracks_vs(),
+        );
         if let Some(writes) = &mut self.observed_writes {
             writes.push(CsrAccess {
                 addr,

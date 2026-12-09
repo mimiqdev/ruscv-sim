@@ -507,7 +507,7 @@ impl RiscvCore {
             software_tlb: None,
             extensions: None,
         };
-        core.set_isa_profile(crate::machine::IsaProfile::Rv64ima);
+        let _ = core.set_isa_profile(crate::machine::IsaProfile::Rv64ima);
         core
     }
 
@@ -625,9 +625,10 @@ impl RiscvCore {
         Ok(())
     }
 
-    /// Fallibly switches the Hart's ISA profile while re-validating any installed caller
-    /// extensions transactionally (ADR-0005 §2.1.2). On error, the previous composition stays intact.
-    pub fn try_set_isa_profile(
+    /// Atomically switches the Hart's ISA profile while re-validating any installed caller
+    /// extensions transactionally (ADR-0005 §2.1.2). On error, returns `Err(...)` and leaves the
+    /// previous profile, registry, extension state, `misa`, and caches completely intact.
+    pub fn set_isa_profile(
         &mut self,
         isa: crate::machine::IsaProfile,
     ) -> Result<(), crate::ext::ExtensionConfigError> {
@@ -645,16 +646,6 @@ impl RiscvCore {
             None => (Vec::new(), crate::ext::CompositionRoute::Bounded),
         };
         self.compose_isa(isa, caller_exts, route)
-    }
-
-    /// Install the Machine-selected ISA profile (contract D3).
-    ///
-    /// The Machine calls this at Hart construction, before any reset or
-    /// step. If extensions are already installed and incompatible with `isa`,
-    /// the previous valid composition is left intact (use [`Self::try_set_isa_profile`]
-    /// to inspect the validation error).
-    pub fn set_isa_profile(&mut self, isa: crate::machine::IsaProfile) {
-        let _ = self.try_set_isa_profile(isa);
     }
 
     /// Composes and installs pluggable ISA/CSR extensions on this Hart (ADR-0005 §2.1).

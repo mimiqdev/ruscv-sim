@@ -10,7 +10,7 @@
 Attach extensions at Machine or Hart composition time through the public Rust API in [`src/ext/mod.rs`](../../src/ext/mod.rs):
 
 - `MachineConfig::extensions` (plus `MachineConfig::allow_unbounded_native_extensions` for explicitly native-only over-budget extensions; TLM/bounded routes always enforce the bounded turn limit).
-- `RiscvCore::compose_isa(isa, extensions, route)` / `RiscvCore::set_extensions(extensions, route)` / `RiscvCore::try_set_isa_profile(isa)` for transactional Hart composition (failure leaves the previous valid composition intact; an empty caller list retains recipe defaults).
+- `RiscvCore::compose_isa(isa, extensions, route)` / `RiscvCore::set_extensions(extensions, route)` / `RiscvCore::set_isa_profile(isa)` for transactional Hart composition (failure returns `Err` and leaves the previous valid composition intact; an empty caller list retains recipe defaults).
 - `RiscVSimulator::new_with_extensions(mem_size, isa, extensions)` for flat ELF runs.
 
 Once composed, the extension set is immutable while running and preserved across `RiscvCore::reset`, `Machine::fresh_reset`, and Debug Module `ndmreset`.

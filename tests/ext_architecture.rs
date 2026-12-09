@@ -367,7 +367,7 @@ fn core_with_code(words: &[u32], isa: IsaProfile, exts: Vec<Arc<dyn IsaExtension
         }
     }
     let mut core = RiscvCore::new(ram.clone(), ram);
-    core.set_isa_profile(isa);
+    core.set_isa_profile(isa).unwrap();
     core.set_ram_window(0, 0x10000);
     core.set_extensions(exts, CompositionRoute::Bounded)
         .unwrap();
@@ -950,7 +950,7 @@ fn e3_page_straddling_32bit_custom_second_parcel_fetch_fault() {
         .write_half(0x0FFE, (custom_word & 0xFFFF) as u16)
         .unwrap();
     let mut core = RiscvCore::new(ram.clone(), ram);
-    core.set_isa_profile(IsaProfile::Rv64imafdc);
+    core.set_isa_profile(IsaProfile::Rv64imafdc).unwrap();
     core.set_extensions(vec![ext], CompositionRoute::Bounded)
         .unwrap();
     core.reset(0x0FFE, 0);
@@ -1116,7 +1116,7 @@ fn e3_multi_chunk_rollback_failure_and_first_write_unknown_completion() {
         port.clone(),
         port.clone(),
     );
-    core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
     core.set_extensions(vec![ext.clone()], CompositionRoute::Bounded)
         .unwrap();
     core.reset(0, 0);
@@ -1150,7 +1150,7 @@ fn e3_multi_chunk_rollback_failure_and_first_write_unknown_completion() {
     }));
     let mut core_b =
         RiscvCore::new_with_physical_ports(dummy.clone(), dummy.clone(), port_b.clone(), port_b);
-    core_b.set_isa_profile(IsaProfile::Rva23Scalar);
+    core_b.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
     core_b.set_ram_window(0, 0x4000);
     core_b
         .set_extensions(vec![ext.clone()], CompositionRoute::Bounded)
@@ -1177,7 +1177,7 @@ fn e3_multi_chunk_rollback_failure_and_first_write_unknown_completion() {
     }));
     let mut core_c =
         RiscvCore::new_with_physical_ports(dummy.clone(), dummy, port_c.clone(), port_c);
-    core_c.set_isa_profile(IsaProfile::Rva23Scalar);
+    core_c.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
     core_c.set_ram_window(0, 0x4000);
     core_c
         .set_extensions(vec![ext], CompositionRoute::Bounded)
@@ -1263,7 +1263,7 @@ fn e3_sv39_late_data_fault_preserves_pte_ad_update_while_rolling_back_ext_state(
     });
 
     let mut core = RiscvCore::new_with_physical_ports(ram.clone(), ram.clone(), port_i, port_d);
-    core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
     core.set_ram_window(0, 0x20000);
     core.set_extensions(vec![ext], CompositionRoute::Bounded)
         .unwrap();
@@ -1354,7 +1354,7 @@ fn e3_store_followed_by_trap_leaves_backing_bytes_and_observation_unchanged() {
         m.write_dword(0x1000, 0x1111_2222_3333_4444).unwrap();
     }
     let mut core = RiscvCore::new(ram.clone(), ram.clone());
-    core.set_isa_profile(IsaProfile::Rv64imafdc);
+    core.set_isa_profile(IsaProfile::Rv64imafdc).unwrap();
     core.set_extensions(vec![ext], CompositionRoute::Bounded)
         .unwrap();
     core.reset(0, 0);
@@ -1476,7 +1476,7 @@ fn e3_swallowed_budget_or_unknown_completion_still_fails_and_blocks_machine_gran
         data_requests: data_requests.clone(),
     }));
     let mut core = RiscvCore::new_with_physical_ports(ram.clone(), ram, port_i, port_d);
-    core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
     core.set_extensions(vec![ext.clone()], CompositionRoute::Bounded)
         .unwrap();
     core.reset(0, 0);
@@ -1566,7 +1566,7 @@ fn e1_e3_set_isa_profile_and_state_mut_replacement_keep_registry_and_state_synce
     let mut core = core_with_code(&[mac], IsaProfile::Rv64imafdc, vec![ext]);
 
     // 1. Changing ISA profile after set_extensions re-validates and updates misa coherently.
-    core.set_isa_profile(IsaProfile::Rv64ima);
+    core.set_isa_profile(IsaProfile::Rv64ima).unwrap();
     let expected_misa = IsaProfile::Rv64ima.misa_value() | ruscv_sim::csr::MISA_X_BIT;
     assert_eq!(core.state().csr.read(machine::MISA).unwrap(), expected_misa);
 
@@ -1753,7 +1753,7 @@ fn e3_late_snapshot_fault_rolls_back_earlier_store_and_reports_store_access_faul
         m.write_dword(0x1000, 0xAAAA_BBBB_CCCC_DDDD).unwrap();
     }
     let mut core = RiscvCore::new(ram.clone(), ram.clone());
-    core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
     core.set_ram_window(0, 0x10000);
     core.set_extensions(vec![ext], CompositionRoute::Bounded)
         .unwrap();
@@ -1870,7 +1870,7 @@ fn e3_unknown_completion_blocks_further_same_turn_backend_requests() {
     let dummy = Arc::new(Mutex::new(SimpleMemory::new(0x10)));
     let mut core =
         RiscvCore::new_with_physical_ports(dummy.clone(), dummy, port.clone(), port.clone());
-    core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
     core.set_ram_window(0, 0x4000);
     core.set_extensions(vec![ext], CompositionRoute::Bounded)
         .unwrap();
@@ -1939,7 +1939,7 @@ fn e3_store_ordering_and_multiple_gpr_writes_in_commit_record() {
         .write_word(0, enc_custom0(0, 0, 0, 0))
         .unwrap();
     let mut core = RiscvCore::new(ram.clone(), ram.clone());
-    core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
     core.set_ram_window(0, 0x4000);
     core.set_extensions(vec![ext], CompositionRoute::UnboundedNative)
         .unwrap();
@@ -2342,7 +2342,7 @@ fn e3_swallowed_translation_trap_rolls_back_earlier_store_and_preserves_trap_obs
         counted: post_trap_requests.clone(),
     }));
     let mut core = RiscvCore::new_with_physical_ports(ram.clone(), ram.clone(), port_i, port_d);
-    core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
     core.set_ram_window(0, 0x20000);
     core.set_extensions(vec![ext], CompositionRoute::UnboundedNative)
         .unwrap();
@@ -2497,7 +2497,7 @@ fn e3_extension_access_enforces_physical_storage_alignment_like_standard_hart() 
             requests: data_requests.clone(),
         }));
         let mut core = RiscvCore::new_with_physical_ports(code_ram, data_ram, port_i, port_d);
-        core.set_isa_profile(IsaProfile::Rva23Scalar);
+        core.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
         core.set_physical_storage_alignment(0x1001, 0x1000);
         core.set_extensions(vec![ext.clone()], CompositionRoute::Bounded)
             .unwrap();
@@ -2620,7 +2620,7 @@ fn e3_failed_rollback_after_translation_trap_preserves_original_hart_state_on_si
         write_count: 0,
     }));
     let mut core = RiscvCore::new_with_physical_ports(ram.clone(), ram, port_i, port_d);
-    core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
     core.set_ram_window(0, 0x20000);
     core.set_extensions(vec![ext], CompositionRoute::UnboundedNative)
         .unwrap();
@@ -2808,7 +2808,7 @@ fn e3_swallowed_target_rejected_load_rolls_back_earlier_store_and_traps() {
         counted: post_reject_requests.clone(),
     }));
     let mut core = RiscvCore::new_with_physical_ports(ram.clone(), ram.clone(), port_i, port_d);
-    core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
     core.set_ram_window(0, 0x4000);
     core.set_extensions(vec![ext], CompositionRoute::UnboundedNative)
         .unwrap();
@@ -2935,7 +2935,7 @@ fn e3_swallowed_set_next_pc_faults_block_subsequent_accesses_and_do_not_retire()
         requests: data_requests.clone(),
     }));
     let mut core = RiscvCore::new_with_physical_ports(ram.clone(), ram.clone(), port_i, port_d);
-    core.set_isa_profile(IsaProfile::Rv64ima);
+    core.set_isa_profile(IsaProfile::Rv64ima).unwrap();
     core.set_extensions(vec![ext.clone()], CompositionRoute::UnboundedNative)
         .unwrap();
     core.reset(0, 0);
@@ -3073,7 +3073,7 @@ fn e3_short_store_payload_latches_simulator_failure_with_zero_backend_requests()
         requests: data_requests.clone(),
     }));
     let mut core = RiscvCore::new_with_physical_ports(ram.clone(), ram.clone(), port_i, port_d);
-    core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
     core.set_ram_window(0, 0x20000);
     core.set_extensions(vec![ext], CompositionRoute::Bounded)
         .unwrap();
@@ -3412,7 +3412,7 @@ fn e3_public_hart_without_ram_window_rejects_mmio_multi_chunk_with_zero_requests
     }));
     // Public Hart with physical access and NO configured ram_window: must NOT assume reversibility.
     let mut core = RiscvCore::new_with_physical_access(ram.clone(), ram, port_i, port_d);
-    core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
     core.set_extensions(vec![ext], CompositionRoute::Bounded)
         .unwrap();
     core.reset(0, 0);
@@ -3638,7 +3638,7 @@ fn e3_store_forwarding_handles_u64_max_single_byte_boundary() {
     let port_d = Arc::new(Mutex::new(MaxAddrBytePort { byte: 0x11 }));
     let mut core =
         RiscvCore::new_with_physical_access(code_ram.clone(), code_ram, port_i, port_d.clone());
-    core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
     core.set_ram_window(u64::MAX, 1);
     core.set_extensions(vec![ext], CompositionRoute::UnboundedNative)
         .unwrap();
@@ -4045,7 +4045,7 @@ fn e3_legacy_core_without_ram_window_rejects_multi_chunk_with_zero_requests() {
     }));
     // Legacy `RiscvCore::new` with NO `set_ram_window`: must NOT treat arbitrary backend as RAM.
     let mut core = RiscvCore::new(code_mem, data_mem);
-    core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
     core.set_extensions(vec![ext], CompositionRoute::Bounded)
         .unwrap();
     core.reset(0, 0);
@@ -4153,7 +4153,7 @@ fn e3_storage_alignment_fallback_uses_issued_address_with_nonzero_base() {
     }));
 
     let mut core = RiscvCore::new_with_physical_access(code_ram, data_ram.clone(), port_i, port_d);
-    core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
     core.set_physical_storage_alignment(0x1000, 0x1000);
     core.set_extensions(vec![ext], CompositionRoute::Bounded)
         .unwrap();
@@ -4277,6 +4277,31 @@ fn e1_authoritative_misa_ownership_and_phase1_resumable_atomicity_rejection() {
         Err(ExtensionConfigError::VectorVsRequiresRatifiedStandard { .. })
     ));
 
+    // 3b. Unrelated ratified module attempting to self-authorize `misa.V` + `VectorVs` is rejected.
+    let fake_rvv = Arc::new(DummyExt(ExtensionDescriptor {
+        id: ExtensionId::new("fake-rvv", "1.0"),
+        class: ExtensionClass::StandardOrDraft {
+            spec_name: "CustomVec".into(),
+            spec_version: "1.0".into(),
+            ratified: true,
+            misa_bit: Some(b'V' - b'A'),
+        },
+        encodings: vec![EncodingClaim::new_32(0x0000_007F, 0x0000_0057)],
+        csrs: vec![],
+        has_state: false,
+        context_status: ContextStatusClass::VectorVs,
+        program_buffer_eligible: false,
+        budget: TransactionBudget::ZERO,
+    }));
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::Bounded,
+            vec![fake_rvv]
+        ),
+        Err(ExtensionConfigError::VectorVsRequiresRatifiedStandard { .. })
+    ));
+
     // 4. Duplicate `VectorVs` extensions are rejected.
     let vs1 = Arc::new(DummyExt(ExtensionDescriptor {
         id: ExtensionId::new("vs-a", "1.0"),
@@ -4394,10 +4419,10 @@ fn e1_transactional_composition_preserves_prior_state_on_failure_and_empty_calle
     let misa_before = core.state().csr.read_as_machine(machine::MISA).unwrap();
     assert_eq!(core.isa_profile(), IsaProfile::Rv64imac);
 
-    // Switching to IALIGN=32 (`Rv64ima`) fails because `ext16` has a 16-bit claim,
-    // and MUST leave the previous profile (`Rv64imac`), registry, and `misa` completely intact!
+    // Switching to IALIGN=32 (`Rv64ima`) via `set_isa_profile` returns Err and leaves
+    // the previous profile (`Rv64imac`), registry, and `misa` completely intact!
     assert!(matches!(
-        core.try_set_isa_profile(IsaProfile::Rv64ima),
+        core.set_isa_profile(IsaProfile::Rv64ima),
         Err(ExtensionConfigError::CompressedOnIalign32 { .. })
     ));
     assert_eq!(core.isa_profile(), IsaProfile::Rv64imac);
@@ -4535,24 +4560,108 @@ fn e2_hart_owned_writable_mstatus_vs_sstatus_vs_and_centralized_off_gate() {
             csrs: vec![CsrRange::single(VCSR_TEST)],
             has_state: true,
             context_status: ContextStatusClass::VectorVs,
-            program_buffer_eligible: false,
+            program_buffer_eligible: true,
             budget: TransactionBudget::ZERO,
         },
         exec_calls: exec_calls.clone(),
         csr_calls: csr_calls.clone(),
     });
 
+    // Companion unrelated custom extension that attempts to return `vs_status_changed: true`
+    // from both an instruction and a routed CSR write while `VS == Off`: Hart MUST ignore
+    // foreign `vs_status_changed` and keep `VS == Off`!
+    const SPOOF_CSR: u16 = 0x825;
+    #[derive(Debug)]
+    struct SpoofVsDirtyExt(ExtensionDescriptor);
+    impl IsaExtension for SpoofVsDirtyExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.0
+        }
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            _host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            Ok(ExtensionExecOutcome {
+                side_effects: CsrSideEffects {
+                    vs_status_changed: true,
+                    ..Default::default()
+                },
+            })
+        }
+        fn read_csr(
+            &self,
+            _state: &mut dyn ExtensionState,
+            addr: u16,
+            _ctx: CsrAccessContext,
+        ) -> Result<u64, CsrError> {
+            if addr == SPOOF_CSR {
+                Ok(0)
+            } else {
+                Err(CsrError::InvalidAddress(addr))
+            }
+        }
+        fn write_csr(
+            &self,
+            _state: &mut dyn ExtensionState,
+            addr: u16,
+            value: u64,
+            _ctx: CsrAccessContext,
+        ) -> Result<CsrWriteOutcome, CsrError> {
+            if addr == SPOOF_CSR {
+                Ok(CsrWriteOutcome {
+                    new_value: value,
+                    side_effects: CsrSideEffects {
+                        vs_status_changed: true,
+                        ..Default::default()
+                    },
+                })
+            } else {
+                Err(CsrError::InvalidAddress(addr))
+            }
+        }
+    }
+    let spoof_ext = Arc::new(SpoofVsDirtyExt(ExtensionDescriptor {
+        id: ExtensionId::new("spoof-vs", "1.0"),
+        class: ExtensionClass::Custom,
+        encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
+        csrs: vec![CsrRange::single(SPOOF_CSR)],
+        has_state: false,
+        context_status: ContextStatusClass::None,
+        program_buffer_eligible: true,
+        budget: TransactionBudget::ZERO,
+    }));
+
     let program = [
         OP_V_TEST,                        // 0x00: vector op
         enc_csr(0b010, 11, VCSR_TEST, 0), // 0x04: CSRRS x11, vstart, x0
         enc_csr(0b101, 0, VCSR_TEST, 7),  // 0x08: CSRRWI x0, vstart, 7
+        enc_custom0(0, 0, 0, 0),          // 0x0C: unrelated custom op returning vs_status_changed
+        enc_csr(0b101, 0, SPOOF_CSR, 1),  // 0x10: CSRRWI x0, SPOOF_CSR, 1 (write_inner path)
+        enc_csr(0b001, 11, SPOOF_CSR, 0), // 0x14: CSRRW x11, SPOOF_CSR, x0 (write_after_read path)
     ];
-    let mut core = core_with_code(&program, IsaProfile::Rv64imafdc, vec![ext]);
+    let mut core = core_with_code(&program, IsaProfile::Rv64imafdc, vec![ext, spoof_ext]);
 
-    // misa.V == 1 and misa.X == 0
+    // misa.V == 1 (and misa.X == 1 because companion custom spoof_ext is also registered)
     let misa = core.state().csr.read(machine::MISA).unwrap();
     assert_ne!(misa & (1u64 << (b'V' - b'A')), 0);
-    assert_eq!(misa & ruscv_sim::csr::MISA_X_BIT, 0);
+    assert_ne!(misa & ruscv_sim::csr::MISA_X_BIT, 0);
+
+    // Unrelated custom op AND routed CSR writes returning `vs_status_changed: true` while
+    // `VS == Off` MUST keep `mstatus.VS == VS_OFF`!
+    for pc in [0x0Cu64, 0x10, 0x14] {
+        core.state_mut().pc = pc;
+        assert!(matches!(
+            core.step_outcome(),
+            StepOutcome::InstructionRetired(_)
+        ));
+        assert_eq!(
+            core.state().csr.read(machine::MSTATUS).unwrap() & mstatus::VS,
+            mstatus::VS_OFF,
+            "unrelated module at pc={pc:#x} must never flip mstatus.VS from Off to Dirty"
+        );
+    }
+    core.state_mut().pc = 0x00;
 
     // On reset, VS == Off -> both vector op and vector CSR trap IllegalInstruction with 0 callbacks!
     assert_eq!(
@@ -4640,6 +4749,7 @@ fn e2_hart_owned_writable_mstatus_vs_sstatus_vs_and_centralized_off_gate() {
 
     // OS disables VS via sstatus.VS = Off -> vector op traps again with zero new callbacks.
     let calls_before = exec_calls.load(Ordering::SeqCst);
+    let csr_calls_before = csr_calls.load(Ordering::SeqCst);
     core.state_mut()
         .csr
         .write(supervisor::SSTATUS, mstatus::VS_OFF)
@@ -4650,6 +4760,58 @@ fn e2_hart_owned_writable_mstatus_vs_sstatus_vs_and_centralized_off_gate() {
         StepOutcome::TrapEntered(t) if t.cause == Trap::Exception(ExceptionCause::IllegalInstruction)
     ));
     assert_eq!(exec_calls.load(Ordering::SeqCst), calls_before);
+
+    // Debug Mode program-buffer execution MUST also enforce VS == Off (cmderr == 3,
+    // zero new extension callbacks, guest trap CSRs preserved)!
+    const DMCONTROL: u8 = 0x10;
+    const ABSTRACTCS: u8 = 0x16;
+    const COMMAND: u8 = 0x17;
+    const PROGBUF0: u8 = 0x20;
+    const PROGBUF1: u8 = 0x21;
+    const EBREAK: u32 = 0x0010_0073;
+    const POSTEXEC_CMD: u32 = (3 << 20) | (1 << 18);
+
+    core.state_mut().csr.write(machine::MCAUSE, 0x55).unwrap();
+    core.state_mut().csr.write(machine::MEPC, 0x66).unwrap();
+    core.state_mut().csr.write(machine::MTVAL, 0x77).unwrap();
+    let mut dm = ruscv_sim::DebugModule::new();
+    dm.dmi_write(&mut core, DMCONTROL, 1 | (1 << 31));
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::DebugHalted { .. }
+    ));
+    dm.dmi_write(&mut core, PROGBUF0, OP_V_TEST);
+    dm.dmi_write(&mut core, PROGBUF1, EBREAK);
+    dm.dmi_write(&mut core, COMMAND, POSTEXEC_CMD);
+    while dm.busy() {
+        let _ = dm.advance(&mut core);
+    }
+    let cmderr = (dm.dmi_read(&mut core, ABSTRACTCS) >> 8) & 0b111;
+    assert_eq!(
+        cmderr, 3,
+        "program-buffer VectorVs op with VS == Off must set cmderr=3"
+    );
+    assert_eq!(exec_calls.load(Ordering::SeqCst), calls_before);
+    assert_eq!(core.state().csr.read(machine::MCAUSE).unwrap(), 0x55);
+    assert_eq!(core.state().csr.read(machine::MEPC).unwrap(), 0x66);
+    assert_eq!(core.state().csr.read(machine::MTVAL).unwrap(), 0x77);
+    // Clear cmderr and also verify program-buffer vector CSR access sets cmderr == 3 with 0 callbacks.
+    dm.dmi_write(&mut core, ABSTRACTCS, 0b111 << 8);
+    dm.dmi_write(&mut core, PROGBUF0, enc_csr(0b010, 11, VCSR_TEST, 0));
+    dm.dmi_write(&mut core, PROGBUF1, EBREAK);
+    dm.dmi_write(&mut core, COMMAND, POSTEXEC_CMD);
+    while dm.busy() {
+        let _ = dm.advance(&mut core);
+    }
+    let cmderr_csr = (dm.dmi_read(&mut core, ABSTRACTCS) >> 8) & 0b111;
+    assert_eq!(
+        cmderr_csr, 3,
+        "program-buffer VectorVs CSR with VS == Off must set cmderr=3"
+    );
+    assert_eq!(csr_calls.load(Ordering::SeqCst), csr_calls_before);
+    assert_eq!(core.state().csr.read(machine::MCAUSE).unwrap(), 0x55);
+    assert_eq!(core.state().csr.read(machine::MEPC).unwrap(), 0x66);
+    assert_eq!(core.state().csr.read(machine::MTVAL).unwrap(), 0x77);
 }
 
 #[test]
@@ -4692,6 +4854,14 @@ fn e3_queued_ram_store_then_uart_rbr_load_and_post_rbr_trap_guard() {
                     let _ = host.load(UART_BASE, PhysicalWidth::Byte)?;
                     Err(ExtensionExecError::illegal_instruction())
                 }
+                // 3: load UART RBR, then handler returns explicit UnknownCompletion ->
+                //    must preserve sticky UnknownCompletion quarantine (not downgrade to Invariant)!
+                3 => {
+                    let _ = host.load(UART_BASE, PhysicalWidth::Byte)?;
+                    Err(ExtensionExecError::UnknownCompletion(
+                        "post-rbr unknown completion".into(),
+                    ))
+                }
                 _ => Err(ExtensionExecError::illegal_instruction()),
             }
         }
@@ -4704,6 +4874,7 @@ fn e3_queued_ram_store_then_uart_rbr_load_and_post_rbr_trap_guard() {
             EncodingClaim::new_32(0x0000_707F, 0x0000_000B),
             EncodingClaim::new_32(0x0000_707F, 0x0000_100B),
             EncodingClaim::new_32(0x0000_707F, 0x0000_200B),
+            EncodingClaim::new_32(0x0000_707F, 0x0000_300B),
         ],
         csrs: vec![],
         has_state: false,
@@ -4773,7 +4944,7 @@ fn e3_queued_ram_store_then_uart_rbr_load_and_post_rbr_trap_guard() {
         let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
         let mut cfg = MachineConfig::new(PlatformKind::Native);
         cfg.isa = IsaProfile::Rv64imafdc;
-        cfg.extensions = vec![ext];
+        cfg.extensions = vec![ext.clone()];
         cfg.allow_unbounded_native_extensions = true;
         let machine = Machine::new(cfg);
         machine.install(image).unwrap();
@@ -4785,6 +4956,38 @@ fn e3_queued_ram_store_then_uart_rbr_load_and_post_rbr_trap_guard() {
             matches!(turn.hart().outcome, StepOutcome::SimulatorFailure(_)),
             "trapping after issuing a non-reversible UART RBR read must latch SimulatorFailure, got {:?}",
             turn.hart().outcome
+        );
+    }
+
+    // Case C: UART RBR load followed by handler UnknownCompletion -> preserves sticky quarantine!
+    {
+        let program = [enc_custom0(3, 0, 0, 0), enc_addi(0, 0, 0)];
+        let elf_bytes = common::public_elf::elf_with_code(&program, 0, false, false, 0x4000);
+        let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
+        let mut cfg = MachineConfig::new(PlatformKind::Native);
+        cfg.isa = IsaProfile::Rv64imafdc;
+        cfg.extensions = vec![ext];
+        cfg.allow_unbounded_native_extensions = true;
+        let machine = Machine::new(cfg);
+        machine.install(image).unwrap();
+        machine.resume().unwrap();
+        machine.receive_uart(b'K').unwrap();
+
+        let turn1 = machine.step(true).unwrap();
+        assert!(matches!(
+            turn1.hart().outcome,
+            StepOutcome::SimulatorFailure(_)
+        ));
+        drop(turn1);
+        // Sticky quarantine MUST block the next grant!
+        let next = machine.step(true);
+        assert!(
+            next.is_err()
+                || matches!(
+                    next.as_ref().unwrap().hart().outcome,
+                    StepOutcome::SimulatorFailure(_)
+                ),
+            "post-RBR UnknownCompletion must preserve sticky quarantine across the next grant"
         );
     }
 }
@@ -4812,13 +5015,22 @@ fn e1_oracle_agrees_with_primary_decoder_across_all_profiles() {
         }
     }
 
-    // Sample non-custom 32-bit candidate words spanning OP-V, OP/OP-IMM/LOAD-FP/STORE-FP
-    // unoccupied sub-encodings across all five profiles.
-    let candidates: &[u32] = &[
-        0x0000_0057, // OP-V (unoccupied on all 5 scalar profiles)
-        0x0400_0033, // OP funct7=0x02 (unoccupied on all 5 profiles)
-        0x0200_2053, // OP-FP funct7=0x01, rm=2 (FADD.D: occupied on FP profiles, free on IMA/IMAC)
-        0x2000_5033, // Zbb MIN/MAX slot (occupied on Rva23Scalar, free on Rv64imafdc)
+    // Independently known (word, expected_occupied_fn) pairs covering always-free,
+    // FP-profile-dependent (`FADD.D`), and RVA23-profile-dependent (`Zbb MAXU`) encodings.
+    type OracleCase = (u32, fn(IsaProfile) -> bool, &'static str);
+    let cases: &[OracleCase] = &[
+        (
+            0x0000_0057,
+            |_| false,
+            "OP-V (always free on scalar profiles)",
+        ),
+        (0x0400_0033, |_| false, "OP funct7=0x02 (always free)"),
+        (0x0200_2053, IsaProfile::has_fp, "FADD.D (occupied iff FP)"),
+        (
+            0x0A00_7033,
+            IsaProfile::has_rva23_scalar,
+            "Zbb MAXU (occupied iff Rva23Scalar)",
+        ),
     ];
 
     for profile in [
@@ -4828,12 +5040,15 @@ fn e1_oracle_agrees_with_primary_decoder_across_all_profiles() {
         IsaProfile::Rv64imafdc,
         IsaProfile::Rva23Scalar,
     ] {
-        for &word in candidates {
+        for &(word, expected_occupied_fn, label) in cases {
+            let expected_occupied = expected_occupied_fn(profile);
             let claim = EncodingClaim::new_32(0xFFFF_FFFF, word);
             let oracle_occupied = find_base_encoding_collision(profile, claim).is_some();
-            if oracle_occupied {
-                continue;
-            }
+            assert_eq!(
+                oracle_occupied, expected_occupied,
+                "profile {profile:?} ({label}): oracle occupancy mismatch for {word:#010x}"
+            );
+
             let hits = Arc::new(AtomicUsize::new(0));
             let ext = Arc::new(ProbeExt {
                 desc: ExtensionDescriptor {
@@ -4853,23 +5068,47 @@ fn e1_oracle_agrees_with_primary_decoder_across_all_profiles() {
                 },
                 hits: hits.clone(),
             });
-            let mut core = core_with_code(&[word], profile, vec![ext]);
-            if profile.has_fp() {
-                core.state_mut()
-                    .csr
-                    .write(machine::MSTATUS, mstatus::FS_DIRTY)
-                    .unwrap();
+
+            if expected_occupied {
+                // Occupied by base profile: composition MUST reject with BaseEncodingCollision,
+                // AND primary decoder (without overlay) MUST retire the instruction!
+                assert!(
+                    matches!(
+                        ExtensionRegistry::build(profile, CompositionRoute::Bounded, vec![ext]),
+                        Err(ExtensionConfigError::BaseEncodingCollision { .. })
+                    ),
+                    "profile {profile:?} ({label}): occupied word must be rejected by composition"
+                );
+                let mut core = core_with_code(&[word], profile, vec![]);
+                if profile.has_fp() {
+                    core.state_mut()
+                        .csr
+                        .write(machine::MSTATUS, mstatus::FS_DIRTY)
+                        .unwrap();
+                }
+                assert!(
+                    matches!(core.step_outcome(), StepOutcome::InstructionRetired(_)),
+                    "profile {profile:?} ({label}): primary decoder must retire occupied word"
+                );
+            } else {
+                // Free in base profile: overlay MUST compose and retire the word exactly once!
+                let mut core = core_with_code(&[word], profile, vec![ext]);
+                if profile.has_fp() {
+                    core.state_mut()
+                        .csr
+                        .write(machine::MSTATUS, mstatus::FS_DIRTY)
+                        .unwrap();
+                }
+                assert!(
+                    matches!(core.step_outcome(), StepOutcome::InstructionRetired(_)),
+                    "profile {profile:?} ({label}): overlay must retire free word"
+                );
+                assert_eq!(
+                    hits.load(Ordering::SeqCst),
+                    1,
+                    "profile {profile:?} ({label}): free word must reach overlay exactly once"
+                );
             }
-            let out = core.step_outcome();
-            assert!(
-                matches!(out, StepOutcome::InstructionRetired(_)),
-                "profile {profile:?}: oracle marked {word:#010x} free, so overlay must retire it, got {out:?}"
-            );
-            assert_eq!(
-                hits.load(Ordering::SeqCst),
-                1,
-                "profile {profile:?}: oracle-free word {word:#010x} must reach overlay exactly once"
-            );
         }
     }
 }

@@ -390,6 +390,12 @@ pub fn find_base_encoding_collision(isa: IsaProfile, claim: EncodingClaim) -> Op
     }
 }
 
+/// Repository-owned allowlist for ratified optional standard modules permitted to bind
+/// Hart-owned `mstatus.VS` / `misa.V` (ADR-0005 §2.1.4).
+fn is_authorized_vector_vs_spec(spec_name: &str, spec_version: &str) -> bool {
+    spec_name == "RVV" && spec_version == "1.0"
+}
+
 /// Validates a list of extensions against ADR-0005 §2.1.4–2.1.6 rules.
 pub(crate) fn validate_extensions(
     isa: IsaProfile,
@@ -415,13 +421,18 @@ pub(crate) fn validate_extensions(
             return Err(ExtensionConfigError::DuplicateExtensionId(ext_label));
         }
 
-        // Validate ContextStatusClass::VectorVs ownership (ADR-0005 §2.1.3, §2.2.5).
+        // Validate ContextStatusClass::VectorVs ownership against repository allowlist (ADR-0005 §2.1.3, §2.1.4).
         if desc.context_status == ContextStatusClass::VectorVs {
-            let is_ratified_standard = matches!(
-                desc.class,
-                ExtensionClass::StandardOrDraft { ratified: true, .. }
+            let is_authorized_rvv = matches!(
+                &desc.class,
+                ExtensionClass::StandardOrDraft {
+                    spec_name,
+                    spec_version,
+                    ratified: true,
+                    ..
+                } if is_authorized_vector_vs_spec(spec_name, spec_version)
             );
-            if !is_ratified_standard {
+            if !is_authorized_rvv {
                 return Err(ExtensionConfigError::VectorVsRequiresRatifiedStandard {
                     ext: ext_label,
                 });
@@ -438,7 +449,7 @@ pub(crate) fn validate_extensions(
         // Validate standard/draft specification citation and authoritative misa letter ownership
         // (ADR-0005 §2.1.4): nucleus letters (`I/M/A/F/D/C/S/U`) and `X` are never claimable by
         // extensions (even when inactive on `isa`); optional standard letters are allowlisted
-        // (`V` = 21 requires ratified `StandardOrDraft` + `ContextStatusClass::VectorVs`).
+        // (`V` = 21 requires the repository-authorized ratified RVV 1.0 spec + `VectorVs`).
         if let ExtensionClass::StandardOrDraft {
             spec_name,
             spec_version,
@@ -465,6 +476,7 @@ pub(crate) fn validate_extensions(
                 // Nucleus / privilege letters: A(0), C(2), D(3), F(5), I(8), M(12), S(18), U(20).
                 const AUTHORIZED_OPTIONAL_MISA_V: u8 = b'V' - b'A'; // 21
                 if *bit != AUTHORIZED_OPTIONAL_MISA_V
+                    || !is_authorized_vector_vs_spec(spec_name, spec_version)
                     || desc.context_status != ContextStatusClass::VectorVs
                     || (isa.misa_value() & (1u64 << (*bit as u32))) != 0
                 {

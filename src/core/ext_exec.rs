@@ -770,8 +770,8 @@ impl RiscvCore {
         let desc = ext.descriptor();
 
         // Centralized `mstatus.VS == Off` gate for VectorVs modules before any callback or side
-        // effect (ADR-0005 §2.2.5).
-        if self.debug_word.is_none() && desc.tracks_vs() && !self.state.csr.vector_state_enabled() {
+        // effect — applies in both guest and Debug Mode program-buffer execution (ADR-0005 §2.2.5).
+        if desc.tracks_vs() && !self.state.csr.vector_state_enabled() {
             let illegal_tval = if instruction_length == 2 {
                 u64::from(instruction)
             } else {
@@ -859,28 +859,39 @@ impl RiscvCore {
             // take strict precedence over whatever the extension handler returned (ADR-0005 §2.1.6, §2.2.2).
             if host.latched_unknown_completion.is_none() && host.latched_simulator_failure.is_none()
             {
-                if host.issued_non_reversible_read && (res.is_err() || host.latched_trap.is_some())
+                if host.issued_non_reversible_read {
+                    if let Err(ExtensionExecError::UnknownCompletion(ref msg)) = res {
+                        let _ = host.latch_unknown(msg.clone());
+                    } else if matches!(res, Err(ExtensionExecError::Trap { .. }))
+                        || host.latched_trap.is_some()
+                    {
+                        let _ = host.latch_failure(
+                            "extension trapped after issuing a non-reversible device read"
+                                .to_string(),
+                        );
+                    }
+                }
+                if host.latched_unknown_completion.is_none()
+                    && host.latched_simulator_failure.is_none()
                 {
-                    let _ = host.latch_failure(
-                        "extension trapped after issuing a non-reversible device read".to_string(),
-                    );
-                } else if host.latched_trap.is_none() && res.is_ok() {
-                    if let Err(commit_err) = host.commit_pending_stores() {
-                        res = Err(commit_err);
-                        if !host.committed_rollbacks.is_empty()
-                            && host.latched_unknown_completion.is_none()
-                            && host.latched_simulator_failure.is_none()
-                        {
-                            if let Err(rb_err) = host.rollback_committed() {
-                                res = Err(rb_err);
+                    if host.latched_trap.is_none() && res.is_ok() {
+                        if let Err(commit_err) = host.commit_pending_stores() {
+                            res = Err(commit_err);
+                            if !host.committed_rollbacks.is_empty()
+                                && host.latched_unknown_completion.is_none()
+                                && host.latched_simulator_failure.is_none()
+                            {
+                                if let Err(rb_err) = host.rollback_committed() {
+                                    res = Err(rb_err);
+                                }
                             }
                         }
-                    }
-                } else if !host.committed_rollbacks.is_empty() {
-                    // Handler failed or a host architectural fault was latched after an earlier
-                    // committed store: roll back the whole instruction before entering any guest trap.
-                    if let Err(rb_err) = host.rollback_committed() {
-                        res = Err(rb_err);
+                    } else if !host.committed_rollbacks.is_empty() {
+                        // Handler failed or a host architectural fault was latched after an earlier
+                        // committed store: roll back the whole instruction before entering any guest trap.
+                        if let Err(rb_err) = host.rollback_committed() {
+                            res = Err(rb_err);
+                        }
                     }
                 }
             }
@@ -941,7 +952,11 @@ impl RiscvCore {
             journal.borrow_mut().extend(staged_effects);
         }
 
-        staged.csr.apply_side_effects(exec_outcome.side_effects);
+        staged.csr.apply_side_effects_for(
+            exec_outcome.side_effects,
+            desc.tracks_xs(),
+            desc.tracks_vs(),
+        );
         staged.csr.sync_xs_sd();
         if !staged.branch_taken {
             staged.pc = staged.pc.wrapping_add(u64::from(instruction_length));
