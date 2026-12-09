@@ -1,0 +1,1738 @@
+use super::*;
+use crate::core::DebugExecOutcome;
+use crate::csr::machine;
+use crate::memory::{MemoryInterface, SimpleMemory};
+use crate::physical::{
+    AtomicBackend, AtomicBackendResult, NativeRamBackend, PhysicalAccessKind, PhysicalBackend,
+    PhysicalBackendResult, ValidatedPhysicalAccess,
+};
+use std::sync::{Arc, Mutex};
+
+const PAGE: u64 = 0x1000;
+const BASE: u64 = 0x8000_0000;
+const RAM_SIZE: usize = 0x40_0000; // 4 MiB (enough for 2 MiB superpage testing)
+const ROOT_PPN: u64 = 0x80000;
+const MID_PPN: u64 = 0x80001;
+const LEAF_PPN: u64 = 0x80002;
+const ROOT2_PPN: u64 = 0x80003;
+const MID2_PPN: u64 = 0x80004;
+const LEAF2_PPN: u64 = 0x80005;
+const PROG_PA: u64 = 0x8001_0000;
+const DATA_PA: u64 = 0x8001_1000;
+const DATA2_PA: u64 = 0x8001_2000;
+const BARE_PA: u64 = 0x8001_3000;
+const MEGA_PA: u64 = 0x8020_0000; // 2 MiB-aligned inside 4 MiB RAM
+const PROG_VA: u64 = 0x1000;
+const DATA_VA: u64 = 0x2000;
+const DATA2_VA: u64 = 0x3000;
+const MEGA_VA: u64 = 0x0020_0000;
+const GIGA_VA: u64 = 0x8000_0000; // Identity 1 GiB superpage base
+const MTVEC: u64 = 0x8001_4000;
+
+fn satp_sv39(ppn: u64) -> u64 {
+    (SATP_MODE_SV39 << 60) | ppn
+}
+
+fn pte_leaf(ppn: u64, perm_flags: u64) -> PageTableEntry {
+    PageTableEntry::from_raw((ppn << 10) | perm_flags | flags::V)
+}
+
+fn ld(rd: u8, rs1: u8, imm: i32) -> u32 {
+    (((imm as u32) & 0xfff) << 20)
+        | (u32::from(rs1) << 15)
+        | (3 << 12)
+        | (u32::from(rd) << 7)
+        | 0x03
+}
+
+fn sd(rs2: u8, rs1: u8, imm: i32) -> u32 {
+    let imm = (imm as u32) & 0xfff;
+    ((imm >> 5) << 25)
+        | (u32::from(rs2) << 20)
+        | (u32::from(rs1) << 15)
+        | (3 << 12)
+        | ((imm & 0x1f) << 7)
+        | 0x23
+}
+
+fn csrw(csr: u16, rs1: u8) -> u32 {
+    (u32::from(csr) << 20) | (u32::from(rs1) << 15) | (1 << 12) | 0x73
+}
+
+fn csrs(csr: u16, rs1: u8) -> u32 {
+    (u32::from(csr) << 20) | (u32::from(rs1) << 15) | (2 << 12) | 0x73
+}
+
+fn csrc(csr: u16, rs1: u8) -> u32 {
+    (u32::from(csr) << 20) | (u32::from(rs1) << 15) | (3 << 12) | 0x73
+}
+
+fn sfence_vma(rs1: u8, rs2: u8) -> u32 {
+    (0b000_1001u32 << 25) | (u32::from(rs2) << 20) | (u32::from(rs1) << 15) | 0x73
+}
+
+/// `sc.d rd, rs2, (rs1)`: funct5 = 00011, funct3 = 011 (D), opcode = 0x2f.
+fn sc_d(rd: u8, rs2: u8, rs1: u8) -> u32 {
+    (0b00011u32 << 27)
+        | (u32::from(rs2) << 20)
+        | (u32::from(rs1) << 15)
+        | (3 << 12)
+        | (u32::from(rd) << 7)
+        | 0x2f
+}
+
+#[derive(Debug, Default, Clone)]
+struct PortLog {
+    data_reads: Vec<u64>,
+    data_writes: Vec<u64>,
+    atomics: usize,
+}
+
+/// Guest-physical MMIO address outside `[BASE, BASE + RAM_SIZE)` served
+/// directly by `CountingBackend` for non-RAM store regression tests.
+const MOCK_MMIO_PA: u64 = BASE + (RAM_SIZE as u64) + 0x1000;
+
+type CompetingHook = Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>;
+
+struct CountingBackend {
+    inner: NativeRamBackend,
+    log: Arc<Mutex<PortLog>>,
+    on_mmio_write: CompetingHook,
+    on_sc: CompetingHook,
+}
+
+impl PhysicalBackend for CountingBackend {
+    fn transact(&mut self, request: &PhysicalRequest<'_>) -> PhysicalBackendResult {
+        let desc = request.descriptor();
+        match desc.category {
+            PhysicalAccessKind::DataRead => {
+                self.log.lock().unwrap().data_reads.push(desc.paddr);
+            }
+            PhysicalAccessKind::DataWrite => {
+                self.log.lock().unwrap().data_writes.push(desc.paddr);
+                if desc.paddr == MOCK_MMIO_PA - BASE {
+                    if let Some(hook) = self.on_mmio_write.lock().unwrap().as_mut() {
+                        hook();
+                    }
+                    return Ok(crate::physical::PhysicalResponse::new(
+                        desc,
+                        crate::physical::PhysicalResponseCompletion::WriteAcknowledgement,
+                    ));
+                }
+            }
+            PhysicalAccessKind::Fetch => {}
+        }
+        self.inner.transact(request)
+    }
+}
+
+impl AtomicBackend for CountingBackend {
+    fn transact_atomic(&mut self, request: &AtomicRequest<'_>) -> AtomicBackendResult {
+        self.log.lock().unwrap().atomics += 1;
+        let result = self.inner.transact_atomic(request);
+        if request.kind() == crate::physical::AtomicAccessKind::StoreConditional {
+            if let Some(hook) = self.on_sc.lock().unwrap().as_mut() {
+                hook();
+            }
+        }
+        result
+    }
+}
+
+struct Harness {
+    core: RiscvCore,
+    ram: Arc<Mutex<SimpleMemory>>,
+    log: Arc<Mutex<PortLog>>,
+    on_mmio_write: CompetingHook,
+    on_sc: CompetingHook,
+}
+
+impl Harness {
+    fn new(enable_tlb: bool) -> Self {
+        let ram = Arc::new(Mutex::new(SimpleMemory::new(RAM_SIZE)));
+        let log = Arc::new(Mutex::new(PortLog::default()));
+        let on_mmio_write: CompetingHook = Arc::new(Mutex::new(None));
+        let on_sc: CompetingHook = Arc::new(Mutex::new(None));
+        let typed: Arc<Mutex<dyn MemoryInterface + Send + Sync>> = ram.clone();
+        let fetch = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
+            NativeRamBackend::new(ram.clone(), 0, RAM_SIZE),
+        )));
+        let data = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(CountingBackend {
+            inner: NativeRamBackend::new(ram.clone(), 0, RAM_SIZE),
+            log: log.clone(),
+            on_mmio_write: on_mmio_write.clone(),
+            on_sc: on_sc.clone(),
+        })));
+        let mut core = RiscvCore::new_with_physical_ports(typed.clone(), typed, fetch, data);
+        core.reset(0, BASE);
+        core.state_mut().csr.write(machine::MTVEC, MTVEC).unwrap();
+        if enable_tlb {
+            let gen = ram.lock().unwrap().write_generation_counter();
+            core.enable_native_ram_tlb(gen, BASE, RAM_SIZE);
+        }
+        Self {
+            core,
+            ram,
+            log,
+            on_mmio_write,
+            on_sc,
+        }
+    }
+
+    fn gp_write(&self, guest: u64, value: u64) {
+        self.ram
+            .lock()
+            .unwrap()
+            .write_dword(guest - BASE, value)
+            .unwrap();
+    }
+
+    fn gp_read(&self, guest: u64) -> u64 {
+        self.ram.lock().unwrap().read_dword(guest - BASE).unwrap()
+    }
+
+    fn store_code(&self, guest: u64, words: &[u32]) {
+        let mut ram = self.ram.lock().unwrap();
+        let base = guest - BASE;
+        for (i, &w) in words.iter().enumerate() {
+            ram.write_word(base + (i as u64) * 4, w).unwrap();
+        }
+    }
+
+    fn install_4k_in(&self, root: u64, mid: u64, leaf: u64, va: u64, pa: u64, perm: u64) -> u64 {
+        let vpn = [(va >> 12) & 0x1ff, (va >> 21) & 0x1ff, (va >> 30) & 0x1ff];
+        self.gp_write(root * PAGE + vpn[2] * 8, (mid << 10) | flags::V);
+        self.gp_write(mid * PAGE + vpn[1] * 8, (leaf << 10) | flags::V);
+        let leaf_addr = leaf * PAGE + vpn[0] * 8;
+        self.gp_write(leaf_addr, ((pa >> 12) << 10) | perm | flags::V);
+        leaf_addr
+    }
+
+    fn install_4k(&self, va: u64, pa: u64, perm: u64) -> u64 {
+        self.install_4k_in(ROOT_PPN, MID_PPN, LEAF_PPN, va, pa, perm)
+    }
+
+    fn install_2m(&self, va: u64, pa: u64, perm: u64) -> u64 {
+        let vpn2 = (va >> 30) & 0x1ff;
+        let vpn1 = (va >> 21) & 0x1ff;
+        self.gp_write(ROOT_PPN * PAGE + vpn2 * 8, (MID_PPN << 10) | flags::V);
+        let pte_addr = MID_PPN * PAGE + vpn1 * 8;
+        self.gp_write(pte_addr, ((pa >> 12) << 10) | perm | flags::V);
+        pte_addr
+    }
+
+    fn install_1g(&self, va: u64, pa: u64, perm: u64) -> u64 {
+        let vpn2 = (va >> 30) & 0x1ff;
+        let pte_addr = ROOT_PPN * PAGE + vpn2 * 8;
+        self.gp_write(pte_addr, ((pa >> 12) << 10) | perm | flags::V);
+        pte_addr
+    }
+
+    fn enter_sv39(&mut self, mode: PrivilegeMode, pc: u64) {
+        self.core
+            .state_mut()
+            .csr
+            .set_privilege(PrivilegeMode::Machine);
+        self.core
+            .state_mut()
+            .csr
+            .write(supervisor::SATP, satp_sv39(ROOT_PPN))
+            .unwrap();
+        self.core.state_mut().privilege = mode;
+        self.core.state_mut().csr.set_privilege(mode);
+        self.core.state_mut().pc = pc;
+    }
+
+    fn clear_log(&self) {
+        *self.log.lock().unwrap() = PortLog::default();
+    }
+
+    /// Count data-port reads targeting the page-table pages (`ROOT_PPN..=LEAF2_PPN`).
+    fn walk_reads(&self) -> usize {
+        let pt_end = ((LEAF2_PPN + 1) * PAGE) - BASE;
+        self.log
+            .lock()
+            .unwrap()
+            .data_reads
+            .iter()
+            .filter(|&&addr| addr < pt_end)
+            .count()
+    }
+
+    fn atomics(&self) -> usize {
+        self.log.lock().unwrap().atomics
+    }
+}
+
+#[test]
+fn software_tlb_4k_2m_1g_and_sv48_sv57_page_shifts() {
+    let mut tlb = SoftwareTlb::new();
+
+    // 4 KiB page
+    let pte_4k = pte_leaf(
+        0x80010,
+        flags::R | flags::W | flags::X | flags::A | flags::D,
+    );
+    assert!(tlb.admit(
+        0x0000_0000_0000_1234,
+        0,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Load,
+        pte_4k,
+        12,
+        &[0x80000, 0x80001, 0x80002],
+    ));
+    let hit = tlb
+        .lookup(
+            0x0000_0000_0000_1ABC,
+            0,
+            PrivilegeMode::Supervisor,
+            false,
+            false,
+            AccessKind::Load,
+        )
+        .expect("4 KiB hit");
+    assert_eq!(hit.paddr, 0x8001_0ABC);
+    assert_eq!(hit.page_shift, 12);
+    assert_eq!(hit.ppn, 0x80010);
+
+    // Non-canonical Sv39 VA must never alias canonical VA 0x1000.
+    assert!(tlb
+        .lookup(
+            0x0000_0080_0000_1ABC,
+            0,
+            PrivilegeMode::Supervisor,
+            false,
+            false,
+            AccessKind::Load,
+        )
+        .is_none());
+
+    // AccessKind isolation on the same VPN.
+    assert!(tlb
+        .lookup(
+            0x0000_0000_0000_1ABC,
+            0,
+            PrivilegeMode::Supervisor,
+            false,
+            false,
+            AccessKind::Store,
+        )
+        .is_none());
+    assert!(tlb.admit(
+        0x0000_0000_0000_1000,
+        0,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Fetch,
+        pte_4k,
+        12,
+        &[0x80000, 0x80001, 0x80002],
+    ));
+    assert!(tlb.admit(
+        0x0000_0000_0000_1000,
+        0,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Store,
+        pte_4k,
+        12,
+        &[0x80000, 0x80001, 0x80002],
+    ));
+    // All three access kinds coexist without evicting one another.
+    for kind in [AccessKind::Fetch, AccessKind::Load, AccessKind::Store] {
+        assert_eq!(
+            tlb.lookup(0x1008, 0, PrivilegeMode::Supervisor, false, false, kind)
+                .unwrap()
+                .paddr,
+            0x8001_0008
+        );
+    }
+
+    // 2 MiB megapage (page_shift = 21)
+    let pte_2m = pte_leaf(0x80200, flags::R | flags::W | flags::A | flags::D);
+    assert!(tlb.admit(
+        0x0020_3456,
+        0,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Load,
+        pte_2m,
+        21,
+        &[0x80000, 0x80001],
+    ));
+    // Different 4 KiB page inside the same 2 MiB megapage hits!
+    let hit_2m = tlb
+        .lookup(
+            0x003F_E789,
+            0,
+            PrivilegeMode::Supervisor,
+            false,
+            false,
+            AccessKind::Load,
+        )
+        .expect("2 MiB superpage hit across 4 KiB pages");
+    assert_eq!(hit_2m.paddr, 0x803F_E789);
+    assert_eq!(hit_2m.page_shift, 21);
+
+    // Misaligned 2 MiB PPN (PPN[0] != 0) is rejected.
+    let bad_2m = pte_leaf(0x80201, flags::R | flags::A);
+    assert!(!tlb.admit(
+        0x0040_0000,
+        0,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Load,
+        bad_2m,
+        21,
+        &[],
+    ));
+
+    // 1 GiB gigapage (page_shift = 30), including negative canonical Sv39 VA.
+    let pte_1g = pte_leaf(0x80000, flags::R | flags::X | flags::A);
+    let neg_va = 0xFFFF_FFC0_1234_5678u64;
+    assert!(tlb.admit(
+        neg_va,
+        0,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Fetch,
+        pte_1g,
+        30,
+        &[0x80000],
+    ));
+    let hit_1g = tlb
+        .lookup(
+            0xFFFF_FFC0_3FFF_F004,
+            0,
+            PrivilegeMode::Supervisor,
+            false,
+            false,
+            AccessKind::Fetch,
+        )
+        .expect("1 GiB negative-canonical hit");
+    assert_eq!(hit_1g.paddr, 0xBFFF_F004);
+    assert_eq!(hit_1g.page_shift, 30);
+    // Non-canonical counterpart with high bits cleared must miss.
+    assert!(tlb
+        .lookup(
+            0x0000_0040_3FFF_F004,
+            0,
+            PrivilegeMode::Supervisor,
+            false,
+            false,
+            AccessKind::Fetch,
+        )
+        .is_none());
+
+    // Future Sv48 (512 GiB, page_shift = 39) & Sv57 (256 TiB, page_shift = 48)
+    let pte_512g = pte_leaf(1u64 << 27, flags::R | flags::A);
+    assert!(tlb.admit(
+        0x0000_0080_0000_0000,
+        0,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Load,
+        pte_512g,
+        39,
+        &[],
+    ));
+    let hit_512g = tlb
+        .lookup(
+            0x0000_00FF_ABCD_EF00,
+            0,
+            PrivilegeMode::Supervisor,
+            false,
+            false,
+            AccessKind::Load,
+        )
+        .expect("Sv48 512 GiB superpage hit");
+    assert_eq!(hit_512g.paddr, (1u64 << 39) | 0x007F_ABCD_EF00);
+    assert_eq!(hit_512g.page_shift, 39);
+
+    let pte_256t = pte_leaf(1u64 << 36, flags::R | flags::A);
+    assert!(tlb.admit(
+        0x0001_0000_0000_0000,
+        0,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Load,
+        pte_256t,
+        48,
+        &[],
+    ));
+    let hit_256t = tlb
+        .lookup(
+            0x0001_1234_5678_9000,
+            0,
+            PrivilegeMode::Supervisor,
+            false,
+            false,
+            AccessKind::Load,
+        )
+        .expect("Sv57 256 TiB superpage hit");
+    assert_eq!(hit_256t.paddr, (1u64 << 48) | 0x1234_5678_9000);
+    assert_eq!(hit_256t.page_shift, 48);
+}
+
+#[test]
+fn software_tlb_asid_isolation_and_selective_invalidation() {
+    let mut tlb = SoftwareTlb::new();
+    let pte_a = pte_leaf(0x80010, flags::R | flags::A);
+    let pte_b = pte_leaf(0x80020, flags::R | flags::A);
+    let pte_super = pte_leaf(0x80200, flags::R | flags::A);
+
+    assert!(tlb.admit(
+        0x1000,
+        1,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Load,
+        pte_a,
+        12,
+        &[]
+    ));
+    assert!(tlb.admit(
+        0x2000,
+        1,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Load,
+        pte_a,
+        12,
+        &[]
+    ));
+    assert!(tlb.admit(
+        0x1000,
+        2,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Load,
+        pte_b,
+        12,
+        &[]
+    ));
+    assert!(tlb.admit(
+        0x0020_0000,
+        1,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Load,
+        pte_super,
+        21,
+        &[]
+    ));
+    assert!(tlb.admit(
+        0x0020_0000,
+        2,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Load,
+        pte_super,
+        21,
+        &[]
+    ));
+
+    assert_eq!(
+        tlb.lookup(
+            0x1040,
+            1,
+            PrivilegeMode::Supervisor,
+            false,
+            false,
+            AccessKind::Load
+        )
+        .unwrap()
+        .paddr,
+        0x8001_0040
+    );
+    assert_eq!(
+        tlb.lookup(
+            0x1040,
+            2,
+            PrivilegeMode::Supervisor,
+            false,
+            false,
+            AccessKind::Load
+        )
+        .unwrap()
+        .paddr,
+        0x8002_0040
+    );
+    assert!(tlb
+        .lookup(
+            0x1040,
+            3,
+            PrivilegeMode::Supervisor,
+            false,
+            false,
+            AccessKind::Load
+        )
+        .is_none());
+
+    // invalidate_va_asid clears only (0x1000, asid=1).
+    tlb.invalidate_va_asid(0x1000, 1);
+    assert!(tlb
+        .lookup(
+            0x1040,
+            1,
+            PrivilegeMode::Supervisor,
+            false,
+            false,
+            AccessKind::Load
+        )
+        .is_none());
+    assert!(tlb
+        .lookup(
+            0x2040,
+            1,
+            PrivilegeMode::Supervisor,
+            false,
+            false,
+            AccessKind::Load
+        )
+        .is_some());
+    assert!(tlb
+        .lookup(
+            0x1040,
+            2,
+            PrivilegeMode::Supervisor,
+            false,
+            false,
+            AccessKind::Load
+        )
+        .is_some());
+
+    // invalidate_va clears superpage across all ASIDs for any VA inside it.
+    tlb.invalidate_va(0x003F_F000);
+    assert!(tlb
+        .lookup(
+            0x0020_0000,
+            1,
+            PrivilegeMode::Supervisor,
+            false,
+            false,
+            AccessKind::Load
+        )
+        .is_none());
+    assert!(tlb
+        .lookup(
+            0x0020_0000,
+            2,
+            PrivilegeMode::Supervisor,
+            false,
+            false,
+            AccessKind::Load
+        )
+        .is_none());
+
+    // invalidate_asid clears remaining ASID 1 entries while preserving ASID 2.
+    tlb.invalidate_asid(1);
+    assert!(tlb
+        .lookup(
+            0x2040,
+            1,
+            PrivilegeMode::Supervisor,
+            false,
+            false,
+            AccessKind::Load
+        )
+        .is_none());
+    assert!(tlb
+        .lookup(
+            0x1040,
+            2,
+            PrivilegeMode::Supervisor,
+            false,
+            false,
+            AccessKind::Load
+        )
+        .is_some());
+}
+
+#[test]
+fn software_tlb_ad_admission_and_permission_guards() {
+    let mut tlb = SoftwareTlb::new();
+
+    // A=0 rejected for all access kinds.
+    let pte_no_a = pte_leaf(0x80010, flags::R | flags::W | flags::X);
+    for kind in [AccessKind::Fetch, AccessKind::Load, AccessKind::Store] {
+        assert!(!tlb.admit(
+            0x1000,
+            0,
+            PrivilegeMode::Supervisor,
+            false,
+            false,
+            kind,
+            pte_no_a,
+            12,
+            &[]
+        ));
+    }
+
+    // A=1, D=0 admitted for Fetch/Load, rejected for Store.
+    let pte_a_only = pte_leaf(0x80010, flags::R | flags::W | flags::X | flags::A);
+    assert!(tlb.admit(
+        0x1000,
+        0,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Fetch,
+        pte_a_only,
+        12,
+        &[]
+    ));
+    assert!(tlb.admit(
+        0x1000,
+        0,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Load,
+        pte_a_only,
+        12,
+        &[]
+    ));
+    assert!(!tlb.admit(
+        0x1000,
+        0,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Store,
+        pte_a_only,
+        12,
+        &[]
+    ));
+
+    // A=1, D=1 admitted for Store.
+    let pte_ad = pte_leaf(0x80010, flags::R | flags::W | flags::A | flags::D);
+    assert!(tlb.admit(
+        0x1000,
+        0,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Store,
+        pte_ad,
+        12,
+        &[]
+    ));
+
+    // Permission checks: U=1 page in S requires SUM=1 for data, never allowed for Fetch.
+    let pte_u = pte_leaf(
+        0x80011,
+        flags::R | flags::W | flags::X | flags::U | flags::A | flags::D,
+    );
+    assert!(!tlb.admit(
+        0x2000,
+        0,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Load,
+        pte_u,
+        12,
+        &[]
+    ));
+    assert!(!tlb.admit(
+        0x2000,
+        0,
+        PrivilegeMode::Supervisor,
+        true,
+        false,
+        AccessKind::Fetch,
+        pte_u,
+        12,
+        &[]
+    ));
+    assert!(tlb.admit(
+        0x2000,
+        0,
+        PrivilegeMode::Supervisor,
+        true,
+        false,
+        AccessKind::Load,
+        pte_u,
+        12,
+        &[]
+    ));
+    // Keyed by SUM: lookup with SUM=0 misses.
+    assert!(tlb
+        .lookup(
+            0x2000,
+            0,
+            PrivilegeMode::Supervisor,
+            false,
+            false,
+            AccessKind::Load
+        )
+        .is_none());
+    assert!(tlb
+        .lookup(
+            0x2000,
+            0,
+            PrivilegeMode::Supervisor,
+            true,
+            false,
+            AccessKind::Load
+        )
+        .is_some());
+
+    // MXR: X-only page requires MXR=1 for Load.
+    let pte_x = pte_leaf(0x80012, flags::X | flags::A);
+    assert!(!tlb.admit(
+        0x3000,
+        0,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Load,
+        pte_x,
+        12,
+        &[]
+    ));
+    assert!(tlb.admit(
+        0x3000,
+        0,
+        PrivilegeMode::Supervisor,
+        false,
+        true,
+        AccessKind::Load,
+        pte_x,
+        12,
+        &[]
+    ));
+    assert!(tlb
+        .lookup(
+            0x3000,
+            0,
+            PrivilegeMode::Supervisor,
+            false,
+            false,
+            AccessKind::Load
+        )
+        .is_none());
+    assert!(tlb
+        .lookup(
+            0x3000,
+            0,
+            PrivilegeMode::Supervisor,
+            false,
+            true,
+            AccessKind::Load
+        )
+        .is_some());
+
+    // Machine privilege, reserved W|!R, non-leaf pointer, and reserved high bits are rejected.
+    assert!(!tlb.admit(
+        0x4000,
+        0,
+        PrivilegeMode::Machine,
+        false,
+        false,
+        AccessKind::Load,
+        pte_ad,
+        12,
+        &[]
+    ));
+    let bad_w = pte_leaf(0x80013, flags::W | flags::A | flags::D);
+    assert!(!tlb.admit(
+        0x4000,
+        0,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Store,
+        bad_w,
+        12,
+        &[]
+    ));
+    let ptr = PageTableEntry::new_pointer(0x80013);
+    assert!(!tlb.admit(
+        0x4000,
+        0,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Load,
+        ptr,
+        12,
+        &[]
+    ));
+    let reserved_hi = PageTableEntry::from_raw(pte_ad.bits() | (1u64 << 63));
+    assert!(!tlb.admit(
+        0x4000,
+        0,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Load,
+        reserved_hi,
+        12,
+        &[]
+    ));
+}
+
+#[test]
+fn hart_tlb_hit_miss_superpages_and_non_pt_store_preservation() {
+    let mut h = Harness::new(true);
+    // 4 KiB code page (A=1), 4 KiB data page (A=1, D=1), 2 MiB megapage, 1 GiB gigapage.
+    h.install_4k(PROG_VA, PROG_PA, flags::R | flags::X | flags::A);
+    h.install_4k(DATA_VA, DATA_PA, flags::R | flags::W | flags::A | flags::D);
+    h.install_2m(MEGA_VA, MEGA_PA, flags::R | flags::W | flags::A | flags::D);
+    h.install_1g(GIGA_VA, BASE, flags::R | flags::W | flags::A | flags::D);
+
+    h.gp_write(DATA_PA, 0x1111_2222);
+    h.gp_write(MEGA_PA, 0xAAAA_0001);
+    h.gp_write(MEGA_PA + 0x5000, 0xAAAA_0002); // different 4 KiB page inside same 2 MiB page
+    h.gp_write(DATA2_PA, 0xBBBB_0001); // inside 1 GiB identity superpage
+
+    // Program:
+    // 0: ld x5, 0(x1)   (4 KiB miss: 3 fetch + 3 data = 6 walk reads)
+    // 1: ld x6, 0(x1)   (4 KiB hit:  0 fetch + 0 data = 0 walk reads)
+    // 2: sd x5, 8(x1)   (4 KiB store miss: 0 fetch + 3 data = 3 walk reads; non-PT store!)
+    // 3: sd x5, 16(x1)  (4 KiB store hit:  0 walk reads!)
+    // 4: ld x7, 0(x2)   (2 MiB miss: 0 fetch + 2 data = 2 walk reads)
+    // 5: ld x8, 0(x3)   (2 MiB hit at +0x5000 offset: 0 walk reads!)
+    // 6: ld x9, 0(x4)   (1 GiB miss: 0 fetch + 1 data = 1 walk read)
+    // 7: ld x10, 0(x11) (1 GiB hit at different 4 KiB page: 0 walk reads!)
+    h.store_code(
+        PROG_PA,
+        &[
+            ld(5, 1, 0),
+            ld(6, 1, 0),
+            sd(5, 1, 8),
+            sd(5, 1, 16),
+            ld(7, 2, 0),
+            ld(8, 3, 0),
+            ld(9, 4, 0),
+            ld(10, 11, 0),
+        ],
+    );
+    h.core.state_mut().regs[1] = DATA_VA;
+    h.core.state_mut().regs[2] = MEGA_VA;
+    h.core.state_mut().regs[3] = MEGA_VA + 0x5000;
+    h.core.state_mut().regs[4] = DATA2_PA; // via 1 GiB identity map
+    h.core.state_mut().regs[11] = DATA_PA; // different 4 KiB page inside same 1 GiB map
+    h.enter_sv39(PrivilegeMode::Supervisor, PROG_VA);
+
+    let expected_walk_reads = [6usize, 0, 3, 0, 2, 0, 1, 0];
+    for (step, &expected) in expected_walk_reads.iter().enumerate() {
+        h.clear_log();
+        let outcome = h.core.step_outcome();
+        assert!(
+            matches!(outcome, StepOutcome::InstructionRetired(_)),
+            "step {step} failed: {outcome:?}"
+        );
+        assert_eq!(
+            h.walk_reads(),
+            expected,
+            "step {step} walk read count mismatch"
+        );
+    }
+
+    assert_eq!(h.core.state().regs[5], 0x1111_2222);
+    assert_eq!(h.core.state().regs[6], 0x1111_2222);
+    assert_eq!(h.gp_read(DATA_PA + 8), 0x1111_2222);
+    assert_eq!(h.gp_read(DATA_PA + 16), 0x1111_2222);
+    assert_eq!(h.core.state().regs[7], 0xAAAA_0001);
+    assert_eq!(h.core.state().regs[8], 0xAAAA_0002);
+    assert_eq!(h.core.state().regs[9], 0xBBBB_0001);
+    assert_eq!(h.core.state().regs[10], 0x1111_2222);
+
+    // Verify U3 internal lookup interface and page-table-page queries.
+    let u3_hit = h
+        .core
+        .lookup_software_tlb(MEGA_VA + 0x12_3456, AccessKind::Load)
+        .expect("U3 lookup should hit 2 MiB superpage");
+    assert_eq!(u3_hit.paddr, MEGA_PA + 0x12_3456);
+    assert_eq!(u3_hit.page_shift, 21);
+    let u3_synced = h
+        .core
+        .lookup_software_tlb_synced(DATA_VA + 0x20, AccessKind::Store)
+        .expect("U3 synced lookup should hit 4 KiB store entry");
+    assert_eq!(u3_synced.paddr, DATA_PA + 0x20);
+    assert!(h.core.tlb_is_page_table_page(ROOT_PPN));
+    assert!(h.core.tlb_is_page_table_page(MID_PPN));
+    assert!(h.core.tlb_is_page_table_page(LEAF_PPN));
+    assert!(!h.core.tlb_is_page_table_page(DATA_PA >> 12));
+
+    let stats = h.core.software_tlb_stats().unwrap();
+    assert!(stats.hits >= 10);
+    assert!(stats.admissions >= 5);
+
+    // Exercise U3 coherence-bound hooks (Should-Fix #5):
+    // 1. Checked generation advance succeeds when `expected_prev` matches.
+    let cur_gen = h
+        .ram
+        .lock()
+        .unwrap()
+        .write_generation_counter()
+        .load(Ordering::Acquire);
+    assert!(h.core.tlb_advance_ram_write_gen(cur_gen, cur_gen));
+    assert!(h
+        .core
+        .lookup_software_tlb_synced(DATA_VA + 0x20, AccessKind::Store)
+        .is_some());
+
+    // 2. Observation active or Debug Mode active forces `lookup_software_tlb_synced` -> None.
+    h.core.observation_demand = true;
+    assert!(h
+        .core
+        .lookup_software_tlb_synced(DATA_VA + 0x20, AccessKind::Store)
+        .is_none());
+    h.core.observation_demand = false;
+    h.core.debug.halted = true;
+    assert!(h
+        .core
+        .lookup_software_tlb_synced(DATA_VA + 0x20, AccessKind::Store)
+        .is_none());
+    h.core.debug.halted = false;
+
+    // 3. An intervening RAM write without resync forces `lookup_software_tlb_synced` -> None,
+    //    and a mismatched `tlb_advance_ram_write_gen` flushes and returns false.
+    h.gp_write(DATA_PA + 64, 0x1234);
+    assert!(
+        h.core
+            .lookup_software_tlb_synced(DATA_VA + 0x20, AccessKind::Store)
+            .is_none(),
+        "intervening RAM write must force lookup_software_tlb_synced to miss"
+    );
+    let new_gen = h
+        .ram
+        .lock()
+        .unwrap()
+        .write_generation_counter()
+        .load(Ordering::Acquire);
+    assert!(
+        !h.core
+            .tlb_advance_ram_write_gen(cur_gen.wrapping_add(99), new_gen),
+        "mismatched expected_prev_gen must flush and return false"
+    );
+    assert!(
+        h.core
+            .lookup_software_tlb_synced(DATA_VA + 0x20, AccessKind::Store)
+            .is_none(),
+        "mismatched advance must have invalidated cached entries"
+    );
+}
+
+#[test]
+fn hart_tlb_ad_admission_on_fresh_pages() {
+    let mut h = Harness::new(true);
+    h.install_4k(PROG_VA, PROG_PA, flags::R | flags::X | flags::A);
+    // Data page starts with A=0, D=0!
+    let leaf_addr = h.install_4k(DATA_VA, DATA_PA, flags::R | flags::W);
+    h.gp_write(DATA_PA, 0xCAFE_BABE);
+    h.store_code(
+        PROG_PA,
+        &[
+            ld(5, 1, 0),  // Load #1: A=0 -> walks & commits A=1 (not admitted yet)
+            ld(6, 1, 0),  // Load #2: A=1 already satisfied -> walks & admits Load
+            ld(7, 1, 0),  // Load #3: TLB hit! 0 walk reads
+            sd(5, 1, 8),  // Store #1: Store misses Load entry -> walks & commits D=1
+            sd(5, 1, 16), // Store #2: A=1&D=1 already satisfied -> walks & admits Store
+            sd(5, 1, 24), // Store #3: TLB hit! 0 walk reads
+        ],
+    );
+    h.core.state_mut().regs[1] = DATA_VA;
+    h.enter_sv39(PrivilegeMode::Supervisor, PROG_VA);
+
+    // Step 0: Fetch (miss, A=1 -> admitted) + Load #1 (miss, A=0 -> atomic A update).
+    h.clear_log();
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(h.walk_reads(), 6);
+    assert_eq!(h.atomics(), 2, "LR+SC for A bit");
+    assert_eq!(h.gp_read(leaf_addr) & (flags::A | flags::D), flags::A);
+
+    // Step 1: Load #2 sees A=1 already set -> admits Load (no atomic).
+    // (Note: step 0's A-bit atomic bumped RAM write_gen so fetch also re-admits here.)
+    h.clear_log();
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(h.walk_reads(), 6);
+    assert_eq!(h.atomics(), 0);
+
+    // Step 2: Load #3 -> BOTH fetch and load hit TLB!
+    h.clear_log();
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(h.walk_reads(), 0, "Load #3 must be a pure TLB hit");
+    assert_eq!(h.atomics(), 0);
+
+    // Step 3: Store #1 -> MUST miss Load TLB entry, walk, and set D=1!
+    h.clear_log();
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(h.walk_reads(), 3, "Store #1 must walk data page for D bit");
+    assert_eq!(h.atomics(), 2, "LR+SC for D bit");
+    assert_eq!(
+        h.gp_read(leaf_addr) & (flags::A | flags::D),
+        flags::A | flags::D
+    );
+
+    // Step 4: Store #2 -> sees A=1 && D=1 already set -> admits Store (0 atomics).
+    h.clear_log();
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(h.walk_reads(), 6);
+    assert_eq!(h.atomics(), 0);
+
+    // Step 5: Store #3 -> BOTH fetch and store hit TLB!
+    h.clear_log();
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(h.walk_reads(), 0, "Store #3 must be a pure TLB hit");
+    assert_eq!(h.gp_read(DATA_PA + 24), 0xCAFE_BABE);
+}
+
+#[test]
+fn hart_tlb_sum_mxr_mprv_invalidation_and_enforcement() {
+    // 1. SUM toggle via sstatus in S-mode on a U=1 page.
+    let mut h = Harness::new(true);
+    h.install_4k(PROG_VA, PROG_PA, flags::R | flags::X | flags::A);
+    h.install_4k(
+        DATA_VA,
+        DATA_PA,
+        flags::R | flags::W | flags::U | flags::A | flags::D,
+    );
+    h.gp_write(DATA_PA, 0x55AA);
+    h.store_code(
+        PROG_PA,
+        &[
+            ld(5, 1, 0),                  // SUM=1: miss -> admit
+            ld(6, 1, 0),                  // SUM=1: hit (0 walk reads)
+            csrc(supervisor::SSTATUS, 2), // clear SUM -> must invalidate TLB!
+            ld(7, 1, 0),                  // SUM=0: must LoadPageFault (no stale hit!)
+        ],
+    );
+    h.core.state_mut().regs[1] = DATA_VA;
+    h.core.state_mut().regs[2] = mstatus::SUM;
+    h.enter_sv39(PrivilegeMode::Supervisor, PROG_VA);
+    h.core.state_mut().csr.set_privilege(PrivilegeMode::Machine);
+    h.core
+        .state_mut()
+        .csr
+        .write(machine::MSTATUS, mstatus::SUM)
+        .unwrap();
+    h.core
+        .state_mut()
+        .csr
+        .set_privilege(PrivilegeMode::Supervisor);
+
+    h.clear_log();
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(h.walk_reads(), 6);
+    h.clear_log();
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(h.walk_reads(), 0);
+    assert_eq!(h.core.state().regs[6], 0x55AA);
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    let StepOutcome::TrapEntered(trap) = h.core.step_outcome() else {
+        panic!("clearing SUM must trap on U=1 load");
+    };
+    assert_eq!(trap.cause, Trap::Exception(ExceptionCause::LoadPageFault));
+    assert_eq!(trap.mtval, DATA_VA);
+
+    // 2. MXR toggle via sstatus in S-mode on an X-only page.
+    let mut h = Harness::new(true);
+    h.install_4k(PROG_VA, PROG_PA, flags::R | flags::X | flags::A);
+    h.install_4k(DATA_VA, DATA_PA, flags::X | flags::A);
+    h.gp_write(DATA_PA, 0x7788);
+    h.store_code(
+        PROG_PA,
+        &[
+            ld(5, 1, 0),                  // MXR=1: miss -> admit
+            ld(6, 1, 0),                  // MXR=1: hit (0 walk reads)
+            csrc(supervisor::SSTATUS, 2), // clear MXR -> must invalidate TLB!
+            ld(7, 1, 0),                  // MXR=0: must LoadPageFault
+        ],
+    );
+    h.core.state_mut().regs[1] = DATA_VA;
+    h.core.state_mut().regs[2] = mstatus::MXR;
+    h.enter_sv39(PrivilegeMode::Supervisor, PROG_VA);
+    h.core.state_mut().csr.set_privilege(PrivilegeMode::Machine);
+    h.core
+        .state_mut()
+        .csr
+        .write(machine::MSTATUS, mstatus::MXR)
+        .unwrap();
+    h.core
+        .state_mut()
+        .csr
+        .set_privilege(PrivilegeMode::Supervisor);
+
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    h.clear_log();
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(h.walk_reads(), 0);
+    assert_eq!(h.core.state().regs[6], 0x7788);
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    let StepOutcome::TrapEntered(trap) = h.core.step_outcome() else {
+        panic!("clearing MXR must trap on X-only load");
+    };
+    assert_eq!(trap.cause, Trap::Exception(ExceptionCause::LoadPageFault));
+
+    // 3. M-mode MPRV=1, MPP=S -> hit -> change MPP to U (U=0 page must fault!).
+    let mut h = Harness::new(true);
+    h.install_4k(DATA_VA, DATA_PA, flags::R | flags::W | flags::A | flags::D); // U=0
+    h.gp_write(DATA_PA, 0x99AA);
+    h.store_code(
+        BARE_PA,
+        &[
+            ld(5, 1, 0),               // MPRV=1, MPP=S: fetch bare, data translated (3 walks)
+            ld(6, 1, 0),               // MPRV=1, MPP=S: data TLB hit (0 walks)
+            csrc(machine::MSTATUS, 2), // clear MPP bit 11 -> MPP becomes U!
+            ld(7, 1, 0),               // MPRV=1, MPP=U: U=0 page -> LoadPageFault!
+        ],
+    );
+    h.core.state_mut().regs[1] = DATA_VA;
+    h.core.state_mut().regs[2] = mstatus::MPP;
+    h.core.state_mut().privilege = PrivilegeMode::Machine;
+    h.core.state_mut().csr.set_privilege(PrivilegeMode::Machine);
+    h.core
+        .state_mut()
+        .csr
+        .write(supervisor::SATP, satp_sv39(ROOT_PPN))
+        .unwrap();
+    h.core
+        .state_mut()
+        .csr
+        .write(machine::MSTATUS, mstatus::MPRV | (1 << mstatus::MPP_SHIFT))
+        .unwrap();
+    h.core.state_mut().pc = BARE_PA;
+
+    h.clear_log();
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(
+        h.walk_reads(),
+        3,
+        "only data translates under MPRV, fetch is bare"
+    );
+    h.clear_log();
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(h.walk_reads(), 0, "MPRV data load hits TLB");
+    assert_eq!(h.core.state().regs[6], 0x99AA);
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    let StepOutcome::TrapEntered(trap) = h.core.step_outcome() else {
+        panic!("changing MPP from S to U must invalidate and fault on U=0 page");
+    };
+    assert_eq!(trap.cause, Trap::Exception(ExceptionCause::LoadPageFault));
+    assert_eq!(trap.mtval, DATA_VA);
+}
+
+#[test]
+fn hart_tlb_every_invalidation_trigger() {
+    // Test SFENCE.VMA (all 4 forms + non-canonical VA), satp write,
+    // mstatus translation-control vs non-translation writes, reset,
+    // competing external RAM write, Hart PT-page write, and debug_physical_store.
+    let mut h = Harness::new(true);
+    h.install_4k(PROG_VA, PROG_PA, flags::R | flags::X | flags::A);
+    let leaf_data = h.install_4k(DATA_VA, DATA_PA, flags::R | flags::W | flags::A | flags::D);
+    h.install_4k(
+        DATA2_VA,
+        DATA2_PA,
+        flags::R | flags::W | flags::A | flags::D,
+    );
+    // Map leaf table itself at VA 0x4000 so S-mode guest can rewrite leaf_data via store!
+    const PT_VA: u64 = 0x4000;
+    h.install_4k(
+        PT_VA,
+        LEAF_PPN * PAGE,
+        flags::R | flags::W | flags::A | flags::D,
+    );
+    // Second page table mapping DATA_VA -> DATA2_PA.
+    h.install_4k_in(
+        ROOT2_PPN,
+        MID2_PPN,
+        LEAF2_PPN,
+        PROG_VA,
+        PROG_PA,
+        flags::R | flags::X | flags::A,
+    );
+    h.install_4k_in(
+        ROOT2_PPN,
+        MID2_PPN,
+        LEAF2_PPN,
+        DATA_VA,
+        DATA2_PA,
+        flags::R | flags::W | flags::A | flags::D,
+    );
+
+    h.gp_write(DATA_PA, 0x1111);
+    h.gp_write(DATA2_PA, 0x2222);
+
+    h.store_code(
+        PROG_PA,
+        &[
+            // 0-1: warm PROG_VA, DATA_VA, DATA2_VA
+            ld(5, 1, 0),
+            ld(6, 2, 0),
+            // 2: sfence.vma rs1=x1 (DATA_VA), rs2=x0 -> invalidates DATA_VA only!
+            sfence_vma(1, 0),
+            // 3: ld DATA2_VA -> STILL hits (0 walk reads)!
+            ld(6, 2, 0),
+            // 4: ld DATA_VA -> misses (3 walk reads)!
+            ld(5, 1, 0),
+            // 5: sfence.vma rs1=x1 (DATA_VA), rs2=x3 (ASID) -> invalidates DATA_VA only!
+            sfence_vma(1, 3),
+            // 6: ld DATA2_VA -> STILL hits (0 walk reads)!
+            ld(6, 2, 0),
+            // 7: ld DATA_VA -> misses (3 walk reads)!
+            ld(5, 1, 0),
+            // 8: sfence.vma x0, x3 (ASID form) -> invalidates all ASID 0 entries!
+            sfence_vma(0, 3),
+            // 9: ld DATA_VA -> fetch + data both miss (6 walk reads)!
+            ld(5, 1, 0),
+            // 10: sfence.vma x0, x0 (global form)
+            sfence_vma(0, 0),
+            // 11: ld DATA_VA -> fetch + data both miss (6 walk reads)!
+            ld(5, 1, 0),
+            // 12: sfence.vma with non-canonical rs1 (x4) -> no exception, DATA_VA stays warm!
+            sfence_vma(4, 0),
+            // 13: ld DATA_VA -> hits (0 walk reads)!
+            ld(5, 1, 0),
+            // 14: csrw satp, x10 (same satp value) -> invalidates deterministically!
+            csrw(supervisor::SATP, 10),
+            // 15: ld DATA_VA -> fetch + data both miss (6 walk reads)!
+            ld(5, 1, 0),
+            // 16: csrs sstatus, x11 (SIE only, non-translation bit) -> does NOT invalidate!
+            csrs(supervisor::SSTATUS, 11),
+            // 17: ld DATA_VA -> hits (0 walk reads)!
+            ld(5, 1, 0),
+            // 18: csrw satp, x12 (switch to ROOT2_PPN where DATA_VA -> DATA2_PA)!
+            csrw(supervisor::SATP, 12),
+            // 19: ld DATA_VA -> misses (6 walk reads) and observes 0x2222!
+            ld(5, 1, 0),
+            // 20: csrw satp, x10 (back to ROOT_PPN)
+            csrw(supervisor::SATP, 10),
+            // 21: ld DATA_VA -> 0x1111
+            ld(5, 1, 0),
+            // 22: Hart guest store to leaf_table (PT_VA + offset) remapping DATA_VA -> DATA2_PA!
+            sd(13, 14, 0),
+            // 23: ld DATA_VA without SFENCE -> PT-page store invalidated TLB -> observes 0x2222!
+            ld(5, 1, 0),
+        ],
+    );
+
+    let leaf_offset = leaf_data - (LEAF_PPN * PAGE);
+    let new_pte = ((DATA2_PA >> 12) << 10) | flags::R | flags::W | flags::A | flags::D | flags::V;
+
+    h.core.state_mut().regs[1] = DATA_VA;
+    h.core.state_mut().regs[2] = DATA2_VA;
+    h.core.state_mut().regs[3] = 0;
+    h.core.state_mut().regs[4] = 1u64 << 63; // non-canonical VA
+    h.core.state_mut().regs[10] = satp_sv39(ROOT_PPN);
+    h.core.state_mut().regs[11] = mstatus::SIE;
+    h.core.state_mut().regs[12] = satp_sv39(ROOT2_PPN);
+    h.core.state_mut().regs[13] = new_pte;
+    h.core.state_mut().regs[14] = PT_VA + leaf_offset;
+    h.enter_sv39(PrivilegeMode::Supervisor, PROG_VA);
+
+    let expected: &[(usize, Option<usize>, Option<u64>)] = &[
+        (0, Some(6), Some(0x1111)), // warm PROG + DATA
+        (1, Some(3), None),         // warm DATA2
+        (2, Some(0), None),         // sfence.vma DATA_VA, x0
+        (3, Some(0), None),         // DATA2 still warm!
+        (4, Some(3), Some(0x1111)), // DATA_VA missed!
+        (5, Some(0), None),         // sfence.vma DATA_VA, x3
+        (6, Some(0), None),         // DATA2 still warm!
+        (7, Some(3), Some(0x1111)), // DATA_VA missed!
+        (8, Some(0), None),         // sfence.vma x0, x3
+        (9, Some(6), Some(0x1111)), // all invalidated
+        (10, Some(0), None),        // sfence.vma x0, x0
+        (11, Some(6), Some(0x1111)),
+        (12, Some(0), None), // non-canonical sfence.vma
+        (13, Some(0), Some(0x1111)),
+        (14, Some(0), None), // csrw satp, same
+        (15, Some(6), Some(0x1111)),
+        (16, Some(0), None), // csrs sstatus, SIE (non-translation)
+        (17, Some(0), Some(0x1111)),
+        (18, Some(0), None), // csrw satp, ROOT2_PPN
+        (19, Some(6), Some(0x2222)),
+        (20, Some(0), None), // csrw satp, ROOT_PPN
+        (21, Some(6), Some(0x1111)),
+        (22, Some(3), None), // sd to PT_VA (misses PT_VA, writes leaf_table -> flushes!)
+        (23, Some(6), Some(0x2222)),
+    ];
+
+    for &(step, exp_walks, exp_x5) in expected {
+        h.clear_log();
+        let outcome = h.core.step_outcome();
+        assert!(
+            matches!(outcome, StepOutcome::InstructionRetired(_)),
+            "step {step} failed: {outcome:?}"
+        );
+        if let Some(w) = exp_walks {
+            assert_eq!(h.walk_reads(), w, "step {step} walk_reads mismatch");
+        }
+        if let Some(val) = exp_x5 {
+            assert_eq!(h.core.state().regs[5], val, "step {step} x5 mismatch");
+        }
+    }
+
+    // Competing external RAM write (simulating host write_mem / SBA) must invalidate TLB!
+    // Re-map DATA_VA back to DATA_PA directly in RAM and re-execute step 23.
+    let orig_pte = ((DATA_PA >> 12) << 10) | flags::R | flags::W | flags::A | flags::D | flags::V;
+    h.gp_write(leaf_data, orig_pte);
+    h.core.state_mut().pc = PROG_VA + 23 * 4;
+    h.clear_log();
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(h.walk_reads(), 6, "competing RAM write must invalidate TLB");
+    assert_eq!(h.core.state().regs[5], 0x1111);
+
+    // Confirm warm hit before testing debug_physical_store invalidation.
+    h.core.state_mut().pc = PROG_VA + 23 * 4;
+    h.clear_log();
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(h.walk_reads(), 0);
+
+    // debug_physical_store must invalidate TLB.
+    h.core.debug_physical_store(leaf_data, 8, new_pte).unwrap();
+    h.core.state_mut().pc = PROG_VA + 23 * 4;
+    h.clear_log();
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(
+        h.walk_reads(),
+        6,
+        "debug_physical_store must invalidate TLB"
+    );
+    assert_eq!(h.core.state().regs[5], 0x2222);
+
+    // core.reset() must invalidate TLB.
+    h.core.reset(PROG_VA, BASE);
+    h.core.state_mut().regs[1] = DATA_VA;
+    h.enter_sv39(PrivilegeMode::Supervisor, PROG_VA);
+    h.clear_log();
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(h.walk_reads(), 6, "reset must invalidate TLB");
+}
+
+#[test]
+fn hart_tlb_zero_bypass_on_observe_debug_and_unattached_port() {
+    // 1. Observed step (`observe == true`) must NEVER bypass physical walks even when TLB is hot!
+    let mut h = Harness::new(true);
+    h.install_4k(PROG_VA, PROG_PA, flags::R | flags::X | flags::A);
+    h.install_4k(DATA_VA, DATA_PA, flags::R | flags::W | flags::A | flags::D);
+    h.gp_write(DATA_PA, 0xABCD);
+    h.store_code(PROG_PA, &[ld(5, 1, 0), ld(6, 1, 0), ld(7, 1, 0)]);
+    h.core.state_mut().regs[1] = DATA_VA;
+    h.enter_sv39(PrivilegeMode::Supervisor, PROG_VA);
+
+    // Step 0 (unobserved): populates TLB (6 walk reads).
+    h.clear_log();
+    assert!(matches!(
+        h.core.step_transition(false).outcome,
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(h.walk_reads(), 6);
+
+    // Step 1 (unobserved): hits TLB (0 walk reads).
+    h.clear_log();
+    assert!(matches!(
+        h.core.step_transition(false).outcome,
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(h.walk_reads(), 0);
+    assert_eq!(h.core.state().regs[6], 0xABCD);
+
+    // Step 2 (OBSERVED): MUST issue all 6 walk reads with zero bypass!
+    h.clear_log();
+    assert!(matches!(
+        h.core.step_transition(true).outcome,
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(
+        h.walk_reads(),
+        6,
+        "observe=true must never bypass page-table walks"
+    );
+    assert_eq!(h.core.state().regs[7], 0xABCD);
+
+    // 2. Debug Mode program-buffer execution must NEVER bypass physical walks even when
+    //    controls are unchanged across repeated executions (Should-Fix #4).
+    h.core.set_haltreq(true);
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::DebugHalted { .. }
+    ));
+    h.core.state_mut().csr.set_privilege(PrivilegeMode::Machine);
+    h.core
+        .state_mut()
+        .csr
+        .write(machine::MSTATUS, mstatus::MPRV | (1 << mstatus::MPP_SHIFT))
+        .unwrap();
+    for attempt in 0..2 {
+        h.clear_log();
+        assert_eq!(
+            h.core.debug_execute(ld(8, 1, 0)),
+            DebugExecOutcome::Completed
+        );
+        assert_eq!(
+            h.walk_reads(),
+            3,
+            "debug_execute attempt {attempt} must never bypass page-table walks"
+        );
+        assert_eq!(h.core.state().regs[8], 0xABCD);
+    }
+
+    // 3. Replacing ports via `set_physical_access` on a warm core must clear the TLB
+    //    and force all subsequent translations to walk through the replacement port.
+    let mut warmed = Harness::new(true);
+    warmed.install_4k(PROG_VA, PROG_PA, flags::R | flags::X | flags::A);
+    warmed.install_4k(DATA_VA, DATA_PA, flags::R | flags::W | flags::A | flags::D);
+    warmed.gp_write(DATA_PA, 0xBEEF);
+    warmed.store_code(
+        PROG_PA,
+        &[ld(5, 1, 0), ld(6, 1, 0), ld(7, 1, 0), ld(8, 1, 0)],
+    );
+    warmed.core.state_mut().regs[1] = DATA_VA;
+    warmed.enter_sv39(PrivilegeMode::Supervisor, PROG_VA);
+
+    // Warm the TLB and prove hit (0 walk reads) before port replacement.
+    assert!(matches!(
+        warmed.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    warmed.clear_log();
+    assert!(matches!(
+        warmed.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(
+        warmed.walk_reads(),
+        0,
+        "TLB should be warm before replacement"
+    );
+
+    // Replace fetch/data ports with a fresh counting backend via `set_physical_access`.
+    let replaced_log = Arc::new(Mutex::new(PortLog::default()));
+    let new_fetch: crate::core::SharedPhysicalAccess = Arc::new(Mutex::new(
+        ValidatedPhysicalAccess::new(NativeRamBackend::new(warmed.ram.clone(), 0, RAM_SIZE)),
+    ));
+    let new_data: crate::core::SharedDataAccess =
+        Arc::new(Mutex::new(ValidatedPhysicalAccess::new(CountingBackend {
+            inner: NativeRamBackend::new(warmed.ram.clone(), 0, RAM_SIZE),
+            log: replaced_log.clone(),
+            on_mmio_write: Arc::new(Mutex::new(None)),
+            on_sc: Arc::new(Mutex::new(None)),
+        })));
+    warmed.core.set_physical_access(new_fetch, new_data);
+    assert!(!warmed.core.software_tlb_enabled());
+
+    let pt_end = ((LEAF2_PPN + 1) * PAGE) - BASE;
+    for step in 0..2 {
+        replaced_log.lock().unwrap().data_reads.clear();
+        assert!(matches!(
+            warmed.core.step_outcome(),
+            StepOutcome::InstructionRetired(_)
+        ));
+        let walks = replaced_log
+            .lock()
+            .unwrap()
+            .data_reads
+            .iter()
+            .filter(|&&addr| addr < pt_end)
+            .count();
+        assert_eq!(
+            walks, 6,
+            "replacement port step {step} must issue all 6 physical walk reads"
+        );
+    }
+    assert_eq!(warmed.core.state().regs[7], 0xBEEF);
+    assert_eq!(warmed.core.state().regs[8], 0xBEEF);
+}
+
+#[test]
+fn hart_tlb_failed_sc_and_mmio_store_cannot_hide_competing_pte_write() {
+    // Must-Fix #2 regression:
+    // (a) A failed `sc.d` at ordinary data RAM does NOT write RAM. If a competing
+    //     host PTE write supplies the sole `+1` RAM write-generation increment during
+    //     that failed SC, the Hart must NOT advance `ram_write_gen` and must
+    //     invalidate the stale TLB entry.
+    let mut h = Harness::new(true);
+    h.install_4k(PROG_VA, PROG_PA, flags::R | flags::X | flags::A);
+    let leaf_data = h.install_4k(DATA_VA, DATA_PA, flags::R | flags::W | flags::A | flags::D);
+    h.gp_write(DATA_PA, 0x1111_0001);
+    h.gp_write(DATA2_PA, 0x2222_0002);
+    h.store_code(
+        PROG_PA,
+        &[
+            ld(5, 1, 0),   // 0: warm TLB with DATA_VA -> DATA_PA
+            sc_d(6, 7, 1), // 1: no reservation -> SC fails; hook rewrites leaf_data -> DATA2_PA
+            ld(8, 1, 0),   // 2: must miss stale TLB and read DATA2_PA (0x2222_0002)!
+        ],
+    );
+    h.core.state_mut().regs[1] = DATA_VA;
+    h.core.state_mut().regs[7] = 0x9999;
+    h.enter_sv39(PrivilegeMode::Supervisor, PROG_VA);
+
+    // Step 0: populate TLB.
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(h.core.state().regs[5], 0x1111_0001);
+
+    // Install competing host PTE write triggered during SC (the sole `+1` write_gen bump).
+    let ram_clone = h.ram.clone();
+    let remapped_pte =
+        ((DATA2_PA >> 12) << 10) | flags::R | flags::W | flags::A | flags::D | flags::V;
+    *h.on_sc.lock().unwrap() = Some(Box::new(move || {
+        ram_clone
+            .lock()
+            .unwrap()
+            .write_dword(leaf_data - BASE, remapped_pte)
+            .unwrap();
+    }));
+
+    // Step 1: SC fails conditionally (rd = 1), host hook bumped RAM write_gen by +1.
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(
+        h.core.state().regs[6],
+        1,
+        "SC without reservation must fail"
+    );
+
+    // Step 2: Next load MUST see the remapped PTE (0x2222_0002), not stale DATA_PA!
+    h.clear_log();
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(
+        h.walk_reads(),
+        6,
+        "competing PTE write during failed SC must invalidate TLB"
+    );
+    assert_eq!(h.core.state().regs[8], 0x2222_0002);
+
+    // (b) A successful store to MMIO (outside native RAM) does NOT write SimpleMemory.
+    //     If a competing host PTE write supplies the sole `+1` generation increment
+    //     during that MMIO store, the Hart must NOT advance `ram_write_gen`.
+    const MMIO_VA: u64 = 0x6000;
+    let mut h = Harness::new(true);
+    h.install_4k(PROG_VA, PROG_PA, flags::R | flags::X | flags::A);
+    let leaf_data = h.install_4k(DATA_VA, DATA_PA, flags::R | flags::W | flags::A | flags::D);
+    h.install_4k(
+        MMIO_VA,
+        MOCK_MMIO_PA,
+        flags::R | flags::W | flags::A | flags::D,
+    );
+    h.gp_write(DATA_PA, 0x3333_0003);
+    h.gp_write(DATA2_PA, 0x4444_0004);
+    h.store_code(
+        PROG_PA,
+        &[
+            ld(5, 1, 0), // 0: warm TLB with DATA_VA -> DATA_PA
+            sd(7, 2, 0), // 1: MMIO store to MOCK_MMIO_PA; hook rewrites leaf_data -> DATA2_PA
+            ld(8, 1, 0), // 2: must miss stale TLB and read DATA2_PA (0x4444_0004)!
+        ],
+    );
+    h.core.state_mut().regs[1] = DATA_VA;
+    h.core.state_mut().regs[2] = MMIO_VA;
+    h.core.state_mut().regs[7] = 0x55;
+    h.enter_sv39(PrivilegeMode::Supervisor, PROG_VA);
+
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(h.core.state().regs[5], 0x3333_0003);
+
+    let ram_clone = h.ram.clone();
+    *h.on_mmio_write.lock().unwrap() = Some(Box::new(move || {
+        ram_clone
+            .lock()
+            .unwrap()
+            .write_dword(leaf_data - BASE, remapped_pte)
+            .unwrap();
+    }));
+
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    h.clear_log();
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(
+        h.walk_reads(),
+        6,
+        "competing PTE write during MMIO store must invalidate TLB"
+    );
+    assert_eq!(h.core.state().regs[8], 0x4444_0004);
+}

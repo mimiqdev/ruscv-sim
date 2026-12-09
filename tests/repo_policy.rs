@@ -11,6 +11,12 @@ use std::path::{Path, PathBuf};
 /// shrinks; raise it only with a reason that a check cannot express.
 const AGENTS_MD_BUDGET: usize = 1_500;
 
+/// Line budget for an inline `#[cfg(test)] mod ... { ... }` block inside a
+/// production file under `src/`. Larger white-box unit test modules belong in a
+/// sibling `*_tests.rs` (or `tests.rs` for `mod.rs`) file wired with
+/// `#[cfg(test)] #[path = "..."] mod tests;`.
+const MAX_INLINE_TEST_LINES: usize = 400;
+
 /// Markdown files allowed at the repository root. Investigation notes,
 /// reports and agent scratch do not belong there.
 const ROOT_MARKDOWN: &[&str] = &[
@@ -438,4 +444,438 @@ fn local_gate_matches_ci() {
             "scripts/check.sh runs `{command}` but CI does not"
         );
     }
+}
+
+/// Replaces Rust comments, string literals (normal, byte, C, and raw), and
+/// char/byte literals with spaces while preserving every newline so 1-based
+/// line numbers remain exact.
+fn strip_rust_non_code(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+
+    let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+
+    while i < len {
+        // Line comment: // ... \n
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            out.push(' ');
+            out.push(' ');
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                out.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+
+        // Nested block comment: /* ... */
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            out.push(' ');
+            out.push(' ');
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    out.push(' ');
+                    out.push(' ');
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    out.push(' ');
+                    out.push(' ');
+                    i += 2;
+                } else if bytes[i] == b'\n' {
+                    out.push('\n');
+                    i += 1;
+                } else {
+                    out.push(' ');
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+        let raw_r_pos = if bytes[i] == b'r' && (i == 0 || !is_ident_byte(bytes[i - 1])) {
+            Some(i)
+        } else if (bytes[i] == b'b' || bytes[i] == b'c')
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+            && i + 1 < len
+            && bytes[i + 1] == b'r'
+        {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(r_pos) = raw_r_pos {
+            let mut j = r_pos + 1;
+            while j < len && bytes[j] == b'#' {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'"' {
+                let hashes = j - (r_pos + 1);
+                for _ in i..=j {
+                    out.push(' ');
+                }
+                i = j + 1;
+                while i < len {
+                    if bytes[i] == b'"'
+                        && i + hashes < len
+                        && bytes[i + 1..=i + hashes].iter().all(|&b| b == b'#')
+                    {
+                        for _ in 0..=hashes {
+                            out.push(' ');
+                        }
+                        i += 1 + hashes;
+                        break;
+                    }
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    } else {
+                        out.push(' ');
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+
+        // Normal string literal: "..." (also handles b"..." and c"...")
+        if bytes[i] == b'"' {
+            out.push(' ');
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    out.push(' ');
+                    if bytes[i + 1] == b'\n' {
+                        out.push('\n');
+                    } else {
+                        out.push(' ');
+                    }
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    out.push(' ');
+                    i += 1;
+                    break;
+                } else if bytes[i] == b'\n' {
+                    out.push('\n');
+                    i += 1;
+                } else {
+                    out.push(' ');
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // Char or byte literal ('x', '\'', '\u{7b}'), leaving lifetimes ('a, 'static) intact.
+        if bytes[i] == b'\'' {
+            if i + 1 < len && bytes[i + 1] == b'\\' {
+                out.push(' ');
+                out.push(' ');
+                i += 2;
+                if i < len {
+                    out.push(if bytes[i] == b'\n' { '\n' } else { ' ' });
+                    i += 1;
+                }
+                while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
+                    out.push(' ');
+                    i += 1;
+                }
+                if i < len && bytes[i] == b'\'' {
+                    out.push(' ');
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(ch) = text[i + 1..].chars().next() {
+                let next_quote = i + 1 + ch.len_utf8();
+                if ch != '\n' && ch != '\'' && next_quote < len && bytes[next_quote] == b'\'' {
+                    for _ in i..=next_quote {
+                        out.push(' ');
+                    }
+                    i = next_quote + 1;
+                    continue;
+                }
+            }
+        }
+
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RustToken<'a> {
+    Ident(&'a str),
+    Punct(char),
+}
+
+fn rust_tokens(stripped: &str) -> Vec<(RustToken<'_>, usize)> {
+    let bytes = stripped.as_bytes();
+    let len = bytes.len();
+    let mut tokens = Vec::new();
+    let mut line = 1usize;
+    let mut i = 0;
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'\n' {
+            line += 1;
+            i += 1;
+        } else if b.is_ascii_whitespace() {
+            i += 1;
+        } else if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push((RustToken::Ident(&stripped[start..i]), line));
+        } else if b.is_ascii_digit() {
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+        } else {
+            let ch = stripped[i..].chars().next().unwrap();
+            tokens.push((RustToken::Punct(ch), line));
+            i += ch.len_utf8();
+        }
+    }
+
+    tokens
+}
+
+/// Returns true if an outer attribute body inside `#[ ... ]` is a `cfg(...)`
+/// predicate that only compiles under `test` (i.e. `cfg(test)` or
+/// `cfg(all(..., test, ...))`, ignoring `not(...)` and `any(...)`).
+fn attr_enables_cfg_test(tokens: &[(RustToken<'_>, usize)]) -> bool {
+    let Some((RustToken::Ident("cfg"), _)) = tokens.first() else {
+        return false;
+    };
+    let Some((RustToken::Punct('('), _)) = tokens.get(1) else {
+        return false;
+    };
+    let mut idx = 2usize;
+    let mut excluded_depths: Vec<usize> = Vec::new();
+    let mut paren_depth = 1usize;
+
+    while idx < tokens.len() && paren_depth > 0 {
+        match tokens[idx].0 {
+            RustToken::Ident("not" | "any")
+                if matches!(tokens.get(idx + 1), Some((RustToken::Punct('('), _))) =>
+            {
+                paren_depth += 1;
+                excluded_depths.push(paren_depth);
+                idx += 2;
+                continue;
+            }
+            RustToken::Punct('(') => {
+                paren_depth += 1;
+            }
+            RustToken::Punct(')') => {
+                if excluded_depths.last().copied() == Some(paren_depth) {
+                    excluded_depths.pop();
+                }
+                paren_depth -= 1;
+            }
+            RustToken::Ident("test") if excluded_depths.is_empty() => {
+                return true;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+
+    false
+}
+
+/// Finds inline `#[cfg(test)] mod <name> { ... }` blocks and returns
+/// `(module_name, mod_start_line, line_count)` for each one.
+fn inline_cfg_test_modules(text: &str) -> Vec<(String, usize, usize)> {
+    let stripped = strip_rust_non_code(text);
+    let tokens = rust_tokens(&stripped);
+    let mut found = Vec::new();
+    let mut i = 0;
+    let mut has_cfg_test = false;
+
+    while i < tokens.len() {
+        // Outer attribute: #[ ... ] (ignore inner #![ ... ]).
+        if tokens[i].0 == RustToken::Punct('#')
+            && matches!(tokens.get(i + 1), Some((RustToken::Punct('['), _)))
+        {
+            let attr_start = i + 2;
+            let mut j = attr_start;
+            let mut depth = 1usize;
+            while j < tokens.len() && depth > 0 {
+                match tokens[j].0 {
+                    RustToken::Punct('[') => depth += 1,
+                    RustToken::Punct(']') => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            let attr_end = j.saturating_sub(1);
+            if attr_enables_cfg_test(&tokens[attr_start..attr_end]) {
+                has_cfg_test = true;
+            }
+            i = j;
+            continue;
+        }
+
+        if has_cfg_test {
+            // Skip visibility modifiers between attributes and `mod`.
+            if tokens[i].0 == RustToken::Ident("pub") {
+                i += 1;
+                if matches!(tokens.get(i), Some((RustToken::Punct('('), _))) {
+                    let mut depth = 1usize;
+                    i += 1;
+                    while i < tokens.len() && depth > 0 {
+                        match tokens[i].0 {
+                            RustToken::Punct('(') => depth += 1,
+                            RustToken::Punct(')') => depth -= 1,
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+
+            if tokens[i].0 == RustToken::Ident("mod") {
+                let start_line = tokens[i].1;
+                if let Some((RustToken::Ident(name), _)) = tokens.get(i + 1) {
+                    if matches!(tokens.get(i + 2), Some((RustToken::Punct('{'), _))) {
+                        let mut j = i + 3;
+                        let mut depth = 1usize;
+                        let mut end_line = start_line;
+                        while j < tokens.len() && depth > 0 {
+                            match tokens[j].0 {
+                                RustToken::Punct('{') => depth += 1,
+                                RustToken::Punct('}') => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        end_line = tokens[j].1;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        found.push(((*name).to_string(), start_line, end_line - start_line + 1));
+                        has_cfg_test = false;
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+
+            has_cfg_test = false;
+        }
+
+        i += 1;
+    }
+
+    found
+}
+
+fn is_dedicated_test_file(rel_path: &str) -> bool {
+    let file_name = Path::new(rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    file_name == "tests.rs"
+        || file_name.ends_with("_tests.rs")
+        || file_name == "test_support.rs"
+        || rel_path.split('/').any(|part| part == "tests")
+}
+
+#[test]
+fn inline_test_scanner_handles_literals_comments_and_out_of_line_mods() {
+    let sample = r###"
+// #[cfg(test)] mod commented_out { }
+/* #[cfg(test)] /* nested { */ mod block_commented { } */
+#[cfg(not(test))]
+mod prod_only {
+    fn f<'a>(_x: &'a str) {}
+}
+#[cfg(any(test, feature = "capi"))]
+mod shared_with_feature {
+    fn g() {}
+}
+#[cfg(feature = "test")]
+mod feature_named_test {
+    fn h() {}
+}
+#[cfg(test)]
+fn helper_not_a_mod() {}
+
+#[cfg(test)]
+#[path = "foo_tests.rs"]
+mod external_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod compound_tests {
+    fn linux_only() {}
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod inline_tests {
+    fn tricky<'a>(_s: &'a str) {
+        let _a = '}';
+        let _b = '\'';
+        let _c = "}";
+        let _d = r#"}"#;
+        let _e = br##"}"##;
+        /* } */
+    }
+}
+"###;
+    let mods = inline_cfg_test_modules(sample);
+    assert_eq!(
+        mods,
+        vec![
+            ("compound_tests".to_string(), 24, 3),
+            ("inline_tests".to_string(), 30, 10),
+        ]
+    );
+}
+
+#[test]
+fn inline_test_modules_stay_within_budget() {
+    let mut oversized = Vec::new();
+    for path in files() {
+        let name = rel(&path);
+        if !name.starts_with("src/") || !name.ends_with(".rs") || is_dedicated_test_file(&name) {
+            continue;
+        }
+        let text = read(&path);
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("unit");
+        let suggestion = if stem == "mod" {
+            "#[cfg(test)] mod tests; (in sibling tests.rs)".to_string()
+        } else {
+            format!("#[cfg(test)] #[path = \"{stem}_tests.rs\"] mod tests;")
+        };
+        for (mod_name, start_line, line_count) in inline_cfg_test_modules(&text) {
+            if line_count > MAX_INLINE_TEST_LINES {
+                oversized.push(format!(
+                    "{name}:{start_line}: inline `mod {mod_name}` is {line_count} lines \
+                     (budget: {MAX_INLINE_TEST_LINES}); extract to a sibling file with `{suggestion}`"
+                ));
+            }
+        }
+    }
+    assert!(
+        oversized.is_empty(),
+        "oversized inline `#[cfg(test)]` modules in `src/`:\n{}",
+        oversized.join("\n")
+    );
 }
