@@ -455,7 +455,12 @@ fn strip_rust_non_code(text: &str) -> String {
     let mut out = String::with_capacity(len);
     let mut i = 0;
 
-    let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let prev_is_ident = |idx: usize| {
+        text[..idx]
+            .chars()
+            .next_back()
+            .is_some_and(is_ident_continue)
+    };
 
     while i < len {
         // Line comment: // ... \n
@@ -499,10 +504,10 @@ fn strip_rust_non_code(text: &str) -> String {
         }
 
         // Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
-        let raw_r_pos = if bytes[i] == b'r' && (i == 0 || !is_ident_byte(bytes[i - 1])) {
+        let raw_r_pos = if bytes[i] == b'r' && !prev_is_ident(i) {
             Some(i)
         } else if (bytes[i] == b'b' || bytes[i] == b'c')
-            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+            && !prev_is_ident(i)
             && i + 1 < len
             && bytes[i + 1] == b'r'
         {
@@ -618,11 +623,59 @@ enum RustToken<'a> {
 }
 
 fn is_ident_start(ch: char) -> bool {
-    ch == '_' || ch.is_alphabetic()
+    ch == '_' || ch.is_ascii_alphabetic() || (!ch.is_ascii() && !ch.is_whitespace())
 }
 
 fn is_ident_continue(ch: char) -> bool {
-    ch == '_' || ch.is_alphanumeric()
+    ch == '_' || ch.is_ascii_alphanumeric() || (!ch.is_ascii() && !ch.is_whitespace())
+}
+
+fn is_rust_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "as" | "async"
+            | "await"
+            | "become"
+            | "box"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "do"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "gen"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "yield"
+    )
 }
 
 fn rust_tokens(stripped: &str) -> Vec<(RustToken<'_>, usize)> {
@@ -688,9 +741,10 @@ fn eval_cfg_predicate(
     pos: &mut usize,
     test_val: bool,
 ) -> Option<bool> {
-    let (RustToken::Ident(name), _) = *tokens.get(*pos)? else {
+    let (RustToken::Ident(raw_name), _) = *tokens.get(*pos)? else {
         return None;
     };
+    let name = raw_name.strip_prefix("r#").unwrap_or(raw_name);
     *pos += 1;
 
     // Key-value predicate: `ident = ...` (string values were stripped to spaces).
@@ -741,19 +795,23 @@ fn eval_cfg_predicate(
         };
     }
 
-    if name == "test" {
-        Some(test_val)
-    } else {
-        None
+    match (raw_name, name) {
+        (_, "test") => Some(test_val),
+        ("true", _) => Some(true),
+        ("false", _) => Some(false),
+        _ => None,
     }
 }
 
 /// Returns true if an outer attribute body inside `#[ ... ]` is a `cfg(...)`
 /// predicate that can only evaluate true when `test` is enabled.
 fn attr_enables_cfg_test(tokens: &[(RustToken<'_>, usize)]) -> bool {
-    let Some((RustToken::Ident("cfg"), _)) = tokens.first() else {
+    let Some((RustToken::Ident(raw_attr), _)) = tokens.first() else {
         return false;
     };
+    if raw_attr.strip_prefix("r#").unwrap_or(raw_attr) != "cfg" {
+        return false;
+    }
     let Some((RustToken::Punct('('), _)) = tokens.get(1) else {
         return false;
     };
@@ -819,29 +877,32 @@ fn inline_cfg_test_modules(text: &str) -> Vec<(String, usize, usize)> {
         }
 
         // Skip macro invocations (`foo!(...)`, `foo![...]`, `foo!{...}`, and
-        // `macro_rules! foo { ... }`) so macro inputs are not misread as items.
-        if matches!(tokens[i].0, RustToken::Ident(_))
-            && matches!(tokens.get(i + 1), Some((RustToken::Punct('!'), _)))
-        {
-            has_cfg_test = false;
-            let mut delim_idx = i + 2;
-            if matches!(tokens.get(delim_idx), Some((RustToken::Ident(_), _))) {
-                delim_idx += 1;
-            }
-            if let Some((RustToken::Punct(open), _)) = tokens.get(delim_idx) {
-                let close = match open {
-                    '(' => Some(')'),
-                    '[' => Some(']'),
-                    '{' => Some('}'),
-                    _ => None,
-                };
-                if let Some(close) = close {
-                    i = skip_balanced(&tokens, delim_idx, *open, close);
-                    continue;
+        // `macro_rules! foo { ... }`) so macro inputs are not misread as items,
+        // without misclassifying unary `!` after keywords (`if !flag { ... }`).
+        if let RustToken::Ident(macro_name) = tokens[i].0 {
+            if !is_rust_keyword(macro_name)
+                && matches!(tokens.get(i + 1), Some((RustToken::Punct('!'), _)))
+            {
+                let mut delim_idx = i + 2;
+                if macro_name == "macro_rules"
+                    && matches!(tokens.get(delim_idx), Some((RustToken::Ident(_), _)))
+                {
+                    delim_idx += 1;
+                }
+                if let Some((RustToken::Punct(open), _)) = tokens.get(delim_idx) {
+                    let close = match open {
+                        '(' => Some(')'),
+                        '[' => Some(']'),
+                        '{' => Some('}'),
+                        _ => None,
+                    };
+                    if let Some(close) = close {
+                        has_cfg_test = false;
+                        i = skip_balanced(&tokens, delim_idx, *open, close);
+                        continue;
+                    }
                 }
             }
-            i += 2;
-            continue;
         }
 
         if has_cfg_test {
@@ -998,12 +1059,45 @@ fn inline_test_scanner_catches_unicode_and_raw_idents_and_ignores_macro_401_line
         vec![("café".to_string(), 2, MAX_INLINE_TEST_LINES + 1)]
     );
 
+    // Decomposed Unicode identifier (`e` + U+0301 combining acute accent).
+    let decomposed_src = format!("#[cfg(test)]\nmod cafe\u{0301} {{\n{body}}}\n");
+    assert_eq!(
+        inline_cfg_test_modules(&decomposed_src),
+        vec![("cafe\u{0301}".to_string(), 2, MAX_INLINE_TEST_LINES + 1)]
+    );
+
     let raw_ident_src = format!("#[cfg(test)]\nmod r#type {{\n{body}}}\n");
     let raw_ident_mods = inline_cfg_test_modules(&raw_ident_src);
     assert_eq!(
         raw_ident_mods,
         vec![("r#type".to_string(), 2, MAX_INLINE_TEST_LINES + 1)]
     );
+
+    // Unary `!` after control-flow keywords must not be mistaken for a macro.
+    let if_bang_src = format!("fn f(flag: bool) {{\n    if !flag {{\n        #[cfg(test)]\n        mod local {{\n{body}        }}\n    }}\n}}\n");
+    assert_eq!(
+        inline_cfg_test_modules(&if_bang_src),
+        vec![("local".to_string(), 4, MAX_INLINE_TEST_LINES + 1)]
+    );
+    let if_bang_paren_src = format!("fn f(flag: bool) {{\n    if !(flag) {{\n        #[cfg(test)]\n        mod local_paren {{\n{body}        }}\n    }}\n}}\n");
+    assert_eq!(
+        inline_cfg_test_modules(&if_bang_paren_src),
+        vec![("local_paren".to_string(), 4, MAX_INLINE_TEST_LINES + 1)]
+    );
+
+    // `cfg(any(test, false))` and `cfg(r#test)` are equivalent to `cfg(test)`.
+    let any_false_src = format!("#[cfg(any(test, false))]\nmod any_false {{\n{body}}}\n");
+    assert_eq!(
+        inline_cfg_test_modules(&any_false_src),
+        vec![("any_false".to_string(), 2, MAX_INLINE_TEST_LINES + 1)]
+    );
+    let raw_cfg_test_src = format!("#[cfg(r#test)]\nmod raw_test_cfg {{\n{body}}}\n");
+    assert_eq!(
+        inline_cfg_test_modules(&raw_cfg_test_src),
+        vec![("raw_test_cfg".to_string(), 2, MAX_INLINE_TEST_LINES + 1)]
+    );
+    let any_true_src = format!("#[cfg(any(test, true))]\nmod always_on {{\n{body}}}\n");
+    assert!(inline_cfg_test_modules(&any_true_src).is_empty());
 
     let macro_src = format!("discard!(\n#[cfg(test)]\nmod example {{\n{body}}}\n);\n");
     assert!(inline_cfg_test_modules(&macro_src).is_empty());
