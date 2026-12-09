@@ -106,11 +106,15 @@ extensions, and specific ISA feature implementations (RVV 1.0, RVA23S64
    An unused bit pattern or CSR address in the selected base profile does NOT
    confer vendor ownership. Before checking pairwise overlaps, composition
    MUST validate every claim individually:
-   - **Custom (non-standard) instruction space:** every custom extension's
-     32-bit encoding claim MUST fall wholly inside RISC-V designated custom
-     major opcodes (`custom-0` `0001011`, `custom-1` `0101011`, `custom-2`
-     `1011011`, `custom-3` `1111011`), and every 16-bit custom claim MUST fall
-     wholly inside RISC-V designated custom compressed encoding space.
+   - **Custom (non-standard) instruction space:** on RV64 profiles, every
+     custom extension's instruction claim MUST be a 32-bit encoding wholly
+     inside RISC-V designated custom major opcodes (`custom-0` `0001011`,
+     `custom-1` `0101011`, `custom-2` `1011011`, `custom-3` `1111011`). Because
+     RV64C defines no general non-HINT custom 16-bit opcode slots (custom
+     compressed shift slots with `shamt[5] = 1` are RV32C-only, and RV64
+     compressed HINTs are already decoded by the primary decoder and cannot
+     mutate architectural state), custom 16-bit claims on RV64 profiles are
+     rejected at composition time.
    - **Custom CSR space:** every custom extension's CSR claim MUST fall wholly
      inside RISC-V Privileged Spec §2.1 designated custom CSR ranges:
      U-mode R/W `0x800–0x8FF`, U-mode RO `0xCC0–0xCFF`, S-mode R/W
@@ -220,11 +224,15 @@ extensions, and specific ISA feature implementations (RVV 1.0, RVA23S64
        applicable) rather than promising backing memory was restored or
        entering a guest trap.
    - **Observation completeness (guest execution).** A guest extension
-     instruction retiring or trapping produces the exact same Hart-owned
-     `CommitRecord` / `TrapRecord` facts (PC, raw instruction bits, instruction
-     length 2 or 4, GPR/FPR/CSR/memory effects, plus any extension-reported
-     architectural state changes) so observed execution (DV ISSCMP / commit
-     logging) and unobserved execution remain architecturally identical.
+     instruction retiring or trapping after fetch produces the exact same
+     Hart-owned `CommitRecord` / `TrapRecord` facts (PC, raw instruction bits,
+     instruction length 2 or 4 when fetched, GPR/FPR/CSR/memory effects, plus
+     any extension-reported architectural state changes) so observed execution
+     (DV ISSCMP / commit logging) and unobserved execution remain
+     architecturally identical. Fetch faults (including a second-parcel fetch
+     fault on a page-straddling 32-bit instruction) preserve `src/core/mod.rs`
+     semantics: `xepc = pc`, `xtval = pc + 2` for the faulting second parcel,
+     and `None` for both raw instruction bits and instruction length.
 3. **Per-Hart extension state lifecycle and `mstatus.XS` / `SD` synthesis.**
    - Any architectural state owned by an extension MUST live inside the Hart's
      per-Hart architectural state (never in process-global statics or thread
@@ -392,26 +400,37 @@ Machine, public ELF, and real OS boot levels:
    - an extension whose worst-case transaction count exceeds the selected
      profile's `TurnCompletionBound` on a bounded/TLM route.
 2. **CSR routing, Zicsr side-effect counts, and `misa.X`/`XS`/`SD` proofs:**
-   - counting-bank tests verifying exact `(read_count, write_count)` for
-     `CSRRW[I] rd=x0` (`0, 1`), `CSRRW[I] rd!=x0` (`1, 1`), `CSRRS/C rs1=x0`
-     (`1, 0`), and `CSRRS/C rs1!=x0` with `regs[rs1] == 0` (`1, 1`, trapping on
-     RO CSRs), with zero extra reads when observation is enabled;
-   - centralized privilege/RO rejection before bank dispatch and coherent
+   - counting-bank tests verifying exact `(read_count, write_count)` with zero
+     extra reads when observation is enabled:
+     - `CSRRW[I] rd=x0` on a writable CSR: `(0, 1)`;
+     - `CSRRW[I] rd!=x0` on a writable CSR: `(1, 1)`;
+     - `CSRRS/C rs1=x0` (or `CSRRSI/CI uimm=0`) on a writable or RO CSR: `(1, 0)`;
+     - `CSRRS/C rs1!=x0` with `regs[rs1] == 0` on a writable CSR: `(1, 1)`;
+     - `CSRRS/C rs1!=x0` with `regs[rs1] == 0` (or `CSRRW[I]`) on a read-only
+       CSR (`addr[11:10] == 0b11`): `(0, 0)` with `IllegalInstruction` raised
+       by the centralized gate before bank dispatch;
+   - centralized privilege rejection before bank dispatch and coherent
      TLB/fast-cache invalidation on CSR side-effect flags;
    - two stateful custom banks aggregating into `mstatus.XS`, guest `misa`
      WARL writes and resets preserving composed `misa.X`, and `FS == Dirty`
      keeping `mstatus.SD == 1` when a custom bank transitions to `Clean`.
-3. **End-to-end reference test extension (guest, fault, rollback, and Debug Mode):**
-   a test-only reference extension (custom 16-bit/32-bit instructions + custom
-   CSR bank + per-Hart custom state) exercised on the public ELF path proving:
+3. **End-to-end reference test extension (guest, fault, rollback, unknown completion, and Debug Mode):**
+   a test-only reference extension (32-bit custom instructions in `custom-0..3`
+   + custom CSR bank + per-Hart custom state) exercised on the public ELF path
+   proving:
    - exact fast-vs-single-step parity, complete `CommitRecord`/`TrapRecord`/`CsrAccess`
      facts, `x0` immutability, original bits/length/profile-specific illegal
      `tval` (for both unclaimed and owned-but-rejected instructions), and a
-     second-parcel fetch fault on a page-straddling 32-bit custom instruction;
+     second-parcel fetch fault on a page-straddling 32-bit custom instruction
+     recording `xepc = pc`, `xtval = pc + 2`, and `None` for both raw
+     instruction bits and instruction length;
    - late guest data fault after a committed Sv39 PTE A/D update (verifying the
      A/D update persists in memory, observation, and reservation tracking while
-     explicit extension state is untouched) and multi-chunk target rejection
-     with failed rollback (verifying `SimulatorFailure` before guest trap);
+     explicit extension state is untouched), multi-chunk target rejection with
+     failed rollback (verifying `SimulatorFailure` before guest trap), and
+     first-write unknown external completion (verifying `SimulatorFailure`,
+     zero guest trap or retirement records, and blocking the next deterministic
+     grant while completion remains unresolved);
    - DM program-buffer completion and rejection (`cmderr = 3`, guest trap CSRs
      and earlier debug effects preserved, zero guest commit/trap records).
 4. **Observable fast-path fallback and zero throughput regression:**
