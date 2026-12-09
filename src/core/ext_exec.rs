@@ -34,7 +34,7 @@ struct HartExtensionHost<'a> {
     fetch_tx_worst_case: u64,
     data_translations_used: u64,
     data_transactions_used: u64,
-    gpr_destination: Option<u8>,
+    gpr_destinations: u32,
     wrote_ram: bool,
     early_outcome: Option<StepOutcome>,
     /// Deferred `host.store` requests committed only if the instruction retires.
@@ -63,11 +63,22 @@ impl<'a> HartExtensionHost<'a> {
         ExtensionExecError::UnknownCompletion(msg)
     }
 
+    fn check_not_latched(&self) -> Result<(), ExtensionExecError> {
+        if let Some(msg) = &self.latched_unknown_completion {
+            return Err(ExtensionExecError::UnknownCompletion(msg.clone()));
+        }
+        if let Some(msg) = &self.latched_simulator_failure {
+            return Err(ExtensionExecError::SimulatorFailure(msg.clone()));
+        }
+        Ok(())
+    }
+
     fn check_budget(
         &mut self,
         add_translations: u64,
         add_transactions: u64,
     ) -> Result<(), ExtensionExecError> {
+        self.check_not_latched()?;
         let Some(next_tr) = self.data_translations_used.checked_add(add_translations) else {
             return Err(
                 self.latch_failure("extension data translation counter overflow".to_string())
@@ -196,9 +207,9 @@ impl<'a> HartExtensionHost<'a> {
         paddr: u64,
         width: PhysicalWidth,
         record_journal: bool,
+        fault: ExceptionCause,
     ) -> Result<[u8; 8], ExtensionExecError> {
         self.charge_transaction()?;
-        let fault = ExceptionCause::LoadAccessFault;
         let issued = self.issued_address(paddr, fault, vaddr)?;
 
         let bytes = if let Some(access) = self.core.data_access.clone() {
@@ -362,40 +373,24 @@ impl<'a> HartExtensionHost<'a> {
         Ok(())
     }
 
-    /// Commits deferred `host.store` requests upon instruction retirement.
-    ///
-    /// - A single deferred store issues one physical write directly (preserving the 18-tx
-    ///   legacy bounded turn budget without an extra snapshot read).
-    /// - Multiple deferred stores snapshot original backing bytes first and roll back in
-    ///   reverse order on late target rejection.
-    fn commit_pending_stores(&mut self) -> Result<(), ExtensionExecError> {
+    /// Flushes all pending deferred `host.store` requests in program order, snapshotting
+    /// backing bytes first so any subsequent failure (including a snapshot fault or later
+    /// handler trap) rolls back every committed write cleanly and reports `StoreAccessFault`.
+    fn flush_pending_stores_with_snapshots(&mut self) -> Result<(), ExtensionExecError> {
         let stores = std::mem::take(&mut self.pending_stores);
         if stores.is_empty() {
             return Ok(());
         }
-        if stores.len() == 1 && self.committed_rollbacks.is_empty() {
-            let (vaddr, paddr, width, bytes) = stores[0];
-            let (issued, padded) = self.raw_write(vaddr, paddr, width, &bytes)?;
-            self.wrote_ram = true;
-            if self.core.memory_journal.is_some() {
-                self.staged_memory_effects.push(MemoryEffect {
-                    guest_address: vaddr,
-                    issued_address: Some(issued),
-                    width,
-                    read: None,
-                    write: Some(padded),
-                    atomic: None,
-                    implicit: false,
-                });
-            }
-            return Ok(());
-        }
-
-        // Multiple stores (or combined with earlier store_multi_chunk): snapshot before writing.
         let mut snapshots = Vec::with_capacity(stores.len());
         for &(vaddr, paddr, width, _) in &stores {
-            let orig = self.raw_read(vaddr, paddr, width, false)?;
-            snapshots.push(orig);
+            match self.raw_read(vaddr, paddr, width, false, ExceptionCause::StoreAccessFault) {
+                Ok(orig) => snapshots.push(orig),
+                Err(ExtensionExecError::Trap { cause, tval }) => {
+                    self.rollback_committed()?;
+                    return Err(ExtensionExecError::Trap { cause, tval });
+                }
+                Err(other) => return Err(other),
+            }
         }
 
         for (i, &(vaddr, paddr, width, bytes)) in stores.iter().enumerate() {
@@ -427,6 +422,33 @@ impl<'a> HartExtensionHost<'a> {
         }
         self.wrote_ram = true;
         Ok(())
+    }
+
+    /// Commits deferred `host.store` requests upon instruction retirement.
+    ///
+    /// - A single deferred store with no prior committed chunks issues one physical write
+    ///   directly (preserving the 18-tx legacy bounded turn budget without an extra snapshot).
+    /// - Multiple deferred stores (or stores combined with earlier `store_multi_chunk`)
+    ///   snapshot original backing bytes first and roll back in reverse order on any fault.
+    fn commit_pending_stores(&mut self) -> Result<(), ExtensionExecError> {
+        if self.pending_stores.len() == 1 && self.committed_rollbacks.is_empty() {
+            let (vaddr, paddr, width, bytes) = self.pending_stores.pop().unwrap();
+            let (issued, padded) = self.raw_write(vaddr, paddr, width, &bytes)?;
+            self.wrote_ram = true;
+            if self.core.memory_journal.is_some() {
+                self.staged_memory_effects.push(MemoryEffect {
+                    guest_address: vaddr,
+                    issued_address: Some(issued),
+                    width,
+                    read: None,
+                    write: Some(padded),
+                    atomic: None,
+                    implicit: false,
+                });
+            }
+            return Ok(());
+        }
+        self.flush_pending_stores_with_snapshots()
     }
 }
 
@@ -460,7 +482,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
         let idx = (index & 0x1f) as usize;
         if idx != 0 {
             self.staged.regs[idx] = value;
-            self.gpr_destination = Some(idx as u8);
+            self.gpr_destinations |= 1u32 << idx;
         }
     }
 
@@ -488,6 +510,12 @@ impl ExtensionHost for HartExtensionHost<'_> {
     }
 
     fn load(&mut self, vaddr: u64, width: PhysicalWidth) -> Result<[u8; 8], ExtensionExecError> {
+        self.check_not_latched()?;
+        // Flush any earlier deferred stores in program order before loading so a load
+        // overlapping an earlier store observes the stored bytes.
+        if !self.pending_stores.is_empty() {
+            self.flush_pending_stores_with_snapshots()?;
+        }
         if !vaddr.is_multiple_of(width.bytes() as u64) {
             return Err(ExtensionExecError::Trap {
                 cause: ExceptionCause::LoadAddressMisaligned,
@@ -495,7 +523,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
             });
         }
         let paddr = self.translate_data(vaddr, translation::AccessKind::Load)?;
-        self.raw_read(vaddr, paddr, width, true)
+        self.raw_read(vaddr, paddr, width, true, ExceptionCause::LoadAccessFault)
     }
 
     fn store(
@@ -504,6 +532,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
         width: PhysicalWidth,
         bytes: &[u8],
     ) -> Result<(), ExtensionExecError> {
+        self.check_not_latched()?;
         if !vaddr.is_multiple_of(width.bytes() as u64) {
             return Err(ExtensionExecError::Trap {
                 cause: ExceptionCause::StoreAddressMisaligned,
@@ -514,8 +543,9 @@ impl ExtensionHost for HartExtensionHost<'_> {
         let n = width.bytes();
         let mut padded = [0u8; 8];
         padded[..n].copy_from_slice(&bytes[..n]);
-        // Defer physical write until instruction retirement so a subsequent fault or
-        // handler rejection leaves zero partial backing-memory mutations (ADR-0005 §2.2.2).
+        // Defer physical write until instruction retirement (or an ordering-sensitive load /
+        // store_multi_chunk) so a subsequent fault or handler rejection leaves zero partial
+        // backing-memory mutations (ADR-0005 §2.2.2).
         self.pending_stores.push((vaddr, paddr, width, padded));
         Ok(())
     }
@@ -524,8 +554,13 @@ impl ExtensionHost for HartExtensionHost<'_> {
         &mut self,
         chunks: &[ExtensionStoreChunk],
     ) -> Result<(), ExtensionExecError> {
+        self.check_not_latched()?;
         if chunks.is_empty() {
             return Ok(());
+        }
+        // Preserve program order: flush any earlier deferred `host.store` calls first.
+        if !self.pending_stores.is_empty() {
+            self.flush_pending_stores_with_snapshots()?;
         }
 
         // Phase 1: alignment + translation for all chunks (preserves Sv39 PTE A/D updates on late fault).
@@ -544,8 +579,20 @@ impl ExtensionHost for HartExtensionHost<'_> {
         // Phase 2: snapshot original bytes before mutating backing storage.
         let mut snapshots = Vec::with_capacity(chunks.len());
         for &(chunk, paddr) in &translated {
-            let orig = self.raw_read(chunk.vaddr, paddr, chunk.width, false)?;
-            snapshots.push(orig);
+            match self.raw_read(
+                chunk.vaddr,
+                paddr,
+                chunk.width,
+                false,
+                ExceptionCause::StoreAccessFault,
+            ) {
+                Ok(orig) => snapshots.push(orig),
+                Err(ExtensionExecError::Trap { cause, tval }) => {
+                    self.rollback_committed()?;
+                    return Err(ExtensionExecError::Trap { cause, tval });
+                }
+                Err(other) => return Err(other),
+            }
         }
 
         // Phase 3: write chunks with atomic rollback on late TargetRejected.
@@ -643,7 +690,7 @@ impl RiscvCore {
 
         let (
             exec_result,
-            gpr_destination,
+            gpr_destinations,
             wrote_ram,
             early_outcome,
             latched_unknown,
@@ -661,7 +708,7 @@ impl RiscvCore {
                 fetch_tx_worst_case,
                 data_translations_used: 0,
                 data_transactions_used: 0,
-                gpr_destination: None,
+                gpr_destinations: 0,
                 wrote_ram: false,
                 early_outcome: None,
                 pending_stores: Vec::new(),
@@ -690,7 +737,7 @@ impl RiscvCore {
 
             (
                 res,
-                host.gpr_destination,
+                host.gpr_destinations,
                 host.wrote_ram,
                 host.early_outcome,
                 host.latched_unknown_completion,
@@ -763,7 +810,7 @@ impl RiscvCore {
         let privilege = self.state.privilege;
         let next_privilege = staged.privilege;
         let next_pc = staged.pc;
-        self.gpr_destination = gpr_destination;
+        self.gpr_destinations = gpr_destinations;
         self.state = staged;
 
         if invalidate_fast {

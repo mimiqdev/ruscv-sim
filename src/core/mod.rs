@@ -341,10 +341,7 @@ impl CoreState {
     /// has the ordinary M-mode abstract CSR semantics.
     pub(crate) fn debug_read_csr(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
         use crate::csr::CsrError;
-        if crate::csr::is_fp_csr(addr) {
-            if !self.fp_state_enabled() {
-                return Err(CsrError::InvalidAddress(addr));
-            }
+        if self.fp_state_enabled() && crate::csr::is_fp_csr(addr) {
             return self
                 .fp_csr_value(addr)
                 .ok_or(CsrError::InvalidAddress(addr));
@@ -364,11 +361,7 @@ impl CoreState {
         addr: u16,
         value: u64,
     ) -> Result<(), crate::csr::CsrError> {
-        use crate::csr::CsrError;
-        if crate::csr::is_fp_csr(addr) {
-            if !self.fp_state_enabled() {
-                return Err(CsrError::InvalidAddress(addr));
-            }
+        if self.fp_state_enabled() && crate::csr::is_fp_csr(addr) {
             self.set_fp_csr_value(addr, value);
             return Ok(());
         }
@@ -419,7 +412,7 @@ pub struct RiscvCore {
     /// Internal per-call demand/journals, never an external observer callback.
     observation_demand: bool,
     memory_journal: Option<MemoryJournal>,
-    gpr_destination: Option<u8>,
+    gpr_destinations: u32,
     /// Machine-mode synchronous trap handler.
     trap_handler: TrapHandler,
     /// TLM interface（可选）
@@ -494,7 +487,7 @@ impl RiscvCore {
             unresolved_physical_access: None,
             observation_demand: false,
             memory_journal: None,
-            gpr_destination: None,
+            gpr_destinations: 0,
             trap_handler: TrapHandler::new(),
             tlm_interface: None,
             base_addr: 0,
@@ -1161,7 +1154,7 @@ impl RiscvCore {
         let minstret_before = self.state.csr.minstret_value();
         self.observation_demand = observe;
         self.memory_journal = observe.then(|| RefCell::new(Vec::new()));
-        self.gpr_destination = None;
+        self.gpr_destinations = 0;
         let (outcome, instruction_attempted, stepped) = self.execute_turn();
         // A single-step publishes DebugHalted. The retirement or trap that
         // D9 already counted is still the control fact and the observation.
@@ -1183,7 +1176,7 @@ impl RiscvCore {
                 &before,
                 &mut self.state,
                 fact,
-                self.gpr_destination,
+                self.gpr_destinations,
                 memory.unwrap_or_default(),
             )
         });
@@ -1191,7 +1184,7 @@ impl RiscvCore {
         self.state.csr.begin_fp_csr_observation(false);
         self.state.fpr.begin_observation(false);
         self.observation_demand = false;
-        self.gpr_destination = None;
+        self.gpr_destinations = 0;
         HartTransition {
             outcome,
             control,
@@ -1839,7 +1832,7 @@ impl RiscvCore {
 
             let minstret = self.state.csr.increment_minstret();
             self.state.csr.increment_mcycle();
-            self.gpr_destination = destination;
+            self.gpr_destinations = destination.filter(|&d| d != 0).map_or(0, |d| 1u32 << d);
             let privilege = self.state.privilege;
             let next_pc = self.state.pc;
 
@@ -2010,7 +2003,7 @@ impl RiscvCore {
         if !explicit_mcycle_write && !debugging {
             staged.csr.increment_mcycle();
         }
-        self.gpr_destination = destination;
+        self.gpr_destinations = destination.filter(|&d| d != 0).map_or(0, |d| 1u32 << d);
         let privilege = self.state.privilege;
         let next_privilege = staged.privilege;
         let next_pc = staged.pc;

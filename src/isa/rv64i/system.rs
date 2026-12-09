@@ -51,9 +51,11 @@ pub fn exec_system_with_csr_access(
     // Check funct3 to determine instruction type.
     let funct3 = ((instr.raw >> 12) & 0b111) as u8;
 
-    // The FP CSRs are Hart state outside `CsrFile`, so their six CSR
-    // instructions resolve through the dedicated path (contract D5/D6).
-    if matches!(funct3, 0b001..=0b011 | 0b101..=0b111) {
+    // The FP CSRs are Hart state outside `CsrFile` when the base profile has FP state,
+    // so their six CSR instructions resolve through the dedicated path (contract D5/D6).
+    // On non-FP profiles (`!has_fp()`), fall through to `CsrFile` so any registered
+    // standard extension claiming 0x001..=0x003 is reachable (ADR-0005 §2.3).
+    if state.csr.has_fp() && matches!(funct3, 0b001..=0b011 | 0b101..=0b111) {
         let csr_addr = (imm & 0xFFF) as u16;
         if crate::csr::is_fp_csr(csr_addr) {
             return exec_fp_csr(instr, state, csr_addr, funct3);

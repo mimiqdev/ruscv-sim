@@ -1633,3 +1633,486 @@ fn e3_dm_dmi_program_buffer_cmderr_3_for_pc_dep_and_guest_only_csr() {
     assert_eq!(core.state().csr.read(machine::MCAUSE).unwrap(), 0x55);
     assert_eq!(core.state().csr.read(machine::MEPC).unwrap(), 0x66);
 }
+
+#[test]
+fn e3_late_snapshot_fault_rolls_back_earlier_store_and_reports_store_access_fault() {
+    #[derive(Debug)]
+    struct MixStoreExt(ExtensionDescriptor);
+    impl IsaExtension for MixStoreExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.0
+        }
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            let a = host.read_gpr(1);
+            let b = host.read_gpr(2);
+            host.store_multi_chunk(&[ExtensionStoreChunk {
+                vaddr: a,
+                width: PhysicalWidth::Doubleword,
+                bytes: 0xDEAD_BEEFu64.to_le_bytes(),
+            }])?;
+            // B is unmapped -> snapshot read at commit must roll back A and report StoreAccessFault(B)!
+            host.store(b, PhysicalWidth::Doubleword, &0xCAFEu64.to_le_bytes())?;
+            Ok(ExtensionExecOutcome::default())
+        }
+    }
+
+    let ext = Arc::new(MixStoreExt(ExtensionDescriptor {
+        id: ExtensionId::new("mix_snapshot_fault", "1.0"),
+        class: ExtensionClass::Custom,
+        encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
+        csrs: vec![],
+        has_state: false,
+        tracks_xs: false,
+        program_buffer_eligible: true,
+        budget: TransactionBudget {
+            max_data_translations: 2,
+            max_data_transactions: 6,
+        },
+    }));
+
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    {
+        let mut m = ram.lock().unwrap();
+        m.write_word(0, enc_custom0(0, 0, 1, 2)).unwrap();
+        m.write_dword(0x1000, 0xAAAA_BBBB_CCCC_DDDD).unwrap();
+    }
+    let mut core = RiscvCore::new(ram.clone(), ram.clone());
+    core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_extensions(vec![ext], CompositionRoute::Bounded)
+        .unwrap();
+    core.reset(0, 0);
+    core.state_mut().regs[1] = 0x1000;
+    core.state_mut().regs[2] = 0x9000; // out of bounds (RAM is 0x4000)
+
+    let tr = core.step_transition(true);
+    let StepOutcome::TrapEntered(trap) = tr.outcome else {
+        panic!("expected StoreAccessFault, got {:?}", tr.outcome);
+    };
+    assert_eq!(
+        trap.cause,
+        Trap::Exception(ExceptionCause::StoreAccessFault)
+    );
+    assert_eq!(trap.mtval, 0x9000);
+    assert_eq!(
+        ram.lock().unwrap().read_dword(0x1000).unwrap(),
+        0xAAAA_BBBB_CCCC_DDDD,
+        "earlier committed store A must be rolled back when snapshot for B faults"
+    );
+    let Observation::Trap(trap_rec) = tr.observation.unwrap() else {
+        panic!("expected TrapRecord");
+    };
+    assert!(trap_rec.effects.memory.iter().all(|m| m.write.is_none()));
+}
+
+#[test]
+fn e3_unknown_completion_blocks_further_same_turn_backend_requests() {
+    struct CountingUnknownPort {
+        ram: SimpleMemory,
+        saw_unknown: bool,
+        requests_after_unknown: usize,
+    }
+    impl PhysicalAccess for CountingUnknownPort {
+        fn access(
+            &mut self,
+            request: PhysicalRequest<'_>,
+        ) -> Result<PhysicalResponse, PhysicalAccessError> {
+            if self.saw_unknown {
+                self.requests_after_unknown += 1;
+            }
+            let desc = request.descriptor();
+            if request.write_payload().is_some() {
+                self.saw_unknown = true;
+                return Err(PhysicalAccessError::UnknownCompletion(
+                    PhysicalUnknownCompletion {
+                        request: desc,
+                        context: "unknown write".into(),
+                    },
+                ));
+            }
+            let mut buf = [0u8; 8];
+            let n = desc.width.bytes();
+            for (i, b) in buf[..n].iter_mut().enumerate() {
+                *b = self.ram.read_byte(desc.paddr + i as u64).unwrap();
+            }
+            Ok(PhysicalResponse::read_for(&request, &buf[..n]))
+        }
+    }
+    impl AtomicAccess for CountingUnknownPort {
+        fn access_atomic(
+            &mut self,
+            _req: AtomicRequest<'_>,
+        ) -> Result<AtomicResponse, AtomicAccessError> {
+            unreachable!()
+        }
+    }
+
+    #[derive(Debug)]
+    struct KeepGoingAfterUnknownExt(ExtensionDescriptor);
+    impl IsaExtension for KeepGoingAfterUnknownExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.0
+        }
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            let a = host.read_gpr(1);
+            let _ = host.store_multi_chunk(&[ExtensionStoreChunk {
+                vaddr: a,
+                width: PhysicalWidth::Doubleword,
+                bytes: 1u64.to_le_bytes(),
+            }]);
+            // Handler catches UnknownCompletion and tries another load in the SAME turn!
+            let _ = host.load(a, PhysicalWidth::Doubleword);
+            Ok(ExtensionExecOutcome::default())
+        }
+    }
+
+    let ext = Arc::new(KeepGoingAfterUnknownExt(ExtensionDescriptor {
+        id: ExtensionId::new("keep_going_unknown", "1.0"),
+        class: ExtensionClass::Custom,
+        encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
+        csrs: vec![],
+        has_state: false,
+        tracks_xs: false,
+        program_buffer_eligible: true,
+        budget: TransactionBudget {
+            max_data_translations: 2,
+            max_data_transactions: 4,
+        },
+    }));
+
+    let mut mem = SimpleMemory::new(0x4000);
+    mem.write_word(0, enc_custom0(0, 0, 1, 0)).unwrap();
+    let port = Arc::new(Mutex::new(CountingUnknownPort {
+        ram: mem,
+        saw_unknown: false,
+        requests_after_unknown: 0,
+    }));
+    let dummy = Arc::new(Mutex::new(SimpleMemory::new(0x10)));
+    let mut core =
+        RiscvCore::new_with_physical_ports(dummy.clone(), dummy, port.clone(), port.clone());
+    core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_extensions(vec![ext], CompositionRoute::Bounded)
+        .unwrap();
+    core.reset(0, 0);
+    core.state_mut().regs[1] = 0x1000;
+
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::SimulatorFailure(_)
+    ));
+    assert_eq!(
+        port.lock().unwrap().requests_after_unknown,
+        0,
+        "backend must receive ZERO requests in the same turn after UnknownCompletion"
+    );
+}
+
+#[test]
+fn e3_store_ordering_and_multiple_gpr_writes_in_commit_record() {
+    #[derive(Debug)]
+    struct OrderAndMultiGprExt(ExtensionDescriptor);
+    impl IsaExtension for OrderAndMultiGprExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.0
+        }
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            let a = host.read_gpr(10);
+            // 1. store(A, 1), then load(A) -> must see 1!
+            host.store(a, PhysicalWidth::Doubleword, &1u64.to_le_bytes())?;
+            let seen = u64::from_le_bytes(host.load(a, PhysicalWidth::Doubleword)?);
+            // 2. store(A, 10) then store_multi_chunk([(A, 2)]) -> final memory value must be 2!
+            host.store(a, PhysicalWidth::Doubleword, &10u64.to_le_bytes())?;
+            host.store_multi_chunk(&[ExtensionStoreChunk {
+                vaddr: a,
+                width: PhysicalWidth::Doubleword,
+                bytes: 2u64.to_le_bytes(),
+            }])?;
+            // 3. Write two distinct GPRs (x1 and x2) -> CommitRecord must capture BOTH!
+            host.write_gpr(1, seen);
+            host.write_gpr(2, 0x22);
+            Ok(ExtensionExecOutcome::default())
+        }
+    }
+
+    let ext = Arc::new(OrderAndMultiGprExt(ExtensionDescriptor {
+        id: ExtensionId::new("order_and_multi_gpr", "1.0"),
+        class: ExtensionClass::Custom,
+        encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
+        csrs: vec![],
+        has_state: false,
+        tracks_xs: false,
+        program_buffer_eligible: true,
+        budget: TransactionBudget {
+            max_data_translations: 4,
+            max_data_transactions: 8,
+        },
+    }));
+
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    ram.lock()
+        .unwrap()
+        .write_word(0, enc_custom0(0, 0, 0, 0))
+        .unwrap();
+    let mut core = RiscvCore::new(ram.clone(), ram.clone());
+    core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_extensions(vec![ext], CompositionRoute::UnboundedNative)
+        .unwrap();
+    core.reset(0, 0);
+    core.state_mut().regs[10] = 0x1000;
+
+    let tr = core.step_transition(true);
+    assert!(matches!(tr.outcome, StepOutcome::InstructionRetired(_)));
+    assert_eq!(
+        core.state().regs[1],
+        1,
+        "load after deferred store must observe stored value"
+    );
+    assert_eq!(core.state().regs[2], 0x22);
+    assert_eq!(
+        ram.lock().unwrap().read_dword(0x1000).unwrap(),
+        2,
+        "store(A, 10) followed by store_multi_chunk([(A, 2)]) must retire with 2 at A"
+    );
+    let Observation::Commit(rec) = tr.observation.unwrap() else {
+        panic!("expected CommitRecord");
+    };
+    assert_eq!(
+        rec.effects.gpr.len(),
+        2,
+        "CommitRecord must record both x1 and x2 writes"
+    );
+    assert!(rec.effects.gpr.iter().any(|w| w.index == 1 && w.after == 1));
+    assert!(rec
+        .effects
+        .gpr
+        .iter()
+        .any(|w| w.index == 2 && w.after == 0x22));
+}
+
+#[test]
+fn e2_non_fp_profile_standard_extension_reaches_fflags_and_read_side_effect_updates_xs_sd() {
+    #[derive(Debug, Clone)]
+    struct ReadDirtyState {
+        val: u64,
+        xs: ExtensionStatus,
+    }
+    impl ExtensionState for ReadDirtyState {
+        fn clone_box(&self) -> Box<dyn ExtensionState> {
+            Box::new(self.clone())
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+        fn xs_status(&self) -> ExtensionStatus {
+            self.xs
+        }
+    }
+
+    #[derive(Debug)]
+    struct StdFflagsAndReadDirtyExt(ExtensionDescriptor);
+    impl IsaExtension for StdFflagsAndReadDirtyExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.0
+        }
+        fn init_state(&self) -> Box<dyn ExtensionState> {
+            Box::new(ReadDirtyState {
+                val: 0x19,
+                xs: ExtensionStatus::Clean,
+            })
+        }
+        fn inspect_csr(
+            &self,
+            state: &dyn ExtensionState,
+            addr: u16,
+            _ctx: CsrAccessContext,
+        ) -> Result<u64, CsrError> {
+            if addr == 0x001 {
+                Ok(state.as_any().downcast_ref::<ReadDirtyState>().unwrap().val)
+            } else {
+                Err(CsrError::InvalidAddress(addr))
+            }
+        }
+        fn read_csr(
+            &self,
+            state: &mut dyn ExtensionState,
+            addr: u16,
+            _ctx: CsrAccessContext,
+        ) -> Result<u64, CsrError> {
+            if addr == 0x001 {
+                let st = state.as_any_mut().downcast_mut::<ReadDirtyState>().unwrap();
+                // Read-side-effect transitions XS from Clean to Dirty!
+                st.xs = ExtensionStatus::Dirty;
+                Ok(st.val)
+            } else {
+                Err(CsrError::InvalidAddress(addr))
+            }
+        }
+        fn write_csr(
+            &self,
+            state: &mut dyn ExtensionState,
+            addr: u16,
+            value: u64,
+            _ctx: CsrAccessContext,
+        ) -> Result<CsrWriteOutcome, CsrError> {
+            if addr == 0x001 {
+                let st = state.as_any_mut().downcast_mut::<ReadDirtyState>().unwrap();
+                st.val = value & 0x1F;
+                Ok(CsrWriteOutcome {
+                    new_value: st.val,
+                    side_effects: CsrSideEffects::default(),
+                })
+            } else {
+                Err(CsrError::InvalidAddress(addr))
+            }
+        }
+    }
+
+    let ext = Arc::new(StdFflagsAndReadDirtyExt(ExtensionDescriptor {
+        id: ExtensionId::new("zfinx_like", "1.0"),
+        class: ExtensionClass::StandardOrDraft {
+            spec_name: "Zfinx-test".into(),
+            spec_version: "1.0".into(),
+            ratified: false,
+            misa_bit: None,
+        },
+        encodings: vec![],
+        csrs: vec![CsrRange::single(0x001)],
+        has_state: true,
+        tracks_xs: true,
+        program_buffer_eligible: true,
+        budget: TransactionBudget::ZERO,
+    }));
+
+    // Read-only CSRRS x1, 0x001, x0 on rv64ima (no base FP!) -> reaches bank AND marks XS=Dirty!
+    let mut core = core_with_code(
+        &[enc_csr(0b010, 1, 0x001, 0)],
+        IsaProfile::Rv64ima,
+        vec![ext],
+    );
+    assert_eq!(
+        core.state().csr.read(machine::MSTATUS).unwrap() & mstatus::XS,
+        mstatus::XS_CLEAN
+    );
+    assert_eq!(
+        core.state().csr.read(machine::MSTATUS).unwrap() & mstatus::SD,
+        0
+    );
+
+    // Abstract debug read/write also reaches the registered 0x001 bank on rv64ima.
+    assert_eq!(core.debug_read_csr(0x001).unwrap(), 0x19);
+    core.debug_write_csr(0x001, 0x15).unwrap();
+    assert_eq!(core.debug_read_csr(0x001).unwrap(), 0x15);
+
+    // Guest read-only CSRRS reaches bank and updates BOTH mstatus and sstatus XS/SD!
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.state().regs[1], 0x15);
+    let mstat = core.state().csr.read(machine::MSTATUS).unwrap();
+    let sstat = core.state().csr.read(supervisor::SSTATUS).unwrap();
+    assert_eq!(mstat & mstatus::XS, mstatus::XS_DIRTY);
+    assert_eq!(sstat & mstatus::XS, mstatus::XS_DIRTY);
+    assert_ne!(mstat & mstatus::SD, 0);
+    assert_ne!(sstat & mstatus::SD, 0);
+}
+
+#[test]
+fn e2_public_elf_counting_bank_matrix_with_observation_on_and_off() {
+    for observe in [false, true] {
+        let (ext, reads, writes) = RefExtension::new(TransactionBudget::ZERO);
+        let program = [
+            enc_addi(1, 0, 0x123),
+            enc_addi(3, 0, 0x456),
+            // CSRRW x0, CSR_ACC, x1 -> (0, 1)
+            enc_csr(0b001, 0, CSR_ACC, 1),
+            // CSRRW x2, CSR_ACC, x3 -> (1, 1)
+            enc_csr(0b001, 2, CSR_ACC, 3),
+            // CSRRWI x0, CSR_ACC, 7 -> (0, 1)
+            enc_csr(0b101, 0, CSR_ACC, 7),
+            // CSRRS x4, CSR_ACC, x0 -> (1, 0)
+            enc_csr(0b010, 4, CSR_ACC, 0),
+            // CSRRC x5, CSR_ACC, x0 -> (1, 0)
+            enc_csr(0b011, 5, CSR_ACC, 0),
+            // CSRRSI x6, CSR_ACC, 0 -> (1, 0)
+            enc_csr(0b110, 6, CSR_ACC, 0),
+            // CSRRCI x7, CSR_ACC, 0 -> (1, 0)
+            enc_csr(0b111, 7, CSR_ACC, 0),
+            // CSRRS x8, CSR_ACC, x9 (x9 == 0) -> (1, 1)
+            enc_csr(0b010, 8, CSR_ACC, 9),
+            // CSRRC x10, CSR_ACC, x9 (x9 == 0) -> (1, 1)
+            enc_csr(0b011, 10, CSR_ACC, 9),
+            // CSRRSI x11, CSR_ACC, 8 -> (1, 1)
+            enc_csr(0b110, 11, CSR_ACC, 8),
+            // CSRRCI x12, CSR_ACC, 1 -> (1, 1)
+            enc_csr(0b111, 12, CSR_ACC, 1),
+            // RO rejection: CSRRS x13, CSR_RO_ID, x9 (x9 == 0) -> (0, 0) + IllegalInstruction
+            enc_csr(0b010, 13, CSR_RO_ID, 9),
+        ];
+        let elf_bytes = common::public_elf::elf_with_code(&program, 0, false, false, 0x4000);
+        let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
+        let mut cfg = MachineConfig::new(PlatformKind::Native);
+        cfg.isa = IsaProfile::Rv64imafdc;
+        cfg.extensions = vec![ext];
+        let machine = Machine::new(cfg);
+        machine.install(image).unwrap();
+        machine.resume().unwrap();
+
+        let expected: &[(usize, usize, bool)] = &[
+            (0, 0, true),  // addi x1
+            (0, 0, true),  // addi x3
+            (0, 1, true),  // CSRRW rd=x0
+            (1, 1, true),  // CSRRW rd!=x0
+            (0, 1, true),  // CSRRWI rd=x0
+            (1, 0, true),  // CSRRS rs1=x0
+            (1, 0, true),  // CSRRC rs1=x0
+            (1, 0, true),  // CSRRSI uimm=0
+            (1, 0, true),  // CSRRCI uimm=0
+            (1, 1, true),  // CSRRS rs1!=x0 (val=0)
+            (1, 1, true),  // CSRRC rs1!=x0 (val=0)
+            (1, 1, true),  // CSRRSI uimm!=0
+            (1, 1, true),  // CSRRCI uimm!=0
+            (0, 0, false), // RO CSR write rejection
+        ];
+
+        for (i, &(exp_r, exp_w, expect_retire)) in expected.iter().enumerate() {
+            let turn = machine.step(observe).unwrap();
+            if expect_retire {
+                assert!(
+                    matches!(turn.hart().outcome, StepOutcome::InstructionRetired(_)),
+                    "ELF step {i} (observe={observe}) must retire"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        turn.hart().outcome,
+                        StepOutcome::TrapEntered(t)
+                            if t.cause == Trap::Exception(ExceptionCause::IllegalInstruction)
+                    ),
+                    "ELF step {i} (observe={observe}) must trap IllegalInstruction"
+                );
+            }
+            assert_eq!(
+                (reads.load(Ordering::SeqCst), writes.load(Ordering::SeqCst)),
+                (exp_r, exp_w),
+                "ELF step {i} (observe={observe}) read/write count mismatch"
+            );
+            reads.store(0, Ordering::SeqCst);
+            writes.store(0, Ordering::SeqCst);
+        }
+    }
+}

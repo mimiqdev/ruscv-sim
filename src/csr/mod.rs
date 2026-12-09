@@ -1138,7 +1138,11 @@ impl CsrFile {
             return Err(CsrError::InvalidAddress(addr));
         }
         let ctx = self.access_context(false);
-        reg.extensions()[owner].read_csr(self.ext_states[owner].as_mut(), addr, ctx)
+        let val = reg.extensions()[owner].read_csr(self.ext_states[owner].as_mut(), addr, ctx)?;
+        if reg.extensions()[owner].descriptor().tracks_xs {
+            self.sync_xs_sd();
+        }
+        Ok(val)
     }
 
     /// Write CSR value

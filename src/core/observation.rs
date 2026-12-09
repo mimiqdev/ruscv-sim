@@ -166,7 +166,7 @@ pub(crate) fn build(
     before: &CoreState,
     after: &mut CoreState,
     outcome: &StepOutcome,
-    destination: Option<u8>,
+    gpr_destinations: u32,
     memory: Vec<MemoryEffect>,
 ) -> Option<Observation> {
     if matches!(
@@ -177,14 +177,13 @@ pub(crate) fn build(
     }
     #[cfg(test)]
     BUILDS.with(|count| count.set(count.get() + 1));
-    let gpr = destination
-        .filter(|index| *index != 0)
+    let gpr = (1u8..32)
+        .filter(|&index| gpr_destinations & (1u32 << index) != 0)
         .map(|index| RegisterWrite {
             index,
             before: before.regs[index as usize],
             after: after.regs[index as usize],
         })
-        .into_iter()
         .collect();
     let fpr = (0..32)
         .filter(|index| after.fpr.observed_writes() & (1 << index) != 0)
