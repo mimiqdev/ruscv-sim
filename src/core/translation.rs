@@ -557,6 +557,31 @@ impl SoftwareTlb {
         self.ram_write_gen = post_gen;
     }
 
+    /// Accounts for one Hart-originated multi-transaction RAM write (such as
+    /// `cbo.zero` or a page-straddling misaligned scalar store) that issued
+    /// `writes` physical writes touching `first_page` and optionally
+    /// `second_page`.
+    pub(crate) fn note_hart_multi_ram_write(
+        &mut self,
+        first_page: u64,
+        second_page: Option<u64>,
+        writes: u64,
+        pre_gen: u64,
+        post_gen: u64,
+    ) {
+        if post_gen == pre_gen {
+            return;
+        }
+        let expected = pre_gen == self.ram_write_gen && post_gen == pre_gen.wrapping_add(writes);
+        if !expected
+            || self.is_page_table_page(first_page)
+            || second_page.is_some_and(|p| p != first_page && self.is_page_table_page(p))
+        {
+            self.invalidate_all();
+        }
+        self.ram_write_gen = post_gen;
+    }
+
     /// Checked RAM write-generation transition for U3 batched fast paths that
     /// have already verified no store in the batch touched a tracked page-table
     /// page. Advances `ram_write_gen` from `expected_prev_gen` to `new_gen`
@@ -999,6 +1024,99 @@ impl RiscvCore {
                 Trap::Exception(access.access_fault()),
                 faulting_pc,
                 address,
+                instruction,
+            )),
+            Walk::Failure(kind, message) => Err(self.simulator_failure(faulting_pc, kind, message)),
+            Walk::Unresolved(message) => {
+                Err(self.unresolved_physical_failure(faulting_pc, message))
+            }
+        }
+    }
+
+    /// Translates the 64-byte cache-block virtual address for `cbo.*`
+    /// (`Zicbom`/`Zicboz`), preserving Store/AMO fault causes and the original
+    /// `rs1` virtual address in `tval` (RISC-V Zicbom/Zicboz §2.5.1).
+    pub(super) fn translate_cbo_address(
+        &mut self,
+        va: u64,
+        block_va: u64,
+        require_write: bool,
+        faulting_pc: u64,
+        instruction: Option<u32>,
+    ) -> Result<u64, StepOutcome> {
+        let access = if require_write {
+            AccessKind::Store
+        } else {
+            AccessKind::Load
+        };
+        let privilege = self.translation_privilege(access);
+        if !self.translation_active(privilege) {
+            return Ok(block_va);
+        }
+        let use_tlb = self.software_tlb_enabled();
+        let walk_start_ram_gen = if use_tlb {
+            let ram_gen = self
+                .native_ram_tlb
+                .as_ref()
+                .map_or(0, |binding| binding.write_gen.load(Ordering::Acquire));
+            self.sync_software_tlb_with_ram_gen(ram_gen);
+            if let Some(hit) = self.lookup_software_tlb_synced_at(block_va, access, privilege) {
+                return Ok(hit.paddr);
+            }
+            ram_gen
+        } else {
+            0
+        };
+        match self.walk(block_va, access, privilege) {
+            Walk::Translated(result) => {
+                if use_tlb && result.ad_already_satisfied {
+                    let can_admit = self.native_ram_tlb.as_ref().is_some_and(|binding| {
+                        binding.write_gen.load(Ordering::Acquire) == walk_start_ram_gen
+                            && result.pte_addrs[..result.pte_count]
+                                .iter()
+                                .all(|&pte_addr| binding.contains_span(pte_addr, 8))
+                    });
+                    if can_admit {
+                        let satp = self.state.csr.satp();
+                        let asid = ((satp >> 44) & 0xFFFF) as u16;
+                        let status = self.state.csr.mstatus();
+                        let sum = status & mstatus::SUM != 0;
+                        let mxr = status & mstatus::MXR != 0;
+                        let page_shift = 12 + (result.level as u8) * 9;
+                        let mut pt_pages = [0u64; LEVELS];
+                        for (slot, &pte_addr) in pt_pages
+                            .iter_mut()
+                            .zip(&result.pte_addrs[..result.pte_count])
+                        {
+                            *slot = pte_addr >> 12;
+                        }
+                        if let Some(tlb) = self.software_tlb.as_deref_mut() {
+                            tlb.admit(
+                                block_va,
+                                asid,
+                                privilege,
+                                sum,
+                                mxr,
+                                access,
+                                result.pte,
+                                page_shift,
+                                &pt_pages[..result.pte_count],
+                            );
+                        }
+                    }
+                }
+                Ok(result.paddr)
+            }
+            Walk::PageFault => Err(self.enter_trap(
+                Trap::Exception(ExceptionCause::StorePageFault),
+                faulting_pc,
+                va,
+                instruction,
+            )),
+            Walk::AccessFault => Err(self.enter_trap(
+                Trap::Exception(ExceptionCause::StoreAccessFault),
+                faulting_pc,
+                va,
                 instruction,
             )),
             Walk::Failure(kind, message) => Err(self.simulator_failure(faulting_pc, kind, message)),

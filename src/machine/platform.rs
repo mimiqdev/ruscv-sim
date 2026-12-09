@@ -225,7 +225,7 @@ impl Platform {
                     .map_err(|error| MachineError::Placement(error.to_string()))?;
                 RamSlot::native(Arc::new(Mutex::new(mem)), image.base_addr(), ram_size)
             }
-            Transport::Tlm(target) => RamSlot::tlm(
+            Transport::Tlm(target) => RamSlot::tlm_for_isa(
                 target.clone(),
                 image.base_addr(),
                 ram_size,
@@ -234,6 +234,7 @@ impl Platform {
                 // quantum D11: with the quantum off every transaction's local
                 // offset is zero, whatever this turn has already charged.
                 config.quantum != 0,
+                config.isa,
             )
             .map_err(|error| {
                 MachineError::Placement(format!(

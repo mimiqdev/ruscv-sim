@@ -15,5 +15,5 @@ diff --git i/src/machine/mod.rs w/src/machine/mod.rs
      /// `0x800000000014112D`. The Machine composition default (contract D2).
 -    #[default]
      Rv64imafdc,
- }
- 
+     /// `rv64imafdc` plus the RVA23 non-vector mandatory scalar extensions
+     /// (`Zba`, `Zbb`, `Zbs`, `Zicond`, `Zcb`, `Zfa`, `Zfhmin`, `Zicbom`,

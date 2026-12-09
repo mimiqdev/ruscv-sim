@@ -86,6 +86,7 @@ impl RamSlot {
     /// before any access is issued.  `direct_mem` selects the direct-memory
     /// path and registers this slot's adapter with the target
     /// (direct-memory D2/D8).
+    #[cfg(test)]
     pub(crate) fn tlm(
         target: Arc<dyn BlockingTarget>,
         base: u64,
@@ -94,12 +95,32 @@ impl RamSlot {
         direct_mem: bool,
         quantum: bool,
     ) -> Result<Self, DelayConversionError> {
+        Self::tlm_for_isa(
+            target,
+            base,
+            size,
+            period,
+            direct_mem,
+            quantum,
+            crate::machine::IsaProfile::Rv64imafdc,
+        )
+    }
+
+    pub(crate) fn tlm_for_isa(
+        target: Arc<dyn BlockingTarget>,
+        base: u64,
+        size: usize,
+        period: TickPeriod,
+        direct_mem: bool,
+        quantum: bool,
+        isa: crate::machine::IsaProfile,
+    ) -> Result<Self, DelayConversionError> {
         Ok(Self {
             inner: Arc::new(RamSlotInner {
                 base,
                 size,
-                kind: RamKind::Tlm(TlmRamAdapter::with_tick_period(
-                    target, period, direct_mem, quantum,
+                kind: RamKind::Tlm(TlmRamAdapter::with_tick_period_and_isa(
+                    target, period, direct_mem, quantum, isa,
                 )?),
             }),
         })

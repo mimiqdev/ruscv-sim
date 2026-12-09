@@ -72,6 +72,9 @@ struct Args {
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Run a RISC-V ELF program
+    #[command(
+        after_help = "Additional opt-in ISA profiles accepted by --isa: `rva23-scalar` (RVA23 non-vector scalar extensions)."
+    )]
     Run {
         /// Path to the ELF file to execute
         #[arg(value_name = "ELF_FILE")]
@@ -208,7 +211,7 @@ impl std::str::FromStr for IsaProfileArg {
     fn from_str(name: &str) -> Result<Self, Self::Err> {
         IsaProfile::parse(name).map(Self).ok_or_else(|| {
             format!(
-                "invalid ISA profile '{name}': expected rv64ima, rv64imac, rv64imafd or rv64imafdc"
+                "invalid ISA profile '{name}': expected rv64ima, rv64imac, rv64imafd, rv64imafdc or rva23-scalar"
             )
         })
     }

@@ -166,6 +166,22 @@ impl FpuRegisterFile {
         self.write(reg, Fpr::from_bits(NAN_BOX_MASK | u64::from(value)));
     }
 
+    /// Write a 16-bit half-precision value (`Zfhmin`), NaN-boxed with upper 48 bits all 1s.
+    pub fn write_u16(&mut self, reg: usize, value: u16) {
+        self.write(reg, Fpr::from_bits(arith::rva23_fp::nan_box_f16(value)));
+    }
+
+    /// Computational half-precision read (`Zfhmin`): yields canonical f16 NaN unless
+    /// upper 48 bits are all ones.
+    pub fn read_half_bits(&self, reg: usize) -> u16 {
+        arith::rva23_fp::unbox_half_bits(self.read(reg).bits())
+    }
+
+    /// Raw low 16 bits, unchanged (used by `FSH` and `FMV.X.H`).
+    pub fn read_raw_u16(&self, reg: usize) -> u16 {
+        self.read(reg).bits() as u16
+    }
+
     /// Computational single-precision read (contract D5).
     ///
     /// An FPR whose upper 32 bits are not all ones yields the canonical NaN

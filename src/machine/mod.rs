@@ -54,6 +54,11 @@ pub enum IsaProfile {
     /// `0x800000000014112D`. The Machine composition default (contract D2).
     #[default]
     Rv64imafdc,
+    /// `rv64imafdc` plus the RVA23 non-vector mandatory scalar extensions
+    /// (`Zba`, `Zbb`, `Zbs`, `Zicond`, `Zcb`, `Zfa`, `Zfhmin`, `Zicbom`,
+    /// `Zicboz`, `Zicbop`/`Zic64b`, `Zimop`, `Zcmop`, `Zawrs`, `Zihintpause`,
+    /// `Zihintntl`, `Zicclsm`), IALIGN=16, `misa` `0x800000000014112D`.
+    Rva23Scalar,
 }
 
 impl IsaProfile {
@@ -65,7 +70,7 @@ impl IsaProfile {
             Self::Rv64imafd => {
                 crate::csr::MISA_VALUE | crate::csr::MISA_F_BIT | crate::csr::MISA_D_BIT
             }
-            Self::Rv64imafdc => {
+            Self::Rv64imafdc | Self::Rva23Scalar => {
                 crate::csr::MISA_VALUE
                     | crate::csr::MISA_F_BIT
                     | crate::csr::MISA_D_BIT
@@ -84,9 +89,9 @@ impl IsaProfile {
         }
     }
 
-    /// True for the IALIGN=16 profiles (`rv64imac`, `rv64imafdc`).
+    /// True for the IALIGN=16 profiles (`rv64imac`, `rv64imafdc`, `rva23-scalar`).
     pub fn allows_compressed(self) -> bool {
-        matches!(self, Self::Rv64imac | Self::Rv64imafdc)
+        matches!(self, Self::Rv64imac | Self::Rv64imafdc | Self::Rva23Scalar)
     }
 
     /// True for the profiles with the F extension (contract D2/D3).
@@ -94,12 +99,12 @@ impl IsaProfile {
     /// This is an explicit capability check, not an inference from
     /// compression.
     pub fn has_f(self) -> bool {
-        matches!(self, Self::Rv64imafd | Self::Rv64imafdc)
+        matches!(self, Self::Rv64imafd | Self::Rv64imafdc | Self::Rva23Scalar)
     }
 
     /// True for the profiles with the D extension (contract D2/D3).
     pub fn has_d(self) -> bool {
-        matches!(self, Self::Rv64imafd | Self::Rv64imafdc)
+        matches!(self, Self::Rv64imafd | Self::Rv64imafdc | Self::Rva23Scalar)
     }
 
     /// True for the profiles with architectural floating-point state (D5/D6).
@@ -110,11 +115,16 @@ impl IsaProfile {
     /// True for the profiles with the compressed FP loads and stores of Zcd
     /// (contract D8).
     ///
-    /// Zcd is Zca plus D, so only `rv64imafdc` has it: `rv64imac` has the
-    /// compressed encodings but no FP state, and `rv64imafd` has D but
-    /// IALIGN=32.
+    /// Zcd is Zca plus D, so `rv64imafdc` and `rva23-scalar` have it:
+    /// `rv64imac` has the compressed encodings but no FP state, and `rv64imafd`
+    /// has D but IALIGN=32.
     pub fn has_zcd(self) -> bool {
         self.allows_compressed() && self.has_d()
+    }
+
+    /// True when the RVA23 non-vector mandatory scalar extensions are enabled.
+    pub fn has_rva23_scalar(self) -> bool {
+        self == Self::Rva23Scalar
     }
 
     /// Parse the approved CLI/facade profile name (contract D3).
@@ -124,6 +134,7 @@ impl IsaProfile {
             "rv64imac" => Some(Self::Rv64imac),
             "rv64imafd" => Some(Self::Rv64imafd),
             "rv64imafdc" => Some(Self::Rv64imafdc),
+            "rva23-scalar" => Some(Self::Rva23Scalar),
             _ => None,
         }
     }
@@ -135,6 +146,7 @@ impl IsaProfile {
             Self::Rv64imac => "rv64imac",
             Self::Rv64imafd => "rv64imafd",
             Self::Rv64imafdc => "rv64imafdc",
+            Self::Rva23Scalar => "rva23-scalar",
         }
     }
 }
@@ -607,6 +619,7 @@ impl Installed {
         // The Machine owns the ISA profile and passes it to the Hart at
         // construction (contract D3, ADR-0003 2026-11-03).
         core.set_isa_profile(config.isa);
+        core.set_ram_window(image.base_addr(), platform.ram_size());
         if config.platform == PlatformKind::Native {
             core.set_physical_storage_alignment(image.base_addr(), platform.ram_size());
         }

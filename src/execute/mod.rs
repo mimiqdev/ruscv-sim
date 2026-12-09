@@ -90,6 +90,13 @@ impl Executor {
         state: &mut CoreState,
         mem: &mut dyn MemoryInterface,
     ) -> Result<(Option<CsrAccess>, Option<u8>), ExecuteError> {
+        if let Some(op) = crate::isa::rva23::decode_rva23_int(instr) {
+            if !state.csr.is_rva23_scalar() {
+                return Err(ExecuteError::IllegalInstruction);
+            }
+            return crate::isa::rva23::exec_rva23_int(instr, op, state).map(|rd| (None, rd));
+        }
+
         if instr.opcode == Opcode::System {
             return exec_system_with_csr_access(instr, state, mem)
                 .map(|access| (access, access.and(instr.rd)));

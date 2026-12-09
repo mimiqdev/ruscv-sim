@@ -93,10 +93,12 @@ pub enum FpFormat {
     Single,
     /// `fmt = 01`, the D extension's double precision.
     Double,
+    /// `fmt = 10`, the Zfhmin half-precision format (under `Rva23Scalar`).
+    Half,
 }
 
 impl FpFormat {
-    /// Decode the two-bit `fmt` field (OP-FP/R4 bits 26:25).
+    /// Decode the two-bit `fmt` field (OP-FP/R4 bits 26:25) for base F/D profiles.
     ///
     /// Returns `None` for the out-of-profile Zfh and Q formats.
     pub fn from_encoding(bits: u8) -> Option<Self> {
@@ -107,11 +109,23 @@ impl FpFormat {
         }
     }
 
+    /// Decode the two-bit `fmt` field, additionally admitting `Half` (`fmt = 10`)
+    /// when `allow_half` is true (`Zfhmin` under `Rva23Scalar`).
+    pub fn from_encoding_with_half(bits: u8, allow_half: bool) -> Option<Self> {
+        match bits & 0x3 {
+            0 => Some(Self::Single),
+            1 => Some(Self::Double),
+            2 if allow_half => Some(Self::Half),
+            _ => None,
+        }
+    }
+
     /// The two-bit `fmt` encoding of this format.
     pub fn encoding(self) -> u8 {
         match self {
             Self::Single => 0,
             Self::Double => 1,
+            Self::Half => 2,
         }
     }
 
@@ -172,10 +186,34 @@ pub enum FpOp {
     MoveToGpr,
     /// `FMV.W.X` / `FMV.D.X`: an integer-register transfer into an FPR.
     MoveFromGpr,
-    /// `FLW` / `FLD`.
+    /// `FLW` / `FLD` / `FLH`.
     Load,
-    /// `FSW` / `FSD`.
+    /// `FSW` / `FSD` / `FSH`.
     Store,
+    /// `FLI.S` / `FLI.D` (`Zfa`).
+    Fli,
+    /// `FMINM.S` / `FMINM.D` (`Zfa`).
+    Minm,
+    /// `FMAXM.S` / `FMAXM.D` (`Zfa`).
+    Maxm,
+    /// `FROUND.S` / `FROUND.D` (`Zfa`, never sets NX).
+    Round,
+    /// `FROUNDNX.S` / `FROUNDNX.D` (`Zfa`, sets NX when inexact).
+    RoundNx,
+    /// `FCVTMOD.W.D` (`Zfa`, modular RTZ conversion to signed 32-bit int).
+    CvtModW,
+    /// `FLEQ.S` / `FLEQ.D` (`Zfa`, quiet <=).
+    Leq,
+    /// `FLTQ.S` / `FLTQ.D` (`Zfa`, quiet <).
+    Ltq,
+    /// `FCVT.S.H` (`Zfhmin`).
+    CvtHalfToSingle,
+    /// `FCVT.D.H` (`Zfhmin`).
+    CvtHalfToDouble,
+    /// `FCVT.H.S` (`Zfhmin`).
+    CvtSingleToHalf,
+    /// `FCVT.H.D` (`Zfhmin`).
+    CvtDoubleToHalf,
 }
 
 impl FpOp {
@@ -199,6 +237,12 @@ impl FpOp {
                 | Self::CvtFromInt { .. }
                 | Self::CvtToSingle
                 | Self::CvtToDouble
+                | Self::Round
+                | Self::RoundNx
+                | Self::CvtHalfToSingle
+                | Self::CvtHalfToDouble
+                | Self::CvtSingleToHalf
+                | Self::CvtDoubleToHalf
         )
     }
 
@@ -210,9 +254,31 @@ impl FpOp {
             Self::Eq
                 | Self::Lt
                 | Self::Le
+                | Self::Leq
+                | Self::Ltq
                 | Self::Classify
                 | Self::CvtToInt { .. }
+                | Self::CvtModW
                 | Self::MoveToGpr
+        )
+    }
+
+    /// True when this operation requires `IsaProfile::Rva23Scalar` (`Zfa` / `Zfhmin`).
+    pub fn requires_rva23_scalar(self) -> bool {
+        matches!(
+            self,
+            Self::Fli
+                | Self::Minm
+                | Self::Maxm
+                | Self::Round
+                | Self::RoundNx
+                | Self::CvtModW
+                | Self::Leq
+                | Self::Ltq
+                | Self::CvtHalfToSingle
+                | Self::CvtHalfToDouble
+                | Self::CvtSingleToHalf
+                | Self::CvtDoubleToHalf
         )
     }
 }
@@ -291,8 +357,17 @@ impl InstructionDecoder {
         Self {}
     }
 
-    /// 译码单条指令
+    /// 译码单条指令（基线 RV64GC 解码规则）。
     pub fn decode(&self, instruction: u32) -> Result<DecodedInstruction, DecodeError> {
+        self.decode_with_rva23(instruction, false)
+    }
+
+    /// 译码单条指令；当 `rva23_scalar` 为 `true` 时，同时识别 `Zfa`、`Zfhmin` 与 `Zicbom`/`Zicboz` 编码。
+    pub fn decode_with_rva23(
+        &self,
+        instruction: u32,
+        rva23_scalar: bool,
+    ) -> Result<DecodedInstruction, DecodeError> {
         let opcode_val = (instruction & 0x7F) as u8;
         let opcode = Opcode::try_from(opcode_val)
             .map_err(|_| DecodeError::InvalidInstruction(instruction))?;
@@ -407,9 +482,12 @@ impl InstructionDecoder {
             }
             Opcode::MiscMem => {
                 // Base-I FENCE is funct3 = 0b000 and Zifencei FENCE.I is 0b001.
-                // Other MISC-MEM funct3 values are reserved.
+                // Under Rva23Scalar, funct3 = 0b010 admits Zicbom/Zicboz CBO.* instructions.
                 let funct3_val = ((instruction >> 12) & 0x7) as u8;
-                if funct3_val > 1 {
+                let is_cbo = rva23_scalar
+                    && funct3_val == 2
+                    && crate::isa::rva23::decode_cbo(instruction).is_some();
+                if funct3_val > 1 && !is_cbo {
                     return Err(DecodeError::ReservedInstruction);
                 }
 
@@ -470,6 +548,7 @@ impl InstructionDecoder {
                 };
                 let funct3 = ((instruction >> 12) & 0x7) as u8;
                 let fmt = match funct3 {
+                    0b001 if rva23_scalar => FpFormat::Half,
                     0b010 => FpFormat::Single,
                     0b011 => FpFormat::Double,
                     _ => return Err(DecodeError::ReservedInstruction),
@@ -515,7 +594,12 @@ impl InstructionDecoder {
                 decoded.funct3 = Some(Funct3::try_from(funct3).ok()).flatten();
                 let funct7 = ((instruction >> 25) & 0x7F) as u8;
                 decoded.funct7 = Some(funct7);
-                decoded.fp = Some(decode_op_fp(funct7, decoded.rs2.unwrap(), funct3)?);
+                decoded.fp = Some(decode_op_fp(
+                    funct7,
+                    decoded.rs2.unwrap(),
+                    funct3,
+                    rva23_scalar,
+                )?);
             }
         }
 
@@ -529,34 +613,45 @@ impl InstructionDecoder {
 /// `fmt`. Bits 14:12 are the `rm` field for instructions that round and an
 /// operation selector for the others. Every unassigned combination is a
 /// reserved encoding (contract D7).
-fn decode_op_fp(funct7: u8, rs2: u8, selector: u8) -> Result<FpInstruction, DecodeError> {
-    let fmt = FpFormat::from_encoding(funct7 & 0x3).ok_or(DecodeError::ReservedInstruction)?;
+fn decode_op_fp(
+    funct7: u8,
+    rs2: u8,
+    selector: u8,
+    rva23_scalar: bool,
+) -> Result<FpInstruction, DecodeError> {
+    let fmt = FpFormat::from_encoding_with_half(funct7 & 0x3, rva23_scalar)
+        .ok_or(DecodeError::ReservedInstruction)?;
     let opcode = funct7 >> 2;
+    let is_sd = matches!(fmt, FpFormat::Single | FpFormat::Double);
     let (op, rounds) = match opcode {
-        0x00 => (FpOp::Add, true),
-        0x01 => (FpOp::Sub, true),
-        0x02 => (FpOp::Mul, true),
-        0x03 => (FpOp::Div, true),
-        0x0b if rs2 == 0 => (FpOp::Sqrt, true),
-        0x04 => match selector {
+        0x00 if is_sd => (FpOp::Add, true),
+        0x01 if is_sd => (FpOp::Sub, true),
+        0x02 if is_sd => (FpOp::Mul, true),
+        0x03 if is_sd => (FpOp::Div, true),
+        0x0b if is_sd && rs2 == 0 => (FpOp::Sqrt, true),
+        0x04 if is_sd => match selector {
             0 => (FpOp::Sgnj, false),
             1 => (FpOp::Sgnjn, false),
             2 => (FpOp::Sgnjx, false),
             _ => return Err(DecodeError::ReservedInstruction),
         },
-        0x05 => match selector {
+        0x05 if is_sd => match selector {
             0 => (FpOp::Min, false),
             1 => (FpOp::Max, false),
+            2 if rva23_scalar => (FpOp::Minm, false),
+            3 if rva23_scalar => (FpOp::Maxm, false),
             _ => return Err(DecodeError::ReservedInstruction),
         },
-        0x14 => match selector {
+        0x14 if is_sd => match selector {
             0 => (FpOp::Le, false),
             1 => (FpOp::Lt, false),
             2 => (FpOp::Eq, false),
+            4 if rva23_scalar => (FpOp::Leq, false),
+            5 if rva23_scalar => (FpOp::Ltq, false),
             _ => return Err(DecodeError::ReservedInstruction),
         },
-        // FCVT.W[U].S/D and FCVT.L[U].S/D: rs2 selects width and signedness.
-        0x18 => match rs2 {
+        // FCVT.W[U].S/D, FCVT.L[U].S/D, and Zfa FCVTMOD.W.D (Double, rs2=8, rm=RTZ=1).
+        0x18 if is_sd => match rs2 {
             0 => (
                 FpOp::CvtToInt {
                     width: IntWidth::Word,
@@ -585,10 +680,11 @@ fn decode_op_fp(funct7: u8, rs2: u8, selector: u8) -> Result<FpInstruction, Deco
                 },
                 true,
             ),
+            8 if rva23_scalar && fmt == FpFormat::Double && selector == 1 => (FpOp::CvtModW, false),
             _ => return Err(DecodeError::ReservedInstruction),
         },
         // FCVT.S/D.W[U] and FCVT.S/D.L[U].
-        0x1a => match rs2 {
+        0x1a if is_sd => match rs2 {
             0 => (
                 FpOp::CvtFromInt {
                     width: IntWidth::Word,
@@ -619,21 +715,30 @@ fn decode_op_fp(funct7: u8, rs2: u8, selector: u8) -> Result<FpInstruction, Deco
             ),
             _ => return Err(DecodeError::ReservedInstruction),
         },
-        // FCVT.S.D has rs2 = 1; FCVT.D.S has rs2 = 0. The `rs2` field names
-        // the source format, so it must agree with `fmt`.
+        // FCVT format conversions + Zfhmin half conversions + Zfa FROUND/FROUNDNX.
         0x08 => match (fmt, rs2) {
             (FpFormat::Single, 1) => (FpOp::CvtToSingle, true),
             (FpFormat::Double, 0) => (FpOp::CvtToDouble, true),
+            (FpFormat::Single, 2) if rva23_scalar => (FpOp::CvtHalfToSingle, true),
+            (FpFormat::Double, 2) if rva23_scalar => (FpOp::CvtHalfToDouble, true),
+            (FpFormat::Half, 0) if rva23_scalar => (FpOp::CvtSingleToHalf, true),
+            (FpFormat::Half, 1) if rva23_scalar => (FpOp::CvtDoubleToHalf, true),
+            (FpFormat::Single | FpFormat::Double, 4) if rva23_scalar => (FpOp::Round, true),
+            (FpFormat::Single | FpFormat::Double, 5) if rva23_scalar => (FpOp::RoundNx, true),
             _ => return Err(DecodeError::ReservedInstruction),
         },
-        // FMV.X.W/D and FCLASS.S/D: funct3 selects the operation.
+        // FMV.X.W/D/H and FCLASS.S/D: funct3 selects the operation.
         0x1c => match selector {
             0 if rs2 == 0 => (FpOp::MoveToGpr, false),
-            1 if rs2 == 0 => (FpOp::Classify, false),
+            1 if rs2 == 0 && is_sd => (FpOp::Classify, false),
             _ => return Err(DecodeError::ReservedInstruction),
         },
-        // FMV.W.X and FMV.D.X.
-        0x1e if rs2 == 0 && selector == 0 => (FpOp::MoveFromGpr, false),
+        // FMV.W/D/H.X and Zfa FLI.S/D (rs2 == 1, selector == 0).
+        0x1e if selector == 0 => match rs2 {
+            0 => (FpOp::MoveFromGpr, false),
+            1 if rva23_scalar && is_sd => (FpOp::Fli, false),
+            _ => return Err(DecodeError::ReservedInstruction),
+        },
         _ => return Err(DecodeError::ReservedInstruction),
     };
     Ok(FpInstruction {

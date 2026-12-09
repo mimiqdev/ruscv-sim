@@ -169,6 +169,20 @@ impl TlmRamAdapter {
         })
     }
 
+    /// Wraps one shared blocking target with a per-ISA-profile turn completion bound.
+    pub(crate) fn with_tick_period_and_isa(
+        target: Arc<dyn BlockingTarget>,
+        period: TickPeriod,
+        direct_mem: bool,
+        quantum: bool,
+        isa: crate::machine::IsaProfile,
+    ) -> Result<Self, DelayConversionError> {
+        let bound = TurnCompletionBound::new_for_isa(target.declared_max_delay(), period, isa)?;
+        let mut adapter = Self::with_tick_period(target, period, direct_mem, quantum)?;
+        adapter.bound = bound;
+        Ok(adapter)
+    }
+
     /// Opens one guest turn's delay accounting.
     pub(crate) fn begin_turn(&self) {
         if let Ok(mut state) = self.state.lock() {

@@ -371,6 +371,16 @@ impl std::error::Error for DelayConversionError {}
 /// window and the count needs no device-specific term.
 pub const MAX_GUEST_TRANSACTIONS_PER_TURN: u64 = 18;
 
+/// Worst-case guest RAM transactions in one guest Hart turn under
+/// `IsaProfile::Rva23Scalar` (ADR-0004 2026-12-09 amendment).
+///
+/// Straddling instruction fetch (up to 2 parcels × 6 tx = 12 tx) plus either
+/// a 4 KiB page-straddling misaligned scalar store on TLM (up to 2 Sv39 page
+/// walks × 5 tx = 10 tx + up to 4 snapshot reads + 4 writes + up to 3 rollback
+/// writes = 11 tx -> 33 total) or `cbo.zero` (1 page walk × 5 tx + 8 × 8-byte
+/// zero writes = 13 tx -> 25 total).
+pub const RVA23_SCALAR_MAX_GUEST_TRANSACTIONS_PER_TURN: u64 = 33;
+
 /// One guest Hart turn's conservative completion bound (dev-plan D7).
 ///
 /// ADR-0004 §7.2 adds the target's declared per-transaction maximum delay once
@@ -385,15 +395,38 @@ pub struct TurnCompletionBound {
 }
 
 impl TurnCompletionBound {
-    /// Builds the bound for one guest turn.
+    /// Builds the bound for one guest turn under the baseline 18-transaction cap.
     pub fn new(max_delay: Femtoseconds, period: TickPeriod) -> Result<Self, DelayConversionError> {
+        Self::with_transactions(max_delay, period, MAX_GUEST_TRANSACTIONS_PER_TURN)
+    }
+
+    /// Builds the bound for one guest turn sized for the selected ISA profile.
+    pub fn new_for_isa(
+        max_delay: Femtoseconds,
+        period: TickPeriod,
+        isa: crate::machine::IsaProfile,
+    ) -> Result<Self, DelayConversionError> {
+        let transactions = if isa.has_rva23_scalar() {
+            RVA23_SCALAR_MAX_GUEST_TRANSACTIONS_PER_TURN
+        } else {
+            MAX_GUEST_TRANSACTIONS_PER_TURN
+        };
+        Self::with_transactions(max_delay, period, transactions)
+    }
+
+    /// Builds the bound for one guest turn with an explicit transaction budget.
+    pub(crate) fn with_transactions(
+        max_delay: Femtoseconds,
+        period: TickPeriod,
+        transactions: u64,
+    ) -> Result<Self, DelayConversionError> {
         let per_transaction_ticks = max_delay.to_platform_ticks(period)?;
         let ticks = per_transaction_ticks
-            .checked_mul(MAX_GUEST_TRANSACTIONS_PER_TURN)
+            .checked_mul(transactions)
             .ok_or(DelayConversionError::Overflow)?;
         Ok(Self {
             per_transaction_ticks,
-            transactions: MAX_GUEST_TRANSACTIONS_PER_TURN,
+            transactions,
             ticks,
         })
     }
