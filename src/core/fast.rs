@@ -116,10 +116,9 @@ enum FastOpKind {
     // Scalar floating-point compute / convert / compare / classify / GPR move
     // (dispatched out-of-line via `FpSubOp` stored in `FastOp.imm`)
     FpCompute,
-    // RVA23 scalar pure-register ALU / bit-manip / Zimop (`op.rm < 128`) and
-    // Phase 2 ratified extension lowered scalar register-register ops (`op.rm >= 128`,
-    // `FastExecutionGuard` tag in `op.rs3`).
-    Rva23Int,
+    // Phase 2 ratified extension lowered scalar ops:
+    // `op.rm < 128` -> `FastScalarRrOp`, `op.rm >= 128` -> `FastScalarImmOp` (imm in `op.imm`).
+    ExtScalar,
 }
 
 impl FastOpKind {
@@ -156,9 +155,9 @@ pub(super) struct FastOp {
 const _: () = assert!(std::mem::size_of::<FastOp>() == 12);
 
 impl FastOp {
-    /// `FastOp.rm` tag offset distinguishing Phase 2 `FastScalarRrOp` entries
-    /// inside `FastOpKind::Rva23Int` (`0..128` = `Rva23IntOp`, `128..` = `FastScalarRrOp`).
-    const EXT_SCALAR_RR_TAG_BASE: u8 = 128;
+    /// `FastOp.rm` tag offset distinguishing `FastScalarImmOp` (`128..`) from
+    /// `FastScalarRrOp` (`0..128`) inside `FastOpKind::ExtScalar`.
+    const EXT_SCALAR_IMM_TAG_BASE: u8 = 128;
 
     const NOP: Self = Self {
         imm: 0,
@@ -445,14 +444,41 @@ impl FastBlockCache {
                 }
                 Some(FastOp {
                     imm: 0,
-                    kind: FastOpKind::Rva23Int,
+                    kind: FastOpKind::ExtScalar,
                     rd,
                     rs1,
                     rs2,
                     len: instr_len,
                     pc_offset,
                     rs3: 0,
-                    rm: FastOp::EXT_SCALAR_RR_TAG_BASE + (op as u8),
+                    rm: op as u8,
+                })
+            }
+            crate::ext::FastLoweredOp::ScalarImm {
+                op,
+                rd,
+                rs1,
+                imm,
+                guard,
+            } => {
+                let g = guard as u8;
+                if g != 0 {
+                    if (guard_mask & (1u8 << g)) == 0 {
+                        return None;
+                    }
+                    self.has_guarded_ext_ops = true;
+                    self.built_guard_mask = guard_mask;
+                }
+                Some(FastOp {
+                    imm,
+                    kind: FastOpKind::ExtScalar,
+                    rd,
+                    rs1,
+                    rs2: 0,
+                    len: instr_len,
+                    pc_offset,
+                    rs3: 0,
+                    rm: FastOp::EXT_SCALAR_IMM_TAG_BASE + (op as u8),
                 })
             }
         }
@@ -514,13 +540,25 @@ impl FastBlockCache {
             let (op, instr_len) = if allows_compressed && (parcel & 0b11 != 0b11) {
                 match compressed_decoder.decode_16bit(parcel) {
                     Ok(decoded) if !is_illegal(&decoded) => {
-                        let Some(op) = lower_decoded(&decoded, 2, byte_off as u8, rva23_scalar)
-                        else {
+                        let Some(op) = lower_decoded(&decoded, 2, byte_off as u8) else {
                             break;
                         };
                         (op, 2u8)
                     }
-                    _ => {
+                    Ok(decoded) => {
+                        let Some(mut op) = self.try_lower_ext_fast(
+                            extensions,
+                            decoded.raw,
+                            4,
+                            byte_off as u8,
+                            guard_mask,
+                        ) else {
+                            break;
+                        };
+                        op.len = 2;
+                        (op, 2u8)
+                    }
+                    Err(_) => {
                         let Some(op) = self.try_lower_ext_fast(
                             extensions,
                             u32::from(parcel),
@@ -551,8 +589,7 @@ impl FastBlockCache {
                 ]);
                 match decoder.decode_with_rva23(word, rva23_scalar) {
                     Ok(decoded) if !is_illegal(&decoded) => {
-                        let Some(op) = lower_decoded(&decoded, 4, byte_off as u8, rva23_scalar)
-                        else {
+                        let Some(op) = lower_decoded(&decoded, 4, byte_off as u8) else {
                             break;
                         };
                         (op, 4u8)
@@ -608,34 +645,12 @@ impl FastBlockCache {
 
 /// Lower a validated `DecodedInstruction` into a compact `FastOp`.
 /// Returns `None` for opcodes that stay on the exact single-step path.
-fn lower_decoded(
-    instr: &DecodedInstruction,
-    len: u8,
-    pc_offset: u8,
-    rva23_scalar: bool,
-) -> Option<FastOp> {
+fn lower_decoded(instr: &DecodedInstruction, len: u8, pc_offset: u8) -> Option<FastOp> {
     let rd = instr.rd.unwrap_or(0);
     let rs1 = instr.rs1.unwrap_or(0);
     let rs2 = instr.rs2.unwrap_or(0);
     let mut rs3 = 0u8;
     let mut rm = 0u8;
-
-    if rva23_scalar {
-        if let Some(rva_op) = crate::isa::rva23::decode_rva23_int(instr) {
-            let (tag, imm) = rva_op.encode_fast()?;
-            return Some(FastOp {
-                imm,
-                kind: FastOpKind::Rva23Int,
-                rd,
-                rs1,
-                rs2,
-                len,
-                pc_offset,
-                rs3: 0,
-                rm: tag,
-            });
-        }
-    }
 
     let (kind, imm) = match instr.opcode {
         Opcode::Lui => (FastOpKind::Lui, instr.imm? as i32),
@@ -2054,13 +2069,11 @@ impl RiscvCore {
                             bail_before_op!(i, op);
                         }
                     }
-                    FastOpKind::Rva23Int => {
-                        let Some(res) = eval_fast_rva23_or_ext(op.rm, op.imm, r1, r2) else {
+                    FastOpKind::ExtScalar => {
+                        let Some(val) = eval_fast_ext_scalar(op.rm, op.imm, r1, r2) else {
                             bail_before_op!(i, op);
                         };
-                        if let Some(val) = res {
-                            set_rd!(val);
-                        }
+                        set_rd!(val);
                     }
                     FastOpKind::Beq
                     | FastOpKind::Bne
@@ -2181,13 +2194,13 @@ impl RiscvCore {
 }
 
 #[inline]
-fn eval_fast_rva23_or_ext(rm: u8, imm: i32, r1: u64, r2: u64) -> Option<Option<u64>> {
-    if rm >= FastOp::EXT_SCALAR_RR_TAG_BASE {
-        let scalar_op = crate::ext::FastScalarRrOp::from_u8(rm - FastOp::EXT_SCALAR_RR_TAG_BASE)?;
-        Some(Some(scalar_op.eval(r1, r2)))
+fn eval_fast_ext_scalar(rm: u8, imm: i32, r1: u64, r2: u64) -> Option<u64> {
+    if rm >= FastOp::EXT_SCALAR_IMM_TAG_BASE {
+        let imm_op = crate::ext::FastScalarImmOp::from_u8(rm - FastOp::EXT_SCALAR_IMM_TAG_BASE)?;
+        Some(imm_op.eval(r1, imm))
     } else {
-        let rva_op = crate::isa::rva23::Rva23IntOp::decode_fast(rm, imm)?;
-        Some(crate::isa::rva23::eval_rva23_int(rva_op, r1, r2))
+        let rr_op = crate::ext::FastScalarRrOp::from_u8(rm)?;
+        Some(rr_op.eval(r1, r2))
     }
 }
 

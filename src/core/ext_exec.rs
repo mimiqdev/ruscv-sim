@@ -17,7 +17,7 @@ use super::{
 use crate::ext::oracle::{bounded_turn_transaction_limit, worst_case_fetch_transactions};
 use crate::ext::{
     CompositionRoute, ExtensionExecError, ExtensionHost, ExtensionInstruction, ExtensionState,
-    ExtensionStoreChunk, InstructionKind, InstructionLength, MatchedExtension,
+    ExtensionStoreChunk, InstructionKind, MatchedExtension,
 };
 use crate::machine::IsaProfile;
 use crate::memory::MemoryError;
@@ -763,6 +763,23 @@ impl RiscvCore {
         instruction: u32,
         instruction_length: u8,
     ) -> StepOutcome {
+        self.execute_extension_instruction_with_raw(
+            matched,
+            pc_before,
+            instruction,
+            instruction,
+            instruction_length,
+        )
+    }
+
+    pub(super) fn execute_extension_instruction_with_raw(
+        &mut self,
+        matched: MatchedExtension,
+        pc_before: u64,
+        instruction: u32,
+        dispatch_raw: u32,
+        instruction_length: u8,
+    ) -> StepOutcome {
         let Some(registry) = self.extensions.clone() else {
             return self.enter_trap(
                 Trap::Exception(ExceptionCause::IllegalInstruction),
@@ -818,12 +835,8 @@ impl RiscvCore {
         }
 
         let ext_instr = ExtensionInstruction {
-            raw: instruction,
-            length: if instruction_length == 2 {
-                InstructionLength::Len16
-            } else {
-                InstructionLength::Len32
-            },
+            raw: dispatch_raw,
+            length: matched.claim.length,
             claim_index: matched.claim_index,
         };
 
