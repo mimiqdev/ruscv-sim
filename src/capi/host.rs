@@ -932,6 +932,12 @@ impl Session {
         facts: &mut GrantFacts,
         host_elapsed_start: u64,
     ) -> Result<(), ApiError> {
+        if machine.transport_host_elapsed_overflowed() {
+            return Err(ApiError::new(
+                Status::TimeAuthority,
+                "the grant's host elapsed time overflows u64 femtoseconds",
+            ));
+        }
         facts.committed_end_fs = self.grant_end_fs(machine)?;
         facts.consumed_fs = facts
             .committed_end_fs

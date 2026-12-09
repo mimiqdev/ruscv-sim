@@ -532,6 +532,13 @@ impl Platform {
         self.ram.host_elapsed().as_u64()
     }
 
+    /// True if a counted suspending transaction reported nonzero host elapsed
+    /// time that overflowed u64 accounting totals.
+    #[cfg(feature = "capi")]
+    pub(super) fn transport_host_elapsed_overflowed(&self) -> bool {
+        self.ram.host_elapsed_overflowed()
+    }
+
     /// Configured Platform tick period for transport delay conversion.
     pub(super) fn tick_period(&self) -> crate::blocking::TickPeriod {
         self.tick_period

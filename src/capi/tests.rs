@@ -6136,4 +6136,73 @@ fn failed_suspending_grant_never_reports_consumed_below_host_elapsed() {
         diag_d.contains("cannot represent its host elapsed time"),
         "expected host-elapsed time-authority detail: {diag_d}"
     );
+
+    // Sub-case E: 1 fs tick, declared_max = 2 fs. Grant 1 accumulates 4 fs of
+    // transport delay with zero host elapsed time (`committed_end_fs = 5`).
+    // Grant 2 reports `delay_fs = host_elapsed_fs = u64::MAX`, so the fallback
+    // cumulative `state.delay + host_elapsed` overflows in `accumulate_counted`.
+    // The ABI must return `Status::TimeAuthority` with `out` zeroed rather than
+    // publishing `RUSCV_OK` with `host_elapsed_fs = 0`.
+    let e = make_handle(&prog, 1, 2, 2, 0);
+    let e1 = e.grant(0, 1_000, 1).expect("sub-case E grant 1");
+    assert_eq!(e1.committed_end_fs, 5);
+    assert_eq!(e1.host_elapsed_fs, 0);
+    e.target.set_delay(u64::MAX);
+    e.target.set_host_elapsed(u64::MAX);
+    let mut out_e = CGrant {
+        consumed_fs: 99,
+        committed_start_fs: 99,
+        committed_end_fs: 99,
+        boundary_reached: 1,
+        facts: CBoundary::default(),
+        host_elapsed_fs: 99,
+    };
+    // SAFETY: handle and out_e are valid for the duration of the call.
+    let status_e =
+        unsafe { ruscv_machine_run_grant(e.handle, e1.committed_end_fs, 1_000, 1, &mut out_e) };
+    assert_eq!(status_e, Status::TimeAuthority as i32);
+    assert_eq!(out_e.consumed_fs, 0);
+    assert_eq!(out_e.committed_end_fs, 0);
+    assert_eq!(out_e.host_elapsed_fs, 0);
+    assert_eq!(e.result().state, RunState::Failed.code());
+    assert!(
+        e.diagnostic()
+            .contains("host elapsed time overflows u64 femtoseconds"),
+        "expected host-elapsed overflow detail: {}",
+        e.diagnostic()
+    );
+
+    // Sub-case F: 1 fs tick, declared_max = 2 fs. Grant 1 accumulates 2 fs of
+    // prior host elapsed time (`committed_end_fs = 5`). Grant 2 reports
+    // `delay_fs = host_elapsed_fs = u64::MAX`, hitting the cumulative
+    // `state.host_elapsed.checked_add` overflow before delay checks. The ABI
+    // must likewise return `Status::TimeAuthority` with `out` zeroed.
+    let f = make_handle(&prog, 1, 2, 2, 1);
+    let f1 = f.grant(0, 1_000, 1).expect("sub-case F grant 1");
+    assert_eq!(f1.committed_end_fs, 5);
+    assert_eq!(f1.host_elapsed_fs, 2);
+    f.target.set_delay(u64::MAX);
+    f.target.set_host_elapsed(u64::MAX);
+    let mut out_f = CGrant {
+        consumed_fs: 99,
+        committed_start_fs: 99,
+        committed_end_fs: 99,
+        boundary_reached: 1,
+        facts: CBoundary::default(),
+        host_elapsed_fs: 99,
+    };
+    // SAFETY: handle and out_f are valid for the duration of the call.
+    let status_f =
+        unsafe { ruscv_machine_run_grant(f.handle, f1.committed_end_fs, 1_000, 1, &mut out_f) };
+    assert_eq!(status_f, Status::TimeAuthority as i32);
+    assert_eq!(out_f.consumed_fs, 0);
+    assert_eq!(out_f.committed_end_fs, 0);
+    assert_eq!(out_f.host_elapsed_fs, 0);
+    assert_eq!(f.result().state, RunState::Failed.code());
+    assert!(
+        f.diagnostic()
+            .contains("host elapsed time overflows u64 femtoseconds"),
+        "expected cumulative host-elapsed overflow detail: {}",
+        f.diagnostic()
+    );
 }

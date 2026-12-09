@@ -78,6 +78,9 @@ struct AdapterState {
     /// transactions this adapter counted.  A transaction outside the guest-turn
     /// window adds nothing, so debug work never enters it.
     host_elapsed: Femtoseconds,
+    /// Set when a counted transaction reported nonzero host elapsed time that
+    /// could not be represented in the adapter's u64 time totals.
+    host_elapsed_overflow: bool,
     /// True between [`TlmRamAdapter::begin_turn`] and its take/discard.
     /// Only an active guest turn charges Platform time; debug work is dropped.
     active: bool,
@@ -290,6 +293,16 @@ impl TlmRamAdapter {
         match self.state.lock() {
             Ok(state) => state.host_elapsed,
             Err(_) => Femtoseconds::ZERO,
+        }
+    }
+
+    /// True if any counted transaction reported nonzero host elapsed time that
+    /// overflowed u64 accounting totals.
+    #[cfg(feature = "capi")]
+    pub(crate) fn host_elapsed_overflowed(&self) -> bool {
+        match self.state.lock() {
+            Ok(state) => state.host_elapsed_overflow,
+            Err(_) => false,
         }
     }
 
@@ -583,15 +596,13 @@ impl TlmRamAdapter {
         access: DelayAccess,
         host_elapsed: Femtoseconds,
     ) -> Result<(), PhysicalBackendError> {
-        let host_elapsed_total = state
-            .host_elapsed
-            .checked_add(host_elapsed)
-            .ok_or_else(|| {
-                PhysicalBackendError::host(format!(
-                    "total blocking-transport host elapsed time overflowed after {} fs",
-                    state.host_elapsed.as_u64()
-                ))
-            })?;
+        let Some(host_elapsed_total) = state.host_elapsed.checked_add(host_elapsed) else {
+            state.host_elapsed_overflow = true;
+            return Err(PhysicalBackendError::host(format!(
+                "total blocking-transport host elapsed time overflowed after {} fs",
+                state.host_elapsed.as_u64()
+            )));
+        };
         let delay_totals =
             (|| -> Result<(u64, Femtoseconds, Femtoseconds), PhysicalBackendError> {
                 let pending_ticks = state.pending.ticks.checked_add(ticks).ok_or_else(|| {
@@ -633,17 +644,22 @@ impl TlmRamAdapter {
             }
             Err(overflow) => {
                 if !host_elapsed.is_zero() {
-                    if let Ok(elapsed_ticks) = host_elapsed.to_platform_ticks(self.period) {
-                        if let (Some(pending_ticks), Some(pending_fs), Some(total)) = (
-                            state.pending.ticks.checked_add(elapsed_ticks),
-                            state.pending.femtoseconds.checked_add(host_elapsed),
-                            state.delay.checked_add(host_elapsed),
-                        ) {
-                            state.pending.ticks = pending_ticks;
-                            state.pending.femtoseconds = pending_fs;
-                            state.delay = total;
-                            state.host_elapsed = host_elapsed_total;
-                        }
+                    let preserved = host_elapsed.to_platform_ticks(self.period).ok().and_then(
+                        |elapsed_ticks| {
+                            Some((
+                                state.pending.ticks.checked_add(elapsed_ticks)?,
+                                state.pending.femtoseconds.checked_add(host_elapsed)?,
+                                state.delay.checked_add(host_elapsed)?,
+                            ))
+                        },
+                    );
+                    if let Some((pending_ticks, pending_fs, total)) = preserved {
+                        state.pending.ticks = pending_ticks;
+                        state.pending.femtoseconds = pending_fs;
+                        state.delay = total;
+                        state.host_elapsed = host_elapsed_total;
+                    } else {
+                        state.host_elapsed_overflow = true;
                     }
                 }
                 Err(overflow)
@@ -1409,6 +1425,7 @@ impl TlmRamAdapter {
         match acknowledged {
             Ok(true) => {
                 state.poisoned = None;
+                state.host_elapsed_overflow = false;
                 Ok(())
             }
             Ok(false) => {

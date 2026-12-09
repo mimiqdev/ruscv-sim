@@ -120,6 +120,12 @@ impl OwnedMachine {
     pub(crate) fn transport_host_elapsed_femtoseconds(&self) -> u64 {
         self.domain().platform.transport_host_elapsed_femtoseconds()
     }
+    /// True if any counted suspending transaction reported nonzero host elapsed
+    /// time that overflowed u64 accounting totals.
+    #[cfg(feature = "capi")]
+    pub(crate) fn transport_host_elapsed_overflowed(&self) -> bool {
+        self.domain().platform.transport_host_elapsed_overflowed()
+    }
     /// delay D4: exact total charged guest-turn delay this generation accepted.
     ///
     /// It is the RAM slot's one ledger, so a guest-RAM response and a
