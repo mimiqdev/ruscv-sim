@@ -8,7 +8,7 @@
 //! - `Zicclsm` (misaligned scalar integer/FP loads/stores across Native, TLM+DMI+quantum,
 //!   and 4 KiB page-straddling Sv39 with zero partial writes on second-page fault; atomics
 //!   and MMIO remain faulted)
-//! - Per-profile `TurnCompletionBound` (`18` vs `30`) and CLI `--isa rva23-scalar`
+//! - Per-profile `TurnCompletionBound` (`18` vs `33`) and CLI `--isa rva23-scalar`
 
 #![allow(clippy::vec_init_then_push, clippy::identity_op)]
 
@@ -23,7 +23,8 @@ use ruscv_sim::blocking::{
     Femtoseconds, TickPeriod, Transport, TurnCompletionBound, ZeroDelayRam,
     MAX_GUEST_TRANSACTIONS_PER_TURN, RVA23_SCALAR_MAX_GUEST_TRANSACTIONS_PER_TURN,
 };
-use ruscv_sim::core::{CoreState, StepOutcome};
+use ruscv_sim::core::observation::Observation;
+use ruscv_sim::core::{CoreState, ExceptionCause, StepOutcome, Trap};
 use ruscv_sim::decode::InstructionDecoder;
 use ruscv_sim::elf::LoadImage;
 use ruscv_sim::execute::{ExecuteError, Executor};
@@ -1578,8 +1579,8 @@ fn rva23_turn_completion_bound_and_cli_smoke() {
         rva23.transactions(),
         RVA23_SCALAR_MAX_GUEST_TRANSACTIONS_PER_TURN
     );
-    assert_eq!(rva23.transactions(), 36);
-    assert_eq!(rva23.ticks(), 72);
+    assert_eq!(rva23.transactions(), 33);
+    assert_eq!(rva23.ticks(), 66);
 
     // End-to-end public ELF64 test (NO `--raw`!) exercising Zba (`sh1add`), Zbb (`rev8`),
     // Zbs (`bseti`), Zicond (`czero.eqz`), Zfa (`fli.s`), Zfhmin (`fmv.h.x`/`fcvt.s.h`),
@@ -1774,11 +1775,14 @@ fn rva23_cbo_umode_senvcfg_and_fast_cache_invalidation() {
 }
 
 /// Custom TLM target that forwards to `ZeroDelayRam` while selectively
-/// rejecting reads or writes at a single physical address and counting writes.
+/// rejecting reads or writes (optionally rejecting rollback writes after a
+/// first write to `reject_second_write_addr`) and counting writes.
 struct SelectiveRejectRam {
     inner: ZeroDelayRam,
     reject_write_addr: Option<u64>,
     reject_read_addr: Option<u64>,
+    reject_second_write_addr: Option<u64>,
+    first_write_seen: AtomicUsize,
     observed_writes: Mutex<Vec<(u64, Vec<u8>)>>,
     write_count_8b: AtomicUsize,
     write_count_total: AtomicUsize,
@@ -1790,10 +1794,17 @@ impl SelectiveRejectRam {
             inner: ZeroDelayRam::new(),
             reject_write_addr,
             reject_read_addr,
+            reject_second_write_addr: None,
+            first_write_seen: AtomicUsize::new(0),
             observed_writes: Mutex::new(Vec::new()),
             write_count_8b: AtomicUsize::new(0),
             write_count_total: AtomicUsize::new(0),
         }
+    }
+
+    fn with_rejected_rollback(mut self, addr: u64) -> Self {
+        self.reject_second_write_addr = Some(addr);
+        self
     }
 }
 
@@ -1806,6 +1817,15 @@ impl BlockingTarget for SelectiveRejectRam {
                 if addr <= bad && bad < addr + len {
                     tx.set_status(BlockingResponseStatus::AddressError);
                     return;
+                }
+            }
+            if let Some(rb_addr) = self.reject_second_write_addr {
+                if addr <= rb_addr && rb_addr < addr + len {
+                    let prev = self.first_write_seen.fetch_add(1, Ordering::SeqCst);
+                    if prev >= 1 {
+                        tx.set_status(BlockingResponseStatus::AddressError);
+                        return;
+                    }
                 }
             }
             self.write_count_total.fetch_add(1, Ordering::Relaxed);
@@ -1886,29 +1906,33 @@ fn rva23_misaligned_store_flat_and_tlm_precision_and_mtval() {
         "byte 127 must remain untouched (zero partial write)"
     );
 
-    // 2) TLM target accepting write at 0x8000_0081 and rejecting write at 0x8000_0082:
-    //    `sh` (0x3322) at 0x8000_0081 must trap StoreAccessFault (7) with mtval == 0x8000_0082,
-    //    leave [0x8000_0081, 0x8000_0082] == [0x00, 0x00], and never write 0x22 to 0x8000_0081!
-    let target = Arc::new(SelectiveRejectRam::new(Some(BASE + 0x82), None));
-    let mut tlm_code = Vec::new();
-    emit_li64(&mut tlm_code, 1, BASE + 0x100);
-    tlm_code.push(csrrw(0, CSR_MTVEC, 1));
-    emit_li64(&mut tlm_code, 2, BASE + 0x81);
-    emit_li64(&mut tlm_code, 3, 0x3322);
-    tlm_code.push(sh(3, 2, 0));
-    tlm_code.push(jal(0, 0));
-    assert!(tlm_code.len() * 4 <= 0x80);
-    while tlm_code.len() * 4 < 0x100 {
-        tlm_code.push(0x0000_0013);
-    }
-    tlm_code.push(csrrs(10, CSR_MCAUSE, 0));
-    tlm_code.push(csrrs(11, CSR_MTVAL, 0));
-    tlm_code.push(enc_i(0, 2, 4, 12, 0x03)); // lbu x12, 0(0x8000_0081)
-    tlm_code.push(enc_i(1, 2, 4, 13, 0x03)); // lbu x13, 1(0x8000_0082)
-    tlm_code.push(jal(0, 0));
+    let build_tlm_sh_program = || {
+        let mut tlm_code = Vec::new();
+        emit_li64(&mut tlm_code, 1, BASE + 0x100);
+        tlm_code.push(csrrw(0, CSR_MTVEC, 1));
+        emit_li64(&mut tlm_code, 2, BASE + 0x81);
+        emit_li64(&mut tlm_code, 3, 0x3322);
+        tlm_code.push(sh(3, 2, 0));
+        tlm_code.push(jal(0, 0));
+        assert!(tlm_code.len() * 4 <= 0x80);
+        while tlm_code.len() * 4 < 0x100 {
+            tlm_code.push(0x0000_0013);
+        }
+        tlm_code.push(csrrs(10, CSR_MCAUSE, 0));
+        tlm_code.push(csrrs(11, CSR_MTVAL, 0));
+        tlm_code.push(enc_i(0, 2, 4, 12, 0x03)); // lbu x12, 0(0x8000_0081)
+        tlm_code.push(enc_i(1, 2, 4, 13, 0x03)); // lbu x13, 1(0x8000_0082)
+        tlm_code.push(jal(0, 0));
+        build_raw_words(&tlm_code)
+    };
+    let tlm_prog = build_tlm_sh_program();
 
-    let tlm_img =
-        Arc::new(LoadImage::from_raw_binary(BASE, BASE, &build_raw_words(&tlm_code)).unwrap());
+    // 2a) TLM target accepting write at 0x8000_0081 and rejecting write at 0x8000_0082
+    //     (with rollback accepted): `sh` (0x3322) at 0x8000_0081 must trap
+    //     StoreAccessFault (7) with mtval == 0x8000_0082, restore [0x8000_0081, 0x8000_0082]
+    //     to [0x00, 0x00], and publish ZERO explicit architectural writes in the trap record!
+    let target = Arc::new(SelectiveRejectRam::new(Some(BASE + 0x82), None));
+    let tlm_img = Arc::new(LoadImage::from_raw_binary(BASE, BASE, &tlm_prog).unwrap());
     let mut tlm_cfg = MachineConfig::new(PlatformKind::Native);
     tlm_cfg.isa = IsaProfile::Rva23Scalar;
     tlm_cfg.transport = Transport::Tlm(target.clone());
@@ -1916,9 +1940,24 @@ fn rva23_misaligned_store_flat_and_tlm_precision_and_mtval() {
     let tlm_m = Machine::new(tlm_cfg);
     tlm_m.install(tlm_img).unwrap();
     tlm_m.resume().unwrap();
+    let mut saw_trap_observation = false;
     for _ in 0..40 {
-        let _ = tlm_m.step(false).unwrap();
+        let turn = tlm_m.step(true).unwrap();
+        if let Some(Observation::Trap(record)) = &turn.hart().observation {
+            saw_trap_observation = true;
+            let explicit_writes: Vec<_> = record
+                .effects
+                .memory
+                .iter()
+                .filter(|eff| !eff.implicit && eff.write.is_some())
+                .collect();
+            assert!(
+                explicit_writes.is_empty(),
+                "rolled-back faulting misaligned store must not publish architectural writes in trap record: {explicit_writes:?}"
+            );
+        }
     }
+    assert!(saw_trap_observation, "must observe Trap record for TLM sh");
     let snap = tlm_m.inspect().unwrap();
     assert_eq!(snap.hart.regs[10], 7, "TLM sh must trap StoreAccessFault");
     assert_eq!(
@@ -1928,15 +1967,124 @@ fn rva23_misaligned_store_flat_and_tlm_precision_and_mtval() {
     );
     assert_eq!(snap.hart.regs[12], 0, "byte 0x8000_0081 must remain 0x00");
     assert_eq!(snap.hart.regs[13], 0, "byte 0x8000_0082 must remain 0x00");
-    let saw_0x22 = target
-        .observed_writes
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|(addr, bytes)| *addr == BASE + 0x81 && bytes.contains(&0x22));
+
+    // 2b) TLM target rejecting BOTH read and write at 0x8000_0082:
+    //     snapshot read catches the fault before ANY write reaches the target
+    //     (zero writes, zero committed-write version advance).
+    let hole_target = Arc::new(SelectiveRejectRam::new(
+        Some(BASE + 0x82),
+        Some(BASE + 0x82),
+    ));
+    let hole_img = Arc::new(LoadImage::from_raw_binary(BASE, BASE, &tlm_prog).unwrap());
+    let mut hole_cfg = MachineConfig::new(PlatformKind::Native);
+    hole_cfg.isa = IsaProfile::Rva23Scalar;
+    hole_cfg.transport = Transport::Tlm(hole_target.clone());
+    hole_cfg.ram_size_override = Some(0x1000);
+    let hole_m = Machine::new(hole_cfg);
+    hole_m.install(hole_img).unwrap();
+    hole_m.resume().unwrap();
+    let mut hole_trap = None;
+    for _ in 0..40 {
+        let turn = hole_m.step(true).unwrap();
+        if let Some(Observation::Trap(record)) = &turn.hart().observation {
+            hole_trap = Some(record.clone());
+            break;
+        }
+    }
+    let hole_trap = hole_trap.expect("hole target must trap on misaligned sh");
+    assert_eq!(
+        hole_trap.trap.cause,
+        Trap::Exception(ExceptionCause::StoreAccessFault),
+        "must trap StoreAccessFault"
+    );
+    assert_eq!(
+        hole_trap.trap.mtval,
+        BASE + 0x82,
+        "mtval must report the rejected second-byte address 0x8000_0082"
+    );
     assert!(
-        !saw_0x22,
-        "rejected misaligned TLM store must never commit 0x22 to 0x8000_0081"
+        hole_trap
+            .effects
+            .memory
+            .iter()
+            .all(|eff| eff.implicit || eff.write.is_none()),
+        "hole fault must publish zero explicit writes in trap observation"
+    );
+    assert_eq!(
+        hole_target.write_count_total.load(Ordering::Relaxed),
+        0,
+        "unreadable second chunk must fault during snapshot with zero writes"
+    );
+    let hole_mem = hole_m.memory().unwrap();
+    assert_eq!(
+        hole_mem.lock().unwrap().read_byte(0x81).unwrap(),
+        0,
+        "byte 0x8000_0081 must remain 0x00"
+    );
+
+    // 2c) TLM target rejecting the rollback restoration write at 0x8000_0081 after
+    //     accepting the first write and rejecting 0x8000_0082:
+    //     must STOP the simulator with SimulatorFailure before entering mtvec!
+    let rb_fail_target = Arc::new(
+        SelectiveRejectRam::new(Some(BASE + 0x82), None).with_rejected_rollback(BASE + 0x81),
+    );
+    let rb_img = Arc::new(LoadImage::from_raw_binary(BASE, BASE, &tlm_prog).unwrap());
+    let mut rb_cfg = MachineConfig::new(PlatformKind::Native);
+    rb_cfg.isa = IsaProfile::Rva23Scalar;
+    rb_cfg.transport = Transport::Tlm(rb_fail_target);
+    rb_cfg.ram_size_override = Some(0x1000);
+    let rb_m = Machine::new(rb_cfg);
+    rb_m.install(rb_img).unwrap();
+    rb_m.resume().unwrap();
+    let mut saw_sim_failure = false;
+    for _ in 0..40 {
+        let turn = rb_m.step(true).unwrap();
+        if matches!(turn.hart().outcome, StepOutcome::SimulatorFailure(_)) {
+            saw_sim_failure = true;
+            break;
+        }
+        assert!(
+            !matches!(turn.hart().outcome, StepOutcome::TrapEntered(_)),
+            "failed rollback must not enter guest StoreAccessFault handler"
+        );
+    }
+    assert!(
+        saw_sim_failure,
+        "rejected rollback must stop the simulator with SimulatorFailure"
+    );
+    let rb_snap = rb_m.inspect().unwrap();
+    assert_ne!(
+        rb_snap.hart.pc,
+        BASE + 0x100,
+        "guest trap handler at mtvec must never run after failed rollback"
+    );
+
+    // 2d) Normal succeeding misaligned TLM stores (`sh` at +1 = 2 chunks, `sd` at +1 = 4 chunks)
+    //     must issue exact 1:1 chunk writes with ZERO speculative probe writes!
+    let ok_target = Arc::new(SelectiveRejectRam::new(None, None));
+    let mut ok_code = Vec::new();
+    emit_li64(&mut ok_code, 2, BASE + 0x81);
+    emit_li64(&mut ok_code, 3, 0x1122_3344_5566_7788);
+    ok_code.push(sh(3, 2, 0)); // 2 chunks (1B + 1B)
+    emit_li64(&mut ok_code, 4, BASE + 0x91);
+    ok_code.push(sd(3, 4, 0)); // 4 chunks (1B + 2B + 4B + 1B)
+    ok_code.push(jal(0, 0));
+    let ok_img =
+        Arc::new(LoadImage::from_raw_binary(BASE, BASE, &build_raw_words(&ok_code)).unwrap());
+    let mut ok_cfg = MachineConfig::new(PlatformKind::Native);
+    ok_cfg.isa = IsaProfile::Rva23Scalar;
+    ok_cfg.transport = Transport::Tlm(ok_target.clone());
+    ok_cfg.ram_size_override = Some(0x1000);
+    let ok_m = Machine::new(ok_cfg);
+    ok_m.install(ok_img).unwrap();
+    ok_m.resume().unwrap();
+    for _ in 0..25 {
+        let _ = ok_m.step(false).unwrap();
+    }
+    assert_eq!(
+        ok_target.write_count_total.load(Ordering::Relaxed),
+        6,
+        "succeeding misaligned sh (2 chunks) + sd (4 chunks) must issue exactly 6 writes (no probe writes)"
     );
 
     // 3) TLM target rejecting read at 0x8000_0082: `lhu` at 0x8000_0081 must trap
@@ -2086,10 +2234,26 @@ fn rva23_component_executor_gates_on_isa_profile() {
     let mut executor = Executor::new();
     let mut mem = SimpleMemory::new(4096);
 
-    // `wrs.nto` (0x00D0_0073) and `sh1add x5, x1, x2` must be rejected by the
-    // public component `Executor::execute` on default `CoreState` (not Rva23Scalar).
-    for raw in [WRS_NTO, enc_r(0x10, 2, 1, 2, 5, 0x33)] {
-        let decoded = decoder.decode(raw).unwrap();
+    // Integer RVA23 instructions (`wrs.nto`, `sh1add`) AND floating-point RVA23
+    // instructions (`fli.s`, `flh`, `fsh`, `fmv.x.h`, `fcvt.s.h`) must ALL be
+    // rejected by the public component `Executor::execute` on default `CoreState`
+    // (not `IsaProfile::Rva23Scalar`), even when decoded with `decode_with_rva23(..., true)`.
+    let fli_s = 0xF018_00D3u32; // fli.s f1, 16 (1.0f)
+    let flh = enc_i(0, 1, 1, 1, 0x07); // flh f1, 0(x1)
+    let fsh = enc_s(0, 1, 1, 1, 0x27); // fsh f1, 0(x1)
+    let fmv_x_h = enc_r(0x72, 0, 1, 0, 5, 0x53); // fmv.x.h x5, f1
+    let fcvt_s_h = enc_r(0x20, 2, 1, 0, 2, 0x53); // fcvt.s.h f2, f1
+
+    for raw in [
+        WRS_NTO,
+        enc_r(0x10, 2, 1, 2, 5, 0x33),
+        fli_s,
+        flh,
+        fsh,
+        fmv_x_h,
+        fcvt_s_h,
+    ] {
+        let decoded = decoder.decode_with_rva23(raw, true).unwrap();
         let mut default_state = CoreState::default();
         assert!(
             matches!(

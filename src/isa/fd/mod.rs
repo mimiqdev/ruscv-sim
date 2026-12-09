@@ -36,6 +36,9 @@ pub fn execute(
     mem: &mut dyn MemoryInterface,
 ) -> Result<Option<u8>, ExecuteError> {
     let fp = instr.fp.as_ref().ok_or(ExecuteError::IllegalInstruction)?;
+    if (fp.fmt == FpFormat::Half || fp.op.requires_rva23_scalar()) && !state.csr.is_rva23_scalar() {
+        return Err(ExecuteError::IllegalInstruction);
+    }
     let rounding = resolve_rounding(fp, state)?;
     let rs1 = instr.rs1.unwrap_or(0);
     let rs2 = instr.rs2.unwrap_or(0);

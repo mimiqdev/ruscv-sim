@@ -376,10 +376,10 @@ pub const MAX_GUEST_TRANSACTIONS_PER_TURN: u64 = 18;
 ///
 /// Straddling instruction fetch (up to 2 parcels × 6 tx = 12 tx) plus either
 /// a 4 KiB page-straddling misaligned scalar store on TLM (up to 2 Sv39 page
-/// walks × 5 tx = 10 tx + up to 4 naturally aligned chunks pre-validated and
-/// written with stateful-rollback protection = 14 tx -> 36 total) or `cbo.zero`
-/// (1 page walk × 5 tx + 8 × 8-byte zero writes = 13 tx -> 25 total).
-pub const RVA23_SCALAR_MAX_GUEST_TRANSACTIONS_PER_TURN: u64 = 36;
+/// walks × 5 tx = 10 tx + up to 4 snapshot reads + 4 writes + up to 3 rollback
+/// writes = 11 tx -> 33 total) or `cbo.zero` (1 page walk × 5 tx + 8 × 8-byte
+/// zero writes = 13 tx -> 25 total).
+pub const RVA23_SCALAR_MAX_GUEST_TRANSACTIONS_PER_TURN: u64 = 33;
 
 /// One guest Hart turn's conservative completion bound (dev-plan D7).
 ///

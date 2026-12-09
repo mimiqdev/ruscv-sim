@@ -3578,10 +3578,13 @@ impl RiscvCore {
 
                 // On non-native (TLM / custom) ports, a target inside the RAM
                 // window can still dynamically reject a later chunk. Snapshot
-                // original bytes and pre-probe write acceptance on chunks
-                // `1..chunk_count` before mutating chunk 0, and roll back any
-                // earlier writes if a stateful target still rejects a later
-                // real write.
+                // original bytes with pure reads (no speculative writes and no
+                // committed-write version advance) before mutating chunk 0,
+                // stage architectural `memory_journal` entries until every
+                // chunk succeeds, and roll back any committed earlier chunks on
+                // a late target rejection. If restoration itself fails, stop
+                // the simulator instead of exposing a partially mutated RAM
+                // state to a guest trap handler (ADR-0002 §5).
                 let mut orig = [[0u8; 8]; 8];
                 let tlm_multi_chunk = self.native_ram_tlb.is_none() && chunk_count > 1;
                 if tlm_multi_chunk {
@@ -3648,62 +3651,11 @@ impl RiscvCore {
                             }
                         }
                     }
-
-                    for idx in 1..chunk_count {
-                        let (chunk_va, issued, chunk_w, _) = chunks[idx];
-                        let wbytes = chunk_w.bytes();
-                        let probe_req = match PhysicalRequest::data_write(
-                            issued,
-                            chunk_w,
-                            &orig[idx][..wbytes],
-                        ) {
-                            Ok(req) => req,
-                            Err(err) => {
-                                return self.simulator_failure(
-                                    pc_before,
-                                    SimulatorFailureKind::Invariant,
-                                    format!("malformed misaligned store probe request: {err}"),
-                                );
-                            }
-                        };
-                        match port.access(probe_req) {
-                            Ok(resp) if resp.is_write_acknowledgement() => {}
-                            Ok(_) => {
-                                return self.simulator_failure(
-                                    pc_before,
-                                    SimulatorFailureKind::HostBackend,
-                                    "misaligned store probe returned non-acknowledgement response",
-                                );
-                            }
-                            Err(PhysicalAccessError::TargetRejected(_)) => {
-                                return self.enter_trap(
-                                    Trap::Exception(access_fault),
-                                    pc_before,
-                                    chunk_va,
-                                    Some(instruction),
-                                );
-                            }
-                            Err(PhysicalAccessError::BackendFailure(failure)) => {
-                                return self.simulator_failure(
-                                    pc_before,
-                                    SimulatorFailureKind::HostBackend,
-                                    failure.context,
-                                );
-                            }
-                            Err(PhysicalAccessError::Protocol(err)) => {
-                                return self.simulator_failure(
-                                    pc_before,
-                                    SimulatorFailureKind::HostBackend,
-                                    err.to_string(),
-                                );
-                            }
-                            Err(PhysicalAccessError::UnknownCompletion(unknown)) => {
-                                return self
-                                    .unresolved_physical_failure(pc_before, unknown.context);
-                            }
-                        }
-                    }
                 }
+
+                const NO_EFFECT: Option<MemoryEffect> = None;
+                let mut staged_effects = [NO_EFFECT; 8];
+                let observe_journal = self.memory_journal.is_some();
 
                 for idx in 0..chunk_count {
                     let (chunk_va, issued, chunk_w, bpos) = chunks[idx];
@@ -3722,10 +3674,10 @@ impl RiscvCore {
                     match port.access(request) {
                         Ok(resp) if resp.is_write_acknowledgement() => {
                             writes_issued += 1;
-                            if let Some(journal) = &self.memory_journal {
+                            if observe_journal {
                                 let mut wbuf = [0u8; 8];
                                 wbuf[..wbytes].copy_from_slice(slice);
-                                journal.borrow_mut().push(MemoryEffect {
+                                staged_effects[idx] = Some(MemoryEffect {
                                     guest_address: chunk_va,
                                     issued_address: Some(issued),
                                     width: chunk_w,
@@ -3748,15 +3700,41 @@ impl RiscvCore {
                                 for prev in (0..idx).rev() {
                                     let (_, prev_issued, prev_w, _) = chunks[prev];
                                     let prev_bytes = prev_w.bytes();
-                                    let Ok(rb_req) = PhysicalRequest::data_write(
+                                    let rb_req = match PhysicalRequest::data_write(
                                         prev_issued,
                                         prev_w,
                                         &orig[prev][..prev_bytes],
-                                    ) else {
-                                        continue;
+                                    ) {
+                                        Ok(req) => req,
+                                        Err(err) => {
+                                            return self.simulator_failure(
+                                                pc_before,
+                                                SimulatorFailureKind::Invariant,
+                                                format!(
+                                                    "malformed misaligned store rollback request: {err}"
+                                                ),
+                                            );
+                                        }
                                     };
                                     match port.access(rb_req) {
                                         Ok(resp) if resp.is_write_acknowledgement() => {}
+                                        Ok(_) => {
+                                            return self.simulator_failure(
+                                                pc_before,
+                                                SimulatorFailureKind::HostBackend,
+                                                "misaligned store rollback returned non-acknowledgement response",
+                                            );
+                                        }
+                                        Err(PhysicalAccessError::TargetRejected(rejected)) => {
+                                            return self.simulator_failure(
+                                                pc_before,
+                                                SimulatorFailureKind::HostBackend,
+                                                format!(
+                                                    "misaligned store rollback rejected by target at {prev_issued:#018x}: {}",
+                                                    rejected.context
+                                                ),
+                                            );
+                                        }
                                         Err(PhysicalAccessError::UnknownCompletion(unknown)) => {
                                             return self.unresolved_physical_failure(
                                                 pc_before,
@@ -3777,7 +3755,6 @@ impl RiscvCore {
                                                 err.to_string(),
                                             );
                                         }
-                                        _ => {}
                                     }
                                 }
                             }
@@ -3805,6 +3782,13 @@ impl RiscvCore {
                         Err(PhysicalAccessError::UnknownCompletion(unknown)) => {
                             return self.unresolved_physical_failure(pc_before, unknown.context);
                         }
+                    }
+                }
+
+                if let Some(journal) = &self.memory_journal {
+                    let mut entries = journal.borrow_mut();
+                    for effect in staged_effects.into_iter().take(chunk_count).flatten() {
+                        entries.push(effect);
                     }
                 }
             } else {
