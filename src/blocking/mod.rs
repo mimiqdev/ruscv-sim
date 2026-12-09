@@ -375,10 +375,11 @@ pub const MAX_GUEST_TRANSACTIONS_PER_TURN: u64 = 18;
 /// `IsaProfile::Rva23Scalar` (ADR-0004 2026-12-09 amendment).
 ///
 /// Straddling instruction fetch (up to 2 parcels × 6 tx = 12 tx) plus either
-/// a 4 KiB page-straddling misaligned scalar load/store (up to 2 page walks ×
-/// 5 tx + 8 byte sub-transactions = 18 tx -> 30 total) or `cbo.zero` (1 page
-/// walk × 5 tx + 8 × 8-byte zero writes = 13 tx -> 25 total).
-pub const RVA23_SCALAR_MAX_GUEST_TRANSACTIONS_PER_TURN: u64 = 30;
+/// a 4 KiB page-straddling misaligned scalar store on TLM (up to 2 Sv39 page
+/// walks × 5 tx = 10 tx + up to 4 naturally aligned chunks pre-validated and
+/// written with stateful-rollback protection = 14 tx -> 36 total) or `cbo.zero`
+/// (1 page walk × 5 tx + 8 × 8-byte zero writes = 13 tx -> 25 total).
+pub const RVA23_SCALAR_MAX_GUEST_TRANSACTIONS_PER_TURN: u64 = 36;
 
 /// One guest Hart turn's conservative completion bound (dev-plan D7).
 ///

@@ -619,6 +619,7 @@ impl Installed {
         // The Machine owns the ISA profile and passes it to the Hart at
         // construction (contract D3, ADR-0003 2026-11-03).
         core.set_isa_profile(config.isa);
+        core.set_ram_window(image.base_addr(), platform.ram_size());
         if config.platform == PlatformKind::Native {
             core.set_physical_storage_alignment(image.base_addr(), platform.ram_size());
         }

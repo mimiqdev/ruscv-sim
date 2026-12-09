@@ -458,6 +458,9 @@ pub struct RiscvCore {
     /// the legacy typed-memory rejection.  This is set by the native facade;
     /// generic raw targets remain free to accept unaligned physical spans.
     physical_storage_alignment: Option<(u64, usize)>,
+    /// Declared guest-physical RAM window `(ram_base, ram_size)` for both
+    /// Native and Flat platforms, used by `Zicbo*` and `Zicclsm` pre-checks.
+    ram_window: Option<(u64, usize)>,
     /// A completion whose effect cannot be established is terminal for this
     /// Hart until the host explicitly resolves/reconstructs the physical
     /// domain.  Keeping the fact here prevents an accidental retry.
@@ -1044,6 +1047,7 @@ impl RiscvCore {
             instruction_access: None,
             data_access: None,
             physical_storage_alignment: None,
+            ram_window: None,
             unresolved_physical_access: None,
             observation_demand: false,
             memory_journal: None,
@@ -1183,6 +1187,13 @@ impl RiscvCore {
     /// backend contract, which remains free to accept unaligned transfers.
     pub fn set_physical_storage_alignment(&mut self, storage_base: u64, storage_size: usize) {
         self.physical_storage_alignment = Some((storage_base, storage_size));
+    }
+
+    /// Records the platform's complete guest-physical RAM window `(ram_base, ram_size)`
+    /// for both Native and Flat platforms so `Zicbo*` and `Zicclsm` validate the full
+    /// span before issuing any physical write.
+    pub fn set_ram_window(&mut self, ram_base: u64, ram_size: usize) {
+        self.ram_window = Some((ram_base, ram_size));
     }
 
     /// Returns the unresolved physical completion, if this Hart is terminal.
@@ -2948,10 +2959,7 @@ impl RiscvCore {
             crate::decode::FpFormat::Double if self.isa.has_d() => {}
             _ => return false,
         }
-        if fp.op.requires_rva23_scalar() && !self.isa.has_rva23_scalar() {
-            return false;
-        }
-        true
+        !fp.op.requires_rva23_scalar() || self.isa.has_rva23_scalar()
     }
 
     /// Reset core. Clears the `haltreq` latch.
@@ -3060,17 +3068,14 @@ impl RiscvCore {
         }
     }
 
-    /// Selects the largest naturally aligned physical transaction width
-    /// satisfying both raw issued-address alignment and storage-offset alignment.
-    fn largest_aligned_width(&self, paddr: u64, issued: u64, rem: usize) -> PhysicalWidth {
-        let storage_addr = self
-            .physical_storage_alignment
-            .map_or(issued, |(ram_base, _)| paddr.wrapping_sub(ram_base));
-        if rem >= 8 && issued.is_multiple_of(8) && storage_addr.is_multiple_of(8) {
+    /// Selects the largest naturally aligned physical bus transaction width
+    /// for `issued` with `rem` bytes remaining.
+    fn largest_aligned_width(issued: u64, rem: usize) -> PhysicalWidth {
+        if rem >= 8 && issued.is_multiple_of(8) {
             PhysicalWidth::Doubleword
-        } else if rem >= 4 && issued.is_multiple_of(4) && storage_addr.is_multiple_of(4) {
+        } else if rem >= 4 && issued.is_multiple_of(4) {
             PhysicalWidth::Word
-        } else if rem >= 2 && issued.is_multiple_of(2) && storage_addr.is_multiple_of(2) {
+        } else if rem >= 2 && issued.is_multiple_of(2) {
             PhysicalWidth::Halfword
         } else {
             PhysicalWidth::Byte
@@ -3086,7 +3091,6 @@ impl RiscvCore {
         instruction: u32,
         instruction_length: u8,
     ) -> StepOutcome {
-        use crate::csr::CboInvalMode;
         use crate::isa::rva23::{decode_cbo, CboOp};
 
         let Some(cbo_op) = decode_cbo(decoded.raw) else {
@@ -3098,6 +3102,11 @@ impl RiscvCore {
             );
         };
 
+        // Per ratified RISC-V CMO 1.0 §2.5.1:
+        // - `cbo.zero` (`Zicboz`) requires write permission and sets PTE A & D.
+        // - `cbo.clean`, `cbo.flush`, and `cbo.inval` (`Zicbom`, regardless of
+        //   CBIE = 0b01 vs 0b11) require read OR write permission, never require
+        //   write permission, and leave PTE D unchanged.
         let require_write = match cbo_op {
             CboOp::Zero => {
                 if !self.state.csr.cbo_zero_allowed() {
@@ -3121,8 +3130,8 @@ impl RiscvCore {
                 }
                 false
             }
-            CboOp::Inval => match self.state.csr.cbo_inval_mode() {
-                None => {
+            CboOp::Inval => {
+                if self.state.csr.cbo_inval_mode().is_none() {
                     return self.enter_trap(
                         Trap::Exception(ExceptionCause::IllegalInstruction),
                         pc_before,
@@ -3130,9 +3139,8 @@ impl RiscvCore {
                         Some(instruction),
                     );
                 }
-                Some(CboInvalMode::Flush) => false,
-                Some(CboInvalMode::Inval) => true,
-            },
+                false
+            }
         };
 
         let rs1 = decoded.rs1.unwrap_or(0) as usize;
@@ -3149,10 +3157,12 @@ impl RiscvCore {
             Err(outcome) => return outcome,
         };
 
-        // On platforms with a declared RAM window (all Native/TLM platforms),
-        // cache-block operations target regular RAM only; MMIO and unmapped
-        // addresses raise Store/AMO access fault with `tval = rs1`.
-        if let Some((ram_base, ram_size)) = self.physical_storage_alignment {
+        // On platforms with a declared RAM window (both Native/TLM and Flat
+        // platforms), cache-block operations target regular RAM only; MMIO and
+        // unmapped/partial-block addresses raise Store/AMO access fault with
+        // `tval = rs1`.
+        let ram_window = self.ram_window.or(self.physical_storage_alignment);
+        if let Some((ram_base, ram_size)) = ram_window {
             if !crate::memory::contains_range(ram_base, ram_size, block_pa, 64) {
                 return self.enter_trap(
                     Trap::Exception(ExceptionCause::StoreAccessFault),
@@ -3177,9 +3187,11 @@ impl RiscvCore {
                         );
                     }
                 };
+                // ADR-0002 / ADR-0004: `cbo.zero` ALWAYS issues exactly eight
+                // 8-byte zero writes across the 64-byte aligned block,
+                // independent of `ram_base` storage offset alignment.
                 let zeros = [0u8; 8];
-                let mut off = 0usize;
-                while off < 64 {
+                for off in (0..64usize).step_by(8) {
                     let cur_pa = block_pa.wrapping_add(off as u64);
                     let Some(issued) = cur_pa.checked_sub(self.base_addr) else {
                         return self.enter_trap(
@@ -3189,10 +3201,11 @@ impl RiscvCore {
                             Some(instruction),
                         );
                     };
-                    let width = self.largest_aligned_width(cur_pa, issued, 64 - off);
-                    let wbytes = width.bytes();
-                    let request = match PhysicalRequest::data_write(issued, width, &zeros[..wbytes])
-                    {
+                    let request = match PhysicalRequest::data_write(
+                        issued,
+                        PhysicalWidth::Doubleword,
+                        &zeros,
+                    ) {
                         Ok(req) => req,
                         Err(err) => {
                             return self.simulator_failure(
@@ -3209,7 +3222,7 @@ impl RiscvCore {
                                 journal.borrow_mut().push(MemoryEffect {
                                     guest_address: block_va.wrapping_add(off as u64),
                                     issued_address: Some(issued),
-                                    width,
+                                    width: PhysicalWidth::Doubleword,
                                     read: None,
                                     write: Some([0u8; 8]),
                                     atomic: None,
@@ -3250,7 +3263,6 @@ impl RiscvCore {
                             return self.unresolved_physical_failure(pc_before, unknown.context);
                         }
                     }
-                    off += wbytes;
                 }
             } else {
                 let data_mem = self.data_mem.clone();
@@ -3305,17 +3317,10 @@ impl RiscvCore {
                 writes_issued,
             );
             self.invalidate_fast_cache();
-        } else if self.physical_storage_alignment.is_none() {
-            // Flat/custom-port addressability check for cbo.clean/flush/inval.
+        } else if ram_window.is_none() {
+            // Custom-port addressability check for cbo.clean/flush/inval when
+            // no RAM window was declared: probe both block endpoints (0 and 63).
             if let Some(access) = self.data_access.clone() {
-                let Some(issued) = block_pa.checked_sub(self.base_addr) else {
-                    return self.enter_trap(
-                        Trap::Exception(ExceptionCause::StoreAccessFault),
-                        pc_before,
-                        va,
-                        Some(instruction),
-                    );
-                };
                 let mut port = match access.lock() {
                     Ok(port) => port,
                     Err(_) => {
@@ -3326,42 +3331,53 @@ impl RiscvCore {
                         );
                     }
                 };
-                let request = match PhysicalRequest::data_read(issued, PhysicalWidth::Byte) {
-                    Ok(req) => req,
-                    Err(err) => {
-                        return self.simulator_failure(
-                            pc_before,
-                            SimulatorFailureKind::Invariant,
-                            format!("malformed cbo probe request: {err}"),
-                        );
-                    }
-                };
-                match port.access(request) {
-                    Ok(_) => {}
-                    Err(PhysicalAccessError::TargetRejected(_)) => {
+                for probe_off in [0u64, 63u64] {
+                    let Some(issued) = block_pa.wrapping_add(probe_off).checked_sub(self.base_addr)
+                    else {
                         return self.enter_trap(
                             Trap::Exception(ExceptionCause::StoreAccessFault),
                             pc_before,
                             va,
                             Some(instruction),
                         );
-                    }
-                    Err(PhysicalAccessError::BackendFailure(failure)) => {
-                        return self.simulator_failure(
-                            pc_before,
-                            SimulatorFailureKind::HostBackend,
-                            failure.context,
-                        );
-                    }
-                    Err(PhysicalAccessError::Protocol(err)) => {
-                        return self.simulator_failure(
-                            pc_before,
-                            SimulatorFailureKind::HostBackend,
-                            err.to_string(),
-                        );
-                    }
-                    Err(PhysicalAccessError::UnknownCompletion(unknown)) => {
-                        return self.unresolved_physical_failure(pc_before, unknown.context);
+                    };
+                    let request = match PhysicalRequest::data_read(issued, PhysicalWidth::Byte) {
+                        Ok(req) => req,
+                        Err(err) => {
+                            return self.simulator_failure(
+                                pc_before,
+                                SimulatorFailureKind::Invariant,
+                                format!("malformed cbo probe request: {err}"),
+                            );
+                        }
+                    };
+                    match port.access(request) {
+                        Ok(_) => {}
+                        Err(PhysicalAccessError::TargetRejected(_)) => {
+                            return self.enter_trap(
+                                Trap::Exception(ExceptionCause::StoreAccessFault),
+                                pc_before,
+                                va,
+                                Some(instruction),
+                            );
+                        }
+                        Err(PhysicalAccessError::BackendFailure(failure)) => {
+                            return self.simulator_failure(
+                                pc_before,
+                                SimulatorFailureKind::HostBackend,
+                                failure.context,
+                            );
+                        }
+                        Err(PhysicalAccessError::Protocol(err)) => {
+                            return self.simulator_failure(
+                                pc_before,
+                                SimulatorFailureKind::HostBackend,
+                                err.to_string(),
+                            );
+                        }
+                        Err(PhysicalAccessError::UnknownCompletion(unknown)) => {
+                            return self.unresolved_physical_failure(pc_before, unknown.context);
+                        }
                     }
                 }
             }
@@ -3402,8 +3418,10 @@ impl RiscvCore {
     /// Executes one `Zicclsm` misaligned scalar integer or FP load/store.
     ///
     /// Translates all spanned 4 KiB pages and validates RAM-window membership
-    /// before issuing any write so second-page faults and MMIO targets leave
-    /// zero partial architectural or memory side effects.
+    /// (plus TLM target write-acceptance on multi-chunk stores) before
+    /// committing any new byte so faulting stores leave zero partial
+    /// architectural or memory side effects and report the exact faulting VA
+    /// in `mtval`/`stval`.
     #[allow(clippy::too_many_arguments)]
     fn execute_misaligned_scalar(
         &mut self,
@@ -3444,24 +3462,45 @@ impl RiscvCore {
             None
         };
 
-        // Pre-check regular RAM membership for all spanned bytes before any
-        // physical write: MMIO misaligned accesses and unmapped tails trap
-        // cleanly with zero partial writes.
-        if let Some((ram_base, ram_size)) = self.physical_storage_alignment {
+        // Pre-check regular RAM membership for all spanned bytes across BOTH
+        // Native/TLM and Flat platforms before any physical write: MMIO
+        // misaligned accesses and out-of-range tails trap cleanly with zero
+        // partial writes and the exact first out-of-range VA in `mtval`.
+        if let Some((ram_base, ram_size)) = self.ram_window.or(self.physical_storage_alignment) {
             if !crate::memory::contains_range(ram_base, ram_size, pa0, first_len) {
+                let bad_off = (0..first_len)
+                    .find(|&o| {
+                        !crate::memory::contains_range(
+                            ram_base,
+                            ram_size,
+                            pa0.wrapping_add(o as u64),
+                            1,
+                        )
+                    })
+                    .unwrap_or(0);
                 return self.enter_trap(
                     Trap::Exception(access_fault),
                     pc_before,
-                    va,
+                    va.wrapping_add(bad_off as u64),
                     Some(instruction),
                 );
             }
             if let Some(pa1) = pa1 {
                 if !crate::memory::contains_range(ram_base, ram_size, pa1, second_len) {
+                    let bad_off = (0..second_len)
+                        .find(|&o| {
+                            !crate::memory::contains_range(
+                                ram_base,
+                                ram_size,
+                                pa1.wrapping_add(o as u64),
+                                1,
+                            )
+                        })
+                        .unwrap_or(0);
                     return self.enter_trap(
                         Trap::Exception(access_fault),
                         pc_before,
-                        va1,
+                        va1.wrapping_add(bad_off as u64),
                         Some(instruction),
                     );
                 }
@@ -3499,6 +3538,33 @@ impl RiscvCore {
             let mut writes_issued: u64 = 0;
 
             if let Some(access) = self.data_access.clone() {
+                // Plan naturally aligned bus chunks (at most 4 for width <= 8).
+                let mut chunks: [(u64, u64, PhysicalWidth, usize); 8] =
+                    [(0, 0, PhysicalWidth::Byte, 0); 8];
+                let mut chunk_count = 0usize;
+                let mut buf_pos = 0usize;
+                for &(span_va, span_pa, span_len) in &spans {
+                    let mut off = 0usize;
+                    while off < span_len {
+                        let chunk_va = span_va.wrapping_add(off as u64);
+                        let cur_pa = span_pa.wrapping_add(off as u64);
+                        let Some(issued) = cur_pa.checked_sub(self.base_addr) else {
+                            return self.enter_trap(
+                                Trap::Exception(access_fault),
+                                pc_before,
+                                chunk_va,
+                                Some(instruction),
+                            );
+                        };
+                        let chunk_w = Self::largest_aligned_width(issued, span_len - off);
+                        let wbytes = chunk_w.bytes();
+                        chunks[chunk_count] = (chunk_va, issued, chunk_w, buf_pos);
+                        chunk_count += 1;
+                        off += wbytes;
+                        buf_pos += wbytes;
+                    }
+                }
+
                 let mut port = match access.lock() {
                     Ok(port) => port,
                     Err(_) => {
@@ -3509,61 +3575,56 @@ impl RiscvCore {
                         );
                     }
                 };
-                let mut buf_pos = 0usize;
-                for &(span_va, span_pa, span_len) in &spans {
-                    let mut off = 0usize;
-                    while off < span_len {
-                        let cur_pa = span_pa.wrapping_add(off as u64);
-                        let Some(issued) = cur_pa.checked_sub(self.base_addr) else {
-                            return self.enter_trap(
-                                Trap::Exception(access_fault),
-                                pc_before,
-                                span_va,
-                                Some(instruction),
-                            );
-                        };
-                        let chunk_w = self.largest_aligned_width(cur_pa, issued, span_len - off);
+
+                // On non-native (TLM / custom) ports, a target inside the RAM
+                // window can still dynamically reject a later chunk. Snapshot
+                // original bytes and pre-probe write acceptance on chunks
+                // `1..chunk_count` before mutating chunk 0, and roll back any
+                // earlier writes if a stateful target still rejects a later
+                // real write.
+                let mut orig = [[0u8; 8]; 8];
+                let tlm_multi_chunk = self.native_ram_tlb.is_none() && chunk_count > 1;
+                if tlm_multi_chunk {
+                    for (idx, &(chunk_va, issued, chunk_w, _)) in
+                        chunks[..chunk_count].iter().enumerate()
+                    {
                         let wbytes = chunk_w.bytes();
-                        let slice = &buf[buf_pos..buf_pos + wbytes];
-                        let request = match PhysicalRequest::data_write(issued, chunk_w, slice) {
+                        let read_req = match PhysicalRequest::data_read(issued, chunk_w) {
                             Ok(req) => req,
                             Err(err) => {
                                 return self.simulator_failure(
                                     pc_before,
                                     SimulatorFailureKind::Invariant,
-                                    format!("malformed misaligned store request: {err}"),
+                                    format!("malformed misaligned store snapshot request: {err}"),
                                 );
                             }
                         };
-                        match port.access(request) {
-                            Ok(resp) if resp.is_write_acknowledgement() => {
-                                writes_issued += 1;
-                                if let Some(journal) = &self.memory_journal {
-                                    let mut wbuf = [0u8; 8];
-                                    wbuf[..wbytes].copy_from_slice(slice);
-                                    journal.borrow_mut().push(MemoryEffect {
-                                        guest_address: span_va.wrapping_add(off as u64),
-                                        issued_address: Some(issued),
-                                        width: chunk_w,
-                                        read: None,
-                                        write: Some(wbuf),
-                                        atomic: None,
-                                        implicit: false,
-                                    });
+                        match port.access(read_req) {
+                            Ok(resp) => {
+                                let Some(bytes) = resp.read_bytes() else {
+                                    return self.simulator_failure(
+                                        pc_before,
+                                        SimulatorFailureKind::HostBackend,
+                                        "misaligned store snapshot returned no read completion",
+                                    );
+                                };
+                                if bytes.len() != wbytes {
+                                    return self.simulator_failure(
+                                        pc_before,
+                                        SimulatorFailureKind::HostBackend,
+                                        format!(
+                                            "misaligned store snapshot returned {} bytes, expected {wbytes}",
+                                            bytes.len()
+                                        ),
+                                    );
                                 }
-                            }
-                            Ok(_) => {
-                                return self.simulator_failure(
-                                    pc_before,
-                                    SimulatorFailureKind::HostBackend,
-                                    "misaligned store returned non-acknowledgement response",
-                                );
+                                orig[idx][..wbytes].copy_from_slice(bytes);
                             }
                             Err(PhysicalAccessError::TargetRejected(_)) => {
                                 return self.enter_trap(
                                     Trap::Exception(access_fault),
                                     pc_before,
-                                    span_va,
+                                    chunk_va,
                                     Some(instruction),
                                 );
                             }
@@ -3586,8 +3647,164 @@ impl RiscvCore {
                                     .unresolved_physical_failure(pc_before, unknown.context);
                             }
                         }
-                        off += wbytes;
-                        buf_pos += wbytes;
+                    }
+
+                    for idx in 1..chunk_count {
+                        let (chunk_va, issued, chunk_w, _) = chunks[idx];
+                        let wbytes = chunk_w.bytes();
+                        let probe_req = match PhysicalRequest::data_write(
+                            issued,
+                            chunk_w,
+                            &orig[idx][..wbytes],
+                        ) {
+                            Ok(req) => req,
+                            Err(err) => {
+                                return self.simulator_failure(
+                                    pc_before,
+                                    SimulatorFailureKind::Invariant,
+                                    format!("malformed misaligned store probe request: {err}"),
+                                );
+                            }
+                        };
+                        match port.access(probe_req) {
+                            Ok(resp) if resp.is_write_acknowledgement() => {}
+                            Ok(_) => {
+                                return self.simulator_failure(
+                                    pc_before,
+                                    SimulatorFailureKind::HostBackend,
+                                    "misaligned store probe returned non-acknowledgement response",
+                                );
+                            }
+                            Err(PhysicalAccessError::TargetRejected(_)) => {
+                                return self.enter_trap(
+                                    Trap::Exception(access_fault),
+                                    pc_before,
+                                    chunk_va,
+                                    Some(instruction),
+                                );
+                            }
+                            Err(PhysicalAccessError::BackendFailure(failure)) => {
+                                return self.simulator_failure(
+                                    pc_before,
+                                    SimulatorFailureKind::HostBackend,
+                                    failure.context,
+                                );
+                            }
+                            Err(PhysicalAccessError::Protocol(err)) => {
+                                return self.simulator_failure(
+                                    pc_before,
+                                    SimulatorFailureKind::HostBackend,
+                                    err.to_string(),
+                                );
+                            }
+                            Err(PhysicalAccessError::UnknownCompletion(unknown)) => {
+                                return self
+                                    .unresolved_physical_failure(pc_before, unknown.context);
+                            }
+                        }
+                    }
+                }
+
+                for idx in 0..chunk_count {
+                    let (chunk_va, issued, chunk_w, bpos) = chunks[idx];
+                    let wbytes = chunk_w.bytes();
+                    let slice = &buf[bpos..bpos + wbytes];
+                    let request = match PhysicalRequest::data_write(issued, chunk_w, slice) {
+                        Ok(req) => req,
+                        Err(err) => {
+                            return self.simulator_failure(
+                                pc_before,
+                                SimulatorFailureKind::Invariant,
+                                format!("malformed misaligned store request: {err}"),
+                            );
+                        }
+                    };
+                    match port.access(request) {
+                        Ok(resp) if resp.is_write_acknowledgement() => {
+                            writes_issued += 1;
+                            if let Some(journal) = &self.memory_journal {
+                                let mut wbuf = [0u8; 8];
+                                wbuf[..wbytes].copy_from_slice(slice);
+                                journal.borrow_mut().push(MemoryEffect {
+                                    guest_address: chunk_va,
+                                    issued_address: Some(issued),
+                                    width: chunk_w,
+                                    read: None,
+                                    write: Some(wbuf),
+                                    atomic: None,
+                                    implicit: false,
+                                });
+                            }
+                        }
+                        Ok(_) => {
+                            return self.simulator_failure(
+                                pc_before,
+                                SimulatorFailureKind::HostBackend,
+                                "misaligned store returned non-acknowledgement response",
+                            );
+                        }
+                        Err(PhysicalAccessError::TargetRejected(_)) => {
+                            if tlm_multi_chunk {
+                                for prev in (0..idx).rev() {
+                                    let (_, prev_issued, prev_w, _) = chunks[prev];
+                                    let prev_bytes = prev_w.bytes();
+                                    let Ok(rb_req) = PhysicalRequest::data_write(
+                                        prev_issued,
+                                        prev_w,
+                                        &orig[prev][..prev_bytes],
+                                    ) else {
+                                        continue;
+                                    };
+                                    match port.access(rb_req) {
+                                        Ok(resp) if resp.is_write_acknowledgement() => {}
+                                        Err(PhysicalAccessError::UnknownCompletion(unknown)) => {
+                                            return self.unresolved_physical_failure(
+                                                pc_before,
+                                                unknown.context,
+                                            );
+                                        }
+                                        Err(PhysicalAccessError::BackendFailure(failure)) => {
+                                            return self.simulator_failure(
+                                                pc_before,
+                                                SimulatorFailureKind::HostBackend,
+                                                failure.context,
+                                            );
+                                        }
+                                        Err(PhysicalAccessError::Protocol(err)) => {
+                                            return self.simulator_failure(
+                                                pc_before,
+                                                SimulatorFailureKind::HostBackend,
+                                                err.to_string(),
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            return self.enter_trap(
+                                Trap::Exception(access_fault),
+                                pc_before,
+                                chunk_va,
+                                Some(instruction),
+                            );
+                        }
+                        Err(PhysicalAccessError::BackendFailure(failure)) => {
+                            return self.simulator_failure(
+                                pc_before,
+                                SimulatorFailureKind::HostBackend,
+                                failure.context,
+                            );
+                        }
+                        Err(PhysicalAccessError::Protocol(err)) => {
+                            return self.simulator_failure(
+                                pc_before,
+                                SimulatorFailureKind::HostBackend,
+                                err.to_string(),
+                            );
+                        }
+                        Err(PhysicalAccessError::UnknownCompletion(unknown)) => {
+                            return self.unresolved_physical_failure(pc_before, unknown.context);
+                        }
                     }
                 }
             } else {
@@ -3605,13 +3822,14 @@ impl RiscvCore {
                 let mut buf_pos = 0usize;
                 for &(span_va, span_pa, span_len) in &spans {
                     for off in 0..span_len {
+                        let chunk_va = span_va.wrapping_add(off as u64);
                         let cur_pa = span_pa.wrapping_add(off as u64);
                         let Some(issued) = cur_pa.checked_sub(self.base_addr) else {
                             drop(mem);
                             return self.enter_trap(
                                 Trap::Exception(access_fault),
                                 pc_before,
-                                span_va,
+                                chunk_va,
                                 Some(instruction),
                             );
                         };
@@ -3630,7 +3848,7 @@ impl RiscvCore {
                                 _ => self.enter_trap(
                                     Trap::Exception(access_fault),
                                     pc_before,
-                                    span_va,
+                                    chunk_va,
                                     Some(instruction),
                                 ),
                             };
@@ -3695,16 +3913,17 @@ impl RiscvCore {
             for &(span_va, span_pa, span_len) in &spans {
                 let mut off = 0usize;
                 while off < span_len {
+                    let chunk_va = span_va.wrapping_add(off as u64);
                     let cur_pa = span_pa.wrapping_add(off as u64);
                     let Some(issued) = cur_pa.checked_sub(self.base_addr) else {
                         return self.enter_trap(
                             Trap::Exception(access_fault),
                             pc_before,
-                            span_va,
+                            chunk_va,
                             Some(instruction),
                         );
                     };
-                    let chunk_w = self.largest_aligned_width(cur_pa, issued, span_len - off);
+                    let chunk_w = Self::largest_aligned_width(issued, span_len - off);
                     let wbytes = chunk_w.bytes();
                     let request = match PhysicalRequest::data_read(issued, chunk_w) {
                         Ok(req) => req,
@@ -3740,7 +3959,7 @@ impl RiscvCore {
                                 let mut rbuf = [0u8; 8];
                                 rbuf[..wbytes].copy_from_slice(bytes);
                                 journal.borrow_mut().push(MemoryEffect {
-                                    guest_address: span_va.wrapping_add(off as u64),
+                                    guest_address: chunk_va,
                                     issued_address: Some(issued),
                                     width: chunk_w,
                                     read: Some(rbuf),
@@ -3754,7 +3973,7 @@ impl RiscvCore {
                             return self.enter_trap(
                                 Trap::Exception(access_fault),
                                 pc_before,
-                                span_va,
+                                chunk_va,
                                 Some(instruction),
                             );
                         }
@@ -3795,13 +4014,14 @@ impl RiscvCore {
             let mut buf_pos = 0usize;
             for &(span_va, span_pa, span_len) in &spans {
                 for off in 0..span_len {
+                    let chunk_va = span_va.wrapping_add(off as u64);
                     let cur_pa = span_pa.wrapping_add(off as u64);
                     let Some(issued) = cur_pa.checked_sub(self.base_addr) else {
                         drop(mem);
                         return self.enter_trap(
                             Trap::Exception(access_fault),
                             pc_before,
-                            span_va,
+                            chunk_va,
                             Some(instruction),
                         );
                     };
@@ -3824,7 +4044,7 @@ impl RiscvCore {
                             return self.enter_trap(
                                 Trap::Exception(access_fault),
                                 pc_before,
-                                span_va,
+                                chunk_va,
                                 Some(instruction),
                             );
                         }

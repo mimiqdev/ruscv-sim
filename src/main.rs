@@ -72,6 +72,9 @@ struct Args {
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Run a RISC-V ELF program
+    #[command(
+        after_help = "Additional opt-in ISA profiles accepted by --isa: `rva23-scalar` (RVA23 non-vector scalar extensions)."
+    )]
     Run {
         /// Path to the ELF file to execute
         #[arg(value_name = "ELF_FILE")]
@@ -102,7 +105,7 @@ enum Commands {
         halted: bool,
 
         /// Machine ISA profile: `rv64imafdc` (default), `rv64ima`,
-        /// `rv64imac`, `rv64imafd` or `rva23-scalar`
+        /// `rv64imac` or `rv64imafd`
         #[arg(long, value_name = "PROFILE", default_value = "rv64imafdc")]
         isa: IsaProfileArg,
 

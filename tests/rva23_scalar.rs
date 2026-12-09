@@ -19,15 +19,20 @@ use common::public_elf::{self as elf, BASE};
 
 const TOHOST: u64 = BASE + 0xF000;
 use ruscv_sim::blocking::{
+    BlockingCommand, BlockingDebug, BlockingResponseStatus, BlockingTarget, BlockingTransaction,
     Femtoseconds, TickPeriod, Transport, TurnCompletionBound, ZeroDelayRam,
     MAX_GUEST_TRANSACTIONS_PER_TURN, RVA23_SCALAR_MAX_GUEST_TRANSACTIONS_PER_TURN,
 };
-use ruscv_sim::core::StepOutcome;
+use ruscv_sim::core::{CoreState, StepOutcome};
+use ruscv_sim::decode::InstructionDecoder;
 use ruscv_sim::elf::LoadImage;
+use ruscv_sim::execute::{ExecuteError, Executor};
 use ruscv_sim::machine::{IsaProfile, Machine, MachineConfig, PlatformKind};
+use ruscv_sim::memory::SimpleMemory;
 use ruscv_sim::{load_and_run_image_with_config_and_rx, SYSTEM_BUS_UART_BASE};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 const CSR_FFLAGS: u32 = 0x001;
 const CSR_FRM: u32 = 0x002;
@@ -1121,6 +1126,15 @@ fn rva23_zicbom_zicboz_zicbop_warl_privileges_sv39_and_coherence() {
     // Page 5 (0x8000_5000): R + A + V = 0x43 (NO W!)
     emit_li64(&mut sv, 3, (((BASE + 0x5000) >> 12) << 10) | 0x43);
     sv.push(sd(3, 2, 5 * 8));
+    // Page 6 (0x8000_6000): R + W + A + V = 0x47 (D = 0!)
+    emit_li64(&mut sv, 3, (((BASE + 0x6000) >> 12) << 10) | 0x47);
+    sv.push(sd(3, 2, 6 * 8));
+    // Page 7 (0x8000_7000): X + A + V = 0x49 (neither R nor W!)
+    emit_li64(&mut sv, 3, (((BASE + 0x7000) >> 12) << 10) | 0x49);
+    sv.push(sd(3, 2, 7 * 8));
+    // Page 14 (0x8000_E000): L0 page table (RWAD = 0xC7) so S-mode can inspect PTE D bit
+    emit_li64(&mut sv, 3, ((l0 >> 12) << 10) | 0xC7);
+    sv.push(sd(3, 2, 14 * 8));
     // Page 15 (0x8000_F000): TOHOST page (RWAD = 0xC7)
     emit_li64(&mut sv, 3, ((TOHOST >> 12) << 10) | 0xC7);
     sv.push(sd(3, 2, 15 * 8));
@@ -1177,11 +1191,30 @@ fn rva23_zicbom_zicboz_zicbop_warl_privileges_sv39_and_coherence() {
     emit_li64(&mut sv, 10, 0xF0);
     sv.push(0x0000_0073); // ecall
 
-    // (d) Now cbo.inval on R-only page 5 requires W -> traps StorePageFault (15) with stval == BASE + 0x5019!
+    // (d) Per ratified RISC-V CMO 1.0 §2.5.1, cbo.inval with CBIE=0b11 requires R or W
+    //     (NOT W-only!), so on readable RO page 5 it MUST succeed with zero traps!
     sv.push(cbo_inval(20));
-    emit_expect_eq(&mut sv, 21, 3, 26);
-    emit_expect_eq(&mut sv, 22, 15, 27);
-    emit_expect_eq(&mut sv, 23, BASE + 0x5019, 28);
+    emit_expect_eq(&mut sv, 21, 2, 26);
+
+    // (e) On writable page 6 with D=0 (0x47), cbo.clean / cbo.flush / cbo.inval (CBIE=0b11)
+    //     ALL succeed AND must leave PTE bit D (0x80) clear (0)!
+    emit_li64(&mut sv, 19, BASE + 0x6023);
+    sv.push(cbo_clean(19));
+    sv.push(cbo_flush(19));
+    sv.push(cbo_inval(19));
+    emit_expect_eq(&mut sv, 21, 2, 27);
+    emit_li64(&mut sv, 18, BASE + 0xE000 + 6 * 8); // VA of L0[6]
+    sv.push(ld(17, 18, 0));
+    sv.push(enc_i(0x80, 17, 7, 17, 0x13)); // andi x17, x17, 0x80 (PTE.D)
+    emit_expect_eq(&mut sv, 17, 0, 28); // PTE.D must remain 0!
+
+    // (f) On execute-only page 7 (neither R nor W, MXR=0), cbo.inval/clean/flush MUST trap
+    //     StorePageFault (15) with stval == original unaligned rs1!
+    emit_li64(&mut sv, 19, BASE + 0x702B);
+    sv.push(cbo_inval(19));
+    emit_expect_eq(&mut sv, 21, 3, 29);
+    emit_expect_eq(&mut sv, 22, 15, 30);
+    emit_expect_eq(&mut sv, 23, BASE + 0x702B, 31);
 
     emit_exit(&mut sv, 1);
 
@@ -1545,51 +1578,78 @@ fn rva23_turn_completion_bound_and_cli_smoke() {
         rva23.transactions(),
         RVA23_SCALAR_MAX_GUEST_TRANSACTIONS_PER_TURN
     );
-    assert_eq!(rva23.transactions(), 30);
-    assert_eq!(rva23.ticks(), 60);
+    assert_eq!(rva23.transactions(), 36);
+    assert_eq!(rva23.ticks(), 72);
 
-    // End-to-end CLI `--isa rva23-scalar --raw` test emitting 'R' on UART after exercising
-    // Zba (`sh1add`), Zbb (`rev8`), Zicclsm (misaligned `sd`/`ld`), and Zicboz (`cbo.zero`).
+    // End-to-end public ELF64 test (NO `--raw`!) exercising Zba (`sh1add`), Zbb (`rev8`),
+    // Zbs (`bseti`), Zicond (`czero.eqz`), Zfa (`fli.s`), Zfhmin (`fmv.h.x`/`fcvt.s.h`),
+    // Zicboz (`cbo.zero`), and Zicclsm (misaligned `sd`/`ld`) via both `LoadImage::from_bytes`
+    // and the real `ruscv-sim run <file.elf> --isa rva23-scalar` CLI.
     let mut code = Vec::new();
+    emit_li64(&mut code, 1, 0x2000); // mstatus.FS = Initial
+    code.push(csrrw(0, CSR_MSTATUS, 1));
     emit_li64(&mut code, 1, 0x20);
     emit_li64(&mut code, 2, 0x12);
     // sh1add x3, x1, x2 => 0x40 + 0x12 = 0x52 ('R')
     code.push(enc_r(0x10, 2, 1, 2, 3, 0x33));
+    // bseti x7, x0, 3 => 8; czero.eqz x3, x3, x7 => keeps 'R'
+    code.push(enc_i(0x280 | 3, 0, 1, 7, 0x13));
+    code.push(enc_r(0x07, 7, 3, 5, 3, 0x33));
+    // Zfa fli.s f1, 16 (1.0f) + Zfhmin fcvt.h.s f2, f1 -> 0x3C00 -> fcvt.s.h f3, f2 -> 0x3F80_0000
+    code.push(enc_r(0x78, 1, 16, 0, 1, 0x53));
+    code.push(enc_r(0x22, 0, 1, 0, 2, 0x53));
+    code.push(enc_r(0x20, 2, 2, 0, 3, 0x53));
+    code.push(enc_r(0x70, 0, 3, 0, 8, 0x53));
+    emit_expect_eq(&mut code, 8, 0x3F80_0000, 1);
+
     emit_li64(&mut code, 4, BASE + 0x2000);
     code.push(cbo_zero(4));
     code.push(sd(3, 4, 3)); // misaligned store
     code.push(ld(5, 4, 3)); // misaligned load -> 'R'
     emit_li64(&mut code, 6, SYSTEM_BUS_UART_BASE);
     code.push(sb(5, 6, 0)); // print 'R'
-    emit_exit(&mut code, 1);
+                            // Exit via standard ELF `.tohost` (`common::public_elf::TOHOST = BASE + 0x1000`)
+    emit_li64(&mut code, 31, elf::TOHOST);
+    emit_li64(&mut code, 30, 1);
+    code.push(sd(30, 31, 0));
+    code.push(jal(0, 0));
 
-    let bin = build_raw_words(&code);
+    let elf_bytes = elf::elf_with_placement(&code, 0, BASE, Some(elf::TOHOST), 0x10000);
+
+    // 1) Public library ELF loader (`LoadImage::parse`)
+    let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
+    let mut cfg = MachineConfig::new(PlatformKind::Native);
+    cfg.isa = IsaProfile::Rva23Scalar;
+    let res = load_and_run_image_with_config_and_rx(
+        image,
+        cfg,
+        Some(50_000),
+        None,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(res.exit_code, 0, "public ELF rva23-scalar failed: {res:?}");
+    assert!(!res.timed_out);
+    assert!(res.error.is_none());
+
+    // 2) Public CLI ELF execution (`ruscv-sim run <file.elf> --isa rva23-scalar`, NO `--raw`)
     let tmp_path =
-        std::env::temp_dir().join(format!("ruscv_rva23_cli_smoke_{}.bin", std::process::id()));
-    std::fs::write(&tmp_path, &bin).unwrap();
+        std::env::temp_dir().join(format!("ruscv_rva23_cli_smoke_{}.elf", std::process::id()));
+    std::fs::write(&tmp_path, &elf_bytes).unwrap();
 
     let exe = env!("CARGO_BIN_EXE_ruscv-sim");
     let out = Command::new(exe)
-        .args([
-            "run",
-            tmp_path.to_str().unwrap(),
-            "--raw",
-            "--load-addr",
-            "0x80000000",
-            "--ram-size",
-            "64K",
-            "--tohost",
-            &format!("{TOHOST:#x}"),
-            "--isa",
-            "rva23-scalar",
-        ])
+        .args(["run", tmp_path.to_str().unwrap(), "--isa", "rva23-scalar"])
         .output()
         .unwrap();
     let _ = std::fs::remove_file(&tmp_path);
 
     assert!(
         out.status.success(),
-        "CLI rva23-scalar failed: stdout={} stderr={}",
+        "CLI ELF rva23-scalar failed: stdout={} stderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -1711,4 +1771,332 @@ fn rva23_cbo_umode_senvcfg_and_fast_cache_invalidation() {
         0x10000,
     );
     assert_eq!(stop, 1);
+}
+
+/// Custom TLM target that forwards to `ZeroDelayRam` while selectively
+/// rejecting reads or writes at a single physical address and counting writes.
+struct SelectiveRejectRam {
+    inner: ZeroDelayRam,
+    reject_write_addr: Option<u64>,
+    reject_read_addr: Option<u64>,
+    observed_writes: Mutex<Vec<(u64, Vec<u8>)>>,
+    write_count_8b: AtomicUsize,
+    write_count_total: AtomicUsize,
+}
+
+impl SelectiveRejectRam {
+    fn new(reject_write_addr: Option<u64>, reject_read_addr: Option<u64>) -> Self {
+        Self {
+            inner: ZeroDelayRam::new(),
+            reject_write_addr,
+            reject_read_addr,
+            observed_writes: Mutex::new(Vec::new()),
+            write_count_8b: AtomicUsize::new(0),
+            write_count_total: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl BlockingTarget for SelectiveRejectRam {
+    fn b_transport(&self, tx: &mut BlockingTransaction<'_>) {
+        let addr = tx.address();
+        let len = tx.data_length() as u64;
+        if tx.command() == BlockingCommand::Write {
+            if let Some(bad) = self.reject_write_addr {
+                if addr <= bad && bad < addr + len {
+                    tx.set_status(BlockingResponseStatus::AddressError);
+                    return;
+                }
+            }
+            self.write_count_total.fetch_add(1, Ordering::Relaxed);
+            if len == 8 {
+                self.write_count_8b.fetch_add(1, Ordering::Relaxed);
+            }
+            self.observed_writes
+                .lock()
+                .unwrap()
+                .push((addr, tx.data().to_vec()));
+        } else if tx.command() == BlockingCommand::Read {
+            if let Some(bad) = self.reject_read_addr {
+                if addr <= bad && bad < addr + len {
+                    tx.set_status(BlockingResponseStatus::AddressError);
+                    return;
+                }
+            }
+        }
+        self.inner.b_transport(tx);
+    }
+
+    fn transport_dbg(&self, dbg: &mut BlockingDebug<'_>) -> usize {
+        self.inner.transport_dbg(dbg)
+    }
+
+    fn transport_reset(&self) -> bool {
+        self.inner.transport_reset()
+    }
+
+    fn declared_max_delay(&self) -> Femtoseconds {
+        self.inner.declared_max_delay()
+    }
+}
+
+#[test]
+fn rva23_misaligned_store_flat_and_tlm_precision_and_mtval() {
+    // 1) Flat 128-byte machine: `sh` at address 127 straddles [127, 129) past RAM end.
+    //    Must trap StoreAccessFault (7) with mtval == 128 and leave byte 127 == 0x00!
+    let mut flat_code = Vec::new();
+    // mtvec = 0x40 (trap handler inside 128B)
+    flat_code.push(addi(1, 0, 0x40));
+    flat_code.push(csrrw(0, CSR_MTVEC, 1));
+    flat_code.push(addi(2, 0, 127));
+    flat_code.push(addi(3, 0, 0x11)); // value 0x0011 -> low byte 0x11 at addr 127
+    flat_code.push(sh(3, 2, 0)); // MUST fault without writing byte 127!
+    flat_code.push(jal(0, 0));
+    while flat_code.len() * 4 < 0x40 {
+        flat_code.push(0x0000_0013);
+    }
+    // Handler at 0x40: capture mcause->x10, mtval->x11, read byte 127->x12, loop
+    flat_code.push(csrrs(10, CSR_MCAUSE, 0));
+    flat_code.push(csrrs(11, CSR_MTVAL, 0));
+    flat_code.push(enc_i(0, 2, 4, 12, 0x03)); // lbu x12, 0(x2) (addr 127)
+    flat_code.push(jal(0, 0));
+    let mut flat_bytes = build_raw_words(&flat_code);
+    flat_bytes.resize(128, 0);
+
+    let flat_img = Arc::new(LoadImage::from_raw_binary(0, 0, &flat_bytes).unwrap());
+    let mut flat_cfg = MachineConfig::new(PlatformKind::Flat);
+    flat_cfg.isa = IsaProfile::Rva23Scalar;
+    let flat_m = Machine::new(flat_cfg);
+    flat_m.install(flat_img).unwrap();
+    flat_m.resume().unwrap();
+    for _ in 0..20 {
+        let _ = flat_m.step(false).unwrap();
+    }
+    let snap = flat_m.inspect().unwrap();
+    assert_eq!(
+        snap.hart.regs[10], 7,
+        "Flat sh at 127 must trap StoreAccessFault"
+    );
+    assert_eq!(
+        snap.hart.regs[11], 128,
+        "mtval must identify the first out-of-range byte (128)"
+    );
+    assert_eq!(
+        snap.hart.regs[12], 0,
+        "byte 127 must remain untouched (zero partial write)"
+    );
+
+    // 2) TLM target accepting write at 0x8000_0081 and rejecting write at 0x8000_0082:
+    //    `sh` (0x3322) at 0x8000_0081 must trap StoreAccessFault (7) with mtval == 0x8000_0082,
+    //    leave [0x8000_0081, 0x8000_0082] == [0x00, 0x00], and never write 0x22 to 0x8000_0081!
+    let target = Arc::new(SelectiveRejectRam::new(Some(BASE + 0x82), None));
+    let mut tlm_code = Vec::new();
+    emit_li64(&mut tlm_code, 1, BASE + 0x100);
+    tlm_code.push(csrrw(0, CSR_MTVEC, 1));
+    emit_li64(&mut tlm_code, 2, BASE + 0x81);
+    emit_li64(&mut tlm_code, 3, 0x3322);
+    tlm_code.push(sh(3, 2, 0));
+    tlm_code.push(jal(0, 0));
+    assert!(tlm_code.len() * 4 <= 0x80);
+    while tlm_code.len() * 4 < 0x100 {
+        tlm_code.push(0x0000_0013);
+    }
+    tlm_code.push(csrrs(10, CSR_MCAUSE, 0));
+    tlm_code.push(csrrs(11, CSR_MTVAL, 0));
+    tlm_code.push(enc_i(0, 2, 4, 12, 0x03)); // lbu x12, 0(0x8000_0081)
+    tlm_code.push(enc_i(1, 2, 4, 13, 0x03)); // lbu x13, 1(0x8000_0082)
+    tlm_code.push(jal(0, 0));
+
+    let tlm_img =
+        Arc::new(LoadImage::from_raw_binary(BASE, BASE, &build_raw_words(&tlm_code)).unwrap());
+    let mut tlm_cfg = MachineConfig::new(PlatformKind::Native);
+    tlm_cfg.isa = IsaProfile::Rva23Scalar;
+    tlm_cfg.transport = Transport::Tlm(target.clone());
+    tlm_cfg.ram_size_override = Some(0x1000);
+    let tlm_m = Machine::new(tlm_cfg);
+    tlm_m.install(tlm_img).unwrap();
+    tlm_m.resume().unwrap();
+    for _ in 0..40 {
+        let _ = tlm_m.step(false).unwrap();
+    }
+    let snap = tlm_m.inspect().unwrap();
+    assert_eq!(snap.hart.regs[10], 7, "TLM sh must trap StoreAccessFault");
+    assert_eq!(
+        snap.hart.regs[11],
+        BASE + 0x82,
+        "TLM mtval must report the rejected second-byte address 0x8000_0082"
+    );
+    assert_eq!(snap.hart.regs[12], 0, "byte 0x8000_0081 must remain 0x00");
+    assert_eq!(snap.hart.regs[13], 0, "byte 0x8000_0082 must remain 0x00");
+    let saw_0x22 = target
+        .observed_writes
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(addr, bytes)| *addr == BASE + 0x81 && bytes.contains(&0x22));
+    assert!(
+        !saw_0x22,
+        "rejected misaligned TLM store must never commit 0x22 to 0x8000_0081"
+    );
+
+    // 3) TLM target rejecting read at 0x8000_0082: `lhu` at 0x8000_0081 must trap
+    //    LoadAccessFault (5) with mtval == 0x8000_0082!
+    let rtarget = Arc::new(SelectiveRejectRam::new(None, Some(BASE + 0x82)));
+    let mut rd_code = Vec::new();
+    emit_li64(&mut rd_code, 1, BASE + 0x100);
+    rd_code.push(csrrw(0, CSR_MTVEC, 1));
+    emit_li64(&mut rd_code, 2, BASE + 0x81);
+    rd_code.push(lhu(4, 2, 0));
+    rd_code.push(jal(0, 0));
+    assert!(rd_code.len() * 4 <= 0x80);
+    while rd_code.len() * 4 < 0x100 {
+        rd_code.push(0x0000_0013);
+    }
+    rd_code.push(csrrs(10, CSR_MCAUSE, 0));
+    rd_code.push(csrrs(11, CSR_MTVAL, 0));
+    rd_code.push(jal(0, 0));
+
+    let rd_img =
+        Arc::new(LoadImage::from_raw_binary(BASE, BASE, &build_raw_words(&rd_code)).unwrap());
+    let mut rd_cfg = MachineConfig::new(PlatformKind::Native);
+    rd_cfg.isa = IsaProfile::Rva23Scalar;
+    rd_cfg.transport = Transport::Tlm(rtarget);
+    rd_cfg.ram_size_override = Some(0x1000);
+    let rd_m = Machine::new(rd_cfg);
+    rd_m.install(rd_img).unwrap();
+    rd_m.resume().unwrap();
+    for _ in 0..40 {
+        let _ = rd_m.step(false).unwrap();
+    }
+    let snap = rd_m.inspect().unwrap();
+    assert_eq!(snap.hart.regs[10], 5, "TLM lhu must trap LoadAccessFault");
+    assert_eq!(
+        snap.hart.regs[11],
+        BASE + 0x82,
+        "TLM load mtval must report the rejected second-byte address 0x8000_0082"
+    );
+}
+
+#[test]
+fn rva23_cbo_zero_tlm_unaligned_ram_base_issues_exact_8_dwords() {
+    // Regression: with TLM RAM based at 0x8000_0002 (2-byte aligned, not 8-byte aligned),
+    // `cbo.zero` targeting 0x8000_0080 must issue EXACTLY 8 8-byte Doubleword writes
+    // (NOT 32 halfword writes that exceed the turn bound).
+    let unaligned_base = BASE + 2;
+    let target = Arc::new(SelectiveRejectRam::new(None, None));
+
+    let mut code = Vec::new();
+    emit_li64(&mut code, 2, BASE + 0x80);
+    code.push(cbo_zero(2));
+    code.push(jal(0, 0));
+
+    let img = Arc::new(
+        LoadImage::from_raw_binary(unaligned_base, unaligned_base, &build_raw_words(&code))
+            .unwrap(),
+    );
+    let mut cfg = MachineConfig::new(PlatformKind::Native);
+    cfg.isa = IsaProfile::Rva23Scalar;
+    cfg.transport = Transport::Tlm(target.clone());
+    cfg.ram_size_override = Some(0x1000);
+    let machine = Machine::new(cfg);
+    machine.install(img).unwrap();
+    machine.resume().unwrap();
+    // Seed non-zero bytes in [0x8000_0080..0x8000_00C0) via host view before stepping.
+    {
+        let mem = machine.memory().unwrap();
+        let mut guard = mem.lock().unwrap();
+        for off in 0x7Eu64..0xBEu64 {
+            guard.write_byte(off, 0xAA).unwrap();
+        }
+    }
+    for _ in 0..16 {
+        let _ = machine.step(false).unwrap();
+    }
+    assert_eq!(
+        target.write_count_total.load(Ordering::Relaxed),
+        8,
+        "cbo.zero must issue exactly 8 writes total"
+    );
+    assert_eq!(
+        target.write_count_8b.load(Ordering::Relaxed),
+        8,
+        "all 8 cbo.zero writes must be 8-byte Doublewords even at ram_base 0x8000_0002"
+    );
+    // Verify all 64 bytes in [0x8000_0080..0x8000_00C0) were zeroed.
+    let mem = machine.memory().unwrap();
+    let guard = mem.lock().unwrap();
+    for off in 0x7Eu64..0xBEu64 {
+        assert_eq!(
+            guard.read_byte(off).unwrap(),
+            0,
+            "offset {off:#x} not zeroed"
+        );
+    }
+}
+
+#[test]
+fn rva23_flat_cbo_management_validates_complete_64b_block() {
+    // Regression: on 129-byte Flat RAM ([0, 129)), `cbo.clean`, `cbo.flush`, and `cbo.inval`
+    // targeting address 143 (block [128, 192)) must ALL trap StoreAccessFault (7) with
+    // mtval == 143 because bytes [129, 192) lie outside RAM.
+    for (name, cbo_insn) in [
+        ("cbo.clean", cbo_clean(2)),
+        ("cbo.flush", cbo_flush(2)),
+        ("cbo.inval", cbo_inval(2)),
+    ] {
+        let mut code = Vec::new();
+        code.push(addi(1, 0, 0x40));
+        code.push(csrrw(0, CSR_MTVEC, 1));
+        code.push(addi(2, 0, 143));
+        code.push(cbo_insn);
+        code.push(jal(0, 0));
+        while code.len() * 4 < 0x40 {
+            code.push(0x0000_0013);
+        }
+        code.push(csrrs(10, CSR_MCAUSE, 0));
+        code.push(csrrs(11, CSR_MTVAL, 0));
+        code.push(jal(0, 0));
+        let mut bytes = build_raw_words(&code);
+        bytes.resize(129, 0);
+
+        let img = Arc::new(LoadImage::from_raw_binary(0, 0, &bytes).unwrap());
+        let mut cfg = MachineConfig::new(PlatformKind::Flat);
+        cfg.isa = IsaProfile::Rva23Scalar;
+        let machine = Machine::new(cfg);
+        machine.install(img).unwrap();
+        machine.resume().unwrap();
+        for _ in 0..20 {
+            let _ = machine.step(false).unwrap();
+        }
+        let snap = machine.inspect().unwrap();
+        assert_eq!(
+            snap.hart.regs[10], 7,
+            "{name} at 143 on 129B flat RAM must trap StoreAccessFault"
+        );
+        assert_eq!(
+            snap.hart.regs[11], 143,
+            "{name} mtval must preserve original rs1 (143)"
+        );
+    }
+}
+
+#[test]
+fn rva23_component_executor_gates_on_isa_profile() {
+    let decoder = InstructionDecoder::new();
+    let mut executor = Executor::new();
+    let mut mem = SimpleMemory::new(4096);
+
+    // `wrs.nto` (0x00D0_0073) and `sh1add x5, x1, x2` must be rejected by the
+    // public component `Executor::execute` on default `CoreState` (not Rva23Scalar).
+    for raw in [WRS_NTO, enc_r(0x10, 2, 1, 2, 5, 0x33)] {
+        let decoded = decoder.decode(raw).unwrap();
+        let mut default_state = CoreState::default();
+        assert!(
+            matches!(
+                executor.execute(&decoded, &mut default_state, &mut mem),
+                Err(ExecuteError::IllegalInstruction)
+            ),
+            "component Executor::execute must reject RVA23 instruction {raw:#010x} without Rva23Scalar profile"
+        );
+    }
 }

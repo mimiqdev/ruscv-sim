@@ -1022,6 +1022,20 @@ fn lower_decoded(
             };
             (FastOpKind::FpCompute, sub as u8 as i32)
         }
+        Opcode::MiscMem if rva23_scalar && instr.raw == 0x0100_000F => {
+            // `Zihintpause` (`pause`): architectural no-op in the native block cache.
+            return Some(FastOp {
+                imm: 0,
+                kind: FastOpKind::Addi,
+                rd: 0,
+                rs1: 0,
+                rs2: 0,
+                len,
+                pc_offset,
+                rs3: 0,
+                rm: 0,
+            });
+        }
         _ => return None,
     };
 
@@ -2610,5 +2624,23 @@ mod tests {
         );
         assert_eq!(cache.blocks[0].len, 1);
         assert_eq!(cache.blocks[0].ops[0].len, 2);
+    }
+
+    #[test]
+    fn rva23_pause_hint_stays_inside_fast_block() {
+        const BASE: u64 = 0x8000_0000;
+        let mut ram = vec![0u8; 4096];
+        // addi x1, x0, 1; pause (0x0100_000F); addi x2, x1, 2
+        let words: [u32; 3] = [0x0010_0093, 0x0100_000F, 0x0020_8113];
+        for (i, w) in words.iter().enumerate() {
+            ram[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let decoder = InstructionDecoder::new();
+        let mut cache = FastBlockCache::new(IsaProfile::Rva23Scalar, BASE, ram.len(), 0);
+        assert!(cache.build_block(0, BASE, &ram, &decoder, |_| false));
+        assert_eq!(
+            cache.blocks[0].len, 3,
+            "pause must stay inside the basic block rather than breaking it"
+        );
     }
 }

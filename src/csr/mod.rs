@@ -788,6 +788,12 @@ impl CsrFile {
         (self.csrs.menvcfg & envcfg::STCE) != 0
     }
 
+    /// True when the selected ISA profile enables RVA23 scalar extensions.
+    #[inline]
+    pub(crate) const fn is_rva23_scalar(&self) -> bool {
+        self.rva23_scalar
+    }
+
     /// True when `cbo.zero` (`Zicboz`) is permitted in the current privilege mode.
     #[inline]
     pub(crate) fn cbo_zero_allowed(&self) -> bool {

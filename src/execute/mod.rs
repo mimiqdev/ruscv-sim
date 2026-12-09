@@ -91,6 +91,9 @@ impl Executor {
         mem: &mut dyn MemoryInterface,
     ) -> Result<(Option<CsrAccess>, Option<u8>), ExecuteError> {
         if let Some(op) = crate::isa::rva23::decode_rva23_int(instr) {
+            if !state.csr.is_rva23_scalar() {
+                return Err(ExecuteError::IllegalInstruction);
+            }
             return crate::isa::rva23::exec_rva23_int(instr, op, state).map(|rd| (None, rd));
         }
 
