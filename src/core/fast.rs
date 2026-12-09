@@ -969,6 +969,163 @@ fn overlaps_tohost(off: u64, width: u64, tohost_off: u64) -> bool {
     off.wrapping_add(width - 1).wrapping_sub(tohost_off) < (7 + width)
 }
 
+/// One superpage-capable inline translation mini-cache entry for a fast batch.
+///
+/// Covers `[va_base, va_base + span_len)` (always a 4 KiB-aligned multiple of
+/// 4 KiB, up to a 1 GiB superpage) and maps `va` to `out_base + (va - va_base)`
+/// in a single subtraction and unsigned compare. `span_len == 0` is empty.
+#[derive(Debug, Clone, Copy)]
+struct MiniTlbEntry {
+    va_base: u64,
+    span_len: u64,
+    out_base: u64,
+}
+
+impl MiniTlbEntry {
+    const EMPTY: Self = Self {
+        va_base: 0,
+        span_len: 0,
+        out_base: 0,
+    };
+}
+
+/// Cold Sv39 fetch TLB miss path for `run_fast_batch_impl`: resolves `pc` via
+/// the Hart's software TLB and populates `fetch_mini` with the full leaf page
+/// or superpage (`4 KiB`, `2 MiB`, `1 GiB`).
+#[cold]
+#[inline(never)]
+fn slow_translate_fetch(
+    tlb: &mut Option<Box<SoftwareTlb>>,
+    pc: u64,
+    asid: u16,
+    fetch_priv: PrivilegeMode,
+    sum: bool,
+    mxr: bool,
+    fetch_mini: &mut MiniTlbEntry,
+) -> Option<u64> {
+    let tlb_ref = tlb.as_deref_mut()?;
+    let hit = tlb_ref.lookup(pc, asid, fetch_priv, sum, mxr, AccessKind::Fetch)?;
+    let page_size = 1u64 << hit.page_shift;
+    let va_base = pc & !(page_size - 1);
+    let pa_base = hit.ppn << 12;
+    *fetch_mini = MiniTlbEntry {
+        va_base,
+        span_len: page_size,
+        out_base: pa_base,
+    };
+    Some(hit.paddr)
+}
+
+/// Cold Sv39 load TLB miss path for `run_fast_batch_impl`: resolves `vaddr`,
+/// validates RAM bounds, and rotates the 2-entry superpage-aware `load_mini`
+/// cache clipped to 4 KiB-aligned native RAM bounds.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn slow_translate_load(
+    tlb: &mut Option<Box<SoftwareTlb>>,
+    vaddr: u64,
+    align_mask: u64,
+    ram_max: u64,
+    allow_misaligned: bool,
+    ram_base: u64,
+    effective_ram_len: u64,
+    ram_page_aligned: bool,
+    asid: u16,
+    data_priv: PrivilegeMode,
+    sum: bool,
+    mxr: bool,
+    load_mini: &mut [MiniTlbEntry; 2],
+) -> Option<u64> {
+    let tlb_ref = tlb.as_deref_mut()?;
+    let hit = tlb_ref.lookup(vaddr, asid, data_priv, sum, mxr, AccessKind::Load)?;
+    let pa_page = hit.paddr & !0xFFFu64;
+    let paddr = pa_page | (vaddr & 0xFFFu64);
+    let off = paddr.checked_sub(ram_base)?;
+    if (!allow_misaligned && (off & align_mask) != 0)
+        || (allow_misaligned && ((off & 0xFFFu64) + (align_mask + 1)) > 4096)
+        || off > ram_max
+    {
+        return None;
+    }
+    if ram_page_aligned && effective_ram_len >= 4096 {
+        let ram_4k_len = effective_ram_len & !0xFFFu64;
+        let page_size = 1u64 << hit.page_shift;
+        let va_base = vaddr & !(page_size - 1);
+        let pa_base = hit.ppn << 12;
+        let pa_end_incl = pa_base.saturating_add(page_size - 1);
+        let ram_last_incl = ram_base + (ram_4k_len - 1);
+        let clip_lo = pa_base.max(ram_base);
+        let clip_hi_incl = pa_end_incl.min(ram_last_incl);
+        if pa_page >= clip_lo && pa_page <= clip_hi_incl {
+            load_mini[1] = load_mini[0];
+            load_mini[0] = MiniTlbEntry {
+                va_base: va_base + (clip_lo - pa_base),
+                span_len: (clip_hi_incl - clip_lo) + 1,
+                out_base: clip_lo - ram_base,
+            };
+        }
+    }
+    Some(off)
+}
+
+/// Cold Sv39 store TLB miss path for `run_fast_batch_impl`: resolves `vaddr`,
+/// validates RAM bounds, checks tracked page-table pages, and populates
+/// `store_mini` with the largest clean 4 KiB-aligned sub-range containing
+/// `pa_page` that overlaps zero tracked page-table pages.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn slow_translate_store(
+    tlb: &mut Option<Box<SoftwareTlb>>,
+    vaddr: u64,
+    align_mask: u64,
+    ram_max: u64,
+    allow_misaligned: bool,
+    ram_base: u64,
+    effective_ram_len: u64,
+    ram_page_aligned: bool,
+    asid: u16,
+    data_priv: PrivilegeMode,
+    sum: bool,
+    mxr: bool,
+    store_mini: &mut [MiniTlbEntry; 2],
+) -> Option<(u64, bool)> {
+    let tlb_ref = tlb.as_deref_mut()?;
+    let hit = tlb_ref.lookup(vaddr, asid, data_priv, sum, mxr, AccessKind::Store)?;
+    let pa_page = hit.paddr & !0xFFFu64;
+    let paddr = pa_page | (vaddr & 0xFFFu64);
+    let off = paddr.checked_sub(ram_base)?;
+    if (!allow_misaligned && (off & align_mask) != 0)
+        || (allow_misaligned && ((off & 0xFFFu64) + (align_mask + 1)) > 4096)
+        || off > ram_max
+    {
+        return None;
+    }
+    let is_pt = tlb_ref.is_page_table_page(pa_page >> 12);
+    if !is_pt && ram_page_aligned && effective_ram_len >= 4096 {
+        let ram_4k_len = effective_ram_len & !0xFFFu64;
+        let page_size = 1u64 << hit.page_shift;
+        let va_base = vaddr & !(page_size - 1);
+        let pa_base = hit.ppn << 12;
+        let pa_end_incl = pa_base.saturating_add(page_size - 1);
+        let ram_last_incl = ram_base + (ram_4k_len - 1);
+        let clip_lo = pa_base.max(ram_base);
+        let clip_hi_incl = pa_end_incl.min(ram_last_incl);
+        if let Some((clean_lo, clean_hi_incl)) =
+            tlb_ref.clean_store_subrange(clip_lo, clip_hi_incl, pa_page)
+        {
+            store_mini[1] = store_mini[0];
+            store_mini[0] = MiniTlbEntry {
+                va_base: va_base + (clean_lo - pa_base),
+                span_len: (clean_hi_incl - clean_lo) + 1,
+                out_base: clean_lo - ram_base,
+            };
+        }
+    }
+    Some((off, is_pt))
+}
+
 impl RiscvCore {
     /// True when the Hart is in a clean runnable state eligible for a fast
     /// batched execution slice (no observation demand, no debug halt/step/
@@ -1209,48 +1366,42 @@ impl RiscvCore {
         let mut last_branch_taken = self.state.branch_taken;
         let mut last_len = self.state.instruction_length;
 
-        // 1-entry inline mini-caches for the current batch (u64::MAX can never
-        // match `va >> 12`, whose top 12 bits are always zero).
+        // Superpage-aware inline translation mini-caches for the current batch.
         //
-        // For loads/stores when `ram_base` is 4 KiB-aligned and the translated
-        // 4 KiB physical page lies wholly inside `[ram_base, ram_base + effective_ram_len)`,
-        // we cache the pre-validated RAM byte offset base (`pa_page - ram_base`).
-        // Any aligned access within that 4 KiB page is then guaranteed in-bounds
-        // and storage-aligned. For stores, `cached_store_vpn` is only populated
-        // after proving `!tlb.is_page_table_page(pa_page >> 12)`; TLB admission
-        // never occurs inside a fast batch, so a hit guarantees `pt_write == false`.
+        // Each entry caches a verified 4 KiB-aligned VA range (up to a 1 GiB
+        // superpage) clipped to 4 KiB-aligned native RAM bounds; for stores,
+        // `slow_translate_store` further clips around any tracked page-table
+        // pages via `SoftwareTlb::clean_store_subrange`. Because TLB admission
+        // never runs inside a fast batch, a store mini-cache hit guarantees
+        // `pt_write == false`, and a single subtraction + compare resolves any
+        // 4 KiB / 2 MiB / 1 GiB hit without touching `SoftwareTlb::lookup`.
         let ram_page_aligned = (ram_base & 0xFFFu64) == 0;
-        let ram_full_page_max = effective_ram_len.saturating_sub(4096);
-        let mut cached_fetch_vpn: u64 = u64::MAX;
-        let mut cached_fetch_pa_page: u64 = 0;
-        let mut cached_load_vpn: u64 = u64::MAX;
-        let mut cached_load_off_page: u64 = 0;
-        let mut cached_store_vpn: u64 = u64::MAX;
-        let mut cached_store_off_page: u64 = 0;
+        let mut fetch_mini = MiniTlbEntry::EMPTY;
+        let mut load_mini = [MiniTlbEntry::EMPTY; 2];
+        let mut store_mini = [MiniTlbEntry::EMPTY; 2];
 
         'batch: while executed < max_steps {
             if pc & ialign_mask != 0 {
                 break;
             }
             let fetch_pa = if FETCH_TRANSLATED {
-                let vpn = pc >> 12;
-                let pa_page = if vpn == cached_fetch_vpn {
-                    cached_fetch_pa_page
+                let rel = pc.wrapping_sub(fetch_mini.va_base);
+                if rel < fetch_mini.span_len {
+                    fetch_mini.out_base + rel
                 } else {
-                    let Some(tlb_ref) = tlb.as_deref_mut() else {
+                    let Some(pa) = slow_translate_fetch(
+                        &mut tlb,
+                        pc,
+                        asid,
+                        fetch_priv,
+                        sum,
+                        mxr,
+                        &mut fetch_mini,
+                    ) else {
                         break;
                     };
-                    let Some(hit) =
-                        tlb_ref.lookup(pc, asid, fetch_priv, sum, mxr, AccessKind::Fetch)
-                    else {
-                        break;
-                    };
-                    let page = hit.paddr & !0xFFFu64;
-                    cached_fetch_vpn = vpn;
-                    cached_fetch_pa_page = page;
-                    page
-                };
-                pa_page | (pc & 0xFFFu64)
+                    pa
+                }
             } else {
                 pc
             };
@@ -1266,7 +1417,7 @@ impl RiscvCore {
             }
 
             let block = &cache.blocks[slot_idx];
-            let block_len = block.len as usize;
+            let block_len = (block.len as usize).min(MAX_BLOCK_OPS);
             let remaining = (max_steps - executed) as usize;
             let run_len = block_len.min(remaining);
             let block_pc = pc;
@@ -1296,7 +1447,7 @@ impl RiscvCore {
             // path while page-straddling accesses bail to single-step.
             macro_rules! load_ram_off {
                 ($idx:expr, $op:expr, $align_mask:expr, $ram_max:expr) => {{
-                    let vaddr = regs[$op.rs1 as usize].wrapping_add($op.imm as i64 as u64);
+                    let vaddr = regs[($op.rs1 & 31) as usize].wrapping_add($op.imm as i64 as u64);
                     if DATA_TRANSLATED {
                         if (vaddr & $align_mask) != 0
                             && (!allow_misaligned
@@ -1304,39 +1455,33 @@ impl RiscvCore {
                         {
                             bail_before_op!($idx, $op);
                         }
-                        let vpn = vaddr >> 12;
-                        if vpn == cached_load_vpn {
-                            cached_load_off_page | (vaddr & 0xFFFu64)
+                        let rel0 = vaddr.wrapping_sub(load_mini[0].va_base);
+                        if rel0 < load_mini[0].span_len {
+                            load_mini[0].out_base + rel0
                         } else {
-                            let Some(tlb_ref) = tlb.as_deref_mut() else {
-                                bail_before_op!($idx, $op);
-                            };
-                            let Some(hit) =
-                                tlb_ref.lookup(vaddr, asid, data_priv, sum, mxr, AccessKind::Load)
-                            else {
-                                bail_before_op!($idx, $op);
-                            };
-                            let pa_page = hit.paddr & !0xFFFu64;
-                            let paddr = pa_page | (vaddr & 0xFFFu64);
-                            let Some(off) = paddr.checked_sub(ram_base) else {
-                                bail_before_op!($idx, $op);
-                            };
-                            if (!allow_misaligned && (off & $align_mask) != 0)
-                                || (allow_misaligned
-                                    && ((off & 0xFFFu64) + ($align_mask + 1)) > 4096)
-                                || off > $ram_max
-                            {
-                                bail_before_op!($idx, $op);
+                            let rel1 = vaddr.wrapping_sub(load_mini[1].va_base);
+                            if rel1 < load_mini[1].span_len {
+                                load_mini[1].out_base + rel1
+                            } else {
+                                let Some(off) = slow_translate_load(
+                                    &mut tlb,
+                                    vaddr,
+                                    $align_mask,
+                                    $ram_max,
+                                    allow_misaligned,
+                                    ram_base,
+                                    effective_ram_len,
+                                    ram_page_aligned,
+                                    asid,
+                                    data_priv,
+                                    sum,
+                                    mxr,
+                                    &mut load_mini,
+                                ) else {
+                                    bail_before_op!($idx, $op);
+                                };
+                                off
                             }
-                            if ram_page_aligned && effective_ram_len >= 4096 {
-                                if let Some(off_page) = pa_page.checked_sub(ram_base) {
-                                    if off_page <= ram_full_page_max {
-                                        cached_load_vpn = vpn;
-                                        cached_load_off_page = off_page;
-                                    }
-                                }
-                            }
-                            off
                         }
                     } else {
                         let Some(off) = vaddr.checked_sub(ram_base) else {
@@ -1352,37 +1497,35 @@ impl RiscvCore {
                     }
                 }};
                 ($idx:expr, $op:expr, $ram_max:expr) => {{
-                    let vaddr = regs[$op.rs1 as usize].wrapping_add($op.imm as i64 as u64);
+                    let vaddr = regs[($op.rs1 & 31) as usize].wrapping_add($op.imm as i64 as u64);
                     if DATA_TRANSLATED {
-                        let vpn = vaddr >> 12;
-                        if vpn == cached_load_vpn {
-                            cached_load_off_page | (vaddr & 0xFFFu64)
+                        let rel0 = vaddr.wrapping_sub(load_mini[0].va_base);
+                        if rel0 < load_mini[0].span_len {
+                            load_mini[0].out_base + rel0
                         } else {
-                            let Some(tlb_ref) = tlb.as_deref_mut() else {
-                                bail_before_op!($idx, $op);
-                            };
-                            let Some(hit) =
-                                tlb_ref.lookup(vaddr, asid, data_priv, sum, mxr, AccessKind::Load)
-                            else {
-                                bail_before_op!($idx, $op);
-                            };
-                            let pa_page = hit.paddr & !0xFFFu64;
-                            let paddr = pa_page | (vaddr & 0xFFFu64);
-                            let Some(off) = paddr.checked_sub(ram_base) else {
-                                bail_before_op!($idx, $op);
-                            };
-                            if off > $ram_max {
-                                bail_before_op!($idx, $op);
+                            let rel1 = vaddr.wrapping_sub(load_mini[1].va_base);
+                            if rel1 < load_mini[1].span_len {
+                                load_mini[1].out_base + rel1
+                            } else {
+                                let Some(off) = slow_translate_load(
+                                    &mut tlb,
+                                    vaddr,
+                                    0,
+                                    $ram_max,
+                                    false,
+                                    ram_base,
+                                    effective_ram_len,
+                                    ram_page_aligned,
+                                    asid,
+                                    data_priv,
+                                    sum,
+                                    mxr,
+                                    &mut load_mini,
+                                ) else {
+                                    bail_before_op!($idx, $op);
+                                };
+                                off
                             }
-                            if ram_page_aligned && effective_ram_len >= 4096 {
-                                if let Some(off_page) = pa_page.checked_sub(ram_base) {
-                                    if off_page <= ram_full_page_max {
-                                        cached_load_vpn = vpn;
-                                        cached_load_off_page = off_page;
-                                    }
-                                }
-                            }
-                            off
                         }
                     } else {
                         let Some(off) = vaddr.checked_sub(ram_base) else {
@@ -1403,7 +1546,7 @@ impl RiscvCore {
             // stay on the fast path while page-straddling stores bail out.
             macro_rules! store_ram_off {
                 ($idx:expr, $op:expr, $align_mask:expr, $ram_max:expr) => {{
-                    let vaddr = regs[$op.rs1 as usize].wrapping_add($op.imm as i64 as u64);
+                    let vaddr = regs[($op.rs1 & 31) as usize].wrapping_add($op.imm as i64 as u64);
                     if DATA_TRANSLATED {
                         if (vaddr & $align_mask) != 0
                             && (!allow_misaligned
@@ -1411,40 +1554,33 @@ impl RiscvCore {
                         {
                             bail_before_op!($idx, $op);
                         }
-                        let vpn = vaddr >> 12;
-                        if vpn == cached_store_vpn {
-                            (cached_store_off_page | (vaddr & 0xFFFu64), false)
+                        let rel0 = vaddr.wrapping_sub(store_mini[0].va_base);
+                        if rel0 < store_mini[0].span_len {
+                            (store_mini[0].out_base + rel0, false)
                         } else {
-                            let Some(tlb_ref) = tlb.as_deref_mut() else {
-                                bail_before_op!($idx, $op);
-                            };
-                            let Some(hit) =
-                                tlb_ref.lookup(vaddr, asid, data_priv, sum, mxr, AccessKind::Store)
-                            else {
-                                bail_before_op!($idx, $op);
-                            };
-                            let pa_page = hit.paddr & !0xFFFu64;
-                            let paddr = pa_page | (vaddr & 0xFFFu64);
-                            let Some(off) = paddr.checked_sub(ram_base) else {
-                                bail_before_op!($idx, $op);
-                            };
-                            if (!allow_misaligned && (off & $align_mask) != 0)
-                                || (allow_misaligned
-                                    && ((off & 0xFFFu64) + ($align_mask + 1)) > 4096)
-                                || off > $ram_max
-                            {
-                                bail_before_op!($idx, $op);
+                            let rel1 = vaddr.wrapping_sub(store_mini[1].va_base);
+                            if rel1 < store_mini[1].span_len {
+                                (store_mini[1].out_base + rel1, false)
+                            } else {
+                                let Some(res) = slow_translate_store(
+                                    &mut tlb,
+                                    vaddr,
+                                    $align_mask,
+                                    $ram_max,
+                                    allow_misaligned,
+                                    ram_base,
+                                    effective_ram_len,
+                                    ram_page_aligned,
+                                    asid,
+                                    data_priv,
+                                    sum,
+                                    mxr,
+                                    &mut store_mini,
+                                ) else {
+                                    bail_before_op!($idx, $op);
+                                };
+                                res
                             }
-                            let is_pt = tlb_ref.is_page_table_page(pa_page >> 12);
-                            if !is_pt && ram_page_aligned && effective_ram_len >= 4096 {
-                                if let Some(off_page) = pa_page.checked_sub(ram_base) {
-                                    if off_page <= ram_full_page_max {
-                                        cached_store_vpn = vpn;
-                                        cached_store_off_page = off_page;
-                                    }
-                                }
-                            }
-                            (off, is_pt)
                         }
                     } else {
                         let Some(off) = vaddr.checked_sub(ram_base) else {
@@ -1460,38 +1596,35 @@ impl RiscvCore {
                     }
                 }};
                 ($idx:expr, $op:expr, $ram_max:expr) => {{
-                    let vaddr = regs[$op.rs1 as usize].wrapping_add($op.imm as i64 as u64);
+                    let vaddr = regs[($op.rs1 & 31) as usize].wrapping_add($op.imm as i64 as u64);
                     if DATA_TRANSLATED {
-                        let vpn = vaddr >> 12;
-                        if vpn == cached_store_vpn {
-                            (cached_store_off_page | (vaddr & 0xFFFu64), false)
+                        let rel0 = vaddr.wrapping_sub(store_mini[0].va_base);
+                        if rel0 < store_mini[0].span_len {
+                            (store_mini[0].out_base + rel0, false)
                         } else {
-                            let Some(tlb_ref) = tlb.as_deref_mut() else {
-                                bail_before_op!($idx, $op);
-                            };
-                            let Some(hit) =
-                                tlb_ref.lookup(vaddr, asid, data_priv, sum, mxr, AccessKind::Store)
-                            else {
-                                bail_before_op!($idx, $op);
-                            };
-                            let pa_page = hit.paddr & !0xFFFu64;
-                            let paddr = pa_page | (vaddr & 0xFFFu64);
-                            let Some(off) = paddr.checked_sub(ram_base) else {
-                                bail_before_op!($idx, $op);
-                            };
-                            if off > $ram_max {
-                                bail_before_op!($idx, $op);
+                            let rel1 = vaddr.wrapping_sub(store_mini[1].va_base);
+                            if rel1 < store_mini[1].span_len {
+                                (store_mini[1].out_base + rel1, false)
+                            } else {
+                                let Some(res) = slow_translate_store(
+                                    &mut tlb,
+                                    vaddr,
+                                    0,
+                                    $ram_max,
+                                    false,
+                                    ram_base,
+                                    effective_ram_len,
+                                    ram_page_aligned,
+                                    asid,
+                                    data_priv,
+                                    sum,
+                                    mxr,
+                                    &mut store_mini,
+                                ) else {
+                                    bail_before_op!($idx, $op);
+                                };
+                                res
                             }
-                            let is_pt = tlb_ref.is_page_table_page(pa_page >> 12);
-                            if !is_pt && ram_page_aligned && effective_ram_len >= 4096 {
-                                if let Some(off_page) = pa_page.checked_sub(ram_base) {
-                                    if off_page <= ram_full_page_max {
-                                        cached_store_vpn = vpn;
-                                        cached_store_off_page = off_page;
-                                    }
-                                }
-                            }
-                            (off, is_pt)
                         }
                     } else {
                         let Some(off) = vaddr.checked_sub(ram_base) else {
@@ -1532,12 +1665,12 @@ impl RiscvCore {
             for (i, &op) in block.ops[..run_len].iter().enumerate() {
                 macro_rules! set_rd {
                     ($v:expr) => {{
-                        regs[op.rd as usize] = $v;
+                        regs[(op.rd & 31) as usize] = $v;
                         regs[0] = 0;
                     }};
                 }
-                let r1 = regs[op.rs1 as usize];
-                let r2 = regs[op.rs2 as usize];
+                let r1 = regs[(op.rs1 & 31) as usize];
+                let r2 = regs[(op.rs2 & 31) as usize];
                 match op.kind {
                     FastOpKind::Addi => set_rd!(r1.wrapping_add(op.imm as i64 as u64)),
                     FastOpKind::Add => set_rd!(r1.wrapping_add(r2)),
@@ -1676,26 +1809,24 @@ impl RiscvCore {
                     FastOpKind::Sd => {
                         let (off, pt_write) = store_ram_off!(i, op, 7, ram_max_8);
                         let o = off as usize;
-                        ram[o..o + 8].copy_from_slice(&regs[op.rs2 as usize].to_le_bytes());
+                        ram[o..o + 8].copy_from_slice(&r2.to_le_bytes());
                         finish_store!(i, op, off, 8, pt_write);
                     }
                     FastOpKind::Sw => {
                         let (off, pt_write) = store_ram_off!(i, op, 3, ram_max_4);
                         let o = off as usize;
-                        ram[o..o + 4]
-                            .copy_from_slice(&(regs[op.rs2 as usize] as u32).to_le_bytes());
+                        ram[o..o + 4].copy_from_slice(&(r2 as u32).to_le_bytes());
                         finish_store!(i, op, off, 4, pt_write);
                     }
                     FastOpKind::Sh => {
                         let (off, pt_write) = store_ram_off!(i, op, 1, ram_max_2);
                         let o = off as usize;
-                        ram[o..o + 2]
-                            .copy_from_slice(&(regs[op.rs2 as usize] as u16).to_le_bytes());
+                        ram[o..o + 2].copy_from_slice(&(r2 as u16).to_le_bytes());
                         finish_store!(i, op, off, 2, pt_write);
                     }
                     FastOpKind::Sb => {
                         let (off, pt_write) = store_ram_off!(i, op, ram_max_1);
-                        ram[off as usize] = regs[op.rs2 as usize] as u8;
+                        ram[off as usize] = r2 as u8;
                         finish_store!(i, op, off, 1, pt_write);
                     }
                     FastOpKind::Flh
@@ -1762,11 +1893,8 @@ impl RiscvCore {
                         else {
                             bail_before_op!(i, op);
                         };
-                        let a = regs[op.rs1 as usize];
-                        let b = regs[op.rs2 as usize];
-                        if let Some(val) = crate::isa::rva23::eval_rva23_int(rva_op, a, b) {
-                            regs[op.rd as usize] = val;
-                            regs[0] = 0;
+                        if let Some(val) = crate::isa::rva23::eval_rva23_int(rva_op, r1, r2) {
+                            set_rd!(val);
                         }
                     }
                     FastOpKind::Beq
@@ -1775,15 +1903,13 @@ impl RiscvCore {
                     | FastOpKind::Bge
                     | FastOpKind::Bltu
                     | FastOpKind::Bgeu => {
-                        let a = regs[op.rs1 as usize];
-                        let b = regs[op.rs2 as usize];
                         let taken = match op.kind {
-                            FastOpKind::Beq => a == b,
-                            FastOpKind::Bne => a != b,
-                            FastOpKind::Blt => (a as i64) < (b as i64),
-                            FastOpKind::Bge => (a as i64) >= (b as i64),
-                            FastOpKind::Bltu => a < b,
-                            FastOpKind::Bgeu => a >= b,
+                            FastOpKind::Beq => r1 == r2,
+                            FastOpKind::Bne => r1 != r2,
+                            FastOpKind::Blt => (r1 as i64) < (r2 as i64),
+                            FastOpKind::Bge => (r1 as i64) >= (r2 as i64),
+                            FastOpKind::Bltu => r1 < r2,
+                            FastOpKind::Bgeu => r1 >= r2,
                             _ => unreachable!(),
                         };
                         let cur_pc = block_pc.wrapping_add(op.pc_offset as u64);
@@ -1809,8 +1935,7 @@ impl RiscvCore {
                         if target & ialign_mask != 0 {
                             bail_before_op!(i, op);
                         }
-                        regs[op.rd as usize] = cur_pc.wrapping_add(op.len as u64);
-                        regs[0] = 0;
+                        set_rd!(cur_pc.wrapping_add(op.len as u64));
                         pc = target;
                         last_branch_taken = true;
                         last_len = op.len;
@@ -1820,13 +1945,11 @@ impl RiscvCore {
                     }
                     FastOpKind::Jalr => {
                         let cur_pc = block_pc.wrapping_add(op.pc_offset as u64);
-                        let target =
-                            regs[op.rs1 as usize].wrapping_add((op.imm as i64) as u64) & !1u64;
+                        let target = r1.wrapping_add((op.imm as i64) as u64) & !1u64;
                         if target & ialign_mask != 0 {
                             bail_before_op!(i, op);
                         }
-                        regs[op.rd as usize] = cur_pc.wrapping_add(op.len as u64);
-                        regs[0] = 0;
+                        set_rd!(cur_pc.wrapping_add(op.len as u64));
                         pc = target;
                         last_branch_taken = true;
                         last_len = op.len;
@@ -1994,5 +2117,156 @@ mod tests {
             cache.blocks[0].len, 3,
             "pause must stay inside the basic block rather than breaking it"
         );
+    }
+
+    #[test]
+    fn fence_and_fence_tso_stay_inside_fast_block_while_fence_i_and_cbo_break() {
+        const BASE: u64 = 0x8000_0000;
+        let mut ram = vec![0u8; 4096];
+        // addi x1, x0, 1; fence iorw, iorw; fence.tso; addi x2, x1, 2; fence.i; cbo.zero (x0)
+        let words: [u32; 6] = [
+            0x0010_0093,
+            0x0FF0_000F,
+            0x8330_000F,
+            0x0020_8113,
+            0x0000_100F,
+            0x0040_200F,
+        ];
+        for (i, w) in words.iter().enumerate() {
+            ram[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let decoder = InstructionDecoder::new();
+        for profile in [IsaProfile::Rv64imafdc, IsaProfile::Rva23Scalar] {
+            let mut cache = FastBlockCache::new(profile, BASE, ram.len(), 0);
+            assert!(cache.build_block(0, BASE, &ram, &decoder, |_| false));
+            assert_eq!(
+                cache.blocks[0].len, 4,
+                "fence and fence.tso must stay inside the basic block and stop before fence.i on {profile:?}"
+            );
+            // Starting directly on fence.i or cbo.zero must bail to single-step.
+            assert!(!cache.build_block(1, BASE + 16, &ram, &decoder, |_| false));
+            assert!(!cache.build_block(2, BASE + 20, &ram, &decoder, |_| false));
+        }
+    }
+
+    #[test]
+    fn fast_cache_note_hart_ram_write_preserves_non_code_and_invalidates_smc_and_wrap() {
+        const BASE: u64 = 0x8000_0000;
+        let mut ram = vec![0u8; 3 * 4096];
+        ram[0..4].copy_from_slice(&0x0010_8093u32.to_le_bytes());
+        let decoder = InstructionDecoder::new();
+        let mut cache = FastBlockCache::new(IsaProfile::Rv64imafdc, BASE, ram.len(), 10);
+        let idx = FastBlockCache::slot_index(BASE);
+        assert!(cache.build_block(idx, BASE, &ram, &decoder, |_| false));
+        assert!(cache.slot_matches(idx, BASE));
+
+        // Non-code write on page 1 preserves cached block on page 0 and advances write_gen.
+        cache.note_hart_ram_write(BASE + 4096 + 16, 8, 10, 11);
+        assert!(cache.slot_matches(idx, BASE));
+        assert_eq!(cache.ram_write_gen, 11);
+
+        // Multi-write (e.g. cbo.zero) on page 2 preserves cached block on page 0.
+        cache.note_hart_multi_ram_write(BASE + 2 * 4096, 64, None, 8, 11, 19);
+        assert!(cache.slot_matches(idx, BASE));
+        assert_eq!(cache.ram_write_gen, 19);
+
+        // Unexpected write_gen jump (concurrent external write) invalidates.
+        cache.note_hart_ram_write(BASE + 4096, 8, 19, 25);
+        assert!(!cache.slot_matches(idx, BASE));
+        assert_eq!(cache.ram_write_gen, 25);
+
+        // Rebuild and verify SMC on cached page 0 invalidates (both single and multi-write).
+        assert!(cache.build_block(idx, BASE, &ram, &decoder, |_| false));
+        cache.note_hart_ram_write(BASE + 4, 4, 25, 26);
+        assert!(!cache.slot_matches(idx, BASE));
+
+        assert!(cache.build_block(idx, BASE, &ram, &decoder, |_| false));
+        cache.note_hart_multi_ram_write(BASE + 4096, 4, Some((BASE + 8, 4)), 2, 26, 28);
+        assert!(!cache.slot_matches(idx, BASE));
+
+        // Epoch wraparound from u32::MAX to 1 invalidates every slot cleanly.
+        cache.epoch = u32::MAX;
+        assert!(cache.build_block(idx, BASE, &ram, &decoder, |_| false));
+        assert!(cache.slot_matches(idx, BASE));
+        cache.invalidate();
+        assert_eq!(cache.epoch, 1);
+        assert!(!cache.slot_matches(idx, BASE));
+    }
+
+    #[test]
+    fn rva23_fast_batch_handles_intrapage_misaligned_and_bails_on_straddle() {
+        use crate::memory::{MemoryInterface, SimpleMemory};
+        use std::sync::{Arc, Mutex};
+
+        const BASE: u64 = 0x8000_0000;
+        let mem = Arc::new(Mutex::new(SimpleMemory::new(2 * 4096)));
+        // Program at 0x8000_0000:
+        //   0: auipc x1, 1            (x1 = BASE + 0x1000)
+        //   4: addi x2, x0, 0x55      (x2 = 0x55)
+        //   8: sw   x2, 3(x1)         (intra-page misaligned store at page1 + 3)
+        //  12: lw   x3, 3(x1)         (intra-page misaligned load at page1 + 3)
+        //  16: sw   x2, -2(x1)        (page-straddling misaligned store at page0 + 0xFFE..0x1002 -> must bail!)
+        let prog: [u32; 5] = [
+            0x0000_1097,
+            0x0550_0113,
+            0x0020_A1A3,
+            0x0030_A183,
+            0xFE20_AF23,
+        ];
+        {
+            let mut g = mem.lock().unwrap();
+            for (i, w) in prog.iter().enumerate() {
+                g.write_word((i * 4) as u64, *w).unwrap();
+            }
+        }
+
+        // Under Rva23Scalar: first 4 ops execute in the fast batch, 5th (page-straddle) bails.
+        let mut rva_core = RiscvCore::new(mem.clone(), mem.clone());
+        rva_core.isa = IsaProfile::Rva23Scalar;
+        rva_core.reset(BASE, BASE);
+        let out = mem
+            .lock()
+            .unwrap()
+            .with_fast_slice(|slice, track, wgen, rec| {
+                let out = rva_core.run_fast_batch_on_ram(
+                    FastRamSlice {
+                        bytes: slice,
+                        base: BASE,
+                        write_gen: wgen,
+                        tohost_offset: None,
+                        track_writes: track,
+                    },
+                    16,
+                    |off, len| rec.record(off, len),
+                );
+                (out, out.wrote_ram)
+            });
+        assert_eq!(out.executed, 4);
+        assert_eq!(rva_core.state().regs[3], 0x55);
+        assert_eq!(rva_core.state().pc, BASE + 16);
+
+        // Under legacy Rv64imafdc: stops BEFORE op 2 (the first misaligned store).
+        let mut gc_core = RiscvCore::new(mem.clone(), mem.clone());
+        gc_core.isa = IsaProfile::Rv64imafdc;
+        gc_core.reset(BASE, BASE);
+        let out_gc = mem
+            .lock()
+            .unwrap()
+            .with_fast_slice(|slice, track, wgen, rec| {
+                let out = gc_core.run_fast_batch_on_ram(
+                    FastRamSlice {
+                        bytes: slice,
+                        base: BASE,
+                        write_gen: wgen,
+                        tohost_offset: None,
+                        track_writes: track,
+                    },
+                    16,
+                    |off, len| rec.record(off, len),
+                );
+                (out, out.wrote_ram)
+            });
+        assert_eq!(out_gc.executed, 2);
+        assert_eq!(gc_core.state().pc, BASE + 8);
     }
 }

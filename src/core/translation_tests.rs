@@ -1736,3 +1736,49 @@ fn hart_tlb_failed_sc_and_mmio_store_cannot_hide_competing_pte_write() {
     );
     assert_eq!(h.core.state().regs[8], 0x4444_0004);
 }
+
+#[test]
+fn software_tlb_clean_store_subrange_clips_around_pt_pages() {
+    let mut tlb = SoftwareTlb::new();
+    let pa_lo = 0x8000_0000u64;
+    let pa_hi_incl = pa_lo + (2 * 1024 * 1024) - 1;
+    let target = pa_lo + 0x10_0000;
+
+    // With no tracked PT pages, the entire 2 MiB superpage is clean.
+    assert_eq!(
+        tlb.clean_store_subrange(pa_lo, pa_hi_incl, target),
+        Some((pa_lo, pa_hi_incl))
+    );
+
+    // Record PT pages below (`+0x08_0000`) and above (`+0x14_0000`) target.
+    let pte = PageTableEntry::from_raw(
+        ((pa_lo >> 12) << 10) | flags::R | flags::W | flags::A | flags::D | flags::V,
+    );
+    let pt_below = (pa_lo + 0x08_0000) >> 12;
+    let pt_above = (pa_lo + 0x14_0000) >> 12;
+    assert!(tlb.admit(
+        0x1_0000_0000,
+        0,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Store,
+        pte,
+        21,
+        &[pt_below, pt_above],
+    ));
+
+    assert_eq!(
+        tlb.clean_store_subrange(pa_lo, pa_hi_incl, target),
+        Some((pa_lo + 0x08_1000, pa_lo + 0x13_FFFF))
+    );
+    // Target landing directly on a tracked PT page must be rejected (`None`).
+    assert_eq!(
+        tlb.clean_store_subrange(pa_lo, pa_hi_incl, pa_lo + 0x08_0000),
+        None
+    );
+    assert_eq!(
+        tlb.clean_store_subrange(pa_lo, pa_hi_incl, pa_lo + 0x14_0000),
+        None
+    );
+}

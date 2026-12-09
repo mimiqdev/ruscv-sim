@@ -52,9 +52,9 @@ Note on OpenSBI `fw_jump.bin` FDT relocation: upstream `fw_jump.bin` copies the 
 
 | Case | Profile / Transport | Cycles | Wall Time | Effective Rate | Result |
 | --- | --- | ---: | ---: | ---: | --- |
-| OpenSBI v1.9 -> SBI SRST shutdown | `rv64imafdc` / native | 5,152,278 | 0.08 s | 67.17 MIPS | `Exit Code: 0` |
-| OpenSBI v1.9 -> SBI SRST shutdown | `rv64imafdc` / `tlm --dmi` | 5,152,278 | 4.30 s | 1.20 MIPS | `Exit Code: 0` (exact cycle parity) |
-| Linux 6.12.120 + BusyBox + VirtIO-blk raw R/W | `rv64imafdc` / native | 388,108,485 | 13.96 s | 27.79 MIPS | `Exit Code: 0`, host disk sector 1 verified |
-| Linux 6.12.120 + BusyBox + interactive TTY | `rva23-scalar` / native | 353,415,455 | 18.49 s | 19.11 MIPS | `Exit Code: 0`, Linux 6.12 RVA23 subset + TTY verified |
-| Linux 6.12.120 ext4 write (boot 1) | `rva23-scalar` / native | 385,876,376 | 19.22 s | 20.08 MIPS | `Exit Code: 0`, `/mnt/boot_marker` written |
-| Linux 6.12.120 ext4 cold-reboot readback (boot 2) | `rva23-scalar` / native | 386,149,105 | 19.24 s | 20.06 MIPS | `Exit Code: 0`, `/mnt/boot_marker` persisted |
+| OpenSBI v1.9 -> SBI SRST shutdown | `rv64imafdc` / native | 5,152,278 | 0.07 s | 75.93 MIPS | `Exit Code: 0` |
+| OpenSBI v1.9 -> SBI SRST shutdown | `rv64imafdc` / `tlm --dmi` | 5,152,278 | 4.38 s | 1.18 MIPS | `Exit Code: 0` (exact cycle parity) |
+| Linux 6.12.120 + BusyBox + VirtIO-blk raw R/W | `rv64imafdc` / native | 388,037,765 | 3.20 s | 121.13 MIPS | `Exit Code: 0`, host disk sector 1 verified |
+| Linux 6.12.120 + BusyBox + interactive TTY | `rva23-scalar` / native | 353,635,412 | 2.94 s | 120.28 MIPS | `Exit Code: 0`, Linux 6.12 RVA23 subset + TTY verified |
+| Linux 6.12.120 ext4 write (boot 1) | `rva23-scalar` / native | 386,047,115 | 3.19 s | 121.18 MIPS | `Exit Code: 0`, `/mnt/boot_marker` written |
+| Linux 6.12.120 ext4 cold-reboot readback (boot 2) | `rva23-scalar` / native | 386,348,102 | 3.18 s | 121.45 MIPS | `Exit Code: 0`, `/mnt/boot_marker` persisted |
