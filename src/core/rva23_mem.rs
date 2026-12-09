@@ -299,7 +299,14 @@ impl RiscvCore {
                 None,
                 writes_issued,
             );
-            self.invalidate_fast_cache();
+            // On the native RAM route, `finish_hart_multi_store_tlb_tracking`
+            // already checked `block_pa..block_pa + 64` against cached code
+            // pages (invalidating on SMC and advancing `ram_write_gen` on
+            // non-code pages). Only legacy/non-TLB routes need an unconditional
+            // invalidation here.
+            if pre_store_gen.is_none() {
+                self.invalidate_fast_cache();
+            }
         } else if ram_window.is_none() {
             if let Some(access) = self.data_access.clone() {
                 let Ok(mut port) = access.lock() else {

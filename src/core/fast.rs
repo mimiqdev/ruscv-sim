@@ -170,9 +170,10 @@ impl FastOp {
 
 #[derive(Debug, Clone, Copy)]
 struct FastBlock {
-    /// Physical address of the first instruction in this basic block
-    /// (`EMPTY_TAG` when empty/invalid).
+    /// Physical address of the first instruction in this basic block.
     tag_pa: u64,
+    /// Cache invalidation epoch in which this slot was populated (`0` = empty).
+    epoch: u32,
     len: u8,
     ops: [FastOp; MAX_BLOCK_OPS],
 }
@@ -180,6 +181,7 @@ struct FastBlock {
 impl FastBlock {
     const EMPTY: Self = Self {
         tag_pa: EMPTY_TAG,
+        epoch: 0,
         len: 0,
         ops: [FastOp::NOP; MAX_BLOCK_OPS],
     };
@@ -226,6 +228,9 @@ pub(crate) struct FastBlockCache {
     /// Bitset of 4 KiB RAM storage-offset page indices containing at least one
     /// cached block.
     cached_pages: Vec<u64>,
+    /// Current live invalidation epoch (`>= 1`). Bumping `epoch` invalidates
+    /// all 4096 slots in O(1) without striding across the 852 KiB block array.
+    epoch: u32,
     ram_base: u64,
     ram_size: usize,
     ram_write_gen: u64,
@@ -250,6 +255,7 @@ impl FastBlockCache {
         Self {
             blocks,
             cached_pages: vec![0u64; words],
+            epoch: 1,
             ram_base,
             ram_size,
             ram_write_gen,
@@ -271,14 +277,88 @@ impl FastBlockCache {
         (((pa >> 1) ^ (pa >> (CACHE_BITS + 1))) as usize) & CACHE_MASK
     }
 
+    #[inline(always)]
+    fn slot_matches(&self, idx: usize, pa: u64) -> bool {
+        let block = &self.blocks[idx];
+        block.epoch == self.epoch && block.tag_pa == pa
+    }
+
     #[inline]
     pub(crate) fn invalidate(&mut self) {
-        for block in self.blocks.iter_mut() {
-            block.tag_pa = EMPTY_TAG;
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+            for block in self.blocks.iter_mut() {
+                block.epoch = 0;
+            }
         }
         self.cached_pages.fill(0);
         self.fp_hint = false;
         self.fp_retry = false;
+    }
+
+    #[inline]
+    fn span_overlaps_cached_page(&self, paddr: u64, width: u64) -> bool {
+        if width == 0 {
+            return false;
+        }
+        let Some(first_off) = paddr.checked_sub(self.ram_base) else {
+            return false;
+        };
+        let Some(last_off) = first_off.checked_add(width - 1) else {
+            return true;
+        };
+        let first_page = (first_off >> 12) as usize;
+        let last_page = (last_off >> 12) as usize;
+        (first_page..=last_page).any(|page| self.page_is_cached(page))
+    }
+
+    /// Accounts for one Hart-originated slow-path RAM store (e.g. AMO, SC, or
+    /// TLB-miss store) that bumped `SimpleMemory::write_generation` from
+    /// `pre_gen` to `post_gen`. Invalidates only if the store overlapped a
+    /// cached code page or if `post_gen` jumped unexpectedly (concurrent
+    /// external writer); otherwise advances `ram_write_gen` so the next fast
+    /// batch preserves all cached basic blocks.
+    pub(crate) fn note_hart_ram_write(
+        &mut self,
+        paddr: u64,
+        width: u64,
+        pre_gen: u64,
+        post_gen: u64,
+    ) {
+        if post_gen == pre_gen {
+            return;
+        }
+        let expected = pre_gen == self.ram_write_gen && post_gen == pre_gen.wrapping_add(1);
+        if !expected || self.span_overlaps_cached_page(paddr, width) {
+            self.invalidate();
+        }
+        self.ram_write_gen = post_gen;
+    }
+
+    /// Accounts for one Hart-originated multi-write RAM store (`cbo.zero` or a
+    /// page-straddling misaligned scalar store) that issued `writes` physical
+    /// writes touching `first_pa..first_pa + first_len` and optionally
+    /// `second_span`.
+    pub(crate) fn note_hart_multi_ram_write(
+        &mut self,
+        first_pa: u64,
+        first_len: usize,
+        second_span: Option<(u64, usize)>,
+        writes: u64,
+        pre_gen: u64,
+        post_gen: u64,
+    ) {
+        if post_gen == pre_gen {
+            return;
+        }
+        let expected = pre_gen == self.ram_write_gen && post_gen == pre_gen.wrapping_add(writes);
+        let smc = self.span_overlaps_cached_page(first_pa, first_len as u64)
+            || second_span.is_some_and(|(pa, len)| self.span_overlaps_cached_page(pa, len as u64));
+        if !expected || smc {
+            self.invalidate();
+        }
+        self.ram_write_gen = post_gen;
     }
 
     #[inline]
@@ -430,6 +510,7 @@ impl FastBlockCache {
 
         self.blocks[slot_idx] = FastBlock {
             tag_pa: start_pa,
+            epoch: self.epoch,
             len: count as u8,
             ops,
         };
@@ -835,8 +916,11 @@ fn lower_decoded(
             };
             (FastOpKind::FpCompute, sub as u8 as i32)
         }
-        Opcode::MiscMem if rva23_scalar && instr.raw == 0x0100_000F => {
-            // `Zihintpause` (`pause`): architectural no-op in the native block cache.
+        Opcode::MiscMem if instr.funct3 == Some(Funct3::AddSub) => {
+            // Base RV64I `FENCE` (including `FENCE.TSO`, `PAUSE`, and HINT
+            // encodings): exact architectural no-op on this synchronous
+            // single-Hart machine (`src/isa/rv64i/fence.rs`). `FENCE.I`
+            // (`funct3 == 1`) and `CBO` (`funct3 == 2`) stay on single-step.
             return Some(FastOp {
                 imm: 0,
                 kind: FastOpKind::Addi,
@@ -1101,6 +1185,7 @@ impl RiscvCore {
             };
 
         let isa = self.isa;
+        let allow_misaligned = isa.has_rva23_scalar();
         let ialign_mask = isa.ialign_bytes() - 1;
         let ram_max_1 = effective_ram_len - 1;
         let ram_max_2 = effective_ram_len - 2;
@@ -1171,7 +1256,7 @@ impl RiscvCore {
             };
 
             let slot_idx = FastBlockCache::slot_index(fetch_pa);
-            if cache.blocks[slot_idx].tag_pa != fetch_pa {
+            if !cache.slot_matches(slot_idx, fetch_pa) {
                 let ok = cache.build_block(slot_idx, fetch_pa, ram, &self.decoder, |d| {
                     self.is_illegal_encoding(d)
                 });
@@ -1206,12 +1291,17 @@ impl RiscvCore {
 
             // Translate a load VA -> RAM byte offset. Checks architectural
             // alignment BEFORE translation to preserve misalignment-over-page-
-            // fault trap priority; bare-metal uses the minimal single-check path.
+            // fault trap priority on legacy profiles; under `Rva23Scalar`
+            // (`Zicclsm`), intra-page misaligned RAM loads stay on the fast
+            // path while page-straddling accesses bail to single-step.
             macro_rules! load_ram_off {
                 ($idx:expr, $op:expr, $align_mask:expr, $ram_max:expr) => {{
                     let vaddr = regs[$op.rs1 as usize].wrapping_add($op.imm as i64 as u64);
                     if DATA_TRANSLATED {
-                        if (vaddr & $align_mask) != 0 {
+                        if (vaddr & $align_mask) != 0
+                            && (!allow_misaligned
+                                || ((vaddr & 0xFFFu64) + ($align_mask + 1)) > 4096)
+                        {
                             bail_before_op!($idx, $op);
                         }
                         let vpn = vaddr >> 12;
@@ -1231,7 +1321,11 @@ impl RiscvCore {
                             let Some(off) = paddr.checked_sub(ram_base) else {
                                 bail_before_op!($idx, $op);
                             };
-                            if (off & $align_mask) != 0 || off > $ram_max {
+                            if (!allow_misaligned && (off & $align_mask) != 0)
+                                || (allow_misaligned
+                                    && ((off & 0xFFFu64) + ($align_mask + 1)) > 4096)
+                                || off > $ram_max
+                            {
                                 bail_before_op!($idx, $op);
                             }
                             if ram_page_aligned && effective_ram_len >= 4096 {
@@ -1248,7 +1342,10 @@ impl RiscvCore {
                         let Some(off) = vaddr.checked_sub(ram_base) else {
                             bail_before_op!($idx, $op);
                         };
-                        if ((vaddr | off) & $align_mask) != 0 || off > $ram_max {
+                        if (!allow_misaligned && ((vaddr | off) & $align_mask) != 0)
+                            || (allow_misaligned && ((off & 0xFFFu64) + ($align_mask + 1)) > 4096)
+                            || off > $ram_max
+                        {
                             bail_before_op!($idx, $op);
                         }
                         off
@@ -1301,13 +1398,17 @@ impl RiscvCore {
 
             // Translate a store VA -> `(ram_off, pt_write)`. Checks
             // architectural alignment BEFORE translation to preserve
-            // misalignment-over-page-fault trap priority; bare-metal uses the
-            // minimal single-check path.
+            // misalignment-over-page-fault trap priority on legacy profiles;
+            // under `Rva23Scalar` (`Zicclsm`), intra-page misaligned RAM stores
+            // stay on the fast path while page-straddling stores bail out.
             macro_rules! store_ram_off {
                 ($idx:expr, $op:expr, $align_mask:expr, $ram_max:expr) => {{
                     let vaddr = regs[$op.rs1 as usize].wrapping_add($op.imm as i64 as u64);
                     if DATA_TRANSLATED {
-                        if (vaddr & $align_mask) != 0 {
+                        if (vaddr & $align_mask) != 0
+                            && (!allow_misaligned
+                                || ((vaddr & 0xFFFu64) + ($align_mask + 1)) > 4096)
+                        {
                             bail_before_op!($idx, $op);
                         }
                         let vpn = vaddr >> 12;
@@ -1327,7 +1428,11 @@ impl RiscvCore {
                             let Some(off) = paddr.checked_sub(ram_base) else {
                                 bail_before_op!($idx, $op);
                             };
-                            if (off & $align_mask) != 0 || off > $ram_max {
+                            if (!allow_misaligned && (off & $align_mask) != 0)
+                                || (allow_misaligned
+                                    && ((off & 0xFFFu64) + ($align_mask + 1)) > 4096)
+                                || off > $ram_max
+                            {
                                 bail_before_op!($idx, $op);
                             }
                             let is_pt = tlb_ref.is_page_table_page(pa_page >> 12);
@@ -1345,7 +1450,10 @@ impl RiscvCore {
                         let Some(off) = vaddr.checked_sub(ram_base) else {
                             bail_before_op!($idx, $op);
                         };
-                        if ((vaddr | off) & $align_mask) != 0 || off > $ram_max {
+                        if (!allow_misaligned && ((vaddr | off) & $align_mask) != 0)
+                            || (allow_misaligned && ((off & 0xFFFu64) + ($align_mask + 1)) > 4096)
+                            || off > $ram_max
+                        {
                             bail_before_op!($idx, $op);
                         }
                         (off, false)
@@ -1829,15 +1937,15 @@ mod tests {
         // Same write_gen leaves all cached entries intact.
         cache.ensure_valid(IsaProfile::Rv64imafdc, BASE, ram.len(), 0);
         assert!(
-            cache.blocks.iter().all(|b| b.tag_pa != EMPTY_TAG),
+            cache.blocks.iter().all(|b| b.epoch == cache.epoch),
             "unchanged write_gen must preserve all 4096 cached blocks"
         );
 
-        // Changed write_gen in `ensure_valid` invalidates all 4096 tags and clears page bits.
+        // Changed write_gen in `ensure_valid` invalidates all 4096 slots via epoch bump and clears page bits.
         cache.ensure_valid(IsaProfile::Rv64imafdc, BASE, ram.len(), 1);
         assert!(
-            cache.blocks.iter().all(|b| b.tag_pa == EMPTY_TAG),
-            "bumped write_gen must invalidate every cached block tag"
+            cache.blocks.iter().all(|b| b.epoch != cache.epoch),
+            "bumped write_gen must invalidate every cached block slot"
         );
         assert!(!cache.page_is_cached(0));
         assert!(!cache.page_is_cached(NUM_PAGES - 1));

@@ -2468,6 +2468,9 @@ impl RiscvCore {
         if let Some(tlb) = self.software_tlb.as_deref_mut() {
             tlb.note_hart_ram_write(paddr, width, pre_gen, post_gen);
         }
+        if let Some(cache) = self.fast_cache.as_deref_mut() {
+            cache.note_hart_ram_write(paddr, width, pre_gen, post_gen);
+        }
     }
 
     fn finish_hart_multi_store_tlb_tracking(
@@ -2497,6 +2500,16 @@ impl RiscvCore {
             tlb.note_hart_multi_ram_write(
                 first_pa >> 12,
                 second_span.map(|(pa1, _)| pa1 >> 12),
+                writes,
+                pre_gen,
+                post_gen,
+            );
+        }
+        if let Some(cache) = self.fast_cache.as_deref_mut() {
+            cache.note_hart_multi_ram_write(
+                first_pa,
+                first_len,
+                second_span,
                 writes,
                 pre_gen,
                 post_gen,
