@@ -1,21 +1,10 @@
-//! RV64I ALU Operations
-//!
-//! This module implements the arithmetic and logical operations for RV64I:
-//! - Register operations: ADD, SUB, SLT, SLTU, XOR, OR, AND
-//! - Immediate operations: ADDI, SLTI, SLTIU, XORI, ORI, ANDI
+//! RV64I register and immediate ALU operations.
 
 use crate::core::CoreState;
 use crate::decode::{DecodedInstruction, Funct3};
 use crate::execute::ExecuteError;
 
-/// Execute register-register ALU operations (RV64I R-type)
-///
-/// # Operations
-/// - ADD/SUB: Addition/Subtraction (distinguished by funct7)
-/// - SLT/SLTU: Set Less Than (signed/unsigned)
-/// - XOR: Exclusive OR
-/// - OR: Logical OR
-/// - AND: Logical AND
+/// Execute RV64I R-type ALU operations (`ADD`/`SUB`/`SLT`/`SLTU`/`XOR`/`OR`/`AND`).
 #[inline]
 pub fn exec_op(
     instr: &DecodedInstruction,
@@ -28,57 +17,26 @@ pub fn exec_op(
         return Err(ExecuteError::InvalidOperation);
     };
 
-    let rs1_val = state.regs[rs1 as usize] as i64;
-    let rs2_val = state.regs[rs2 as usize] as i64;
-    let mut result: i64 = 0;
-
-    // ADD/SUB
-    if funct3 == Funct3::AddSub {
-        if funct7 == 0 {
-            result = rs1_val.wrapping_add(rs2_val);
-        } else if funct7 == 0x20 {
-            result = rs1_val.wrapping_sub(rs2_val);
-        }
-    }
-    // SLT (set less than)
-    else if funct3 == Funct3::Slt {
-        result = if rs1_val < rs2_val { 1 } else { 0 };
-    }
-    // SLTU (set less than unsigned)
-    else if funct3 == Funct3::Sltu {
-        let rs1_u = state.regs[rs1 as usize];
-        let rs2_u = state.regs[rs2 as usize];
-        result = if rs1_u < rs2_u { 1 } else { 0 };
-    }
-    // XOR
-    else if funct3 == Funct3::Xor {
-        result = rs1_val ^ rs2_val;
-    }
-    // OR
-    else if funct3 == Funct3::Or {
-        result = rs1_val | rs2_val;
-    }
-    // AND
-    else if funct3 == Funct3::And {
-        result = rs1_val & rs2_val;
-    }
+    let a = state.regs[rs1 as usize];
+    let b = state.regs[rs2 as usize];
+    let result = match funct3 {
+        Funct3::AddSub if funct7 == 0 => a.wrapping_add(b),
+        Funct3::AddSub if funct7 == 0x20 => a.wrapping_sub(b),
+        Funct3::Slt => u64::from((a as i64) < (b as i64)),
+        Funct3::Sltu => u64::from(a < b),
+        Funct3::Xor => a ^ b,
+        Funct3::Or => a | b,
+        Funct3::And => a & b,
+        _ => 0,
+    };
 
     if rd != 0 {
-        state.regs[rd as usize] = result as u64;
+        state.regs[rd as usize] = result;
     }
-
     Ok(())
 }
 
-/// Execute ALU immediate operations (RV64I I-type)
-///
-/// # Operations
-/// - ADDI: Add Immediate
-/// - SLTI: Set Less Than Immediate
-/// - SLTIU: Set Less Than Immediate Unsigned
-/// - XORI: XOR Immediate
-/// - ORI: OR Immediate
-/// - ANDI: AND Immediate
+/// Execute RV64I I-type ALU operations (`ADDI`/`SLTI`/`SLTIU`/`XORI`/`ORI`/`ANDI`).
 #[inline]
 pub fn exec_op_imm(
     instr: &DecodedInstruction,
@@ -91,56 +49,21 @@ pub fn exec_op_imm(
         return Err(ExecuteError::InvalidOperation);
     };
 
-    // Sign-extend the 12-bit immediate to 64 bits
-    let imm_sext = ((imm as i32) << 20 >> 20) as i64;
-
-    let result: i64 = match funct3 {
-        // ADDI (add immediate)
-        Funct3::AddSub => {
-            let rs1_val = state.regs[rs1 as usize] as i64;
-            rs1_val.wrapping_add(imm_sext)
-        }
-        // SLTI (set less than immediate)
-        Funct3::Slt => {
-            let rs1_val = state.regs[rs1 as usize] as i64;
-            if rs1_val < imm_sext {
-                1
-            } else {
-                0
-            }
-        }
-        // SLTIU (set less than immediate unsigned)
-        Funct3::Sltu => {
-            let rs1_val = state.regs[rs1 as usize];
-            let imm_u = imm_sext as u64;
-            if rs1_val < imm_u {
-                1
-            } else {
-                0
-            }
-        }
-        // XORI (exclusive or immediate)
-        Funct3::Xor => {
-            let rs1_val = state.regs[rs1 as usize];
-            (rs1_val ^ (imm_sext as u64)) as i64
-        }
-        // ORI (or immediate)
-        Funct3::Or => {
-            let rs1_val = state.regs[rs1 as usize];
-            (rs1_val | (imm_sext as u64)) as i64
-        }
-        // ANDI (and immediate)
-        Funct3::And => {
-            let rs1_val = state.regs[rs1 as usize];
-            (rs1_val & (imm_sext as u64)) as i64
-        }
+    let imm_i = ((imm as i32) << 20 >> 20) as i64;
+    let imm_u = imm_i as u64;
+    let result = match funct3 {
+        Funct3::AddSub => state.regs[rs1 as usize].wrapping_add(imm_u),
+        Funct3::Slt => u64::from((state.regs[rs1 as usize] as i64) < imm_i),
+        Funct3::Sltu => u64::from(state.regs[rs1 as usize] < imm_u),
+        Funct3::Xor => state.regs[rs1 as usize] ^ imm_u,
+        Funct3::Or => state.regs[rs1 as usize] | imm_u,
+        Funct3::And => state.regs[rs1 as usize] & imm_u,
         _ => return Err(ExecuteError::InvalidOperation),
     };
 
     if rd != 0 {
-        state.regs[rd as usize] = result as u64;
+        state.regs[rd as usize] = result;
     }
-
     Ok(())
 }
 
@@ -486,5 +409,17 @@ mod tests {
         exec_op(&instr, &mut state, &mut mem).unwrap();
 
         assert_eq!(state.regs[0], 0);
+    }
+
+    #[test]
+    fn test_op_imm_rejects_unhandled_funct3_before_indexing_rs1() {
+        let mut state = CoreState::default();
+        let instr =
+            create_test_instr_i(Opcode::OpImm, Some(Funct3::Sll), Some(32), Some(1), Some(0));
+        let mut mem = SimpleMemory::new(0x1000);
+        assert!(matches!(
+            exec_op_imm(&instr, &mut state, &mut mem),
+            Err(ExecuteError::InvalidOperation)
+        ));
     }
 }

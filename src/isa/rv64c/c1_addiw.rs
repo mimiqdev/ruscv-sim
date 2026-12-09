@@ -1,43 +1,19 @@
 //! RV64C C1 Quadrant Word Instructions (RV64 only)
-//!
-//! This module implements the execution of C1 quadrant compressed word
-//! arithmetic instructions that are only available in RV64.
 
 use crate::core::CoreState;
 use crate::execute::ExecuteError;
 
 /// Execute C.ADDIW - Add immediate word (RV64)
-///
-/// Expands to: `addiw rd, rd, imm[5:0]`
-///
-/// Adds the sign-extended 6-bit immediate to the lower 32 bits of register `rd`,
-/// produces a 32-bit result, then sign-extends it to 64 bits.
-///
-/// # Arguments
-/// * `rd` - Destination and source register (0-31, but 0 is reserved)
-/// * `imm` - 6-bit signed immediate
-/// * `state` - Core state
-///
-/// # Returns
-/// Result indicating success or execution error
-///
-/// # Example
-/// ```text
-/// // C.ADDIW x5, 1  (x5[31:0] = x5[31:0] + 1, sign-extended)
-/// // Expands to: addiw x5, x5, 1
-/// ```
 pub fn exec_c_addiw(rd: u8, imm: u32, state: &mut CoreState) -> Result<(), ExecuteError> {
     if rd == 0 {
         return Err(ExecuteError::InvalidOperation);
     }
 
     let rs1_val = state.regs[rd as usize] as u32;
-    // Sign-extend 6-bit immediate to 32-bit
     let imm_masked = imm & 0x3F; // Keep only lower 6 bits
     let imm_sext = ((imm_masked as i32) << 26) >> 26; // Sign extend from bit 5
     let result_32 = rs1_val.wrapping_add(imm_sext as u32);
 
-    // Sign-extend to 64 bits
     let result_64 = (result_32 as i32) as i64 as u64;
     state.regs[rd as usize] = result_64;
 
@@ -45,31 +21,11 @@ pub fn exec_c_addiw(rd: u8, imm: u32, state: &mut CoreState) -> Result<(), Execu
 }
 
 /// Execute C.SUBW - Subtract word (RV64)
-///
-/// Expands to: `subw rd', rd', rs2'`
-///
-/// Subtracts the lower 32 bits of register `rs2'` from the lower 32 bits
-/// of register `rd'`, produces a 32-bit result, then sign-extends it to 64 bits.
-///
-/// # Arguments
-/// * `rd` - Destination and first source register (compressed, 8-15)
-/// * `rs2` - Second source register (compressed, 8-15)
-/// * `state` - Core state
-///
-/// # Returns
-/// Result indicating success or execution error
-///
-/// # Example
-/// ```text
-/// // C.SUBW x8, x9  (x8[31:0] = x8[31:0] - x9[31:0], sign-extended)
-/// // Expands to: subw x8, x8, x9
-/// ```
 pub fn exec_c_subw(rd: u8, rs2: u8, state: &mut CoreState) -> Result<(), ExecuteError> {
     let rs1_val = state.regs[rd as usize] as u32;
     let rs2_val = state.regs[rs2 as usize] as u32;
     let result_32 = rs1_val.wrapping_sub(rs2_val);
 
-    // Sign-extend to 64 bits
     let result_64 = (result_32 as i32) as i64 as u64;
     state.regs[rd as usize] = result_64;
 
@@ -77,31 +33,11 @@ pub fn exec_c_subw(rd: u8, rs2: u8, state: &mut CoreState) -> Result<(), Execute
 }
 
 /// Execute C.ADDW - Add word (RV64)
-///
-/// Expands to: `addw rd', rd', rs2'`
-///
-/// Adds the lower 32 bits of register `rs2'` to the lower 32 bits of
-/// register `rd'`, produces a 32-bit result, then sign-extends it to 64 bits.
-///
-/// # Arguments
-/// * `rd` - Destination and first source register (compressed, 8-15)
-/// * `rs2` - Second source register (compressed, 8-15)
-/// * `state` - Core state
-///
-/// # Returns
-/// Result indicating success or execution error
-///
-/// # Example
-/// ```text
-/// // C.ADDW x8, x9  (x8[31:0] = x8[31:0] + x9[31:0], sign-extended)
-/// // Expands to: addw x8, x8, x9
-/// ```
 pub fn exec_c_addw(rd: u8, rs2: u8, state: &mut CoreState) -> Result<(), ExecuteError> {
     let rs1_val = state.regs[rd as usize] as u32;
     let rs2_val = state.regs[rs2 as usize] as u32;
     let result_32 = rs1_val.wrapping_add(rs2_val);
 
-    // Sign-extend to 64 bits
     let result_64 = (result_32 as i32) as i64 as u64;
     state.regs[rd as usize] = result_64;
 

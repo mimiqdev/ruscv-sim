@@ -1,151 +1,63 @@
-//! RV64M Divide instructions
-//!
-//! Implements RV64M division and remainder instructions:
-//! - DIV: Divide signed
-//! - DIVU: Divide unsigned
-//! - REM: Remainder signed
-//! - REMU: Remainder unsigned
+//! RV64M Divide and Remainder instructions (`DIV`, `DIVU`, `REM`, `REMU`).
 
+use super::exec_rr;
 use crate::core::CoreState;
 use crate::decode::DecodedInstruction;
 use crate::execute::ExecuteError;
 use crate::memory::MemoryInterface;
 
-/// DIV - Divide Signed (RV64M)
-///
-/// Divides rs1 by rs2 using 64-bit signed division.
-/// The quotient is written to rd.
-///
-/// # Operation
-/// rd = rs1 / rs2 (signed division)
+/// DIV - Divide signed (RV64M): `/ 0` -> `-1`, `i64::MIN / -1` -> `i64::MIN`.
 #[inline]
 pub fn exec_div(
     instr: &DecodedInstruction,
     state: &mut CoreState,
     _mem: &mut dyn MemoryInterface,
 ) -> Result<(), ExecuteError> {
-    let rs1 = instr.rs1.ok_or(ExecuteError::InvalidOperation)? as usize;
-    let rs2 = instr.rs2.ok_or(ExecuteError::InvalidOperation)? as usize;
-    let rd = instr.rd.ok_or(ExecuteError::InvalidOperation)? as usize;
-
-    let dividend = state.regs[rs1] as i64;
-    let divisor = state.regs[rs2] as i64;
-
-    let result = if divisor == 0 {
-        // Division by zero: return -1 (all ones)
-        // RISC-V Spec: "Division by zero returns all ones (i.e. -1)"
-        -1i64 as u64
-    } else if dividend == i64::MIN && divisor == -1 {
-        // Overflow case: -2^63 / -1 = 2^63, which doesn't fit in signed 64-bit
-        // RISC-V Spec (RV64): "The quotient of MIN_VALUE / -1 is MIN_VALUE"
-        // This matches x86 behavior and avoids undefined behavior from hardware
-        i64::MIN as u64
-    } else {
-        (dividend / divisor) as u64
-    };
-
-    if rd != 0 {
-        state.regs[rd] = result;
-    }
-    Ok(())
+    exec_rr(instr, state, |a, b| {
+        let (a, b) = (a as i64, b as i64);
+        if b == 0 {
+            u64::MAX
+        } else {
+            a.wrapping_div(b) as u64
+        }
+    })
 }
 
-/// DIVU - Divide Unsigned (RV64M)
-///
-/// Divides rs1 by rs2 using 64-bit unsigned division.
-/// The quotient is written to rd.
-///
-/// # Operation
-/// rd = rs1 / rs2 (unsigned division)
+/// DIVU - Divide unsigned (RV64M): `/ 0` -> `u64::MAX`.
 #[inline]
 pub fn exec_divu(
     instr: &DecodedInstruction,
     state: &mut CoreState,
     _mem: &mut dyn MemoryInterface,
 ) -> Result<(), ExecuteError> {
-    let rs1 = instr.rs1.ok_or(ExecuteError::InvalidOperation)? as usize;
-    let rs2 = instr.rs2.ok_or(ExecuteError::InvalidOperation)? as usize;
-    let rd = instr.rd.ok_or(ExecuteError::InvalidOperation)? as usize;
-
-    let dividend = state.regs[rs1];
-    let divisor = state.regs[rs2];
-
-    // Division by zero returns all ones, as required by the RISC-V spec.
-    let result = dividend.checked_div(divisor).unwrap_or(u64::MAX);
-
-    if rd != 0 {
-        state.regs[rd] = result;
-    }
-    Ok(())
+    exec_rr(instr, state, |a, b| a.checked_div(b).unwrap_or(u64::MAX))
 }
 
-/// REM - Remainder Signed (RV64M)
-///
-/// Computes the remainder of rs1 divided by rs2 using 64-bit signed division.
-/// The remainder is written to rd.
-///
-/// # Operation
-/// rd = rs1 % rs2 (signed remainder)
+/// REM - Remainder signed (RV64M): `% 0` -> dividend, `i64::MIN % -1` -> `0`.
 #[inline]
 pub fn exec_rem(
     instr: &DecodedInstruction,
     state: &mut CoreState,
     _mem: &mut dyn MemoryInterface,
 ) -> Result<(), ExecuteError> {
-    let rs1 = instr.rs1.ok_or(ExecuteError::InvalidOperation)? as usize;
-    let rs2 = instr.rs2.ok_or(ExecuteError::InvalidOperation)? as usize;
-    let rd = instr.rd.ok_or(ExecuteError::InvalidOperation)? as usize;
-
-    let dividend = state.regs[rs1] as i64;
-    let divisor = state.regs[rs2] as i64;
-
-    let result = if divisor == 0 {
-        // Division by zero: dividend
-        dividend as u64
-    } else if dividend == i64::MIN && divisor == -1 {
-        // Overflow case: remainder is 0
-        0
-    } else {
-        (dividend % divisor) as u64
-    };
-
-    if rd != 0 {
-        state.regs[rd] = result;
-    }
-    Ok(())
+    exec_rr(instr, state, |a, b| {
+        let (a, b) = (a as i64, b as i64);
+        if b == 0 {
+            a as u64
+        } else {
+            a.wrapping_rem(b) as u64
+        }
+    })
 }
 
-/// REMU - Remainder Unsigned (RV64M)
-///
-/// Computes the remainder of rs1 divided by rs2 using 64-bit unsigned division.
-/// The remainder is written to rd.
-///
-/// # Operation
-/// rd = rs1 % rs2 (unsigned remainder)
+/// REMU - Remainder unsigned (RV64M): `% 0` -> dividend.
 #[inline]
 pub fn exec_remu(
     instr: &DecodedInstruction,
     state: &mut CoreState,
     _mem: &mut dyn MemoryInterface,
 ) -> Result<(), ExecuteError> {
-    let rs1 = instr.rs1.ok_or(ExecuteError::InvalidOperation)? as usize;
-    let rs2 = instr.rs2.ok_or(ExecuteError::InvalidOperation)? as usize;
-    let rd = instr.rd.ok_or(ExecuteError::InvalidOperation)? as usize;
-
-    let dividend = state.regs[rs1];
-    let divisor = state.regs[rs2];
-
-    let result = if divisor == 0 {
-        // Division by zero: dividend
-        dividend
-    } else {
-        dividend % divisor
-    };
-
-    if rd != 0 {
-        state.regs[rd] = result;
-    }
-    Ok(())
+    exec_rr(instr, state, |a, b| a.checked_rem(b).unwrap_or(a))
 }
 
 #[cfg(test)]
@@ -176,9 +88,7 @@ mod tests {
         }
     }
 
-    // ========================================
     // DIV Tests
-    // ========================================
 
     #[test]
     fn test_div_basic() {
@@ -253,9 +163,7 @@ mod tests {
         assert_eq!(state.regs[3], 7); // 43 / 6 = 7
     }
 
-    // ========================================
     // DIVU Tests
-    // ========================================
 
     #[test]
     fn test_divu_basic() {
@@ -300,9 +208,7 @@ mod tests {
         assert_eq!(state.regs[3], 0xFFFF_FFFF_FFFF_FFFF);
     }
 
-    // ========================================
     // REM Tests
-    // ========================================
 
     #[test]
     fn test_rem_basic() {
@@ -361,9 +267,7 @@ mod tests {
         assert_eq!(state.regs[3], 0); // Remainder is 0
     }
 
-    // ========================================
     // REMU Tests
-    // ========================================
 
     #[test]
     fn test_remu_basic() {
@@ -407,9 +311,7 @@ mod tests {
         assert_eq!(state.regs[3], 42); // Dividend unchanged
     }
 
-    // ========================================
     // Edge Cases
-    // ========================================
 
     #[test]
     fn test_div_one() {

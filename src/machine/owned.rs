@@ -116,6 +116,7 @@ impl OwnedMachine {
     /// It is zero on the native route, for a target that lets no host time
     /// pass, and for debug work, whose time is validated but neither charged
     /// nor totalled.
+    #[cfg(any(test, feature = "capi"))]
     pub(crate) fn transport_host_elapsed_femtoseconds(&self) -> u64 {
         self.domain().platform.transport_host_elapsed_femtoseconds()
     }
@@ -1236,6 +1237,7 @@ impl OwnedMachine {
     }
 
     /// quantum D3: the Hart's local time `L` of the installed domain.
+    #[cfg(any(test, feature = "capi"))]
     pub(crate) fn platform_local_time(&self) -> Result<u64, MachineError> {
         self.domain().platform.read_local_time()
     }

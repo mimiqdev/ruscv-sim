@@ -13,7 +13,13 @@ const AGENTS_MD_BUDGET: usize = 1_500;
 
 /// Markdown files allowed at the repository root. Investigation notes,
 /// reports and agent scratch do not belong there.
-const ROOT_MARKDOWN: &[&str] = &["AGENTS.md", "CHANGELOG.md", "CLAUDE.md", "README.md"];
+const ROOT_MARKDOWN: &[&str] = &[
+    "AGENTS.md",
+    "CHANGELOG.md",
+    "CLAUDE.md",
+    "README.md",
+    "README-zh.md",
+];
 
 /// `Status` values a current document may declare.
 const STATUS_VOCABULARY: &[&str] = &["Current", "Draft", "Research", "Accepted", "Historical"];

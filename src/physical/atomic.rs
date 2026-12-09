@@ -6,7 +6,6 @@ use std::fmt;
 
 use thiserror::Error;
 
-// -------------------------------------------------------------------------
 // A8 T1: the atomic operation envelope vocabulary (dev-plan §5.2 M1).
 //
 // One indivisible target-visible event per AMO/LR/SC, extending this port
@@ -15,7 +14,6 @@ use thiserror::Error;
 // transform representation, operand/result bytes, conditional status,
 // validation, and response binding.  Backends execute the critical section
 // and apply the Hart transform opaquely; they implement no ISA semantics.
-// -------------------------------------------------------------------------
 
 /// Maximum inline bytes of a committed-write bookkeeping snapshot.
 ///

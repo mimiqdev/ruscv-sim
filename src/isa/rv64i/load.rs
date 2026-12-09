@@ -1,34 +1,11 @@
-//! RV64I Load Operations
-//!
-//! This module implements the load instructions for RV64I:
-//! - LB: Load Byte (sign-extend)
-//! - LH: Load Halfword (sign-extend)
-//! - LW: Load Word (sign-extend)
-//! - LD: Load Doubleword
-//! - LBU: Load Byte Unsigned (zero-extend)
-//! - LHU: Load Halfword Unsigned (zero-extend)
-//! - LWU: Load Word Unsigned (zero-extend)
+//! RV64I integer load instructions (`LB`, `LH`, `LW`, `LD`, `LBU`, `LHU`, `LWU`).
 
 use crate::core::CoreState;
 use crate::decode::DecodedInstruction;
 use crate::execute::ExecuteError;
 use crate::memory::MemoryInterface;
 
-/// Execute load instructions (RV64I)
-///
-/// # Operations
-/// - LB: Load Byte, sign-extend to 64-bit
-/// - LH: Load Halfword, sign-extend to 64-bit
-/// - LW: Load Word, sign-extend to 64-bit
-/// - LD: Load Doubleword
-/// - LBU: Load Byte Unsigned, zero-extend
-/// - LHU: Load Halfword Unsigned, zero-extend
-/// - LWU: Load Word Unsigned, zero-extend
-///
-/// # Arguments
-/// * `instr` - Decoded instruction
-/// * `state` - Core state (registers)
-/// * `mem` - Memory interface
+/// Execute RV64I integer load instructions.
 #[inline]
 pub fn exec_load(
     instr: &DecodedInstruction,
@@ -41,27 +18,21 @@ pub fn exec_load(
         return Err(ExecuteError::InvalidOperation);
     };
 
-    let base = state.regs[rs1 as usize];
-    // Sign-extend the 12-bit immediate to 64 bits
-    let imm_sext = ((imm as i32) << 20 >> 20) as i64 as u64;
-    let addr = base.wrapping_add(imm_sext);
-
-    let funct3_val = funct3 as u8;
-    let value = match funct3_val {
-        0b000 => mem.read_byte_sext(addr)?, // LB
-        0b001 => mem.read_half_sext(addr)?, // LH
-        0b010 => mem.read_word_sext(addr)?, // LW
-        0b011 => mem.read_dword(addr)?,     // LD
-        0b100 => mem.read_byte_zext(addr)?, // LBU
-        0b101 => mem.read_half_zext(addr)?, // LHU
-        0b110 => mem.read_word_zext(addr)?, // LWU
+    let addr = state.regs[rs1 as usize].wrapping_add(((imm as i32) << 20 >> 20) as i64 as u64);
+    let value = match funct3 as u8 {
+        0b000 => mem.read_byte_sext(addr)?,
+        0b001 => mem.read_half_sext(addr)?,
+        0b010 => mem.read_word_sext(addr)?,
+        0b011 => mem.read_dword(addr)?,
+        0b100 => mem.read_byte_zext(addr)?,
+        0b101 => mem.read_half_zext(addr)?,
+        0b110 => mem.read_word_zext(addr)?,
         _ => return Err(ExecuteError::InvalidOperation),
     };
 
     if rd != 0 {
         state.regs[rd as usize] = value;
     }
-
     Ok(())
 }
 

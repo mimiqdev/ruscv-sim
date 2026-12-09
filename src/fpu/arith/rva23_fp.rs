@@ -56,10 +56,6 @@ const fn is_snan_f64(a: u64) -> bool {
     (a & 0x7FF8_0000_0000_0000) == 0x7FF0_0000_0000_0000 && (a & 0x0007_FFFF_FFFF_FFFF) != 0
 }
 
-// ============================================================================
-// Zfhmin: binary16 <-> binary32 / binary64 conversions
-// ============================================================================
-
 /// Exact widening `FCVT.S.H`: IEEE 754 binary16 -> binary32.
 pub fn f16_to_f32(a: u16) -> (u32, FpFlags) {
     let sign = u32::from((a >> 15) & 1);
@@ -261,9 +257,7 @@ pub fn f64_to_f16(a: u64, rm: Rounding) -> (u16, FpFlags) {
     round_pack_f16(sign, exp - 1023, sig, rm)
 }
 
-// ============================================================================
 // Zfa: FLI, FMINM/FMAXM, FLEQ/FLTQ, FROUND/FROUNDNX, FCVTMOD.W.D
-// ============================================================================
 
 /// 32-entry `FLI.S` constant table (RISC-V Zfa 1.0 / Spike `fli_s.h`).
 pub const FLI_S_TABLE: [u32; 32] = [
@@ -351,8 +345,7 @@ const fn total_order_key_f64(a: u64) -> i64 {
     (a ^ mask) as i64
 }
 
-/// `FMINM.S` (IEEE 754-2019 minimum): returns canonical NaN if either operand is NaN.
-pub fn fminm_s(a: u32, b: u32) -> (u32, FpFlags) {
+fn minmax_s(a: u32, b: u32, is_max: bool) -> (u32, FpFlags) {
     let flags = if is_snan_f32(a) || is_snan_f32(b) {
         FpFlags::NV
     } else {
@@ -361,149 +354,141 @@ pub fn fminm_s(a: u32, b: u32) -> (u32, FpFlags) {
     if is_nan_f32(a) || is_nan_f32(b) {
         return (CANONICAL_NAN_F32, flags);
     }
-    let res = if total_order_key_f32(a) <= total_order_key_f32(b) {
-        a
+    let pick_a = if is_max {
+        total_order_key_f32(a) >= total_order_key_f32(b)
     } else {
-        b
+        total_order_key_f32(a) <= total_order_key_f32(b)
     };
-    (res, flags)
+    (if pick_a { a } else { b }, flags)
+}
+
+fn minmax_d(a: u64, b: u64, is_max: bool) -> (u64, FpFlags) {
+    let flags = if is_snan_f64(a) || is_snan_f64(b) {
+        FpFlags::NV
+    } else {
+        FpFlags::empty()
+    };
+    if is_nan_f64(a) || is_nan_f64(b) {
+        return (CANONICAL_NAN_F64, flags);
+    }
+    let pick_a = if is_max {
+        total_order_key_f64(a) >= total_order_key_f64(b)
+    } else {
+        total_order_key_f64(a) <= total_order_key_f64(b)
+    };
+    (if pick_a { a } else { b }, flags)
+}
+
+/// `FMINM.S` (IEEE 754-2019 minimum): returns canonical NaN if either operand is NaN.
+pub fn fminm_s(a: u32, b: u32) -> (u32, FpFlags) {
+    minmax_s(a, b, false)
 }
 
 /// `FMAXM.S` (IEEE 754-2019 maximum): returns canonical NaN if either operand is NaN.
 pub fn fmaxm_s(a: u32, b: u32) -> (u32, FpFlags) {
-    let flags = if is_snan_f32(a) || is_snan_f32(b) {
-        FpFlags::NV
-    } else {
-        FpFlags::empty()
-    };
-    if is_nan_f32(a) || is_nan_f32(b) {
-        return (CANONICAL_NAN_F32, flags);
-    }
-    let res = if total_order_key_f32(a) >= total_order_key_f32(b) {
-        a
-    } else {
-        b
-    };
-    (res, flags)
+    minmax_s(a, b, true)
 }
 
 /// `FMINM.D` (IEEE 754-2019 minimum).
 pub fn fminm_d(a: u64, b: u64) -> (u64, FpFlags) {
-    let flags = if is_snan_f64(a) || is_snan_f64(b) {
-        FpFlags::NV
-    } else {
-        FpFlags::empty()
-    };
-    if is_nan_f64(a) || is_nan_f64(b) {
-        return (CANONICAL_NAN_F64, flags);
-    }
-    let res = if total_order_key_f64(a) <= total_order_key_f64(b) {
-        a
-    } else {
-        b
-    };
-    (res, flags)
+    minmax_d(a, b, false)
 }
 
 /// `FMAXM.D` (IEEE 754-2019 maximum).
 pub fn fmaxm_d(a: u64, b: u64) -> (u64, FpFlags) {
-    let flags = if is_snan_f64(a) || is_snan_f64(b) {
-        FpFlags::NV
-    } else {
-        FpFlags::empty()
-    };
-    if is_nan_f64(a) || is_nan_f64(b) {
-        return (CANONICAL_NAN_F64, flags);
+    minmax_d(a, b, true)
+}
+
+fn cmpq_s(a: u32, b: u32, strict: bool) -> (u32, FpFlags) {
+    if is_nan_f32(a) || is_nan_f32(b) {
+        let flags = if is_snan_f32(a) || is_snan_f32(b) {
+            FpFlags::NV
+        } else {
+            FpFlags::empty()
+        };
+        return (0, flags);
     }
-    let res = if total_order_key_f64(a) >= total_order_key_f64(b) {
-        a
+    let both_zero = ((a | b) & 0x7FFF_FFFF) == 0;
+    let ok = if strict {
+        !both_zero && total_order_key_f32(a) < total_order_key_f32(b)
     } else {
-        b
+        both_zero || total_order_key_f32(a) <= total_order_key_f32(b)
     };
-    (res, flags)
+    (u32::from(ok), FpFlags::empty())
+}
+
+fn cmpq_d(a: u64, b: u64, strict: bool) -> (u32, FpFlags) {
+    if is_nan_f64(a) || is_nan_f64(b) {
+        let flags = if is_snan_f64(a) || is_snan_f64(b) {
+            FpFlags::NV
+        } else {
+            FpFlags::empty()
+        };
+        return (0, flags);
+    }
+    let both_zero = ((a | b) & 0x7FFF_FFFF_FFFF_FFFF) == 0;
+    let ok = if strict {
+        !both_zero && total_order_key_f64(a) < total_order_key_f64(b)
+    } else {
+        both_zero || total_order_key_f64(a) <= total_order_key_f64(b)
+    };
+    (u32::from(ok), FpFlags::empty())
 }
 
 /// `FLEQ.S`: quiet `<=` comparison (raises `NV` only on sNaN, never on qNaN).
 pub fn fleq_s(a: u32, b: u32) -> (u32, FpFlags) {
-    if is_nan_f32(a) || is_nan_f32(b) {
-        let flags = if is_snan_f32(a) || is_snan_f32(b) {
-            FpFlags::NV
-        } else {
-            FpFlags::empty()
-        };
-        return (0, flags);
-    }
-    let both_zero = ((a | b) & 0x7FFF_FFFF) == 0;
-    let le = both_zero || total_order_key_f32(a) <= total_order_key_f32(b);
-    (u32::from(le), FpFlags::empty())
+    cmpq_s(a, b, false)
 }
 
 /// `FLTQ.S`: quiet `<` comparison (raises `NV` only on sNaN, never on qNaN).
 pub fn fltq_s(a: u32, b: u32) -> (u32, FpFlags) {
-    if is_nan_f32(a) || is_nan_f32(b) {
-        let flags = if is_snan_f32(a) || is_snan_f32(b) {
-            FpFlags::NV
-        } else {
-            FpFlags::empty()
-        };
-        return (0, flags);
-    }
-    let both_zero = ((a | b) & 0x7FFF_FFFF) == 0;
-    let lt = !both_zero && total_order_key_f32(a) < total_order_key_f32(b);
-    (u32::from(lt), FpFlags::empty())
+    cmpq_s(a, b, true)
 }
 
 /// `FLEQ.D`: quiet `<=` comparison.
 pub fn fleq_d(a: u64, b: u64) -> (u32, FpFlags) {
-    if is_nan_f64(a) || is_nan_f64(b) {
-        let flags = if is_snan_f64(a) || is_snan_f64(b) {
-            FpFlags::NV
-        } else {
-            FpFlags::empty()
-        };
-        return (0, flags);
-    }
-    let both_zero = ((a | b) & 0x7FFF_FFFF_FFFF_FFFF) == 0;
-    let le = both_zero || total_order_key_f64(a) <= total_order_key_f64(b);
-    (u32::from(le), FpFlags::empty())
+    cmpq_d(a, b, false)
 }
 
 /// `FLTQ.D`: quiet `<` comparison.
 pub fn fltq_d(a: u64, b: u64) -> (u32, FpFlags) {
-    if is_nan_f64(a) || is_nan_f64(b) {
-        let flags = if is_snan_f64(a) || is_snan_f64(b) {
-            FpFlags::NV
-        } else {
-            FpFlags::empty()
-        };
-        return (0, flags);
-    }
-    let both_zero = ((a | b) & 0x7FFF_FFFF_FFFF_FFFF) == 0;
-    let lt = !both_zero && total_order_key_f64(a) < total_order_key_f64(b);
-    (u32::from(lt), FpFlags::empty())
+    cmpq_d(a, b, true)
 }
 
-/// `FROUND.S` (`exact = false`) and `FROUNDNX.S` (`exact = true`).
-pub fn fround_s(a: u32, rm: Rounding, exact: bool) -> (u32, FpFlags) {
-    if is_nan_f32(a) {
-        let flags = if is_snan_f32(a) {
+struct FroundFmt {
+    sign_shift: u32,
+    exp_mask: u64,
+    frac_bits: u32,
+    bias: i32,
+    one_bits: u64,
+    canonical_nan: u64,
+}
+
+fn fround_bits(a: u64, rm: Rounding, exact: bool, fmt: FroundFmt) -> (u64, FpFlags) {
+    let sign_bit = a & (1u64 << fmt.sign_shift);
+    let sign = sign_bit != 0;
+    let abs_bits = a & ((1u64 << fmt.sign_shift) - 1);
+    let exp = ((a >> fmt.frac_bits) & fmt.exp_mask) as i32;
+    let frac = a & ((1u64 << fmt.frac_bits) - 1);
+
+    if exp == fmt.exp_mask as i32 {
+        if frac == 0 {
+            return (a, FpFlags::empty());
+        }
+        let quiet_bit = 1u64 << (fmt.frac_bits - 1);
+        let flags = if (frac & quiet_bit) == 0 {
             FpFlags::NV
         } else {
             FpFlags::empty()
         };
-        return (CANONICAL_NAN_F32, flags);
+        return (fmt.canonical_nan, flags);
     }
-    let sign = (a >> 31) != 0;
-    let sign_bit = a & 0x8000_0000;
-    let exp = ((a >> 23) & 0xFF) as i32;
-    let frac = a & 0x007F_FFFF;
-
-    if exp == 0xFF || (a & 0x7FFF_FFFF) == 0 {
+    if abs_bits == 0 {
         return (a, FpFlags::empty());
     }
 
-    let true_exp = exp - 127;
-    if true_exp >= 23 {
+    let true_exp = exp - fmt.bias;
+    if true_exp >= fmt.frac_bits as i32 {
         return (a, FpFlags::empty());
     }
 
@@ -516,75 +501,10 @@ pub fn fround_s(a: u32, rm: Rounding, exact: bool) -> (u32, FpFlags) {
             Rounding::Rmm => true_exp == -1,
             Rounding::Rne => true_exp == -1 && frac != 0,
         };
-        let mag = if round_to_one { 0x3F80_0000 } else { 0 };
-        return (sign_bit | mag, nx);
+        return (sign_bit | if round_to_one { fmt.one_bits } else { 0 }, nx);
     }
 
-    let frac_shift = (23 - true_exp) as u32;
-    let frac_mask = (1u32 << frac_shift) - 1;
-    let half_bit = 1u32 << (frac_shift - 1);
-    let rem = a & frac_mask;
-    if rem == 0 {
-        return (a, FpFlags::empty());
-    }
-    let trunc = a & !frac_mask;
-    let inc = match rm {
-        Rounding::Rtz => false,
-        Rounding::Rdn => sign,
-        Rounding::Rup => !sign,
-        Rounding::Rmm => rem >= half_bit,
-        Rounding::Rne => rem > half_bit || (rem == half_bit && ((trunc >> frac_shift) & 1) != 0),
-    };
-    let res = if inc {
-        trunc.wrapping_add(1u32 << frac_shift)
-    } else {
-        trunc
-    };
-    (res, nx)
-}
-
-/// `FROUND.D` (`exact = false`) and `FROUNDNX.D` (`exact = true`).
-pub fn fround_d(a: u64, rm: Rounding, exact: bool) -> (u64, FpFlags) {
-    if is_nan_f64(a) {
-        let flags = if is_snan_f64(a) {
-            FpFlags::NV
-        } else {
-            FpFlags::empty()
-        };
-        return (CANONICAL_NAN_F64, flags);
-    }
-    let sign = (a >> 63) != 0;
-    let sign_bit = a & 0x8000_0000_0000_0000;
-    let exp = ((a >> 52) & 0x7FF) as i32;
-    let frac = a & 0x000F_FFFF_FFFF_FFFF;
-
-    if exp == 0x7FF || (a & 0x7FFF_FFFF_FFFF_FFFF) == 0 {
-        return (a, FpFlags::empty());
-    }
-
-    let true_exp = exp - 1023;
-    if true_exp >= 52 {
-        return (a, FpFlags::empty());
-    }
-
-    let nx = if exact { FpFlags::NX } else { FpFlags::empty() };
-    if true_exp < 0 {
-        let round_to_one = match rm {
-            Rounding::Rtz => false,
-            Rounding::Rdn => sign,
-            Rounding::Rup => !sign,
-            Rounding::Rmm => true_exp == -1,
-            Rounding::Rne => true_exp == -1 && frac != 0,
-        };
-        let mag = if round_to_one {
-            0x3FF0_0000_0000_0000
-        } else {
-            0
-        };
-        return (sign_bit | mag, nx);
-    }
-
-    let frac_shift = (52 - true_exp) as u32;
+    let frac_shift = (fmt.frac_bits as i32 - true_exp) as u32;
     let frac_mask = (1u64 << frac_shift) - 1;
     let half_bit = 1u64 << (frac_shift - 1);
     let rem = a & frac_mask;
@@ -605,6 +525,41 @@ pub fn fround_d(a: u64, rm: Rounding, exact: bool) -> (u64, FpFlags) {
         trunc
     };
     (res, nx)
+}
+
+/// `FROUND.S` (`exact = false`) and `FROUNDNX.S` (`exact = true`).
+pub fn fround_s(a: u32, rm: Rounding, exact: bool) -> (u32, FpFlags) {
+    let (res, flags) = fround_bits(
+        u64::from(a),
+        rm,
+        exact,
+        FroundFmt {
+            sign_shift: 31,
+            exp_mask: 0xFF,
+            frac_bits: 23,
+            bias: 127,
+            one_bits: 0x3F80_0000,
+            canonical_nan: u64::from(CANONICAL_NAN_F32),
+        },
+    );
+    (res as u32, flags)
+}
+
+/// `FROUND.D` (`exact = false`) and `FROUNDNX.D` (`exact = true`).
+pub fn fround_d(a: u64, rm: Rounding, exact: bool) -> (u64, FpFlags) {
+    fround_bits(
+        a,
+        rm,
+        exact,
+        FroundFmt {
+            sign_shift: 63,
+            exp_mask: 0x7FF,
+            frac_bits: 52,
+            bias: 1023,
+            one_bits: 0x3FF0_0000_0000_0000,
+            canonical_nan: CANONICAL_NAN_F64,
+        },
+    )
 }
 
 /// `FCVTMOD.W.D`: modular RTZ conversion of binary64 to sign-extended 32-bit integer

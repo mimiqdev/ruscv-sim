@@ -1,45 +1,17 @@
 //! RV64C C1 Quadrant Jump Instruction
-//!
-//! This module implements the execution of C1 quadrant compressed jump
-//! instruction: C.J (unconditional jump).
 
 use crate::core::CoreState;
 use crate::execute::ExecuteError;
 
 /// Execute C.J - Unconditional jump (compressed)
-///
-/// Expands to: `jal x0, offset`
-///
-/// Performs an unconditional jump to the target address. The target address
-/// is calculated by adding the sign-extended 12-bit offset to the current PC.
-/// The offset is shifted left by 1 (halfword aligned).
-///
-/// Unlike C.JAL, this instruction does not save the return address.
-///
-/// # Arguments
-/// * `offset` - 12-bit signed offset (jump target, halfword aligned)
-/// * `state` - Core state
-///
-/// # Returns
-/// Result indicating success or execution error
-///
-/// # Example
-/// ```text
-/// // C.J 200  (PC = PC + 200)
-/// // Expands to: jal x0, 200
-/// ```
 pub fn exec_c_j(offset: i32, state: &mut CoreState) -> Result<(), ExecuteError> {
-    // Calculate target address
     let target = state.pc.wrapping_add(offset as u64);
 
-    // Check alignment (must be aligned to 2 bytes for compressed instructions)
     if !target.is_multiple_of(2) {
         return Err(ExecuteError::MisalignedAccess(target, 2));
     }
 
-    // Update PC to jump target
     state.pc = target;
-    // Mark that a jump was taken (used by step() to skip pc += 4)
     state.branch_taken = true;
     Ok(())
 }

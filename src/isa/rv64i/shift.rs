@@ -1,19 +1,10 @@
-//! RV64I Shift Operations
-//!
-//! This module implements the shift operations for RV64I:
-//! - Register shifts: SLL, SRL, SRA
-//! - Immediate shifts: SLLI, SRLI, SRAI
+//! RV64I register and immediate shift operations (`SLL[I]`, `SRL[I]`, `SRA[I]`).
 
 use crate::core::CoreState;
 use crate::decode::{DecodedInstruction, Funct3};
 use crate::execute::ExecuteError;
 
-/// Execute register-register shift operations (RV64I R-type)
-///
-/// # Operations
-/// - SLL: Shift Left Logical
-/// - SRL: Shift Right Logical
-/// - SRA: Shift Right Arithmetic
+/// Execute RV64I R-type shift operations (`SLL`, `SRL`, `SRA`).
 #[inline]
 pub fn exec_shift(
     instr: &DecodedInstruction,
@@ -26,42 +17,22 @@ pub fn exec_shift(
         return Err(ExecuteError::InvalidOperation);
     };
 
-    let rs1_val = state.regs[rs1 as usize];
-    let rs1_i64 = rs1_val as i64;
-    // RV64I uses lower 6 bits of rs2 for shift amount
+    let a = state.regs[rs1 as usize];
     let shamt = (state.regs[rs2 as usize] & 0x3F) as u32;
-
-    let result = if funct3 == Funct3::Sll {
-        // SLL (logical left shift)
-        rs1_val.wrapping_shl(shamt)
-    } else if funct3 == Funct3::SrlSra {
-        // Distinguish SRL (funct7=0) vs SRA (funct7=0x20)
-        if funct7 == 0 {
-            // SRL (logical right shift)
-            rs1_val.wrapping_shr(shamt)
-        } else if funct7 == 0x20 {
-            // SRA (arithmetic right shift)
-            rs1_i64.wrapping_shr(shamt) as u64
-        } else {
-            return Err(ExecuteError::InvalidOperation);
-        }
-    } else {
-        return Err(ExecuteError::InvalidOperation);
+    let result = match (funct3, funct7) {
+        (Funct3::Sll, _) => a.wrapping_shl(shamt),
+        (Funct3::SrlSra, 0) => a.wrapping_shr(shamt),
+        (Funct3::SrlSra, 0x20) => (a as i64).wrapping_shr(shamt) as u64,
+        _ => return Err(ExecuteError::InvalidOperation),
     };
 
     if rd != 0 {
         state.regs[rd as usize] = result;
     }
-
     Ok(())
 }
 
-/// Execute shift immediate operations (RV64I I-type)
-///
-/// # Operations
-/// - SLLI: Shift Left Logical Immediate
-/// - SRLI: Shift Right Logical Immediate
-/// - SRAI: Shift Right Arithmetic Immediate
+/// Execute RV64I I-type shift operations (`SLLI`, `SRLI`, `SRAI`).
 #[inline]
 pub fn exec_shift_imm(
     instr: &DecodedInstruction,
@@ -74,24 +45,15 @@ pub fn exec_shift_imm(
         return Err(ExecuteError::InvalidOperation);
     };
 
-    // RV64I uses 6-bit shamt (imm[5:0])
+    let a = state.regs[rs1 as usize];
     let shamt = imm & 0x3F;
-    let rs1_val = state.regs[rs1 as usize];
-    let rs1_i64 = rs1_val as i64;
-
     let result = match funct3 {
-        Funct3::Sll => {
-            // SLLI
-            rs1_val.wrapping_shl(shamt)
-        }
-        Funct3::SrlSra => {
-            // Distinguish SRLI (funct7=0x00) vs SRAI (funct7=0x20)
-            match instr.funct7 {
-                Some(f7) if (f7 & 0x20) == 0 => rs1_val.wrapping_shr(shamt), // SRLI
-                Some(f7) if (f7 & 0x20) != 0 => rs1_i64.wrapping_shr(shamt) as u64, // SRAI
-                _ => return Err(ExecuteError::InvalidOperation),
-            }
-        }
+        Funct3::Sll => a.wrapping_shl(shamt),
+        Funct3::SrlSra => match instr.funct7 {
+            Some(f7) if (f7 & 0x20) == 0 => a.wrapping_shr(shamt),
+            Some(_) => (a as i64).wrapping_shr(shamt) as u64,
+            None => return Err(ExecuteError::InvalidOperation),
+        },
         _ => return Err(ExecuteError::InvalidOperation),
     };
 

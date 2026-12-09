@@ -82,100 +82,41 @@ pub(crate) fn exec_amo_rmw(
     Ok(())
 }
 
-/// AMOSWAP.W - Atomic Swap (32-bit, typed compatibility route)
-///
-/// Atomically swaps `rs2`'s low 32 bits with the word at `rs1`, returning the
-/// old word sign-extended into `rd`.
-#[inline]
-pub fn exec_amoswap(
-    instr: &DecodedInstruction,
-    state: &mut CoreState,
-    mem: &mut dyn MemoryInterface,
-) -> Result<(), ExecuteError> {
-    exec_amo_rmw(instr, state, mem, AmoOperation::Swap, AmoWidth::Word)
+macro_rules! def_amo_w {
+    ($(#[doc = $doc:expr] $name:ident => $op:ident),+ $(,)?) => {
+        $(
+            #[doc = $doc]
+            #[inline]
+            pub fn $name(
+                instr: &DecodedInstruction,
+                state: &mut CoreState,
+                mem: &mut dyn MemoryInterface,
+            ) -> Result<(), ExecuteError> {
+                exec_amo_rmw(instr, state, mem, AmoOperation::$op, AmoWidth::Word)
+            }
+        )+
+    };
 }
 
-/// AMOADD.W - Atomic Add (32-bit, typed compatibility route)
-///
-/// Atomically adds `rs2`'s low 32 bits to the word at `rs1`, returning the
-/// old word sign-extended into `rd`.
-#[inline]
-pub fn exec_amoadd(
-    instr: &DecodedInstruction,
-    state: &mut CoreState,
-    mem: &mut dyn MemoryInterface,
-) -> Result<(), ExecuteError> {
-    exec_amo_rmw(instr, state, mem, AmoOperation::Add, AmoWidth::Word)
-}
-
-/// AMOAND.W - Atomic And (32-bit, typed compatibility route)
-#[inline]
-pub fn exec_amoand(
-    instr: &DecodedInstruction,
-    state: &mut CoreState,
-    mem: &mut dyn MemoryInterface,
-) -> Result<(), ExecuteError> {
-    exec_amo_rmw(instr, state, mem, AmoOperation::BitAnd, AmoWidth::Word)
-}
-
-/// AMOOR.W - Atomic Or (32-bit, typed compatibility route)
-#[inline]
-pub fn exec_amoor(
-    instr: &DecodedInstruction,
-    state: &mut CoreState,
-    mem: &mut dyn MemoryInterface,
-) -> Result<(), ExecuteError> {
-    exec_amo_rmw(instr, state, mem, AmoOperation::BitOr, AmoWidth::Word)
-}
-
-/// AMOXOR.W - Atomic Xor (32-bit, typed compatibility route)
-#[inline]
-pub fn exec_amoxor(
-    instr: &DecodedInstruction,
-    state: &mut CoreState,
-    mem: &mut dyn MemoryInterface,
-) -> Result<(), ExecuteError> {
-    exec_amo_rmw(instr, state, mem, AmoOperation::BitXor, AmoWidth::Word)
-}
-
-/// AMOMAX.W - Atomic Max Signed (32-bit, typed compatibility route)
-#[inline]
-pub fn exec_amomax(
-    instr: &DecodedInstruction,
-    state: &mut CoreState,
-    mem: &mut dyn MemoryInterface,
-) -> Result<(), ExecuteError> {
-    exec_amo_rmw(instr, state, mem, AmoOperation::Max, AmoWidth::Word)
-}
-
-/// AMOMIN.W - Atomic Min Signed (32-bit, typed compatibility route)
-#[inline]
-pub fn exec_amomin(
-    instr: &DecodedInstruction,
-    state: &mut CoreState,
-    mem: &mut dyn MemoryInterface,
-) -> Result<(), ExecuteError> {
-    exec_amo_rmw(instr, state, mem, AmoOperation::Min, AmoWidth::Word)
-}
-
-/// AMOMAXU.W - Atomic Max Unsigned (32-bit, typed compatibility route)
-#[inline]
-pub fn exec_amomaxu(
-    instr: &DecodedInstruction,
-    state: &mut CoreState,
-    mem: &mut dyn MemoryInterface,
-) -> Result<(), ExecuteError> {
-    exec_amo_rmw(instr, state, mem, AmoOperation::Maxu, AmoWidth::Word)
-}
-
-/// AMOMINU.W - Atomic Min Unsigned (32-bit, typed compatibility route)
-#[inline]
-pub fn exec_amominu(
-    instr: &DecodedInstruction,
-    state: &mut CoreState,
-    mem: &mut dyn MemoryInterface,
-) -> Result<(), ExecuteError> {
-    exec_amo_rmw(instr, state, mem, AmoOperation::Minu, AmoWidth::Word)
+def_amo_w! {
+    /// AMOSWAP.W - Atomic Swap (32-bit, typed compatibility route)
+    exec_amoswap => Swap,
+    /// AMOADD.W - Atomic Add (32-bit, typed compatibility route)
+    exec_amoadd => Add,
+    /// AMOAND.W - Atomic And (32-bit, typed compatibility route)
+    exec_amoand => BitAnd,
+    /// AMOOR.W - Atomic Or (32-bit, typed compatibility route)
+    exec_amoor => BitOr,
+    /// AMOXOR.W - Atomic Xor (32-bit, typed compatibility route)
+    exec_amoxor => BitXor,
+    /// AMOMAX.W - Atomic Max Signed (32-bit, typed compatibility route)
+    exec_amomax => Max,
+    /// AMOMIN.W - Atomic Min Signed (32-bit, typed compatibility route)
+    exec_amomin => Min,
+    /// AMOMAXU.W - Atomic Max Unsigned (32-bit, typed compatibility route)
+    exec_amomaxu => Maxu,
+    /// AMOMINU.W - Atomic Min Unsigned (32-bit, typed compatibility route)
+    exec_amominu => Minu,
 }
 
 #[cfg(test)]
@@ -213,9 +154,7 @@ mod tests {
         }
     }
 
-    // ========================================
     // AMOADD Tests
-    // ========================================
 
     #[test]
     fn test_amoadd_basic() {
@@ -269,9 +208,7 @@ mod tests {
         assert_eq!(mem.read_word(0x100).unwrap(), 100);
     }
 
-    // ========================================
     // AMOAND Tests
-    // ========================================
 
     #[test]
     fn test_amoand_basic() {
@@ -307,9 +244,7 @@ mod tests {
         assert_eq!(mem.read_word(0x100).unwrap(), 0xABCD_EF01);
     }
 
-    // ========================================
     // AMOOR Tests
-    // ========================================
 
     #[test]
     fn test_amoor_basic() {
@@ -345,9 +280,7 @@ mod tests {
         assert_eq!(mem.read_word(0x100).unwrap(), 0x8000_0001);
     }
 
-    // ========================================
     // AMOXOR Tests
-    // ========================================
 
     #[test]
     fn test_amoxor_basic() {
@@ -384,9 +317,7 @@ mod tests {
         assert_eq!(mem.read_word(0x100).unwrap(), 0x55);
     }
 
-    // ========================================
     // AMOMAX Tests (signed)
-    // ========================================
 
     #[test]
     fn test_amomax_basic() {
@@ -438,9 +369,7 @@ mod tests {
         assert_eq!(mem.read_word(0x100).unwrap(), 0x7FFF_FFFF);
     }
 
-    // ========================================
     // AMOMIN Tests (signed)
-    // ========================================
 
     #[test]
     fn test_amomin_basic() {
@@ -475,9 +404,7 @@ mod tests {
         assert_eq!(mem.read_word(0x100).unwrap(), 0xFFFF_FFF6); // min(-10, 5) = -10
     }
 
-    // ========================================
     // AMOMAXU Tests (unsigned)
-    // ========================================
 
     #[test]
     fn test_amomaxu_basic() {
@@ -512,9 +439,7 @@ mod tests {
         assert_eq!(mem.read_word(0x100).unwrap(), 0xFFFF_FFFF);
     }
 
-    // ========================================
     // AMOMINU Tests (unsigned)
-    // ========================================
 
     #[test]
     fn test_amominu_basic() {
@@ -549,9 +474,7 @@ mod tests {
         assert_eq!(mem.read_word(0x100).unwrap(), 1); // min(0xFFFFFFFF, 1) = 1
     }
 
-    // ========================================
     // AMOSWAP Tests
-    // ========================================
 
     #[test]
     fn test_amoswap_basic() {
@@ -570,9 +493,7 @@ mod tests {
         assert_eq!(mem.read_word(0x100).unwrap(), 6, "memory receives rs2");
     }
 
-    // ========================================
     // Cross-cutting behavior
-    // ========================================
 
     #[test]
     fn test_amo_x0_dest() {

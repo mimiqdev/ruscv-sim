@@ -1,33 +1,10 @@
 //! RV64C C1 Quadrant Shift Instructions
-//!
-//! This module implements the execution of C1 quadrant compressed shift
-//! immediate instructions: C.SRLI and C.SRAI.
 
 use crate::core::CoreState;
 use crate::execute::ExecuteError;
 
 /// Execute C.SRLI - Shift right logical immediate (compressed)
-///
-/// Expands to: `srli rd', rd', shamt[5:0]`
-///
-/// Performs a logical right shift of the value in register `rd'` by the
-/// immediate value `shamt`. The vacated bits are filled with zeros.
-///
-/// # Arguments
-/// * `rd` - Destination and source register (compressed, 8-15)
-/// * `shamt` - Shift amount (0-63 for RV64)
-/// * `state` - Core state
-///
-/// # Returns
-/// Result indicating success or execution error
-///
-/// # Example
-/// ```text
-/// // C.SRLI x8, 4  (x8 = x8 >> 4, logical)
-/// // Expands to: srli x8, x8, 4
-/// ```
 pub fn exec_c_srli(rd: u8, shamt: u32, state: &mut CoreState) -> Result<(), ExecuteError> {
-    // For RV64, shamt can be 0-63
     if shamt > 63 {
         return Err(ExecuteError::InvalidOperation);
     }
@@ -40,27 +17,7 @@ pub fn exec_c_srli(rd: u8, shamt: u32, state: &mut CoreState) -> Result<(), Exec
 }
 
 /// Execute C.SRAI - Shift right arithmetic immediate (compressed)
-///
-/// Expands to: `srai rd', rd', shamt[5:0]`
-///
-/// Performs an arithmetic right shift of the value in register `rd'` by the
-/// immediate value `shamt`. The vacated bits are filled with the sign bit (bit 63).
-///
-/// # Arguments
-/// * `rd` - Destination and source register (compressed, 8-15)
-/// * `shamt` - Shift amount (0-63 for RV64)
-/// * `state` - Core state
-///
-/// # Returns
-/// Result indicating success or execution error
-///
-/// # Example
-/// ```text
-/// // C.SRAI x8, 4  (x8 = x8 >> 4, arithmetic)
-/// // Expands to: srai x8, x8, 4
-/// ```
 pub fn exec_c_srai(rd: u8, shamt: u32, state: &mut CoreState) -> Result<(), ExecuteError> {
-    // For RV64, shamt can be 0-63
     if shamt > 63 {
         return Err(ExecuteError::InvalidOperation);
     }
@@ -73,31 +30,11 @@ pub fn exec_c_srai(rd: u8, shamt: u32, state: &mut CoreState) -> Result<(), Exec
 }
 
 /// Execute C.SLLI - Shift left logical immediate (compressed, C2 quadrant)
-///
-/// Expands to: `slli rd, rd, shamt[5:0]`
-///
-/// Performs a logical left shift of the value in register `rd` by the
-/// immediate value `shamt`. The vacated bits are filled with zeros.
-///
-/// # Arguments
-/// * `rd` - Destination and source register (0-31, but 0 is reserved)
-/// * `shamt` - Shift amount (0-63 for RV64)
-/// * `state` - Core state
-///
-/// # Returns
-/// Result indicating success or execution error
-///
-/// # Example
-/// ```text
-/// // C.SLLI x5, 4  (x5 = x5 << 4)
-/// // Expands to: slli x5, x5, 4
-/// ```
 pub fn exec_c_slli(rd: u8, shamt: u32, state: &mut CoreState) -> Result<(), ExecuteError> {
     if rd == 0 {
         return Err(ExecuteError::InvalidOperation);
     }
 
-    // For RV64, shamt can be 0-63
     if shamt > 63 {
         return Err(ExecuteError::InvalidOperation);
     }

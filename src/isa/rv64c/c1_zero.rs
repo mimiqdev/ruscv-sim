@@ -1,52 +1,15 @@
 //! RV64C C1 Quadrant Zero/Hint Instructions
-//!
-//! This module implements the execution of C1 quadrant compressed instructions
-//! that operate on x0 or serve as hints: C.NOP.
 
 use crate::core::CoreState;
 use crate::execute::ExecuteError;
 
 /// Execute C.NOP - No operation (compressed)
-///
-/// Expands to: `addi x0, x0, 0`
-///
-/// Performs no operation. This is a pseudo-instruction that is encoded as
-/// C.ADDI x0, 0, which is a hint instruction that does not change any
-/// architectural state.
-///
-/// C.NOP is useful for padding code or alignment purposes.
-///
-/// # Arguments
-/// * `state` - Core state (unused, but kept for API consistency)
-///
-/// # Returns
-/// Always returns Ok(())
-///
-/// # Example
-/// ```text
-/// // C.NOP (no operation)
-/// // Expands to: addi x0, x0, 0
-/// ```
 pub fn exec_c_nop(_state: &mut CoreState) -> Result<(), ExecuteError> {
-    // No operation - x0 is hardwired to zero and cannot be modified
     Ok(())
 }
 
 /// Execute C.ADDI with rd=x0 (hint instruction)
-///
-/// When C.ADDI has rd=x0, it is defined as a hint instruction that does
-/// not modify any architectural state. Different immediate values may
-/// encode different hints in future extensions.
-///
-/// # Arguments
-/// * `imm` - 6-bit immediate (may encode hint type)
-/// * `state` - Core state (unused, but kept for API consistency)
-///
-/// # Returns
-/// Always returns Ok(())
 pub fn exec_c_addi_hint(imm: u32, _state: &mut CoreState) -> Result<(), ExecuteError> {
-    // For now, all hints with rd=x0 are treated as NOPs
-    // The immediate value is ignored but could be used for future hint extensions
     let _ = imm; // Explicitly ignore imm for now
     Ok(())
 }

@@ -1,28 +1,11 @@
-//! RV64I Store Operations
-//!
-//! This module implements the store instructions for RV64I:
-//! - SB: Store Byte
-//! - SH: Store Halfword
-//! - SW: Store Word
-//! - SD: Store Doubleword
+//! RV64I integer store instructions (`SB`, `SH`, `SW`, `SD`).
 
 use crate::core::CoreState;
 use crate::decode::DecodedInstruction;
 use crate::execute::ExecuteError;
 use crate::memory::MemoryInterface;
 
-/// Execute store instructions (RV64I)
-///
-/// # Operations
-/// - SB: Store Byte
-/// - SH: Store Halfword
-/// - SW: Store Word
-/// - SD: Store Doubleword
-///
-/// # Arguments
-/// * `instr` - Decoded instruction
-/// * `state` - Core state (registers)
-/// * `mem` - Memory interface
+/// Execute RV64I integer store instructions.
 #[inline]
 pub fn exec_store(
     instr: &DecodedInstruction,
@@ -35,21 +18,15 @@ pub fn exec_store(
         return Err(ExecuteError::InvalidOperation);
     };
 
-    let base = state.regs[rs1 as usize];
-    // Sign-extend the 12-bit immediate to 64 bits
-    let imm_sext = ((imm as i32) << 20 >> 20) as i64 as u64;
-    let addr = base.wrapping_add(imm_sext);
+    let addr = state.regs[rs1 as usize].wrapping_add(((imm as i32) << 20 >> 20) as i64 as u64);
     let value = state.regs[rs2 as usize];
-
-    let funct3_val = funct3 as u8;
-    match funct3_val {
-        0b000 => mem.write_byte(addr, value as u8)?,  // SB
-        0b001 => mem.write_half(addr, value as u16)?, // SH
-        0b010 => mem.write_word(addr, value as u32)?, // SW
-        0b011 => mem.write_dword(addr, value)?,       // SD
+    match funct3 as u8 {
+        0b000 => mem.write_byte(addr, value as u8)?,
+        0b001 => mem.write_half(addr, value as u16)?,
+        0b010 => mem.write_word(addr, value as u32)?,
+        0b011 => mem.write_dword(addr, value)?,
         _ => return Err(ExecuteError::InvalidOperation),
     }
-
     Ok(())
 }
 
