@@ -514,6 +514,8 @@ fn e2_zicsr_read_write_counts_and_old_value_with_observation_on_and_off() {
             enc_csr(0b011, 14, CSR_RO_ID, 7),
             // 16: CSRRCI x14, CSR_RO_ID, 1 -> RO rejection (0 reads, 0 writes)
             enc_csr(0b111, 14, CSR_RO_ID, 1),
+            // 17: CSRRWI x15, CSR_ACC, 5 -> (1 read, 1 write), old_value = Some(14)
+            enc_csr(0b101, 15, CSR_ACC, 5),
         ];
 
         let mut core = core_with_code(&program, IsaProfile::Rv64imafdc, vec![ext]);
@@ -643,6 +645,23 @@ fn e2_zicsr_read_write_counts_and_old_value_with_observation_on_and_off() {
                 "case {idx} must trap IllegalInstruction"
             );
             check_counts(0, 0, "RO CSRRC/CSRRCI rejection");
+        }
+
+        // 17: CSRRWI x15, CSR_ACC, 5 -> (1 read, 1 write), rd receives old value 14
+        core.state_mut().pc = 68;
+        let t17 = core.step_transition(observe);
+        assert!(matches!(t17.outcome, StepOutcome::InstructionRetired(_)));
+        check_counts(1, 1, "CSRRWI rd!=x0");
+        assert_eq!(core.state().regs[15], 14);
+        assert_eq!(core.state().csr.read(CSR_ACC).unwrap(), 5);
+        if observe {
+            let Observation::Commit(rec) = t17.observation.unwrap() else {
+                panic!("expected commit");
+            };
+            let acc = rec.effects.csr.iter().find(|c| c.addr == CSR_ACC).unwrap();
+            assert_eq!(acc.old_value, Some(14));
+            assert_eq!(acc.new_value, 5);
+            assert!(acc.wrote);
         }
     }
 }
@@ -1369,10 +1388,11 @@ fn e3_swallowed_budget_or_unknown_completion_still_fails_and_blocks_machine_gran
         ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
             let base = host.read_gpr(1);
             match instr.claim_index {
-                // Attempts 2 loads (exceeding budget of 1), SWALLOWS the error, and returns Ok!
+                // Attempts 3 loads (exceeding budget of 1), SWALLOWS the error, and returns Ok!
                 0 => {
                     let _ = host.load(base, PhysicalWidth::Doubleword);
                     let _ = host.load(base.wrapping_add(8), PhysicalWidth::Doubleword);
+                    let _ = host.load(base.wrapping_add(16), PhysicalWidth::Doubleword);
                     Ok(ExtensionExecOutcome::default())
                 }
                 // Issues a 1-chunk store via store_multi_chunk (which hits UnknownCompletion),
@@ -1407,16 +1427,62 @@ fn e3_swallowed_budget_or_unknown_completion_still_fails_and_blocks_machine_gran
         },
     }));
 
-    // 1. Swallowed budget overshoot MUST still return SimulatorFailure!
-    let mut core = core_with_code(
-        &[enc_custom0(0, 0, 1, 0)],
-        IsaProfile::Rva23Scalar,
-        vec![ext.clone()],
-    );
+    // 1. Swallowed budget overshoot MUST still return SimulatorFailure and issue zero
+    //    backend data requests after the budget latch trips!
+    use ruscv_sim::physical::{
+        AtomicAccess, AtomicAccessError, AtomicRequest, AtomicResponse, NativeRamBackend,
+        PhysicalAccess, PhysicalAccessError, PhysicalRequest, PhysicalResponse,
+        ValidatedPhysicalAccess,
+    };
+    struct CountingDataPort {
+        inner: ValidatedPhysicalAccess<NativeRamBackend>,
+        data_requests: Arc<AtomicUsize>,
+    }
+    impl PhysicalAccess for CountingDataPort {
+        fn access(
+            &mut self,
+            request: PhysicalRequest,
+        ) -> Result<PhysicalResponse, PhysicalAccessError> {
+            self.data_requests.fetch_add(1, Ordering::SeqCst);
+            self.inner.access(request)
+        }
+    }
+    impl AtomicAccess for CountingDataPort {
+        fn access_atomic(
+            &mut self,
+            request: AtomicRequest<'_>,
+        ) -> Result<AtomicResponse, AtomicAccessError> {
+            self.data_requests.fetch_add(1, Ordering::SeqCst);
+            self.inner.access_atomic(request)
+        }
+    }
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    ram.lock()
+        .unwrap()
+        .write_word(0, enc_custom0(0, 0, 1, 0))
+        .unwrap();
+    let data_requests = Arc::new(AtomicUsize::new(0));
+    let port_i = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
+        NativeRamBackend::new(ram.clone(), 0, 0x4000),
+    )));
+    let port_d = Arc::new(Mutex::new(CountingDataPort {
+        inner: ValidatedPhysicalAccess::new(NativeRamBackend::new(ram.clone(), 0, 0x4000)),
+        data_requests: data_requests.clone(),
+    }));
+    let mut core = RiscvCore::new_with_physical_ports(ram.clone(), ram, port_i, port_d);
+    core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_extensions(vec![ext.clone()], CompositionRoute::Bounded)
+        .unwrap();
+    core.reset(0, 0);
     core.state_mut().regs[1] = 0x1000;
     assert!(
         matches!(core.step_outcome(), StepOutcome::SimulatorFailure(_)),
         "Hart-latched budget overshoot must override handler Ok return"
+    );
+    assert_eq!(
+        data_requests.load(Ordering::SeqCst),
+        1,
+        "only the first in-budget load may reach the backend; swallowed budget overshoot must block subsequent requests"
     );
 
     // 2. Swallowed UnknownCompletion at the deterministic Machine/TLM grant boundary:
@@ -2044,6 +2110,16 @@ fn e2_public_elf_counting_bank_matrix_with_observation_on_and_off() {
             enc_csr(0b001, 2, CSR_ACC, 3),
             // CSRRWI x0, CSR_ACC, 7 -> (0, 1)
             enc_csr(0b101, 0, CSR_ACC, 7),
+            // CSRRWI x14, CSR_ACC, 5 -> (1, 1), delivers old value 7 to x14
+            enc_csr(0b101, 14, CSR_ACC, 5),
+            // auipc x15, 0 (PC = ram_base + 0x18) + sd x14, 0x1E8(x15) -> RAM offset 0x200
+            (15u32 << 7) | 0x17,
+            ((0x1E8u32 >> 5) << 25)
+                | (14u32 << 20)
+                | (15u32 << 15)
+                | (0b011u32 << 12)
+                | ((0x1E8u32 & 0x1F) << 7)
+                | 0x23,
             // CSRRS x4, CSR_ACC, x0 -> (1, 0)
             enc_csr(0b010, 4, CSR_ACC, 0),
             // CSRRC x5, CSR_ACC, x0 -> (1, 0)
@@ -2078,6 +2154,9 @@ fn e2_public_elf_counting_bank_matrix_with_observation_on_and_off() {
             (0, 1, true),  // CSRRW rd=x0
             (1, 1, true),  // CSRRW rd!=x0
             (0, 1, true),  // CSRRWI rd=x0
+            (1, 1, true),  // CSRRWI rd!=x0
+            (0, 0, true),  // auipc x15, 0
+            (0, 0, true),  // sd x14, 0x1E8(x15)
             (1, 0, true),  // CSRRS rs1=x0
             (1, 0, true),  // CSRRC rs1=x0
             (1, 0, true),  // CSRRSI uimm=0
@@ -2111,8 +2190,270 @@ fn e2_public_elf_counting_bank_matrix_with_observation_on_and_off() {
                 (exp_r, exp_w),
                 "ELF step {i} (observe={observe}) read/write count mismatch"
             );
+            if i == 5 && observe {
+                let Observation::Commit(ref rec) = turn.hart().observation.as_ref().unwrap() else {
+                    panic!("expected CommitRecord for CSRRWI rd!=x0");
+                };
+                let acc = rec.effects.csr.iter().find(|c| c.addr == CSR_ACC).unwrap();
+                assert_eq!(acc.old_value, Some(7));
+                assert_eq!(acc.new_value, 5);
+                assert!(acc.wrote);
+            }
             reads.store(0, Ordering::SeqCst);
             writes.store(0, Ordering::SeqCst);
         }
+        let observed_x14 =
+            u64::from_le_bytes(machine.read_mem(0x200, 8).unwrap().try_into().unwrap());
+        assert_eq!(
+            observed_x14, 7,
+            "CSRRWI rd!=x0 must deliver old CSR value to rd (observe={observe})"
+        );
+    }
+}
+
+#[test]
+fn e3_swallowed_translation_trap_rolls_back_earlier_store_and_preserves_trap_observation() {
+    use ruscv_sim::physical::{NativeRamBackend, ValidatedPhysicalAccess};
+
+    #[derive(Debug)]
+    struct StoreThenSwallowedLoadFaultExt(ExtensionDescriptor);
+    impl IsaExtension for StoreThenSwallowedLoadFaultExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.0
+        }
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            let mapped = host.read_gpr(1);
+            let unmapped = host.read_gpr(2);
+            // Queue a valid store, then trigger a load on an unmapped Sv39 page (which flushes
+            // the earlier store before translating `unmapped`), SWALLOW the trap, attempt another
+            // store, and return Ok.
+            host.store(
+                mapped,
+                PhysicalWidth::Doubleword,
+                &0x1111_2222_3333_4444u64.to_le_bytes(),
+            )?;
+            let _ = host.load(unmapped, PhysicalWidth::Doubleword);
+            let _ = host.store(
+                mapped.wrapping_add(8),
+                PhysicalWidth::Doubleword,
+                &0x9999_8888_7777_6666u64.to_le_bytes(),
+            );
+            Ok(ExtensionExecOutcome::default())
+        }
+    }
+
+    let ext = Arc::new(StoreThenSwallowedLoadFaultExt(ExtensionDescriptor {
+        id: ExtensionId::new("swallowed-tr-trap", "1.0"),
+        class: ExtensionClass::Custom,
+        encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
+        csrs: vec![],
+        has_state: false,
+        tracks_xs: false,
+        program_buffer_eligible: false,
+        budget: TransactionBudget {
+            max_data_translations: 3,
+            max_data_transactions: 6,
+        },
+    }));
+
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x20000)));
+    {
+        let mut m = ram.lock().unwrap();
+        m.write_word(0x0000, enc_custom0(0, 0, 1, 2)).unwrap();
+        // L2 at PA 0x2000 -> L1 at PA 0x3000 -> L0 at PA 0x4000
+        m.write_dword(0x2000, ((0x3000u64 >> 12) << 10) | 0x1)
+            .unwrap();
+        m.write_dword(0x3000, ((0x4000u64 >> 12) << 10) | 0x1)
+            .unwrap();
+        // VPN0 = 0 (code): V|R|W|X|A|D
+        m.write_dword(0x4000, 0xCF).unwrap();
+        // VPN0 = 0x10 (VA 0x10000 -> PA 0x10000): V|R|W|U|A|D
+        m.write_dword(0x4000 + 0x10 * 8, ((0x10000u64 >> 12) << 10) | 0xD7)
+            .unwrap();
+        // VPN0 = 0x11 (VA 0x11000): unmapped -> LoadPageFault
+        m.write_dword(0x4000 + 0x11 * 8, 0).unwrap();
+        // Seed backing bytes at PA 0x10000
+        m.write_dword(0x10000, 0xAAAA_BBBB_CCCC_DDDD).unwrap();
+        m.write_dword(0x10008, 0).unwrap();
+    }
+
+    let port_i = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
+        NativeRamBackend::new(ram.clone(), 0, 0x20000),
+    )));
+    let port_d = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
+        NativeRamBackend::new(ram.clone(), 0, 0x20000),
+    )));
+    let mut core = RiscvCore::new_with_physical_ports(ram.clone(), ram.clone(), port_i, port_d);
+    core.set_isa_profile(IsaProfile::Rva23Scalar);
+    core.set_extensions(vec![ext], CompositionRoute::UnboundedNative)
+        .unwrap();
+    core.reset(0, 0);
+    let satp = (8u64 << 60) | (0x2000u64 >> 12);
+    core.state_mut().csr.write(supervisor::SATP, satp).unwrap();
+    let mstat = core.state().csr.read(machine::MSTATUS).unwrap();
+    core.state_mut()
+        .csr
+        .write(machine::MSTATUS, mstat | mstatus::SUM)
+        .unwrap();
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().regs[1] = 0x10000;
+    core.state_mut().regs[2] = 0x11000;
+
+    let tr = core.step_transition(true);
+    let StepOutcome::TrapEntered(trap) = tr.outcome else {
+        panic!("expected LoadPageFault trap, got {:?}", tr.outcome);
+    };
+    assert_eq!(trap.cause, Trap::Exception(ExceptionCause::LoadPageFault));
+    assert_eq!(trap.mtval, 0x11000);
+    assert_eq!(
+        ram.lock().unwrap().read_dword(0x10000).unwrap(),
+        0xAAAA_BBBB_CCCC_DDDD,
+        "flushed store before swallowed translation trap must be rolled back"
+    );
+    assert_eq!(
+        ram.lock().unwrap().read_dword(0x10008).unwrap(),
+        0,
+        "post-trap store attempt must not commit"
+    );
+    let Observation::Trap(trap_rec) = tr.observation.unwrap() else {
+        panic!("expected TrapRecord");
+    };
+    assert!(
+        trap_rec
+            .effects
+            .memory
+            .iter()
+            .all(|m| m.implicit || m.write.is_none()),
+        "TrapRecord must not contain any explicit write effects: {:?}",
+        trap_rec.effects.memory
+    );
+}
+
+#[test]
+fn e3_extension_access_enforces_physical_storage_alignment_like_standard_hart() {
+    use ruscv_sim::physical::{
+        AtomicAccess, AtomicAccessError, AtomicRequest, AtomicResponse, NativeRamBackend,
+        PhysicalAccess, PhysicalAccessError, PhysicalRequest, PhysicalResponse,
+        ValidatedPhysicalAccess,
+    };
+
+    struct CountingDataPort {
+        inner: ValidatedPhysicalAccess<NativeRamBackend>,
+        requests: Arc<AtomicUsize>,
+    }
+    impl PhysicalAccess for CountingDataPort {
+        fn access(
+            &mut self,
+            request: PhysicalRequest,
+        ) -> Result<PhysicalResponse, PhysicalAccessError> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            self.inner.access(request)
+        }
+    }
+    impl AtomicAccess for CountingDataPort {
+        fn access_atomic(
+            &mut self,
+            request: AtomicRequest<'_>,
+        ) -> Result<AtomicResponse, AtomicAccessError> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            self.inner.access_atomic(request)
+        }
+    }
+
+    #[derive(Debug)]
+    struct WordAccessExt(ExtensionDescriptor);
+    impl IsaExtension for WordAccessExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.0
+        }
+        fn execute(
+            &self,
+            instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            let addr = host.read_gpr(1);
+            match instr.claim_index {
+                0 => {
+                    let bytes = host.load(addr, PhysicalWidth::Word)?;
+                    host.write_gpr(2, u32::from_le_bytes(bytes[..4].try_into().unwrap()) as u64);
+                    Ok(ExtensionExecOutcome::default())
+                }
+                1 => {
+                    host.store(addr, PhysicalWidth::Word, &0xDEAD_BEEFu32.to_le_bytes())?;
+                    Ok(ExtensionExecOutcome::default())
+                }
+                _ => Err(ExtensionExecError::illegal_instruction()),
+            }
+        }
+    }
+
+    let ext = Arc::new(WordAccessExt(ExtensionDescriptor {
+        id: ExtensionId::new("word-align-ext", "1.0"),
+        class: ExtensionClass::Custom,
+        encodings: vec![
+            EncodingClaim::new_32(0x0000_707F, 0x0000_000B),
+            EncodingClaim::new_32(0x0000_707F, 0x0000_100B),
+        ],
+        csrs: vec![],
+        has_state: false,
+        tracks_xs: false,
+        program_buffer_eligible: false,
+        budget: TransactionBudget {
+            max_data_translations: 1,
+            max_data_transactions: 2,
+        },
+    }));
+
+    // Standard lw x2, 0(x1) | sw x2, 0(x1) vs Extension word load | store at guest 0x1004
+    // with native RAM storage alignment starting at 0x1001 (storage offset = 3, misaligned for Word).
+    let lw_x2_0_x1 = (1u32 << 15) | (0b010u32 << 12) | (2u32 << 7) | 0x03;
+    let sw_x2_0_x1 = (2u32 << 20) | (1u32 << 15) | (0b010u32 << 12) | 0x23;
+    let ext_lw = enc_custom0(0, 0, 1, 0);
+    let ext_sw = enc_custom0(1, 0, 1, 0);
+
+    for (label, instr, expected_cause) in [
+        ("standard lw", lw_x2_0_x1, ExceptionCause::LoadAccessFault),
+        ("extension load", ext_lw, ExceptionCause::LoadAccessFault),
+        ("standard sw", sw_x2_0_x1, ExceptionCause::StoreAccessFault),
+        ("extension store", ext_sw, ExceptionCause::StoreAccessFault),
+    ] {
+        let code_ram = Arc::new(Mutex::new(SimpleMemory::new(0x1000)));
+        code_ram.lock().unwrap().write_word(0, instr).unwrap();
+        let data_ram = Arc::new(Mutex::new(SimpleMemory::new(0x1000)));
+        let data_requests = Arc::new(AtomicUsize::new(0));
+        let port_i = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
+            NativeRamBackend::new(code_ram.clone(), 0, 0x1000),
+        )));
+        let port_d = Arc::new(Mutex::new(CountingDataPort {
+            inner: ValidatedPhysicalAccess::new(NativeRamBackend::new(
+                data_ram.clone(),
+                0x1001,
+                0x1000,
+            )),
+            requests: data_requests.clone(),
+        }));
+        let mut core = RiscvCore::new_with_physical_ports(code_ram, data_ram, port_i, port_d);
+        core.set_isa_profile(IsaProfile::Rva23Scalar);
+        core.set_physical_storage_alignment(0x1001, 0x1000);
+        core.set_extensions(vec![ext.clone()], CompositionRoute::Bounded)
+            .unwrap();
+        core.reset(0, 0);
+        core.state_mut().regs[1] = 0x1004;
+
+        let out = core.step_outcome();
+        let StepOutcome::TrapEntered(trap) = out else {
+            panic!("{label}: expected {expected_cause:?}, got {out:?}");
+        };
+        assert_eq!(trap.cause, Trap::Exception(expected_cause), "{label}");
+        assert_eq!(trap.mtval, 0x1004, "{label}");
+        assert_eq!(
+            data_requests.load(Ordering::SeqCst),
+            0,
+            "{label}: storage-misaligned access must be rejected before reaching the backend"
+        );
     }
 }

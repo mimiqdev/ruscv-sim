@@ -73,6 +73,17 @@ impl<'a> HartExtensionHost<'a> {
         Ok(())
     }
 
+    fn check_can_issue_access(&self) -> Result<(), ExtensionExecError> {
+        self.check_not_latched()?;
+        if self.early_outcome.is_some() {
+            return Err(ExtensionExecError::Trap {
+                cause: ExceptionCause::LoadPageFault,
+                tval: None,
+            });
+        }
+        Ok(())
+    }
+
     fn check_budget(
         &mut self,
         add_translations: u64,
@@ -157,15 +168,20 @@ impl<'a> HartExtensionHost<'a> {
     fn issued_address(
         &self,
         paddr: u64,
+        width: PhysicalWidth,
         fault: ExceptionCause,
         vaddr: u64,
     ) -> Result<u64, ExtensionExecError> {
-        paddr
-            .checked_sub(self.core.base_addr)
-            .ok_or(ExtensionExecError::Trap {
-                cause: fault,
-                tval: Some(vaddr),
-            })
+        super::adapters::hart_issued_paddr(
+            paddr,
+            self.core.base_addr,
+            self.core.physical_storage_alignment,
+            width,
+        )
+        .map_err(|_| ExtensionExecError::Trap {
+            cause: fault,
+            tval: Some(vaddr),
+        })
     }
 
     fn map_physical_error(
@@ -210,7 +226,7 @@ impl<'a> HartExtensionHost<'a> {
         fault: ExceptionCause,
     ) -> Result<[u8; 8], ExtensionExecError> {
         self.charge_transaction()?;
-        let issued = self.issued_address(paddr, fault, vaddr)?;
+        let issued = self.issued_address(paddr, width, fault, vaddr)?;
 
         let bytes = if let Some(access) = self.core.data_access.clone() {
             let mut port = match access.lock() {
@@ -295,7 +311,7 @@ impl<'a> HartExtensionHost<'a> {
     ) -> Result<(u64, [u8; 8]), ExtensionExecError> {
         self.charge_transaction()?;
         let fault = ExceptionCause::StoreAccessFault;
-        let issued = self.issued_address(paddr, fault, vaddr)?;
+        let issued = self.issued_address(paddr, width, fault, vaddr)?;
         let n = width.bytes();
         let mut padded = [0u8; 8];
         padded[..n].copy_from_slice(&bytes[..n]);
@@ -510,7 +526,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
     }
 
     fn load(&mut self, vaddr: u64, width: PhysicalWidth) -> Result<[u8; 8], ExtensionExecError> {
-        self.check_not_latched()?;
+        self.check_can_issue_access()?;
         // Flush any earlier deferred stores in program order before loading so a load
         // overlapping an earlier store observes the stored bytes.
         if !self.pending_stores.is_empty() {
@@ -532,7 +548,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
         width: PhysicalWidth,
         bytes: &[u8],
     ) -> Result<(), ExtensionExecError> {
-        self.check_not_latched()?;
+        self.check_can_issue_access()?;
         if !vaddr.is_multiple_of(width.bytes() as u64) {
             return Err(ExtensionExecError::Trap {
                 cause: ExceptionCause::StoreAddressMisaligned,
@@ -554,7 +570,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
         &mut self,
         chunks: &[ExtensionStoreChunk],
     ) -> Result<(), ExtensionExecError> {
-        self.check_not_latched()?;
+        self.check_can_issue_access()?;
         if chunks.is_empty() {
             return Ok(());
         }
@@ -719,16 +735,17 @@ impl RiscvCore {
             };
             let mut res = ext.execute(ext_instr, &mut host);
 
-            // Hart-latched unknown completion / simulator failure take strict precedence
-            // over whatever the extension handler returned (ADR-0005 §2.1.6, §2.2.2).
+            // Hart-latched unknown completion, simulator failure, and translation traps take
+            // strict precedence over whatever the extension handler returned (ADR-0005 §2.1.6, §2.2.2).
             if host.latched_unknown_completion.is_none() && host.latched_simulator_failure.is_none()
             {
-                if res.is_ok() {
+                if host.early_outcome.is_none() && res.is_ok() {
                     if let Err(commit_err) = host.commit_pending_stores() {
                         res = Err(commit_err);
                     }
                 } else if !host.committed_rollbacks.is_empty() {
-                    // Handler failed after an earlier store_multi_chunk: roll back whole instruction.
+                    // Handler failed or a translation trap was latched after an earlier committed
+                    // store: roll back the whole instruction so no explicit store survives a trap.
                     if let Err(rb_err) = host.rollback_committed() {
                         res = Err(rb_err);
                     }
