@@ -776,6 +776,15 @@ enum AdUpdate {
     Fault(Walk),
 }
 
+/// Translation failure returned without mutating architectural trap state, so
+/// callers that must perform atomic rollback before entering a guest trap can
+/// defer `enter_trap` until rollback succeeds.
+pub(super) enum DeferredTranslationError {
+    Trap(ExceptionCause, u64),
+    Failure(SimulatorFailureKind, String),
+    Unresolved(String),
+}
+
 impl RiscvCore {
     /// Effective privilege for one access kind (privileged specification
     /// `mstatus` MPRV). Only an M-mode load or store adopts MPP; fetch never
@@ -975,16 +984,14 @@ impl RiscvCore {
             .is_some_and(|tlb| tlb.advance_ram_write_gen(expected_prev_gen, new_gen))
     }
 
-    /// Translates one virtual address, or completes the architectural failure
-    /// path. `faulting_pc` and `instruction` feed trap entry exactly as the
-    /// surrounding execution step would.
-    pub(super) fn translate_address(
+    /// Translates one virtual address without entering a guest trap or simulator
+    /// failure on error, so callers that must complete rollback first can defer
+    /// architectural trap entry until rollback succeeds.
+    pub(super) fn translate_address_deferred(
         &mut self,
         address: u64,
         access: AccessKind,
-        faulting_pc: u64,
-        instruction: Option<u32>,
-    ) -> Result<u64, StepOutcome> {
+    ) -> Result<u64, DeferredTranslationError> {
         let privilege = self.translation_privilege(access);
         if !self.translation_active(privilege) {
             return Ok(address);
@@ -1043,23 +1050,38 @@ impl RiscvCore {
                 }
                 Ok(result.paddr)
             }
-            Walk::PageFault => Err(self.enter_trap(
-                Trap::Exception(access.page_fault()),
-                faulting_pc,
+            Walk::PageFault => Err(DeferredTranslationError::Trap(access.page_fault(), address)),
+            Walk::AccessFault => Err(DeferredTranslationError::Trap(
+                access.access_fault(),
                 address,
-                instruction,
             )),
-            Walk::AccessFault => Err(self.enter_trap(
-                Trap::Exception(access.access_fault()),
-                faulting_pc,
-                address,
-                instruction,
-            )),
-            Walk::Failure(kind, message) => Err(self.simulator_failure(faulting_pc, kind, message)),
-            Walk::Unresolved(message) => {
-                Err(self.unresolved_physical_failure(faulting_pc, message))
-            }
+            Walk::Failure(kind, message) => Err(DeferredTranslationError::Failure(kind, message)),
+            Walk::Unresolved(message) => Err(DeferredTranslationError::Unresolved(message)),
         }
+    }
+
+    /// Translates one virtual address, or completes the architectural failure
+    /// path. `faulting_pc` and `instruction` feed trap entry exactly as the
+    /// surrounding execution step would.
+    pub(super) fn translate_address(
+        &mut self,
+        address: u64,
+        access: AccessKind,
+        faulting_pc: u64,
+        instruction: Option<u32>,
+    ) -> Result<u64, StepOutcome> {
+        self.translate_address_deferred(address, access)
+            .map_err(|err| match err {
+                DeferredTranslationError::Trap(cause, tval) => {
+                    self.enter_trap(Trap::Exception(cause), faulting_pc, tval, instruction)
+                }
+                DeferredTranslationError::Failure(kind, message) => {
+                    self.simulator_failure(faulting_pc, kind, message)
+                }
+                DeferredTranslationError::Unresolved(message) => {
+                    self.unresolved_physical_failure(faulting_pc, message)
+                }
+            })
     }
 
     /// Translates the 64-byte cache-block virtual address for `cbo.*`

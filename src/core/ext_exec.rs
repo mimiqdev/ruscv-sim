@@ -28,7 +28,6 @@ struct HartExtensionHost<'a> {
     staged: &'a mut CoreState,
     ext_index: usize,
     pc_before: u64,
-    instruction: u32,
     declared_data_budget: u64,
     bounded_turn_limit: Option<u64>,
     fetch_tx_worst_case: u64,
@@ -36,7 +35,6 @@ struct HartExtensionHost<'a> {
     data_transactions_used: u64,
     gpr_destinations: u32,
     wrote_ram: bool,
-    early_outcome: Option<StepOutcome>,
     /// Deferred `host.store` requests committed only if the instruction retires.
     pending_stores: Vec<(u64, u64, PhysicalWidth, [u8; 8])>,
     /// Snapshots of already-written chunks (from `store_multi_chunk`) for whole-instruction rollback.
@@ -45,15 +43,24 @@ struct HartExtensionHost<'a> {
     staged_memory_effects: Vec<MemoryEffect>,
     /// Sticky Hart-level latches that override any handler return value.
     latched_unknown_completion: Option<String>,
-    latched_simulator_failure: Option<String>,
+    latched_simulator_failure: Option<(SimulatorFailureKind, String)>,
+    latched_trap: Option<(ExceptionCause, u64)>,
 }
 
 impl<'a> HartExtensionHost<'a> {
-    fn latch_failure(&mut self, msg: String) -> ExtensionExecError {
+    fn latch_failure_kind(
+        &mut self,
+        kind: SimulatorFailureKind,
+        msg: String,
+    ) -> ExtensionExecError {
         if self.latched_simulator_failure.is_none() {
-            self.latched_simulator_failure = Some(msg.clone());
+            self.latched_simulator_failure = Some((kind, msg.clone()));
         }
         ExtensionExecError::SimulatorFailure(msg)
+    }
+
+    fn latch_failure(&mut self, msg: String) -> ExtensionExecError {
+        self.latch_failure_kind(SimulatorFailureKind::Invariant, msg)
     }
 
     fn latch_unknown(&mut self, msg: String) -> ExtensionExecError {
@@ -63,11 +70,21 @@ impl<'a> HartExtensionHost<'a> {
         ExtensionExecError::UnknownCompletion(msg)
     }
 
+    fn latch_trap(&mut self, cause: ExceptionCause, tval: u64) -> ExtensionExecError {
+        if self.latched_trap.is_none() {
+            self.latched_trap = Some((cause, tval));
+        }
+        ExtensionExecError::Trap {
+            cause,
+            tval: Some(tval),
+        }
+    }
+
     fn check_not_latched(&self) -> Result<(), ExtensionExecError> {
         if let Some(msg) = &self.latched_unknown_completion {
             return Err(ExtensionExecError::UnknownCompletion(msg.clone()));
         }
-        if let Some(msg) = &self.latched_simulator_failure {
+        if let Some((_, msg)) = &self.latched_simulator_failure {
             return Err(ExtensionExecError::SimulatorFailure(msg.clone()));
         }
         Ok(())
@@ -75,10 +92,10 @@ impl<'a> HartExtensionHost<'a> {
 
     fn check_can_issue_access(&self) -> Result<(), ExtensionExecError> {
         self.check_not_latched()?;
-        if self.early_outcome.is_some() {
+        if let Some((cause, tval)) = self.latched_trap {
             return Err(ExtensionExecError::Trap {
-                cause: ExceptionCause::LoadPageFault,
-                tval: None,
+                cause,
+                tval: Some(tval),
             });
         }
         Ok(())
@@ -140,48 +157,36 @@ impl<'a> HartExtensionHost<'a> {
         kind: translation::AccessKind,
     ) -> Result<u64, ExtensionExecError> {
         self.charge_translation()?;
-        match self
-            .core
-            .translate_address(vaddr, kind, self.pc_before, Some(self.instruction))
-        {
+        match self.core.translate_address_deferred(vaddr, kind) {
             Ok(paddr) => Ok(paddr),
-            Err(outcome) => {
-                if let StepOutcome::SimulatorFailure(ref failure) = outcome {
-                    if self.core.unresolved_physical_access.is_some() {
-                        self.latched_unknown_completion = Some(failure.message.clone());
-                    } else if self.latched_simulator_failure.is_none() {
-                        self.latched_simulator_failure = Some(failure.message.clone());
-                    }
-                }
-                self.early_outcome = Some(outcome);
-                Err(ExtensionExecError::Trap {
-                    cause: match kind {
-                        translation::AccessKind::Store => ExceptionCause::StorePageFault,
-                        _ => ExceptionCause::LoadPageFault,
-                    },
-                    tval: Some(vaddr),
-                })
+            Err(translation::DeferredTranslationError::Trap(cause, tval)) => {
+                Err(self.latch_trap(cause, tval))
+            }
+            Err(translation::DeferredTranslationError::Failure(kind, msg)) => {
+                Err(self.latch_failure_kind(kind, msg))
+            }
+            Err(translation::DeferredTranslationError::Unresolved(msg)) => {
+                Err(self.latch_unknown(msg))
             }
         }
     }
 
     fn issued_address(
-        &self,
+        &mut self,
         paddr: u64,
         width: PhysicalWidth,
         fault: ExceptionCause,
         vaddr: u64,
     ) -> Result<u64, ExtensionExecError> {
-        super::adapters::hart_issued_paddr(
+        match super::adapters::hart_issued_paddr(
             paddr,
             self.core.base_addr,
             self.core.physical_storage_alignment,
             width,
-        )
-        .map_err(|_| ExtensionExecError::Trap {
-            cause: fault,
-            tval: Some(vaddr),
-        })
+        ) {
+            Ok(issued) => Ok(issued),
+            Err(_) => Err(self.latch_trap(fault, vaddr)),
+        }
     }
 
     fn map_physical_error(
@@ -191,10 +196,7 @@ impl<'a> HartExtensionHost<'a> {
         vaddr: u64,
     ) -> ExtensionExecError {
         match err {
-            PhysicalAccessError::TargetRejected(_) => ExtensionExecError::Trap {
-                cause: fault,
-                tval: Some(vaddr),
-            },
+            PhysicalAccessError::TargetRejected(_) => self.latch_trap(fault, vaddr),
             PhysicalAccessError::BackendFailure(failure) => self.latch_failure(failure.context),
             PhysicalAccessError::Protocol(err) => self.latch_failure(err.to_string()),
             PhysicalAccessError::UnknownCompletion(unknown) => self.latch_unknown(unknown.context),
@@ -210,10 +212,7 @@ impl<'a> HartExtensionHost<'a> {
         match err {
             MemoryError::Backend(msg) | MemoryError::Protocol(msg) => self.latch_failure(msg),
             MemoryError::Unknown(msg) => self.latch_unknown(msg),
-            _ => ExtensionExecError::Trap {
-                cause: fault,
-                tval: Some(vaddr),
-            },
+            _ => self.latch_trap(fault, vaddr),
         }
     }
 
@@ -533,10 +532,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
             self.flush_pending_stores_with_snapshots()?;
         }
         if !vaddr.is_multiple_of(width.bytes() as u64) {
-            return Err(ExtensionExecError::Trap {
-                cause: ExceptionCause::LoadAddressMisaligned,
-                tval: Some(vaddr),
-            });
+            return Err(self.latch_trap(ExceptionCause::LoadAddressMisaligned, vaddr));
         }
         let paddr = self.translate_data(vaddr, translation::AccessKind::Load)?;
         self.raw_read(vaddr, paddr, width, true, ExceptionCause::LoadAccessFault)
@@ -550,10 +546,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
     ) -> Result<(), ExtensionExecError> {
         self.check_can_issue_access()?;
         if !vaddr.is_multiple_of(width.bytes() as u64) {
-            return Err(ExtensionExecError::Trap {
-                cause: ExceptionCause::StoreAddressMisaligned,
-                tval: Some(vaddr),
-            });
+            return Err(self.latch_trap(ExceptionCause::StoreAddressMisaligned, vaddr));
         }
         let paddr = self.translate_data(vaddr, translation::AccessKind::Store)?;
         let n = width.bytes();
@@ -583,10 +576,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
         let mut translated = Vec::with_capacity(chunks.len());
         for chunk in chunks {
             if !chunk.vaddr.is_multiple_of(chunk.width.bytes() as u64) {
-                return Err(ExtensionExecError::Trap {
-                    cause: ExceptionCause::StoreAddressMisaligned,
-                    tval: Some(chunk.vaddr),
-                });
+                return Err(self.latch_trap(ExceptionCause::StoreAddressMisaligned, chunk.vaddr));
             }
             let paddr = self.translate_data(chunk.vaddr, translation::AccessKind::Store)?;
             translated.push((chunk, paddr));
@@ -708,9 +698,9 @@ impl RiscvCore {
             exec_result,
             gpr_destinations,
             wrote_ram,
-            early_outcome,
             latched_unknown,
             latched_failure,
+            latched_trap,
             staged_effects,
         ) = {
             let mut host = HartExtensionHost {
@@ -718,7 +708,6 @@ impl RiscvCore {
                 staged: &mut staged,
                 ext_index: matched.ext_index,
                 pc_before,
-                instruction,
                 declared_data_budget,
                 bounded_turn_limit,
                 fetch_tx_worst_case,
@@ -726,26 +715,26 @@ impl RiscvCore {
                 data_transactions_used: 0,
                 gpr_destinations: 0,
                 wrote_ram: false,
-                early_outcome: None,
                 pending_stores: Vec::new(),
                 committed_rollbacks: Vec::new(),
                 staged_memory_effects: Vec::new(),
                 latched_unknown_completion: None,
                 latched_simulator_failure: None,
+                latched_trap: None,
             };
             let mut res = ext.execute(ext_instr, &mut host);
 
-            // Hart-latched unknown completion, simulator failure, and translation traps take
-            // strict precedence over whatever the extension handler returned (ADR-0005 §2.1.6, §2.2.2).
+            // Hart-latched unknown completion, simulator failure, and architectural host faults
+            // take strict precedence over whatever the extension handler returned (ADR-0005 §2.1.6, §2.2.2).
             if host.latched_unknown_completion.is_none() && host.latched_simulator_failure.is_none()
             {
-                if host.early_outcome.is_none() && res.is_ok() {
+                if host.latched_trap.is_none() && res.is_ok() {
                     if let Err(commit_err) = host.commit_pending_stores() {
                         res = Err(commit_err);
                     }
                 } else if !host.committed_rollbacks.is_empty() {
-                    // Handler failed or a translation trap was latched after an earlier committed
-                    // store: roll back the whole instruction so no explicit store survives a trap.
+                    // Handler failed or a host architectural fault was latched after an earlier
+                    // committed store: roll back the whole instruction before entering any guest trap.
                     if let Err(rb_err) = host.rollback_committed() {
                         res = Err(rb_err);
                     }
@@ -756,9 +745,9 @@ impl RiscvCore {
                 res,
                 host.gpr_destinations,
                 host.wrote_ram,
-                host.early_outcome,
                 host.latched_unknown_completion,
                 host.latched_simulator_failure,
+                host.latched_trap,
                 host.staged_memory_effects,
             )
         };
@@ -766,12 +755,13 @@ impl RiscvCore {
         if let Some(msg) = latched_unknown {
             return self.unresolved_physical_failure(pc_before, msg);
         }
-        if let Some(msg) = latched_failure {
-            return self.simulator_failure(pc_before, SimulatorFailureKind::Invariant, msg);
+        if let Some((kind, msg)) = latched_failure {
+            return self.simulator_failure(pc_before, kind, msg);
         }
-        if let Some(outcome) = early_outcome {
-            // Translation already entered its trap or simulator failure; staged state is discarded.
-            return outcome;
+        if let Some((cause, tval)) = latched_trap {
+            // Rollback has already succeeded; now enter the guest trap cleanly so
+            // `self.state` is never mutated into a trap handler on rollback failure.
+            return self.enter_trap(Trap::Exception(cause), pc_before, tval, Some(instruction));
         }
 
         let exec_outcome = match exec_result {
