@@ -1,31 +1,10 @@
-//! RV64I Branch Operations
-//!
-//! This module implements the branch instructions for RV64I:
-//! - BEQ: Branch if Equal
-//! - BNE: Branch if Not Equal
-//! - BLT: Branch if Less Than (signed)
-//! - BGE: Branch if Greater or Equal (signed)
-//! - BLTU: Branch if Less Than Unsigned
-//! - BGEU: Branch if Greater or Equal Unsigned
+//! RV64I conditional branch instructions (`BEQ`/`BNE`/`BLT`/`BGE`/`BLTU`/`BGEU`).
 
 use crate::core::CoreState;
 use crate::decode::DecodedInstruction;
 use crate::execute::ExecuteError;
 
-/// Execute branch instructions (RV64I)
-///
-/// # Operations
-/// - BEQ: Branch if Equal
-/// - BNE: Branch if Not Equal
-/// - BLT: Branch if Less Than (signed)
-/// - BGE: Branch if Greater or Equal (signed)
-/// - BLTU: Branch if Less Than Unsigned
-/// - BGEU: Branch if Greater or Equal Unsigned
-///
-/// # Arguments
-/// * `instr` - Decoded instruction
-/// * `state` - Core state (PC, registers)
-/// * `_mem` - Memory interface (unused for branches)
+/// Execute RV64I B-type branch instructions.
 #[inline]
 pub fn exec_branch(
     instr: &DecodedInstruction,
@@ -38,32 +17,24 @@ pub fn exec_branch(
         return Err(ExecuteError::InvalidOperation);
     };
 
-    let rs1_val = state.regs[rs1 as usize];
-    let rs2_val = state.regs[rs2 as usize];
-
-    // Extract raw funct3 value (3 bits) for branch instruction decoding
-    let funct3_val = funct3 as u8;
-    let take_branch = match funct3_val {
-        0b000 => rs1_val == rs2_val,                   // BEQ
-        0b001 => rs1_val != rs2_val,                   // BNE
-        0b100 => (rs1_val as i64) < (rs2_val as i64),  // BLT (signed)
-        0b101 => (rs1_val as i64) >= (rs2_val as i64), // BGE (signed)
-        0b110 => rs1_val < rs2_val,                    // BLTU (unsigned)
-        0b111 => rs1_val >= rs2_val,                   // BGEU (unsigned)
+    let a = state.regs[rs1 as usize];
+    let b = state.regs[rs2 as usize];
+    let take_branch = match funct3 as u8 {
+        0b000 => a == b,
+        0b001 => a != b,
+        0b100 => (a as i64) < (b as i64),
+        0b101 => (a as i64) >= (b as i64),
+        0b110 => a < b,
+        0b111 => a >= b,
         _ => false,
     };
 
     if take_branch {
-        // Sign-extend the branch offset and add to PC
-        // B-type immediate: imm[12|10:5|4:1|11] is a 13-bit signed offset (bit 0 is always 0)
-        // Decode ensures imm only contains 13 valid bits (bits 0-12), so we sign-extend from bit 12
-        // Using i32 << 19 >> 19 to sign-extend the 13-bit value to 32 bits
+        // 13-bit signed B-type offset.
         let imm_sext = ((imm as i32) << 19 >> 19) as i64 as u64;
         state.pc = state.pc.wrapping_add(imm_sext);
-        // Mark that a branch was taken (used by step() to skip pc += 4)
         state.branch_taken = true;
     }
-
     Ok(())
 }
 

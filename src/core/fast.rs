@@ -11,14 +11,14 @@
 //! outside RAM) stops the batch at the exact pre-instruction boundary so the
 //! single-step engine handles it with full architectural fidelity (ADR-0001 §1).
 
+use super::fast_fp::{exec_fp_compute, FpSubOp};
 use super::translation::{AccessKind, SoftwareTlb};
 use super::{CoreState, PrivilegeMode, RiscvCore};
 use crate::csr::mstatus;
 use crate::decode::{
     DecodedInstruction, FpFormat, FpOp, Funct3, InstructionDecoder, IntWidth, Opcode,
 };
-use crate::fpu::arith::{self, FpFlags, Rounding};
-use crate::fpu::{Fcsr, Fpr, FpuRegisterFile};
+use crate::fpu::Fpr;
 use crate::isa::rv64c::{CompressedDecoder, ZcaProfile};
 use crate::machine::IsaProfile;
 
@@ -138,205 +138,18 @@ impl FastOpKind {
     }
 }
 
-/// Sub-operation tag for `FastOpKind::FpCompute`, stored in `FastOp.imm`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-enum FpSubOp {
-    // Single-precision arithmetic
-    FaddS = 0,
-    FsubS = 1,
-    FmulS = 2,
-    FdivS = 3,
-    FsqrtS = 4,
-    // Double-precision arithmetic
-    FaddD = 5,
-    FsubD = 6,
-    FmulD = 7,
-    FdivD = 8,
-    FsqrtD = 9,
-    // Single-precision FMA
-    FmaddS = 10,
-    FmsubS = 11,
-    FnmsubS = 12,
-    FnmaddS = 13,
-    // Double-precision FMA
-    FmaddD = 14,
-    FmsubD = 15,
-    FnmsubD = 16,
-    FnmaddD = 17,
-    // Sign injection
-    FsgnjS = 18,
-    FsgnjnS = 19,
-    FsgnjxS = 20,
-    FsgnjD = 21,
-    FsgnjnD = 22,
-    FsgnjxD = 23,
-    // Min / Max
-    FminS = 24,
-    FmaxS = 25,
-    FminD = 26,
-    FmaxD = 27,
-    // Compare (writes GPR)
-    FeqS = 28,
-    FltS = 29,
-    FleS = 30,
-    FeqD = 31,
-    FltD = 32,
-    FleD = 33,
-    // Classify (writes GPR, never alters FS)
-    FclassS = 34,
-    FclassD = 35,
-    // FP -> integer conversions (writes GPR)
-    FcvtWS = 36,
-    FcvtWuS = 37,
-    FcvtLS = 38,
-    FcvtLuS = 39,
-    FcvtWD = 40,
-    FcvtWuD = 41,
-    FcvtLD = 42,
-    FcvtLuD = 43,
-    // Integer -> FP conversions (writes FPR)
-    FcvtSW = 44,
-    FcvtSWu = 45,
-    FcvtSL = 46,
-    FcvtSLu = 47,
-    FcvtDW = 48,
-    FcvtDWu = 49,
-    FcvtDL = 50,
-    FcvtDLu = 51,
-    // Format conversions
-    FcvtSD = 52,
-    FcvtDS = 53,
-    // Bitwise GPR <-> FPR moves
-    FmvXW = 54,
-    FmvXD = 55,
-    FmvWX = 56,
-    FmvDX = 57,
-    // Zfa
-    FliS = 58,
-    FliD = 59,
-    FminmS = 60,
-    FmaxmS = 61,
-    FminmD = 62,
-    FmaxmD = 63,
-    FroundS = 64,
-    FroundNxS = 65,
-    FroundD = 66,
-    FroundNxD = 67,
-    FcvtModWD = 68,
-    FleqS = 69,
-    FltqS = 70,
-    FleqD = 71,
-    FltqD = 72,
-    // Zfhmin
-    FcvtSH = 73,
-    FcvtDH = 74,
-    FcvtHS = 75,
-    FcvtHD = 76,
-    FmvXH = 77,
-    FmvHX = 78,
-}
-
-impl FpSubOp {
-    #[inline]
-    const fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Self::FaddS),
-            1 => Some(Self::FsubS),
-            2 => Some(Self::FmulS),
-            3 => Some(Self::FdivS),
-            4 => Some(Self::FsqrtS),
-            5 => Some(Self::FaddD),
-            6 => Some(Self::FsubD),
-            7 => Some(Self::FmulD),
-            8 => Some(Self::FdivD),
-            9 => Some(Self::FsqrtD),
-            10 => Some(Self::FmaddS),
-            11 => Some(Self::FmsubS),
-            12 => Some(Self::FnmsubS),
-            13 => Some(Self::FnmaddS),
-            14 => Some(Self::FmaddD),
-            15 => Some(Self::FmsubD),
-            16 => Some(Self::FnmsubD),
-            17 => Some(Self::FnmaddD),
-            18 => Some(Self::FsgnjS),
-            19 => Some(Self::FsgnjnS),
-            20 => Some(Self::FsgnjxS),
-            21 => Some(Self::FsgnjD),
-            22 => Some(Self::FsgnjnD),
-            23 => Some(Self::FsgnjxD),
-            24 => Some(Self::FminS),
-            25 => Some(Self::FmaxS),
-            26 => Some(Self::FminD),
-            27 => Some(Self::FmaxD),
-            28 => Some(Self::FeqS),
-            29 => Some(Self::FltS),
-            30 => Some(Self::FleS),
-            31 => Some(Self::FeqD),
-            32 => Some(Self::FltD),
-            33 => Some(Self::FleD),
-            34 => Some(Self::FclassS),
-            35 => Some(Self::FclassD),
-            36 => Some(Self::FcvtWS),
-            37 => Some(Self::FcvtWuS),
-            38 => Some(Self::FcvtLS),
-            39 => Some(Self::FcvtLuS),
-            40 => Some(Self::FcvtWD),
-            41 => Some(Self::FcvtWuD),
-            42 => Some(Self::FcvtLD),
-            43 => Some(Self::FcvtLuD),
-            44 => Some(Self::FcvtSW),
-            45 => Some(Self::FcvtSWu),
-            46 => Some(Self::FcvtSL),
-            47 => Some(Self::FcvtSLu),
-            48 => Some(Self::FcvtDW),
-            49 => Some(Self::FcvtDWu),
-            50 => Some(Self::FcvtDL),
-            51 => Some(Self::FcvtDLu),
-            52 => Some(Self::FcvtSD),
-            53 => Some(Self::FcvtDS),
-            54 => Some(Self::FmvXW),
-            55 => Some(Self::FmvXD),
-            56 => Some(Self::FmvWX),
-            57 => Some(Self::FmvDX),
-            58 => Some(Self::FliS),
-            59 => Some(Self::FliD),
-            60 => Some(Self::FminmS),
-            61 => Some(Self::FmaxmS),
-            62 => Some(Self::FminmD),
-            63 => Some(Self::FmaxmD),
-            64 => Some(Self::FroundS),
-            65 => Some(Self::FroundNxS),
-            66 => Some(Self::FroundD),
-            67 => Some(Self::FroundNxD),
-            68 => Some(Self::FcvtModWD),
-            69 => Some(Self::FleqS),
-            70 => Some(Self::FltqS),
-            71 => Some(Self::FleqD),
-            72 => Some(Self::FltqD),
-            73 => Some(Self::FcvtSH),
-            74 => Some(Self::FcvtDH),
-            75 => Some(Self::FcvtHS),
-            76 => Some(Self::FcvtHD),
-            77 => Some(Self::FmvXH),
-            78 => Some(Self::FmvHX),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
-struct FastOp {
-    imm: i32,
+pub(super) struct FastOp {
+    pub(super) imm: i32,
     kind: FastOpKind,
-    rd: u8,
-    rs1: u8,
-    rs2: u8,
+    pub(super) rd: u8,
+    pub(super) rs1: u8,
+    pub(super) rs2: u8,
     len: u8,
     pc_offset: u8,
-    rs3: u8,
-    rm: u8,
+    pub(super) rs3: u8,
+    pub(super) rm: u8,
 }
 
 const _: () = assert!(std::mem::size_of::<FastOp>() == 12);
@@ -1052,403 +865,6 @@ fn lower_decoded(
     })
 }
 
-/// Execute one non-memory scalar RV64F/D instruction inside a fast batch.
-///
-/// Reuses the exact bit-exact `crate::fpu::arith` core, NaN-boxing rules,
-/// sticky `fcsr.fflags` accrual, `x0` clamping, and `mstatus.FS` Dirty rule
-/// (`*fs_dirty = true` only on FPR writes or nonzero flag accruals).
-///
-/// Returns `false` without mutating any architectural state when a dynamic
-/// rounding mode (`rm == 7`) resolves to a reserved `fcsr.frm` value (`5..=7`),
-/// causing the caller to bail cleanly to single-step for `IllegalInstruction`.
-#[cold]
-#[inline(never)]
-fn exec_fp_compute(
-    op: FastOp,
-    regs: &mut [u64; 32],
-    fpr: &mut FpuRegisterFile,
-    fcsr: &mut Fcsr,
-    fs_dirty: &mut bool,
-) -> bool {
-    let Some(sub) = FpSubOp::from_u8(op.imm as u8) else {
-        return false;
-    };
-    let rd = op.rd as usize;
-    let rs1 = op.rs1 as usize;
-    let rs2 = op.rs2 as usize;
-    let rs3 = op.rs3 as usize;
-
-    #[inline(always)]
-    fn resolve_rm(raw_rm: u8, fcsr: &Fcsr) -> Option<Rounding> {
-        let resolved = if raw_rm == 7 { fcsr.frm_bits() } else { raw_rm };
-        Rounding::from_encoding(resolved)
-    }
-
-    #[inline(always)]
-    fn accrue(fcsr: &mut Fcsr, fs_dirty: &mut bool, flags: FpFlags) {
-        if !flags.is_empty() {
-            fcsr.write_flags_bits(fcsr.flags_bits() | flags.bits());
-            *fs_dirty = true;
-        }
-    }
-
-    #[inline(always)]
-    fn write_single(fpr: &mut FpuRegisterFile, fs_dirty: &mut bool, rd: usize, result: u32) {
-        fpr.write_u32(rd, result);
-        *fs_dirty = true;
-    }
-
-    #[inline(always)]
-    fn write_double(fpr: &mut FpuRegisterFile, fs_dirty: &mut bool, rd: usize, result: u64) {
-        fpr.write(rd, Fpr::from_bits(result));
-        *fs_dirty = true;
-    }
-
-    match sub {
-        FpSubOp::FaddS | FpSubOp::FsubS | FpSubOp::FmulS | FpSubOp::FdivS | FpSubOp::FsqrtS => {
-            let Some(rm) = resolve_rm(op.rm, fcsr) else {
-                return false;
-            };
-            let a = fpr.read_single_bits(rs1);
-            let (result, flags) = match sub {
-                FpSubOp::FaddS => arith::single::add(a, fpr.read_single_bits(rs2), rm),
-                FpSubOp::FsubS => arith::single::sub(a, fpr.read_single_bits(rs2), rm),
-                FpSubOp::FmulS => arith::single::mul(a, fpr.read_single_bits(rs2), rm),
-                FpSubOp::FdivS => arith::single::div(a, fpr.read_single_bits(rs2), rm),
-                _ => arith::single::sqrt(a, rm),
-            };
-            write_single(fpr, fs_dirty, rd, result);
-            accrue(fcsr, fs_dirty, flags);
-        }
-        FpSubOp::FaddD | FpSubOp::FsubD | FpSubOp::FmulD | FpSubOp::FdivD | FpSubOp::FsqrtD => {
-            let Some(rm) = resolve_rm(op.rm, fcsr) else {
-                return false;
-            };
-            let a = fpr.read(rs1).bits();
-            let (result, flags) = match sub {
-                FpSubOp::FaddD => arith::double::add(a, fpr.read(rs2).bits(), rm),
-                FpSubOp::FsubD => arith::double::sub(a, fpr.read(rs2).bits(), rm),
-                FpSubOp::FmulD => arith::double::mul(a, fpr.read(rs2).bits(), rm),
-                FpSubOp::FdivD => arith::double::div(a, fpr.read(rs2).bits(), rm),
-                _ => arith::double::sqrt(a, rm),
-            };
-            write_double(fpr, fs_dirty, rd, result);
-            accrue(fcsr, fs_dirty, flags);
-        }
-        FpSubOp::FmaddS | FpSubOp::FmsubS | FpSubOp::FnmsubS | FpSubOp::FnmaddS => {
-            let Some(rm) = resolve_rm(op.rm, fcsr) else {
-                return false;
-            };
-            let (a, b, c) = (
-                fpr.read_single_bits(rs1),
-                fpr.read_single_bits(rs2),
-                fpr.read_single_bits(rs3),
-            );
-            let (result, flags) = match sub {
-                FpSubOp::FmaddS => arith::single::fmadd(a, b, c, rm),
-                FpSubOp::FmsubS => arith::single::fmsub(a, b, c, rm),
-                FpSubOp::FnmsubS => arith::single::fnmsub(a, b, c, rm),
-                _ => arith::single::fnmadd(a, b, c, rm),
-            };
-            write_single(fpr, fs_dirty, rd, result);
-            accrue(fcsr, fs_dirty, flags);
-        }
-        FpSubOp::FmaddD | FpSubOp::FmsubD | FpSubOp::FnmsubD | FpSubOp::FnmaddD => {
-            let Some(rm) = resolve_rm(op.rm, fcsr) else {
-                return false;
-            };
-            let (a, b, c) = (
-                fpr.read(rs1).bits(),
-                fpr.read(rs2).bits(),
-                fpr.read(rs3).bits(),
-            );
-            let (result, flags) = match sub {
-                FpSubOp::FmaddD => arith::double::fmadd(a, b, c, rm),
-                FpSubOp::FmsubD => arith::double::fmsub(a, b, c, rm),
-                FpSubOp::FnmsubD => arith::double::fnmsub(a, b, c, rm),
-                _ => arith::double::fnmadd(a, b, c, rm),
-            };
-            write_double(fpr, fs_dirty, rd, result);
-            accrue(fcsr, fs_dirty, flags);
-        }
-        FpSubOp::FsgnjS | FpSubOp::FsgnjnS | FpSubOp::FsgnjxS => {
-            let (a, b) = (fpr.read_single_bits(rs1), fpr.read_single_bits(rs2));
-            let result = match sub {
-                FpSubOp::FsgnjS => arith::single::fsgnj(a, b),
-                FpSubOp::FsgnjnS => arith::single::fsgnjn(a, b),
-                _ => arith::single::fsgnjx(a, b),
-            };
-            write_single(fpr, fs_dirty, rd, result);
-        }
-        FpSubOp::FsgnjD | FpSubOp::FsgnjnD | FpSubOp::FsgnjxD => {
-            let (a, b) = (fpr.read(rs1).bits(), fpr.read(rs2).bits());
-            let result = match sub {
-                FpSubOp::FsgnjD => arith::double::fsgnj(a, b),
-                FpSubOp::FsgnjnD => arith::double::fsgnjn(a, b),
-                _ => arith::double::fsgnjx(a, b),
-            };
-            write_double(fpr, fs_dirty, rd, result);
-        }
-        FpSubOp::FminS | FpSubOp::FmaxS => {
-            let (a, b) = (fpr.read_single_bits(rs1), fpr.read_single_bits(rs2));
-            let (result, flags) = if sub == FpSubOp::FminS {
-                arith::single::min(a, b)
-            } else {
-                arith::single::max(a, b)
-            };
-            write_single(fpr, fs_dirty, rd, result);
-            accrue(fcsr, fs_dirty, flags);
-        }
-        FpSubOp::FminD | FpSubOp::FmaxD => {
-            let (a, b) = (fpr.read(rs1).bits(), fpr.read(rs2).bits());
-            let (result, flags) = if sub == FpSubOp::FminD {
-                arith::double::min(a, b)
-            } else {
-                arith::double::max(a, b)
-            };
-            write_double(fpr, fs_dirty, rd, result);
-            accrue(fcsr, fs_dirty, flags);
-        }
-        FpSubOp::FeqS | FpSubOp::FltS | FpSubOp::FleS => {
-            let (a, b) = (fpr.read_single_bits(rs1), fpr.read_single_bits(rs2));
-            let (value, flags) = match sub {
-                FpSubOp::FeqS => arith::single::eq(a, b),
-                FpSubOp::FltS => arith::single::lt(a, b),
-                _ => arith::single::le(a, b),
-            };
-            regs[rd] = u64::from(value);
-            regs[0] = 0;
-            accrue(fcsr, fs_dirty, flags);
-        }
-        FpSubOp::FeqD | FpSubOp::FltD | FpSubOp::FleD => {
-            let (a, b) = (fpr.read(rs1).bits(), fpr.read(rs2).bits());
-            let (value, flags) = match sub {
-                FpSubOp::FeqD => arith::double::eq(a, b),
-                FpSubOp::FltD => arith::double::lt(a, b),
-                _ => arith::double::le(a, b),
-            };
-            regs[rd] = u64::from(value);
-            regs[0] = 0;
-            accrue(fcsr, fs_dirty, flags);
-        }
-        FpSubOp::FclassS => {
-            regs[rd] = u64::from(arith::single::classify(fpr.read_single_bits(rs1)));
-            regs[0] = 0;
-        }
-        FpSubOp::FclassD => {
-            regs[rd] = arith::double::classify(fpr.read(rs1).bits());
-            regs[0] = 0;
-        }
-        FpSubOp::FcvtWS | FpSubOp::FcvtWuS | FpSubOp::FcvtLS | FpSubOp::FcvtLuS => {
-            let Some(rm) = resolve_rm(op.rm, fcsr) else {
-                return false;
-            };
-            let a = fpr.read_single_bits(rs1);
-            let (value, flags) = match sub {
-                FpSubOp::FcvtWS => arith::single::to_i32(a, rm),
-                FpSubOp::FcvtWuS => arith::single::to_ui32(a, rm),
-                FpSubOp::FcvtLS => arith::single::to_i64(a, rm),
-                _ => arith::single::to_ui64(a, rm),
-            };
-            regs[rd] = value;
-            regs[0] = 0;
-            accrue(fcsr, fs_dirty, flags);
-        }
-        FpSubOp::FcvtWD | FpSubOp::FcvtWuD | FpSubOp::FcvtLD | FpSubOp::FcvtLuD => {
-            let Some(rm) = resolve_rm(op.rm, fcsr) else {
-                return false;
-            };
-            let a = fpr.read(rs1).bits();
-            let (value, flags) = match sub {
-                FpSubOp::FcvtWD => arith::double::to_i32(a, rm),
-                FpSubOp::FcvtWuD => arith::double::to_ui32(a, rm),
-                FpSubOp::FcvtLD => arith::double::to_i64(a, rm),
-                _ => arith::double::to_ui64(a, rm),
-            };
-            regs[rd] = value;
-            regs[0] = 0;
-            accrue(fcsr, fs_dirty, flags);
-        }
-        FpSubOp::FcvtSW | FpSubOp::FcvtSWu | FpSubOp::FcvtSL | FpSubOp::FcvtSLu => {
-            let Some(rm) = resolve_rm(op.rm, fcsr) else {
-                return false;
-            };
-            let source = regs[rs1];
-            let (result, flags) = match sub {
-                FpSubOp::FcvtSW => arith::single::from_i32(source as i32, rm),
-                FpSubOp::FcvtSWu => arith::single::from_ui32(source as u32, rm),
-                FpSubOp::FcvtSL => arith::single::from_i64(source as i64, rm),
-                _ => arith::single::from_ui64(source, rm),
-            };
-            write_single(fpr, fs_dirty, rd, result);
-            accrue(fcsr, fs_dirty, flags);
-        }
-        FpSubOp::FcvtDW | FpSubOp::FcvtDWu | FpSubOp::FcvtDL | FpSubOp::FcvtDLu => {
-            let Some(rm) = resolve_rm(op.rm, fcsr) else {
-                return false;
-            };
-            let source = regs[rs1];
-            let (result, flags) = match sub {
-                FpSubOp::FcvtDW => arith::double::from_i32(source as i32, rm),
-                FpSubOp::FcvtDWu => arith::double::from_ui32(source as u32, rm),
-                FpSubOp::FcvtDL => arith::double::from_i64(source as i64, rm),
-                _ => arith::double::from_ui64(source, rm),
-            };
-            write_double(fpr, fs_dirty, rd, result);
-            accrue(fcsr, fs_dirty, flags);
-        }
-        FpSubOp::FcvtSD => {
-            let Some(rm) = resolve_rm(op.rm, fcsr) else {
-                return false;
-            };
-            let (result, flags) = arith::single::from_double(fpr.read(rs1).bits(), rm);
-            write_single(fpr, fs_dirty, rd, result);
-            accrue(fcsr, fs_dirty, flags);
-        }
-        FpSubOp::FcvtDS => {
-            // FCVT.D.S validates `rm` even though widening is exact.
-            let Some(_rm) = resolve_rm(op.rm, fcsr) else {
-                return false;
-            };
-            let (result, flags) = arith::double::from_single(fpr.read_single_bits(rs1));
-            write_double(fpr, fs_dirty, rd, result);
-            accrue(fcsr, fs_dirty, flags);
-        }
-        FpSubOp::FmvXW => {
-            let raw = fpr.read_raw_u32(rs1);
-            regs[rd] = (raw as i32 as i64) as u64;
-            regs[0] = 0;
-        }
-        FpSubOp::FmvXD => {
-            regs[rd] = fpr.read(rs1).bits();
-            regs[0] = 0;
-        }
-        FpSubOp::FmvWX => {
-            write_single(fpr, fs_dirty, rd, regs[rs1] as u32);
-        }
-        FpSubOp::FmvDX => {
-            write_double(fpr, fs_dirty, rd, regs[rs1]);
-        }
-        FpSubOp::FliS => {
-            write_single(fpr, fs_dirty, rd, arith::rva23_fp::FLI_S_TABLE[rs1]);
-        }
-        FpSubOp::FliD => {
-            write_double(fpr, fs_dirty, rd, arith::rva23_fp::FLI_D_TABLE[rs1]);
-        }
-        FpSubOp::FminmS | FpSubOp::FmaxmS => {
-            let (a, b) = (fpr.read_single_bits(rs1), fpr.read_single_bits(rs2));
-            let (result, flags) = if sub == FpSubOp::FminmS {
-                arith::rva23_fp::fminm_s(a, b)
-            } else {
-                arith::rva23_fp::fmaxm_s(a, b)
-            };
-            write_single(fpr, fs_dirty, rd, result);
-            accrue(fcsr, fs_dirty, flags);
-        }
-        FpSubOp::FminmD | FpSubOp::FmaxmD => {
-            let (a, b) = (fpr.read(rs1).bits(), fpr.read(rs2).bits());
-            let (result, flags) = if sub == FpSubOp::FminmD {
-                arith::rva23_fp::fminm_d(a, b)
-            } else {
-                arith::rva23_fp::fmaxm_d(a, b)
-            };
-            write_double(fpr, fs_dirty, rd, result);
-            accrue(fcsr, fs_dirty, flags);
-        }
-        FpSubOp::FroundS | FpSubOp::FroundNxS => {
-            let Some(rm) = resolve_rm(op.rm, fcsr) else {
-                return false;
-            };
-            let (result, flags) =
-                arith::rva23_fp::fround_s(fpr.read_single_bits(rs1), rm, sub == FpSubOp::FroundNxS);
-            write_single(fpr, fs_dirty, rd, result);
-            accrue(fcsr, fs_dirty, flags);
-        }
-        FpSubOp::FroundD | FpSubOp::FroundNxD => {
-            let Some(rm) = resolve_rm(op.rm, fcsr) else {
-                return false;
-            };
-            let (result, flags) =
-                arith::rva23_fp::fround_d(fpr.read(rs1).bits(), rm, sub == FpSubOp::FroundNxD);
-            write_double(fpr, fs_dirty, rd, result);
-            accrue(fcsr, fs_dirty, flags);
-        }
-        FpSubOp::FcvtModWD => {
-            let (value, flags) = arith::rva23_fp::fcvtmod_w_d(fpr.read(rs1).bits());
-            regs[rd] = value;
-            regs[0] = 0;
-            accrue(fcsr, fs_dirty, flags);
-        }
-        FpSubOp::FleqS | FpSubOp::FltqS => {
-            let (a, b) = (fpr.read_single_bits(rs1), fpr.read_single_bits(rs2));
-            let (value, flags) = if sub == FpSubOp::FleqS {
-                arith::rva23_fp::fleq_s(a, b)
-            } else {
-                arith::rva23_fp::fltq_s(a, b)
-            };
-            regs[rd] = u64::from(value);
-            regs[0] = 0;
-            accrue(fcsr, fs_dirty, flags);
-        }
-        FpSubOp::FleqD | FpSubOp::FltqD => {
-            let (a, b) = (fpr.read(rs1).bits(), fpr.read(rs2).bits());
-            let (value, flags) = if sub == FpSubOp::FleqD {
-                arith::rva23_fp::fleq_d(a, b)
-            } else {
-                arith::rva23_fp::fltq_d(a, b)
-            };
-            regs[rd] = u64::from(value);
-            regs[0] = 0;
-            accrue(fcsr, fs_dirty, flags);
-        }
-        FpSubOp::FcvtSH => {
-            let Some(_rm) = resolve_rm(op.rm, fcsr) else {
-                return false;
-            };
-            let (result, flags) = arith::rva23_fp::f16_to_f32(fpr.read_half_bits(rs1));
-            write_single(fpr, fs_dirty, rd, result);
-            accrue(fcsr, fs_dirty, flags);
-        }
-        FpSubOp::FcvtDH => {
-            let Some(_rm) = resolve_rm(op.rm, fcsr) else {
-                return false;
-            };
-            let (result, flags) = arith::rva23_fp::f16_to_f64(fpr.read_half_bits(rs1));
-            write_double(fpr, fs_dirty, rd, result);
-            accrue(fcsr, fs_dirty, flags);
-        }
-        FpSubOp::FcvtHS => {
-            let Some(rm) = resolve_rm(op.rm, fcsr) else {
-                return false;
-            };
-            let (result, flags) = arith::rva23_fp::f32_to_f16(fpr.read_single_bits(rs1), rm);
-            fpr.write_u16(rd, result);
-            *fs_dirty = true;
-            accrue(fcsr, fs_dirty, flags);
-        }
-        FpSubOp::FcvtHD => {
-            let Some(rm) = resolve_rm(op.rm, fcsr) else {
-                return false;
-            };
-            let (result, flags) = arith::rva23_fp::f64_to_f16(fpr.read(rs1).bits(), rm);
-            fpr.write_u16(rd, result);
-            *fs_dirty = true;
-            accrue(fcsr, fs_dirty, flags);
-        }
-        FpSubOp::FmvXH => {
-            let raw = fpr.read_raw_u16(rs1);
-            regs[rd] = (raw as i16 as i64) as u64;
-            regs[0] = 0;
-        }
-        FpSubOp::FmvHX => {
-            fpr.write_u16(rd, regs[rs1] as u16);
-            *fs_dirty = true;
-        }
-    }
-
-    true
-}
-
 /// True when Sv39 address translation cannot activate for either fetch or data
 /// accesses in the current state.
 #[inline]
@@ -2006,320 +1422,148 @@ impl RiscvCore {
             }
 
             for (i, &op) in block.ops[..run_len].iter().enumerate() {
+                macro_rules! set_rd {
+                    ($v:expr) => {{
+                        regs[op.rd as usize] = $v;
+                        regs[0] = 0;
+                    }};
+                }
+                let r1 = regs[op.rs1 as usize];
+                let r2 = regs[op.rs2 as usize];
                 match op.kind {
-                    FastOpKind::Addi => {
-                        let v = regs[op.rs1 as usize].wrapping_add(op.imm as i64 as u64);
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
-                    }
-                    FastOpKind::Add => {
-                        let v = regs[op.rs1 as usize].wrapping_add(regs[op.rs2 as usize]);
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
-                    }
-                    FastOpKind::Sub => {
-                        let v = regs[op.rs1 as usize].wrapping_sub(regs[op.rs2 as usize]);
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
-                    }
-                    FastOpKind::Sll => {
-                        let v = regs[op.rs1 as usize]
-                            .wrapping_shl((regs[op.rs2 as usize] & 0x3f) as u32);
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
-                    }
-                    FastOpKind::Slt => {
-                        let v = u64::from(
-                            (regs[op.rs1 as usize] as i64) < (regs[op.rs2 as usize] as i64),
-                        );
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
-                    }
-                    FastOpKind::Sltu => {
-                        let v = u64::from(regs[op.rs1 as usize] < regs[op.rs2 as usize]);
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
-                    }
-                    FastOpKind::Xor => {
-                        let v = regs[op.rs1 as usize] ^ regs[op.rs2 as usize];
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
-                    }
-                    FastOpKind::Srl => {
-                        let v = regs[op.rs1 as usize]
-                            .wrapping_shr((regs[op.rs2 as usize] & 0x3f) as u32);
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
-                    }
+                    FastOpKind::Addi => set_rd!(r1.wrapping_add(op.imm as i64 as u64)),
+                    FastOpKind::Add => set_rd!(r1.wrapping_add(r2)),
+                    FastOpKind::Sub => set_rd!(r1.wrapping_sub(r2)),
+                    FastOpKind::Sll => set_rd!(r1.wrapping_shl((r2 & 0x3f) as u32)),
+                    FastOpKind::Slt => set_rd!(u64::from((r1 as i64) < (r2 as i64))),
+                    FastOpKind::Sltu => set_rd!(u64::from(r1 < r2)),
+                    FastOpKind::Xor => set_rd!(r1 ^ r2),
+                    FastOpKind::Srl => set_rd!(r1.wrapping_shr((r2 & 0x3f) as u32)),
                     FastOpKind::Sra => {
-                        let v = ((regs[op.rs1 as usize] as i64)
-                            .wrapping_shr((regs[op.rs2 as usize] & 0x3f) as u32))
-                            as u64;
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
+                        set_rd!(((r1 as i64).wrapping_shr((r2 & 0x3f) as u32)) as u64)
                     }
-                    FastOpKind::Or => {
-                        let v = regs[op.rs1 as usize] | regs[op.rs2 as usize];
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
-                    }
-                    FastOpKind::And => {
-                        let v = regs[op.rs1 as usize] & regs[op.rs2 as usize];
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
-                    }
+                    FastOpKind::Or => set_rd!(r1 | r2),
+                    FastOpKind::And => set_rd!(r1 & r2),
                     FastOpKind::Addw => {
-                        let v = ((regs[op.rs1 as usize] as u32)
-                            .wrapping_add(regs[op.rs2 as usize] as u32)
-                            as i32) as i64 as u64;
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
+                        set_rd!((r1 as u32).wrapping_add(r2 as u32) as i32 as i64 as u64)
                     }
                     FastOpKind::Subw => {
-                        let v = ((regs[op.rs1 as usize] as u32)
-                            .wrapping_sub(regs[op.rs2 as usize] as u32)
-                            as i32) as i64 as u64;
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
+                        set_rd!((r1 as u32).wrapping_sub(r2 as u32) as i32 as i64 as u64)
                     }
                     FastOpKind::Sllw => {
-                        let v = ((regs[op.rs1 as usize] as u32)
-                            .wrapping_shl((regs[op.rs2 as usize] & 0x1f) as u32)
-                            as i32) as i64 as u64;
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
+                        set_rd!((r1 as u32).wrapping_shl((r2 & 0x1f) as u32) as i32 as i64 as u64)
                     }
                     FastOpKind::Srlw => {
-                        let v = ((regs[op.rs1 as usize] as u32)
-                            .wrapping_shr((regs[op.rs2 as usize] & 0x1f) as u32)
-                            as i32) as i64 as u64;
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
+                        set_rd!((r1 as u32).wrapping_shr((r2 & 0x1f) as u32) as i32 as i64 as u64)
                     }
                     FastOpKind::Sraw => {
-                        let v = ((regs[op.rs1 as usize] as i32)
-                            .wrapping_shr((regs[op.rs2 as usize] & 0x1f) as u32))
-                            as i64 as u64;
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
+                        set_rd!((r1 as i32).wrapping_shr((r2 & 0x1f) as u32) as i64 as u64)
                     }
-                    FastOpKind::Slti => {
-                        let v = u64::from((regs[op.rs1 as usize] as i64) < (op.imm as i64));
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
-                    }
-                    FastOpKind::Sltiu => {
-                        let v = u64::from(regs[op.rs1 as usize] < (op.imm as i64 as u64));
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
-                    }
-                    FastOpKind::Xori => {
-                        let v = regs[op.rs1 as usize] ^ (op.imm as i64 as u64);
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
-                    }
-                    FastOpKind::Ori => {
-                        let v = regs[op.rs1 as usize] | (op.imm as i64 as u64);
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
-                    }
-                    FastOpKind::Andi => {
-                        let v = regs[op.rs1 as usize] & (op.imm as i64 as u64);
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
-                    }
-                    FastOpKind::Slli => {
-                        let v = regs[op.rs1 as usize].wrapping_shl(op.imm as u32);
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
-                    }
-                    FastOpKind::Srli => {
-                        let v = regs[op.rs1 as usize].wrapping_shr(op.imm as u32);
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
-                    }
-                    FastOpKind::Srai => {
-                        let v = ((regs[op.rs1 as usize] as i64).wrapping_shr(op.imm as u32)) as u64;
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
-                    }
+                    FastOpKind::Slti => set_rd!(u64::from((r1 as i64) < (op.imm as i64))),
+                    FastOpKind::Sltiu => set_rd!(u64::from(r1 < (op.imm as i64 as u64))),
+                    FastOpKind::Xori => set_rd!(r1 ^ (op.imm as i64 as u64)),
+                    FastOpKind::Ori => set_rd!(r1 | (op.imm as i64 as u64)),
+                    FastOpKind::Andi => set_rd!(r1 & (op.imm as i64 as u64)),
+                    FastOpKind::Slli => set_rd!(r1.wrapping_shl(op.imm as u32)),
+                    FastOpKind::Srli => set_rd!(r1.wrapping_shr(op.imm as u32)),
+                    FastOpKind::Srai => set_rd!(((r1 as i64).wrapping_shr(op.imm as u32)) as u64),
                     FastOpKind::Addiw => {
-                        let v = ((regs[op.rs1 as usize] as u32).wrapping_add(op.imm as u32) as i32)
-                            as i64 as u64;
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
+                        set_rd!((r1 as u32).wrapping_add(op.imm as u32) as i32 as i64 as u64)
                     }
                     FastOpKind::Slliw => {
-                        let v = ((regs[op.rs1 as usize] as u32).wrapping_shl(op.imm as u32) as i32)
-                            as i64 as u64;
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
+                        set_rd!((r1 as u32).wrapping_shl(op.imm as u32) as i32 as i64 as u64)
                     }
                     FastOpKind::Srliw => {
-                        let v = ((regs[op.rs1 as usize] as u32).wrapping_shr(op.imm as u32) as i32)
-                            as i64 as u64;
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
+                        set_rd!((r1 as u32).wrapping_shr(op.imm as u32) as i32 as i64 as u64)
                     }
                     FastOpKind::Sraiw => {
-                        let v = ((regs[op.rs1 as usize] as i32).wrapping_shr(op.imm as u32)) as i64
-                            as u64;
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
+                        set_rd!((r1 as i32).wrapping_shr(op.imm as u32) as i64 as u64)
                     }
-                    FastOpKind::Lui => {
-                        regs[op.rd as usize] = (op.imm as i64) as u64;
-                        regs[0] = 0;
-                    }
+                    FastOpKind::Lui => set_rd!(op.imm as i64 as u64),
                     FastOpKind::Auipc => {
                         let cur_pc = block_pc.wrapping_add(op.pc_offset as u64);
-                        regs[op.rd as usize] = cur_pc.wrapping_add((op.imm as i64) as u64);
-                        regs[0] = 0;
+                        set_rd!(cur_pc.wrapping_add(op.imm as i64 as u64));
                     }
-                    FastOpKind::Mul => {
-                        let v = regs[op.rs1 as usize].wrapping_mul(regs[op.rs2 as usize]);
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
-                    }
+                    FastOpKind::Mul => set_rd!(r1.wrapping_mul(r2)),
                     FastOpKind::Mulh => {
-                        let a = regs[op.rs1 as usize] as i64 as i128;
-                        let b = regs[op.rs2 as usize] as i64 as i128;
-                        regs[op.rd as usize] = ((a * b) >> 64) as u64;
-                        regs[0] = 0;
+                        set_rd!(((r1 as i64 as i128 * r2 as i64 as i128) >> 64) as u64)
                     }
                     FastOpKind::Mulhsu => {
-                        let a = regs[op.rs1 as usize] as i64 as i128;
-                        let b = regs[op.rs2 as usize] as u128 as i128;
-                        regs[op.rd as usize] = ((a * b) >> 64) as u64;
-                        regs[0] = 0;
+                        set_rd!(((r1 as i64 as i128 * r2 as u128 as i128) >> 64) as u64)
                     }
-                    FastOpKind::Mulhu => {
-                        let a = regs[op.rs1 as usize] as u128;
-                        let b = regs[op.rs2 as usize] as u128;
-                        regs[op.rd as usize] = ((a * b) >> 64) as u64;
-                        regs[0] = 0;
-                    }
+                    FastOpKind::Mulhu => set_rd!(((r1 as u128 * r2 as u128) >> 64) as u64),
                     FastOpKind::Div => {
-                        let a = regs[op.rs1 as usize] as i64;
-                        let b = regs[op.rs2 as usize] as i64;
-                        let v = if b == 0 {
+                        let (a, b) = (r1 as i64, r2 as i64);
+                        set_rd!(if b == 0 {
                             u64::MAX
                         } else {
                             a.wrapping_div(b) as u64
-                        };
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
+                        });
                     }
-                    FastOpKind::Divu => {
-                        let a = regs[op.rs1 as usize];
-                        let b = regs[op.rs2 as usize];
-                        regs[op.rd as usize] = a.checked_div(b).unwrap_or(u64::MAX);
-                        regs[0] = 0;
-                    }
+                    FastOpKind::Divu => set_rd!(r1.checked_div(r2).unwrap_or(u64::MAX)),
                     FastOpKind::Rem => {
-                        let a = regs[op.rs1 as usize] as i64;
-                        let b = regs[op.rs2 as usize] as i64;
-                        let v = if b == 0 {
+                        let (a, b) = (r1 as i64, r2 as i64);
+                        set_rd!(if b == 0 {
                             a as u64
                         } else {
                             a.wrapping_rem(b) as u64
-                        };
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
+                        });
                     }
-                    FastOpKind::Remu => {
-                        let a = regs[op.rs1 as usize];
-                        let b = regs[op.rs2 as usize];
-                        regs[op.rd as usize] = a.checked_rem(b).unwrap_or(a);
-                        regs[0] = 0;
-                    }
+                    FastOpKind::Remu => set_rd!(r1.checked_rem(r2).unwrap_or(r1)),
                     FastOpKind::Mulw => {
-                        let v = ((regs[op.rs1 as usize] as u32)
-                            .wrapping_mul(regs[op.rs2 as usize] as u32)
-                            as i32) as i64 as u64;
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
+                        set_rd!((r1 as u32).wrapping_mul(r2 as u32) as i32 as i64 as u64)
                     }
                     FastOpKind::Divw => {
-                        let a = regs[op.rs1 as usize] as i32;
-                        let b = regs[op.rs2 as usize] as i32;
-                        let v = if b == 0 {
+                        let (a, b) = (r1 as i32, r2 as i32);
+                        set_rd!(if b == 0 {
                             u64::MAX
                         } else {
                             a.wrapping_div(b) as i64 as u64
-                        };
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
+                        });
                     }
-                    FastOpKind::Divuw => {
-                        let a = regs[op.rs1 as usize] as u32;
-                        let b = regs[op.rs2 as usize] as u32;
-                        let v = a.checked_div(b).unwrap_or(u32::MAX) as i32 as i64 as u64;
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
-                    }
+                    FastOpKind::Divuw => set_rd!((r1 as u32)
+                        .checked_div(r2 as u32)
+                        .unwrap_or(u32::MAX) as i32
+                        as i64 as u64),
                     FastOpKind::Remw => {
-                        let a = regs[op.rs1 as usize] as i32;
-                        let b = regs[op.rs2 as usize] as i32;
-                        let v = if b == 0 {
+                        let (a, b) = (r1 as i32, r2 as i32);
+                        set_rd!(if b == 0 {
                             a as i64 as u64
                         } else {
                             a.wrapping_rem(b) as i64 as u64
-                        };
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
+                        });
                     }
-                    FastOpKind::Remuw => {
-                        let a = regs[op.rs1 as usize] as u32;
-                        let b = regs[op.rs2 as usize] as u32;
-                        let v = a.checked_rem(b).unwrap_or(a) as i32 as i64 as u64;
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
-                    }
+                    FastOpKind::Remuw => set_rd!((r1 as u32)
+                        .checked_rem(r2 as u32)
+                        .unwrap_or(r1 as u32)
+                        as i32 as i64 as u64),
                     FastOpKind::Ld => {
-                        let off = load_ram_off!(i, op, 7, ram_max_8);
-                        let o = off as usize;
-                        let v = u64::from_le_bytes(ram[o..o + 8].try_into().unwrap());
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
+                        let o = load_ram_off!(i, op, 7, ram_max_8) as usize;
+                        set_rd!(u64::from_le_bytes(ram[o..o + 8].try_into().unwrap()));
                     }
                     FastOpKind::Lw => {
-                        let off = load_ram_off!(i, op, 3, ram_max_4);
-                        let o = off as usize;
-                        let v = i32::from_le_bytes(ram[o..o + 4].try_into().unwrap()) as i64 as u64;
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
+                        let o = load_ram_off!(i, op, 3, ram_max_4) as usize;
+                        set_rd!(i32::from_le_bytes(ram[o..o + 4].try_into().unwrap()) as i64 as u64);
                     }
                     FastOpKind::Lwu => {
-                        let off = load_ram_off!(i, op, 3, ram_max_4);
-                        let o = off as usize;
-                        let v = u32::from_le_bytes(ram[o..o + 4].try_into().unwrap()) as u64;
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
+                        let o = load_ram_off!(i, op, 3, ram_max_4) as usize;
+                        set_rd!(u32::from_le_bytes(ram[o..o + 4].try_into().unwrap()) as u64);
                     }
                     FastOpKind::Lh => {
-                        let off = load_ram_off!(i, op, 1, ram_max_2);
-                        let o = off as usize;
-                        let v = i16::from_le_bytes([ram[o], ram[o + 1]]) as i64 as u64;
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
+                        let o = load_ram_off!(i, op, 1, ram_max_2) as usize;
+                        set_rd!(i16::from_le_bytes([ram[o], ram[o + 1]]) as i64 as u64);
                     }
                     FastOpKind::Lhu => {
-                        let off = load_ram_off!(i, op, 1, ram_max_2);
-                        let o = off as usize;
-                        let v = u16::from_le_bytes([ram[o], ram[o + 1]]) as u64;
-                        regs[op.rd as usize] = v;
-                        regs[0] = 0;
+                        let o = load_ram_off!(i, op, 1, ram_max_2) as usize;
+                        set_rd!(u16::from_le_bytes([ram[o], ram[o + 1]]) as u64);
                     }
                     FastOpKind::Lb => {
-                        let off = load_ram_off!(i, op, ram_max_1);
-                        regs[op.rd as usize] = (ram[off as usize] as i8) as i64 as u64;
-                        regs[0] = 0;
+                        let o = load_ram_off!(i, op, ram_max_1) as usize;
+                        set_rd!((ram[o] as i8) as i64 as u64);
                     }
                     FastOpKind::Lbu => {
-                        let off = load_ram_off!(i, op, ram_max_1);
-                        regs[op.rd as usize] = ram[off as usize] as u64;
-                        regs[0] = 0;
+                        let o = load_ram_off!(i, op, ram_max_1) as usize;
+                        set_rd!(ram[o] as u64);
                     }
                     FastOpKind::Sd => {
                         let (off, pt_write) = store_ram_off!(i, op, 7, ram_max_8);

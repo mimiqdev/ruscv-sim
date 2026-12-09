@@ -1,38 +1,15 @@
 //! RV64C C1 Quadrant Arithmetic Instructions
-//!
-//! This module implements the execution of C1 quadrant compressed arithmetic
-//! and logical instructions including register-immediate and register-register operations.
 
 use crate::core::CoreState;
 use crate::execute::ExecuteError;
 
 /// Execute C.ADDI - Add immediate (compressed)
-///
-/// Expands to: `addi rd, rd, nzimm[5:0]`
-///
-/// Adds the sign-extended 6-bit immediate to the value in register `rd`
-/// and writes the result to `rd`. The immediate can be zero (used for hints).
-///
-/// # Arguments
-/// * `rd` - Destination and source register (0-31, but 0 is reserved)
-/// * `imm` - 6-bit signed immediate
-/// * `state` - Core state
-///
-/// # Returns
-/// Result indicating success or execution error
-///
-/// # Example
-/// ```text
-/// // C.ADDI x5, 4  (x5 = x5 + 4)
-/// // Expands to: addi x5, x5, 4
-/// ```
 pub fn exec_c_addi(rd: u8, imm: u32, state: &mut CoreState) -> Result<(), ExecuteError> {
     if rd == 0 {
         return Err(ExecuteError::InvalidOperation);
     }
 
     let rs1_val = state.regs[rd as usize];
-    // Sign-extend 6-bit immediate to 64-bit
     let imm_masked = imm & 0x3F; // Keep only lower 6 bits
     let imm_sext = ((imm_masked as i64) << 58) >> 58; // Sign extend from bit 5
     let result = rs1_val.wrapping_add(imm_sext as u64);
@@ -42,30 +19,11 @@ pub fn exec_c_addi(rd: u8, imm: u32, state: &mut CoreState) -> Result<(), Execut
 }
 
 /// Execute C.LI - Load immediate
-///
-/// Expands to: `addi rd, x0, imm[5:0]`
-///
-/// Loads the sign-extended 6-bit immediate into register `rd`.
-///
-/// # Arguments
-/// * `rd` - Destination register (0-31, but 0 is reserved)
-/// * `imm` - 6-bit signed immediate
-/// * `state` - Core state
-///
-/// # Returns
-/// Result indicating success or execution error
-///
-/// # Example
-/// ```text
-/// // C.LI x5, -1  (x5 = -1)
-/// // Expands to: addi x5, x0, -1
-/// ```
 pub fn exec_c_li(rd: u8, imm: u32, state: &mut CoreState) -> Result<(), ExecuteError> {
     if rd == 0 {
         return Err(ExecuteError::InvalidOperation);
     }
 
-    // Sign-extend 6-bit immediate to 64-bit
     let imm_masked = imm & 0x3F; // Keep only lower 6 bits
     let imm_sext = ((imm_masked as i64) << 58) >> 58; // Sign extend from bit 5
     state.regs[rd as usize] = imm_sext as u64;
@@ -74,25 +32,6 @@ pub fn exec_c_li(rd: u8, imm: u32, state: &mut CoreState) -> Result<(), ExecuteE
 }
 
 /// Execute C.LUI - Load upper immediate
-///
-/// Expands to: `lui rd, nzimm[17:12]`
-///
-/// Loads the non-zero immediate into bits 17-12 of register `rd`,
-/// clearing the lower 12 bits. The immediate is shifted left by 12 bits.
-///
-/// # Arguments
-/// * `rd` - Destination register (0-31, but 0 and 2 are reserved)
-/// * `imm` - 18-bit signed immediate (upper 17 bits)
-/// * `state` - Core state
-///
-/// # Returns
-/// Result indicating success or execution error
-///
-/// # Example
-/// ```text
-/// // C.LUI x5, 0x12345  (x5 = 0x12345000)
-/// // Expands to: lui x5, 0x12345
-/// ```
 pub fn exec_c_lui(rd: u8, imm: u32, state: &mut CoreState) -> Result<(), ExecuteError> {
     if rd == 0 || rd == 2 {
         return Err(ExecuteError::InvalidOperation);
@@ -105,28 +44,7 @@ pub fn exec_c_lui(rd: u8, imm: u32, state: &mut CoreState) -> Result<(), Execute
 }
 
 /// Execute C.ADDI16SP - Add immediate to stack pointer (scaled by 16)
-///
-/// Expands to: `addi x2, x2, nzimm[9:4]`
-///
-/// Adds the sign-extended 6-bit immediate, scaled by 16, to the stack
-/// pointer (x2). This is used for adjusting the stack pointer in function
-/// prologues and epilogues.
-///
-/// # Arguments
-/// * `imm` - 6-bit signed immediate (will be multiplied by 16)
-/// * `state` - Core state
-///
-/// # Returns
-/// Result indicating success or execution error
-///
-/// # Example
-/// ```text
-/// // C.ADDI16SP -32  (SP = SP - 32)
-/// // Expands to: addi x2, x2, -32
-/// ```
 pub fn exec_c_addi16sp(imm: u32, state: &mut CoreState) -> Result<(), ExecuteError> {
-    // Scale the immediate by 16
-    // Sign-extend 6-bit immediate to 64-bit, then scale by 16
     let imm_masked = imm & 0x3F; // Keep only lower 6 bits
     let imm_sext = ((imm_masked as i64) << 58) >> 58; // Sign extend from bit 5
     let scaled_imm = (imm_sext << 4) as u64;
@@ -139,25 +57,6 @@ pub fn exec_c_addi16sp(imm: u32, state: &mut CoreState) -> Result<(), ExecuteErr
 }
 
 /// Execute C.ANDI - AND immediate
-///
-/// Expands to: `andi rd', rd', imm[5:0]`
-///
-/// Performs bitwise AND between the value in register `rd'` and the
-/// sign-extended 6-bit immediate.
-///
-/// # Arguments
-/// * `rd` - Destination and source register (compressed, 8-15)
-/// * `imm` - 6-bit signed immediate
-/// * `state` - Core state
-///
-/// # Returns
-/// Result indicating success or execution error
-///
-/// # Example
-/// ```text
-/// // C.ANDI x8, 0xF  (x8 = x8 & 0xF)
-/// // Expands to: andi x8, x8, 0xF
-/// ```
 pub fn exec_c_andi(rd: u8, imm: u32, state: &mut CoreState) -> Result<(), ExecuteError> {
     let rs1_val = state.regs[rd as usize];
     let imm_sext = (imm as i32) as i64 as u64;
@@ -168,24 +67,6 @@ pub fn exec_c_andi(rd: u8, imm: u32, state: &mut CoreState) -> Result<(), Execut
 }
 
 /// Execute C.MV - Move register
-///
-/// Expands to: `add rd, x0, rs2`
-///
-/// Copies the value from register `rs2` to register `rd`.
-///
-/// # Arguments
-/// * `rd` - Destination register (0-31, but 0 is reserved)
-/// * `rs2` - Source register (0-31)
-/// * `state` - Core state
-///
-/// # Returns
-/// Result indicating success or execution error
-///
-/// # Example
-/// ```text
-/// // C.MV x5, x6  (x5 = x6)
-/// // Expands to: add x5, x0, x6
-/// ```
 pub fn exec_c_mv(rd: u8, rs2: u8, state: &mut CoreState) -> Result<(), ExecuteError> {
     if rd == 0 {
         return Err(ExecuteError::InvalidOperation);
@@ -198,25 +79,6 @@ pub fn exec_c_mv(rd: u8, rs2: u8, state: &mut CoreState) -> Result<(), ExecuteEr
 }
 
 /// Execute C.ADD - Add registers
-///
-/// Expands to: `add rd, rd, rs2`
-///
-/// Adds the value in register `rs2` to the value in register `rd`
-/// and writes the result to `rd`.
-///
-/// # Arguments
-/// * `rd` - Destination and first source register (0-31, but 0 is reserved)
-/// * `rs2` - Second source register (0-31)
-/// * `state` - Core state
-///
-/// # Returns
-/// Result indicating success or execution error
-///
-/// # Example
-/// ```text
-/// // C.ADD x5, x6  (x5 = x5 + x6)
-/// // Expands to: add x5, x5, x6
-/// ```
 pub fn exec_c_add(rd: u8, rs2: u8, state: &mut CoreState) -> Result<(), ExecuteError> {
     if rd == 0 {
         return Err(ExecuteError::InvalidOperation);
@@ -231,25 +93,6 @@ pub fn exec_c_add(rd: u8, rs2: u8, state: &mut CoreState) -> Result<(), ExecuteE
 }
 
 /// Execute C.SUB - Subtract registers (compressed)
-///
-/// Expands to: `sub rd', rd', rs2'`
-///
-/// Subtracts the value in register `rs2'` from the value in register `rd'`
-/// and writes the result to `rd'`.
-///
-/// # Arguments
-/// * `rd` - Destination and first source register (compressed, 8-15)
-/// * `rs2` - Second source register (compressed, 8-15)
-/// * `state` - Core state
-///
-/// # Returns
-/// Result indicating success or execution error
-///
-/// # Example
-/// ```text
-/// // C.SUB x8, x9  (x8 = x8 - x9)
-/// // Expands to: sub x8, x8, x9
-/// ```
 pub fn exec_c_sub(rd: u8, rs2: u8, state: &mut CoreState) -> Result<(), ExecuteError> {
     let rs1_val = state.regs[rd as usize];
     let rs2_val = state.regs[rs2 as usize];
@@ -260,25 +103,6 @@ pub fn exec_c_sub(rd: u8, rs2: u8, state: &mut CoreState) -> Result<(), ExecuteE
 }
 
 /// Execute C.XOR - XOR registers (compressed)
-///
-/// Expands to: `xor rd', rd', rs2'`
-///
-/// Performs bitwise XOR between the values in registers `rd'` and `rs2'`
-/// and writes the result to `rd'`.
-///
-/// # Arguments
-/// * `rd` - Destination and first source register (compressed, 8-15)
-/// * `rs2` - Second source register (compressed, 8-15)
-/// * `state` - Core state
-///
-/// # Returns
-/// Result indicating success or execution error
-///
-/// # Example
-/// ```text
-/// // C.XOR x8, x9  (x8 = x8 ^ x9)
-/// // Expands to: xor x8, x8, x9
-/// ```
 pub fn exec_c_xor(rd: u8, rs2: u8, state: &mut CoreState) -> Result<(), ExecuteError> {
     let rs1_val = state.regs[rd as usize];
     let rs2_val = state.regs[rs2 as usize];
@@ -289,25 +113,6 @@ pub fn exec_c_xor(rd: u8, rs2: u8, state: &mut CoreState) -> Result<(), ExecuteE
 }
 
 /// Execute C.OR - OR registers (compressed)
-///
-/// Expands to: `or rd', rd', rs2'`
-///
-/// Performs bitwise OR between the values in registers `rd'` and `rs2'`
-/// and writes the result to `rd'`.
-///
-/// # Arguments
-/// * `rd` - Destination and first source register (compressed, 8-15)
-/// * `rs2` - Second source register (compressed, 8-15)
-/// * `state` - Core state
-///
-/// # Returns
-/// Result indicating success or execution error
-///
-/// # Example
-/// ```text
-/// // C.OR x8, x9  (x8 = x8 | x9)
-/// // Expands to: or x8, x8, x9
-/// ```
 pub fn exec_c_or(rd: u8, rs2: u8, state: &mut CoreState) -> Result<(), ExecuteError> {
     let rs1_val = state.regs[rd as usize];
     let rs2_val = state.regs[rs2 as usize];
@@ -318,25 +123,6 @@ pub fn exec_c_or(rd: u8, rs2: u8, state: &mut CoreState) -> Result<(), ExecuteEr
 }
 
 /// Execute C.AND - AND registers (compressed)
-///
-/// Expands to: `and rd', rd', rs2'`
-///
-/// Performs bitwise AND between the values in registers `rd'` and `rs2'`
-/// and writes the result to `rd'`.
-///
-/// # Arguments
-/// * `rd` - Destination and first source register (compressed, 8-15)
-/// * `rs2` - Second source register (compressed, 8-15)
-/// * `state` - Core state
-///
-/// # Returns
-/// Result indicating success or execution error
-///
-/// # Example
-/// ```text
-/// // C.AND x8, x9  (x8 = x8 & x9)
-/// // Expands to: and x8, x8, x9
-/// ```
 pub fn exec_c_and(rd: u8, rs2: u8, state: &mut CoreState) -> Result<(), ExecuteError> {
     let rs1_val = state.regs[rd as usize];
     let rs2_val = state.regs[rs2 as usize];

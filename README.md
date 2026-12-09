@@ -3,44 +3,24 @@
 [![CI](https://github.com/mimiqdev/ruscv-sim/actions/workflows/ci.yml/badge.svg)](https://github.com/mimiqdev/ruscv-sim/actions)
 [![Codecov](https://codecov.io/gh/mimiqdev/ruscv-sim/branch/main/graph/badge.svg)](https://codecov.io/gh/mimiqdev/ruscv-sim)
 
-Rust 实现的 RISC-V 指令集模拟器。公开入口是一个 ELF 加载/执行 CLI；仓库里还有 MMU、TLM 风格总线和外设等可独立测试的组件，它们不一定已经接到这条执行路径上。
-
-长期方向是可扩展的 RISC-V 虚拟原型平台，而不是只做一个解释器内核。
+Rust 实现的 RISC-V（RV64）指令集模拟器与虚拟原型平台，提供公开 ELF64 / 原始二进制 CLI、Rust 库 API、SystemC/TLM 传输适配与 C ABI。
 
 ## 现在能做什么
 
-`ruscv-sim run` 可以加载 RISC-V ELF64，在平坦内存上执行，并通过 HTIF `tohost` 或 UART 观察程序结束和输出。
+`ruscv-sim run` 支持在原生平台（或平坦内存）上运行裸机 ELF64、OpenSBI 与 Linux 内核镜像，并支持交互式串口终端、VirtIO 块设备存储、OpenOCD/GDB 硬件调试协议以及 SystemC/TLM 协同仿真：
 
-- 取指/译码/执行分离
-- ELF64 加载、`tohost` 退出、可选 Spike 风格 commit log
-- UART 16550（固定映射 `0x10000000`）和 HTIF（`0x40008000`）
-- 指令实现覆盖 RV64I / M / A / F / D / C、CSR 和陷阱相关逻辑
-- 另有 Sv39 MMU/TLB、TLM 总线和 CLINT/PLIC
+- **ISA Profile**：默认 `rv64imafdc`（RV64GC：`IALIGN=16`，`misa = 0x800000000014112D`）；可选 `--isa rv64ima`、`rv64imac`、`rv64imafd` 以及 `--isa rva23-scalar`（在 `rv64imafdc` 基础上启用 RVA23 非向量必选标量扩展：`Zba`/`Zbb`/`Zbs`/`Zicond`/`Zcb`/`Zfa`/`Zfhmin`/`Zicbom`/`Zicboz`/`Zicbop`(`Zic64b`)/`Zimop`/`Zcmop`/`Zawrs`/`Zihintpause`/`Zihintntl`/`Zicclsm`）
+- **特权架构与虚拟内存**：M/S/U 三级特权、可写 `medeleg`/`mideleg`、S 模式异常与中断委派、`Zicntr` 计数器门控、`Sstc`（`menvcfg.STCE` + `stimecmp`）、Sv39 页表翻译（硬件 A/D 原子更新 + 未观察路径软件 TLB）
+- **执行引擎与性能**：精确单步引擎 + 未观察原生 RAM 路径的 4096 槽 PA 标记基本块缓存（覆盖 RV64I/M/F/D/Zca/Zcd 与 RVA23 标量整数/浮点），异常/外设/调试/commit log 自动回落精确单步
+- **原生平台外设与 OS 启动**：CLINT（`0x0200_0000`）、PLIC 1.0.0（`0x0C00_0000`，源 `1..=31`）、NS16550A UART（`0x1000_0000`，PLIC 源 `10`，支持 `--console` 宿主机终端透传）、VirtIO-MMIO v2 块设备 `virtio-blk`（`0x1000_1000`，PLIC 源 `8`，`--disk`/`--disk-ro`）、SiFive Test Finisher syscon（`0x0010_0000`）、HTIF（`0x4000_8000` 与 `fromhost`），以及 `--raw`/`--ram-size`/`--dtb`/`--kernel`/`--initrd` 启动装载与 `a0`/`a1` 交接
+- **调试与协同仿真**：RISC-V Debug Spec 1.0（`--rbb-port` OpenOCD `remote_bitbang`、program buffer、SBA）、可选 TLM blocking RAM/外设传输（`--transport tlm`、`--dmi`、`--quantum`、non-blocking AT、device delay）与追加式 C ABI（`include/ruscv_sim.h`）
 
-公开 CLI 目前只有 `run`。默认 `rv64imafdc` profile（RV64GC：RV64IMA + F/D + Zca + Zcd）
-按 16-bit parcel 取指，IALIGN=16，`misa` `0x800000000014112D`；`--isa rv64ima` 恢复原先的
-32 位取指 profile，`--isa rv64imac` 仅启用 Zca，`--isa rv64imafd` 启用 F/D 但保持
-IALIGN=32（见下）。
-FP profile 提供 32 个普通 64-bit FPR、`fflags`/`frm`/`fcsr`，以及可写 `mstatus.FS` 与只读、
-由 `FS==Dirty` 派生的 `SD`。FP profile 下全部 F/D 指令经 U2 位精确算术核心在公共路径上执行；
-`rv64imafdc` 另有 Zcd 压缩双精度加载/存储（C.FLD/C.FSD/C.FLDSP/C.FSDSP），
-`rv64imac`/`rv64imafd` 下它们仍按非法指令陷入。
-页表翻译和 TLM 外设总线还没有全部接到这条路径。
+**外部与合规验证**：
+- 项目自建裸机 ELF 套件（`scripts/run_elf_tests.sh`）包含 107 个用例，覆盖 RV64I/M/A/F/D/C、陷阱、特权与 Sv39，每个用例依次验证 native、`--transport tlm`、`--transport tlm --dmi`、`--transport tlm --quantum 1` 与 `1024` 五遍。
+- ACT4 4.0.0 固定基线 `a7c9930`：`scripts/a5/` 与手动触发的 `.github/workflows/a5-feasibility.yml` 在 fail-closed 记账与链接指令审计下覆盖七个冻结选择集——`proposal`（51 RV64I）、`m`（13 RV64M）、`a`（20 RV64A，显式排除 2 个依赖 Sail 0.10 实现定义保留集策略的 `Zalrsc-sc.{w,d}`）、`zca`（32 Zca）、`fd`（196 F/D）、`zcd`（4 Zcd）与 `priv`（32 Svbare/Sv39，显式排除 5 个上游 `NORUN` 与 1 个 `ASIDLEN` 测例）。
+- FP 算术与转换采用 `src/fpu/arith` 位精确纯整数核心（NaN-boxing 见 `src/fpu/nan_boxing.rs`，`fcsr` 与 `mstatus.FS` Dirty 见 `src/isa/fd/mod.rs`，commit log 文本见 `tests/fd_u3b_zcd_log.rs` 与 `tools/zca/README.md`）；标准路径上的 AMO/LR/SC 通过统一物理数据端口以单条原子 envelope 发送。
 
-外部验证（ACT4 4.0.0 固定基线 `a7c9930` 与项目自建裸机 ELF 套件）：
-`scripts/a5/` 与 `.github/workflows/a5-feasibility.yml` 在 fail-closed 记账与链接指令审计下覆盖七个冻结选择集——`proposal`（51 个 RV64I 非陷阱用例）、`m`（13 个 RV64M 用例）、`a`（20 个 RV64A Zaamo/Zalrsc 用例，另显式排除 2 个依赖 Sail 0.10 实现定义保留集策略的 `Zalrsc-sc.{w,d}`）、`zca`（32 个 Zca 用例）、`fd`（82 个 F + 114 个 D 共 196 个用例）、`zcd`（4 个 Zcd 用例）与 `priv`（32 个 Svbare/Sv39 特权与陷阱用例，另显式排除 5 个上游 `NORUN` 与 1 个 `ASIDLEN=0` vs Sail `ASIDLEN=16` 的 `satp` 测例）。项目自建裸机 ELF 套件（`scripts/run_elf_tests.sh`）现包含 107 个用例，覆盖 RV64I/M/A/F/D/C、陷阱、特权与 Sv39。A7 的普通取指和
-整数/浮点 load/store 当时已接入验证过的 raw physical boundary。
-`rv64ima`/`rv64imac` 下公开 Hart 上的浮点指令仍全部触发非法指令异常，不产生数据访问或
-FPR/FCSR 效果。FP profile 下 F/D 指令通过 `src/fpu/arith` 的 U2 算术核心执行（U3a）：
-舍入与异常标志由 `src/fpu/arith` 计算；NaN-boxing 见 `src/fpu/nan_boxing.rs`，`fcsr` 累积与 `mstatus.FS` Dirty 见 `src/isa/fd/mod.rs`。
-Zcd 展开与 FP profile 下 FPR/`fcsr` 的 commit log 文本见
-`tests/fd_u3b_zcd_log.rs` 与 `tools/zca/README.md`。
-A8 之后 AMO/LR/SC
-在标准路径上通过同一验证数据端口发送原子 envelope（每指令恰好一个），旧
-`RiscvCore::new` 构造保留类型化兼容性适配路径；原子行为的认证边界仍受 A7/A8
-评估约束。
-
-当前唯一 Current 合同见 [`docs/dev-plan.md`](docs/dev-plan.md)，已接受的架构决策见 `docs/architecture/decisions/`。已完成里程碑的合同、评估与提案保存在 Git 历史中，不是当前依据。
+当前合同见 [`docs/dev-plan.md`](docs/dev-plan.md)，已接受的架构决策见 `docs/architecture/decisions/`。已完成里程碑的合同、评估与提案保存在 Git 历史中。
 
 ## 快速开始
 
@@ -505,7 +485,6 @@ LR/SC 失败按页表读取的同一四类分类；不支持原子能力的内�
 重试达到诊断上限时返回新增的 `WalkResult::AdUpdateRetryLimit`／`MmuError::WalkAdRetryLimit`，
 它是模拟器诊断，不是页错误。`PhysicalMemoryInterface` 新增带默认实现的 `access_atomic`，
 `PhysicalMemory` 改用 `SimpleMemory` 存储以共享已提交写记账。写访问命中 D=0 的 TLB 项时丢弃该项并重新遍历内存。
-这些组件修复不表示公开 ELF 路径已启用地址翻译或已接入 walk 的 `SimulatorFailure` 分类。
 
 返回的 `MachineTurn` 保持已接受的边界/观察工作存活；保留 receipt 或正在执行 callback/sink
 时不能完成 drain 或重置。未知完成始终拒绝重用、reset 和 teardown；目前没有 adapter
@@ -519,21 +498,23 @@ LR/SC 失败按页表读取的同一四类分类；不支持原子能力的内�
 ruscv-sim/
 ├── src/
 │   ├── main.rs          # CLI
-│   ├── executor.rs      # 执行器模块根与公开导出
-│   ├── executor/        # ELF 加载、系统总线、UART、HTIF、runner
-│   ├── elf.rs           # ELF64 解析
-│   ├── core/            # 架构状态与取指循环
-│   ├── decode/          # 32 位译码
+│   ├── machine/         # Machine 生命周期、Platform 组装、HostView 与调度边界
+│   ├── executor/        # 系统总线、Native/TLM Runner、调试接入与交互终端
+│   ├── elf.rs           # ELF64 与原始二进制装载
+│   ├── core/            # Hart 架构状态、精确步进、Sv39 翻译、fast-path 块缓存与 RVA23 访存
+│   ├── decode/          # 32 位与 RVA23 译码
 │   ├── execute/         # 执行分发
-│   ├── isa/             # RV64I/M/A/F/D/C 实现
-│   ├── csr/             # CSR
-│   ├── fpu/             # 浮点寄存器与 NaN boxing
-│   ├── memory/          # 平坦内存
-│   ├── mmu/             # Sv39 / TLB
+│   ├── isa/             # RV64I/M/A/F/D/C 与 RVA23 标量指令实现
+│   ├── csr/             # 特权 CSR 与中断/计数器/Sstc/CBO 门控
+│   ├── fpu/             # 位精确 IEEE-754 单/双/半精度算术、NaN boxing 与 FCSR
+│   ├── dm/ & jtag/      # RISC-V Debug Module 1.0、Program Buffer、SBA 与 remote_bitbang
+│   ├── memory/ & ram.rs # 平坦内存与 Native/TLM RAM 抽象
+│   ├── mmu/             # 独立 Sv39 / TLB 组件
+│   ├── physical/        # 统一物理访问与原子 envelope 协议
 │   ├── tlm/             # TLM 风格总线抽象
-│   ├── blocking/        # blocking transport 适配词表与 RAM 路由
+│   ├── blocking/        # blocking transport 适配词表、DMI、quantum 与设备目标
 │   ├── capi/            # C ABI facade（`capi` feature）
-│   └── peripherals/     # CLINT、PLIC、UART 16550
+│   └── peripherals/     # CLINT、PLIC、UART 16550、SiFive Syscon、VirtIO-MMIO blk
 ├── include/             # 手写 C 头文件（ruscv_sim.h）
 ├── integration/systemc/ # pinned SystemC 宿主与 blocking RAM target
 ├── tests/               # Rust 集成测试与自建裸机程序

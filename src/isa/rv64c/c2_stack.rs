@@ -1,38 +1,15 @@
 //! RV64C C2 Quadrant Stack and Shift Instructions
-//!
-//! This module implements the execution of C2 quadrant compressed instructions
-//! for stack pointer relative memory access and shift operations.
 
 use crate::core::CoreState;
 use crate::execute::ExecuteError;
 use crate::memory::MemoryInterface;
 
 /// Execute C.SLLI - Shift left logical immediate (compressed, C2 quadrant)
-///
-/// Expands to: `slli rd, rd, shamt[5:0]`
-///
-/// Performs a logical left shift of the value in register `rd` by the
-/// immediate value `shamt`. The vacated bits are filled with zeros.
-///
-/// # Arguments
-/// * `rd` - Destination and source register (0-31, but 0 is reserved)
-/// * `shamt` - Shift amount (0-63 for RV64)
-/// * `state` - Core state
-///
-/// # Returns
-/// Result indicating success or execution error
-///
-/// # Example
-/// ```text
-/// // C.SLLI x5, 4  (x5 = x5 << 4)
-/// // Expands to: slli x5, x5, 4
-/// ```
 pub fn exec_c_slli(rd: u8, shamt: u32, state: &mut CoreState) -> Result<(), ExecuteError> {
     if rd == 0 {
         return Err(ExecuteError::InvalidOperation);
     }
 
-    // For RV64, shamt can be 0-63
     if shamt > 63 {
         return Err(ExecuteError::InvalidOperation);
     }
@@ -45,26 +22,6 @@ pub fn exec_c_slli(rd: u8, shamt: u32, state: &mut CoreState) -> Result<(), Exec
 }
 
 /// Execute C.LWSP - Load word from stack pointer (compressed)
-///
-/// Expands to: `lw rd, offset[7:2](x2)`
-///
-/// Loads a 32-bit value from memory at address (SP + offset) into register `rd`.
-/// The value is sign-extended to 64 bits.
-///
-/// # Arguments
-/// * `rd` - Destination register (0-31, but 0 is reserved)
-/// * `offset` - Offset value (0-252, multiple of 4)
-/// * `state` - Core state
-/// * `mem` - Memory interface
-///
-/// # Returns
-/// Result indicating success or execution error
-///
-/// # Example
-/// ```text
-/// // C.LWSP x5, 16  (x5 = sign_extend(mem[SP + 16]))
-/// // Expands to: lw x5, 16(x2)
-/// ```
 pub fn exec_c_lwsp(
     rd: u8,
     offset: u32,
@@ -78,12 +35,10 @@ pub fn exec_c_lwsp(
     let sp_val = state.regs[2]; // x2 is SP
     let effective_addr = sp_val.wrapping_add(offset as u64);
 
-    // Check alignment
     if !effective_addr.is_multiple_of(4) {
         return Err(ExecuteError::MisalignedAccess(effective_addr, 4));
     }
 
-    // Load 32-bit word and sign-extend to 64-bit
     let value = mem.read_word(effective_addr)?;
     let sign_extended = (value as i32) as i64 as u64;
     state.regs[rd as usize] = sign_extended;
@@ -92,25 +47,6 @@ pub fn exec_c_lwsp(
 }
 
 /// Execute C.LDSP - Load doubleword from stack pointer (RV64)
-///
-/// Expands to: `ld rd, offset[8:3](x2)`
-///
-/// Loads a 64-bit value from memory at address (SP + offset) into register `rd`.
-///
-/// # Arguments
-/// * `rd` - Destination register (0-31, but 0 is reserved)
-/// * `offset` - Offset value (0-504, multiple of 8)
-/// * `state` - Core state
-/// * `mem` - Memory interface
-///
-/// # Returns
-/// Result indicating success or execution error
-///
-/// # Example
-/// ```text
-/// // C.LDSP x5, 16  (x5 = mem[SP + 16])
-/// // Expands to: ld x5, 16(x2)
-/// ```
 pub fn exec_c_ldsp(
     rd: u8,
     offset: u32,
@@ -124,12 +60,10 @@ pub fn exec_c_ldsp(
     let sp_val = state.regs[2]; // x2 is SP
     let effective_addr = sp_val.wrapping_add(offset as u64);
 
-    // Check alignment
     if !effective_addr.is_multiple_of(8) {
         return Err(ExecuteError::MisalignedAccess(effective_addr, 8));
     }
 
-    // Load 64-bit doubleword
     let value = mem.read_dword(effective_addr)?;
     state.regs[rd as usize] = value;
 
@@ -137,25 +71,6 @@ pub fn exec_c_ldsp(
 }
 
 /// Execute C.SWSP - Store word to stack pointer (compressed)
-///
-/// Expands to: `sw rs2, offset[7:2](x2)`
-///
-/// Stores the lower 32 bits of register `rs2` to memory at address (SP + offset).
-///
-/// # Arguments
-/// * `rs2` - Source register (0-31)
-/// * `offset` - Offset value (0-252, multiple of 4)
-/// * `state` - Core state
-/// * `mem` - Memory interface
-///
-/// # Returns
-/// Result indicating success or execution error
-///
-/// # Example
-/// ```text
-/// // C.SWSP x5, 16  (mem[SP + 16] = x5[31:0])
-/// // Expands to: sw x5, 16(x2)
-/// ```
 pub fn exec_c_swsp(
     rs2: u8,
     offset: u32,
@@ -165,12 +80,10 @@ pub fn exec_c_swsp(
     let sp_val = state.regs[2]; // x2 is SP
     let effective_addr = sp_val.wrapping_add(offset as u64);
 
-    // Check alignment
     if !effective_addr.is_multiple_of(4) {
         return Err(ExecuteError::MisalignedAccess(effective_addr, 4));
     }
 
-    // Store 32-bit word (lower 32 bits of rs2)
     let value = state.regs[rs2 as usize] as u32;
     mem.write_word(effective_addr, value)?;
 
@@ -178,25 +91,6 @@ pub fn exec_c_swsp(
 }
 
 /// Execute C.SDSP - Store doubleword to stack pointer (RV64)
-///
-/// Expands to: `sd rs2, offset[8:3](x2)`
-///
-/// Stores the 64-bit value of register `rs2` to memory at address (SP + offset).
-///
-/// # Arguments
-/// * `rs2` - Source register (0-31)
-/// * `offset` - Offset value (0-504, multiple of 8)
-/// * `state` - Core state
-/// * `mem` - Memory interface
-///
-/// # Returns
-/// Result indicating success or execution error
-///
-/// # Example
-/// ```text
-/// // C.SDSP x5, 16  (mem[SP + 16] = x5)
-/// // Expands to: sd x5, 16(x2)
-/// ```
 pub fn exec_c_sdsp(
     rs2: u8,
     offset: u32,
@@ -206,12 +100,10 @@ pub fn exec_c_sdsp(
     let sp_val = state.regs[2]; // x2 is SP
     let effective_addr = sp_val.wrapping_add(offset as u64);
 
-    // Check alignment
     if !effective_addr.is_multiple_of(8) {
         return Err(ExecuteError::MisalignedAccess(effective_addr, 8));
     }
 
-    // Store 64-bit doubleword
     let value = state.regs[rs2 as usize];
     mem.write_dword(effective_addr, value)?;
 

@@ -1,61 +1,32 @@
-//! RV64I Jump Operations
-//!
-//! This module implements the jump instructions for RV64I:
-//! - JAL: Jump and Link
-//! - JALR: Jump and Link Register
+//! RV64I jump instructions (`JAL`, `JALR`).
 
 use crate::core::CoreState;
 use crate::decode::DecodedInstruction;
 use crate::execute::ExecuteError;
 
-/// JAL (Jump and Link) - RV64I
-///
-/// JAL performs an unconditional jump with a 20-bit signed offset,
-/// storing the return address (PC + 4) in the destination register.
-///
-/// # Arguments
-/// * `instr` - Decoded instruction
-/// * `state` - Core state (PC, registers)
-/// * `_mem` - Memory interface (unused)
+/// Execute `JAL` (21-bit signed PC-relative jump, linking `pc + instruction_length`).
 #[inline]
 pub fn exec_jal(
     instr: &DecodedInstruction,
     state: &mut CoreState,
     _mem: &mut dyn crate::memory::MemoryInterface,
 ) -> Result<(), ExecuteError> {
-    if let (Some(rd), Some(imm)) = (instr.rd, instr.imm) {
-        // Link is pc + the fetched instruction length: 2 for a compressed
-        // expansion, 4 for a 32-bit JAL (contract D5).
-        let return_addr = state.pc.wrapping_add(u64::from(state.instruction_length));
-        // J-type immediate is 21 bits (bits 0-20 of encoded instruction)
-        // Stored as: imm[20|10:1|11|19:12] in decoder's imm field
-        // Sign-extend: shift left 11 bits (move bit 20 to bit 31), then arithmetic right shift 11 bits
-        let imm_sext = ((imm as i32) << 11 >> 11) as i64;
-        let target = state.pc.wrapping_add(imm_sext as u64);
-
-        if rd != 0 {
-            state.regs[rd as usize] = return_addr;
-        }
-
-        state.pc = target;
-        // Mark that a jump was taken (used by step() to skip pc += 4)
-        state.branch_taken = true;
-        Ok(())
-    } else {
-        Err(ExecuteError::InvalidOperation)
+    let (Some(rd), Some(imm)) = (instr.rd, instr.imm) else {
+        return Err(ExecuteError::InvalidOperation);
+    };
+    let return_addr = state.pc.wrapping_add(u64::from(state.instruction_length));
+    let target = state
+        .pc
+        .wrapping_add(((imm as i32) << 11 >> 11) as i64 as u64);
+    if rd != 0 {
+        state.regs[rd as usize] = return_addr;
     }
+    state.pc = target;
+    state.branch_taken = true;
+    Ok(())
 }
 
-/// JALR (Jump and Link Register) - RV64I
-///
-/// JALR performs an unconditional jump to the address in a register,
-/// with an optional immediate offset, storing the return address in a register.
-/// The target address has its least significant bit cleared (aligned to 2 bytes).
-///
-/// # Arguments
-/// * `instr` - Decoded instruction
-/// * `state` - Core state (PC, registers)
-/// * `_mem` - Memory interface (unused)
+/// Execute `JALR` (indirect jump with LSB cleared, linking `pc + instruction_length`).
 #[inline]
 pub fn exec_jalr(
     instr: &DecodedInstruction,
@@ -71,9 +42,7 @@ pub fn exec_jalr(
         if rd != 0 {
             state.regs[rd as usize] = return_addr;
         }
-
         state.pc = target;
-        // Mark that a jump was taken (used by step() to skip pc += 4)
         state.branch_taken = true;
         Ok(())
     } else {

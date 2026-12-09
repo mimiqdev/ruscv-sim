@@ -518,6 +518,7 @@ pub struct MachineTurn {
     boundary: BoundaryFacts,
     /// A wake turn was refused because its conservative bound did not fit the
     /// configured virtual deadline (ADR-0004 §7.2).
+    #[cfg(feature = "capi")]
     wake_blocked: bool,
     _receipt: Lease,
 }
@@ -527,6 +528,7 @@ impl MachineTurn {
     }
     /// True when an idle jump settled before the deadline but the wake turn's
     /// conservative completion bound did not fit it, so no turn started.
+    #[cfg(feature = "capi")]
     pub(crate) const fn wake_blocked(&self) -> bool {
         self.wake_blocked
     }
@@ -901,6 +903,7 @@ impl Installed {
         self.platform.begin_transport_turn()?;
         let mut idle_stop = (false, false);
         let mut jumped = false;
+        #[cfg(feature = "capi")]
         let mut wake_blocked = false;
         // Whether a boundary sync moved committed time during this exchange,
         // so the turn-end publish re-presents it (quantum D3).
@@ -959,7 +962,10 @@ impl Installed {
                     // (ADR-0004 §7.2); otherwise the exchange ends here and the
                     // host re-evaluates the bound before any further work.
                     if !self.wake_turn_fits() {
-                        wake_blocked = true;
+                        #[cfg(feature = "capi")]
+                        {
+                            wake_blocked = true;
+                        }
                         break hart;
                     }
                     // quantum D12: a bounded exchange with a quantum ends at the
@@ -1137,6 +1143,7 @@ impl Installed {
                 quantum: self.quantum_facts(quantum_reached)?,
                 ..BoundaryFacts::default()
             },
+            #[cfg(feature = "capi")]
             wake_blocked,
             _receipt: receipt,
         })

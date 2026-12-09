@@ -1,34 +1,29 @@
-//! RV64M Integer Multiplication and Division Extension
-//!
-//! This module implements the RISC-V 64-bit Integer Multiplication and Division
-//! Extension (RV64M). These instructions are part of the M extension.
-//!
-//! ## Implemented Instructions
-//!
-//! ### Multiplication
-//! - `MUL`: Multiply (lower 64 bits)
-//! - `MULH`: Multiply Signed * Signed (upper 64 bits)
-//! - `MULHU`: Multiply Unsigned * Unsigned (upper 64 bits)
-//! - `MULHSU`: Multiply Signed * Unsigned (upper 64 bits)
-//!
-//! ### Division
-//! - `DIV`: Divide Signed
-//! - `DIVU`: Divide Unsigned
-//! - `REM`: Remainder Signed
-//! - `REMU`: Remainder Unsigned
-//!
-//! ### Word operations
-//! - `MULW`, `DIVW`, `DIVUW`, `REMW`, `REMUW`
+//! RV64M Integer Multiplication and Division Extension (`MUL*`, `DIV*`, `REM*`).
 
 pub mod div;
 pub mod mul;
 pub mod word;
 
-// Re-export all multiplication functions
-pub use mul::{exec_mul, exec_mulh, exec_mulhsu, exec_mulhu};
-
-// Re-export all division functions
 pub use div::{exec_div, exec_divu, exec_rem, exec_remu};
-
-// Re-export the word operations
+pub use mul::{exec_mul, exec_mulh, exec_mulhsu, exec_mulhu};
 pub use word::{exec_divuw, exec_divw, exec_mulw, exec_remuw, exec_remw};
+
+use crate::core::CoreState;
+use crate::decode::DecodedInstruction;
+use crate::execute::ExecuteError;
+
+#[inline]
+pub(super) fn exec_rr(
+    instr: &DecodedInstruction,
+    state: &mut CoreState,
+    op: fn(u64, u64) -> u64,
+) -> Result<(), ExecuteError> {
+    let rs1 = instr.rs1.ok_or(ExecuteError::InvalidOperation)? as usize;
+    let rs2 = instr.rs2.ok_or(ExecuteError::InvalidOperation)? as usize;
+    let rd = instr.rd.ok_or(ExecuteError::InvalidOperation)? as usize;
+    let result = op(state.regs[rs1], state.regs[rs2]);
+    if rd != 0 {
+        state.regs[rd] = result;
+    }
+    Ok(())
+}

@@ -1,121 +1,55 @@
-//! RV64M Multiply instructions
-//!
-//! Implements RV64M multiplication instructions:
-//! - MUL: Multiply (lower 64 bits)
-//! - MULH: Multiply signed * signed, upper 64 bits
-//! - MULHU: Multiply unsigned * unsigned, upper 64 bits
-//! - MULHSU: Multiply signed * unsigned, upper 64 bits
+//! RV64M Multiply instructions (`MUL`, `MULH`, `MULHU`, `MULHSU`).
 
+use super::exec_rr;
 use crate::core::CoreState;
 use crate::decode::DecodedInstruction;
 use crate::execute::ExecuteError;
 use crate::memory::MemoryInterface;
 
-/// MUL - Multiply (RV64M)
-///
-/// Multiplies two 64-bit signed values and returns the lower 64 bits.
-///
-/// # Operation
-/// rd = rs1 * rs2 (64-bit signed multiplication)
+/// MUL - Multiply lower 64 bits (RV64M).
 #[inline]
 pub fn exec_mul(
     instr: &DecodedInstruction,
     state: &mut CoreState,
     _mem: &mut dyn MemoryInterface,
 ) -> Result<(), ExecuteError> {
-    let rs1 = instr.rs1.ok_or(ExecuteError::InvalidOperation)? as usize;
-    let rs2 = instr.rs2.ok_or(ExecuteError::InvalidOperation)? as usize;
-    let rd = instr.rd.ok_or(ExecuteError::InvalidOperation)? as usize;
-
-    let a = state.regs[rs1] as i64;
-    let b = state.regs[rs2] as i64;
-    let result = a.wrapping_mul(b) as u64;
-
-    if rd != 0 {
-        state.regs[rd] = result;
-    }
-    Ok(())
+    exec_rr(instr, state, u64::wrapping_mul)
 }
 
-/// MULH - Multiply Signed * Signed (RV64M)
-///
-/// Multiplies two 64-bit signed values and returns the upper 64 bits
-/// of the 128-bit result.
-///
-/// # Operation
-/// rd = (rs1 * rs2) >> 64 (signed * signed)
+/// MULH - Multiply signed × signed, upper 64 bits (RV64M).
 #[inline]
 pub fn exec_mulh(
     instr: &DecodedInstruction,
     state: &mut CoreState,
     _mem: &mut dyn MemoryInterface,
 ) -> Result<(), ExecuteError> {
-    let rs1 = instr.rs1.ok_or(ExecuteError::InvalidOperation)? as usize;
-    let rs2 = instr.rs2.ok_or(ExecuteError::InvalidOperation)? as usize;
-    let rd = instr.rd.ok_or(ExecuteError::InvalidOperation)? as usize;
-
-    let a = state.regs[rs1] as i64 as i128;
-    let b = state.regs[rs2] as i64 as i128;
-    let result = ((a * b) >> 64) as u64;
-
-    if rd != 0 {
-        state.regs[rd] = result;
-    }
-    Ok(())
+    exec_rr(instr, state, |a, b| {
+        (((a as i64 as i128) * (b as i64 as i128)) >> 64) as u64
+    })
 }
 
-/// MULHU - Multiply Unsigned * Unsigned (RV64M)
-///
-/// Multiplies two 64-bit unsigned values and returns the upper 64 bits
-/// of the 128-bit result.
-///
-/// # Operation
-/// rd = (rs1 * rs2) >> 64 (unsigned * unsigned)
+/// MULHU - Multiply unsigned × unsigned, upper 64 bits (RV64M).
 #[inline]
 pub fn exec_mulhu(
     instr: &DecodedInstruction,
     state: &mut CoreState,
     _mem: &mut dyn MemoryInterface,
 ) -> Result<(), ExecuteError> {
-    let rs1 = instr.rs1.ok_or(ExecuteError::InvalidOperation)? as usize;
-    let rs2 = instr.rs2.ok_or(ExecuteError::InvalidOperation)? as usize;
-    let rd = instr.rd.ok_or(ExecuteError::InvalidOperation)? as usize;
-
-    let a = state.regs[rs1] as u128;
-    let b = state.regs[rs2] as u128;
-    let result = ((a * b) >> 64) as u64;
-
-    if rd != 0 {
-        state.regs[rd] = result;
-    }
-    Ok(())
+    exec_rr(instr, state, |a, b| {
+        (((a as u128) * (b as u128)) >> 64) as u64
+    })
 }
 
-/// MULHSU - Multiply Signed * Unsigned (RV64M)
-///
-/// Multiplies a 64-bit signed value with a 64-bit unsigned value and
-/// returns the upper 64 bits of the 128-bit result.
-///
-/// # Operation
-/// rd = (rs1 * rs2) >> 64 (signed * unsigned)
+/// MULHSU - Multiply signed × unsigned, upper 64 bits (RV64M).
 #[inline]
 pub fn exec_mulhsu(
     instr: &DecodedInstruction,
     state: &mut CoreState,
     _mem: &mut dyn MemoryInterface,
 ) -> Result<(), ExecuteError> {
-    let rs1 = instr.rs1.ok_or(ExecuteError::InvalidOperation)? as usize;
-    let rs2 = instr.rs2.ok_or(ExecuteError::InvalidOperation)? as usize;
-    let rd = instr.rd.ok_or(ExecuteError::InvalidOperation)? as usize;
-
-    let a = state.regs[rs1] as i64 as i128;
-    let b = state.regs[rs2] as u128;
-    let result = ((a * b as i128) >> 64) as u64;
-
-    if rd != 0 {
-        state.regs[rd] = result;
-    }
-    Ok(())
+    exec_rr(instr, state, |a, b| {
+        (((a as i64 as i128) * (b as u128 as i128)) >> 64) as u64
+    })
 }
 
 #[cfg(test)]
@@ -146,9 +80,7 @@ mod tests {
         }
     }
 
-    // ========================================
     // MUL Tests
-    // ========================================
 
     #[test]
     fn test_mul_basic() {
@@ -221,9 +153,7 @@ mod tests {
         assert_eq!(state.regs[0], 0); // x0 always reads as 0
     }
 
-    // ========================================
     // MULH Tests
-    // ========================================
 
     #[test]
     fn test_mulh_basic() {
@@ -273,9 +203,7 @@ mod tests {
         assert_eq!(state.regs[3], 0); // (3 * 4) = 12, no upper bits
     }
 
-    // ========================================
     // MULHU Tests
-    // ========================================
 
     #[test]
     fn test_mulhu_basic() {
@@ -309,9 +237,7 @@ mod tests {
         assert_eq!(state.regs[3], 0x1_0000_0000);
     }
 
-    // ========================================
     // MULHSU Tests
-    // ========================================
 
     #[test]
     fn test_mulhsu_basic() {
@@ -348,9 +274,7 @@ mod tests {
         assert_eq!(state.regs[3], 0x1_0000_0000);
     }
 
-    // ========================================
     // Edge Cases
-    // ========================================
 
     #[test]
     fn test_mul_max_values() {

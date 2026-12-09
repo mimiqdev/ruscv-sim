@@ -33,7 +33,7 @@ use ruscv_sim::memory::SimpleMemory;
 use ruscv_sim::{load_and_run_image_with_config_and_rx, SYSTEM_BUS_UART_BASE};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const CSR_FFLAGS: u32 = 0x001;
 const CSR_FRM: u32 = 0x002;
@@ -1783,7 +1783,6 @@ struct SelectiveRejectRam {
     reject_read_addr: Option<u64>,
     reject_second_write_addr: Option<u64>,
     first_write_seen: AtomicUsize,
-    observed_writes: Mutex<Vec<(u64, Vec<u8>)>>,
     write_count_8b: AtomicUsize,
     write_count_total: AtomicUsize,
 }
@@ -1796,7 +1795,6 @@ impl SelectiveRejectRam {
             reject_read_addr,
             reject_second_write_addr: None,
             first_write_seen: AtomicUsize::new(0),
-            observed_writes: Mutex::new(Vec::new()),
             write_count_8b: AtomicUsize::new(0),
             write_count_total: AtomicUsize::new(0),
         }
@@ -1813,6 +1811,7 @@ impl BlockingTarget for SelectiveRejectRam {
         let addr = tx.address();
         let len = tx.data_length() as u64;
         if tx.command() == BlockingCommand::Write {
+            self.write_count_total.fetch_add(1, Ordering::Relaxed);
             if let Some(bad) = self.reject_write_addr {
                 if addr <= bad && bad < addr + len {
                     tx.set_status(BlockingResponseStatus::AddressError);
@@ -1828,14 +1827,9 @@ impl BlockingTarget for SelectiveRejectRam {
                     }
                 }
             }
-            self.write_count_total.fetch_add(1, Ordering::Relaxed);
             if len == 8 {
                 self.write_count_8b.fetch_add(1, Ordering::Relaxed);
             }
-            self.observed_writes
-                .lock()
-                .unwrap()
-                .push((addr, tx.data().to_vec()));
         } else if tx.command() == BlockingCommand::Read {
             if let Some(bad) = self.reject_read_addr {
                 if addr <= bad && bad < addr + len {

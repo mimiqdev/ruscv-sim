@@ -1,7 +1,4 @@
 //! RV64C C0 Quadrant Instructions - Load/Store Operations
-//!
-//! This module implements the execution of C0 quadrant compressed instructions
-//! which are primarily load/store operations and stack pointer relative operations.
 
 use crate::core::CoreState;
 
@@ -9,25 +6,6 @@ use crate::execute::ExecuteError;
 use crate::memory::MemoryInterface;
 
 /// Execute C.ADDI4SPN - Add immediate to stack pointer (scaled by 4)
-///
-/// Expands to: `addi rd', x2, nzuimm[9:2]`
-///
-/// Adds a zero-extended non-zero immediate, scaled by 4, to the stack pointer (x2)
-/// and writes the result to `rd'` (registers 8-15).
-///
-/// # Arguments
-/// * `rd` - Destination register (compressed, 8-15)
-/// * `imm` - Immediate value (0-1020, must be non-zero and multiple of 4)
-/// * `state` - Core state containing registers
-///
-/// # Returns
-/// Result indicating success or execution error
-///
-/// # Example
-/// ```text
-/// // C.ADDI4SPN x8, 64  (Add 64 to SP, store in x8)
-/// // Expands to: addi x8, x2, 64
-/// ```
 pub fn exec_c_addi4spn(rd: u8, imm: u32, state: &mut CoreState) -> Result<(), ExecuteError> {
     if imm == 0 {
         return Err(ExecuteError::InvalidOperation);
@@ -41,22 +19,6 @@ pub fn exec_c_addi4spn(rd: u8, imm: u32, state: &mut CoreState) -> Result<(), Ex
 }
 
 /// Execute C.LW - Load word (compressed)
-///
-/// Expands to: `lw rd', offset[6:2](rs1')`
-///
-/// Loads a 32-bit value from memory into register `rd'`. The effective address
-/// is formed by adding the zero-extended offset (scaled by 4) to the base
-/// address in register `rs1'`.
-///
-/// # Arguments
-/// * `rd` - Destination register (compressed, 8-15)
-/// * `rs1` - Base address register (compressed, 8-15)
-/// * `offset` - Offset value (0-124, multiple of 4)
-/// * `state` - Core state
-/// * `mem` - Memory interface
-///
-/// # Returns
-/// Result indicating success or execution error
 pub fn exec_c_lw(
     rd: u8,
     rs1: u8,
@@ -67,12 +29,10 @@ pub fn exec_c_lw(
     let base_addr = state.regs[rs1 as usize];
     let effective_addr = base_addr.wrapping_add(offset as u64);
 
-    // Check alignment
     if !effective_addr.is_multiple_of(4) {
         return Err(ExecuteError::MisalignedAccess(effective_addr, 4));
     }
 
-    // Load 32-bit word and sign-extend to 64-bit
     let value = mem.read_word(effective_addr)?;
     let sign_extended = value as i32 as i64 as u64;
     state.regs[rd as usize] = sign_extended;
@@ -81,22 +41,6 @@ pub fn exec_c_lw(
 }
 
 /// Execute C.LD - Load doubleword (RV64)
-///
-/// Expands to: `ld rd', offset[7:3](rs1')`
-///
-/// Loads a 64-bit value from memory into register `rd'`. The effective address
-/// is formed by adding the zero-extended offset (scaled by 8) to the base
-/// address in register `rs1'`.
-///
-/// # Arguments
-/// * `rd` - Destination register (compressed, 8-15)
-/// * `rs1` - Base address register (compressed, 8-15)
-/// * `offset` - Offset value (0-248, multiple of 8)
-/// * `state` - Core state
-/// * `mem` - Memory interface
-///
-/// # Returns
-/// Result indicating success or execution error
 pub fn exec_c_ld(
     rd: u8,
     rs1: u8,
@@ -107,12 +51,10 @@ pub fn exec_c_ld(
     let base_addr = state.regs[rs1 as usize];
     let effective_addr = base_addr.wrapping_add(offset as u64);
 
-    // Check alignment
     if !effective_addr.is_multiple_of(8) {
         return Err(ExecuteError::MisalignedAccess(effective_addr, 8));
     }
 
-    // Load 64-bit doubleword
     let value = mem.read_dword(effective_addr)?;
     state.regs[rd as usize] = value;
 
@@ -120,22 +62,6 @@ pub fn exec_c_ld(
 }
 
 /// Execute C.SW - Store word (compressed)
-///
-/// Expands to: `sw rs2', offset[6:2](rs1')`
-///
-/// Stores the lower 32 bits of register `rs2'` to memory. The effective address
-/// is formed by adding the zero-extended offset (scaled by 4) to the base
-/// address in register `rs1'`.
-///
-/// # Arguments
-/// * `rs1` - Base address register (compressed, 8-15)
-/// * `rs2` - Source register (compressed, 8-15)
-/// * `offset` - Offset value (0-124, multiple of 4)
-/// * `state` - Core state
-/// * `mem` - Memory interface
-///
-/// # Returns
-/// Result indicating success or execution error
 pub fn exec_c_sw(
     rs1: u8,
     rs2: u8,
@@ -146,12 +72,10 @@ pub fn exec_c_sw(
     let base_addr = state.regs[rs1 as usize];
     let effective_addr = base_addr.wrapping_add(offset as u64);
 
-    // Check alignment
     if !effective_addr.is_multiple_of(4) {
         return Err(ExecuteError::MisalignedAccess(effective_addr, 4));
     }
 
-    // Store 32-bit word (lower 32 bits of rs2)
     let value = state.regs[rs2 as usize] as u32;
     mem.write_word(effective_addr, value)?;
 
@@ -159,22 +83,6 @@ pub fn exec_c_sw(
 }
 
 /// Execute C.SD - Store doubleword (RV64)
-///
-/// Expands to: `sd rs2', offset[7:3](rs1')`
-///
-/// Stores the 64-bit value of register `rs2'` to memory. The effective address
-/// is formed by adding the zero-extended offset (scaled by 8) to the base
-/// address in register `rs1'`.
-///
-/// # Arguments
-/// * `rs1` - Base address register (compressed, 8-15)
-/// * `rs2` - Source register (compressed, 8-15)
-/// * `offset` - Offset value (0-248, multiple of 8)
-/// * `state` - Core state
-/// * `mem` - Memory interface
-///
-/// # Returns
-/// Result indicating success or execution error
 pub fn exec_c_sd(
     rs1: u8,
     rs2: u8,
@@ -185,12 +93,10 @@ pub fn exec_c_sd(
     let base_addr = state.regs[rs1 as usize];
     let effective_addr = base_addr.wrapping_add(offset as u64);
 
-    // Check alignment
     if !effective_addr.is_multiple_of(8) {
         return Err(ExecuteError::MisalignedAccess(effective_addr, 8));
     }
 
-    // Store 64-bit doubleword
     let value = state.regs[rs2 as usize];
     mem.write_dword(effective_addr, value)?;
 
