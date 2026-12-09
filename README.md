@@ -13,7 +13,7 @@ Rust 实现的 RISC-V（RV64）指令集模拟器与虚拟原型平台，提供�
 - **特权架构与虚拟内存**：M/S/U 三级特权、可写 `medeleg`/`mideleg`、S 模式异常与中断委派、`Zicntr` 计数器门控、`Sstc`（`menvcfg.STCE` + `stimecmp`）、Sv39 页表翻译（硬件 A/D 原子更新 + 未观察路径软件 TLB）
 - **执行引擎与性能**：精确单步引擎 + 未观察原生 RAM 路径的 4096 槽 PA 标记基本块缓存（覆盖 RV64I/M/F/D/Zca/Zcd 与 RVA23 标量整数/浮点），异常/外设/调试/commit log 自动回落精确单步
 - **原生平台外设与 OS 启动**：CLINT（`0x0200_0000`）、PLIC 1.0.0（`0x0C00_0000`，源 `1..=31`）、NS16550A UART（`0x1000_0000`，PLIC 源 `10`，支持 `--console` 宿主机终端透传）、VirtIO-MMIO v2 块设备 `virtio-blk`（`0x1000_1000`，PLIC 源 `8`，`--disk`/`--disk-ro`）、SiFive Test Finisher syscon（`0x0010_0000`）、HTIF（`0x4000_8000` 与 `fromhost`），以及 `--raw`/`--ram-size`/`--dtb`/`--kernel`/`--initrd` 启动装载与 `a0`/`a1` 交接
-- **调试与协同仿真**：RISC-V Debug Spec 1.0（`--rbb-port` OpenOCD `remote_bitbang`、program buffer、SBA）、可选 TLM blocking RAM/外设传输（`--transport tlm`、`--dmi`、`--quantum`、non-blocking AT、device delay）与追加式 C ABI（`include/ruscv_sim.h`）
+- **调试与协同仿真**：RISC-V Debug Spec 1.0（`--rbb-port` OpenOCD `remote_bitbang`、program buffer、SBA）、CLI 可选 TLM blocking RAM 传输（`--transport tlm`、`--dmi`、`--quantum`）、独立 SystemC 宿主（`integration/systemc/`，提供 `--nb` 非阻塞 AT 与 `--device-delay-fs` 设备延迟）以及追加式 C ABI（`include/ruscv_sim.h`）
 
 **外部与合规验证**：
 - 项目自建裸机 ELF 套件（`scripts/run_elf_tests.sh`）包含 107 个用例，覆盖 RV64I/M/A/F/D/C、陷阱、特权与 Sv39，每个用例依次验证 native、`--transport tlm`、`--transport tlm --dmi`、`--transport tlm --quantum 1` 与 `1024` 五遍。
@@ -506,7 +506,7 @@ ruscv-sim/
 │   ├── execute/         # 执行分发
 │   ├── isa/             # RV64I/M/A/F/D/C 与 RVA23 标量指令实现
 │   ├── csr/             # 特权 CSR 与中断/计数器/Sstc/CBO 门控
-│   ├── fpu/             # 位精确 IEEE-754 单/双/半精度算术、NaN boxing 与 FCSR
+│   ├── fpu/             # 位精确 IEEE-754 单/双精度算术、binary16 转换（Zfhmin）、NaN boxing 与 FCSR
 │   ├── dm/ & jtag/      # RISC-V Debug Module 1.0、Program Buffer、SBA 与 remote_bitbang
 │   ├── memory/ & ram.rs # 平坦内存与 Native/TLM RAM 抽象
 │   ├── mmu/             # 独立 Sv39 / TLB 组件

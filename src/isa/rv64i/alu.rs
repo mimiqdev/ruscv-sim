@@ -49,16 +49,15 @@ pub fn exec_op_imm(
         return Err(ExecuteError::InvalidOperation);
     };
 
-    let a = state.regs[rs1 as usize];
     let imm_i = ((imm as i32) << 20 >> 20) as i64;
     let imm_u = imm_i as u64;
     let result = match funct3 {
-        Funct3::AddSub => a.wrapping_add(imm_u),
-        Funct3::Slt => u64::from((a as i64) < imm_i),
-        Funct3::Sltu => u64::from(a < imm_u),
-        Funct3::Xor => a ^ imm_u,
-        Funct3::Or => a | imm_u,
-        Funct3::And => a & imm_u,
+        Funct3::AddSub => state.regs[rs1 as usize].wrapping_add(imm_u),
+        Funct3::Slt => u64::from((state.regs[rs1 as usize] as i64) < imm_i),
+        Funct3::Sltu => u64::from(state.regs[rs1 as usize] < imm_u),
+        Funct3::Xor => state.regs[rs1 as usize] ^ imm_u,
+        Funct3::Or => state.regs[rs1 as usize] | imm_u,
+        Funct3::And => state.regs[rs1 as usize] & imm_u,
         _ => return Err(ExecuteError::InvalidOperation),
     };
 
@@ -410,5 +409,17 @@ mod tests {
         exec_op(&instr, &mut state, &mut mem).unwrap();
 
         assert_eq!(state.regs[0], 0);
+    }
+
+    #[test]
+    fn test_op_imm_rejects_unhandled_funct3_before_indexing_rs1() {
+        let mut state = CoreState::default();
+        let instr =
+            create_test_instr_i(Opcode::OpImm, Some(Funct3::Sll), Some(32), Some(1), Some(0));
+        let mut mem = SimpleMemory::new(0x1000);
+        assert!(matches!(
+            exec_op_imm(&instr, &mut state, &mut mem),
+            Err(ExecuteError::InvalidOperation)
+        ));
     }
 }
