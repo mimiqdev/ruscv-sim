@@ -90,13 +90,21 @@ impl Executor {
         state: &mut CoreState,
         mem: &mut dyn MemoryInterface,
     ) -> Result<(Option<CsrAccess>, Option<u8>), ExecuteError> {
-        if let Some(op) = crate::isa::rva23::decode_rva23_int(instr) {
-            if !state.csr.is_rva23_scalar() {
-                return Err(ExecuteError::IllegalInstruction);
+        let res = self.execute_base_transition(instr, state, mem);
+        if matches!(res, Err(ExecuteError::IllegalInstruction)) && state.csr.is_rva23_scalar() {
+            if let Some(ext_res) = try_exec_rva23_builtin_plugin(instr.raw, state) {
+                return Ok((None, ext_res));
             }
-            return crate::isa::rva23::exec_rva23_int(instr, op, state).map(|rd| (None, rd));
         }
+        res
+    }
 
+    fn execute_base_transition(
+        &mut self,
+        instr: &DecodedInstruction,
+        state: &mut CoreState,
+        mem: &mut dyn MemoryInterface,
+    ) -> Result<(Option<CsrAccess>, Option<u8>), ExecuteError> {
         if instr.opcode == Opcode::System {
             return exec_system_with_csr_access(instr, state, mem)
                 .map(|access| (access, access.and(instr.rd)));
@@ -142,7 +150,7 @@ impl Executor {
                         Funct3::Sll | Funct3::SrlSra | Funct3::AddSub => {
                             exec_op_imm_32(instr, state, mem)
                         }
-                        _ => Err(ExecuteError::InvalidOperation),
+                        _ => Err(ExecuteError::IllegalInstruction),
                     }
                 } else {
                     Err(ExecuteError::InvalidOperation)
@@ -155,7 +163,7 @@ impl Executor {
                     Some(0b101) => crate::isa::rv64m::exec_divuw(instr, state, mem),
                     Some(0b110) => crate::isa::rv64m::exec_remw(instr, state, mem),
                     Some(0b111) => crate::isa::rv64m::exec_remuw(instr, state, mem),
-                    _ => Err(ExecuteError::InvalidOperation),
+                    _ => Err(ExecuteError::IllegalInstruction),
                 }
             }
             Opcode::Op32 => {
@@ -164,7 +172,7 @@ impl Executor {
                         Funct3::Sll | Funct3::SrlSra | Funct3::AddSub => {
                             exec_op_32(instr, state, mem)
                         }
-                        _ => Err(ExecuteError::InvalidOperation),
+                        _ => Err(ExecuteError::IllegalInstruction),
                     }
                 } else {
                     Err(ExecuteError::InvalidOperation)
@@ -265,6 +273,52 @@ impl Default for Executor {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Cold fallback for direct public `Executor::execute` callers operating on an
+/// `IsaProfile::Rva23Scalar` `CoreState` without a `RiscvCore` wrapper. Reuses the
+/// built-in `IsaProfile::Rva23Scalar` plugin registry without duplicating semantics.
+#[cold]
+#[inline(never)]
+fn try_exec_rva23_builtin_plugin(raw: u32, state: &mut CoreState) -> Option<Option<u8>> {
+    use crate::ext::{CompositionRoute, ExtensionRegistry, FastLoweredOp};
+    use crate::machine::IsaProfile;
+    use std::sync::OnceLock;
+
+    static RVA23_BUILTINS: OnceLock<ExtensionRegistry> = OnceLock::new();
+    let reg = RVA23_BUILTINS.get_or_init(|| {
+        ExtensionRegistry::build(
+            IsaProfile::Rva23Scalar,
+            CompositionRoute::Bounded,
+            Vec::new(),
+        )
+        .expect("built-in RVA23 scalar recipe must validate")
+    });
+
+    if let Some(lowered) = reg.lower_fast(raw, 4) {
+        let (rd, val) = match lowered {
+            FastLoweredOp::ScalarRr {
+                op, rd, rs1, rs2, ..
+            } => (
+                rd,
+                op.eval(state.regs[rs1 as usize], state.regs[rs2 as usize]),
+            ),
+            FastLoweredOp::ScalarImm {
+                op, rd, rs1, imm, ..
+            } => (rd, op.eval(state.regs[rs1 as usize], imm)),
+        };
+        if rd != 0 {
+            state.regs[rd as usize] = val;
+            return Some(Some(rd));
+        }
+        return Some(None);
+    }
+
+    // `Zawrs` (`wrs.nto` / `wrs.sto`) is intentionally not fast-lowered and retires as a no-op.
+    if reg.lookup_instruction(raw, 4).is_some() {
+        return Some(None);
+    }
+    None
 }
 
 #[cfg(test)]

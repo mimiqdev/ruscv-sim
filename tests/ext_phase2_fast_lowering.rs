@@ -101,16 +101,17 @@ fn phase2_zicond_disabled_profiles_recipe_preservation_and_conflict_rejection() 
         }
     }
 
-    // 2. Switching to Rva23Scalar installs built-in Zicond; empty caller list retains it;
-    //    switching back to Rv64imafdc drops it cleanly without leaking or duplicating.
+    // 2. Switching to Rva23Scalar installs all 6 built-in scalar modules
+    //    (Zba, Zbb, Zbs, Zicond, Zimop, Zawrs); empty caller list retains them;
+    //    switching back to Rv64imafdc drops them cleanly without leaking or duplicating.
     let mut core = core_with_words(&prog);
     core.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
-    assert_eq!(core.extensions().unwrap().len(), 1);
+    assert_eq!(core.extensions().unwrap().len(), 6);
     assert!(core.extensions().unwrap().caller_extensions().is_empty());
 
     core.set_extensions(vec![], CompositionRoute::Bounded)
         .unwrap();
-    assert_eq!(core.extensions().unwrap().len(), 1);
+    assert_eq!(core.extensions().unwrap().len(), 6);
 
     core.state_mut().regs[1] = 0x1234;
     core.state_mut().regs[2] = 0;
@@ -153,9 +154,9 @@ fn phase2_zicond_disabled_profiles_recipe_preservation_and_conflict_rejection() 
         .set_extensions(vec![conflict], CompositionRoute::Bounded)
         .unwrap_err();
     assert!(matches!(err, ExtensionConfigError::EncodingConflict { .. }));
-    assert_eq!(core.extensions().unwrap().len(), 1);
+    assert_eq!(core.extensions().unwrap().len(), 6);
 
-    // 4. Switching Rva23Scalar -> Rv64imafdc -> Rva23Scalar drops then cleanly restores Zicond.
+    // 4. Switching Rva23Scalar -> Rv64imafdc -> Rva23Scalar drops then cleanly restores all 6 built-ins.
     core.set_isa_profile(IsaProfile::Rv64imafdc).unwrap();
     assert!(core.extensions().is_none());
     core.state_mut().pc = 0;
@@ -165,7 +166,7 @@ fn phase2_zicond_disabled_profiles_recipe_preservation_and_conflict_rejection() 
             if t.cause == Trap::Exception(ExceptionCause::IllegalInstruction)
     ));
     core.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
-    assert_eq!(core.extensions().unwrap().len(), 1);
+    assert_eq!(core.extensions().unwrap().len(), 6);
 }
 
 #[test]

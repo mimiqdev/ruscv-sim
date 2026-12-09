@@ -6,9 +6,19 @@
 //! per-turn physical transaction budgets before execution begins.
 
 pub mod oracle;
+pub mod zawrs;
+pub mod zba;
+pub mod zbb;
+pub mod zbs;
 pub mod zicond;
+pub mod zimop;
 
+pub use zawrs::{zawrs_extension, ZawrsExtension};
+pub use zba::{zba_extension, ZbaExtension};
+pub use zbb::{zbb_extension, ZbbExtension};
+pub use zbs::{zbs_extension, ZbsExtension};
 pub use zicond::{zicond_extension, ZicondExtension};
+pub use zimop::{zimop_extension, ZimopExtension};
 
 use crate::core::trap::ExceptionCause;
 use crate::core::PrivilegeMode;
@@ -399,8 +409,8 @@ impl FastExecutionGuard {
     }
 }
 
-/// Closed set of side-effect-bounded scalar register-register primitives admitted by
-/// Phase 2 fast-path lowering (ADR-0005 §2.4).
+/// Closed set of side-effect-bounded scalar register-register (and unary) primitives
+/// admitted by Phase 2 fast-path lowering (ADR-0005 §2.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum FastScalarRrOp {
@@ -408,17 +418,119 @@ pub enum FastScalarRrOp {
     CzeroEqz = 0,
     /// `Zicond` `czero.nez`: `if rs2 != 0 { 0 } else { rs1 }`.
     CzeroNez = 1,
+    /// `Zba` `add.uw`.
+    AddUw = 2,
+    /// `Zba` `sh1add`.
+    Sh1Add = 3,
+    /// `Zba` `sh2add`.
+    Sh2Add = 4,
+    /// `Zba` `sh3add`.
+    Sh3Add = 5,
+    /// `Zba` `sh1add.uw`.
+    Sh1AddUw = 6,
+    /// `Zba` `sh2add.uw`.
+    Sh2AddUw = 7,
+    /// `Zba` `sh3add.uw`.
+    Sh3AddUw = 8,
+    /// `Zbb` `andn`.
+    Andn = 9,
+    /// `Zbb` `orn`.
+    Orn = 10,
+    /// `Zbb` `xnor`.
+    Xnor = 11,
+    /// `Zbb` `clz`.
+    Clz = 12,
+    /// `Zbb` `clzw`.
+    Clzw = 13,
+    /// `Zbb` `ctz`.
+    Ctz = 14,
+    /// `Zbb` `ctzw`.
+    Ctzw = 15,
+    /// `Zbb` `cpop`.
+    Cpop = 16,
+    /// `Zbb` `cpopw`.
+    Cpopw = 17,
+    /// `Zbb` `max`.
+    Max = 18,
+    /// `Zbb` `maxu`.
+    Maxu = 19,
+    /// `Zbb` `min`.
+    Min = 20,
+    /// `Zbb` `minu`.
+    Minu = 21,
+    /// `Zbb` `sext.b`.
+    SextB = 22,
+    /// `Zbb` `sext.h`.
+    SextH = 23,
+    /// `Zbb` `zext.h`.
+    ZextH = 24,
+    /// `Zbb` `rol`.
+    Rol = 25,
+    /// `Zbb` `rolw`.
+    Rolw = 26,
+    /// `Zbb` `ror`.
+    Ror = 27,
+    /// `Zbb` `rorw`.
+    Rorw = 28,
+    /// `Zbb` `orc.b`.
+    OrcB = 29,
+    /// `Zbb` `rev8`.
+    Rev8 = 30,
+    /// `Zbs` `bclr`.
+    Bclr = 31,
+    /// `Zbs` `bext`.
+    Bext = 32,
+    /// `Zbs` `binv`.
+    Binv = 33,
+    /// `Zbs` `bset`.
+    Bset = 34,
+    /// `Zimop` `mop.r.*` / `mop.rr.*`: writes `0` to `rd`.
+    Zero = 35,
 }
 
 impl FastScalarRrOp {
     /// Decodes a compact `u8` tag stored inside `FastOp`.
     #[inline]
     pub const fn from_u8(tag: u8) -> Option<Self> {
-        match tag {
-            0 => Some(Self::CzeroEqz),
-            1 => Some(Self::CzeroNez),
-            _ => None,
-        }
+        Some(match tag {
+            0 => Self::CzeroEqz,
+            1 => Self::CzeroNez,
+            2 => Self::AddUw,
+            3 => Self::Sh1Add,
+            4 => Self::Sh2Add,
+            5 => Self::Sh3Add,
+            6 => Self::Sh1AddUw,
+            7 => Self::Sh2AddUw,
+            8 => Self::Sh3AddUw,
+            9 => Self::Andn,
+            10 => Self::Orn,
+            11 => Self::Xnor,
+            12 => Self::Clz,
+            13 => Self::Clzw,
+            14 => Self::Ctz,
+            15 => Self::Ctzw,
+            16 => Self::Cpop,
+            17 => Self::Cpopw,
+            18 => Self::Max,
+            19 => Self::Maxu,
+            20 => Self::Min,
+            21 => Self::Minu,
+            22 => Self::SextB,
+            23 => Self::SextH,
+            24 => Self::ZextH,
+            25 => Self::Rol,
+            26 => Self::Rolw,
+            27 => Self::Ror,
+            28 => Self::Rorw,
+            29 => Self::OrcB,
+            30 => Self::Rev8,
+            31 => Self::Bclr,
+            32 => Self::Bext,
+            33 => Self::Binv,
+            34 => Self::Bset,
+            35 => Self::Zero,
+            _ => return None,
+        })
     }
 
     /// Single-source pure semantic evaluation shared between `IsaExtension::execute`
@@ -440,6 +552,125 @@ impl FastScalarRrOp {
                     r1
                 }
             }
+            Self::AddUw => (r1 & 0xFFFF_FFFF).wrapping_add(r2),
+            Self::Sh1Add => (r1 << 1).wrapping_add(r2),
+            Self::Sh2Add => (r1 << 2).wrapping_add(r2),
+            Self::Sh3Add => (r1 << 3).wrapping_add(r2),
+            Self::Sh1AddUw => ((r1 & 0xFFFF_FFFF) << 1).wrapping_add(r2),
+            Self::Sh2AddUw => ((r1 & 0xFFFF_FFFF) << 2).wrapping_add(r2),
+            Self::Sh3AddUw => ((r1 & 0xFFFF_FFFF) << 3).wrapping_add(r2),
+            Self::Andn => r1 & !r2,
+            Self::Orn => r1 | !r2,
+            Self::Xnor => !(r1 ^ r2),
+            Self::Clz => r1.leading_zeros() as u64,
+            Self::Clzw => (r1 as u32).leading_zeros() as u64,
+            Self::Ctz => r1.trailing_zeros() as u64,
+            Self::Ctzw => (r1 as u32).trailing_zeros() as u64,
+            Self::Cpop => r1.count_ones() as u64,
+            Self::Cpopw => (r1 as u32).count_ones() as u64,
+            Self::Max => {
+                let a = r1 as i64;
+                let b = r2 as i64;
+                (if a >= b { a } else { b }) as u64
+            }
+            Self::Maxu => {
+                if r1 >= r2 {
+                    r1
+                } else {
+                    r2
+                }
+            }
+            Self::Min => {
+                let a = r1 as i64;
+                let b = r2 as i64;
+                (if a <= b { a } else { b }) as u64
+            }
+            Self::Minu => {
+                if r1 <= r2 {
+                    r1
+                } else {
+                    r2
+                }
+            }
+            Self::SextB => (r1 as i8) as i64 as u64,
+            Self::SextH => (r1 as i16) as i64 as u64,
+            Self::ZextH => r1 & 0xFFFF,
+            Self::Rol => r1.rotate_left((r2 & 63) as u32),
+            Self::Rolw => (r1 as u32).rotate_left((r2 & 31) as u32) as i32 as i64 as u64,
+            Self::Ror => r1.rotate_right((r2 & 63) as u32),
+            Self::Rorw => (r1 as u32).rotate_right((r2 & 31) as u32) as i32 as i64 as u64,
+            Self::OrcB => {
+                let mut out = 0u64;
+                let mut i = 0;
+                while i < 8 {
+                    let shift = i * 8;
+                    if ((r1 >> shift) & 0xFF) != 0 {
+                        out |= 0xFFu64 << shift;
+                    }
+                    i += 1;
+                }
+                out
+            }
+            Self::Rev8 => r1.swap_bytes(),
+            Self::Bclr => r1 & !(1u64 << (r2 & 63)),
+            Self::Bext => (r1 >> (r2 & 63)) & 1,
+            Self::Binv => r1 ^ (1u64 << (r2 & 63)),
+            Self::Bset => r1 | (1u64 << (r2 & 63)),
+            Self::Zero => 0,
+        }
+    }
+}
+
+/// Closed set of side-effect-bounded scalar immediate/shift primitives admitted by
+/// Phase 2 fast-path lowering (ADR-0005 §2.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FastScalarImmOp {
+    /// `Zba` `slli.uw`.
+    SlliUw = 0,
+    /// `Zbb` `rori`.
+    Rori = 1,
+    /// `Zbb` `roriw`.
+    Roriw = 2,
+    /// `Zbs` `bclri`.
+    Bclri = 3,
+    /// `Zbs` `bexti`.
+    Bexti = 4,
+    /// `Zbs` `binvi`.
+    Binvi = 5,
+    /// `Zbs` `bseti`.
+    Bseti = 6,
+}
+
+impl FastScalarImmOp {
+    /// Decodes a compact `u8` tag stored inside `FastOp`.
+    #[inline]
+    pub const fn from_u8(tag: u8) -> Option<Self> {
+        Some(match tag {
+            0 => Self::SlliUw,
+            1 => Self::Rori,
+            2 => Self::Roriw,
+            3 => Self::Bclri,
+            4 => Self::Bexti,
+            5 => Self::Binvi,
+            6 => Self::Bseti,
+            _ => return None,
+        })
+    }
+
+    /// Single-source pure semantic evaluation shared between `IsaExtension::execute`
+    /// and `src/core/fast.rs`.
+    #[inline]
+    pub const fn eval(self, r1: u64, imm: i32) -> u64 {
+        let shamt = imm as u32;
+        match self {
+            Self::SlliUw => (r1 & 0xFFFF_FFFF) << (shamt & 63),
+            Self::Rori => r1.rotate_right(shamt & 63),
+            Self::Roriw => (r1 as u32).rotate_right(shamt & 31) as i32 as i64 as u64,
+            Self::Bclri => r1 & !(1u64 << (shamt & 63)),
+            Self::Bexti => (r1 >> (shamt & 63)) & 1,
+            Self::Binvi => r1 ^ (1u64 << (shamt & 63)),
+            Self::Bseti => r1 | (1u64 << (shamt & 63)),
         }
     }
 }
@@ -448,12 +679,20 @@ impl FastScalarRrOp {
 /// `IsaExtension::lower_fast` hook (ADR-0005 §2.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FastLoweredOp {
-    /// Pure scalar register-register op: `rd = op.eval(rs1, rs2)`.
+    /// Pure scalar register-register (or unary) op: `rd = op.eval(rs1, rs2)`.
     ScalarRr {
         op: FastScalarRrOp,
         rd: u8,
         rs1: u8,
         rs2: u8,
+        guard: FastExecutionGuard,
+    },
+    /// Pure scalar immediate/shift op: `rd = op.eval(rs1, imm)`.
+    ScalarImm {
+        op: FastScalarImmOp,
+        rd: u8,
+        rs1: u8,
+        imm: i32,
         guard: FastExecutionGuard,
     },
 }
@@ -977,6 +1216,15 @@ impl ExtensionRegistry {
                 ..
             } => {
                 if rd >= 32 || rs1 >= 32 || rs2 >= 32 {
+                    return None;
+                }
+                if desc.tracks_vs() && guard != FastExecutionGuard::RequiresVsEnabled {
+                    return None;
+                }
+                Some(lowered)
+            }
+            FastLoweredOp::ScalarImm { rd, rs1, guard, .. } => {
+                if rd >= 32 || rs1 >= 32 {
                     return None;
                 }
                 if desc.tracks_vs() && guard != FastExecutionGuard::RequiresVsEnabled {

@@ -22,12 +22,12 @@ pub fn exec_op(
     let result = match funct3 {
         Funct3::AddSub if funct7 == 0 => a.wrapping_add(b),
         Funct3::AddSub if funct7 == 0x20 => a.wrapping_sub(b),
-        Funct3::Slt => u64::from((a as i64) < (b as i64)),
-        Funct3::Sltu => u64::from(a < b),
-        Funct3::Xor => a ^ b,
-        Funct3::Or => a | b,
-        Funct3::And => a & b,
-        _ => 0,
+        Funct3::Slt if funct7 == 0 => u64::from((a as i64) < (b as i64)),
+        Funct3::Sltu if funct7 == 0 => u64::from(a < b),
+        Funct3::Xor if funct7 == 0 => a ^ b,
+        Funct3::Or if funct7 == 0 => a | b,
+        Funct3::And if funct7 == 0 => a & b,
+        _ => return Err(ExecuteError::IllegalInstruction),
     };
 
     if rd != 0 {

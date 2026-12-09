@@ -1646,6 +1646,23 @@ impl RiscvCore {
                         instruction_length,
                     );
                 }
+                // Compressed `Zcb` encodings (e.g., `c.zext.h`, `c.sext.b/h`, `c.zext.w`) expand
+                // to 32-bit `Zba`/`Zbb` encodings in `decoded.raw` until Phase 2C migrates `Zcb`.
+                if instruction_length == 2 && decoded.raw != instruction {
+                    if let Some(matched) = self
+                        .extensions
+                        .as_ref()
+                        .and_then(|reg| reg.lookup_instruction(decoded.raw, 4))
+                    {
+                        return self.execute_extension_instruction_with_raw(
+                            matched,
+                            pc_before,
+                            instruction,
+                            decoded.raw,
+                            2,
+                        );
+                    }
+                }
             }
             return self.enter_trap(
                 Trap::Exception(ExceptionCause::IllegalInstruction),
@@ -2462,10 +2479,6 @@ impl RiscvCore {
     }
 
     fn is_illegal_encoding(&self, instruction: &DecodedInstruction) -> bool {
-        if self.isa.has_rva23_scalar() && crate::isa::rva23::decode_rva23_int(instruction).is_some()
-        {
-            return false;
-        }
         let funct3 = instruction.funct3.map(|value| value as u8);
         let funct7 = instruction.funct7;
         match instruction.opcode {

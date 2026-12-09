@@ -262,59 +262,10 @@ const BASE_FD_32: &[(u32, u32)] = &[
     (0xFDF0_707F, 0xF000_0053),
 ];
 
-/// Exact-encoding `(mask, match_bits)` patterns added by `IsaProfile::Rva23Scalar`.
+/// Exact-encoding `(mask, match_bits)` patterns added by `IsaProfile::Rva23Scalar`
+/// that remain in the base decoder (Phase 2B migrated `Zba`, `Zbb`, `Zbs`, `Zicond`,
+/// `Zimop`, and `Zawrs` into built-in `IsaExtension` modules).
 const BASE_RVA23_SCALAR_32: &[(u32, u32)] = &[
-    // Zba/Zbb/Zbs/Zicond on OP
-    (0xFE00_707F, 0x2000_2033), // sh1add
-    (0xFE00_707F, 0x2000_4033), // sh2add
-    (0xFE00_707F, 0x2000_6033), // sh3add
-    (0xFE00_707F, 0x4000_7033), // andn
-    (0xFE00_707F, 0x4000_6033), // orn
-    (0xFE00_707F, 0x4000_4033), // xnor
-    (0xFE00_707F, 0x0A00_4033), // min
-    (0xFE00_707F, 0x0A00_5033), // minu
-    (0xFE00_707F, 0x0A00_6033), // max
-    (0xFE00_707F, 0x0A00_7033), // maxu
-    (0xFE00_707F, 0x6000_1033), // rol
-    (0xFE00_707F, 0x6000_5033), // ror
-    (0xFE00_707F, 0x4800_1033), // bclr
-    (0xFE00_707F, 0x4800_5033), // bext
-    (0xFE00_707F, 0x6800_1033), // binv
-    (0xFE00_707F, 0x2800_1033), // bset
-    // (Zicond czero.eqz / czero.nez migrated to built-in `crate::ext::zicond` module)
-    // Zba/Zbb on OP-32
-    (0xFE00_707F, 0x0800_003B), // add.uw
-    (0xFE00_707F, 0x2000_203B), // sh1add.uw
-    (0xFE00_707F, 0x2000_403B), // sh2add.uw
-    (0xFE00_707F, 0x2000_603B), // sh3add.uw
-    (0xFFF0_707F, 0x0800_403B), // zext.h (rs2 == 0)
-    (0xFE00_707F, 0x6000_103B), // rolw
-    (0xFE00_707F, 0x6000_503B), // rorw
-    // Zbb/Zbs on OP-IMM
-    (0xFFF0_707F, 0x6000_1013), // clz
-    (0xFFF0_707F, 0x6010_1013), // ctz
-    (0xFFF0_707F, 0x6020_1013), // cpop
-    (0xFFF0_707F, 0x6040_1013), // sext.b
-    (0xFFF0_707F, 0x6050_1013), // sext.h
-    (0xFC00_707F, 0x4800_1013), // bclri
-    (0xFC00_707F, 0x6800_1013), // binvi
-    (0xFC00_707F, 0x2800_1013), // bseti
-    (0xFFF0_707F, 0x2870_5013), // orc.b
-    (0xFFF0_707F, 0x6B80_5013), // rev8
-    (0xFC00_707F, 0x6000_5013), // rori
-    (0xFC00_707F, 0x4800_5013), // bexti
-    // Zba/Zbb on OP-IMM-32
-    (0xFFF0_707F, 0x6000_101B), // clzw
-    (0xFFF0_707F, 0x6010_101B), // ctzw
-    (0xFFF0_707F, 0x6020_101B), // cpopw
-    (0xFC00_707F, 0x0800_101B), // slli.uw
-    (0xFE00_707F, 0x6000_501B), // roriw
-    // Zawrs
-    (0xFFFF_FFFF, 0x00D0_0073), // wrs.nto
-    (0xFFFF_FFFF, 0x01D0_0073), // wrs.sto
-    // Zimop
-    (0xB3C0_707F, 0x81C0_4073), // mop.r.N
-    (0xB200_707F, 0x8200_4073), // mop.rr.N
     // Zicbom / Zicboz (MISC-MEM funct3=2, rd=0, imm12 in {0,1,2,4})
     (0xFFF0_7FFF, 0x0000_200F), // cbo.inval
     (0xFFF0_7FFF, 0x0010_200F), // cbo.clean

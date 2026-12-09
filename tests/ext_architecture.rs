@@ -5048,9 +5048,9 @@ fn e1_oracle_agrees_with_primary_decoder_across_all_profiles() {
         (0x0400_0033, |_| false, "OP funct7=0x02 (always free)"),
         (0x0200_2053, IsaProfile::has_fp, "FADD.D (occupied iff FP)"),
         (
-            0x0A00_7033,
+            0xE400_0053,
             IsaProfile::has_rva23_scalar,
-            "Zbb MAXU (occupied iff Rva23Scalar)",
+            "Zfhmin FMV.X.H (occupied in base oracle iff Rva23Scalar)",
         ),
     ];
 

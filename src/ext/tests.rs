@@ -457,10 +457,11 @@ fn base_oracle_distinguishes_profile_specific_encodings_and_csrs() {
     assert!(find_base_encoding_collision(IsaProfile::Rv64imafd, flw_claim).is_some());
     assert!(find_base_encoding_collision(IsaProfile::Rv64ima, flw_claim).is_none());
 
-    // RVA23 sh1add (OP funct7=0x10, funct3=2): occupied on rva23-scalar, NOT on rv64imafdc.
-    let sh1add_claim = EncodingClaim::new_32(0xFE00_707F, 0x2000_2033);
-    assert!(find_base_encoding_collision(IsaProfile::Rva23Scalar, sh1add_claim).is_some());
-    assert!(find_base_encoding_collision(IsaProfile::Rv64imafdc, sh1add_claim).is_none());
+    // RVA23 Zfhmin fmv.x.h (OP-FP funct7=0x72, rs2=0, funct3=0): base-occupied on rva23-scalar,
+    // NOT on rv64imafdc. (Zba sh1add is now owned by the built-in `zba` plugin module.)
+    let fmv_x_h_claim = EncodingClaim::new_32(0xFFF0_707F, 0xE400_0053);
+    assert!(find_base_encoding_collision(IsaProfile::Rva23Scalar, fmv_x_h_claim).is_some());
+    assert!(find_base_encoding_collision(IsaProfile::Rv64imafdc, fmv_x_h_claim).is_none());
 
     // Custom CSR ranges check.
     assert!(is_custom_csr_address(0x800));
