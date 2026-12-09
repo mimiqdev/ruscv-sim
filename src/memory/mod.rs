@@ -81,12 +81,21 @@ const fn watch_bloom_index(line: u64) -> usize {
     (line.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize
 }
 
+/// Per-span watch metadata tracked inside [`CommittedWriteBookkeeping`].
+#[derive(Debug, Clone, Copy)]
+struct WatchEntry {
+    token: u64,
+    epoch: u64,
+    refs: u64,
+    overflowed: bool,
+}
+
 /// Byte-precise committed-write reservation bookkeeping for `SimpleMemory`
 /// (dev-plan §5.2 M1, §5.5 P2a-precise).
 ///
 /// Tracks only the currently live (not-yet-overwritten) `LR` watched spans in a
-/// `BTreeMap<(start, end), (token, wrap_epoch, refcount)>`, fronted by a lazily
-/// allocated 4,096-bucket (4 KiB) counting 64-byte-line bloom filter:
+/// `BTreeMap<(start, end), WatchEntry>`, fronted by a lazily allocated
+/// 4,096-bucket (4 KiB) counting 64-byte-line bloom filter:
 ///
 /// * When no reservation is active (`active.is_empty()`), ordinary stores do
 ///   zero bookkeeping work (`has_active_watches() == false`).
@@ -109,14 +118,6 @@ const fn watch_bloom_index(line: u64) -> usize {
 /// The structure lives under the same `RwLock` as the bytes themselves, so a
 /// commit and its bookkeeping update are one lock-held sequence with no
 /// observable gap.
-#[derive(Debug, Clone, Copy)]
-struct WatchEntry {
-    token: u64,
-    epoch: u64,
-    refs: u64,
-    overflowed: bool,
-}
-
 #[derive(Debug, Default)]
 struct CommittedWriteBookkeeping {
     /// Active (not-yet-overwritten) watched spans `(start, end) -> WatchEntry`.
