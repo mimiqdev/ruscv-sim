@@ -134,20 +134,25 @@ impl RiscvCore {
 
     /// Executes a cache-block management/zeroing instruction (`cbo.{inval,clean,flush,zero}`)
     /// dispatched by the built-in `ZicbomExtension` module.
+    ///
+    /// Returns `Ok(())` when the operation succeeds without advancing `pc` or `minstret`
+    /// (leaving retirement to `execute_extension_instruction` so the caller's exact
+    /// `instruction_length` and post-call error precedence are preserved), or `Err(outcome)`
+    /// on a trap or simulator failure.
     pub(super) fn execute_cbo_op_raw(
         &mut self,
         cbo_op: CboOp,
         va: u64,
         pc_before: u64,
         instruction: u32,
-    ) -> StepOutcome {
+    ) -> Result<(), StepOutcome> {
         let illegal = |core: &mut Self| {
-            core.enter_trap(
+            Err(core.enter_trap(
                 Trap::Exception(ExceptionCause::IllegalInstruction),
                 pc_before,
                 core.illegal_word_tval(instruction),
                 Some(instruction),
-            )
+            ))
         };
 
         // CMO 1.0 §2.5.1: only `cbo.zero` requires write permission and sets PTE D;
@@ -162,26 +167,18 @@ impl RiscvCore {
         }
 
         let block_va = va & !63u64;
-        let block_pa = match self.translate_cbo_address(
-            va,
-            block_va,
-            require_write,
-            pc_before,
-            Some(instruction),
-        ) {
-            Ok(pa) => pa,
-            Err(outcome) => return outcome,
-        };
+        let block_pa =
+            self.translate_cbo_address(va, block_va, require_write, pc_before, Some(instruction))?;
 
         let ram_window = self.ram_window.or(self.physical_storage_alignment);
         if let Some((ram_base, ram_size)) = ram_window {
             if !contains_range(ram_base, ram_size, block_pa, 64) {
-                return self.enter_trap(
+                return Err(self.enter_trap(
                     Trap::Exception(ExceptionCause::StoreAccessFault),
                     pc_before,
                     va,
                     Some(instruction),
-                );
+                ));
             }
         }
 
@@ -190,11 +187,11 @@ impl RiscvCore {
             let mut writes_issued: u64 = 0;
             if let Some(access) = self.data_access.clone() {
                 let Ok(mut port) = access.lock() else {
-                    return self.simulator_failure(
+                    return Err(self.simulator_failure(
                         pc_before,
                         SimulatorFailureKind::HostBackend,
                         "failed to lock physical data access",
-                    );
+                    ));
                 };
                 // ADR-0002/0004: always emit 8 naturally aligned 8-byte writes regardless of `ram_base`.
                 let zeros = [0u8; 8];
@@ -203,12 +200,12 @@ impl RiscvCore {
                         .wrapping_add(off as u64)
                         .checked_sub(self.base_addr)
                     else {
-                        return self.enter_trap(
+                        return Err(self.enter_trap(
                             Trap::Exception(ExceptionCause::StoreAccessFault),
                             pc_before,
                             va,
                             Some(instruction),
-                        );
+                        ));
                     };
                     let request = match PhysicalRequest::data_write(
                         issued,
@@ -217,11 +214,11 @@ impl RiscvCore {
                     ) {
                         Ok(req) => req,
                         Err(err) => {
-                            return self.simulator_failure(
+                            return Err(self.simulator_failure(
                                 pc_before,
                                 SimulatorFailureKind::Invariant,
                                 format!("malformed cbo.zero write request: {err}"),
-                            );
+                            ));
                         }
                     };
                     match port.access(request) {
@@ -240,52 +237,52 @@ impl RiscvCore {
                             }
                         }
                         Ok(_) => {
-                            return self.simulator_failure(
+                            return Err(self.simulator_failure(
                                 pc_before,
                                 SimulatorFailureKind::HostBackend,
                                 "cbo.zero write returned non-acknowledgement response",
-                            );
+                            ));
                         }
                         Err(err) => {
-                            return self.map_physical_error(
+                            return Err(self.map_physical_error(
                                 err,
                                 ExceptionCause::StoreAccessFault,
                                 pc_before,
                                 va,
                                 instruction,
-                            );
+                            ));
                         }
                     }
                 }
             } else {
                 let data_mem = self.data_mem.clone();
                 let Ok(mut mem) = data_mem.lock() else {
-                    return self.simulator_failure(
+                    return Err(self.simulator_failure(
                         pc_before,
                         SimulatorFailureKind::HostBackend,
                         "failed to lock data memory",
-                    );
+                    ));
                 };
                 for off in (0..64u64).step_by(8) {
                     let Some(issued) = block_pa.wrapping_add(off).checked_sub(self.base_addr)
                     else {
                         drop(mem);
-                        return self.enter_trap(
+                        return Err(self.enter_trap(
                             Trap::Exception(ExceptionCause::StoreAccessFault),
                             pc_before,
                             va,
                             Some(instruction),
-                        );
+                        ));
                     };
                     if let Err(err) = mem.write_dword(issued, 0) {
                         drop(mem);
-                        return self.map_memory_error(
+                        return Err(self.map_memory_error(
                             err,
                             ExceptionCause::StoreAccessFault,
                             pc_before,
                             va,
                             instruction,
-                        );
+                        ));
                     }
                 }
             }
@@ -307,47 +304,46 @@ impl RiscvCore {
         } else if ram_window.is_none() {
             if let Some(access) = self.data_access.clone() {
                 let Ok(mut port) = access.lock() else {
-                    return self.simulator_failure(
+                    return Err(self.simulator_failure(
                         pc_before,
                         SimulatorFailureKind::HostBackend,
                         "failed to lock physical data access",
-                    );
+                    ));
                 };
                 for probe_off in [0u64, 63u64] {
                     let Some(issued) = block_pa.wrapping_add(probe_off).checked_sub(self.base_addr)
                     else {
-                        return self.enter_trap(
+                        return Err(self.enter_trap(
                             Trap::Exception(ExceptionCause::StoreAccessFault),
                             pc_before,
                             va,
                             Some(instruction),
-                        );
+                        ));
                     };
                     let request = match PhysicalRequest::data_read(issued, PhysicalWidth::Byte) {
                         Ok(req) => req,
                         Err(err) => {
-                            return self.simulator_failure(
+                            return Err(self.simulator_failure(
                                 pc_before,
                                 SimulatorFailureKind::Invariant,
                                 format!("malformed cbo probe request: {err}"),
-                            );
+                            ));
                         }
                     };
                     if let Err(err) = port.access(request) {
-                        return self.map_physical_error(
+                        return Err(self.map_physical_error(
                             err,
                             ExceptionCause::StoreAccessFault,
                             pc_before,
                             va,
                             instruction,
-                        );
+                        ));
                     }
                 }
             }
         }
 
-        self.begin_rva23_observation();
-        self.finish_rva23_retire(pc_before, instruction, 4, None)
+        Ok(())
     }
 
     /// Executes one `Zicclsm` misaligned scalar integer or FP load/store.

@@ -2797,7 +2797,9 @@ fn rva23_execute_cache_block_op_enforces_budget_debug_mode_and_error_precedence(
         );
     }
 
-    // Case C: returning a trap after a committed CBO must not be discarded (becomes SimulatorFailure).
+    // Case C: returning a trap after a committed CBO must not be discarded (becomes
+    // SimulatorFailure) and must NOT have retired the instruction (pre-step pc and minstret
+    // remain unchanged).
     {
         let mut mem = SimpleMemory::new(4096);
         mem.write_bytes(0, &CUSTOM_CBO_OP.to_le_bytes()).unwrap();
@@ -2818,10 +2820,74 @@ fn rva23_execute_cache_block_op_enforces_budget_debug_mode_and_error_precedence(
         )
         .unwrap();
         core.reset(0, 0);
+        let minstret_before = core.state().csr.read(0xB02).unwrap();
         let out = core.step_outcome();
         assert!(
             matches!(out, StepOutcome::SimulatorFailure(_)),
             "handler trap after committed CBO must produce SimulatorFailure, got {out:?}"
         );
+        assert_eq!(
+            core.state().pc,
+            0,
+            "SimulatorFailure after committed CBO must preserve pre-step PC"
+        );
+        assert_eq!(
+            core.state().csr.read(0xB02).unwrap(),
+            minstret_before,
+            "SimulatorFailure after committed CBO must not increment minstret"
+        );
+    }
+
+    // Case D: a 16-bit compressed extension delegating a CBO must retire with
+    // instruction_length == 2 and advance PC by 2 (not 4).
+    {
+        const DRAFT_CBO_16: u16 = 0x0000; // unclaimed reserved 16-bit parcel
+        let ext_16: Arc<dyn IsaExtension> = Arc::new(CustomCboExt {
+            desc: ExtensionDescriptor {
+                id: ExtensionId::new("draft-cbo-16", "0.1"),
+                class: ExtensionClass::StandardOrDraft {
+                    spec_name: "DraftCbo16".into(),
+                    spec_version: "0.1".into(),
+                    ratified: false,
+                    misa_bit: None,
+                },
+                encodings: vec![EncodingClaim::new_16(0xFFFF, DRAFT_CBO_16)],
+                csrs: Vec::new(),
+                has_state: false,
+                context_status: ContextStatusClass::None,
+                program_buffer_eligible: false,
+                budget: TransactionBudget {
+                    max_data_translations: 1,
+                    max_data_transactions: 8,
+                },
+            },
+            trap_after: false,
+        });
+        let mut mem = SimpleMemory::new(4096);
+        mem.write_bytes(0, &DRAFT_CBO_16.to_le_bytes()).unwrap();
+        mem.write_bytes(2, &0x0001u16.to_le_bytes()).unwrap(); // c.nop at PC=2
+        mem.write_bytes(TARGET_ADDR, &[0xDDu8; 64]).unwrap();
+        let mem = Arc::new(std::sync::Mutex::new(mem));
+        let mut core = ruscv_sim::RiscvCore::new(mem.clone(), mem.clone());
+        core.set_ram_window(0, 4096);
+        core.compose_isa(
+            IsaProfile::Rva23Scalar,
+            vec![ext_16],
+            CompositionRoute::Bounded,
+        )
+        .unwrap();
+        core.reset(0, 0);
+        let out = core.step_outcome();
+        assert!(
+            matches!(
+                out,
+                StepOutcome::InstructionRetired(ref r)
+                    if r.instruction_length == 2 && r.next_pc == 2
+            ),
+            "16-bit extension delegating CBO must retire with length=2 and next_pc=2, got {out:?}"
+        );
+        assert_eq!(core.state().pc, 2);
+        let after = mem.lock().unwrap().read_bytes(TARGET_ADDR, 64).unwrap();
+        assert_eq!(after.as_slice(), &[0u8; 64], "16-bit CBO must zero RAM");
     }
 }

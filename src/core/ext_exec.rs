@@ -50,7 +50,11 @@ struct HartExtensionHost<'a> {
     latched_unknown_completion: Option<String>,
     latched_simulator_failure: Option<(SimulatorFailureKind, String)>,
     latched_trap: Option<(ExceptionCause, u64)>,
-    /// Optional delegated Hart `StepOutcome` produced by `execute_cache_block_op`.
+    /// True once a Hart-mediated cache-block operation succeeded (retirement is deferred until
+    /// `ext.execute` returns so pre-step `pc`/`minstret` are preserved on handler error and the
+    /// caller's `instruction_length` is honored).
+    executed_cbo: bool,
+    /// Optional delegated Hart `StepOutcome` produced by a failed/trapping `execute_cache_block_op`.
     delegated_outcome: Option<StepOutcome>,
 }
 
@@ -110,7 +114,7 @@ impl<'a> HartExtensionHost<'a> {
                 "extension issued a fallible access after a non-reversible device read".to_string(),
             ));
         }
-        if self.delegated_outcome.is_some() {
+        if self.executed_cbo || self.delegated_outcome.is_some() {
             return Err(self.latch_failure(
                 "extension issued a host access after a cache-block operation".to_string(),
             ));
@@ -652,11 +656,19 @@ impl ExtensionHost for HartExtensionHost<'_> {
             crate::ext::CacheBlockOp::Flush => crate::isa::rva23::CboOp::Flush,
             crate::ext::CacheBlockOp::Zero => crate::isa::rva23::CboOp::Zero,
         };
-        let outcome = self
+        match self
             .core
-            .execute_cbo_op_raw(cbo_op, vaddr, self.pc_before, self.instruction);
-        self.delegated_outcome = Some(outcome);
-        Ok(())
+            .execute_cbo_op_raw(cbo_op, vaddr, self.pc_before, self.instruction)
+        {
+            Ok(()) => {
+                self.executed_cbo = true;
+                Ok(())
+            }
+            Err(outcome) => {
+                self.delegated_outcome = Some(outcome);
+                Ok(())
+            }
+        }
     }
 
     fn set_next_pc(&mut self, target: u64) -> Result<(), ExtensionExecError> {
@@ -970,14 +982,14 @@ impl RiscvCore {
                 latched_unknown_completion: None,
                 latched_simulator_failure: None,
                 latched_trap: None,
+                executed_cbo: false,
                 delegated_outcome: None,
             };
             let mut res = ext.execute(ext_instr, &mut host);
 
             if let Some(delegated) = host.delegated_outcome.take() {
-                // Preserve strict error precedence even when a delegated CBO already ran:
-                // any latched or handler-returned UnknownCompletion / SimulatorFailure, or a
-                // handler trap after a committed CBO, must not be discarded.
+                // CBO already trapped or failed; preserve latched/handler-returned
+                // UnknownCompletion / SimulatorFailure precedence over the delegated trap.
                 if host.latched_unknown_completion.is_none()
                     && host.latched_simulator_failure.is_none()
                 {
@@ -987,14 +999,6 @@ impl RiscvCore {
                         }
                         Err(ExtensionExecError::SimulatorFailure(msg)) => {
                             let _ = host.latch_failure(msg.clone());
-                        }
-                        Err(ExtensionExecError::Trap { .. })
-                            if matches!(delegated, StepOutcome::InstructionRetired(_)) =>
-                        {
-                            let _ = host.latch_failure(
-                                "extension trapped after committed cache-block operation"
-                                    .to_string(),
-                            );
                         }
                         _ => {}
                     }
@@ -1022,6 +1026,29 @@ impl RiscvCore {
                 if host.latched_unknown_completion.is_none()
                     && host.latched_simulator_failure.is_none()
                 {
+                    if host.executed_cbo {
+                        match &res {
+                            Err(ExtensionExecError::UnknownCompletion(msg)) => {
+                                let _ = host.latch_unknown(msg.clone());
+                            }
+                            Err(ExtensionExecError::SimulatorFailure(msg)) => {
+                                let _ = host.latch_failure(msg.clone());
+                            }
+                            Err(ExtensionExecError::Trap { .. }) => {
+                                let _ = host.latch_failure(
+                                    "extension trapped after committed cache-block operation"
+                                        .to_string(),
+                                );
+                            }
+                            Ok(_) if host.latched_trap.is_some() => {
+                                let _ = host.latch_failure(
+                                    "extension trapped after committed cache-block operation"
+                                        .to_string(),
+                                );
+                            }
+                            Ok(_) => {}
+                        }
+                    }
                     if host.issued_non_reversible_read {
                         if let Err(ExtensionExecError::UnknownCompletion(ref msg)) = res {
                             let _ = host.latch_unknown(msg.clone());
