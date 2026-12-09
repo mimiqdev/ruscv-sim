@@ -149,6 +149,12 @@ pub struct SystemBus {
     /// the source is not in service (PLIC specification 1.0.0, level gateway).
     /// Bit 1 also backs the simulator-only level word at `0x4000_0000`.
     plic_source_levels: u32,
+    /// Wrapping delta `virtual_time.wrapping_sub(clint.mtime)` separating the
+    /// monotonic Platform scheduling virtual-time cursor (ADR-0004 §4.1/§4.4)
+    /// from guest/debug MMIO writes to CLINT `mtime` (`0x0200_BFF8`). Every
+    /// modeled-time advance moves both together; only direct `mtime` stores
+    /// change this bias so guest rewinds never erase elapsed grant time.
+    virtual_time_bias: u64,
     /// Committed-write bookkeeping for the HTIF endpoint (dev-plan §5.6 D-c).
     ///
     /// The endpoint is one eight-byte block, so its exact committed-write
@@ -261,12 +267,26 @@ impl SystemBus {
             plic_size: SYSTEM_BUS_PLIC_SIZE,
             gateway_base: SYSTEM_BUS_PLIC_GATEWAY,
             plic_source_levels: 0,
+            virtual_time_bias: 0,
         }
     }
 
     /// `mtime` in the native CLINT. Reset is 0 (ACLINT 1.0-rc4 line 198).
     pub fn mtime(&self) -> u64 {
         self.clint.read_mtime()
+    }
+
+    /// Monotonic committed scheduling virtual time in Platform ticks
+    /// (ADR-0004 §4.1/§4.4). Advances with every turn, charged delay, and WFI
+    /// idle jump, and is unaffected by guest or debug MMIO stores to `mtime`.
+    pub fn virtual_time(&self) -> u64 {
+        self.clint.read_mtime().wrapping_add(self.virtual_time_bias)
+    }
+
+    /// Monotonic local scheduling virtual time (`virtual_time + local_offset`).
+    #[cfg(feature = "capi")]
+    pub(crate) fn local_virtual_time(&self) -> u64 {
+        self.virtual_time().wrapping_add(self.local_offset)
     }
 
     pub fn machine_interrupt_lines(&self) -> PresentedInterruptLines {
@@ -416,7 +436,11 @@ impl SystemBus {
                 .read_mtime()
                 .checked_add(self.local_offset)
                 .and_then(|local| local.checked_add(advance));
-            if fits.is_none() {
+            let vfits = self
+                .virtual_time()
+                .checked_add(self.local_offset)
+                .and_then(|local| local.checked_add(advance));
+            if fits.is_none() || vfits.is_none() {
                 return Err(format!(
                     "Platform local time overflow advancing by {advance} ticks"
                 ));
@@ -818,6 +842,7 @@ impl SystemBus {
                 })?;
                 let mut raw = [0u8; 8];
                 raw[..width].copy_from_slice(payload);
+                let old_vtime = self.virtual_time();
                 self.clint
                     .write_mapped(offset, u64::from_le_bytes(raw), width)
                     .map_err(|error| {
@@ -828,10 +853,11 @@ impl SystemBus {
                     })?;
                 // quantum D3/D9: a guest or debug store to `mtime` re-anchors
                 // the anchor, because it is a write to committed time that is
-                // not a flush.
+                // not a flush. Preserve the monotonic scheduling cursor.
                 if offset == crate::peripherals::clint::reg_offset::MTIME
                     || offset == crate::peripherals::clint::reg_offset::MTIME + 4
                 {
+                    self.virtual_time_bias = old_vtime.wrapping_sub(self.clint.read_mtime());
                     self.store_anchors_mtime();
                 }
                 Ok(PhysicalResponse::new(

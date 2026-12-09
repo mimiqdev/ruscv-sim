@@ -666,6 +666,7 @@ impl Platform {
     }
 
     /// Replace `mtime`. Does not tick `mcycle` or `minstret`.
+    #[cfg(test)]
     pub(super) fn set_mtime(&mut self, value: u64) -> Result<u64, MachineError> {
         if let Some(bus) = &self.bus {
             let mut bus = bus.lock().map_err(|_| MachineError::Poisoned)?;
@@ -673,6 +674,47 @@ impl Platform {
             return Ok(bus.mtime());
         }
         self.flat_mtime = value;
+        Ok(self.flat_mtime)
+    }
+
+    /// Monotonic committed scheduling virtual time in Platform ticks.
+    pub(super) fn read_virtual_time(&self) -> Result<u64, MachineError> {
+        if let Some(bus) = &self.bus {
+            let bus = bus.lock().map_err(|_| MachineError::Poisoned)?;
+            return Ok(bus.virtual_time());
+        }
+        Ok(self.flat_mtime)
+    }
+
+    /// Monotonic local scheduling virtual time (`virtual_time + local_offset`).
+    #[cfg(feature = "capi")]
+    pub(super) fn read_local_virtual_time(&self) -> Result<u64, MachineError> {
+        if let Some(bus) = &self.bus {
+            let bus = bus.lock().map_err(|_| MachineError::Poisoned)?;
+            return Ok(bus.local_virtual_time());
+        }
+        Ok(self.flat_mtime)
+    }
+
+    /// Advance both CLINT `mtime` and the monotonic scheduling cursor by one
+    /// WFI idle-jump delta `jump_ticks`, without touching `mcycle`/`minstret`.
+    pub(super) fn advance_idle_jump(&mut self, jump_ticks: u64) -> Result<u64, MachineError> {
+        if let Some(bus) = &self.bus {
+            let mut bus = bus.lock().map_err(|_| MachineError::Poisoned)?;
+            bus.virtual_time().checked_add(jump_ticks).ok_or_else(|| {
+                MachineError::Placement(format!(
+                    "Platform virtual time overflow jumping by {jump_ticks} ticks"
+                ))
+            })?;
+            let next_mtime = bus.mtime().wrapping_add(jump_ticks);
+            bus.set_mtime(next_mtime);
+            return Ok(bus.mtime());
+        }
+        self.flat_mtime = self.flat_mtime.checked_add(jump_ticks).ok_or_else(|| {
+            MachineError::Placement(format!(
+                "Platform virtual time overflow jumping by {jump_ticks} ticks"
+            ))
+        })?;
         Ok(self.flat_mtime)
     }
 
@@ -701,6 +743,12 @@ impl Platform {
                     "Platform mtime overflow advancing by {ticks} ticks"
                 ))
             })?;
+            if bus.virtual_time() != bus.mtime() && bus.virtual_time().checked_add(ticks).is_none()
+            {
+                return Err(MachineError::Placement(format!(
+                    "Platform virtual time overflow advancing by {ticks} ticks"
+                )));
+            }
             bus.set_mtime(next);
             return Ok(bus.mtime());
         }

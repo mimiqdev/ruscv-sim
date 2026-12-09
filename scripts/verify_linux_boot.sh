@@ -68,8 +68,23 @@ if [ -n "${RUSCV_SIM_BIN:-}" ]; then
     SIM_BIN="$RUSCV_SIM_BIN"
 else
     echo "==> Building release ruscv-sim binary"
-    cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --release --bin ruscv-sim
-    SIM_BIN="$REPO_ROOT/target/release/ruscv-sim"
+    SIM_BIN="$(
+        cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --release --bin ruscv-sim --message-format=json \
+            | python3 -c '
+import json, sys
+exe = None
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        continue
+    if msg.get("reason") == "compiler-artifact" and msg.get("target", {}).get("name") == "ruscv-sim" and msg.get("executable"):
+        exe = msg["executable"]
+if not exe:
+    sys.exit("error: cargo build did not report ruscv-sim executable path")
+print(exe)
+'
+    )"
 fi
 
 mkdir -p "$CACHE_DIR"
@@ -179,6 +194,20 @@ PY
     fi
 }
 
+now_ns() {
+    python3 -c 'import time; print(time.monotonic_ns())'
+}
+
+format_timing() {
+    python3 - "$1" "$2" "$3" <<'PY'
+import sys
+cycles, t0, t1 = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+elapsed = max((t1 - t0) / 1e9, 1e-6)
+mips = cycles / elapsed / 1e6
+print(f"{cycles} cycles in {elapsed:.2f}s ({mips:.2f} MIPS)")
+PY
+}
+
 INITRD_START="0x85000000"
 
 # ---------------------------------------------------------------------------
@@ -200,25 +229,29 @@ pathlib.Path(sys.argv[1]).write_bytes(b"".join(struct.pack("<I", i) for i in ins
 PY
 compile_dtb "$REPO_ROOT/docs/platforms/ruscv-virt.dts" "$WORKDIR/opensbi.dtb"
 
+T0="$(now_ns)"
 "$SIM_BIN" run \
     --raw "$FW_JUMP" --ram-size 128M \
     --dtb "$WORKDIR/opensbi.dtb" --kernel "$WORKDIR/tiny_shutdown.bin" \
     --console --max-cycles 20000000 < /dev/null > "$WORKDIR/opensbi_native.log"
+T1="$(now_ns)"
 "$SIM_BIN" run \
     --raw "$FW_JUMP" --transport tlm --dmi --ram-size 128M \
     --dtb "$WORKDIR/opensbi.dtb" --kernel "$WORKDIR/tiny_shutdown.bin" \
     --console --max-cycles 20000000 < /dev/null > "$WORKDIR/opensbi_tlm.log"
+T2="$(now_ns)"
 
 NATIVE_CYCLES="$(grep -E '^Cycles:' "$WORKDIR/opensbi_native.log" | awk '{print $2}')"
 TLM_CYCLES="$(grep -E '^Cycles:' "$WORKDIR/opensbi_tlm.log" | awk '{print $2}')"
 grep -q "OpenSBI v1.9" "$WORKDIR/opensbi_native.log"
+grep -q "aclint-mtimer @ 1000000000Hz" "$WORKDIR/opensbi_native.log"
 grep -q "Status:     SUCCESS" "$WORKDIR/opensbi_native.log"
 grep -q "Status:     SUCCESS" "$WORKDIR/opensbi_tlm.log"
 if [ "$NATIVE_CYCLES" != "$TLM_CYCLES" ]; then
     echo "error: OpenSBI native ($NATIVE_CYCLES) vs TLM+DMI ($TLM_CYCLES) cycle mismatch" >&2
     exit 1
 fi
-echo "    PASS: OpenSBI v1.9 native == TLM+DMI ($NATIVE_CYCLES cycles)"
+echo "    PASS: OpenSBI v1.9 native ($(format_timing "$NATIVE_CYCLES" "$T0" "$T1")) == TLM+DMI ($(format_timing "$TLM_CYCLES" "$T1" "$T2"))"
 
 # ---------------------------------------------------------------------------
 # 2. RV64GC Linux 6.12 LTS + BusyBox + VirtIO-blk raw R/W persistence
@@ -248,6 +281,7 @@ compile_dtb "$REPO_ROOT/docs/platforms/ruscv-virt.dts" "$WORKDIR/rv64gc.dtb" "$I
 dd if=/dev/zero of="$WORKDIR/raw_disk.img" bs=512 count=2048 2>/dev/null
 printf "RUSCV-HOST-SEED-SECTOR0" | dd of="$WORKDIR/raw_disk.img" bs=1 conv=notrunc 2>/dev/null
 
+T0="$(now_ns)"
 "$SIM_BIN" run \
     --raw "$FW_JUMP" --ram-size 128M \
     --dtb "$WORKDIR/rv64gc.dtb" --dtb-addr 0x87000000 \
@@ -255,9 +289,11 @@ printf "RUSCV-HOST-SEED-SECTOR0" | dd of="$WORKDIR/raw_disk.img" bs=1 conv=notru
     --initrd "$WORKDIR/initramfs_rv64gc.cpio.gz" --initrd-addr "$INITRD_START" \
     --disk "$WORKDIR/raw_disk.img" --console \
     --max-cycles 2000000000 < /dev/null > "$WORKDIR/rv64gc.log"
+T1="$(now_ns)"
 
 grep -q "=== RUSCV-RV64GC-READY ===" "$WORKDIR/rv64gc.log"
 grep -q "DISK-S0:RUSCV-HOST-SEED-SECTOR0" "$WORKDIR/rv64gc.log"
+grep -q "RISC-V INTC   5 Edge      riscv-timer" "$WORKDIR/rv64gc.log"
 grep -q "SiFive PLIC  10 Edge      ttyS0" "$WORKDIR/rv64gc.log"
 grep -q "SiFive PLIC   8 Edge      virtio0" "$WORKDIR/rv64gc.log"
 grep -q "Status:     SUCCESS" "$WORKDIR/rv64gc.log"
@@ -266,7 +302,8 @@ if [ "$HOST_S1" != "RUSCV-LINUX-WROTE-OK" ]; then
     echo "error: host disk sector 1 mismatch: '$HOST_S1'" >&2
     exit 1
 fi
-echo "    PASS: RV64GC Linux 6.12 booted and persisted VirtIO-blk writes ($(grep -E '^Cycles:' "$WORKDIR/rv64gc.log" | awk '{print $2}') cycles)"
+RV64GC_CYCLES="$(grep -E '^Cycles:' "$WORKDIR/rv64gc.log" | awk '{print $2}')"
+echo "    PASS: RV64GC Linux 6.12 + VirtIO-blk ($(format_timing "$RV64GC_CYCLES" "$T0" "$T1"))"
 
 # ---------------------------------------------------------------------------
 # 3. RVA23 Scalar Linux 6.12 LTS + interactive TTY stdin + /proc/cpuinfo
@@ -289,6 +326,7 @@ EOF
 build_initramfs "$WORKDIR/init_rva23.sh" "$WORKDIR/initramfs_rva23.cpio.gz"
 compile_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-rva23.dts" "$WORKDIR/rva23.dtb" "$INITRD_START" "$WORKDIR/initramfs_rva23.cpio.gz"
 
+T0="$(now_ns)"
 python3 - "$SIM_BIN" "$FW_JUMP" "$WORKDIR/rva23.dtb" "$WORKDIR/Image" "$WORKDIR/initramfs_rva23.cpio.gz" "$INITRD_START" "$WORKDIR/rva23.log" <<'PY'
 import subprocess, sys, pathlib
 
@@ -321,18 +359,27 @@ pathlib.Path(log_path).write_bytes(bytes(buf))
 assert p.returncode == 0, f"rva23 Linux exited with {p.returncode}"
 assert sent, "never observed interactive prompt"
 PY
+T1="$(now_ns)"
 
-grep -q "Boot HART ISA Extensions    : .*zicboz.*zicbom" "$WORKDIR/rva23.log"
+grep -q "Boot HART ISA Extensions    : sstc,zicntr,zicboz,zicbom,f,d" "$WORKDIR/rva23.log"
 for ext in zicbom zicboz zicond zba zbb zbs zcb zfa zfhmin zawrs zihintpause zihintntl zimop zcmop sstc; do
     if ! grep -E '^isa[[:space:]]*:' "$WORKDIR/rva23.log" | grep -q "$ext"; then
         echo "error: expected RVA23 extension '$ext' missing from Linux /proc/cpuinfo" >&2
         exit 1
     fi
 done
-grep -q "GOT-CMD:\[echo HELLO-INTERACTIVE-RVA23 && uname -r\]" "$WORKDIR/rva23.log"
-grep -q "HELLO-INTERACTIVE-RVA23" "$WORKDIR/rva23.log"
+# Verify standalone command output lines (stripping serial CRLF) so `GOT-CMD:[...]`
+# alone cannot satisfy the check if command execution is skipped.
+python3 - "$WORKDIR/rva23.log" <<'PY'
+import pathlib, re, sys
+lines = [line.rstrip("\r") for line in pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()]
+assert "GOT-CMD:[echo HELLO-INTERACTIVE-RVA23 && uname -r]" in lines, "missing echoed GOT-CMD line"
+assert "HELLO-INTERACTIVE-RVA23" in lines, "missing standalone HELLO-INTERACTIVE-RVA23 output line"
+assert any(re.fullmatch(r"6\.12\.[0-9]+-0-lts", l) for l in lines), "missing standalone uname -r release line"
+PY
 grep -q "Status:     SUCCESS" "$WORKDIR/rva23.log"
-echo "    PASS: RVA23 scalar Linux 6.12 + interactive TTY verified ($(grep -E '^Cycles:' "$WORKDIR/rva23.log" | awk '{print $2}') cycles)"
+RVA23_CYCLES="$(grep -E '^Cycles:' "$WORKDIR/rva23.log" | awk '{print $2}')"
+echo "    PASS: RVA23 scalar Linux 6.12 + interactive TTY ($(format_timing "$RVA23_CYCLES" "$T0" "$T1"))"
 
 # ---------------------------------------------------------------------------
 # 4. Ext4 filesystem mount + cold-reboot persistence on VirtIO-blk
@@ -367,6 +414,7 @@ EOF
     compile_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-rva23.dts" "$WORKDIR/ext4.dtb" "$INITRD_START" "$WORKDIR/initramfs_ext4.cpio.gz"
 
     for pass in 1 2; do
+        T0="$(now_ns)"
         "$SIM_BIN" run \
             --raw "$FW_JUMP" --isa rva23-scalar --ram-size 128M \
             --dtb "$WORKDIR/ext4.dtb" --dtb-addr 0x87000000 \
@@ -374,7 +422,10 @@ EOF
             --initrd "$WORKDIR/initramfs_ext4.cpio.gz" --initrd-addr "$INITRD_START" \
             --disk "$WORKDIR/ext4.img" --console \
             --max-cycles 2000000000 < /dev/null > "$WORKDIR/ext4_boot${pass}.log"
+        T1="$(now_ns)"
         grep -q "Status:     SUCCESS" "$WORKDIR/ext4_boot${pass}.log"
+        EXT4_CYCLES="$(grep -E '^Cycles:' "$WORKDIR/ext4_boot${pass}.log" | awk '{print $2}')"
+        echo "    ext4 boot ${pass}: $(format_timing "$EXT4_CYCLES" "$T0" "$T1")"
     done
     grep -q "EXT4-WRITTEN" "$WORKDIR/ext4_boot1.log"
     grep -q "EXT4-READBACK:boot-1-ext4-ok" "$WORKDIR/ext4_boot2.log"

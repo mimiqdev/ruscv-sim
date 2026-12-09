@@ -31,9 +31,7 @@ use crate::core::commits::CommitLogger;
 use crate::core::{SimulatorFailure, StepOutcome};
 use crate::elf::LoadImage;
 use crate::executor::{is_host_view_failure, try_extract_exit_code, RunControl};
-use crate::machine::{
-    Lifecycle, MachineConfig, MachineError, MachineTurn, OwnedMachine, PlatformEvent,
-};
+use crate::machine::{Lifecycle, MachineConfig, MachineError, MachineTurn, PlatformEvent};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -70,15 +68,39 @@ fn finalize_horizon(
     }
 }
 
-/// Non-negative duration a grant asks the caller's monotonic clock to advance.
-///
-/// Normally `committed_end_fs - committed_start_fs`; if a guest store lowers
-/// CLINT `mtime` inside the grant, saturate at zero and floor at
-/// `host_elapsed_fs` so `wait(consumed_fs - host_elapsed_fs)` never underflows.
-fn grant_consumed_fs(committed_start_fs: u64, committed_end_fs: u64, host_elapsed_fs: u64) -> u64 {
-    committed_end_fs
-        .saturating_sub(committed_start_fs)
-        .max(host_elapsed_fs)
+/// Grant-scoped wrapper over `crate::machine::OwnedMachine` that routes
+/// time-authority queries to the monotonic scheduling cursor (`virtual_time` /
+/// `local_virtual_time`) so guest or debug MMIO stores to CLINT `mtime` cannot
+/// erase elapsed grant time or desynchronize external host clocks
+/// (ADR-0004 §4.1/§4.4, issue #207).
+struct OwnedMachine(crate::machine::OwnedMachine);
+
+impl OwnedMachine {
+    fn new(config: MachineConfig, image: Arc<LoadImage>) -> Result<Self, MachineError> {
+        crate::machine::OwnedMachine::new(config, image).map(Self)
+    }
+
+    fn platform_mtime(&self) -> Result<u64, MachineError> {
+        self.0.platform_virtual_time()
+    }
+
+    fn platform_local_time(&self) -> Result<u64, MachineError> {
+        self.0.platform_local_virtual_time()
+    }
+}
+
+impl std::ops::Deref for OwnedMachine {
+    type Target = crate::machine::OwnedMachine;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for OwnedMachine {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 /// What one completed boundary's exit observation produced.
@@ -462,10 +484,8 @@ impl Session {
 
         loop {
             let now_fs = local(machine)?;
-            let host_elapsed_now = self.grant_host_elapsed(machine, host_elapsed_start);
-            let elapsed_fs = grant_consumed_fs(facts.committed_start_fs, now_fs, host_elapsed_now);
-            let caller_cursor = caller_now(elapsed_fs)?;
-            let at_horizon = caller_cursor >= max_end_fs;
+            let elapsed_fs = now_fs - facts.committed_start_fs;
+            let at_horizon = caller_now(elapsed_fs)? >= max_end_fs;
             if !control.may_execute() || at_horizon {
                 // ADR-0004 §4.3 phase 3: report every coincident fact, so a zero
                 // budget at a reached horizon is not collapsed into one.
@@ -481,13 +501,9 @@ impl Session {
             // slack and the refused bound instead of speculative work.
             // A reserve that cannot be added to the cursor cannot fit either:
             // overflow is refusal, never a wrapped or saturated "fits".
-            let bound_fs = bound_ticks.checked_mul(period);
             if now_ticks
                 .checked_add(bound_ticks)
                 .is_none_or(|end| end > deadline)
-                || bound_fs
-                    .and_then(|fs| caller_cursor.checked_add(fs))
-                    .is_none_or(|end| end > max_end_fs)
             {
                 facts.deadline_blocked = true;
                 facts.candidate_bound_fs = bound_ticks.saturating_mul(period);
@@ -601,12 +617,8 @@ impl Session {
                 Exit::Code(code) => {
                     facts.turns = self.facts.turns + control.cycles();
                     facts.committed_end_fs = self.grant_end_fs(machine)?;
+                    facts.consumed_fs = facts.committed_end_fs - facts.committed_start_fs;
                     facts.host_elapsed_fs = self.grant_host_elapsed(machine, host_elapsed_start);
-                    facts.consumed_fs = grant_consumed_fs(
-                        facts.committed_start_fs,
-                        facts.committed_end_fs,
-                        facts.host_elapsed_fs,
-                    );
                     let caller_end = caller_now(facts.consumed_fs)?;
                     // A terminal exit does not discard coincident bound facts.
                     facts.budget_exhausted = !control.may_execute();
@@ -652,12 +664,8 @@ impl Session {
         }
 
         facts.committed_end_fs = self.grant_end_fs(machine)?;
+        facts.consumed_fs = facts.committed_end_fs - facts.committed_start_fs;
         facts.host_elapsed_fs = self.grant_host_elapsed(machine, host_elapsed_start);
-        facts.consumed_fs = grant_consumed_fs(
-            facts.committed_start_fs,
-            facts.committed_end_fs,
-            facts.host_elapsed_fs,
-        );
         facts.turns = self.facts.turns + control.cycles();
         let caller_end = caller_now(facts.consumed_fs)?;
         finalize_horizon(&mut facts, caller_end, max_end_fs, deadline_stop_seen);
@@ -936,12 +944,8 @@ impl Session {
         unknown: bool,
     ) -> Result<(), ApiError> {
         facts.committed_end_fs = self.grant_end_fs(machine)?;
+        facts.consumed_fs = facts.committed_end_fs - facts.committed_start_fs;
         facts.host_elapsed_fs = self.grant_host_elapsed(machine, host_elapsed_start);
-        facts.consumed_fs = grant_consumed_fs(
-            facts.committed_start_fs,
-            facts.committed_end_fs,
-            facts.host_elapsed_fs,
-        );
         facts.turns = self.facts.turns + completed_turns;
         facts.failed = true;
         facts.uncertain |= unknown;

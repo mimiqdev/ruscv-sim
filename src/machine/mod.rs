@@ -1197,8 +1197,8 @@ impl Installed {
         else {
             return false;
         };
-        self.platform.read_mtime().is_ok_and(|mtime| {
-            mtime
+        self.platform.read_virtual_time().is_ok_and(|vtime| {
+            vtime
                 .checked_add(reserve)
                 .is_some_and(|end| end <= deadline)
         })
@@ -1213,8 +1213,8 @@ impl Installed {
             return false;
         };
         self.platform
-            .read_mtime()
-            .is_ok_and(|mtime| mtime >= deadline)
+            .read_virtual_time()
+            .is_ok_and(|vtime| vtime >= deadline)
     }
 
     /// Returns true if a WFI-waiting hart can now wake (either `mip & mie` is
@@ -1273,28 +1273,34 @@ impl Installed {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        let deadline = self.virtual_deadline;
-        let (target, settlement) = match (timer, deadline) {
-            (Some(compare), Some(deadline)) if deadline < compare => {
-                (deadline, WaitSettlement::Deadline)
+        let Ok(vtime) = self.platform.read_virtual_time() else {
+            return WaitSettlement::NoProgress;
+        };
+        let timer_delta = timer.map(|compare| compare - mtime);
+        let deadline_delta = self
+            .virtual_deadline
+            .map(|deadline| deadline.saturating_sub(vtime));
+        let (jump_delta, settlement) = match (timer_delta, deadline_delta) {
+            (Some(t_delta), Some(d_delta)) if d_delta < t_delta => {
+                (d_delta, WaitSettlement::Deadline)
             }
-            (Some(compare), _) => (compare, WaitSettlement::Jumped),
-            (None, Some(deadline)) => (deadline, WaitSettlement::Deadline),
+            (Some(t_delta), _) => (t_delta, WaitSettlement::Jumped),
+            (None, Some(d_delta)) => (d_delta, WaitSettlement::Deadline),
             (None, None) => return WaitSettlement::NoProgress,
         };
-        // A deadline that is not strictly ahead of `mtime` has already
-        // arrived. Stop there. Do not store a smaller `mtime`.
-        if settlement == WaitSettlement::Deadline && target <= mtime {
+        // A deadline that is not strictly ahead of the scheduling cursor has
+        // already arrived. Stop there without advancing or rewinding clocks.
+        if settlement == WaitSettlement::Deadline && jump_delta == 0 {
             return WaitSettlement::Deadline;
         }
-        if self.platform.set_mtime(target).is_err() {
+        if self.platform.advance_idle_jump(jump_delta).is_err() {
             return WaitSettlement::NoProgress;
         }
         // quantum D9: the idle jump is charged as its distance in ticks.
         #[cfg(test)]
         {
             let mut ledger = self.ledger.get();
-            ledger.charge_jump(target.saturating_sub(mtime));
+            ledger.charge_jump(jump_delta);
             self.ledger.set(ledger);
         }
         let _ = self.platform.read_mtime().map(|mtime| {

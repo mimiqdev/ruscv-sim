@@ -6,7 +6,7 @@
  *
  * Hardware map matches src/executor/bus.rs:
  *   0x0010_0000 .. 0x0010_1000  SiFive Test Finisher syscon (poweroff/reboot)
- *   0x0200_0000 .. 0x0200_C000  CLINT (msip, mtimecmp, mtime @ 10 MHz)
+ *   0x0200_0000 .. 0x0200_C000  CLINT (msip, mtimecmp, mtime @ 1 GHz / 1 ns tick)
  *   0x0C00_0000 .. 0x0C40_0000  PLIC 1.0.0 (31 external sources, M/S contexts)
  *   0x1000_0000 .. 0x1000_0100  NS16550A UART (PLIC source 10)
  *   0x1000_1000 .. 0x1000_2000  VirtIO-MMIO v2 block device (PLIC source 8)
@@ -27,7 +27,7 @@
 	cpus {
 		#address-cells = <1>;
 		#size-cells = <0>;
-		timebase-frequency = <10000000>;
+		timebase-frequency = <1000000000>;
 
 		cpu0: cpu@0 {
 			device_type = "cpu";
