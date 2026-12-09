@@ -457,11 +457,27 @@ fn base_oracle_distinguishes_profile_specific_encodings_and_csrs() {
     assert!(find_base_encoding_collision(IsaProfile::Rv64imafd, flw_claim).is_some());
     assert!(find_base_encoding_collision(IsaProfile::Rv64ima, flw_claim).is_none());
 
-    // RVA23 Zfhmin fmv.x.h (OP-FP funct7=0x72, rs2=0, funct3=0): base-occupied on rva23-scalar,
-    // NOT on rv64imafdc. (Zba sh1add is now owned by the built-in `zba` plugin module.)
+    // All RVA23 scalar extensions (including Zfhmin fmv.x.h, Zicbom cbo.zero, Zcb c.lbu,
+    // Zcmop c.mop.1) are now plugin-owned rather than base-oracle occupied.
     let fmv_x_h_claim = EncodingClaim::new_32(0xFFF0_707F, 0xE400_0053);
-    assert!(find_base_encoding_collision(IsaProfile::Rva23Scalar, fmv_x_h_claim).is_some());
+    assert!(find_base_encoding_collision(IsaProfile::Rva23Scalar, fmv_x_h_claim).is_none());
     assert!(find_base_encoding_collision(IsaProfile::Rv64imafdc, fmv_x_h_claim).is_none());
+    // Composing a conflicting claim on Rva23Scalar fails deterministically against the built-in plugin.
+    let dup_fmv_x_h = DummyExt::draft(
+        "dup-fmv-x-h",
+        vec![fmv_x_h_claim],
+        vec![],
+        TransactionBudget::ZERO,
+        None,
+    );
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rva23Scalar,
+            CompositionRoute::Bounded,
+            vec![dup_fmv_x_h]
+        ),
+        Err(ExtensionConfigError::EncodingConflict { .. })
+    ));
 
     // Custom CSR ranges check.
     assert!(is_custom_csr_address(0x800));

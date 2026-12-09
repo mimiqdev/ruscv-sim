@@ -5,7 +5,7 @@ use super::trap::{ExceptionCause, Trap};
 use super::{translation, InstructionRetired, RiscvCore, SimulatorFailureKind, StepOutcome};
 use crate::decode::{DecodedInstruction, Opcode};
 use crate::fpu::Fpr;
-use crate::isa::rva23::{decode_cbo, CboOp};
+use crate::isa::rva23::CboOp;
 use crate::memory::{contains_range, MemoryError};
 use crate::physical::{PhysicalAccessError, PhysicalRequest, PhysicalWidth};
 
@@ -132,13 +132,14 @@ impl RiscvCore {
         })
     }
 
-    /// Executes one `Zicbom` / `Zicboz` cache-block operation over a 64-byte (`Zic64b`) block.
-    pub(super) fn execute_cbo(
+    /// Executes a cache-block management/zeroing instruction (`cbo.{inval,clean,flush,zero}`)
+    /// dispatched by the built-in `ZicbomExtension` module.
+    pub(super) fn execute_cbo_op_raw(
         &mut self,
-        decoded: &DecodedInstruction,
+        cbo_op: CboOp,
+        va: u64,
         pc_before: u64,
         instruction: u32,
-        instruction_length: u8,
     ) -> StepOutcome {
         let illegal = |core: &mut Self| {
             core.enter_trap(
@@ -147,9 +148,6 @@ impl RiscvCore {
                 core.illegal_word_tval(instruction),
                 Some(instruction),
             )
-        };
-        let Some(cbo_op) = decode_cbo(decoded.raw) else {
-            return illegal(self);
         };
 
         // CMO 1.0 §2.5.1: only `cbo.zero` requires write permission and sets PTE D;
@@ -163,7 +161,6 @@ impl RiscvCore {
             return illegal(self);
         }
 
-        let va = self.state.regs[decoded.rs1.unwrap_or(0) as usize];
         let block_va = va & !63u64;
         let block_pa = match self.translate_cbo_address(
             va,
@@ -350,7 +347,7 @@ impl RiscvCore {
         }
 
         self.begin_rva23_observation();
-        self.finish_rva23_retire(pc_before, instruction, instruction_length, None)
+        self.finish_rva23_retire(pc_before, instruction, 4, None)
     }
 
     /// Executes one `Zicclsm` misaligned scalar integer or FP load/store.

@@ -1563,7 +1563,6 @@ impl RiscvCore {
                 crate::isa::rv64c::CompressedDecoder::with_profile(
                     crate::isa::rv64c::ZcaProfile::Zcd,
                 )
-                .with_rva23_scalar(self.isa.has_rva23_scalar())
             } else {
                 crate::isa::rv64c::CompressedDecoder::new()
             };
@@ -1646,23 +1645,6 @@ impl RiscvCore {
                         instruction_length,
                     );
                 }
-                // Compressed `Zcb` encodings (e.g., `c.zext.h`, `c.sext.b/h`, `c.zext.w`) expand
-                // to 32-bit `Zba`/`Zbb` encodings in `decoded.raw` until Phase 2C migrates `Zcb`.
-                if instruction_length == 2 && decoded.raw != instruction {
-                    if let Some(matched) = self
-                        .extensions
-                        .as_ref()
-                        .and_then(|reg| reg.lookup_instruction(decoded.raw, 4))
-                    {
-                        return self.execute_extension_instruction_with_raw(
-                            matched,
-                            pc_before,
-                            instruction,
-                            decoded.raw,
-                            2,
-                        );
-                    }
-                }
             }
             return self.enter_trap(
                 Trap::Exception(ExceptionCause::IllegalInstruction),
@@ -1682,15 +1664,6 @@ impl RiscvCore {
                 self.illegal_word_tval(instruction),
                 Some(instruction),
             );
-        }
-
-        // Zicbom / Zicboz cache-block operations (`cbo.clean`, `cbo.flush`,
-        // `cbo.inval`, `cbo.zero`) under `Rva23Scalar`.
-        if self.isa.has_rva23_scalar()
-            && decoded.opcode == Opcode::MiscMem
-            && decoded.funct3 == Some(crate::decode::Funct3::Slt)
-        {
-            return self.execute_cbo(&decoded, pc_before, instruction, instruction_length);
         }
 
         // Architectural alignment is a Hart check on the virtual effective
@@ -2556,15 +2529,9 @@ impl RiscvCore {
             | Opcode::Msub
             | Opcode::Nmsub
             | Opcode::Nmadd => !self.fp_encoding_is_legal(instruction),
-            // Base FENCE and Zifencei FENCE.I (funct3 0 and 1), plus Zicbom/Zicboz
-            // (`funct3 == 2`) when `Rva23Scalar` is selected.
-            Opcode::MiscMem => match funct3 {
-                Some(0 | 1) => false,
-                Some(2) if self.isa.has_rva23_scalar() => {
-                    crate::isa::rva23::decode_cbo(instruction.raw).is_none()
-                }
-                _ => true,
-            },
+            // Base FENCE and Zifencei FENCE.I (funct3 0 and 1).
+            // Zicbom/Zicboz (`funct3 == 2`) is routed to the built-in `ZicbomExtension` module.
+            Opcode::MiscMem => !matches!(funct3, Some(0 | 1)),
             // AMO/LR/SC legality is the approved §2 table: `funct5` selects
             // the operation (AMOSWAP included), `funct3` selects W or D, and
             // every reserved `funct5` value plus LR with `rs2 != 0` is an
@@ -2590,12 +2557,11 @@ impl RiscvCore {
             return false;
         }
         match fp.fmt {
-            crate::decode::FpFormat::Half if self.isa.has_rva23_scalar() => {}
             crate::decode::FpFormat::Single if self.isa.has_f() => {}
             crate::decode::FpFormat::Double if self.isa.has_d() => {}
             _ => return false,
         }
-        !fp.op.requires_rva23_scalar() || self.isa.has_rva23_scalar()
+        !fp.op.requires_rva23_scalar()
     }
 
     /// True when `instruction` is an FP encoding owned by the active base profile,
@@ -2620,11 +2586,11 @@ impl RiscvCore {
             return false;
         }
         let fmt_ok = match fp.fmt {
-            crate::decode::FpFormat::Half => self.isa.has_rva23_scalar(),
+            crate::decode::FpFormat::Half => false,
             crate::decode::FpFormat::Single => self.isa.has_f(),
             crate::decode::FpFormat::Double => self.isa.has_d(),
         };
-        fmt_ok && (!fp.op.requires_rva23_scalar() || self.isa.has_rva23_scalar())
+        fmt_ok && !fp.op.requires_rva23_scalar()
     }
 
     /// Reset core. Clears the `haltreq` latch.

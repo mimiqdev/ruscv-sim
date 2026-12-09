@@ -114,7 +114,6 @@ pub enum COpcode {
 #[derive(Debug, Clone)]
 pub struct CompressedDecoder {
     profile: ZcaProfile,
-    rva23_scalar: bool,
 }
 
 impl CompressedDecoder {
@@ -125,16 +124,7 @@ impl CompressedDecoder {
 
     /// Create a decoder for the selected compressed profile (contract D8).
     pub fn with_profile(profile: ZcaProfile) -> Self {
-        Self {
-            profile,
-            rva23_scalar: false,
-        }
-    }
-
-    /// Enables `Zcb` and `Zcmop` decoding on top of the selected base profile.
-    pub fn with_rva23_scalar(mut self, enabled: bool) -> Self {
-        self.rva23_scalar = enabled;
-        self
+        Self { profile }
     }
 
     /// The compressed profile this decoder classifies against.
@@ -223,7 +213,7 @@ impl CompressedDecoder {
                     instruction: build_i_type(Opcode::Load, rd, rs1, Funct3::Sltu, imm),
                 }
             }
-            0b100 => self.classify_c0_zcb(p),
+            0b100 => ZcaClass::Reserved,
             0b110 => {
                 // C.SW: sw rs2', imm(rs1')
                 let imm = c_lw_imm(p);
@@ -258,43 +248,6 @@ impl CompressedDecoder {
         let rs1 = 8 + ((p >> 7) & 0b111);
         ZcaClass::Expansion {
             instruction: build_i_type(Opcode::LoadFp, rd, rs1, Funct3::Sltu, c_ld_imm(p)),
-        }
-    }
-
-    /// Zcb byte/halfword compressed loads and stores (`op = 00`, `funct3 = 100`).
-    fn classify_c0_zcb(&self, p: u32) -> ZcaClass {
-        if !self.rva23_scalar {
-            return ZcaClass::Reserved;
-        }
-        let rs1 = 8 + ((p >> 7) & 0b111);
-        let reg2 = 8 + ((p >> 2) & 0b111);
-        let uimm2 = (((p >> 5) & 1) << 1) | ((p >> 6) & 1);
-        let uimm1 = ((p >> 5) & 1) << 1;
-        match (p >> 10) & 0b111 {
-            // c.lbu rd', uimm2(rs1') -> lbu rd', uimm2(rs1')
-            0b000 => ZcaClass::Expansion {
-                instruction: build_i_type(Opcode::Load, reg2, rs1, Funct3::Xor, uimm2),
-            },
-            // c.lhu (bit 6 == 0) / c.lh (bit 6 == 1)
-            0b001 => {
-                let f3 = if ((p >> 6) & 1) == 0 {
-                    Funct3::SrlSra // LHU (funct3 = 0b101)
-                } else {
-                    Funct3::Sll // LH (funct3 = 0b001)
-                };
-                ZcaClass::Expansion {
-                    instruction: build_i_type(Opcode::Load, reg2, rs1, f3, uimm1),
-                }
-            }
-            // c.sb rs2', uimm2(rs1') -> sb rs2', uimm2(rs1')
-            0b010 => ZcaClass::Expansion {
-                instruction: build_s_type(Opcode::Store, rs1, reg2, Funct3::AddSub, uimm2),
-            },
-            // c.sh rs2', uimm1(rs1') (bit 6 == 0; bit 6 == 1 is reserved)
-            0b011 if ((p >> 6) & 1) == 0 => ZcaClass::Expansion {
-                instruction: build_s_type(Opcode::Store, rs1, reg2, Funct3::Sll, uimm1),
-            },
-            _ => ZcaClass::Reserved,
         }
     }
 
@@ -369,13 +322,6 @@ impl CompressedDecoder {
                 } else {
                     let imm = c_lui_imm(p);
                     if imm == 0 {
-                        // Zcmop: c.mop.N occupies the reserved c.lui N, 0 space for
-                        // odd N in {1, 3, 5, 7, 9, 11, 13, 15}. Default behavior is NOP.
-                        if self.rva23_scalar && rd < 16 && (rd & 1) == 1 {
-                            return ZcaClass::Expansion {
-                                instruction: build_i_type(Opcode::OpImm, 0, 0, Funct3::AddSub, 0),
-                            };
-                        }
                         return ZcaClass::Reserved;
                     }
                     let instruction = build_u_type(Opcode::Lui, rd, imm);
@@ -487,52 +433,6 @@ impl CompressedDecoder {
                     },
                     (0b1, 0b01) => ZcaClass::Expansion {
                         instruction: build_r_type(Opcode::Op32, rd, rd, rs2, Funct3::AddSub, 0),
-                    },
-                    // Zcb: c.mul rd', rs2' -> mul rd', rd', rs2'
-                    (0b1, 0b10) if self.rva23_scalar => ZcaClass::Expansion {
-                        instruction: build_r_type(
-                            Opcode::Op,
-                            rd,
-                            rd,
-                            rs2,
-                            Funct3::AddSub,
-                            0b0000001,
-                        ),
-                    },
-                    // Zcb unary arithmetic/extension ops (bits[4:2] select op)
-                    (0b1, 0b11) if self.rva23_scalar => match (p >> 2) & 0b111 {
-                        // c.zext.b rd' -> andi rd', rd', 0xff
-                        0b000 => ZcaClass::Expansion {
-                            instruction: build_i_type(Opcode::OpImm, rd, rd, Funct3::And, 0xff),
-                        },
-                        // c.sext.b rd' -> sext.b rd', rd' (Zbb)
-                        0b001 => ZcaClass::Expansion {
-                            instruction: build_i_type(Opcode::OpImm, rd, rd, Funct3::Sll, 0x604),
-                        },
-                        // c.zext.h rd' -> zext.h rd', rd' (RV64 Zbb: OP-32 funct7=0x04, rs2=0, f3=100)
-                        0b010 => ZcaClass::Expansion {
-                            instruction: build_r_type(Opcode::Op32, rd, rd, 0, Funct3::Xor, 0x04),
-                        },
-                        // c.sext.h rd' -> sext.h rd', rd' (Zbb)
-                        0b011 => ZcaClass::Expansion {
-                            instruction: build_i_type(Opcode::OpImm, rd, rd, Funct3::Sll, 0x605),
-                        },
-                        // c.zext.w rd' -> add.uw rd', rd', x0 (RV64 Zba: OP-32 funct7=0x04, rs2=0, f3=000)
-                        0b100 => ZcaClass::Expansion {
-                            instruction: build_r_type(
-                                Opcode::Op32,
-                                rd,
-                                rd,
-                                0,
-                                Funct3::AddSub,
-                                0x04,
-                            ),
-                        },
-                        // c.not rd' -> xori rd', rd', -1
-                        0b101 => ZcaClass::Expansion {
-                            instruction: build_i_type(Opcode::OpImm, rd, rd, Funct3::Xor, 0xfff),
-                        },
-                        _ => ZcaClass::Reserved,
                     },
                     _ => ZcaClass::Reserved,
                 }

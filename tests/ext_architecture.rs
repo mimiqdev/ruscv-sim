@@ -5031,8 +5031,8 @@ fn e1_oracle_agrees_with_primary_decoder_across_all_profiles() {
     }
 
     // Independently known (word, expected_occupied_fn) pairs covering always-occupied
-    // (`ADDI x0, x0, 0`), always-free, FP-profile-dependent (`FADD.D`), and
-    // RVA23-profile-dependent (`Zbb MAXU`) encodings across all five profiles.
+    // (`ADDI x0, x0, 0`), always-free, and FP-profile-dependent (`FADD.D`) encodings
+    // across all five profiles. (All RVA23 scalar encodings are owned by built-in plugins.)
     type OracleCase = (u32, fn(IsaProfile) -> bool, &'static str);
     let cases: &[OracleCase] = &[
         (
@@ -5047,11 +5047,6 @@ fn e1_oracle_agrees_with_primary_decoder_across_all_profiles() {
         ),
         (0x0400_0033, |_| false, "OP funct7=0x02 (always free)"),
         (0x0200_2053, IsaProfile::has_fp, "FADD.D (occupied iff FP)"),
-        (
-            0xE400_0053,
-            IsaProfile::has_rva23_scalar,
-            "Zfhmin FMV.X.H (occupied in base oracle iff Rva23Scalar)",
-        ),
     ];
 
     for profile in [
