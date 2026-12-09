@@ -616,9 +616,7 @@ impl Session {
             match self.observe_exit(machine, &mut turn) {
                 Exit::Code(code) => {
                     facts.turns = self.facts.turns + control.cycles();
-                    facts.committed_end_fs = self.grant_end_fs(machine)?;
-                    facts.consumed_fs = facts.committed_end_fs - facts.committed_start_fs;
-                    facts.host_elapsed_fs = self.grant_host_elapsed(machine, host_elapsed_start);
+                    self.finalize_grant_times(machine, &mut facts, host_elapsed_start)?;
                     let caller_end = caller_now(facts.consumed_fs)?;
                     // A terminal exit does not discard coincident bound facts.
                     facts.budget_exhausted = !control.may_execute();
@@ -663,9 +661,7 @@ impl Session {
             }
         }
 
-        facts.committed_end_fs = self.grant_end_fs(machine)?;
-        facts.consumed_fs = facts.committed_end_fs - facts.committed_start_fs;
-        facts.host_elapsed_fs = self.grant_host_elapsed(machine, host_elapsed_start);
+        self.finalize_grant_times(machine, &mut facts, host_elapsed_start)?;
         facts.turns = self.facts.turns + control.cycles();
         let caller_end = caller_now(facts.consumed_fs)?;
         finalize_horizon(&mut facts, caller_end, max_end_fs, deadline_stop_seen);
@@ -927,6 +923,38 @@ impl Session {
         code.map_or(Exit::Absent, Exit::Code)
     }
 
+    /// Populates `committed_end_fs`, `consumed_fs`, and `host_elapsed_fs` for
+    /// a grant return and enforces the nb D5 invariant
+    /// `host_elapsed_fs <= consumed_fs` before any grant facts are published.
+    fn finalize_grant_times(
+        &self,
+        machine: &OwnedMachine,
+        facts: &mut GrantFacts,
+        host_elapsed_start: u64,
+    ) -> Result<(), ApiError> {
+        facts.committed_end_fs = self.grant_end_fs(machine)?;
+        facts.consumed_fs = facts
+            .committed_end_fs
+            .checked_sub(facts.committed_start_fs)
+            .ok_or_else(|| {
+                ApiError::new(
+                    Status::TimeAuthority,
+                    "the grant's committed time moved backwards",
+                )
+            })?;
+        facts.host_elapsed_fs = self.grant_host_elapsed(machine, host_elapsed_start);
+        if facts.consumed_fs < facts.host_elapsed_fs {
+            return Err(ApiError::new(
+                Status::TimeAuthority,
+                format!(
+                    "the grant's committed time ({} fs) cannot represent its host elapsed time ({} fs)",
+                    facts.consumed_fs, facts.host_elapsed_fs
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Classifies a terminal failure and records it as the grant result.
     // The grant window and the Machine are both required: the caller's clock
     // and the horizon are not derivable from the Machine cursor.
@@ -943,20 +971,37 @@ impl Session {
         message: String,
         unknown: bool,
     ) -> Result<(), ApiError> {
-        facts.committed_end_fs = self.grant_end_fs(machine)?;
-        facts.consumed_fs = facts.committed_end_fs - facts.committed_start_fs;
-        facts.host_elapsed_fs = self.grant_host_elapsed(machine, host_elapsed_start);
-        facts.turns = self.facts.turns + completed_turns;
-        facts.failed = true;
-        facts.uncertain |= unknown;
-        facts.budget_exhausted |= budget_exhausted;
-        // The caller's grant context, not the Machine cursor, gives its
-        // committed time; the coincident horizon facts are retained too.  A
-        // failed attempt never adds `budget_exhausted` merely because it used
-        // the last slot (ADR-0004 §7.1).
-        let caller_end = start_fs
-            .checked_add(facts.consumed_fs)
-            .ok_or_else(|| ApiError::new(Status::TimeAuthority, "the caller clock overflows"))?;
+        let accounted = (|| -> Result<u64, ApiError> {
+            self.finalize_grant_times(machine, &mut facts, host_elapsed_start)?;
+            facts.turns = self.facts.turns + completed_turns;
+            facts.failed = true;
+            facts.uncertain |= unknown;
+            facts.budget_exhausted |= budget_exhausted;
+            // The caller's grant context, not the Machine cursor, gives its
+            // committed time; the coincident horizon facts are retained too.  A
+            // failed attempt never adds `budget_exhausted` merely because it used
+            // the last slot (ADR-0004 §7.1).
+            start_fs
+                .checked_add(facts.consumed_fs)
+                .ok_or_else(|| ApiError::new(Status::TimeAuthority, "the caller clock overflows"))
+        })();
+        let caller_end = match accounted {
+            Ok(caller_end) => caller_end,
+            Err(error) => {
+                // Never publish inconsistent grant facts, but still record the
+                // terminal failure on the session so result/diagnostic queries
+                // and subsequent grants observe the failed Machine.
+                let combined = match error.message() {
+                    Some(detail) => format!("{message}; {detail}"),
+                    None => message,
+                };
+                self.state = RunState::Failed;
+                self.exit_code = 0;
+                self.unknown = unknown;
+                self.failure = Some(combined);
+                return Err(error);
+            }
+        };
         finalize_horizon(&mut facts, caller_end, max_end_fs, false);
         self.refresh_quantum_syncs(machine, &mut facts)?;
         self.facts = facts;

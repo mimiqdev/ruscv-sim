@@ -538,48 +538,7 @@ impl TlmRamAdapter {
             // a known over-limit delay is still consumed once by the failed
             // turn.  An unrepresentable total fails the access without
             // dropping delay already known.
-            let pending_ticks = state.pending.ticks.checked_add(ticks).ok_or_else(|| {
-                PhysicalBackendError::host(format!(
-                    "blocking-transport tick accounting overflowed while converting {} fs \
-                     for {} at {address:#018x}",
-                    delay.as_u64(),
-                    access.label()
-                ))
-            })?;
-            let pending_femtoseconds =
-                state
-                    .pending
-                    .femtoseconds
-                    .checked_add(delay)
-                    .ok_or_else(|| {
-                        PhysicalBackendError::host(format!(
-                            "blocking-transport delay accounting overflowed after {} fs",
-                            state.pending.femtoseconds.as_u64()
-                        ))
-                    })?;
-            let total = state.delay.checked_add(delay).ok_or_else(|| {
-                PhysicalBackendError::host(format!(
-                    "total blocking-transport delay overflowed after {} fs",
-                    state.delay.as_u64()
-                ))
-            })?;
-            // nb D4: `e` enters the generation's host-elapsed total only
-            // here, so a transaction this charge counts adds its host time and
-            // a debug access outside the window adds nothing.
-            let host_elapsed_total =
-                state
-                    .host_elapsed
-                    .checked_add(host_elapsed)
-                    .ok_or_else(|| {
-                        PhysicalBackendError::host(format!(
-                            "total blocking-transport host elapsed time overflowed after {} fs",
-                            state.host_elapsed.as_u64()
-                        ))
-                    })?;
-            state.pending.ticks = pending_ticks;
-            state.pending.femtoseconds = pending_femtoseconds;
-            state.delay = total;
-            state.host_elapsed = host_elapsed_total;
+            self.accumulate_counted(state, address, delay, ticks, access, host_elapsed)?;
         }
         if delay > self.declared_max {
             let overshoot = Femtoseconds::new(delay.as_u64() - self.declared_max.as_u64());
@@ -607,6 +566,89 @@ impl TlmRamAdapter {
             )));
         }
         Ok(())
+    }
+
+    /// Accumulates one counted transaction's delay and host elapsed time.
+    ///
+    /// When the reported `delay` overflows an accounting total on a suspending
+    /// transaction, real host elapsed time that already passed is preserved
+    /// (charged at its own tick conversion) before returning the overflow
+    /// failure, so committed time and `host_elapsed` stay consistent (nb D5).
+    fn accumulate_counted(
+        &self,
+        state: &mut AdapterState,
+        address: u64,
+        delay: Femtoseconds,
+        ticks: u64,
+        access: DelayAccess,
+        host_elapsed: Femtoseconds,
+    ) -> Result<(), PhysicalBackendError> {
+        let host_elapsed_total = state
+            .host_elapsed
+            .checked_add(host_elapsed)
+            .ok_or_else(|| {
+                PhysicalBackendError::host(format!(
+                    "total blocking-transport host elapsed time overflowed after {} fs",
+                    state.host_elapsed.as_u64()
+                ))
+            })?;
+        let delay_totals =
+            (|| -> Result<(u64, Femtoseconds, Femtoseconds), PhysicalBackendError> {
+                let pending_ticks = state.pending.ticks.checked_add(ticks).ok_or_else(|| {
+                    PhysicalBackendError::host(format!(
+                        "blocking-transport tick accounting overflowed while converting {} fs \
+                     for {} at {address:#018x}",
+                        delay.as_u64(),
+                        access.label()
+                    ))
+                })?;
+                let pending_femtoseconds = state
+                    .pending
+                    .femtoseconds
+                    .checked_add(delay)
+                    .ok_or_else(|| {
+                        PhysicalBackendError::host(format!(
+                            "blocking-transport delay accounting overflowed after {} fs",
+                            state.pending.femtoseconds.as_u64()
+                        ))
+                    })?;
+                let total = state.delay.checked_add(delay).ok_or_else(|| {
+                    PhysicalBackendError::host(format!(
+                        "total blocking-transport delay overflowed after {} fs",
+                        state.delay.as_u64()
+                    ))
+                })?;
+                Ok((pending_ticks, pending_femtoseconds, total))
+            })();
+        match delay_totals {
+            Ok((pending_ticks, pending_femtoseconds, total)) => {
+                // nb D4: `e` enters the generation's host-elapsed total only
+                // here, so a transaction this charge counts adds its host time
+                // and a debug access outside the window adds nothing.
+                state.pending.ticks = pending_ticks;
+                state.pending.femtoseconds = pending_femtoseconds;
+                state.delay = total;
+                state.host_elapsed = host_elapsed_total;
+                Ok(())
+            }
+            Err(overflow) => {
+                if !host_elapsed.is_zero() {
+                    if let Ok(elapsed_ticks) = host_elapsed.to_platform_ticks(self.period) {
+                        if let (Some(pending_ticks), Some(pending_fs), Some(total)) = (
+                            state.pending.ticks.checked_add(elapsed_ticks),
+                            state.pending.femtoseconds.checked_add(host_elapsed),
+                            state.delay.checked_add(host_elapsed),
+                        ) {
+                            state.pending.ticks = pending_ticks;
+                            state.pending.femtoseconds = pending_fs;
+                            state.delay = total;
+                            state.host_elapsed = host_elapsed_total;
+                        }
+                    }
+                }
+                Err(overflow)
+            }
+        }
     }
 
     /// Maps one validated physical request onto one completion.

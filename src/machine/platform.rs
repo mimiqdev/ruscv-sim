@@ -61,6 +61,8 @@ pub(super) struct Platform {
     bus: Option<Arc<Mutex<SystemBus>>>,
     /// Flat `mtime`. Native time lives in the CLINT.
     flat_mtime: u64,
+    /// Configured Platform tick period for transport delay conversion.
+    tick_period: crate::blocking::TickPeriod,
 }
 impl Platform {
     pub fn build(config: &MachineConfig, image: &LoadImage) -> Result<Self, MachineError> {
@@ -466,6 +468,7 @@ impl Platform {
             events,
             bus,
             flat_mtime: 0,
+            tick_period: config.tick_period,
         })
     }
 
@@ -527,6 +530,11 @@ impl Platform {
     /// debug work's validated but uncharged time stays out of it.
     pub(super) fn transport_host_elapsed_femtoseconds(&self) -> u64 {
         self.ram.host_elapsed().as_u64()
+    }
+
+    /// Configured Platform tick period for transport delay conversion.
+    pub(super) fn tick_period(&self) -> crate::blocking::TickPeriod {
+        self.tick_period
     }
 
     /// Opens one guest turn's transport-delay accounting and clears the F1

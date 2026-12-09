@@ -901,6 +901,7 @@ impl Installed {
         // acceptance sample. An idle jump republishes and uses that same
         // sample again. It is not a second Hart entry point.
         self.platform.begin_transport_turn()?;
+        let host_elapsed_before = self.platform.transport_host_elapsed_femtoseconds();
         let mut idle_stop = (false, false);
         let mut jumped = false;
         #[cfg(feature = "capi")]
@@ -1012,6 +1013,8 @@ impl Installed {
             Vec::new()
         };
         let mut clock_failure = None;
+        #[cfg(test)]
+        let mut fallback_ticks = 0u64;
         let mut quantum_reached = false;
         if self.quantum == 0 {
             if advance != 0 {
@@ -1029,7 +1032,33 @@ impl Installed {
                     // and the machine lines on the post-tick device so a host
                     // inspect matches the store plus the tick.
                     Ok(_) => self.publish_platform_time()?,
-                    Err(error) => clock_failure = Some(error),
+                    Err(error) => {
+                        // When the full delay advance overflows virtual time on
+                        // a suspending turn, preserve the host elapsed time
+                        // that already passed if it fits, so committed time
+                        // never trails real host time (nb D5).
+                        let turn_host_elapsed = self
+                            .platform
+                            .transport_host_elapsed_femtoseconds()
+                            .saturating_sub(host_elapsed_before);
+                        if turn_host_elapsed != 0 {
+                            if let Ok(elapsed_ticks) =
+                                crate::blocking::Femtoseconds::new(turn_host_elapsed)
+                                    .to_platform_ticks(self.platform.tick_period())
+                            {
+                                if elapsed_ticks != 0
+                                    && self.platform.advance_mtime_by(elapsed_ticks).is_ok()
+                                {
+                                    #[cfg(test)]
+                                    {
+                                        fallback_ticks = elapsed_ticks;
+                                    }
+                                    self.publish_platform_time()?;
+                                }
+                            }
+                        }
+                        clock_failure = Some(error);
+                    }
                 }
             }
         } else {
@@ -1091,11 +1120,16 @@ impl Installed {
             }
         }
         // quantum D9: charged ticks, the completed tick and no idle jump here.
-        // A turn refused by the D4 clock check adds nothing.
+        // A turn refused by the D4 clock check adds nothing beyond any
+        // preserved host-elapsed fallback.
         #[cfg(test)]
         if clock_failure.is_none() {
             let mut ledger = self.ledger.get();
             ledger.charge_turn(delay.ticks, completed_turn);
+            self.ledger.set(ledger);
+        } else if fallback_ticks != 0 {
+            let mut ledger = self.ledger.get();
+            ledger.charge_turn(fallback_ticks, false);
             self.ledger.set(ledger);
         }
         if let Some(error) = clock_failure {
