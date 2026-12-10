@@ -4,6 +4,7 @@
 
 use clap::{Parser, Subcommand};
 use ruscv_sim::elf::LoadImage;
+use ruscv_sim::ext::rvv::{is_valid_vlen, RVV_DEFAULT_VLEN};
 use ruscv_sim::machine::{
     BootBlob, BootRegs, MachineConfig, PlatformKind, VirtioBlkBackend, VirtioBlkConfig,
 };
@@ -179,6 +180,15 @@ enum Commands {
         /// Mount `--disk` read-only (`VIRTIO_BLK_F_RO`). Requires `--disk`.
         #[arg(long)]
         disk_ro: bool,
+
+        /// Enable the ratified RISC-V Vector 1.0 (`V`) extension (default `VLEN = 128`).
+        #[arg(long)]
+        rvv: bool,
+
+        /// Set RVV `VLEN` in bits (power of two in `128..=65536`, default `128`).
+        /// Requires `--rvv`.
+        #[arg(long, value_name = "BITS")]
+        vlen: Option<u32>,
     },
 }
 
@@ -230,6 +240,8 @@ fn main() {
             rbb_port,
             halted,
             isa,
+            rvv,
+            vlen,
             transport,
             direct_mem,
             quantum,
@@ -266,6 +278,19 @@ fn main() {
                 eprintln!("error: --load-addr requires --raw");
                 std::process::exit(2);
             }
+            if vlen.is_some() && !rvv {
+                eprintln!("error: --vlen requires --rvv");
+                std::process::exit(2);
+            }
+            if let Some(bits) = vlen {
+                if !is_valid_vlen(bits) {
+                    eprintln!(
+                        "error: invalid RVV VLEN '{bits}': expected a power of two in 128..=65536"
+                    );
+                    std::process::exit(2);
+                }
+            }
+            let effective_vlen = vlen.unwrap_or(RVV_DEFAULT_VLEN);
             if halted && rbb_port.is_none() {
                 eprintln!("error: --halted requires --rbb-port");
                 std::process::exit(2);
@@ -288,6 +313,9 @@ fn main() {
                 eprintln!("Tohost address: 0x{:016x}", tohost.unwrap_or(0));
                 if let Some(ref path) = log_commits {
                     eprintln!("Commit log: {:?}", path);
+                }
+                if rvv {
+                    eprintln!("RVV 1.0: enabled (VLEN={effective_vlen})");
                 }
                 eprintln!("Transport: {:?}", transport);
                 if direct_mem {
@@ -314,6 +342,8 @@ fn main() {
                     rbb_port,
                     halted,
                     isa: isa.0,
+                    rvv,
+                    vlen: effective_vlen,
                     transport,
                     direct_mem,
                     quantum: quantum.unwrap_or(0),
@@ -353,6 +383,8 @@ struct RunOptions {
     rbb_port: Option<u16>,
     halted: bool,
     isa: IsaProfile,
+    rvv: bool,
+    vlen: u32,
     transport: TransportArg,
     direct_mem: bool,
     /// quantum D2: the selected quantum in Platform ticks; zero is off.
@@ -389,7 +421,7 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
         || options.raw
         || options.disk.is_some();
 
-    if options.transport == TransportArg::Native && !has_boot_options {
+    if options.transport == TransportArg::Native && !has_boot_options && !options.rvv {
         return match options.rbb_port {
             Some(port) => load_and_run_file_with_debug_isa(
                 path,
@@ -414,6 +446,11 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
 
     let mut config = MachineConfig::new(PlatformKind::Native);
     config.isa = options.isa;
+    if options.rvv {
+        config = config
+            .with_rvv(options.vlen)
+            .map_err(|e| format!("Invalid RVV configuration: {e}"))?;
+    }
     config.verbose = options.verbose;
     config.tohost_override = options.tohost;
     if options.console {
@@ -715,6 +752,20 @@ mod tests {
             .to_string();
         assert!(help.contains("--quantum <TICKS>"), "{help}");
         assert!(help.contains("Requires `--transport tlm`"), "{help}");
+    }
+
+    #[test]
+    fn the_run_help_documents_the_rvv_and_vlen_options() {
+        use clap::CommandFactory;
+        let mut command = Args::command();
+        let help = command
+            .find_subcommand_mut("run")
+            .expect("run subcommand")
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("--rvv"), "{help}");
+        assert!(help.contains("--vlen <BITS>"), "{help}");
+        assert!(help.contains("Requires `--rvv`"), "{help}");
     }
 
     #[test]

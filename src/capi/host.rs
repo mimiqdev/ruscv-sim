@@ -536,6 +536,7 @@ impl Session {
             let completed = matches!(
                 turn.hart().outcome,
                 StepOutcome::InstructionRetired(_)
+                    | StepOutcome::InstructionInProgress(_)
                     | StepOutcome::TrapEntered(_)
                     | StepOutcome::DebugHalted {
                         completed_turn: true,
@@ -607,6 +608,7 @@ impl Session {
                     );
                 }
                 StepOutcome::InstructionRetired(_)
+                | StepOutcome::InstructionInProgress(_)
                 | StepOutcome::TrapEntered(_)
                 | StepOutcome::DebugHalted {
                     completed_turn: true,
@@ -1131,6 +1133,8 @@ pub(crate) fn validate_quantum(
     quantum: u64,
     target: Option<&CBlockingTarget>,
     period: TickPeriod,
+    isa: crate::machine::IsaProfile,
+    extensions: Option<&crate::ext::ExtensionRegistry>,
 ) -> Result<(), ApiError> {
     if quantum == 0 {
         return Ok(());
@@ -1155,18 +1159,23 @@ pub(crate) fn validate_quantum(
             ),
         ));
     }
-    let turn_bound = TurnCompletionBound::new(target.declared_max_delay(), period)
-        .map_err(|error| {
-            ApiError::new(
-                Status::Config,
-                format!(
-                    "the target's declared per-transaction maximum delay {} fs is not \
-                     representable under the declared tick period: {error}",
-                    target.declared_max_delay().as_u64()
-                ),
-            )
-        })?
-        .ticks();
+    let turn_bound = TurnCompletionBound::new_for_composition(
+        target.declared_max_delay(),
+        period,
+        isa,
+        extensions,
+    )
+    .map_err(|error| {
+        ApiError::new(
+            Status::Config,
+            format!(
+                "the target's declared per-transaction maximum delay {} fs is not \
+                 representable under the declared tick period: {error}",
+                target.declared_max_delay().as_u64()
+            ),
+        )
+    })?
+    .ticks();
     let period_fs = period.femtoseconds().as_u64();
     let represented = quantum
         .checked_add(turn_bound)
@@ -1189,8 +1198,10 @@ pub(crate) fn validate_quantum(
 pub(crate) fn validate_target(
     target: &CBlockingTarget,
     period: TickPeriod,
+    isa: crate::machine::IsaProfile,
+    extensions: Option<&crate::ext::ExtensionRegistry>,
 ) -> Result<(), ApiError> {
-    TurnCompletionBound::new(target.declared_max_delay(), period)
+    TurnCompletionBound::new_for_composition(target.declared_max_delay(), period, isa, extensions)
         .map(|_| ())
         .map_err(|error| {
             ApiError::new(

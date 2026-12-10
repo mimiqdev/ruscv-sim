@@ -95,6 +95,7 @@ impl IsaExtension for FastTestExt {
                         invalidate_fast_cache: true,
                         ..Default::default()
                     },
+                    ..Default::default()
                 })
             }
             _ => Err(ExtensionExecError::illegal_instruction()),

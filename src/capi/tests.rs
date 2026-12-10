@@ -6206,3 +6206,159 @@ fn failed_suspending_grant_never_reports_consumed_below_host_elapsed() {
         f.diagnostic()
     );
 }
+
+#[test]
+fn capi_session_uses_54_tx_composition_bound_zero_delay_1_tick_and_resumable_slices() {
+    use crate::blocking::ZeroDelayRam;
+    use crate::ext::{
+        ContextStatusClass, CsrRange, CsrSideEffects, EncodingClaim, ExecutionAtomicity,
+        ExtensionClass, ExtensionDescriptor, ExtensionExecError, ExtensionExecOutcome,
+        ExtensionHost, ExtensionId, ExtensionInstruction, ExtensionState, IsaExtension,
+        TransactionBudget,
+    };
+    use crate::physical::PhysicalWidth;
+    use std::any::Any;
+
+    #[derive(Debug, Clone, Default)]
+    struct CapVecState {
+        vstart: u64,
+        vl: u64,
+    }
+    impl ExtensionState for CapVecState {
+        fn clone_box(&self) -> Box<dyn ExtensionState> {
+            Box::new(self.clone())
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    #[derive(Debug)]
+    struct CapResumableExt(ExtensionDescriptor);
+    impl IsaExtension for CapResumableExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.0
+        }
+        fn init_state(&self) -> Box<dyn ExtensionState> {
+            Box::new(CapVecState { vstart: 0, vl: 3 })
+        }
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            let base = host.read_gpr(10);
+            let (vstart, vl) = {
+                let st = host.state().as_any().downcast_ref::<CapVecState>().unwrap();
+                (st.vstart as usize, st.vl as usize)
+            };
+            if vstart < vl {
+                let _ = host.load(
+                    base.wrapping_add((vstart as u64) * 8),
+                    PhysicalWidth::Doubleword,
+                )?;
+                host.commit_resumable_element()?;
+                let st = host
+                    .state_mut()
+                    .as_any_mut()
+                    .downcast_mut::<CapVecState>()
+                    .unwrap();
+                let next = vstart + 1;
+                if next < vl {
+                    st.vstart = next as u64;
+                    return Ok(ExtensionExecOutcome {
+                        side_effects: CsrSideEffects {
+                            vs_status_changed: true,
+                            ..Default::default()
+                        },
+                        in_progress: true,
+                    });
+                }
+                st.vstart = 0;
+            }
+            Ok(ExtensionExecOutcome {
+                side_effects: CsrSideEffects {
+                    vs_status_changed: true,
+                    ..Default::default()
+                },
+                in_progress: false,
+            })
+        }
+    }
+
+    let ext = Arc::new(CapResumableExt(ExtensionDescriptor {
+        id: ExtensionId::new("capi-resumable", "1.0"),
+        class: ExtensionClass::StandardOrDraft {
+            spec_name: "RVV".into(),
+            spec_version: "1.0".into(),
+            ratified: true,
+            misa_bit: Some(b'V' - b'A'),
+        },
+        encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_0007)
+            .with_atomicity(ExecutionAtomicity::ElementResumable)],
+        csrs: vec![CsrRange::single(0x008)],
+        has_state: true,
+        context_status: ContextStatusClass::VectorVs,
+        program_buffer_eligible: false,
+        budget: TransactionBudget {
+            max_data_translations: 2,
+            max_data_transactions: 32,
+        },
+    }));
+
+    // Program: enable mstatus.VS = Initial, set x10 = 0x8000_0100, run 3-slice vector load,
+    // then exit via HTIF (0x4000_8000).
+    let words: [u32; 8] = [
+        0x2000_0093, // actually 0x200 << 20 -> addi x1, x0, 0x200
+        0x3000_a073, // csrrs x0, mstatus, x1
+        0x0000_0517, // auipc x10, 0 (0x8000_0008)
+        0x0f85_0513, // addi x10, x10, 0x0f8 -> 0x8000_0100
+        0x0000_0007, // RESUME_LOAD (3 slices: 2 InstructionInProgress + 1 InstructionRetired)
+        0x4000_8637, // lui x12, 0x40008
+        0x0010_0693, // addi x13, x0, 1
+        0x00d6_3023, // sd x13, 0(x12)
+    ];
+    let mut bytes = vec![0u8; 0x2000];
+    for (i, w) in words.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let image = Arc::new(LoadImage::from_raw_binary(0x8000_0000, 0x8000_0000, &bytes).unwrap());
+
+    // 1. 1-tick TLM target: composition bound is 54 ticks -> 2-turn step reserve is 2*(54+1) = 110 ticks.
+    let target = DelayingRam::new(TICK_FS, 0);
+    let mut cfg = super::host::native_config();
+    cfg.isa = IsaProfile::Rv64imafdc;
+    cfg.transport = Transport::Tlm(target);
+    cfg.extensions = vec![ext.clone()];
+    let mut session = super::host::Session::new(cfg, image.clone()).unwrap();
+    session
+        .run_grant(0, 109 * TICK_FS, super::UNBOUNDED_TURNS)
+        .unwrap();
+    assert!(session.facts().deadline_blocked);
+    assert_eq!(session.facts().candidate_bound_fs, 110 * TICK_FS);
+    assert_eq!(session.facts().turns, 0);
+
+    // Run to exit with generous horizon: 4 setup + 3 vector slices + 3 exit = 10 turns!
+    session
+        .run_grant(0, u64::MAX / 2, super::UNBOUNDED_TURNS)
+        .unwrap();
+    assert_eq!(session.state(), super::host::RunState::Exited);
+    assert_eq!(session.exit_code(), 0);
+    assert_eq!(session.facts().turns, 10);
+
+    // 2. Zero-delay TLM target (`bound.ticks() == 0`): horizon check still reserves +1 iss_tick per turn
+    //    (2 * (0 + 1) = 2 ticks), blocking a 1-tick slack grant.
+    let mut cfg_zero = super::host::native_config();
+    cfg_zero.isa = IsaProfile::Rv64imafdc;
+    cfg_zero.transport = Transport::Tlm(Arc::new(ZeroDelayRam::new()));
+    cfg_zero.extensions = vec![ext];
+    let mut session_zero = super::host::Session::new(cfg_zero, image).unwrap();
+    session_zero
+        .run_grant(0, TICK_FS, super::UNBOUNDED_TURNS)
+        .unwrap();
+    assert!(session_zero.facts().deadline_blocked);
+    assert_eq!(session_zero.facts().candidate_bound_fs, 2 * TICK_FS);
+}

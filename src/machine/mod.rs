@@ -308,6 +308,20 @@ impl MachineConfig {
             allow_unbounded_native_extensions: false,
         }
     }
+
+    /// Enables the ratified RISC-V Vector 1.0 (`V`) extension with the given
+    /// `vlen` in bits (power of two in `128..=65536`).
+    pub fn with_rvv(mut self, vlen: u32) -> Result<Self, crate::ext::ExtensionConfigError> {
+        self.extensions.push(crate::ext::rvv_extension(vlen)?);
+        Ok(self)
+    }
+
+    /// Enables the ratified RISC-V Vector 1.0 (`V`) extension with the default
+    /// `VLEN = 128`.
+    pub fn with_rvv_128(mut self) -> Self {
+        self.extensions.push(crate::ext::rvv_extension_128());
+        self
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -644,7 +658,24 @@ struct Installed {
 }
 impl Installed {
     fn build(config: &MachineConfig, image: Arc<LoadImage>) -> Result<Self, MachineError> {
-        let platform = Platform::build(config, &image)?;
+        let route = if config.allow_unbounded_native_extensions
+            && matches!(config.transport, Transport::Native)
+        {
+            crate::ext::CompositionRoute::UnboundedNative
+        } else {
+            crate::ext::CompositionRoute::Bounded
+        };
+        let registry = if config.extensions.is_empty() && config.isa.builtin_extensions().is_empty()
+        {
+            None
+        } else {
+            Some(Arc::new(crate::ext::ExtensionRegistry::build(
+                config.isa,
+                route,
+                config.extensions.clone(),
+            )?))
+        };
+        let platform = Platform::build_with_extensions(config, &image, registry.as_deref())?;
         let mut core = RiscvCore::new_with_physical_access(
             platform.typed.clone(),
             platform.typed.clone(),
@@ -653,15 +684,13 @@ impl Installed {
         );
         // The Machine owns the ISA profile + extension recipe and composes them
         // transactionally at Hart construction (ADR-0003, ADR-0005 §2.1.2).
-        let route = if config.allow_unbounded_native_extensions
-            && matches!(config.transport, Transport::Native)
-        {
-            crate::ext::CompositionRoute::UnboundedNative
-        } else {
-            crate::ext::CompositionRoute::Bounded
-        };
-        core.compose_isa(config.isa, config.extensions.clone(), route)?;
+        core.install_composed_registry(config.isa, registry);
         core.set_ram_window(image.base_addr(), platform.ram_size());
+        core.set_ram_tohost_window(
+            platform
+                .ram_tohost_offset
+                .map(|off| image.base_addr() + off),
+        );
         if config.platform == PlatformKind::Native {
             core.set_physical_storage_alignment(image.base_addr(), platform.ram_size());
         }
@@ -1195,6 +1224,7 @@ impl Installed {
             StepOutcome::SimulatorFailure(failure) => Some(failure.clone()),
             StepOutcome::DebugHalted { .. }
             | StepOutcome::InstructionRetired(_)
+            | StepOutcome::InstructionInProgress(_)
             | StepOutcome::TrapEntered(_)
             | StepOutcome::Waiting => None,
         };

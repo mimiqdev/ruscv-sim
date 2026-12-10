@@ -1,7 +1,9 @@
 //! Optional Hart-owned facts. No sink is stored in or called by the Hart.
 //! Records own their data and are delivered by shared borrow after a transition.
 
-use super::{CoreState, InstructionRetired, PrivilegeMode, StepOutcome, TrapEntered};
+use super::{
+    CoreState, InstructionInProgress, InstructionRetired, PrivilegeMode, StepOutcome, TrapEntered,
+};
 use crate::csr::{machine, CsrAccess};
 use crate::physical::{AtomicAccessKind, AtomicOrdering, ConditionalStatus, PhysicalWidth};
 use std::cell::RefCell;
@@ -12,6 +14,14 @@ pub struct RegisterWrite {
     pub index: u8,
     pub before: u64,
     pub after: u64,
+}
+
+/// One architectural vector register write (`v0..v31`), emitted when bytes changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VectorRegisterWrite {
+    pub index: u8,
+    pub before: Vec<u8>,
+    pub after: Vec<u8>,
 }
 
 /// A completed memory operation, captured from the response accepted by Hart.
@@ -68,6 +78,7 @@ pub struct ReservationChange {
 pub struct ArchitecturalEffects {
     pub gpr: Vec<RegisterWrite>,
     pub fpr: Vec<RegisterWrite>,
+    pub vrf: Vec<VectorRegisterWrite>,
     /// Explicit and implicit accepted CSR writes in execution order. MINSTRET
     /// is included here rather than invented by outer budget accounting.
     pub csr: Vec<CsrAccess>,
@@ -126,10 +137,21 @@ pub struct TrapRecord {
     pub effects: ArchitecturalEffects,
 }
 
+/// One non-terminal slice of a bounded resumable vector instruction, carrying
+/// only the disjoint architectural effects committed during that slice (ADR-0001).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressRecord {
+    pub hart_id: u64,
+    pub progress: InstructionInProgress,
+    pub instruction_length: u8,
+    pub effects: ArchitecturalEffects,
+}
+
 /// Materialized only on demand at an accepted completed boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Observation {
     Commit(CommitRecord),
+    Progress(ProgressRecord),
     Trap(TrapRecord),
 }
 
@@ -193,10 +215,47 @@ pub(crate) fn build(
             after: after.fpr.read(index).bits(),
         })
         .collect();
+    let mut csr = after.csr.take_observed_writes();
+    let before_mstatus = before.csr.mstatus();
+    let after_mstatus = after.csr.mstatus();
+    if let Some(first_idx) = csr.iter().position(|c| c.addr == machine::MSTATUS) {
+        if let Some(first_old) = csr[first_idx].old_value {
+            if first_old != before_mstatus {
+                csr.insert(
+                    first_idx,
+                    CsrAccess {
+                        addr: machine::MSTATUS,
+                        old_value: Some(before_mstatus),
+                        new_value: first_old,
+                        wrote: true,
+                    },
+                );
+            }
+        }
+    } else if before_mstatus != after_mstatus {
+        csr.push(CsrAccess {
+            addr: machine::MSTATUS,
+            old_value: Some(before_mstatus),
+            new_value: after_mstatus,
+            wrote: true,
+        });
+    }
+    let mut vrf = Vec::new();
+    if before.csr.ext_states().len() == after.csr.ext_states().len() {
+        for (before_ext, after_ext) in before
+            .csr
+            .ext_states()
+            .iter()
+            .zip(after.csr.ext_states().iter())
+        {
+            after_ext.observe_delta(before_ext.as_ref(), &mut csr, &mut vrf);
+        }
+    }
     let effects = ArchitecturalEffects {
         gpr,
         fpr,
-        csr: after.csr.take_observed_writes(),
+        vrf,
+        csr,
         fcsr: (before.fcsr.read() != after.fcsr.read())
             .then(|| (before.fcsr.read(), after.fcsr.read())),
         fp_csr_writes: after.csr.take_observed_fp_csr_writes(),
@@ -214,6 +273,14 @@ pub(crate) fn build(
             instruction_length: retired.instruction_length,
             effects,
         })),
+        StepOutcome::InstructionInProgress(progress) => {
+            Some(Observation::Progress(ProgressRecord {
+                hart_id,
+                progress: *progress,
+                instruction_length: progress.instruction_length,
+                effects,
+            }))
+        }
         StepOutcome::TrapEntered(trap) => Some(Observation::Trap(TrapRecord {
             hart_id,
             trap: *trap,

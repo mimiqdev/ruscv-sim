@@ -7,6 +7,7 @@ use super::{
 };
 use crate::blocking::{
     MAX_GUEST_TRANSACTIONS_PER_TURN, RVA23_SCALAR_MAX_GUEST_TRANSACTIONS_PER_TURN,
+    RVV_BOUNDED_MAX_GUEST_TRANSACTIONS_PER_TURN,
 };
 use crate::machine::IsaProfile;
 use std::collections::{HashMap, HashSet};
@@ -29,7 +30,25 @@ pub fn worst_case_fetch_transactions(isa: IsaProfile) -> u64 {
 
 /// Bounded per-turn guest physical-transaction limit for `isa` (ADR-0004 / ADR-0005 §2.1.6).
 pub fn bounded_turn_transaction_limit(isa: IsaProfile) -> u64 {
-    if isa.has_rva23_scalar() {
+    bounded_turn_transaction_limit_with_resumable(isa, false)
+}
+
+/// Bounded per-turn guest physical-transaction limit for a composed `(isa, extensions)` pair
+/// (ADR-0004 2026-12-10 amendment).
+pub fn bounded_turn_transaction_limit_for_composition(
+    isa: IsaProfile,
+    extensions: Option<&super::ExtensionRegistry>,
+) -> u64 {
+    let has_resumable = extensions.is_some_and(super::ExtensionRegistry::has_resumable_claims);
+    bounded_turn_transaction_limit_with_resumable(isa, has_resumable)
+}
+
+/// Bounded per-turn guest physical-transaction limit given `isa` and whether an
+/// `ElementResumable`/`FaultOnlyFirst` claim is active.
+pub fn bounded_turn_transaction_limit_with_resumable(isa: IsaProfile, has_resumable: bool) -> u64 {
+    if has_resumable {
+        RVV_BOUNDED_MAX_GUEST_TRANSACTIONS_PER_TURN
+    } else if isa.has_rva23_scalar() {
         RVA23_SCALAR_MAX_GUEST_TRANSACTIONS_PER_TURN
     } else {
         MAX_GUEST_TRANSACTIONS_PER_TURN
@@ -322,7 +341,6 @@ pub(crate) fn validate_extensions(
     let mut all_claims: Vec<(String, usize, EncodingClaim)> = Vec::new();
 
     let fetch_tx = worst_case_fetch_transactions(isa);
-    let turn_limit = bounded_turn_transaction_limit(isa);
 
     for ext in extensions {
         let desc = ext.descriptor();
@@ -408,14 +426,16 @@ pub(crate) fn validate_extensions(
             }
         }
 
-        // 1. Validate individual encoding claims: atomicity, mask/match, length prefix, space, base oracle.
+        // 1. Validate individual encoding claims: mask/match, length prefix, space, base oracle.
+        // `ElementResumable` and `FaultOnlyFirst` are admitted on both `UnboundedNative` and
+        // `Bounded` (subject to the 54-transaction per-element bound checked below).
+        let mut ext_has_resumable = false;
         for (claim_idx, &claim) in desc.encodings.iter().enumerate() {
-            if claim.atomicity != ExecutionAtomicity::AtomicInstruction {
-                return Err(ExtensionConfigError::UnsupportedExecutionAtomicity {
-                    ext: ext_label,
-                    claim_index: claim_idx,
-                    atomicity: claim.atomicity,
-                });
+            if matches!(
+                claim.atomicity,
+                ExecutionAtomicity::ElementResumable | ExecutionAtomicity::FaultOnlyFirst
+            ) {
+                ext_has_resumable = true;
             }
             if (claim.match_bits & !claim.mask) != 0 {
                 return Err(ExtensionConfigError::InvalidMaskMatch {
@@ -595,7 +615,9 @@ pub(crate) fn validate_extensions(
             }
         }
 
-        // 3. Validate per-turn physical transaction budget (ADR-0005 §2.1.6).
+        // 3. Validate per-turn (or per-element for resumable vector ops) physical transaction
+        // budget (ADR-0004 2026-12-10 amendment, ADR-0005 §2.1.5).
+        let turn_limit = bounded_turn_transaction_limit_with_resumable(isa, ext_has_resumable);
         let total = desc
             .budget
             .data_side_transactions()

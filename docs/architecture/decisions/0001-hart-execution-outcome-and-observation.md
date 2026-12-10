@@ -15,6 +15,8 @@
 
 **2026-11-03 amendment:** The approved compressed-instruction profile gives retired and trapping instructions a length of 2 or 4, as specified [below](#2026-11-03-amendment-compressed-instruction-length). It activates with the [successor contract](../../dev-plan.md); it is not an implementation claim.
 
+**2026-12-10 amendment:** The owner-approved RVV 1.0 milestone adds `InstructionInProgress` and disjoint boundary-delta `ProgressRecord` observations for bounded resumable vector turns, as specified [below](#2026-12-10-amendment-resumable-vector-instruction-progress-and-disjoint-boundary-deltas). It activates with the [current milestone contract](../../dev-plan.md); it is not an implementation claim.
+
 ## Context
 
 The target architecture requires one RISC-V Hart implementation to serve both the standalone ISS and the future Virtual Platform. The Hart owns architectural state, instruction semantics, privilege, traps, address translation, and retirement; the Runner and Platform drive it and observe its facts. This boundary is described in the target architecture and architecture principles, while the current implementation inventory records that the boundary is not yet implemented.
@@ -288,6 +290,18 @@ The physical-fault classification of [ADR-0002](0002-physical-access-transaction
 The Selectable Zca Compressed-Instruction Profile contract's D1–D10 scope was approved on 2026-11-03 under the owner's delegation of planning authority. Under its `rv64imac` profile, an instruction is 2 or 4 bytes. The `CommitRecord` instruction identity carries the bits the Hart fetched (a 16-bit parcel for a compressed instruction, never its 32-bit expansion) and its length. `after_pc` fall-through is `before_pc` plus that length.
 
 A compressed instruction retires or traps exactly once like any other instruction; length does not change retirement, trap-entry, counter or turn accounting. A fault in either parcel of a straddling 32-bit instruction is one `TrapEntered` for that instruction with no partial effect, and its trap observation identifies the faulting parcel's address as the selected contract specifies. Observers still must not re-fetch instruction bits. Under the default `rv64ima` profile every outcome remains as before. This amendment selects no Rust API.
+
+## 2026-12-10 amendment: resumable vector instruction progress and disjoint boundary deltas
+
+Under the 2026-12-10 [ADR-0004](0004-interrupt-time-scheduling-and-stop-boundaries.md#2026-12-10-amendment-bounded-resumable-vector-turns) bounded resumable vector amendment, the conceptual Hart outcome set adds **`InstructionInProgress`** for an `ElementResumable` or `FaultOnlyFirst` instruction that commits a non-empty prefix of active elements `[vstart .. k)` (`k < evl`) and yields at `vstart = k` with `PC` unchanged and zero retirements:
+
+- **Control facts:** `instruction_attempted = true`, `retired = false`, `trap_entered = false`, `before_pc == after_pc == PC`, and `minstret_after == minstret_before`.
+- **Disjoint, ordered boundary-delta observations (`Observation::Progress` / `ProgressRecord`):**
+  - Each `InstructionInProgress` turn emits neither `CommitRecord` nor `TrapRecord`; when observation is enabled, it emits one **`ProgressRecord`** carrying Hart identity, instruction identity (bytes + length), privilege, `ControlFacts`, and **only the surviving effects committed during that turn's slice**: completed explicit element **reads** and **writes** (guest address, issued address, width, and accepted bytes), implicit Sv39 PTE A/D writes, reservation changes, and CSR/VRF updates (including `vstart` and `mstatus.VS`).
+  - The terminal `CommitRecord` or `TrapRecord` carries **only the effects of the terminal turn** (including completed explicit reads/writes and surviving implicit Sv39 PTE A/D writes from that turn), **never duplicating** effects already published in earlier `ProgressRecord`s.
+  - Internal snapshot reads and rollback writes for a faulting element are recovery traffic and are **excluded** from architectural memory effects.
+  - Prior `ProgressRecord`s remain valid and observable even if an intervening interrupt prevents the instruction from ever resuming.
+  - Commit-only consumers that ignore `Observation::Progress` observe only terminal retirements/traps; full-trace and RVVI consumers process `Progress`, `Commit`, and `Trap` records in order to reconstruct the complete multi-turn effect stream without a second snapshot.
 
 ## Source and test map
 

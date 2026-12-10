@@ -276,6 +276,7 @@ impl RiscVSimulator {
             )),
             StepOutcome::DebugHalted { .. }
             | StepOutcome::InstructionRetired(_)
+            | StepOutcome::InstructionInProgress(_)
             | StepOutcome::TrapEntered(_)
             | StepOutcome::Waiting => Ok(()),
         }
@@ -460,7 +461,9 @@ impl RiscVSimulator {
                 ));
             }
             let step = match &turn.hart().outcome {
-                StepOutcome::InstructionRetired(_) => Ok(()),
+                StepOutcome::InstructionRetired(_) | StepOutcome::InstructionInProgress(_) => {
+                    Ok(())
+                }
                 StepOutcome::TrapEntered(trap) => match trap.continuation {
                     TrapContinuationPolicy::ContinueToGuestHandler => Ok(()),
                 },

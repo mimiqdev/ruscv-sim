@@ -236,7 +236,8 @@ impl super::observation::ObservationSink for CommitLogger {
     fn observe(&mut self, observation: &super::observation::Observation) -> io::Result<()> {
         match observation {
             super::observation::Observation::Commit(record) => self.log_record(record),
-            super::observation::Observation::Trap(_) => Ok(()),
+            super::observation::Observation::Progress(_)
+            | super::observation::Observation::Trap(_) => Ok(()),
         }
     }
 }

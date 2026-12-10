@@ -137,6 +137,9 @@ fn set_mtvec(core: &mut RiscvCore, address: u64) {
 fn retired(core: &mut RiscvCore) -> InstructionRetired {
     match core.step_outcome() {
         StepOutcome::InstructionRetired(fact) => fact,
+        StepOutcome::InstructionInProgress(_) => {
+            panic!("expected a retired instruction, got InstructionInProgress")
+        }
         StepOutcome::TrapEntered(trap) => {
             panic!("expected a retired instruction, got trap {:?}", trap.cause)
         }
@@ -153,6 +156,9 @@ fn retired(core: &mut RiscvCore) -> InstructionRetired {
 fn trapped(core: &mut RiscvCore) -> TrapEntered {
     match core.step_outcome() {
         StepOutcome::TrapEntered(trap) => trap,
+        StepOutcome::InstructionInProgress(_) => {
+            panic!("expected a trap, got InstructionInProgress")
+        }
         StepOutcome::InstructionRetired(fact) => {
             panic!("expected a trap, got retired {:?}", fact.instruction)
         }

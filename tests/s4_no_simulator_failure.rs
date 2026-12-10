@@ -81,6 +81,9 @@ impl Sweep {
                 StepOutcome::DebugHalted { .. } => {
                     panic!("encoding {raw:#010x} in {mode:?} entered Debug Mode")
                 }
+                StepOutcome::InstructionInProgress(_) => {
+                    panic!("encoding {raw:#010x} in {mode:?} yielded in progress")
+                }
                 StepOutcome::SimulatorFailure(failure) => {
                     panic!("encoding {raw:#010x} in {mode:?} is a simulator failure: {failure:?}")
                 }
