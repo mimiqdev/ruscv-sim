@@ -5180,3 +5180,107 @@ fn e1_oracle_agrees_with_primary_decoder_across_all_profiles() {
         }
     }
 }
+
+#[test]
+fn extension_parity_helper_works_from_integration_tests() {
+    use ruscv_sim::ext::testing::{
+        assert_extension_fast_vs_single_step_parity, ExtensionParityCase, DEFAULT_PARITY_RAM_BASE,
+    };
+
+    #[derive(Debug, Clone, Default)]
+    struct CounterState {
+        acc: u64,
+    }
+
+    impl ExtensionState for CounterState {
+        fn clone_box(&self) -> Box<dyn ExtensionState> {
+            Box::new(self.clone())
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    #[derive(Debug)]
+    struct RatifiedAccExt(ExtensionDescriptor);
+
+    impl IsaExtension for RatifiedAccExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.0
+        }
+        fn init_state(&self) -> Box<dyn ExtensionState> {
+            Box::new(CounterState::default())
+        }
+        fn execute(
+            &self,
+            instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            let rd = ((instr.raw >> 7) & 0x1F) as u8;
+            let rs1 = ((instr.raw >> 15) & 0x1F) as u8;
+            let val = host.read_gpr(rs1);
+            let st = host
+                .state_mut()
+                .as_any_mut()
+                .downcast_mut::<CounterState>()
+                .unwrap();
+            st.acc = st.acc.wrapping_add(val);
+            let out = st.acc;
+            host.write_gpr(rd, out);
+            Ok(ExtensionExecOutcome::default())
+        }
+    }
+
+    // Use an unclaimed OP-V encoding on Rv64imafdc as a ratified non-memory register op
+    // (automatically admitted via FastOpKind::ExtCall without touching fast.rs).
+    let ext = Arc::new(RatifiedAccExt(ExtensionDescriptor {
+        id: ExtensionId::new("test_ratified_acc", "1.0"),
+        class: ExtensionClass::StandardOrDraft {
+            spec_name: "TestRatifiedAcc".into(),
+            spec_version: "1.0".into(),
+            ratified: true,
+            misa_bit: None,
+        },
+        encodings: vec![EncodingClaim::new_32(0xFE00_707F, 0x0000_0057)],
+        csrs: vec![],
+        has_state: true,
+        context_status: ContextStatusClass::None,
+        program_buffer_eligible: true,
+        budget: TransactionBudget::ZERO,
+    }));
+
+    let mut initial_regs = [0u64; 32];
+    initial_regs[1] = 17;
+    initial_regs[2] = 25;
+    let nop = 0x0000_0013u32;
+    let acc_x1 = (1u32 << 15) | (3 << 7) | 0x57; // rd=x3, rs1=x1
+    let acc_x2 = (2u32 << 15) | (4 << 7) | 0x57; // rd=x4, rs1=x2
+
+    assert_extension_fast_vs_single_step_parity(&ExtensionParityCase {
+        isa: IsaProfile::Rv64imafdc,
+        extensions: vec![ext],
+        ram_base: DEFAULT_PARITY_RAM_BASE,
+        initial_regs,
+        program_bytes: ExtensionParityCase::encode_words(&[nop, acc_x1, acc_x2]),
+        expect_fast_batch_exec: true,
+        test_sv39: true,
+        custom_state_check: Some(Box::new(|fast_exts, step_exts| {
+            let fast_acc = fast_exts
+                .iter()
+                .find_map(|s| s.as_any().downcast_ref::<CounterState>())
+                .expect("fast CounterState")
+                .acc;
+            let step_acc = step_exts
+                .iter()
+                .find_map(|s| s.as_any().downcast_ref::<CounterState>())
+                .expect("step CounterState")
+                .acc;
+            assert_eq!(fast_acc, 42);
+            assert_eq!(fast_acc, step_acc);
+        })),
+        ..Default::default()
+    });
+}
