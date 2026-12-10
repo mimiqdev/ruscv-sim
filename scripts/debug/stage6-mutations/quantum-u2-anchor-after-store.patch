@@ -1,10 +1,10 @@
-diff --git a/src/executor/bus.rs b/src/executor/bus.rs
---- a/src/executor/bus.rs
-+++ b/src/executor/bus.rs
-@@ -318,7 +318,6 @@
+diff --git a/src/platform/ledger.rs b/src/platform/ledger.rs
+--- a/src/platform/ledger.rs
++++ b/src/platform/ledger.rs
+@@ -120,7 +120,6 @@
+     /// quantum D3/D9: one guest or debug store to `mtime` re-anchors `E` and
      /// records the rebase the contract's ledger checks.
-     fn store_anchors_mtime(&mut self) {
-         let committed = self.clint.read_mtime();
+     pub(crate) fn store_anchors_mtime(&mut self, committed: u64) {
 -        self.anchor = committed;
          #[cfg(test)]
          {

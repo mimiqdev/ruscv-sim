@@ -5,6 +5,7 @@ use crate::elf::{ElfError, LoadImage};
 use crate::image::AddressForm;
 use crate::jtag::RemoteBitbangConfig;
 use crate::machine::{IsaProfile, MachineConfig, OwnedMachine, PlatformEvent, PlatformKind};
+use crate::platform::try_extract_exit_code;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;

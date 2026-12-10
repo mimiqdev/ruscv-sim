@@ -358,9 +358,9 @@ mod tests {
 
     #[test]
     fn native_exit_store_fact_is_built_after_callback_and_delivered_after_retirement() {
-        use crate::executor::SystemBus;
         use crate::peripherals::Uart16550;
         use crate::physical::ValidatedPhysicalAccess;
+        use crate::platform::SystemBus;
         use std::sync::atomic::{AtomicUsize, Ordering};
         let ram = Arc::new(Mutex::new(SimpleMemory::new(0x40)));
         ram.lock().unwrap().write_word(0, 0x0020_b023).unwrap();

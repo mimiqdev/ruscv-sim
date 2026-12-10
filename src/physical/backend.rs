@@ -98,11 +98,11 @@ impl<T: NativeAtomicTarget> AtomicBackend for SharedNativeBackend<T> {
     }
 }
 
-/// Shared-lock raw backend for the native [`crate::executor::SystemBus`].
+/// Shared-lock raw backend for the native [`crate::platform::SystemBus`].
 ///
 /// The alias is intentionally a view over the caller-supplied bus.  It does
 /// not copy RAM, UART state, or the HTIF callback.
-pub type NativeSystemBusBackend = SharedNativeBackend<crate::executor::SystemBus>;
+pub type NativeSystemBusBackend = SharedNativeBackend<crate::platform::SystemBus>;
 
 /// Descriptive compatibility alias for [`NativeSystemBusBackend`].
 pub type SystemBusPhysicalBackend = NativeSystemBusBackend;
@@ -252,7 +252,7 @@ impl PhysicalBackend for NativeRamBackend {
 ///
 /// `memory` is the shared RAM handle both the flat and bus configurations
 /// wrap; `ram_base`/`ram_size` are the physical window this target claims.
-/// Called by [`NativeRamBackend`] and by the [`crate::executor::SystemBus`]
+/// Called by [`NativeRamBackend`] and by the [`crate::platform::SystemBus`]
 /// native atomic path so both facades execute the identical section.
 pub(crate) fn native_ram_atomic_transact(
     memory: &Arc<Mutex<SimpleMemory>>,

@@ -854,7 +854,7 @@ impl Installed {
                 if let Some(off) = ram_tohost_offset {
                     let o = off as usize;
                     let existing = u64::from_le_bytes(slice[o..o + 8].try_into().unwrap());
-                    if crate::executor::try_extract_exit_code(existing).is_some() {
+                    if crate::platform::try_extract_exit_code(existing).is_some() {
                         return ((FastBatchOutcome::ZERO, write_gen), false);
                     }
                 }
@@ -930,7 +930,7 @@ impl Installed {
                 if let Some(off) = ram_tohost_offset {
                     let o = off as usize;
                     let existing = u64::from_le_bytes(slice[o..o + 8].try_into().unwrap());
-                    if crate::executor::try_extract_exit_code(existing).is_some() {
+                    if crate::platform::try_extract_exit_code(existing).is_some() {
                         return (
                             (crate::core::fast::FastBatchOutcome::ZERO, write_gen),
                             false,

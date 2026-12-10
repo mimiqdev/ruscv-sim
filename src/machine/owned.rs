@@ -245,7 +245,7 @@ impl OwnedMachine {
             Ok(v) => v,
             Err(err) => return (None, Some(err)),
         };
-        crate::executor::RunControl::take_ram_exit(value, || {
+        crate::platform::take_ram_exit(value, || {
             let mut memory = self
                 .domain()
                 .platform
@@ -1255,7 +1255,7 @@ impl OwnedMachine {
     #[cfg(test)]
     pub(crate) fn test_take_device_times(
         &self,
-    ) -> Result<Vec<crate::executor::DeviceTimes>, MachineError> {
+    ) -> Result<Vec<crate::platform::DeviceTimes>, MachineError> {
         self.domain().platform.take_device_times()
     }
 
@@ -1638,7 +1638,7 @@ mod fast_batch_receipt_tests {
                 .unwrap();
             let bytes = 5u64.to_le_bytes();
             let req = crate::physical::PhysicalRequest::write(
-                crate::executor::SYSTEM_BUS_CLINT_BASE + 0x4000,
+                crate::platform::SYSTEM_BUS_CLINT_BASE + 0x4000,
                 crate::physical::PhysicalWidth::Doubleword,
                 &bytes,
             )

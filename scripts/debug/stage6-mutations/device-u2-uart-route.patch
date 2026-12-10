@@ -1,19 +1,20 @@
---- a/src/executor/bus.rs
-+++ b/src/executor/bus.rs
-@@ -918,16 +918,6 @@
-                 ));
-             }
+diff --git a/src/platform/bus.rs b/src/platform/bus.rs
+--- a/src/platform/bus.rs
++++ b/src/platform/bus.rs
+@@ -1199,16 +1199,6 @@
+             ));
+         }
  
--            if self.devices.is_some() {
--                let outcome = self
--                    .devices
--                    .as_ref()
--                    .expect("checked above")
--                    .uart()
--                    .transact(request, initiator);
--                return self.finish_device(outcome, initiator, descriptor.paddr);
--            }
+-        if self.devices.is_some() {
+-            let outcome = self
+-                .devices
+-                .as_ref()
+-                .expect("checked above")
+-                .uart()
+-                .transact(request, initiator);
+-            return self.finish_device(outcome, initiator, descriptor.paddr);
+-        }
 -
-             let offset = descriptor.paddr - self.uart_base;
-             let mut uart = self
-                 .uart
+         let offset = descriptor.paddr - self.uart_base;
+         let mut uart = self
+             .uart

@@ -1,9 +1,9 @@
-diff --git a/src/executor/bus.rs b/src/executor/bus.rs
---- a/src/executor/bus.rs
-+++ b/src/executor/bus.rs
-@@ -411,7 +411,7 @@
+diff --git a/src/platform/ledger.rs b/src/platform/ledger.rs
+--- a/src/platform/ledger.rs
++++ b/src/platform/ledger.rs
+@@ -210,7 +210,7 @@
          }
-         self.anchor = self.clint.read_mtime();
+         self.anchor = clint.read_mtime();
          let flushed = self.flush_moved;
 -        if count && (moved || flushed) {
 +        if moved || flushed {

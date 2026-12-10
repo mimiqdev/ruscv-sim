@@ -3,8 +3,6 @@
 use crate::core::SimulatorFailure;
 use crate::memory::MemoryError;
 
-use super::*;
-
 /// The run-control decision both entry points share.
 ///
 /// It owns the started-slot budget, counts completed Hart turns, names the
@@ -168,9 +166,6 @@ impl RunControl {
         observed: u64,
         clear: impl FnOnce() -> Result<(), MemoryError>,
     ) -> (Option<u32>, Option<MemoryError>) {
-        match try_extract_exit_code(observed) {
-            Some(code) => (Some(code), clear().err()),
-            None => (None, None),
-        }
+        crate::platform::take_ram_exit(observed, clear)
     }
 }

@@ -1,6 +1,10 @@
 //! Run defaults, HTIF/tohost exit decoding and signature dump.
 
 use crate::memory::{MemoryError, MemoryInterface};
+#[cfg(test)]
+pub(crate) use crate::platform::{
+    try_extract_exit_code, HTIF_CMD_SHIFT, HTIF_CMD_SYSCALL, HTIF_DEVICE_SHIFT, HTIF_DEVICE_SYSCALL,
+};
 use std::sync::{Arc, Mutex};
 
 use super::*;
@@ -10,27 +14,6 @@ pub(super) const DEFAULT_MAX_CYCLES: u64 = 10_000_000;
 
 /// Default tohost address (matches Spike's HTIF at 0x40008000)
 pub(super) const DEFAULT_TOHOST: u64 = 0x4000_8000;
-
-/// HTIF MMIO base address (matches Spike's HTIF device).
-pub(super) const HTIF_BASE: u64 = SYSTEM_BUS_HTIF_BASE;
-/// HTIF MMIO size (single 8-byte register for tohost).
-pub(super) const HTIF_SIZE: usize = SYSTEM_BUS_HTIF_SIZE;
-
-// HTIF (Host-Target Interface) constants
-/// HTIF Device ID for syscall
-pub(crate) const HTIF_DEVICE_SYSCALL: u64 = 0;
-/// HTIF Command ID for syscall
-pub(crate) const HTIF_CMD_SYSCALL: u64 = 0;
-/// HTIF device shift
-pub(crate) const HTIF_DEVICE_SHIFT: u64 = 56;
-/// HTIF command shift
-pub(crate) const HTIF_CMD_SHIFT: u64 = 48;
-/// HTIF device mask
-pub(crate) const HTIF_DEVICE_MASK: u64 = 0xFF << HTIF_DEVICE_SHIFT;
-/// HTIF command mask
-pub(crate) const HTIF_CMD_MASK: u64 = 0xFF << HTIF_CMD_SHIFT;
-/// HTIF payload mask (lower 48 bits)
-pub(crate) const HTIF_PAYLOAD_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
 /// Dump signature data from memory
 ///
@@ -136,37 +119,6 @@ pub(crate) fn is_host_view_failure(error: &MemoryError) -> bool {
         error,
         MemoryError::Backend(_) | MemoryError::Protocol(_) | MemoryError::Unknown(_)
     )
-}
-
-pub(crate) fn try_extract_exit_code(tohost_value: u64) -> Option<u32> {
-    // Skip zero value (no signal)
-    if tohost_value == 0 {
-        return None;
-    }
-
-    // Try standard HTIF format first
-    // Extract device (bits 56-63)
-    let device = (tohost_value & HTIF_DEVICE_MASK) >> HTIF_DEVICE_SHIFT;
-    // Extract command (bits 48-55)
-    let cmd = (tohost_value & HTIF_CMD_MASK) >> HTIF_CMD_SHIFT;
-    // Extract payload (bits 0-47)
-    let payload = tohost_value & HTIF_PAYLOAD_MASK;
-
-    // Standard HTIF: device=0, cmd=0, payload lowest bit = 1
-    if device == HTIF_DEVICE_SYSCALL && cmd == HTIF_CMD_SYSCALL && payload & 1 != 0 {
-        return Some((payload >> 1) as u32);
-    }
-
-    // Try alternative format: (1 << 63) | exit_code
-    // This is used by some RISC-V test programs that set bit 63 as a write marker
-    if tohost_value & (1u64 << 63) != 0 {
-        // Extract exit code from lower 32 bits (or 16 bits for small values)
-        let exit_code = (tohost_value & 0xFFFFFFFF) as u32;
-        return Some(exit_code);
-    }
-
-    // No recognized exit signal format
-    None
 }
 
 /// Clear tohost value in memory (Spike-compatible behavior)

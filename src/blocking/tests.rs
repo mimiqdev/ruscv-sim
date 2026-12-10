@@ -1051,7 +1051,6 @@ fn guest_turn_window_audit() -> Vec<(&'static str, &'static str, usize)> {
             0,
         ),
         ("executor.rs", include_str!("../executor.rs"), 0),
-        ("executor/bus.rs", include_str!("../executor/bus.rs"), 0),
         ("executor/debug.rs", include_str!("../executor/debug.rs"), 0),
         ("executor/flat.rs", include_str!("../executor/flat.rs"), 0),
         ("executor/htif.rs", include_str!("../executor/htif.rs"), 0),
@@ -1075,34 +1074,58 @@ fn guest_turn_window_audit() -> Vec<(&'static str, &'static str, usize)> {
             include_str!("../executor/run_control.rs"),
             0,
         ),
+        ("platform/mod.rs", include_str!("../platform/mod.rs"), 0),
+        ("platform/bus.rs", include_str!("../platform/bus.rs"), 1),
+        ("platform/htif.rs", include_str!("../platform/htif.rs"), 0),
+        (
+            "platform/ledger.rs",
+            include_str!("../platform/ledger.rs"),
+            0,
+        ),
+        (
+            "platform/region.rs",
+            include_str!("../platform/region.rs"),
+            0,
+        ),
     ]
 }
 
 #[test]
 fn begin_transport_turn_audit_lists_every_executor_product_file() {
-    // The audit table names each executor file because `include_str!` cannot
-    // read a directory; this keeps the table complete when a file is added.
+    // The audit table names each executor and platform file because
+    // `include_str!` cannot read a directory; this keeps the table complete
+    // when a file is added.
     let audited: Vec<&str> = guest_turn_window_audit()
         .into_iter()
         .map(|(file, _, _)| file)
         .collect();
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/executor");
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let entry = entry.unwrap();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        // A subdirectory would hide its files from the flat table below.
-        // `fs::metadata` follows symlinks, so a symlinked directory counts too.
-        assert!(
-            !std::fs::metadata(entry.path()).unwrap().is_dir(),
-            "src/executor/{name}/ is a directory; extend guest_turn_window_audit and this guard"
-        );
-        if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") {
-            continue;
+    for (subdir, dir) in [
+        (
+            "executor",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/src/executor"),
+        ),
+        (
+            "platform",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/src/platform"),
+        ),
+    ] {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // A subdirectory would hide its files from the flat table below.
+            // `fs::metadata` follows symlinks, so a symlinked directory counts too.
+            assert!(
+                !std::fs::metadata(entry.path()).unwrap().is_dir(),
+                "src/{subdir}/{name}/ is a directory; extend guest_turn_window_audit and this guard"
+            );
+            if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") {
+                continue;
+            }
+            let file = format!("{subdir}/{name}");
+            assert!(
+                audited.contains(&file.as_str()),
+                "add {file} to guest_turn_window_audit"
+            );
         }
-        let file = format!("executor/{name}");
-        assert!(
-            audited.contains(&file.as_str()),
-            "add {file} to guest_turn_window_audit"
-        );
     }
 }

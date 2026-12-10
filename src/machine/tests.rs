@@ -1053,7 +1053,7 @@ fn program_buffer_platform_effect_is_returned_at_its_grant_boundary() {
     config.uart_output = Some(Arc::new(move |byte| sink.lock().unwrap().push(byte)));
     let mut owned = OwnedMachine::new(config, image(elf::nop())).unwrap();
     halted_by_dmi(&mut owned);
-    write_gpr(&mut owned, 5, crate::executor::SYSTEM_BUS_UART_BASE);
+    write_gpr(&mut owned, 5, crate::platform::SYSTEM_BUS_UART_BASE);
     write_gpr(&mut owned, 6, u64::from(b'A'));
     postexec_buffer(&mut owned, [elf::sb(6, 5, 0), elf::nop()]);
 
@@ -1092,11 +1092,11 @@ fn program_buffer_native_plic_claim_uses_the_hart_data_path() {
     let mut owned =
         OwnedMachine::new(MachineConfig::new(PlatformKind::Native), image(elf::nop())).unwrap();
     halted_by_dmi(&mut owned);
-    let plic = crate::executor::SYSTEM_BUS_PLIC_BASE;
+    let plic = crate::platform::SYSTEM_BUS_PLIC_BASE;
     let claim = plic + 0x20_0004;
     abstract_write(&mut owned, plic + 4, 1);
     abstract_write(&mut owned, plic + 0x2000, 1 << 1);
-    write_gpr(&mut owned, 5, crate::executor::SYSTEM_BUS_PLIC_GATEWAY);
+    write_gpr(&mut owned, 5, crate::platform::SYSTEM_BUS_PLIC_GATEWAY);
     write_gpr(&mut owned, 6, 1);
     write_gpr(&mut owned, 7, claim);
     postexec_buffer(&mut owned, [sw_word(6, 5, 0), lw_word(8, 7, 0)]);
@@ -1264,7 +1264,7 @@ fn program_buffer_explicit_time_write_is_observable_at_its_boundary() {
     let mut owned =
         OwnedMachine::new(MachineConfig::new(PlatformKind::Native), image(elf::nop())).unwrap();
     halted_by_dmi(&mut owned);
-    let mtime = crate::executor::SYSTEM_BUS_CLINT_BASE + 0xBFF8;
+    let mtime = crate::platform::SYSTEM_BUS_CLINT_BASE + 0xBFF8;
     write_gpr(&mut owned, 5, mtime);
     write_gpr(&mut owned, 6, 0x1234);
     // Store mtime, then read `time` in the next grant. The Hart boundary
@@ -1396,7 +1396,7 @@ fn started_debug_grant_drains_before_lifecycle_mutation() {
     }));
     let mut owned = OwnedMachine::new(config, image(elf::nop())).unwrap();
     halted_by_dmi(&mut owned);
-    write_gpr(&mut owned, 5, crate::executor::SYSTEM_BUS_UART_BASE);
+    write_gpr(&mut owned, 5, crate::platform::SYSTEM_BUS_UART_BASE);
     write_gpr(&mut owned, 6, u64::from(b'B'));
     postexec_buffer(&mut owned, [elf::sb(6, 5, 0), elf::addi(9, 9, 1)]);
 
@@ -1608,7 +1608,7 @@ fn ndmreset_after_a_committed_debug_event_keeps_the_event_fact() {
     let mut owned =
         OwnedMachine::new(MachineConfig::new(PlatformKind::Native), image(elf::nop())).unwrap();
     halted_by_dmi(&mut owned);
-    let htif = crate::executor::SYSTEM_BUS_HTIF_BASE;
+    let htif = crate::platform::SYSTEM_BUS_HTIF_BASE;
     owned.dmi_write(DM_DATA0, 3).unwrap();
     owned.dmi_write(DM_DATA0 + 1, 0).unwrap();
     owned.dmi_write(DM_DATA0 + 2, htif as u32).unwrap();
@@ -1639,7 +1639,7 @@ fn explicit_fresh_generation_does_not_replay_held_debug_events() {
     let mut owned =
         OwnedMachine::new(MachineConfig::new(PlatformKind::Native), image(elf::nop())).unwrap();
     halted_by_dmi(&mut owned);
-    abstract_write_dword(&mut owned, crate::executor::SYSTEM_BUS_HTIF_BASE, 3);
+    abstract_write_dword(&mut owned, crate::platform::SYSTEM_BUS_HTIF_BASE, 3);
     owned.fresh_reset().unwrap();
     let facts = owned.debug_boundary(false).unwrap();
     assert!(
@@ -2293,7 +2293,7 @@ fn sba_mmio_effect_is_a_platform_event_at_its_boundary() {
 
     // The HTIF endpoint takes one complete eight-byte transfer.
     owned.dmi_write(DM_SBCS, 3 << SBACCESS_SHIFT).unwrap();
-    sba_set_address(&mut owned, crate::executor::SYSTEM_BUS_HTIF_BASE);
+    sba_set_address(&mut owned, crate::platform::SYSTEM_BUS_HTIF_BASE);
     owned.dmi_write(DM_SBDATA1, 0).unwrap();
     owned.dmi_write(DM_SBDATA0, 3).unwrap();
     assert_eq!(owned.dmi_read(DM_SBCS).unwrap() & SBBUSY, 0);
@@ -2685,7 +2685,7 @@ fn a_device_access_without_a_quantum_still_advances_one_turn() {
 // ---- TLM-Modeled Devices U2: the host device target ----
 
 /// The UART window's base address.
-const HOST_UART_BASE: u64 = crate::executor::SYSTEM_BUS_UART_BASE;
+const HOST_UART_BASE: u64 = crate::platform::SYSTEM_BUS_UART_BASE;
 /// The UART window's line-status register offset.
 const HOST_UART_LSR: u64 = crate::peripherals::uart16550::reg_offset::LSR;
 /// The UART window's receive/transmit holding register offset.
@@ -3166,7 +3166,7 @@ fn a_device_delay_under_a_quantum_lands_after_the_flush_and_commits_at_turn_end(
 
     let (_, failure) = run_device_delay(&mut owned, 1);
     assert!(failure.is_none(), "the device turn failed: {failure:?}");
-    let flushed = |pending_ticks| crate::executor::DeviceTimes {
+    let flushed = |pending_ticks| crate::platform::DeviceTimes {
         committed: ACCRUED,
         local_offset: 0,
         pending_ticks,
@@ -4012,7 +4012,7 @@ fn a_panicking_device_reset_fails_the_build_without_poisoning_the_machine() {
 // ---- Host HTIF Service U1: the host HTIF target (htif D2–D6, D10) ----
 
 /// The HTIF window's base address.
-const HOST_HTIF_BASE: u64 = crate::executor::SYSTEM_BUS_HTIF_BASE;
+const HOST_HTIF_BASE: u64 = crate::platform::SYSTEM_BUS_HTIF_BASE;
 
 /// A guest that reads the endpoint into `x7` and writes one dword, so the
 /// selected target serves exactly one read and one write.
@@ -5336,7 +5336,7 @@ fn transport_delay_moves_the_timer_compare() {
     {
         // Hart 0 mtimecmp is the dword at CLINT + 0x4000.
         let state = owned.state_mut();
-        state.regs[1] = crate::executor::SYSTEM_BUS_CLINT_BASE + 0x4000;
+        state.regs[1] = crate::platform::SYSTEM_BUS_CLINT_BASE + 0x4000;
         state.regs[2] = 3;
     }
     let turn = owned.step(false).unwrap();
@@ -8233,7 +8233,7 @@ fn quantum_f1_atomic_device_envelope_flushes_the_offset() {
             matches!(turn.hart().outcome, StepOutcome::TrapEntered(_)),
         )
     }
-    let htif = route(crate::executor::SYSTEM_BUS_HTIF_BASE, &code);
+    let htif = route(crate::platform::SYSTEM_BUS_HTIF_BASE, &code);
     assert_eq!(
         (htif.0, htif.1),
         (3, 3),
@@ -8746,7 +8746,7 @@ fn quantum_program_buffer_device_store_leaves_no_mark() {
     )
     .unwrap();
     halted_by_dmi(&mut owned);
-    write_gpr(&mut owned, 5, crate::executor::SYSTEM_BUS_PLIC_GATEWAY);
+    write_gpr(&mut owned, 5, crate::platform::SYSTEM_BUS_PLIC_GATEWAY);
     write_gpr(&mut owned, 6, 1);
     // Two words, so the last executed word is the device store.
     postexec_buffer(&mut owned, [elf::nop(), sw_word(6, 5, 0)]);
@@ -9994,7 +9994,7 @@ fn fast_batch_yields_immediately_for_host_external_irq_and_observes_fromhost() {
     // writes into RAM without stale cache/TLB state.
     const TOHOST: u64 = elf::TOHOST;
     const FROMHOST: u64 = elf::TOHOST + 8;
-    const PLIC_BASE: u64 = crate::executor::SYSTEM_BUS_PLIC_BASE;
+    const PLIC_BASE: u64 = crate::platform::SYSTEM_BUS_PLIC_BASE;
     const SRC: u32 = 7;
 
     let mut code = Vec::new();

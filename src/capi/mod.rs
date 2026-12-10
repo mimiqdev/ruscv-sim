@@ -584,13 +584,13 @@ fn c_device_window(code: i32) -> Option<CDeviceWindow> {
     match code {
         target::device_window::UART => Some(CDeviceWindow {
             kind: CDeviceKind::Uart,
-            base: crate::executor::SYSTEM_BUS_UART_BASE,
-            size: crate::executor::SYSTEM_BUS_UART_WINDOW as u64,
+            base: crate::platform::SYSTEM_BUS_UART_BASE,
+            size: crate::platform::SYSTEM_BUS_UART_WINDOW as u64,
         }),
         target::device_window::HTIF => Some(CDeviceWindow {
             kind: CDeviceKind::Htif,
-            base: crate::executor::SYSTEM_BUS_HTIF_BASE,
-            size: crate::executor::SYSTEM_BUS_HTIF_SIZE as u64,
+            base: crate::platform::SYSTEM_BUS_HTIF_BASE,
+            size: crate::platform::SYSTEM_BUS_HTIF_SIZE as u64,
         }),
         _ => None,
     }

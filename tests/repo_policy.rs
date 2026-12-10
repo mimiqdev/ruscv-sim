@@ -1167,3 +1167,410 @@ fn inline_test_modules_stay_within_budget() {
         oversized.join("\n")
     );
 }
+
+fn is_item_start(tokens: &[(RustToken<'_>, usize)], start: usize) -> bool {
+    let mut k = start;
+    if matches!(tokens.get(k), Some((RustToken::Ident("pub"), _))) {
+        k += 1;
+        if matches!(tokens.get(k), Some((RustToken::Punct('('), _))) {
+            k = skip_balanced(tokens, k, '(', ')');
+        }
+    }
+    matches!(
+        tokens.get(k),
+        Some((
+            RustToken::Ident(
+                "fn" | "struct"
+                    | "enum"
+                    | "trait"
+                    | "impl"
+                    | "mod"
+                    | "type"
+                    | "const"
+                    | "static"
+                    | "use"
+                    | "extern"
+                    | "unsafe"
+                    | "async"
+                    | "macro_rules"
+            ),
+            _
+        ))
+    )
+}
+
+/// Returns true when `<` at `start` has a matching `>` before any `;` or
+/// unmatched closing delimiter, distinguishing generic type arguments like
+/// `Result<u8, Error>` from comparison operators like `a < b,`.
+fn has_matching_angle(tokens: &[(RustToken<'_>, usize)], start: usize) -> bool {
+    let mut j = start + 1;
+    let mut angle = 1usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    while j < tokens.len() {
+        match tokens[j].0 {
+            RustToken::Punct('(') => paren += 1,
+            RustToken::Punct(')') => {
+                if paren == 0 {
+                    return false;
+                }
+                paren -= 1;
+            }
+            RustToken::Punct('[') => bracket += 1,
+            RustToken::Punct(']') => {
+                if bracket == 0 {
+                    return false;
+                }
+                bracket -= 1;
+            }
+            RustToken::Punct('{') => brace += 1,
+            RustToken::Punct('}') => {
+                if brace == 0 {
+                    return false;
+                }
+                brace -= 1;
+            }
+            RustToken::Punct(';') if paren == 0 && bracket == 0 && brace == 0 => return false,
+            RustToken::Punct('<') if paren == 0 && bracket == 0 && brace == 0 => angle += 1,
+            RustToken::Punct('>')
+                if paren == 0
+                    && bracket == 0
+                    && brace == 0
+                    && !matches!(
+                        tokens.get(j.saturating_sub(1)),
+                        Some((RustToken::Punct('=' | '-'), _))
+                    ) =>
+            {
+                angle -= 1;
+                if angle == 0 {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    false
+}
+
+fn find_forbidden_crate_refs(text: &str, forbidden_roots: &[&str]) -> Vec<(usize, String)> {
+    let stripped = strip_rust_non_code(text);
+    let tokens = rust_tokens(&stripped);
+    let mut hits = Vec::new();
+    let mut i = 0usize;
+    let mut has_cfg_test = false;
+
+    while i < tokens.len() {
+        // Outer attribute `#[ ... ]`: propagate `#[cfg(test)]` across stacked attributes.
+        if tokens[i].0 == RustToken::Punct('#')
+            && matches!(tokens.get(i + 1), Some((RustToken::Punct('['), _)))
+        {
+            let attr_start = i + 2;
+            let j = skip_balanced(&tokens, i + 1, '[', ']');
+            if j > attr_start && attr_enables_cfg_test(&tokens[attr_start..j - 1]) {
+                has_cfg_test = true;
+            }
+            i = j;
+            continue;
+        }
+
+        if has_cfg_test {
+            // Skip one complete `#[cfg(test)]`-gated item, statement, field,
+            // variant, or match arm.
+            let is_item = is_item_start(&tokens, i);
+            let mut paren = 0usize;
+            let mut bracket = 0usize;
+            let mut brace = 0usize;
+            let mut angle = 0usize;
+            let mut is_use_item = false;
+            let mut j = i;
+            while j < tokens.len() {
+                match tokens[j].0 {
+                    RustToken::Ident("use") if paren == 0 && bracket == 0 && brace == 0 => {
+                        is_use_item = true;
+                    }
+                    RustToken::Punct('(') => paren += 1,
+                    RustToken::Punct(')') => {
+                        if paren == 0 {
+                            // Unmatched closing delimiter belongs to the enclosing
+                            // construct; stop without consuming it.
+                            break;
+                        }
+                        paren -= 1;
+                    }
+                    RustToken::Punct('[') => bracket += 1,
+                    RustToken::Punct(']') => {
+                        if bracket == 0 {
+                            break;
+                        }
+                        bracket -= 1;
+                    }
+                    RustToken::Punct('{') if paren == 0 && bracket == 0 && brace == 0 => {
+                        if is_use_item {
+                            brace += 1;
+                        } else {
+                            j = skip_balanced(&tokens, j, '{', '}');
+                            if matches!(tokens.get(j), Some((RustToken::Punct(';' | ','), _))) {
+                                j += 1;
+                            }
+                            break;
+                        }
+                    }
+                    RustToken::Punct('{') => brace += 1,
+                    RustToken::Punct('}') => {
+                        if brace == 0 {
+                            // Unmatched `}` ends the enclosing struct, enum,
+                            // struct literal, or match; stop without consuming it.
+                            break;
+                        }
+                        brace -= 1;
+                    }
+                    RustToken::Punct('<')
+                        if !is_item
+                            && paren == 0
+                            && bracket == 0
+                            && brace == 0
+                            && (angle > 0 || has_matching_angle(&tokens, j)) =>
+                    {
+                        angle += 1;
+                    }
+                    RustToken::Punct('>')
+                        if !is_item
+                            && paren == 0
+                            && bracket == 0
+                            && brace == 0
+                            && angle > 0
+                            && !matches!(
+                                tokens.get(j.saturating_sub(1)),
+                                Some((RustToken::Punct('=' | '-'), _))
+                            ) =>
+                    {
+                        angle -= 1;
+                    }
+                    RustToken::Punct(',')
+                        if !is_item && paren == 0 && bracket == 0 && brace == 0 && angle == 0 =>
+                    {
+                        j += 1;
+                        break;
+                    }
+                    RustToken::Punct(';') if paren == 0 && bracket == 0 && brace == 0 => {
+                        j += 1;
+                        break;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            has_cfg_test = false;
+            i = j;
+            continue;
+        }
+
+        if tokens[i].0 == RustToken::Ident("crate")
+            && matches!(tokens.get(i + 1), Some((RustToken::Punct(':'), _)))
+            && matches!(tokens.get(i + 2), Some((RustToken::Punct(':'), _)))
+        {
+            match tokens.get(i + 3) {
+                Some((RustToken::Ident(raw), line)) => {
+                    let target = raw.strip_prefix("r#").unwrap_or(raw);
+                    if forbidden_roots.contains(&target) {
+                        hits.push((*line, format!("crate::{target}")));
+                    }
+                }
+                Some((RustToken::Punct('{'), _)) => {
+                    let end = skip_balanced(&tokens, i + 3, '{', '}');
+                    let mut depth = 1usize;
+                    let mut expect_root = true;
+                    let mut k = i + 4;
+                    while k < end.saturating_sub(1) {
+                        match tokens[k].0 {
+                            RustToken::Punct('{') => {
+                                depth += 1;
+                                expect_root = false;
+                            }
+                            RustToken::Punct('}') => {
+                                depth = depth.saturating_sub(1);
+                                expect_root = false;
+                            }
+                            RustToken::Punct(',') if depth == 1 => {
+                                expect_root = true;
+                            }
+                            RustToken::Ident(raw) if depth == 1 && expect_root => {
+                                let target = raw.strip_prefix("r#").unwrap_or(raw);
+                                if forbidden_roots.contains(&target) {
+                                    hits.push((tokens[k].1, format!("crate::{target}")));
+                                }
+                                expect_root = false;
+                            }
+                            _ => {
+                                if depth == 1 {
+                                    expect_root = false;
+                                }
+                            }
+                        }
+                        k += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        i += 1;
+    }
+
+    hits
+}
+
+#[test]
+fn adr_0003_dependency_scanner_handles_cfg_test_and_braced_imports() {
+    let sample = r#"
+// crate::executor::ignored_comment
+/* crate::machine::ignored_block */
+const DOC: &str = "crate::executor::ignored_string";
+
+#[cfg(test)]
+use crate::executor::allowed_in_test_use;
+
+#[cfg(test)]
+use crate::{executor::allowed_braced, machine::allowed_braced_too};
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn test_helper<T, U>()
+where
+    T: Copy,
+    U: Copy,
+{
+    let _ = crate::executor::allowed_in_test_fn();
+}
+
+#[cfg(test)]
+mod inline_tests {
+    use crate::machine::allowed_in_test_mod;
+}
+
+use crate::executor::forbidden_direct;
+use crate::{platform::ok, machine::forbidden_braced};
+fn bad() {
+    crate::executor::forbidden_inline();
+}
+"#;
+    assert_eq!(
+        find_forbidden_crate_refs(sample, &["executor", "machine"]),
+        vec![
+            (27, "crate::executor".to_string()),
+            (28, "crate::machine".to_string()),
+            (30, "crate::executor".to_string()),
+        ]
+    );
+
+    // Regression 1: `#[cfg(test)]` struct field (with and without trailing comma)
+    // must not swallow the following `impl` block.
+    let struct_impl = r#"
+struct S {
+    #[cfg(test)]
+    t: Result<u8, crate::executor::AllowedTestField>,
+}
+impl S {
+    fn f() {
+        crate::executor::bad();
+    }
+}
+struct SNoComma {
+    #[cfg(test)]
+    t: u8
+}
+impl SNoComma {
+    fn f() {
+        crate::executor::bad_no_comma();
+    }
+}
+"#;
+    assert_eq!(
+        find_forbidden_crate_refs(struct_impl, &["executor"]),
+        vec![
+            (8, "crate::executor".to_string()),
+            (17, "crate::executor".to_string()),
+        ]
+    );
+
+    // Regression 2: `#[cfg(test)]` struct field followed by a `use` item.
+    let struct_use = r#"
+struct S {
+    #[cfg(test)]
+    t: u8,
+}
+use crate::executor::Bad;
+"#;
+    assert_eq!(
+        find_forbidden_crate_refs(struct_use, &["executor"]),
+        vec![(6, "crate::executor".to_string())]
+    );
+
+    // Regression 3: struct literal with a `#[cfg(test)]` field followed by a
+    // production function (including comparison `<` in the field expression).
+    let struct_lit = r#"
+fn build(a: u8, b: u8) -> S {
+    S {
+        #[cfg(test)]
+        t: a < b,
+        u: crate::executor::bad_sibling_field(),
+    }
+}
+fn g() {
+    crate::executor::bad_after_literal();
+}
+"#;
+    assert_eq!(
+        find_forbidden_crate_refs(struct_lit, &["executor"]),
+        vec![
+            (6, "crate::executor".to_string()),
+            (10, "crate::executor".to_string()),
+        ]
+    );
+
+    // Regression 4: `#[cfg(test)]` match arm followed by a production arm.
+    let match_arm = r#"
+fn dispatch(x: E) {
+    match x {
+        #[cfg(test)]
+        E::T => crate::executor::allowed_arm(),
+        E::P => crate::executor::bad_arm(),
+    }
+}
+"#;
+    assert_eq!(
+        find_forbidden_crate_refs(match_arm, &["executor"]),
+        vec![(6, "crate::executor".to_string())]
+    );
+}
+
+#[test]
+fn adr_0003_module_dependency_direction() {
+    let mut violations = Vec::new();
+    for path in files() {
+        let name = rel(&path);
+        if !name.starts_with("src/") || !name.ends_with(".rs") || is_dedicated_test_file(&name) {
+            continue;
+        }
+        let forbidden: &[&str] = if name == "src/platform.rs" || name.starts_with("src/platform/") {
+            &["executor", "machine"]
+        } else if name == "src/machine.rs" || name.starts_with("src/machine/") {
+            &["executor"]
+        } else if name == "src/physical.rs" || name.starts_with("src/physical/") {
+            &["executor", "machine"]
+        } else {
+            continue;
+        };
+        let text = read(&path);
+        for (line, target) in find_forbidden_crate_refs(&text, forbidden) {
+            violations.push(format!("{name}:{line}: forbidden reference to `{target}`"));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "ADR-0003 layer dependency violations in non-test `src/`:\n{}",
+        violations.join("\n")
+    );
+}

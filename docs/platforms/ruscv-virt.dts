@@ -4,7 +4,7 @@
  * Canonical Device Tree Source for ruscv-sim's native RV64GC platform
  * (default `--isa rv64imafdc`, `--ram-size 128M`).
  *
- * Hardware map matches src/executor/bus.rs:
+ * Hardware map matches src/platform/bus.rs:
  *   0x0010_0000 .. 0x0010_1000  SiFive Test Finisher syscon (poweroff/reboot)
  *   0x0200_0000 .. 0x0200_C000  CLINT (msip, mtimecmp, mtime @ 1 GHz / 1 ns tick)
  *   0x0C00_0000 .. 0x0C40_0000  PLIC 1.0.0 (31 external sources, M/S contexts)

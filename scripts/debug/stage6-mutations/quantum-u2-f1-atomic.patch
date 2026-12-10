@@ -1,11 +1,11 @@
-diff --git a/src/executor/bus.rs b/src/executor/bus.rs
---- a/src/executor/bus.rs
-+++ b/src/executor/bus.rs
-@@ -1100,7 +1100,6 @@
+diff --git a/src/platform/bus.rs b/src/platform/bus.rs
+--- a/src/platform/bus.rs
++++ b/src/platform/bus.rs
+@@ -1486,7 +1486,6 @@
          // local offset under this same bus lock and marks the turn, exactly as
          // the plain path does. Every atomic envelope is Hart-origin.
-         if self.in_device(descriptor.paddr, descriptor.width.bytes()) {
--            self.flush_local_time();
+         if region_kind.is_device() {
+-            self.ledger.flush_local_time(&mut self.clint);
          }
  
-         if self.in_clint(descriptor.paddr, descriptor.width.bytes()) {
+         match region_kind {
