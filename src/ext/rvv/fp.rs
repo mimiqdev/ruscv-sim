@@ -187,6 +187,7 @@ pub(super) fn encoding_claims() -> Vec<EncodingClaim> {
 }
 
 /// Returns `true` iff `raw` matches one of `fp`'s exact encoding claims.
+#[cfg(test)]
 #[inline]
 pub(super) fn handles(raw: u32) -> bool {
     if (raw & 0x7F) != OPCODE_OP_V {

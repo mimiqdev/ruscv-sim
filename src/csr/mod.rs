@@ -1152,6 +1152,13 @@ impl CsrFile {
         }
     }
 
+    /// Restores `mstatus` directly during in-place extension rollback without
+    /// recording an observed CSR write or altering `translation_epoch`.
+    #[inline]
+    pub(crate) fn restore_mstatus_raw(&mut self, value: u64) {
+        self.csrs.mstatus = value;
+    }
+
     /// Read CSR value (non-mutating inspection for standard CSRs and routed banks).
     pub fn read(&self, addr: u16) -> Result<u64, CsrError> {
         self.check_privilege(addr)?;

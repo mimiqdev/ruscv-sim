@@ -44,11 +44,21 @@ pub const CSR_VLENB: u16 = 0xC22;
 
 const RVV_MISA_V_BIT: u8 = b'V' - b'A'; // 21
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RvvSubmodule {
+    Vsetvl,
+    Mem,
+    IntAlu,
+    MaskPerm,
+    Fp,
+}
+
 /// Ratified RISC-V Vector 1.0 (`V`, `ELEN = 64`) extension module.
 #[derive(Debug)]
 pub struct RvvExtension {
     vlen: u32,
     descriptor: ExtensionDescriptor,
+    dispatch: Vec<RvvSubmodule>,
 }
 
 impl RvvExtension {
@@ -61,13 +71,32 @@ impl RvvExtension {
                 vlen,
             });
         }
-        let mut encodings = vsetvl::encoding_claims();
-        encodings.extend(mem::encoding_claims());
-        encodings.extend(int_alu::encoding_claims());
-        encodings.extend(mask_perm::encoding_claims());
-        encodings.extend(fp::encoding_claims());
+        let vsetvl_claims = vsetvl::encoding_claims();
+        let mem_claims = mem::encoding_claims();
+        let int_alu_claims = int_alu::encoding_claims();
+        let mask_perm_claims = mask_perm::encoding_claims();
+        let fp_claims = fp::encoding_claims();
+
+        let total = vsetvl_claims.len()
+            + mem_claims.len()
+            + int_alu_claims.len()
+            + mask_perm_claims.len()
+            + fp_claims.len();
+        let mut encodings = Vec::with_capacity(total);
+        let mut dispatch = Vec::with_capacity(total);
+        for (submod, claims) in [
+            (RvvSubmodule::Vsetvl, vsetvl_claims),
+            (RvvSubmodule::Mem, mem_claims),
+            (RvvSubmodule::IntAlu, int_alu_claims),
+            (RvvSubmodule::MaskPerm, mask_perm_claims),
+            (RvvSubmodule::Fp, fp_claims),
+        ] {
+            dispatch.resize(dispatch.len() + claims.len(), submod);
+            encodings.extend(claims);
+        }
         Ok(Self {
             vlen,
+            dispatch,
             descriptor: ExtensionDescriptor {
                 id,
                 class: ExtensionClass::StandardOrDraft {
@@ -127,22 +156,13 @@ impl IsaExtension for RvvExtension {
         instr: ExtensionInstruction,
         host: &mut dyn ExtensionHost,
     ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
-        match instr.raw & 0x7F {
-            0x57 => {
-                if ((instr.raw >> 12) & 0x7) == 0b111 {
-                    vsetvl::execute_vset(instr.raw, host)
-                } else if int_alu::handles(instr.raw) {
-                    int_alu::execute_int_alu(instr.raw, host)
-                } else if mask_perm::handles(instr.raw) {
-                    mask_perm::execute_mask_perm(instr.raw, host)
-                } else if fp::handles(instr.raw) {
-                    fp::execute_fp(instr.raw, host)
-                } else {
-                    Err(ExtensionExecError::illegal_instruction())
-                }
-            }
-            0x07 | 0x27 => mem::execute_mem(instr.raw, host),
-            _ => Err(ExtensionExecError::illegal_instruction()),
+        match self.dispatch.get(instr.claim_index) {
+            Some(RvvSubmodule::Vsetvl) => vsetvl::execute_vset(instr.raw, host),
+            Some(RvvSubmodule::Mem) => mem::execute_mem(instr.raw, host),
+            Some(RvvSubmodule::IntAlu) => int_alu::execute_int_alu(instr.raw, host),
+            Some(RvvSubmodule::MaskPerm) => mask_perm::execute_mask_perm(instr.raw, host),
+            Some(RvvSubmodule::Fp) => fp::execute_fp(instr.raw, host),
+            None => Err(ExtensionExecError::illegal_instruction()),
         }
     }
 

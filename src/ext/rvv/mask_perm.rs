@@ -160,48 +160,6 @@ const fn claim_funct6_vm1_vs1_funct3(funct6: u8, vs1: u8, funct3: u8) -> Encodin
     )
 }
 
-/// Returns `true` if `raw` matches an instruction in this module's encoding space.
-pub(super) const fn handles(raw: u32) -> bool {
-    if (raw & 0x7F) != OPCODE_OPV {
-        return false;
-    }
-    let funct6 = ((raw >> 26) & 0x3F) as u8;
-    let vm = ((raw >> 25) & 1) != 0;
-    let vs2 = ((raw >> 20) & 0x1F) as u8;
-    let vs1 = ((raw >> 15) & 0x1F) as u8;
-    let funct3 = ((raw >> 12) & 0x07) as u8;
-    match funct3 {
-        FUNCT3_OPIVV => matches!(
-            funct6,
-            FUNCT6_VRGATHER | FUNCT6_VSLIDEUP_OR_EI16 | FUNCT6_VWREDSUMU | FUNCT6_VWREDSUM
-        ),
-        FUNCT3_OPMVV => match funct6 {
-            FUNCT6_VREDSUM..=FUNCT6_VREDMAX => true,
-            FUNCT6_VCOMPRESS | FUNCT6_VMANDN..=FUNCT6_VMXNOR => vm,
-            FUNCT6_VWXUNARY0 => (vs1 == 0b00000 && vm) || matches!(vs1, 0b10000 | 0b10001),
-            FUNCT6_VMUNARY0 => {
-                matches!(vs1, 0b00001 | 0b00010 | 0b00011 | 0b10000) || (vs1 == 0b10001 && vs2 == 0)
-            }
-            _ => false,
-        },
-        FUNCT3_OPIVI => match funct6 {
-            FUNCT6_VRGATHER | FUNCT6_VSLIDEUP_OR_EI16 | FUNCT6_VSLIDEDOWN => true,
-            FUNCT6_VMVNR => vm && matches!(vs1, 0 | 1 | 3 | 7),
-            _ => false,
-        },
-        FUNCT3_OPIVX => matches!(
-            funct6,
-            FUNCT6_VRGATHER | FUNCT6_VSLIDEUP_OR_EI16 | FUNCT6_VSLIDEDOWN
-        ),
-        FUNCT3_OPMVX => match funct6 {
-            FUNCT6_VSLIDEUP_OR_EI16 | FUNCT6_VSLIDEDOWN => true,
-            FUNCT6_VWXUNARY0 => vm && vs2 == 0,
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 struct DecodedOpv {
     funct6: u8,
