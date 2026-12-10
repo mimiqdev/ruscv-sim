@@ -803,7 +803,8 @@ fn scalar_vector_and_whole_register_moves() {
     assert_eq!(core.state().regs[18], 0x7FFF_FF42);
     assert_eq!(read_vstart(&core), 0);
 
-    // Whole-register moves: test with vill == 1 (via illegal vsetvli) and vstart > 0
+    // Whole-register moves: depend on `vtype` (EEW = SEW) so `vill == 1` must trap
+    // with IllegalInstruction, preserving both destination registers and `vstart`.
     core.state_mut().regs[19] = 0xFF; // reserved SEW/LMUL -> vill=1, vl=0
     run_single_instr(&mut core, enc_vsetvli(0, 0, 0x38), &ram);
     assert_eq!(
@@ -826,6 +827,53 @@ fn scalar_vector_and_whole_register_moves() {
     core.state_mut().regs[22] = RAM_BASE + 0x2300;
     run_single_instr(&mut core, enc_vlr(4, 8, 20), &ram);
     run_single_instr(&mut core, enc_vlr(4, 16, 21), &ram);
+    write_vstart(&mut core, 20);
+    {
+        let pc = core.state().pc;
+        ram.lock()
+            .unwrap()
+            .write_word(pc - RAM_BASE, enc_vmvnr(4, 16, 8))
+            .unwrap();
+        let res = core.step_transition(false);
+        assert!(
+            matches!(
+                res.outcome,
+                StepOutcome::TrapEntered(info)
+                    if info.cause == Trap::Exception(ExceptionCause::IllegalInstruction)
+            ),
+            "vmv4r.v with vill=1 must trap as IllegalInstruction, got {:?}",
+            res.outcome
+        );
+        // Restore PC after trap so we can inspect destination and continue.
+        core.state_mut().pc = pc;
+    }
+    assert_eq!(
+        read_vstart(&core),
+        20,
+        "vmv4r.v trap under vill=1 must preserve vstart"
+    );
+    write_vstart(&mut core, 0);
+    run_single_instr(&mut core, enc_vsr(4, 16, 22), &ram);
+    {
+        let m = ram.lock().unwrap();
+        for i in 0..64u64 {
+            assert_eq!(
+                m.read_byte(0x2300 + i).unwrap(),
+                0xAA,
+                "vmv4r.v trap under vill=1 must preserve dst byte {i}"
+            );
+        }
+    }
+
+    // With valid vtype (e8, m1) and vl = 0 (rs1 != x0 with regs[rs1] == 0 clears vill),
+    // whole-register moves ignore vl and honor vstart.
+    core.state_mut().regs[19] = 0;
+    run_single_instr(
+        &mut core,
+        enc_vsetvli(0, 19, vtype_bits(false, false, 0, 0)),
+        &ram,
+    );
+    assert_eq!(read_vl(&core), 0);
     // Copy v8..v11 -> v16..v19 with vstart = 20 (bytes 0..20 stay 0xAA, 20..64 copied)
     write_vstart(&mut core, 20);
     run_single_instr(&mut core, enc_vmvnr(4, 16, 8), &ram);
@@ -838,7 +886,7 @@ fn scalar_vector_and_whole_register_moves() {
     }
     drop(m);
 
-    // vmv1r, vmv2r, vmv8r while vill == 1
+    // vmv1r, vmv2r, vmv8r with valid vtype (e8, m1) and vl == 0
     run_single_instr(&mut core, enc_vlr(8, 8, 20), &ram);
     run_single_instr(&mut core, enc_vmvnr(1, 24, 8), &ram);
     run_single_instr(&mut core, enc_vmvnr(2, 26, 8), &ram);

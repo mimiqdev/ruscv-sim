@@ -759,19 +759,13 @@ fn exec_whole_reg_move(
     }
 
     let state = rvv_state_mut(host)?;
+    // RVV 1.0 §16.6 (spec clarification 856fe5bd): whole-register moves depend on `vtype`
+    // because they operate as if `EEW = SEW`, `EMUL = NREG`, and `evl = NREG * VLEN / SEW`;
+    // they ignore `vl`, but MUST trap with IllegalInstruction when `vill` is set.
+    let (sew_bits, _, _) = require_valid_vtype(state)?;
     let vlenb = state.vlenb() as usize;
     let total_bytes = usize::from(n) * vlenb;
-    // RVV 1.0 §16.6: whole-register moves execute even when `vill` is set, operating as if
-    // `EEW = SEW`, `EMUL = NREG`, and `evl = NREG * VLEN / SEW` (with `vsew = 0 => SEW = 8`
-    // when `vill` is set via `vsetvl*`).
-    let eew_bytes = if state.vill() {
-        1usize
-    } else {
-        match state.sew_bits() {
-            Some(bits) => usize::from(bits / 8),
-            None => 1usize,
-        }
-    };
+    let eew_bytes = usize::from(sew_bits / 8);
     let evl = (total_bytes / eew_bytes) as u64;
     let vstart = state.vstart();
 
