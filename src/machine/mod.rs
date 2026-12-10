@@ -308,6 +308,20 @@ impl MachineConfig {
             allow_unbounded_native_extensions: false,
         }
     }
+
+    /// Enables the ratified RISC-V Vector 1.0 (`V`) extension with the given
+    /// `vlen` in bits (power of two in `128..=65536`).
+    pub fn with_rvv(mut self, vlen: u32) -> Result<Self, crate::ext::ExtensionConfigError> {
+        self.extensions.push(crate::ext::rvv_extension(vlen)?);
+        Ok(self)
+    }
+
+    /// Enables the ratified RISC-V Vector 1.0 (`V`) extension with the default
+    /// `VLEN = 128`.
+    pub fn with_rvv_128(mut self) -> Self {
+        self.extensions.push(crate::ext::rvv_extension_128());
+        self
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

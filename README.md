@@ -44,6 +44,10 @@ cargo run --release -- run path/to/program.elf --max-cycles 100000
 # Run with RVA23 scalar extensions and Spike-compatible commit log
 cargo run --release -- run program.elf --isa rva23-scalar --log-commits commits.log
 
+# Run with the ratified RISC-V Vector 1.0 (RVV) extension (default VLEN=128)
+cargo run --release -- run rvv_program.elf --rvv
+cargo run --release -- run rvv_program.elf --rvv --vlen 256 --transport tlm
+
 # Boot OpenSBI + Linux with interactive console and a VirtIO block disk
 cargo run --release -- run fw_jump.bin --raw --ram-size 128M \
   --kernel Image --dtb virt.dtb --disk rootfs.img --console
@@ -61,6 +65,8 @@ cargo run --release -- run program.elf --rbb-port 9824 --halted
 | `-v, --verbose` | Enable verbose logging |
 | `--log-commits <FILE>` | Write Spike-compatible commit log (includes FPR/`fflags`/`frm` on FP profiles) |
 | `--isa <PROFILE>` | Select ISA profile: `rv64imafdc` (default), `rv64ima`, `rv64imac`, `rv64imafd`, or `rva23-scalar` |
+| `--rvv` | Enable the ratified RISC-V Vector 1.0 (`V`) extension (default `VLEN = 128`) |
+| `--vlen <BITS>` | Set RVV `VLEN` in bits (power of two in `128..=65536`, default `128`; requires `--rvv`) |
 | `--transport <KIND>` | Guest RAM transport: `native` (default) or `tlm` (in-tree zero-delay blocking TLM target) |
 | `--dmi` | Enable TLM Direct Memory Interface (requires `--transport tlm`) |
 | `--quantum <TICKS>` | Enable temporal decoupling in Platform ticks (requires `--transport tlm`) |
