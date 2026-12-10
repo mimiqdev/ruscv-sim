@@ -2289,6 +2289,60 @@ fn rva23_component_executor_gates_on_isa_profile() {
             "component Executor::execute mismatch for RVA23 instruction {raw:#010x}"
         );
     }
+
+    // Regression: `Executor::execute` must NOT silently return `Ok(())` for non-Zawrs
+    // claimed instructions that it did not execute:
+    // 1. `cbo.zero (x1)` must fail with `IllegalInstruction` rather than returning `Ok(())`
+    //    with memory untouched.
+    let cbo_zero_x1 = 0x0040_A00Fu32;
+    let decoded_cbo = decoder.decode_with_rva23(cbo_zero_x1, true).unwrap();
+    assert!(
+        matches!(
+            executor.execute(&decoded_cbo, &mut rva_state, &mut mem),
+            Err(ExecuteError::IllegalInstruction)
+        ),
+        "component Executor::execute must not report Ok(()) for cbo.zero"
+    );
+    // 2. `Zfa` `fround.s f2, f1, dyn` (`rm = 7`) with reserved `frm = 5` must return
+    //    `IllegalInstruction`, not be swallowed by the plugin fallback.
+    let mstatus_now = rva_state.csr.read(0x300).unwrap();
+    rva_state
+        .csr
+        .write(0x300, mstatus_now | ruscv_sim::csr::mstatus::FS_INITIAL)
+        .unwrap();
+    rva_state.fcsr.write_frm_bits(5);
+    let fround_s_dyn = enc_r(0x20, 4, 1, 7, 2, 0x53);
+    let decoded_fround = decoder.decode_with_rva23(fround_s_dyn, true).unwrap();
+    assert!(
+        matches!(
+            executor.execute(&decoded_fround, &mut rva_state, &mut mem),
+            Err(ExecuteError::IllegalInstruction)
+        ),
+        "component Executor::execute must not swallow IllegalInstruction on reserved frm in Zfa"
+    );
+
+    // Regression: public `CompressedDecoder::with_rva23_scalar(true)` remains available for
+    // component callers, while the default base decoder and base oracle leave Zcb/Zcmop unclaimed.
+    let base_cdec = ruscv_sim::isa::rv64c::CompressedDecoder::new();
+    let rva_cdec = ruscv_sim::isa::rv64c::CompressedDecoder::new().with_rva23_scalar(true);
+    for parcel in [0x6081u16, 0x8000u16, 0x9C41u16] {
+        assert!(
+            base_cdec.decode_16bit(parcel).is_err(),
+            "base CompressedDecoder must reject RVA23 parcel {parcel:#06x}"
+        );
+        assert!(
+            rva_cdec.decode_16bit(parcel).is_ok(),
+            "CompressedDecoder::with_rva23_scalar(true) must decode RVA23 parcel {parcel:#06x}"
+        );
+        assert!(
+            ruscv_sim::ext::oracle::find_base_encoding_collision(
+                IsaProfile::Rva23Scalar,
+                ruscv_sim::ext::EncodingClaim::new_16(0xFFFF, parcel),
+            )
+            .is_none(),
+            "base oracle must keep RVA23 parcel {parcel:#06x} plugin-owned"
+        );
+    }
 }
 
 #[test]
@@ -2439,5 +2493,401 @@ fn rva23_fast_vs_single_step_unaligned_ram_base_traps_identically() {
             "{name} fast path must match single-step PC on ram_base=0x8000_0002"
         );
         assert_eq!(fast.cycles, step.cycles, "{name} cycle count mismatch");
+    }
+}
+
+#[test]
+fn rva23_misaligned_zcb_and_flh_loads_preflight_mmio_and_sv39_second_page() {
+    use ruscv_sim::physical::{
+        AtomicAccess, AtomicAccessError, AtomicRequest, AtomicResponse, NativeRamBackend,
+        PhysicalAccess, PhysicalAccessError, PhysicalAccessKind, PhysicalRequest, PhysicalResponse,
+        ValidatedPhysicalAccess,
+    };
+
+    const RAM_BASE: u64 = 0x8000_0000;
+    const RAM_SIZE: u64 = 0x4000; // 4 pages
+    const RAM_END: u64 = RAM_BASE + RAM_SIZE;
+
+    struct SpyPort {
+        inner: ValidatedPhysicalAccess<NativeRamBackend>,
+        data_reads: Arc<AtomicUsize>,
+    }
+    impl PhysicalAccess for SpyPort {
+        fn access(
+            &mut self,
+            request: PhysicalRequest<'_>,
+        ) -> Result<PhysicalResponse, PhysicalAccessError> {
+            let desc = request.descriptor();
+            // Count every explicit DataRead outside the Sv39 page-table pages (0..0x3000).
+            if desc.category == PhysicalAccessKind::DataRead && !(0..0x3000).contains(&desc.paddr) {
+                self.data_reads.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.access(request)
+        }
+    }
+    impl AtomicAccess for SpyPort {
+        fn access_atomic(
+            &mut self,
+            request: AtomicRequest<'_>,
+        ) -> Result<AtomicResponse, AtomicAccessError> {
+            self.inner.access_atomic(request)
+        }
+    }
+
+    // c.lhu x9, 0(x8): 0x8404; c.lh x9, 0(x8): 0x8444; flh f9, 0(x8): enc_i(0, 8, 1, 9, 0x07)
+    let c_lhu_x9_x8: u32 = 0x8404;
+    let c_lh_x9_x8: u32 = 0x8444;
+    let flh_f9_x8: u32 = enc_i(0, 8, 1, 9, 0x07);
+
+    let dummy_mem = Arc::new(std::sync::Mutex::new(SimpleMemory::new(64)));
+
+    for (name, word, is_fp) in [
+        ("c.lhu", c_lhu_x9_x8, false),
+        ("c.lh", c_lh_x9_x8, false),
+        ("flh", flh_f9_x8, true),
+    ] {
+        for (case, addr, expected_mtval) in [
+            ("byte0_mmio", 0x1000_0001u64, 0x1000_0001u64),
+            ("byte1_mmio", RAM_END - 1, RAM_END),
+        ] {
+            let mut ram = SimpleMemory::new(RAM_SIZE as usize);
+            ram.write_bytes(0, &word.to_le_bytes()).unwrap();
+            let data_reads = Arc::new(AtomicUsize::new(0));
+            let port = Arc::new(std::sync::Mutex::new(SpyPort {
+                inner: ValidatedPhysicalAccess::new(NativeRamBackend::new(
+                    Arc::new(std::sync::Mutex::new(ram)),
+                    0,
+                    RAM_SIZE as usize,
+                )),
+                data_reads: data_reads.clone(),
+            }));
+            let mut core = ruscv_sim::RiscvCore::new_with_physical_access(
+                dummy_mem.clone(),
+                dummy_mem.clone(),
+                port.clone(),
+                port,
+            );
+            core.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
+            core.set_ram_window(RAM_BASE, RAM_SIZE as usize);
+            core.reset(RAM_BASE, RAM_BASE);
+            let mstatus_now = core.state().csr.read(0x300).unwrap();
+            core.state_mut()
+                .csr
+                .write(0x300, mstatus_now | ruscv_sim::csr::mstatus::FS_INITIAL)
+                .unwrap();
+            core.state_mut().regs[8] = addr;
+            core.state_mut().regs[9] = 0xDEAD_BEEF_CAFE_BABEu64;
+            core.state_mut()
+                .fpr
+                .write(9, ruscv_sim::Fpr::from_bits(0x1122_3344_5566_7788u64));
+
+            let out = core.step_outcome();
+            assert!(
+                matches!(
+                    out,
+                    StepOutcome::TrapEntered(ref t)
+                        if t.cause == Trap::Exception(ExceptionCause::LoadAccessFault)
+                            && t.mtval == expected_mtval
+                ),
+                "{name} ({case}) must trap LoadAccessFault with mtval={expected_mtval:#x}, got {out:?}"
+            );
+            assert_eq!(
+                data_reads.load(Ordering::SeqCst),
+                0,
+                "{name} ({case}) must issue zero data reads when either byte is non-reversible/MMIO"
+            );
+            if is_fp {
+                assert_eq!(core.state().fpr.read(9).bits(), 0x1122_3344_5566_7788u64);
+            } else {
+                assert_eq!(core.state().regs[9], 0xDEAD_BEEF_CAFE_BABEu64);
+            }
+        }
+
+        // Case C: Sv39 page-straddling where page 0 (VA 0x4000_0000 -> PA RAM_BASE + 0x3000) is
+        // mapped R+V+A+D and page 1 (VA 0x4000_1000) is unmapped.
+        let mut ram = SimpleMemory::new(RAM_SIZE as usize);
+        ram.write_bytes(0x3000, &word.to_le_bytes()).unwrap();
+        let l1_pa = RAM_BASE + 0x1000;
+        let l0_pa = RAM_BASE + 0x2000;
+        let data_pa = RAM_BASE + 0x3000;
+        let pte_ptr = |pa: u64| ((pa >> 12) << 10) | 0x1;
+        let pte_leaf_rwx = |pa: u64| ((pa >> 12) << 10) | 0xEF; // V|R|W|X|A|D
+        ram.write_bytes(8, &pte_ptr(l1_pa).to_le_bytes()).unwrap(); // VPN[2]=1
+        ram.write_bytes(0x1000, &pte_ptr(l0_pa).to_le_bytes())
+            .unwrap(); // VPN[1]=0
+        ram.write_bytes(0x2000, &pte_leaf_rwx(data_pa).to_le_bytes())
+            .unwrap(); // VPN[0]=0 mapped; VPN[0]=1 unmapped (0)
+
+        let data_reads = Arc::new(AtomicUsize::new(0));
+        let port = Arc::new(std::sync::Mutex::new(SpyPort {
+            inner: ValidatedPhysicalAccess::new(NativeRamBackend::new(
+                Arc::new(std::sync::Mutex::new(ram)),
+                0,
+                RAM_SIZE as usize,
+            )),
+            data_reads: data_reads.clone(),
+        }));
+        let mut core = ruscv_sim::RiscvCore::new_with_physical_access(
+            dummy_mem.clone(),
+            dummy_mem.clone(),
+            port.clone(),
+            port,
+        );
+        core.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
+        core.set_ram_window(RAM_BASE, RAM_SIZE as usize);
+        core.reset(0x4000_0000, RAM_BASE);
+        core.state_mut().privilege = ruscv_sim::core::PrivilegeMode::Supervisor;
+        let mstatus_now = core.state().csr.read(0x300).unwrap();
+        core.state_mut()
+            .csr
+            .write(0x300, mstatus_now | ruscv_sim::csr::mstatus::FS_INITIAL)
+            .unwrap();
+        let satp_val = (8u64 << 60) | (RAM_BASE >> 12);
+        core.state_mut().csr.write(0x180, satp_val).unwrap();
+        core.state_mut().regs[8] = 0x4000_0FFF;
+        core.state_mut().regs[9] = 0xDEAD_BEEF_CAFE_BABEu64;
+        core.state_mut()
+            .fpr
+            .write(9, ruscv_sim::Fpr::from_bits(0x1122_3344_5566_7788u64));
+
+        let out = core.step_outcome();
+        assert!(
+            matches!(
+                out,
+                StepOutcome::TrapEntered(ref t)
+                    if t.cause == Trap::Exception(ExceptionCause::LoadPageFault)
+                        && t.mtval == 0x4000_1000
+            ),
+            "{name} (sv39_page1_fault) must trap LoadPageFault with mtval=0x4000_1000, got {out:?}"
+        );
+        assert_eq!(
+            data_reads.load(Ordering::SeqCst),
+            0,
+            "{name} (sv39_page1_fault) must issue zero explicit data reads before second-page translation succeeds"
+        );
+        if is_fp {
+            assert_eq!(core.state().fpr.read(9).bits(), 0x1122_3344_5566_7788u64);
+        } else {
+            assert_eq!(core.state().regs[9], 0xDEAD_BEEF_CAFE_BABEu64);
+        }
+    }
+}
+
+#[test]
+fn rva23_execute_cache_block_op_enforces_budget_debug_mode_and_error_precedence() {
+    use ruscv_sim::ext::{
+        CacheBlockOp, CompositionRoute, ContextStatusClass, EncodingClaim, ExtensionClass,
+        ExtensionDescriptor, ExtensionExecError, ExtensionExecOutcome, ExtensionHost, ExtensionId,
+        ExtensionInstruction, IsaExtension, TransactionBudget,
+    };
+
+    const CUSTOM_CBO_OP: u32 = 0x0000_000B; // custom-0, rs1=x0, rd=x0
+    const TARGET_ADDR: u64 = 0x100;
+
+    #[derive(Debug)]
+    struct CustomCboExt {
+        desc: ExtensionDescriptor,
+        trap_after: bool,
+    }
+    impl IsaExtension for CustomCboExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.desc
+        }
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            host.execute_cache_block_op(CacheBlockOp::Zero, TARGET_ADDR)?;
+            if self.trap_after {
+                return Err(ExtensionExecError::illegal_instruction());
+            }
+            Ok(ExtensionExecOutcome::default())
+        }
+    }
+
+    let make_ext = |budget: TransactionBudget, trap_after: bool| -> Arc<dyn IsaExtension> {
+        Arc::new(CustomCboExt {
+            desc: ExtensionDescriptor {
+                id: ExtensionId::new("custom-cbo-probe", "1.0"),
+                class: ExtensionClass::Custom,
+                encodings: vec![EncodingClaim::new_32(0xFFFF_FFFF, CUSTOM_CBO_OP)],
+                csrs: Vec::new(),
+                has_state: false,
+                context_status: ContextStatusClass::None,
+                program_buffer_eligible: true,
+                budget,
+            },
+            trap_after,
+        })
+    };
+
+    // Case A: zero-budget extension cannot invoke `cbo.zero` (fails with SimulatorFailure, RAM untouched).
+    {
+        let mut mem = SimpleMemory::new(4096);
+        mem.write_bytes(0, &CUSTOM_CBO_OP.to_le_bytes()).unwrap();
+        mem.write_bytes(TARGET_ADDR, &[0xAAu8; 64]).unwrap();
+        let mem = Arc::new(std::sync::Mutex::new(mem));
+        let mut core = ruscv_sim::RiscvCore::new(mem.clone(), mem.clone());
+        core.set_ram_window(0, 4096);
+        core.compose_isa(
+            IsaProfile::Rva23Scalar,
+            vec![make_ext(TransactionBudget::ZERO, false)],
+            CompositionRoute::Bounded,
+        )
+        .unwrap();
+        core.reset(0, 0);
+        let out = core.step_outcome();
+        assert!(
+            matches!(out, StepOutcome::SimulatorFailure(_)),
+            "zero-budget execute_cache_block_op must fail with SimulatorFailure, got {out:?}"
+        );
+        let after = mem.lock().unwrap().read_bytes(TARGET_ADDR, 64).unwrap();
+        assert_eq!(
+            after.as_slice(),
+            &[0xAAu8; 64],
+            "zero-budget CBO must not zero RAM"
+        );
+    }
+
+    // Case B: program-buffer-eligible caller with full budget is still rejected in Debug Mode
+    // (cmderr = 3, RAM untouched).
+    {
+        let mut mem = SimpleMemory::new(4096);
+        mem.write_bytes(0, &0x0000_0013u32.to_le_bytes()).unwrap();
+        mem.write_bytes(TARGET_ADDR, &[0xBBu8; 64]).unwrap();
+        let mem = Arc::new(std::sync::Mutex::new(mem));
+        let mut core = ruscv_sim::RiscvCore::new(mem.clone(), mem.clone());
+        core.set_ram_window(0, 4096);
+        core.compose_isa(
+            IsaProfile::Rva23Scalar,
+            vec![make_ext(
+                TransactionBudget {
+                    max_data_translations: 1,
+                    max_data_transactions: 8,
+                },
+                false,
+            )],
+            CompositionRoute::Bounded,
+        )
+        .unwrap();
+        core.reset(0, 0);
+        let mut dm = ruscv_sim::DebugModule::new();
+        dm.dmi_write(&mut core, 0x10, 0x8000_0001); // dmactive + haltreq
+        assert!(matches!(
+            core.step_outcome(),
+            StepOutcome::DebugHalted { .. }
+        ));
+        dm.dmi_write(&mut core, 0x20, CUSTOM_CBO_OP); // progbuf0
+        dm.dmi_write(&mut core, 0x21, 0x0010_0073); // ebreak
+        dm.dmi_write(&mut core, 0x17, (3 << 20) | (1 << 18)); // postexec
+        while dm.busy() {
+            let _ = dm.advance(&mut core);
+        }
+        let cmderr = (dm.dmi_read(&mut core, 0x16) >> 8) & 0x7;
+        assert_eq!(
+            cmderr, 3,
+            "execute_cache_block_op inside Debug Mode program buffer must fail with cmderr=3"
+        );
+        let after = mem.lock().unwrap().read_bytes(TARGET_ADDR, 64).unwrap();
+        assert_eq!(
+            after.as_slice(),
+            &[0xBBu8; 64],
+            "Debug Mode CBO must not zero RAM"
+        );
+    }
+
+    // Case C: returning a trap after a committed CBO must not be discarded (becomes
+    // SimulatorFailure) and must NOT have retired the instruction (pre-step pc and minstret
+    // remain unchanged).
+    {
+        let mut mem = SimpleMemory::new(4096);
+        mem.write_bytes(0, &CUSTOM_CBO_OP.to_le_bytes()).unwrap();
+        mem.write_bytes(TARGET_ADDR, &[0xCCu8; 64]).unwrap();
+        let mem = Arc::new(std::sync::Mutex::new(mem));
+        let mut core = ruscv_sim::RiscvCore::new(mem.clone(), mem.clone());
+        core.set_ram_window(0, 4096);
+        core.compose_isa(
+            IsaProfile::Rva23Scalar,
+            vec![make_ext(
+                TransactionBudget {
+                    max_data_translations: 1,
+                    max_data_transactions: 8,
+                },
+                true,
+            )],
+            CompositionRoute::Bounded,
+        )
+        .unwrap();
+        core.reset(0, 0);
+        let minstret_before = core.state().csr.read(0xB02).unwrap();
+        let out = core.step_outcome();
+        assert!(
+            matches!(out, StepOutcome::SimulatorFailure(_)),
+            "handler trap after committed CBO must produce SimulatorFailure, got {out:?}"
+        );
+        assert_eq!(
+            core.state().pc,
+            0,
+            "SimulatorFailure after committed CBO must preserve pre-step PC"
+        );
+        assert_eq!(
+            core.state().csr.read(0xB02).unwrap(),
+            minstret_before,
+            "SimulatorFailure after committed CBO must not increment minstret"
+        );
+    }
+
+    // Case D: a 16-bit compressed extension delegating a CBO must retire with
+    // instruction_length == 2 and advance PC by 2 (not 4).
+    {
+        const DRAFT_CBO_16: u16 = 0x0000; // unclaimed reserved 16-bit parcel
+        let ext_16: Arc<dyn IsaExtension> = Arc::new(CustomCboExt {
+            desc: ExtensionDescriptor {
+                id: ExtensionId::new("draft-cbo-16", "0.1"),
+                class: ExtensionClass::StandardOrDraft {
+                    spec_name: "DraftCbo16".into(),
+                    spec_version: "0.1".into(),
+                    ratified: false,
+                    misa_bit: None,
+                },
+                encodings: vec![EncodingClaim::new_16(0xFFFF, DRAFT_CBO_16)],
+                csrs: Vec::new(),
+                has_state: false,
+                context_status: ContextStatusClass::None,
+                program_buffer_eligible: false,
+                budget: TransactionBudget {
+                    max_data_translations: 1,
+                    max_data_transactions: 8,
+                },
+            },
+            trap_after: false,
+        });
+        let mut mem = SimpleMemory::new(4096);
+        mem.write_bytes(0, &DRAFT_CBO_16.to_le_bytes()).unwrap();
+        mem.write_bytes(2, &0x0001u16.to_le_bytes()).unwrap(); // c.nop at PC=2
+        mem.write_bytes(TARGET_ADDR, &[0xDDu8; 64]).unwrap();
+        let mem = Arc::new(std::sync::Mutex::new(mem));
+        let mut core = ruscv_sim::RiscvCore::new(mem.clone(), mem.clone());
+        core.set_ram_window(0, 4096);
+        core.compose_isa(
+            IsaProfile::Rva23Scalar,
+            vec![ext_16],
+            CompositionRoute::Bounded,
+        )
+        .unwrap();
+        core.reset(0, 0);
+        let out = core.step_outcome();
+        assert!(
+            matches!(
+                out,
+                StepOutcome::InstructionRetired(ref r)
+                    if r.instruction_length == 2 && r.next_pc == 2
+            ),
+            "16-bit extension delegating CBO must retire with length=2 and next_pc=2, got {out:?}"
+        );
+        assert_eq!(core.state().pc, 2);
+        let after = mem.lock().unwrap().read_bytes(TARGET_ADDR, 64).unwrap();
+        assert_eq!(after.as_slice(), &[0u8; 64], "16-bit CBO must zero RAM");
     }
 }

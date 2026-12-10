@@ -10,6 +10,11 @@ pub mod zawrs;
 pub mod zba;
 pub mod zbb;
 pub mod zbs;
+pub mod zcb;
+pub mod zcmop;
+pub mod zfa;
+pub mod zfhmin;
+pub mod zicbom;
 pub mod zicond;
 pub mod zimop;
 
@@ -17,6 +22,11 @@ pub use zawrs::{zawrs_extension, ZawrsExtension};
 pub use zba::{zba_extension, ZbaExtension};
 pub use zbb::{zbb_extension, ZbbExtension};
 pub use zbs::{zbs_extension, ZbsExtension};
+pub use zcb::{zcb_extension, ZcbExtension};
+pub use zcmop::{zcmop_extension, ZcmopExtension};
+pub use zfa::{zfa_extension, ZfaExtension};
+pub use zfhmin::{zfhmin_extension, ZfhminExtension};
+pub use zicbom::{zicbom_extension, ZicbomExtension};
 pub use zicond::{zicond_extension, ZicondExtension};
 pub use zimop::{zimop_extension, ZimopExtension};
 
@@ -486,6 +496,12 @@ pub enum FastScalarRrOp {
     Bset = 34,
     /// `Zimop` `mop.r.*` / `mop.rr.*`: writes `0` to `rd`.
     Zero = 35,
+    /// `Zcb` `c.mul`: `r1.wrapping_mul(r2)`.
+    Mul = 36,
+    /// `Zcb` `c.zext.b`: `r1 & 0xFF`.
+    ZextB = 37,
+    /// `Zcb` `c.not`: `!r1`.
+    Not = 38,
 }
 
 impl FastScalarRrOp {
@@ -529,6 +545,9 @@ impl FastScalarRrOp {
             33 => Self::Binv,
             34 => Self::Bset,
             35 => Self::Zero,
+            36 => Self::Mul,
+            37 => Self::ZextB,
+            38 => Self::Not,
             _ => return None,
         })
     }
@@ -617,6 +636,9 @@ impl FastScalarRrOp {
             Self::Binv => r1 ^ (1u64 << (r2 & 63)),
             Self::Bset => r1 | (1u64 << (r2 & 63)),
             Self::Zero => 0,
+            Self::Mul => r1.wrapping_mul(r2),
+            Self::ZextB => r1 & 0xFF,
+            Self::Not => !r1,
         }
     }
 }
@@ -791,6 +813,15 @@ pub struct ExtensionStoreChunk {
     pub bytes: [u8; 8],
 }
 
+/// Cache-block management/zeroing operation dispatched via [`ExtensionHost::execute_cache_block_op`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheBlockOp {
+    Inval,
+    Clean,
+    Flush,
+    Zero,
+}
+
 /// Hart-mediated execution context passed to [`IsaExtension::execute`].
 ///
 /// Extensions never access host RAM pointers directly; every memory access traverses Sv39
@@ -813,6 +844,24 @@ pub trait ExtensionHost {
     /// Writes GPR `x0..x31` (`x0` writes are ignored; non-zero writes are recorded for observation).
     fn write_gpr(&mut self, index: u8, value: u64);
 
+    /// Reads raw 64-bit FPR `f0..f31` (including NaN-boxing upper bits).
+    fn read_fpr(&self, index: u8) -> u64;
+    /// Writes raw 64-bit FPR `f0..f31` and marks `mstatus.FS = Dirty` (updating `SD`).
+    fn write_fpr(&mut self, index: u8, bits: u64);
+    /// Reads current `fcsr` (`frm` in bits 7:5, `fflags` in bits 4:0).
+    fn read_fcsr(&self) -> u32;
+    /// Accrues exception flags (`fflags` bits 4:0) into `fcsr` and marks `mstatus.FS = Dirty`
+    /// when `flags != 0` (also recording the `fflags` write for observation).
+    fn accrue_fflags(&mut self, flags: u8);
+
+    /// Executes a Hart-mediated cache-block operation (`Zicbom`/`Zicboz`) at `vaddr`,
+    /// enforcing `menvcfg`/`senvcfg`, Sv39 permissions, and 64-byte block coherence.
+    fn execute_cache_block_op(
+        &mut self,
+        op: CacheBlockOp,
+        vaddr: u64,
+    ) -> Result<(), ExtensionExecError>;
+
     /// Sets the next architectural PC (marks `branch_taken = true`). Checks `IALIGN` legality
     /// and rejects control transfers in Debug Mode program buffers.
     fn set_next_pc(&mut self, target: u64) -> Result<(), ExtensionExecError>;
@@ -824,6 +873,10 @@ pub trait ExtensionHost {
 
     /// Translates `vaddr` and loads `width` bytes through the Hart's physical data port.
     fn load(&mut self, vaddr: u64, width: PhysicalWidth) -> Result<[u8; 8], ExtensionExecError>;
+
+    /// Translates both bytes of an unaligned halfword (`vaddr` and `vaddr + 1`), verifies both
+    /// lie in reversible RAM before issuing either read, and returns the little-endian `u16`.
+    fn load_misaligned_halfword(&mut self, vaddr: u64) -> Result<u16, ExtensionExecError>;
 
     /// Translates `vaddr` and stores `width` bytes through the Hart's physical data port.
     fn store(

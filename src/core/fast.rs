@@ -514,7 +514,7 @@ impl FastBlockCache {
         let allows_compressed = self.isa.allows_compressed();
         let rva23_scalar = self.isa.has_rva23_scalar();
         let compressed_decoder = if self.isa.has_zcd() {
-            CompressedDecoder::with_profile(ZcaProfile::Zcd).with_rva23_scalar(rva23_scalar)
+            CompressedDecoder::with_profile(ZcaProfile::Zcd)
         } else {
             CompressedDecoder::new()
         };
@@ -545,20 +545,7 @@ impl FastBlockCache {
                         };
                         (op, 2u8)
                     }
-                    Ok(decoded) => {
-                        let Some(mut op) = self.try_lower_ext_fast(
-                            extensions,
-                            decoded.raw,
-                            4,
-                            byte_off as u8,
-                            guard_mask,
-                        ) else {
-                            break;
-                        };
-                        op.len = 2;
-                        (op, 2u8)
-                    }
-                    Err(_) => {
+                    _ => {
                         let Some(op) = self.try_lower_ext_fast(
                             extensions,
                             u32::from(parcel),

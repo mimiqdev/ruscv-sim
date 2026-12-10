@@ -63,14 +63,20 @@ pub enum IsaProfile {
 
 impl IsaProfile {
     /// Built-in extension modules enabled by default for this profile's composition recipe
-    /// (ADR-0005 §2.1.1). `Rva23Scalar` mounts the migrated ratified `Zba`, `Zbb`, `Zbs`,
-    /// `Zicond`, `Zimop`, and `Zawrs` modules.
+    /// (ADR-0005 §2.1.1). `Rva23Scalar` mounts all 11 migrated ratified RVA23 scalar modules:
+    /// `Zba`, `Zbb`, `Zbs`, `Zcb`, `Zcmop`, `Zfa`, `Zfhmin`, `Zicbom`/`Zicboz`, `Zicond`,
+    /// `Zimop`, and `Zawrs`.
     pub fn builtin_extensions(self) -> Vec<Arc<dyn crate::ext::IsaExtension>> {
         match self {
             Self::Rva23Scalar => vec![
                 crate::ext::zba_extension(),
                 crate::ext::zbb_extension(),
                 crate::ext::zbs_extension(),
+                crate::ext::zcb_extension(),
+                crate::ext::zcmop_extension(),
+                crate::ext::zfa_extension(),
+                crate::ext::zfhmin_extension(),
+                crate::ext::zicbom_extension(),
                 crate::ext::zicond_extension(),
                 crate::ext::zimop_extension(),
                 crate::ext::zawrs_extension(),

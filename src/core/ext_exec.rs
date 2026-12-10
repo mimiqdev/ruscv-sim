@@ -50,6 +50,12 @@ struct HartExtensionHost<'a> {
     latched_unknown_completion: Option<String>,
     latched_simulator_failure: Option<(SimulatorFailureKind, String)>,
     latched_trap: Option<(ExceptionCause, u64)>,
+    /// True once a Hart-mediated cache-block operation succeeded (retirement is deferred until
+    /// `ext.execute` returns so pre-step `pc`/`minstret` are preserved on handler error and the
+    /// caller's `instruction_length` is honored).
+    executed_cbo: bool,
+    /// Optional delegated Hart `StepOutcome` produced by a failed/trapping `execute_cache_block_op`.
+    delegated_outcome: Option<StepOutcome>,
 }
 
 impl<'a> HartExtensionHost<'a> {
@@ -106,6 +112,11 @@ impl<'a> HartExtensionHost<'a> {
         if self.issued_non_reversible_read {
             return Err(self.latch_failure(
                 "extension issued a fallible access after a non-reversible device read".to_string(),
+            ));
+        }
+        if self.executed_cbo || self.delegated_outcome.is_some() {
+            return Err(self.latch_failure(
+                "extension issued a host access after a cache-block operation".to_string(),
             ));
         }
         Ok(())
@@ -579,6 +590,87 @@ impl ExtensionHost for HartExtensionHost<'_> {
         }
     }
 
+    fn read_fpr(&self, index: u8) -> u64 {
+        self.staged.fpr.read((index & 0x1f) as usize).bits()
+    }
+
+    fn write_fpr(&mut self, index: u8, bits: u64) {
+        self.staged
+            .fpr
+            .write((index & 0x1f) as usize, crate::fpu::Fpr::from_bits(bits));
+        self.staged.mark_fs_dirty();
+    }
+
+    fn read_fcsr(&self) -> u32 {
+        self.staged.fcsr.read()
+    }
+
+    fn accrue_fflags(&mut self, flags: u8) {
+        let masked = flags & 0x1f;
+        if masked == 0 {
+            return;
+        }
+        let next = self.staged.fcsr.flags_bits() | masked;
+        self.staged.fcsr.write_flags_bits(next);
+        self.staged
+            .csr
+            .observe_fp_csr_write(super::FpCsrAlias::Fflags, u64::from(next));
+        self.staged.mark_fs_dirty();
+    }
+
+    fn execute_cache_block_op(
+        &mut self,
+        op: crate::ext::CacheBlockOp,
+        vaddr: u64,
+    ) -> Result<(), ExtensionExecError> {
+        self.check_can_issue_access()?;
+        if self.core.debug_word.is_some() {
+            let illegal_tval = if self.instruction_length == 2 {
+                u64::from(self.instruction)
+            } else {
+                self.core.illegal_word_tval(self.instruction)
+            };
+            return Err(self.latch_trap(ExceptionCause::IllegalInstruction, illegal_tval));
+        }
+        if !self.pending_stores.is_empty()
+            || !self.committed_rollbacks.is_empty()
+            || self.gpr_destinations != 0
+            || self.delegated_outcome.is_some()
+        {
+            return Err(self.latch_failure(
+                "execute_cache_block_op must be the sole operation in an instruction".to_string(),
+            ));
+        }
+        // Charge the caller's declared transaction budget before issuing any physical access:
+        // 1 Sv39 translation + 8 doubleword writes for `cbo.zero`, or up to 2 boundary probes
+        // for `cbo.{inval,clean,flush}` (ADR-0005 §2.1.6).
+        let data_tx = if matches!(op, crate::ext::CacheBlockOp::Zero) {
+            8
+        } else {
+            2
+        };
+        self.check_budget(1, data_tx)?;
+        let cbo_op = match op {
+            crate::ext::CacheBlockOp::Inval => crate::isa::rva23::CboOp::Inval,
+            crate::ext::CacheBlockOp::Clean => crate::isa::rva23::CboOp::Clean,
+            crate::ext::CacheBlockOp::Flush => crate::isa::rva23::CboOp::Flush,
+            crate::ext::CacheBlockOp::Zero => crate::isa::rva23::CboOp::Zero,
+        };
+        match self
+            .core
+            .execute_cbo_op_raw(cbo_op, vaddr, self.pc_before, self.instruction)
+        {
+            Ok(()) => {
+                self.executed_cbo = true;
+                Ok(())
+            }
+            Err(outcome) => {
+                self.delegated_outcome = Some(outcome);
+                Ok(())
+            }
+        }
+    }
+
     fn set_next_pc(&mut self, target: u64) -> Result<(), ExtensionExecError> {
         self.check_can_issue_access()?;
         if self.core.debug_word.is_some() {
@@ -629,6 +721,42 @@ impl ExtensionHost for HartExtensionHost<'_> {
             self.issued_non_reversible_read = true;
         }
         Ok(bytes)
+    }
+
+    fn load_misaligned_halfword(&mut self, vaddr: u64) -> Result<u16, ExtensionExecError> {
+        self.check_can_issue_access()?;
+        let va1 = vaddr.wrapping_add(1);
+        let pa0 = self.translate_data(vaddr, translation::AccessKind::Load)?;
+        let pa1 = self.translate_data(va1, translation::AccessKind::Load)?;
+        // Zicclsm misaligned scalar loads are defined only over regular reversible RAM
+        // (never MMIO devices); validate both bytes before issuing either physical read.
+        self.require_reversible_target(
+            vaddr,
+            pa0,
+            PhysicalWidth::Byte,
+            ExceptionCause::LoadAccessFault,
+        )?;
+        self.require_reversible_target(
+            va1,
+            pa1,
+            PhysicalWidth::Byte,
+            ExceptionCause::LoadAccessFault,
+        )?;
+        let b0 = self.raw_read(
+            vaddr,
+            pa0,
+            PhysicalWidth::Byte,
+            true,
+            ExceptionCause::LoadAccessFault,
+        )?[0];
+        let b1 = self.raw_read(
+            va1,
+            pa1,
+            PhysicalWidth::Byte,
+            true,
+            ExceptionCause::LoadAccessFault,
+        )?[0];
+        Ok(u16::from_le_bytes([b0, b1]))
     }
 
     fn store(
@@ -763,23 +891,6 @@ impl RiscvCore {
         instruction: u32,
         instruction_length: u8,
     ) -> StepOutcome {
-        self.execute_extension_instruction_with_raw(
-            matched,
-            pc_before,
-            instruction,
-            instruction,
-            instruction_length,
-        )
-    }
-
-    pub(super) fn execute_extension_instruction_with_raw(
-        &mut self,
-        matched: MatchedExtension,
-        pc_before: u64,
-        instruction: u32,
-        dispatch_raw: u32,
-        instruction_length: u8,
-    ) -> StepOutcome {
         let Some(registry) = self.extensions.clone() else {
             return self.enter_trap(
                 Trap::Exception(ExceptionCause::IllegalInstruction),
@@ -835,7 +946,7 @@ impl RiscvCore {
         }
 
         let ext_instr = ExtensionInstruction {
-            raw: dispatch_raw,
+            raw: instruction,
             length: matched.claim.length,
             claim_index: matched.claim_index,
         };
@@ -848,6 +959,7 @@ impl RiscvCore {
             latched_failure,
             latched_trap,
             staged_effects,
+            delegated_outcome,
         ) = {
             let mut host = HartExtensionHost {
                 core: self,
@@ -870,60 +982,126 @@ impl RiscvCore {
                 latched_unknown_completion: None,
                 latched_simulator_failure: None,
                 latched_trap: None,
+                executed_cbo: false,
+                delegated_outcome: None,
             };
             let mut res = ext.execute(ext_instr, &mut host);
 
-            // Hart-latched unknown completion, simulator failure, and architectural host faults
-            // take strict precedence over whatever the extension handler returned (ADR-0005 §2.1.6, §2.2.2).
-            if host.latched_unknown_completion.is_none() && host.latched_simulator_failure.is_none()
-            {
-                if host.issued_non_reversible_read {
-                    if let Err(ExtensionExecError::UnknownCompletion(ref msg)) = res {
-                        let _ = host.latch_unknown(msg.clone());
-                    } else if matches!(res, Err(ExtensionExecError::Trap { .. }))
-                        || host.latched_trap.is_some()
-                    {
-                        let _ = host.latch_failure(
-                            "extension trapped after issuing a non-reversible device read"
-                                .to_string(),
-                        );
-                    }
-                }
+            if let Some(delegated) = host.delegated_outcome.take() {
+                // CBO already trapped or failed; preserve latched/handler-returned
+                // UnknownCompletion / SimulatorFailure precedence over the delegated trap.
                 if host.latched_unknown_completion.is_none()
                     && host.latched_simulator_failure.is_none()
                 {
-                    if host.latched_trap.is_none() && res.is_ok() {
-                        if let Err(commit_err) = host.commit_pending_stores() {
-                            res = Err(commit_err);
-                            if !host.committed_rollbacks.is_empty()
-                                && host.latched_unknown_completion.is_none()
-                                && host.latched_simulator_failure.is_none()
-                            {
-                                if let Err(rb_err) = host.rollback_committed() {
-                                    res = Err(rb_err);
+                    match &res {
+                        Err(ExtensionExecError::UnknownCompletion(msg)) => {
+                            let _ = host.latch_unknown(msg.clone());
+                        }
+                        Err(ExtensionExecError::SimulatorFailure(msg)) => {
+                            let _ = host.latch_failure(msg.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                let final_delegated = if host.latched_unknown_completion.is_some()
+                    || host.latched_simulator_failure.is_some()
+                {
+                    None
+                } else {
+                    Some(delegated)
+                };
+                (
+                    res,
+                    0,
+                    false,
+                    host.latched_unknown_completion.take(),
+                    host.latched_simulator_failure.take(),
+                    None,
+                    Vec::new(),
+                    final_delegated,
+                )
+            } else {
+                // Hart-latched unknown completion, simulator failure, and architectural host faults
+                // take strict precedence over whatever the extension handler returned (ADR-0005 §2.1.6, §2.2.2).
+                if host.latched_unknown_completion.is_none()
+                    && host.latched_simulator_failure.is_none()
+                {
+                    if host.executed_cbo {
+                        match &res {
+                            Err(ExtensionExecError::UnknownCompletion(msg)) => {
+                                let _ = host.latch_unknown(msg.clone());
+                            }
+                            Err(ExtensionExecError::SimulatorFailure(msg)) => {
+                                let _ = host.latch_failure(msg.clone());
+                            }
+                            Err(ExtensionExecError::Trap { .. }) => {
+                                let _ = host.latch_failure(
+                                    "extension trapped after committed cache-block operation"
+                                        .to_string(),
+                                );
+                            }
+                            Ok(_) if host.latched_trap.is_some() => {
+                                let _ = host.latch_failure(
+                                    "extension trapped after committed cache-block operation"
+                                        .to_string(),
+                                );
+                            }
+                            Ok(_) => {}
+                        }
+                    }
+                    if host.issued_non_reversible_read {
+                        if let Err(ExtensionExecError::UnknownCompletion(ref msg)) = res {
+                            let _ = host.latch_unknown(msg.clone());
+                        } else if matches!(res, Err(ExtensionExecError::Trap { .. }))
+                            || host.latched_trap.is_some()
+                        {
+                            let _ = host.latch_failure(
+                                "extension trapped after issuing a non-reversible device read"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    if host.latched_unknown_completion.is_none()
+                        && host.latched_simulator_failure.is_none()
+                    {
+                        if host.latched_trap.is_none() && res.is_ok() {
+                            if let Err(commit_err) = host.commit_pending_stores() {
+                                res = Err(commit_err);
+                                if !host.committed_rollbacks.is_empty()
+                                    && host.latched_unknown_completion.is_none()
+                                    && host.latched_simulator_failure.is_none()
+                                {
+                                    if let Err(rb_err) = host.rollback_committed() {
+                                        res = Err(rb_err);
+                                    }
                                 }
                             }
-                        }
-                    } else if !host.committed_rollbacks.is_empty() {
-                        // Handler failed or a host architectural fault was latched after an earlier
-                        // committed store: roll back the whole instruction before entering any guest trap.
-                        if let Err(rb_err) = host.rollback_committed() {
-                            res = Err(rb_err);
+                        } else if !host.committed_rollbacks.is_empty() {
+                            // Handler failed or a host architectural fault was latched after an earlier
+                            // committed store: roll back the whole instruction before entering any guest trap.
+                            if let Err(rb_err) = host.rollback_committed() {
+                                res = Err(rb_err);
+                            }
                         }
                     }
                 }
-            }
 
-            (
-                res,
-                host.gpr_destinations,
-                host.wrote_ram,
-                host.latched_unknown_completion,
-                host.latched_simulator_failure,
-                host.latched_trap,
-                host.staged_memory_effects,
-            )
+                (
+                    res,
+                    host.gpr_destinations,
+                    host.wrote_ram,
+                    host.latched_unknown_completion,
+                    host.latched_simulator_failure,
+                    host.latched_trap,
+                    host.staged_memory_effects,
+                    None,
+                )
+            }
         };
+
+        if let Some(outcome) = delegated_outcome {
+            return outcome;
+        }
 
         if let Some(msg) = latched_unknown {
             return self.unresolved_physical_failure(pc_before, msg);

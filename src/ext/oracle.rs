@@ -262,35 +262,6 @@ const BASE_FD_32: &[(u32, u32)] = &[
     (0xFDF0_707F, 0xF000_0053),
 ];
 
-/// Exact-encoding `(mask, match_bits)` patterns added by `IsaProfile::Rva23Scalar`
-/// that remain in the base decoder (Phase 2B migrated `Zba`, `Zbb`, `Zbs`, `Zicond`,
-/// `Zimop`, and `Zawrs` into built-in `IsaExtension` modules).
-const BASE_RVA23_SCALAR_32: &[(u32, u32)] = &[
-    // Zicbom / Zicboz (MISC-MEM funct3=2, rd=0, imm12 in {0,1,2,4})
-    (0xFFF0_7FFF, 0x0000_200F), // cbo.inval
-    (0xFFF0_7FFF, 0x0010_200F), // cbo.clean
-    (0xFFF0_7FFF, 0x0020_200F), // cbo.flush
-    (0xFFF0_7FFF, 0x0040_200F), // cbo.zero
-    // Zfhmin: FLH, FSH, FMV.X.H, FMV.H.X, FCVT.{S,D}.H, FCVT.H.{S,D}
-    (0x0000_707F, 0x0000_1007), // FLH
-    (0x0000_707F, 0x0000_1027), // FSH
-    (0xFFF0_707F, 0xE400_0053), // FMV.X.H (funct7=0x72, rs2=0, funct3=0)
-    (0xFFF0_707F, 0xF400_0053), // FMV.H.X (funct7=0x7A, rs2=0, funct3=0)
-    (0xFFF0_007F, 0x4020_0053), // FCVT.S.H
-    (0xFFF0_007F, 0x4220_0053), // FCVT.D.H
-    (0xFFF0_007F, 0x4400_0053), // FCVT.H.S
-    (0xFFF0_007F, 0x4410_0053), // FCVT.H.D
-    // Zfa: FLI.{S,D}, FMINM/FMAXM.{S,D}, FROUND/FROUNDNX.{S,D}, FCVTMOD.W.D, FLEQ/FLTQ.{S,D}
-    (0xFDF0_707F, 0xF010_0053), // FLI.{S,D} (funct7[6:2]=0x1E, rs2=1, funct3=0)
-    (0xFC00_707F, 0x2800_2053), // FMINM.{S,D}
-    (0xFC00_707F, 0x2800_3053), // FMAXM.{S,D}
-    (0xFDF0_007F, 0x4040_0053), // FROUND.{S,D} (rs2=4)
-    (0xFDF0_007F, 0x4050_0053), // FROUNDNX.{S,D} (rs2=5)
-    (0xFFF0_707F, 0xC280_1053), // FCVTMOD.W.D (Double, rs2=8, rm=RTZ=1)
-    (0xFC00_707F, 0xA000_4053), // FLEQ.{S,D}
-    (0xFC00_707F, 0xA000_5053), // FLTQ.{S,D}
-];
-
 /// Checks whether a 16-bit or 32-bit encoding claim overlaps ANY exact encoding occupied by `isa`.
 /// Returns an example colliding instruction word if a collision exists.
 pub fn find_base_encoding_collision(isa: IsaProfile, claim: EncodingClaim) -> Option<u32> {
@@ -303,7 +274,6 @@ pub fn find_base_encoding_collision(isa: IsaProfile, claim: EncodingClaim) -> Op
                 crate::isa::rv64c::CompressedDecoder::with_profile(
                     crate::isa::rv64c::ZcaProfile::Zcd,
                 )
-                .with_rva23_scalar(isa.has_rva23_scalar())
             } else {
                 crate::isa::rv64c::CompressedDecoder::new()
             };
@@ -323,13 +293,6 @@ pub fn find_base_encoding_collision(isa: IsaProfile, claim: EncodingClaim) -> Op
             }
             if isa.has_fp() {
                 for &(m, v) in BASE_FD_32 {
-                    if let Some(ex) = pattern_overlap_example(claim.mask, claim.match_bits, m, v) {
-                        return Some(ex);
-                    }
-                }
-            }
-            if isa.has_rva23_scalar() {
-                for &(m, v) in BASE_RVA23_SCALAR_32 {
                     if let Some(ex) = pattern_overlap_example(claim.mask, claim.match_bits, m, v) {
                         return Some(ex);
                     }
