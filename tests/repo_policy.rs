@@ -1254,10 +1254,9 @@ fn has_matching_angle(tokens: &[(RustToken<'_>, usize)], start: usize) -> bool {
     false
 }
 
-fn find_forbidden_crate_refs(text: &str, forbidden_roots: &[&str]) -> Vec<(usize, String)> {
-    let stripped = strip_rust_non_code(text);
-    let tokens = rust_tokens(&stripped);
-    let mut hits = Vec::new();
+fn non_test_tokens<'a>(stripped: &'a str) -> Vec<(RustToken<'a>, usize)> {
+    let tokens = rust_tokens(stripped);
+    let mut out = Vec::new();
     let mut i = 0usize;
     let mut has_cfg_test = false;
 
@@ -1367,6 +1366,26 @@ fn find_forbidden_crate_refs(text: &str, forbidden_roots: &[&str]) -> Vec<(usize
             continue;
         }
 
+        out.push((
+            match tokens[i].0 {
+                RustToken::Ident(s) => RustToken::Ident(s),
+                RustToken::Punct(c) => RustToken::Punct(c),
+            },
+            tokens[i].1,
+        ));
+        i += 1;
+    }
+
+    out
+}
+
+fn find_forbidden_crate_refs(text: &str, forbidden_roots: &[&str]) -> Vec<(usize, String)> {
+    let stripped = strip_rust_non_code(text);
+    let tokens = non_test_tokens(&stripped);
+    let mut hits = Vec::new();
+    let mut i = 0usize;
+
+    while i < tokens.len() {
         if tokens[i].0 == RustToken::Ident("crate")
             && matches!(tokens.get(i + 1), Some((RustToken::Punct(':'), _)))
             && matches!(tokens.get(i + 2), Some((RustToken::Punct(':'), _)))
@@ -1417,6 +1436,85 @@ fn find_forbidden_crate_refs(text: &str, forbidden_roots: &[&str]) -> Vec<(usize
         }
 
         i += 1;
+    }
+
+    hits
+}
+
+fn find_extension_host_impl_lines(text: &str) -> Vec<usize> {
+    let stripped = strip_rust_non_code(text);
+    let tokens = non_test_tokens(&stripped);
+    let mut lines = Vec::new();
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        if tokens[i].0 == RustToken::Ident("impl") {
+            let impl_line = tokens[i].1;
+            let mut k = i + 1;
+            let mut paren = 0usize;
+            let mut bracket = 0usize;
+            let mut angle = 0usize;
+            let mut found = false;
+            while k < tokens.len() {
+                match tokens[k].0 {
+                    RustToken::Punct('(') => paren += 1,
+                    RustToken::Punct(')') => paren = paren.saturating_sub(1),
+                    RustToken::Punct('[') => bracket += 1,
+                    RustToken::Punct(']') => bracket = bracket.saturating_sub(1),
+                    RustToken::Punct('<') => angle += 1,
+                    RustToken::Punct('>')
+                        if angle > 0
+                            && !matches!(
+                                tokens.get(k.saturating_sub(1)),
+                                Some((RustToken::Punct('=' | '-'), _))
+                            ) =>
+                    {
+                        angle -= 1;
+                    }
+                    RustToken::Punct('{' | ';') if paren == 0 && bracket == 0 && angle == 0 => {
+                        break;
+                    }
+                    RustToken::Ident("ExtensionHost")
+                        if paren == 0
+                            && bracket == 0
+                            && angle == 0
+                            && matches!(tokens.get(k + 1), Some((RustToken::Ident("for"), _))) =>
+                    {
+                        found = true;
+                    }
+                    _ => {}
+                }
+                k += 1;
+            }
+            if found {
+                lines.push(impl_line);
+            }
+            i = k;
+            continue;
+        }
+        i += 1;
+    }
+
+    lines
+}
+
+fn find_ext_submodule_refs(text: &str, ext_submodules: &[String]) -> Vec<(usize, String)> {
+    let stripped = strip_rust_non_code(text);
+    let tokens = non_test_tokens(&stripped);
+    let mut hits = Vec::new();
+
+    for (tok, line) in tokens {
+        if let RustToken::Ident(raw) = tok {
+            let lower = raw.strip_prefix("r#").unwrap_or(raw).to_ascii_lowercase();
+            let matches_ext = ext_submodules.iter().any(|m| {
+                lower == *m
+                    || (m.len() >= 3 && lower.contains(m.as_str()))
+                    || lower.split('_').any(|seg| seg == m)
+            });
+            if matches_ext {
+                hits.push((line, raw.to_string()));
+            }
+        }
     }
 
     hits
@@ -1572,5 +1670,110 @@ fn adr_0003_module_dependency_direction() {
         violations.is_empty(),
         "ADR-0003 layer dependency violations in non-test `src/`:\n{}",
         violations.join("\n")
+    );
+}
+
+#[test]
+fn anti_drift_scanners_ignore_cfg_test_and_catch_violations() {
+    let host_sample = r#"
+// impl ExtensionHost for CommentHost {}
+const S: &str = "impl ExtensionHost for StringHost {}";
+
+#[cfg(test)]
+mod tests {
+    impl crate::ext::ExtensionHost for TestHost {}
+}
+
+struct Foo;
+impl Foo {
+    fn uses_host(_h: &dyn ExtensionHost) {}
+}
+
+impl<'a> ExtensionHost for HartExtensionHost<'a> {}
+impl<'a> crate::ext::ExtensionHost for FastBatchHost<'a> {}
+"#;
+    assert_eq!(find_extension_host_impl_lines(host_sample), vec![15, 16]);
+
+    let fast_sample = r#"
+// use crate::ext::zicond;
+const S: &str = "rvv";
+
+#[cfg(test)]
+mod tests {
+    use crate::ext::rvv;
+    fn check() { let _ = ZicondExtension::new(); }
+}
+
+fn prod(x: u64) -> u64 {
+    let _ = crate::ext::zba::zba_extension();
+    x
+}
+"#;
+    let mods = vec!["rvv".to_string(), "zicond".to_string(), "zba".to_string()];
+    assert_eq!(
+        find_ext_submodule_refs(fast_sample, &mods),
+        vec![(12, "zba".to_string()), (12, "zba_extension".to_string()),]
+    );
+}
+
+#[test]
+fn core_has_exactly_one_extension_host_impl() {
+    let mut impls = Vec::new();
+    for path in files() {
+        let name = rel(&path);
+        if !name.starts_with("src/core/") || !name.ends_with(".rs") || is_dedicated_test_file(&name)
+        {
+            continue;
+        }
+        let text = read(&path);
+        for line in find_extension_host_impl_lines(&text) {
+            impls.push(format!("{name}:{line}"));
+        }
+    }
+    assert_eq!(
+        impls.len(),
+        1,
+        "expected exactly one non-test `impl ... ExtensionHost for` under `src/core/`, found: {impls:?}"
+    );
+}
+
+#[test]
+fn fast_rs_does_not_reference_concrete_extension_submodules() {
+    let mut ext_submodules: Vec<String> = [
+        "rvv", "zicond", "zba", "zbb", "zbs", "zcb", "zcmop", "zfa", "zfhmin", "zicbom", "zimop",
+        "zawrs",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    if let Ok(entries) = fs::read_dir(root().join("src/ext")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let rel_path = rel(&path);
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if is_dedicated_test_file(&rel_path) || stem == "mod" || stem == "oracle" {
+                continue;
+            }
+            if path.is_dir() || path.extension().is_some_and(|e| e == "rs") {
+                let lower = stem.to_ascii_lowercase();
+                if !ext_submodules.contains(&lower) {
+                    ext_submodules.push(lower);
+                }
+            }
+        }
+    }
+
+    let fast_path = root().join("src/core/fast.rs");
+    let hits = find_ext_submodule_refs(&read(&fast_path), &ext_submodules);
+    assert!(
+        hits.is_empty(),
+        "`src/core/fast.rs` must stay extension-agnostic (no concrete `src/ext/*` references in non-test code):\n{}",
+        hits.into_iter()
+            .map(|(line, ident)| format!("src/core/fast.rs:{line}: `{ident}`"))
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 }

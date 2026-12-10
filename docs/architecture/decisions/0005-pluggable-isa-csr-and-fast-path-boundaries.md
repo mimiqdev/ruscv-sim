@@ -415,6 +415,22 @@ instruction implementations of RVV 1.0, P-extension, or `PMP`/`Sv48`/`Sv57`/`H`.
    Single-step bail-out writes to RAM or `CsrSideEffects` trigger
    `FastBlockCache` and Sv39 `SoftwareTlb` invalidation coherently across
    `fp_hint` / FP-retry transitions and resume fast batching cleanly.
+5. **2026-12-10 Clarification: Optional Scalar Lowering vs. In-Batch Authoritative Extension Execution.**
+   Fast-path execution of ratified standard extensions splits cleanly into two
+   distinct mechanisms, neither of which duplicates instruction semantics:
+   - **Optional scalar lowering (`FastLoweredOp`):** pure, side-effect-bounded
+     scalar register operations whose single closed `FastLoweredOp` descriptor
+     is executed identically by both single-step (`src/core/ext_exec.rs`) and
+     `src/core/fast.rs`.
+   - **In-batch authoritative extension execution (`ExtCall`):** running the
+     single authoritative `ExtensionHost` (`HartExtensionHost`) and
+     `IsaExtension::execute()` directly inside `run_fast_batch` for non-memory
+     ratified register operations (`TransactionBudget::ZERO` / `HostMemory::Denied`),
+     using in-place undo and exact pre-instruction bail-out to single-step on
+     any trap, `FS`/`VS == Off`, memory access attempt, or failure. This is
+     *not* lowering and introduces zero duplicate semantics, while
+     `ElementResumable` and `FaultOnlyFirst` vector memory ops remain in §2.4.2's
+     exclusion list until a separate proof exists.
 
 ---
 

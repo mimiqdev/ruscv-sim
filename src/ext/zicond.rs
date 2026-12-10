@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use crate::ext::{
     ContextStatusClass, EncodingClaim, ExtensionClass, ExtensionDescriptor, ExtensionExecError,
-    ExtensionExecOutcome, ExtensionHost, ExtensionId, ExtensionInstruction, FastExecutionGuard,
-    FastLoweredOp, FastScalarRrOp, IsaExtension, TransactionBudget,
+    ExtensionExecOutcome, ExtensionHost, ExtensionId, ExtensionInstruction, FastLoweredOp,
+    FastScalarRrOp, IsaExtension, TransactionBudget,
 };
 
 const MASK_OP_FUNCT7_FUNCT3: u32 = 0xFE00_707F;
@@ -48,7 +48,8 @@ impl ZicondExtension {
     }
 
     #[inline]
-    fn decode_op(raw: u32) -> Option<(FastScalarRrOp, u8, u8, u8)> {
+    fn decode_lowered(instr: ExtensionInstruction) -> Option<FastLoweredOp> {
+        let raw = instr.raw;
         let op = match raw & MASK_OP_FUNCT7_FUNCT3 {
             MATCH_CZERO_EQZ => FastScalarRrOp::CzeroEqz,
             MATCH_CZERO_NEZ => FastScalarRrOp::CzeroNez,
@@ -57,7 +58,7 @@ impl ZicondExtension {
         let rd = ((raw >> 7) & 0x1F) as u8;
         let rs1 = ((raw >> 15) & 0x1F) as u8;
         let rs2 = ((raw >> 20) & 0x1F) as u8;
-        Some((op, rd, rs1, rs2))
+        Some(FastLoweredOp::ScalarRr { op, rd, rs1, rs2 })
     }
 }
 
@@ -77,14 +78,7 @@ impl IsaExtension for ZicondExtension {
     }
 
     fn lower_fast(&self, instr: ExtensionInstruction) -> Option<FastLoweredOp> {
-        let (op, rd, rs1, rs2) = Self::decode_op(instr.raw)?;
-        Some(FastLoweredOp::ScalarRr {
-            op,
-            rd,
-            rs1,
-            rs2,
-            guard: FastExecutionGuard::None,
-        })
+        Self::decode_lowered(instr)
     }
 
     fn execute(
@@ -92,12 +86,10 @@ impl IsaExtension for ZicondExtension {
         instr: ExtensionInstruction,
         host: &mut dyn ExtensionHost,
     ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
-        let Some((op, rd, rs1, rs2)) = Self::decode_op(instr.raw) else {
+        let Some(lowered) = self.lower_fast(instr) else {
             return Err(ExtensionExecError::illegal_instruction());
         };
-        let r1 = host.read_gpr(rs1);
-        let r2 = host.read_gpr(rs2);
-        host.write_gpr(rd, op.eval(r1, r2));
+        lowered.apply(host);
         Ok(ExtensionExecOutcome::default())
     }
 }

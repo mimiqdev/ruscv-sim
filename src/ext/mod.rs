@@ -392,35 +392,6 @@ impl ExtensionDescriptor {
     }
 }
 
-/// Mutable-state execution guard checked before a lowered fast op executes (ADR-0005 §2.4).
-///
-/// When a guard fails at execution time, `run_fast_batch` bails before the op with zero
-/// architectural effects so single-step executes that instruction exactly once.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[repr(u8)]
-pub enum FastExecutionGuard {
-    /// No mutable Hart status guard required (e.g., pure integer ops such as `Zicond`).
-    #[default]
-    None = 0,
-    /// Requires `mstatus.FS != Off` (and base FP enabled).
-    RequiresFsEnabled = 1,
-    /// Requires Hart-owned `mstatus.VS != Off`.
-    RequiresVsEnabled = 2,
-}
-
-impl FastExecutionGuard {
-    /// Decodes a compact `u8` tag stored inside `FastOp`.
-    #[inline]
-    pub const fn from_u8(tag: u8) -> Option<Self> {
-        match tag {
-            0 => Some(Self::None),
-            1 => Some(Self::RequiresFsEnabled),
-            2 => Some(Self::RequiresVsEnabled),
-            _ => None,
-        }
-    }
-}
-
 /// Closed set of side-effect-bounded scalar register-register (and unary) primitives
 /// admitted by Phase 2 fast-path lowering (ADR-0005 §2.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -709,7 +680,6 @@ pub enum FastLoweredOp {
         rd: u8,
         rs1: u8,
         rs2: u8,
-        guard: FastExecutionGuard,
     },
     /// Pure scalar immediate/shift op: `rd = op.eval(rs1, imm)`.
     ScalarImm {
@@ -717,8 +687,90 @@ pub enum FastLoweredOp {
         rd: u8,
         rs1: u8,
         imm: i32,
-        guard: FastExecutionGuard,
     },
+}
+
+impl FastLoweredOp {
+    /// Tag offset separating [`FastScalarImmOp`] (`128..`) from [`FastScalarRrOp`] (`0..128`)
+    /// inside compact 8-bit fast-op tags.
+    pub const COMPACT_IMM_TAG_BASE: u8 = 128;
+
+    /// Returns `true` when every referenced GPR index is in `0..32`.
+    #[inline]
+    pub const fn registers_valid(self) -> bool {
+        match self {
+            Self::ScalarRr { rd, rs1, rs2, .. } => rd < 32 && rs1 < 32 && rs2 < 32,
+            Self::ScalarImm { rd, rs1, .. } => rd < 32 && rs1 < 32,
+        }
+    }
+
+    /// Encodes this descriptor into `(rd, rs1, rs2_or_zero, compact_tag, imm)` for `FastOp`.
+    #[inline]
+    pub const fn into_compact_parts(self) -> (u8, u8, u8, u8, i32) {
+        match self {
+            Self::ScalarRr { op, rd, rs1, rs2 } => (rd, rs1, rs2, op as u8, 0),
+            Self::ScalarImm { op, rd, rs1, imm } => {
+                (rd, rs1, 0, Self::COMPACT_IMM_TAG_BASE + (op as u8), imm)
+            }
+        }
+    }
+
+    /// Evaluates a compact `(tag, imm)` scalar op encoded by [`Self::into_compact_parts`].
+    #[inline]
+    pub const fn eval_compact(tag: u8, imm: i32, r1: u64, r2: u64) -> Option<u64> {
+        if tag >= Self::COMPACT_IMM_TAG_BASE {
+            match FastScalarImmOp::from_u8(tag - Self::COMPACT_IMM_TAG_BASE) {
+                Some(imm_op) => Some(imm_op.eval(r1, imm)),
+                None => None,
+            }
+        } else {
+            match FastScalarRrOp::from_u8(tag) {
+                Some(rr_op) => Some(rr_op.eval(r1, r2)),
+                None => None,
+            }
+        }
+    }
+
+    /// Single-source authoritative application to an [`ExtensionHost`].
+    #[inline]
+    pub fn apply(&self, host: &mut dyn ExtensionHost) {
+        match *self {
+            Self::ScalarRr { op, rd, rs1, rs2 } => {
+                let val = op.eval(host.read_gpr(rs1), host.read_gpr(rs2));
+                host.write_gpr(rd, val);
+            }
+            Self::ScalarImm { op, rd, rs1, imm } => {
+                let val = op.eval(host.read_gpr(rs1), imm);
+                host.write_gpr(rd, val);
+            }
+        }
+    }
+
+    /// Single-source authoritative application to a raw 32-entry GPR file,
+    /// returning the written destination register (`None` when `rd == 0`).
+    #[inline]
+    pub fn apply_regs(&self, regs: &mut [u64; 32]) -> Option<u8> {
+        match *self {
+            Self::ScalarRr { op, rd, rs1, rs2 } => {
+                let val = op.eval(regs[(rs1 & 0x1F) as usize], regs[(rs2 & 0x1F) as usize]);
+                if rd != 0 {
+                    regs[(rd & 0x1F) as usize] = val;
+                    Some(rd & 0x1F)
+                } else {
+                    None
+                }
+            }
+            Self::ScalarImm { op, rd, rs1, imm } => {
+                let val = op.eval(regs[(rs1 & 0x1F) as usize], imm);
+                if rd != 0 {
+                    regs[(rd & 0x1F) as usize] = val;
+                    Some(rd & 0x1F)
+                } else {
+                    None
+                }
+            }
+        }
+    }
 }
 
 /// Per-Hart architectural extension state stored inside `CoreState`/`CsrFile` (ADR-0005 §2.2.3).
@@ -1382,18 +1434,21 @@ impl ExtensionRegistry {
         self.has_resumable_claims
     }
 
-    /// Attempts Hart-validated Phase 2 fast-path lowering for an unclaimed raw instruction
-    /// encoding (ADR-0005 §2.4).
+    /// Attempts Hart-validated Phase 2 fast-path lowering for a pre-matched extension instruction
+    /// (ADR-0005 §2.4).
     ///
     /// Returns `None` immediately when no ratified module opted into fast lowering, or when
-    /// the matched module is custom/draft, non-atomic, non-`RegisterCsrData`, returns out-of-range
-    /// register indices, or omits a required `VS` guard.
+    /// the matched module is custom/draft, non-atomic, non-`RegisterCsrData`, tracks `XS`/`VS`
+    /// context status, or returns out-of-range register indices.
     #[inline]
-    pub(crate) fn lower_fast(&self, raw: u32, length_bytes: u8) -> Option<FastLoweredOp> {
+    pub(crate) fn lower_fast_matched(
+        &self,
+        matched: MatchedExtension,
+        raw: u32,
+    ) -> Option<FastLoweredOp> {
         if !self.has_fast_lowering {
             return None;
         }
-        let matched = self.lookup_instruction(raw, length_bytes)?;
         if matched.claim.atomicity != ExecutionAtomicity::AtomicInstruction
             || matched.claim.kind != InstructionKind::RegisterCsrData
         {
@@ -1401,7 +1456,11 @@ impl ExtensionRegistry {
         }
         let ext = &self.extensions[matched.ext_index];
         let desc = ext.descriptor();
-        if !desc.is_ratified_standard() || !ext.supports_fast_lowering() || desc.tracks_xs() {
+        if !desc.is_ratified_standard()
+            || !ext.supports_fast_lowering()
+            || desc.tracks_xs()
+            || desc.tracks_vs()
+        {
             return None;
         }
         let lowered = ext.lower_fast(ExtensionInstruction {
@@ -1409,32 +1468,18 @@ impl ExtensionRegistry {
             length: matched.claim.length,
             claim_index: matched.claim_index,
         })?;
-        match lowered {
-            FastLoweredOp::ScalarRr {
-                rd,
-                rs1,
-                rs2,
-                guard,
-                ..
-            } => {
-                if rd >= 32 || rs1 >= 32 || rs2 >= 32 {
-                    return None;
-                }
-                if desc.tracks_vs() && guard != FastExecutionGuard::RequiresVsEnabled {
-                    return None;
-                }
-                Some(lowered)
-            }
-            FastLoweredOp::ScalarImm { rd, rs1, guard, .. } => {
-                if rd >= 32 || rs1 >= 32 {
-                    return None;
-                }
-                if desc.tracks_vs() && guard != FastExecutionGuard::RequiresVsEnabled {
-                    return None;
-                }
-                Some(lowered)
-            }
+        lowered.registers_valid().then_some(lowered)
+    }
+
+    /// Attempts Hart-validated Phase 2 fast-path lowering for an unclaimed raw instruction
+    /// encoding (ADR-0005 §2.4).
+    #[inline]
+    pub(crate) fn lower_fast(&self, raw: u32, length_bytes: u8) -> Option<FastLoweredOp> {
+        if !self.has_fast_lowering {
+            return None;
         }
+        let matched = self.lookup_instruction(raw, length_bytes)?;
+        self.lower_fast_matched(matched, raw)
     }
 
     /// Composed `misa` value for this profile + extension set (ADR-0005 §2.1.7).

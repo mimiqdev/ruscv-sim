@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use crate::ext::{
     ContextStatusClass, EncodingClaim, ExtensionClass, ExtensionDescriptor, ExtensionExecError,
-    ExtensionExecOutcome, ExtensionHost, ExtensionId, ExtensionInstruction, FastExecutionGuard,
-    FastLoweredOp, FastScalarImmOp, FastScalarRrOp, IsaExtension, TransactionBudget,
+    ExtensionExecOutcome, ExtensionHost, ExtensionId, ExtensionInstruction, FastLoweredOp,
+    FastScalarImmOp, FastScalarRrOp, IsaExtension, TransactionBudget,
 };
 
 const CLAIMS: &[(u32, u32)] = &[
@@ -59,7 +59,6 @@ impl ZbaExtension {
         let rd = ((raw >> 7) & 0x1F) as u8;
         let rs1 = ((raw >> 15) & 0x1F) as u8;
         let rs2 = ((raw >> 20) & 0x1F) as u8;
-        let guard = FastExecutionGuard::None;
         let op = match instr.claim_index {
             0 => FastScalarRrOp::Sh1Add,
             1 => FastScalarRrOp::Sh2Add,
@@ -75,18 +74,11 @@ impl ZbaExtension {
                     rd,
                     rs1,
                     imm: shamt,
-                    guard,
                 });
             }
             _ => return None,
         };
-        Some(FastLoweredOp::ScalarRr {
-            op,
-            rd,
-            rs1,
-            rs2,
-            guard,
-        })
+        Some(FastLoweredOp::ScalarRr { op, rd, rs1, rs2 })
     }
 }
 
@@ -114,23 +106,10 @@ impl IsaExtension for ZbaExtension {
         instr: ExtensionInstruction,
         host: &mut dyn ExtensionHost,
     ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
-        let Some(lowered) = Self::decode_lowered(instr) else {
+        let Some(lowered) = self.lower_fast(instr) else {
             return Err(ExtensionExecError::illegal_instruction());
         };
-        match lowered {
-            FastLoweredOp::ScalarRr {
-                op, rd, rs1, rs2, ..
-            } => {
-                let val = op.eval(host.read_gpr(rs1), host.read_gpr(rs2));
-                host.write_gpr(rd, val);
-            }
-            FastLoweredOp::ScalarImm {
-                op, rd, rs1, imm, ..
-            } => {
-                let val = op.eval(host.read_gpr(rs1), imm);
-                host.write_gpr(rd, val);
-            }
-        }
+        lowered.apply(host);
         Ok(ExtensionExecOutcome::default())
     }
 }

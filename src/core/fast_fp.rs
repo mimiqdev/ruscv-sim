@@ -67,27 +67,6 @@ pub(super) enum FpSubOp {
     FmvXD = 55,
     FmvWX = 56,
     FmvDX = 57,
-    FliS = 58,
-    FliD = 59,
-    FminmS = 60,
-    FmaxmS = 61,
-    FminmD = 62,
-    FmaxmD = 63,
-    FroundS = 64,
-    FroundNxS = 65,
-    FroundD = 66,
-    FroundNxD = 67,
-    FcvtModWD = 68,
-    FleqS = 69,
-    FltqS = 70,
-    FleqD = 71,
-    FltqD = 72,
-    FcvtSH = 73,
-    FcvtDH = 74,
-    FcvtHS = 75,
-    FcvtHD = 76,
-    FmvXH = 77,
-    FmvHX = 78,
 }
 
 #[inline(always)]
@@ -144,13 +123,6 @@ pub(super) fn exec_fp_compute(
     macro_rules! out_d {
         ($res:expr, $flags:expr) => {{
             fpr.write(rd, Fpr::from_bits($res));
-            *fs_dirty = true;
-            accrue(fcsr, fs_dirty, $flags);
-        }};
-    }
-    macro_rules! out_h {
-        ($res:expr, $flags:expr) => {{
-            fpr.write_u16(rd, $res);
             *fs_dirty = true;
             accrue(fcsr, fs_dirty, $flags);
         }};
@@ -340,84 +312,6 @@ pub(super) fn exec_fp_compute(
         FpSubOp::FmvXD => out_gpr!(fpr.read(rs1).bits(), FpFlags::empty()),
         FpSubOp::FmvWX => out_s!(regs[rs1] as u32, FpFlags::empty()),
         FpSubOp::FmvDX => out_d!(regs[rs1], FpFlags::empty()),
-        FpSubOp::FliS => out_s!(arith::rva23_fp::FLI_S_TABLE[rs1], FpFlags::empty()),
-        FpSubOp::FliD => out_d!(arith::rva23_fp::FLI_D_TABLE[rs1], FpFlags::empty()),
-        FpSubOp::FminmS | FpSubOp::FmaxmS => {
-            let (a, b) = (fpr.read_single_bits(rs1), fpr.read_single_bits(rs2));
-            let (r, f) = if sub == FpSubOp::FminmS {
-                arith::rva23_fp::fminm_s(a, b)
-            } else {
-                arith::rva23_fp::fmaxm_s(a, b)
-            };
-            out_s!(r, f);
-        }
-        FpSubOp::FminmD | FpSubOp::FmaxmD => {
-            let (a, b) = (fpr.read(rs1).bits(), fpr.read(rs2).bits());
-            let (r, f) = if sub == FpSubOp::FminmD {
-                arith::rva23_fp::fminm_d(a, b)
-            } else {
-                arith::rva23_fp::fmaxm_d(a, b)
-            };
-            out_d!(r, f);
-        }
-        FpSubOp::FroundS | FpSubOp::FroundNxS => {
-            let (r, f) = arith::rva23_fp::fround_s(
-                fpr.read_single_bits(rs1),
-                rm!(),
-                sub == FpSubOp::FroundNxS,
-            );
-            out_s!(r, f);
-        }
-        FpSubOp::FroundD | FpSubOp::FroundNxD => {
-            let (r, f) =
-                arith::rva23_fp::fround_d(fpr.read(rs1).bits(), rm!(), sub == FpSubOp::FroundNxD);
-            out_d!(r, f);
-        }
-        FpSubOp::FcvtModWD => {
-            let (v, f) = arith::rva23_fp::fcvtmod_w_d(fpr.read(rs1).bits());
-            out_gpr!(v, f);
-        }
-        FpSubOp::FleqS | FpSubOp::FltqS => {
-            let (a, b) = (fpr.read_single_bits(rs1), fpr.read_single_bits(rs2));
-            let (v, f) = if sub == FpSubOp::FleqS {
-                arith::rva23_fp::fleq_s(a, b)
-            } else {
-                arith::rva23_fp::fltq_s(a, b)
-            };
-            out_gpr!(u64::from(v), f);
-        }
-        FpSubOp::FleqD | FpSubOp::FltqD => {
-            let (a, b) = (fpr.read(rs1).bits(), fpr.read(rs2).bits());
-            let (v, f) = if sub == FpSubOp::FleqD {
-                arith::rva23_fp::fleq_d(a, b)
-            } else {
-                arith::rva23_fp::fltq_d(a, b)
-            };
-            out_gpr!(u64::from(v), f);
-        }
-        FpSubOp::FcvtSH => {
-            let _ = rm!();
-            let (r, f) = arith::rva23_fp::f16_to_f32(fpr.read_half_bits(rs1));
-            out_s!(r, f);
-        }
-        FpSubOp::FcvtDH => {
-            let _ = rm!();
-            let (r, f) = arith::rva23_fp::f16_to_f64(fpr.read_half_bits(rs1));
-            out_d!(r, f);
-        }
-        FpSubOp::FcvtHS => {
-            let (r, f) = arith::rva23_fp::f32_to_f16(fpr.read_single_bits(rs1), rm!());
-            out_h!(r, f);
-        }
-        FpSubOp::FcvtHD => {
-            let (r, f) = arith::rva23_fp::f64_to_f16(fpr.read(rs1).bits(), rm!());
-            out_h!(r, f);
-        }
-        FpSubOp::FmvXH => out_gpr!(
-            (fpr.read_raw_u16(rs1) as i16 as i64) as u64,
-            FpFlags::empty()
-        ),
-        FpSubOp::FmvHX => out_h!(regs[rs1] as u16, FpFlags::empty()),
     }
 
     true
