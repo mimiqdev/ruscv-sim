@@ -474,10 +474,8 @@ cat > "$WORKDIR/rvv_user_test.s" <<'ASM'
 _start:
     addi sp, sp, -128
 
-    # 1. Lazy first-use VS trap & vlenb detection:
-    #    Linux 6.12 starts userspace with sstatus.VS == Off; vsetvli triggers
-    #    riscv_v_first_use_handler (IllegalInstruction -> allocate vstate -> resume),
-    #    then csrr vlenb reads VLEN / 8 (16 for VLEN=128, 32 for VLEN=256).
+    # 1. Userspace RVV first use & vlenb width detection:
+    #    Executes vsetvli and reads vlenb = VLEN / 8 (16 for VLEN=128, 32 for VLEN=256).
     vsetvli t0, x0, e32, m1, ta, ma
     csrr s0, vlenb
 
@@ -566,6 +564,9 @@ _start:
 
 ctx_child:
     vsetvli s4, x0, e32, m1, ta, ma
+    csrr t0, vlenb
+    srli t0, t0, 2
+    bne s4, t0, ctx_child_fail
     csrr s5, vtype
     vid.v v9
     li t0, 0x100
@@ -585,16 +586,12 @@ ctx_child:
     li t0, 0x800
     vadd.vx v8, v9, t0
 
-    vadd.vv v10, v1, v2
-    vadd.vv v10, v10, v3
-    vadd.vv v10, v10, v4
-    vadd.vv v10, v10, v5
-    vadd.vv v10, v10, v6
-    vadd.vv v10, v10, v7
-    vadd.vv v10, v10, v8
-    vmv.v.i v0, 0
-    vredsum.vs v11, v10, v0
-    vmv.x.s s6, v11
+    # Competing FP32 pattern in v14: v14[i] = (i + 1) * 1.5f
+    vadd.vi v11, v9, 1
+    vfcvt.f.x.v v14, v11
+    li t0, 0x3fc00000
+    fmv.w.x fa0, t0
+    vfmul.vf v14, v14, fa0
 
     li s7, 20000000
 ctx_child_loop:
@@ -603,17 +600,58 @@ ctx_child_loop:
     csrr t0, vtype
     bne t0, s5, ctx_child_fail
 
-    vadd.vv v12, v1, v2
-    vadd.vv v12, v12, v3
-    vadd.vv v12, v12, v4
-    vadd.vv v12, v12, v5
-    vadd.vv v12, v12, v6
-    vadd.vv v12, v12, v7
-    vadd.vv v12, v12, v8
-    vmv.v.i v0, 0
-    vredsum.vs v13, v12, v0
-    vmv.x.s t1, v13
-    bne t1, s6, ctx_child_fail
+    # Per-register, per-lane identity check across v1..v8
+    vid.v v10
+    li t0, 0x100
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v1, v11
+    vcpop.m t1, v0
+    bne t1, s4, ctx_child_fail
+    li t0, 0x200
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v2, v11
+    vcpop.m t1, v0
+    bne t1, s4, ctx_child_fail
+    li t0, 0x300
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v3, v11
+    vcpop.m t1, v0
+    bne t1, s4, ctx_child_fail
+    li t0, 0x400
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v4, v11
+    vcpop.m t1, v0
+    bne t1, s4, ctx_child_fail
+    li t0, 0x500
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v5, v11
+    vcpop.m t1, v0
+    bne t1, s4, ctx_child_fail
+    li t0, 0x600
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v6, v11
+    vcpop.m t1, v0
+    bne t1, s4, ctx_child_fail
+    li t0, 0x700
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v7, v11
+    vcpop.m t1, v0
+    bne t1, s4, ctx_child_fail
+    li t0, 0x800
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v8, v11
+    vcpop.m t1, v0
+    bne t1, s4, ctx_child_fail
+
+    # Per-lane bit-exact check on competing FP32 v14
+    vadd.vi v11, v10, 1
+    vfcvt.f.x.v v12, v11
+    li t0, 0x3fc00000
+    fmv.w.x fa0, t0
+    vfmul.vf v12, v12, fa0
+    vmseq.vv v0, v14, v12
+    vcpop.m t1, v0
+    bne t1, s4, ctx_child_fail
 
     li t2, 2
     amoswap.d t3, t2, (s3)
@@ -639,6 +677,9 @@ ctx_child_fail:
 ctx_parent:
     mv s8, a0
     vsetvli s4, x0, e64, m1, ta, ma
+    csrr t0, vlenb
+    srli t0, t0, 3
+    bne s4, t0, fail_ctx
     csrr s5, vtype
     vid.v v9
     li t0, 0x1000
@@ -658,27 +699,14 @@ ctx_parent:
     li t0, 0x8000
     vadd.vx v8, v9, t0
 
-    vadd.vv v10, v1, v2
-    vadd.vv v10, v10, v3
-    vadd.vv v10, v10, v4
-    vadd.vv v10, v10, v5
-    vadd.vv v10, v10, v6
-    vadd.vv v10, v10, v7
-    vadd.vv v10, v10, v8
-    vmv.v.i v0, 0
-    vredsum.vs v11, v10, v0
-    vmv.x.s s6, v11
-
+    # Competing FP64 pattern in v14: v14[i] = 2.0d * (i + 1) + 2.0d = [4.0d, 6.0d, ...]
     li t0, 0x40000000       # 2.0d
     slli t0, t0, 32
     fmv.d.x fa0, t0
     vfmv.v.f v14, fa0
-    vfmv.v.f v15, fa0
-    vfmacc.vv v14, v15, v15 # [6.0d, ...]
-    fmv.d.x fa1, zero
-    vfmv.v.f v0, fa1
-    vfredosum.vs v16, v14, v0
-    vmv.x.s s9, v16         # expected sum of all v14 elements
+    vadd.vi v11, v9, 1
+    vfcvt.f.x.v v15, v11
+    vfmacc.vf v14, fa0, v15
 
     li s7, 20000000
 ctx_parent_loop:
@@ -687,23 +715,60 @@ ctx_parent_loop:
     csrr t0, vtype
     bne t0, s5, fail_ctx
 
-    vadd.vv v12, v1, v2
-    vadd.vv v12, v12, v3
-    vadd.vv v12, v12, v4
-    vadd.vv v12, v12, v5
-    vadd.vv v12, v12, v6
-    vadd.vv v12, v12, v7
-    vadd.vv v12, v12, v8
-    vmv.v.i v0, 0
-    vredsum.vs v13, v12, v0
-    vmv.x.s t1, v13
-    bne t1, s6, fail_ctx
+    # Per-register, per-lane identity check across v1..v8
+    vid.v v10
+    li t0, 0x1000
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v1, v11
+    vcpop.m t1, v0
+    bne t1, s4, fail_ctx
+    li t0, 0x2000
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v2, v11
+    vcpop.m t1, v0
+    bne t1, s4, fail_ctx
+    li t0, 0x3000
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v3, v11
+    vcpop.m t1, v0
+    bne t1, s4, fail_ctx
+    li t0, 0x4000
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v4, v11
+    vcpop.m t1, v0
+    bne t1, s4, fail_ctx
+    li t0, 0x5000
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v5, v11
+    vcpop.m t1, v0
+    bne t1, s4, fail_ctx
+    li t0, 0x6000
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v6, v11
+    vcpop.m t1, v0
+    bne t1, s4, fail_ctx
+    li t0, 0x7000
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v7, v11
+    vcpop.m t1, v0
+    bne t1, s4, fail_ctx
+    li t0, 0x8000
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v8, v11
+    vcpop.m t1, v0
+    bne t1, s4, fail_ctx
 
-    fmv.d.x fa1, zero
-    vfmv.v.f v0, fa1
-    vfredosum.vs v16, v14, v0
-    vmv.x.s t1, v16
-    bne t1, s9, fail_ctx
+    # Per-lane bit-exact check on competing FP64 v14
+    li t0, 0x40000000       # 2.0d
+    slli t0, t0, 32
+    fmv.d.x fa0, t0
+    vfmv.v.f v12, fa0
+    vadd.vi v11, v10, 1
+    vfcvt.f.x.v v13, v11
+    vfmacc.vf v12, fa0, v13
+    vmseq.vv v0, v14, v12
+    vcpop.m t1, v0
+    bne t1, s4, fail_ctx
 
     li t2, 1
     amoswap.d t3, t2, (s3)
@@ -790,6 +855,9 @@ sig_child:
 sig_parent:
     mv s10, a0              # child pid
     vsetvli s4, x0, e64, m1, ta, ma
+    csrr t0, vlenb
+    srli t0, t0, 3
+    bne s4, t0, fail_sig
     csrr s5, vtype
 
     li s6, 0x12345678
@@ -806,11 +874,6 @@ sig_parent:
     vadd.vx v2, v9, s6
     vadd.vx v3, v9, s7
 
-    vadd.vv v10, v2, v3
-    vmv.v.i v0, 0
-    vredsum.vs v11, v10, v0
-    vmv.x.s s8, v11
-
     li t0, 1
     fence rw, rw
     sd t0, 24(s3)           # signal child that v2..v3 hold live sentinels
@@ -824,11 +887,17 @@ wait_sig_loop:
     bne t0, s4, fail_sig
     csrr t0, vtype
     bne t0, s5, fail_sig
-    vadd.vv v10, v2, v3
-    vmv.v.i v0, 0
-    vredsum.vs v11, v10, v0
-    vmv.x.s t3, v11
-    bne t3, s8, fail_sig
+
+    # Per-register, per-lane identity check: v2[i] == s6 + i and v3[i] == s7 + i
+    vid.v v10
+    vadd.vx v11, v10, s6
+    vmseq.vv v0, v2, v11
+    vcpop.m t3, v0
+    bne t3, s4, fail_sig
+    vadd.vx v11, v10, s7
+    vmseq.vv v0, v3, v11
+    vcpop.m t3, v0
+    bne t3, s4, fail_sig
 
     mv a0, s10
     mv a1, sp
