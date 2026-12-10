@@ -984,6 +984,12 @@ impl RiscvCore {
             .is_some_and(|tlb| tlb.advance_ram_write_gen(expected_prev_gen, new_gen))
     }
 
+    /// Populates the fetch software TLB entry for `vaddr` without mutating
+    /// architectural counters or entering a trap on fault.
+    pub(crate) fn warm_fetch_tlb(&mut self, vaddr: u64) {
+        let _ = self.translate_address_deferred(vaddr, AccessKind::Fetch);
+    }
+
     /// Translates one virtual address without entering a guest trap or simulator
     /// failure on error, so callers that must complete rollback first can defer
     /// architectural trap entry until rollback succeeds.

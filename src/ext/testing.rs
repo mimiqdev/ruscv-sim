@@ -153,6 +153,10 @@ fn build_sv39_identity_tables(ram_base: u64, aligned_ram_size: usize, user_mode:
     let pt_base_pa = ram_base
         .checked_add(aligned_ram_size as u64)
         .expect("Sv39 page-table base overflow");
+    assert!(
+        pt_base_pa <= (1u64 << 38),
+        "Sv39 identity mapping requires lower canonical VA/PA range (ram_base + ram_size <= 2^38, got {pt_base_pa:#x})"
+    );
     let mut pt_bytes = vec![0u8; 4096]; // page 0 = L2 root
     let mut l1_tables: BTreeMap<u64, usize> = BTreeMap::new();
     let mut l0_tables: BTreeMap<(u64, u64), usize> = BTreeMap::new();
@@ -228,17 +232,17 @@ fn setup_core(
 
     let typed: Arc<Mutex<dyn MemoryInterface + Send + Sync>> = ram.clone();
     let fetch = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
-        NativeRamBackend::new(ram.clone(), 0, total_ram_size),
+        NativeRamBackend::new(ram.clone(), case.ram_base, total_ram_size),
     )));
     let data = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
-        NativeRamBackend::new(ram.clone(), 0, total_ram_size),
+        NativeRamBackend::new(ram.clone(), case.ram_base, total_ram_size),
     )));
     let mut core = RiscvCore::new_with_physical_ports(typed.clone(), typed, fetch, data);
     core.compose_isa(case.isa, case.extensions.clone(), case.route)
         .expect("ExtensionParityCase failed extension composition");
     core.set_ram_window(case.ram_base, total_ram_size);
     core.set_physical_storage_alignment(case.ram_base, total_ram_size);
-    core.reset(case.ram_base, case.ram_base);
+    core.reset(case.ram_base, 0);
 
     let write_gen = ram.lock().unwrap().write_generation_counter();
     core.enable_native_ram_tlb(write_gen, case.ram_base, total_ram_size);
@@ -278,7 +282,33 @@ fn setup_core(
         st.csr.set_privilege(eff_priv);
     }
 
+    if pt_bytes.is_some() {
+        // Warm the initial fetch TLB entry without mutating counters or entering
+        // traps on invalid mappings so instruction #0 executes in-batch in Sv39 mode.
+        core.warm_fetch_tlb(case.ram_base);
+    }
+
     (core, ram, total_ram_size)
+}
+
+fn is_target_extension_instruction(
+    registry: Option<&Arc<super::ExtensionRegistry>>,
+    builtin_count: usize,
+    has_caller_extensions: bool,
+    raw: u32,
+    length: u8,
+) -> bool {
+    let Some(reg) = registry else {
+        return false;
+    };
+    let Some(matched) = reg.lookup_instruction(raw, length) else {
+        return false;
+    };
+    if has_caller_extensions {
+        matched.ext_index >= builtin_count
+    } else {
+        true
+    }
 }
 
 fn run_parity_mode(case: &ExtensionParityCase, aligned_ram_size: usize, sv39: bool) {
@@ -298,17 +328,22 @@ fn run_parity_mode(case: &ExtensionParityCase, aligned_ram_size: usize, sv39: bo
         setup_core(case, aligned_ram_size, pt_bytes.as_deref());
     let (mut step_core, step_ram, _) = setup_core(case, aligned_ram_size, pt_bytes.as_deref());
 
-    // 1. Fast-batch runner (with authoritative single-step fallback on bail-out / cold TLB).
-    let mut fast_batch_executed = 0u64;
-    let mut fast_steps = 0u64;
+    let builtin_count = case.isa.builtin_extensions().len();
+    let has_caller_extensions = !case.extensions.is_empty();
+    let registry = step_core.extensions().cloned();
+
+    // 1. Fast-batch runner (with authoritative single-step fallback on bail-out).
+    let mut fast_fallback_target_ext_retired = 0u64;
+    let mut fast_turns = 0u64;
+    let mut fast_trapped = false;
     while fast_core.state().pc != end_pc {
         assert!(
-            fast_steps < case.max_steps,
+            fast_turns < case.max_steps,
             "[{mode_label}] fast runner exceeded max_steps ({}) at pc={:#x}",
             case.max_steps,
             fast_core.state().pc
         );
-        let remaining = case.max_steps - fast_steps;
+        let remaining = case.max_steps - fast_turns;
         let max_batch = remaining.min(256);
         let (mut outcome, mut pre_gen) = fast_ram.lock().unwrap().with_fast_slice(
             |slice, track_writes, write_gen, record_write| {
@@ -348,23 +383,34 @@ fn run_parity_mode(case: &ExtensionParityCase, aligned_ram_size: usize, sv39: bo
             fast_core.tlb_advance_ram_write_gen(pre_gen, pre_gen.wrapping_add(1));
         }
         if outcome.executed > 0 {
-            fast_batch_executed += outcome.executed;
-            fast_steps += outcome.executed;
+            fast_turns += outcome.executed;
             continue;
         }
 
         let transition = fast_core.step_transition(false);
         match transition.outcome {
-            StepOutcome::InstructionRetired(_) => {
-                fast_steps += 1;
+            StepOutcome::InstructionRetired(ret) => {
+                if is_target_extension_instruction(
+                    registry.as_ref(),
+                    builtin_count,
+                    has_caller_extensions,
+                    ret.instruction,
+                    ret.instruction_length,
+                ) {
+                    fast_fallback_target_ext_retired += 1;
+                }
+                fast_turns += 1;
             }
-            StepOutcome::InstructionInProgress(_) => {}
+            StepOutcome::InstructionInProgress(_) => {
+                fast_turns += 1;
+            }
             StepOutcome::TrapEntered(trap) => {
                 assert!(
                     case.allow_trap,
                     "[{mode_label}] fast runner entered unexpected trap {trap:?} at pc={:#x}",
                     trap.faulting_pc
                 );
+                fast_trapped = true;
                 break;
             }
             other => panic!(
@@ -375,26 +421,40 @@ fn run_parity_mode(case: &ExtensionParityCase, aligned_ram_size: usize, sv39: bo
     }
 
     // 2. Authoritative single-step runner.
-    let mut step_retired = 0u64;
+    let mut step_target_ext_retired = 0u64;
+    let mut step_turns = 0u64;
+    let mut step_trapped = false;
     while step_core.state().pc != end_pc {
         assert!(
-            step_retired < case.max_steps,
+            step_turns < case.max_steps,
             "[{mode_label}] step runner exceeded max_steps ({}) at pc={:#x}",
             case.max_steps,
             step_core.state().pc
         );
         let transition = step_core.step_transition(false);
         match transition.outcome {
-            StepOutcome::InstructionRetired(_) => {
-                step_retired += 1;
+            StepOutcome::InstructionRetired(ret) => {
+                if is_target_extension_instruction(
+                    registry.as_ref(),
+                    builtin_count,
+                    has_caller_extensions,
+                    ret.instruction,
+                    ret.instruction_length,
+                ) {
+                    step_target_ext_retired += 1;
+                }
+                step_turns += 1;
             }
-            StepOutcome::InstructionInProgress(_) => {}
+            StepOutcome::InstructionInProgress(_) => {
+                step_turns += 1;
+            }
             StepOutcome::TrapEntered(trap) => {
                 assert!(
                     case.allow_trap,
                     "[{mode_label}] step runner entered unexpected trap {trap:?} at pc={:#x}",
                     trap.faulting_pc
                 );
+                step_trapped = true;
                 break;
             }
             other => panic!(
@@ -404,15 +464,26 @@ fn run_parity_mode(case: &ExtensionParityCase, aligned_ram_size: usize, sv39: bo
         }
     }
 
+    assert_eq!(
+        fast_trapped, step_trapped,
+        "[{mode_label}] trap-entry mismatch: fast_trapped={fast_trapped} vs step_trapped={step_trapped}"
+    );
+
+    let fast_batch_target_ext_executed =
+        step_target_ext_retired.saturating_sub(fast_fallback_target_ext_retired);
     if case.expect_fast_batch_exec {
         assert!(
-            fast_batch_executed > 0,
-            "[{mode_label}] expected run_fast_batch_on_ram to retire > 0 instructions, got 0"
+            step_target_ext_retired > 0,
+            "[{mode_label}] expect_fast_batch_exec=true requires at least one target extension instruction to retire"
+        );
+        assert!(
+            fast_batch_target_ext_executed > 0,
+            "[{mode_label}] expected run_fast_batch_on_ram to retire > 0 target extension instructions in-batch (step retired {step_target_ext_retired}, fast fallback retired {fast_fallback_target_ext_retired})"
         );
     } else {
         assert_eq!(
-            fast_batch_executed, 0,
-            "[{mode_label}] expected run_fast_batch_on_ram to bail out (executed == 0), got {fast_batch_executed}"
+            fast_batch_target_ext_executed, 0,
+            "[{mode_label}] expected target extension instructions to bail out of run_fast_batch_on_ram (in-batch target ext executed == 0), got {fast_batch_target_ext_executed}"
         );
     }
 
@@ -631,6 +702,46 @@ mod tests {
                 (0x8200, 2), // c.lbu x8, 0(x12)
             ]),
             expect_fast_batch_exec: false,
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    fn parity_helper_single_instruction_executes_in_batch_under_sv39() {
+        // Instruction #0 must run in-batch under Sv39 without a leading `nop`.
+        let mut initial_regs = [0u64; 32];
+        initial_regs[1] = 0x1234_5678;
+        initial_regs[2] = 1;
+        assert_extension_fast_vs_single_step_parity(&ExtensionParityCase {
+            isa: IsaProfile::Rva23Scalar,
+            initial_regs,
+            program_bytes: ExtensionParityCase::encode_words(&[enc_r(0x07, 2, 1, 0b101, 3, 0x33)]),
+            expect_fast_batch_exec: true,
+            test_sv39: true,
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "expected run_fast_batch_on_ram to retire > 0 target extension instructions in-batch"
+    )]
+    fn parity_helper_rejects_scalar_spoofed_expect_fast_batch_exec() {
+        // Leading scalar `nop` + `addi` retire in-batch, while the Tier 3 memory op (`c.sb`)
+        // always bails out; `expect_fast_batch_exec: true` must still fail.
+        let mut initial_regs = [0u64; 32];
+        initial_regs[12] = DEFAULT_PARITY_RAM_BASE + 0x2000;
+        initial_regs[9] = 0xAB;
+        assert_extension_fast_vs_single_step_parity(&ExtensionParityCase {
+            isa: IsaProfile::Rva23Scalar,
+            initial_regs,
+            program_bytes: ExtensionParityCase::encode_mixed(&[
+                (enc_i(0, 0, 0, 0, 0x13), 4), // nop
+                (enc_i(1, 0, 0, 5, 0x13), 4), // addi x5, x0, 1
+                (0x8A04, 2),                  // c.sb x9, 0(x12) (Tier 3: memory access)
+            ]),
+            expect_fast_batch_exec: true,
+            test_sv39: true,
             ..Default::default()
         });
     }
