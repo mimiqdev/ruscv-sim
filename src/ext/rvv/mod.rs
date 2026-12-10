@@ -3,8 +3,10 @@
 //! Implements [`RvvState`], the 7 routed RVV CSRs (`vstart`, `vxsat`, `vxrm`, `vcsr`,
 //! `vl`, `vtype`, `vlenb`), configuration instructions (`vsetvli`, `vsetivli`, `vsetvl`),
 //! and §7 vector loads and stores (`LOAD-FP` / `STORE-FP`), plus §11-§16 vector
-//! integer/fixed-point ALU, mask, reduction, move, slide, gather, and compress operations.
+//! integer/fixed-point ALU, mask, reduction, move, slide, gather, compress, and
+//! floating-point (`OPFVV` / `OPFVF`) operations.
 
+mod fp;
 mod int_alu;
 mod mask_perm;
 mod mem;
@@ -63,6 +65,7 @@ impl RvvExtension {
         encodings.extend(mem::encoding_claims());
         encodings.extend(int_alu::encoding_claims());
         encodings.extend(mask_perm::encoding_claims());
+        encodings.extend(fp::encoding_claims());
         Ok(Self {
             vlen,
             descriptor: ExtensionDescriptor {
@@ -132,6 +135,8 @@ impl IsaExtension for RvvExtension {
                     int_alu::execute_int_alu(instr.raw, host)
                 } else if mask_perm::handles(instr.raw) {
                     mask_perm::execute_mask_perm(instr.raw, host)
+                } else if fp::handles(instr.raw) {
+                    fp::execute_fp(instr.raw, host)
                 } else {
                     Err(ExtensionExecError::illegal_instruction())
                 }
