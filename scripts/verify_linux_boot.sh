@@ -4,6 +4,8 @@
 #   2. RV64GC (`rv64imafdc`) Linux 6.12 LTS + BusyBox + VirtIO-blk raw R/W persistence
 #   3. RVA23 scalar (`--isa rva23-scalar`) Linux 6.12 LTS + interactive TTY stdin + /proc/cpuinfo
 #   4. RVA23 scalar Linux 6.12 LTS ext4 mount + cold-reboot persistence on VirtIO-blk
+#   5. RVA23 + RVV 1.0 (`--isa rva23-scalar --rvv`, VLEN=128 and VLEN=256) real Linux 6.12
+#      userspace verification (lazy VS trap, V1-V4 ops, preemptive context switch, SIGUSR1 restore)
 #
 # Upstream artifacts are downloaded once into RUSCV_LINUX_BOOT_CACHE (outside
 # the checkout) and verified against pinned SHA-256 digests.
@@ -53,6 +55,26 @@ for tool in dtc cpio gzip tar xz curl sha256sum python3; do
         exit 1
     fi
 done
+
+RVV_ASM_MODE=""
+RISCV_PREFIX=""
+if command -v llvm-mc >/dev/null 2>&1 && command -v llvm-objcopy >/dev/null 2>&1; then
+    RVV_ASM_MODE="llvm"
+else
+    for prefix in riscv64-linux-gnu- riscv64-unknown-elf-; do
+        if command -v "${prefix}as" >/dev/null 2>&1 \
+            && command -v "${prefix}ld" >/dev/null 2>&1 \
+            && command -v "${prefix}objcopy" >/dev/null 2>&1; then
+            RVV_ASM_MODE="binutils"
+            RISCV_PREFIX="$prefix"
+            break
+        fi
+    done
+fi
+if [ -z "$RVV_ASM_MODE" ]; then
+    echo "error: need llvm-mc + llvm-objcopy or riscv64-{linux-gnu,unknown-elf}-{as,ld,objcopy} for RVV userspace test" >&2
+    exit 1
+fi
 
 MKFS_EXT4=""
 if command -v mkfs.ext4 >/dev/null 2>&1; then
@@ -123,6 +145,9 @@ fetch_verified "$OPENSBI_URL" "$OPENSBI_TAR" "$OPENSBI_SHA"
 fetch_verified "$BUSYBOX_URL" "$BUSYBOX_APK" "$BUSYBOX_SHA"
 fetch_verified "$LINUX_URL" "$LINUX_APK" "$LINUX_SHA"
 
+if [ -n "${TMPDIR:-}" ]; then
+    mkdir -p "$TMPDIR"
+fi
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
 
@@ -138,10 +163,11 @@ gzip -dc "$WORKDIR/linux_pkg/boot/vmlinuz-lts" > "$WORKDIR/Image"
 
 MODBASE="$(echo "$WORKDIR"/linux_pkg/lib/modules/*/kernel/drivers)"
 
-# Helper: build a gzipped cpio initramfs with a custom /init script.
+# Helper: build a gzipped cpio initramfs with a custom /init script and optional extra binary.
 build_initramfs() {
     local init_script="$1"
     local out_cpio="$2"
+    local extra_bin="${3:-}"
     local root="$WORKDIR/initramfs_$(basename "$out_cpio")"
     mkdir -p "$root"/{bin,sbin,dev,proc,sys,tmp,mnt,lib/modules}
     cp "$BUSYBOX_BIN" "$root/bin/busybox"
@@ -149,6 +175,10 @@ build_initramfs() {
     for app in sh mount umount insmod ls cat dd sync uname dmesg poweroff echo head mkdir sleep true; do
         ln -sf busybox "$root/bin/$app"
     done
+    if [ -n "$extra_bin" ]; then
+        cp "$extra_bin" "$root/bin/$(basename "$extra_bin")"
+        chmod +x "$root/bin/$(basename "$extra_bin")"
+    fi
     gzip -dc "$MODBASE/virtio/virtio_ring.ko.gz" > "$root/lib/modules/virtio_ring.ko"
     gzip -dc "$MODBASE/virtio/virtio.ko.gz" > "$root/lib/modules/virtio.ko"
     gzip -dc "$MODBASE/virtio/virtio_mmio.ko.gz" > "$root/lib/modules/virtio_mmio.ko"
@@ -213,7 +243,7 @@ INITRD_START="0x85000000"
 # ---------------------------------------------------------------------------
 # 1. OpenSBI v1.9 firmware boot: native vs `--transport tlm --dmi` parity
 # ---------------------------------------------------------------------------
-echo "==> [1/4] OpenSBI v1.9 native vs TLM+DMI parity"
+echo "==> [1/5] OpenSBI v1.9 native vs TLM+DMI parity"
 python3 - "$WORKDIR/tiny_shutdown.bin" <<'PY'
 import struct, sys, pathlib
 # S-mode SBI SRST shutdown (eid=0x53525354, fid=0, type=0, reason=0)
@@ -256,7 +286,7 @@ echo "    PASS: OpenSBI v1.9 native ($(format_timing "$NATIVE_CYCLES" "$T0" "$T1
 # ---------------------------------------------------------------------------
 # 2. RV64GC Linux 6.12 LTS + BusyBox + VirtIO-blk raw R/W persistence
 # ---------------------------------------------------------------------------
-echo "==> [2/4] RV64GC Linux 6.12 LTS + VirtIO-blk raw R/W persistence"
+echo "==> [2/5] RV64GC Linux 6.12 LTS + VirtIO-blk raw R/W persistence"
 cat > "$WORKDIR/init_rv64gc.sh" <<'EOF'
 #!/bin/sh
 export PATH=/bin:/sbin
@@ -308,7 +338,7 @@ echo "    PASS: RV64GC Linux 6.12 + VirtIO-blk ($(format_timing "$RV64GC_CYCLES"
 # ---------------------------------------------------------------------------
 # 3. RVA23 Scalar Linux 6.12 LTS + interactive TTY stdin + /proc/cpuinfo
 # ---------------------------------------------------------------------------
-echo "==> [3/4] RVA23 scalar Linux 6.12 LTS + interactive TTY stdin"
+echo "==> [3/5] RVA23 scalar Linux 6.12 LTS + interactive TTY stdin"
 cat > "$WORKDIR/init_rva23.sh" <<'EOF'
 #!/bin/sh
 export PATH=/bin:/sbin
@@ -385,7 +415,7 @@ echo "    PASS: RVA23 scalar Linux 6.12 + interactive TTY ($(format_timing "$RVA
 # 4. Ext4 filesystem mount + cold-reboot persistence on VirtIO-blk
 # ---------------------------------------------------------------------------
 if [ -n "$MKFS_EXT4" ]; then
-    echo "==> [4/4] RVA23 scalar Linux 6.12 ext4 mount + cold-reboot persistence"
+    echo "==> [4/5] RVA23 scalar Linux 6.12 ext4 mount + cold-reboot persistence"
     dd if=/dev/zero of="$WORKDIR/ext4.img" bs=1M count=4 2>/dev/null
     "$MKFS_EXT4" -q -F "$WORKDIR/ext4.img"
 
@@ -431,7 +461,667 @@ EOF
     grep -q "EXT4-READBACK:boot-1-ext4-ok" "$WORKDIR/ext4_boot2.log"
     echo "    PASS: ext4 file persisted across cold reboot"
 else
-    echo "==> [4/4] SKIP: mkfs.ext4 not found (pass --require-ext4 to fail if missing)"
+    echo "==> [4/5] SKIP: mkfs.ext4 not found (pass --require-ext4 to fail if missing)"
 fi
+
+# ---------------------------------------------------------------------------
+# 5. RVA23 + RVV 1.0 real Linux 6.12 userspace verification (VLEN=128 & 256)
+# ---------------------------------------------------------------------------
+echo "==> [5/5] RVA23 + RVV 1.0 real Linux 6.12 userspace verification (VLEN=128 & VLEN=256)"
+cat > "$WORKDIR/rvv_user_test.s" <<'ASM'
+.text
+.globl _start
+_start:
+    addi sp, sp, -128
+
+    # 1. Userspace RVV first use & vlenb width detection:
+    #    Executes vsetvli and reads vlenb = VLEN / 8 (16 for VLEN=128, 32 for VLEN=256).
+    vsetvli t0, x0, e32, m1, ta, ma
+    csrr s0, vlenb
+
+    lla a1, str_vlenb_prefix
+    li a2, 6
+    jal ra, write_str
+    mv a0, s0
+    jal ra, print_u64
+    jal ra, print_nl
+
+    # 2. Full RVV 1.0 userspace computation (integer, memory, FP):
+    li a0, 4
+    vsetvli t0, a0, e32, m1, ta, ma
+    li t1, 4
+    bne t0, t1, fail_compute
+
+    vid.v v1                # [0, 1, 2, 3]
+    vmv.v.i v2, 10          # [10, 10, 10, 10]
+    vadd.vv v3, v1, v2      # [10, 11, 12, 13]
+    li t1, 3
+    vmul.vx v4, v3, t1      # [30, 33, 36, 39]
+    vse32.v v4, (sp)
+    vle32.v v5, (sp)
+    vmv.v.i v0, 0
+    vredsum.vs v6, v5, v0   # 30 + 33 + 36 + 39 = 138
+    vmv.x.s s1, v6
+    li t1, 138
+    bne s1, t1, fail_compute
+
+    li t1, 0x40800000       # 4.0f
+    fmv.w.x fa0, t1
+    vfmv.v.f v1, fa0
+    vfsqrt.v v2, v1         # [2.0f, 2.0f, 2.0f, 2.0f]
+    li t1, 0x40400000       # 3.0f
+    fmv.w.x fa1, t1
+    vfmv.v.f v3, fa1
+    li t1, 0x40a00000       # 5.0f
+    fmv.w.x fa2, t1
+    vfmv.v.f v4, fa2
+    vfmacc.vv v4, v2, v3    # [11.0f, 11.0f, 11.0f, 11.0f]
+    fmv.w.x fa3, zero
+    vfmv.v.f v0, fa3
+    vfredosum.vs v5, v4, v0 # 44.0f (0x42300000)
+    vfmv.f.s fa4, v5
+    fmv.x.w s2, fa4
+    li t1, 0xffffffff
+    and s2, s2, t1
+    li t1, 0x42300000
+    bne s2, t1, fail_compute
+
+    lla a1, str_compute_ok
+    li a2, 33
+    jal ra, write_str
+
+    # 3. Real Linux kernel vector context switch (clone + preemption + wait4):
+    #    Linux 6.12's RISC-V vector syscall ABI discards vstate on ecall, so
+    #    parent and child run pure-userspace vector loops tracked via a shared
+    #    mmap page while 1 kHz CONFIG_PREEMPT timer ticks drive real kernel
+    #    __riscv_v_vstate_save / __riscv_v_vstate_restore across tasks.
+    #    mmap(NULL, 4096, PROT_READ|PROT_WRITE=3, MAP_SHARED|MAP_ANONYMOUS=0x21, -1, 0)
+    li a0, 0
+    li a1, 4096
+    li a2, 3
+    li a3, 0x21
+    li a4, -1
+    li a5, 0
+    li a7, 222              # mmap
+    ecall
+    bltz a0, fail_ctx
+    mv s3, a0               # [0]=last_owner, [8]=switches, [16]=ctx_done, [24]=sig_ready
+
+    sd zero, 0(s3)
+    sd zero, 8(s3)
+    sd zero, 16(s3)
+    sd zero, 24(s3)
+
+    li a0, 17               # SIGCHLD
+    li a1, 0
+    li a2, 0
+    li a3, 0
+    li a4, 0
+    li a7, 220              # clone
+    ecall
+    bltz a0, fail_ctx
+    bnez a0, ctx_parent
+
+ctx_child:
+    vsetvli s4, x0, e32, m1, ta, ma
+    csrr t0, vlenb
+    srli t0, t0, 2
+    bne s4, t0, ctx_child_fail
+    csrr s5, vtype
+    vid.v v9
+    li t0, 0x100
+    vadd.vx v1, v9, t0
+    li t0, 0x200
+    vadd.vx v2, v9, t0
+    li t0, 0x300
+    vadd.vx v3, v9, t0
+    li t0, 0x400
+    vadd.vx v4, v9, t0
+    li t0, 0x500
+    vadd.vx v5, v9, t0
+    li t0, 0x600
+    vadd.vx v6, v9, t0
+    li t0, 0x700
+    vadd.vx v7, v9, t0
+    li t0, 0x800
+    vadd.vx v8, v9, t0
+
+    # Competing FP32 pattern in v14: v14[i] = (i + 1) * 1.5f
+    vadd.vi v11, v9, 1
+    vfcvt.f.x.v v14, v11
+    li t0, 0x3fc00000
+    fmv.w.x fa0, t0
+    vfmul.vf v14, v14, fa0
+
+    li s7, 20000000
+ctx_child_loop:
+    csrr t0, vl
+    bne t0, s4, ctx_child_fail
+    csrr t0, vtype
+    bne t0, s5, ctx_child_fail
+
+    # Per-register, per-lane identity check across v1..v8
+    vid.v v10
+    li t0, 0x100
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v1, v11
+    vcpop.m t1, v0
+    bne t1, s4, ctx_child_fail
+    li t0, 0x200
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v2, v11
+    vcpop.m t1, v0
+    bne t1, s4, ctx_child_fail
+    li t0, 0x300
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v3, v11
+    vcpop.m t1, v0
+    bne t1, s4, ctx_child_fail
+    li t0, 0x400
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v4, v11
+    vcpop.m t1, v0
+    bne t1, s4, ctx_child_fail
+    li t0, 0x500
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v5, v11
+    vcpop.m t1, v0
+    bne t1, s4, ctx_child_fail
+    li t0, 0x600
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v6, v11
+    vcpop.m t1, v0
+    bne t1, s4, ctx_child_fail
+    li t0, 0x700
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v7, v11
+    vcpop.m t1, v0
+    bne t1, s4, ctx_child_fail
+    li t0, 0x800
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v8, v11
+    vcpop.m t1, v0
+    bne t1, s4, ctx_child_fail
+
+    # Per-lane bit-exact check on competing FP32 v14
+    vadd.vi v11, v10, 1
+    vfcvt.f.x.v v12, v11
+    li t0, 0x3fc00000
+    fmv.w.x fa0, t0
+    vfmul.vf v12, v12, fa0
+    vmseq.vv v0, v14, v12
+    vcpop.m t1, v0
+    bne t1, s4, ctx_child_fail
+
+    li t2, 2
+    amoswap.d t3, t2, (s3)
+    beq t3, t2, 1f
+    beqz t3, 1f
+    li t4, 1
+    addi t5, s3, 8
+    amoadd.d zero, t4, (t5)
+1:
+    ld t5, 16(s3)
+    bnez t5, ctx_child_ok
+    addi s7, s7, -1
+    bnez s7, ctx_child_loop
+ctx_child_ok:
+    li a0, 0
+    li a7, 94
+    ecall
+ctx_child_fail:
+    li a0, 1
+    li a7, 94
+    ecall
+
+ctx_parent:
+    mv s8, a0
+    vsetvli s4, x0, e64, m1, ta, ma
+    csrr t0, vlenb
+    srli t0, t0, 3
+    bne s4, t0, fail_ctx
+    csrr s5, vtype
+    vid.v v9
+    li t0, 0x1000
+    vadd.vx v1, v9, t0
+    li t0, 0x2000
+    vadd.vx v2, v9, t0
+    li t0, 0x3000
+    vadd.vx v3, v9, t0
+    li t0, 0x4000
+    vadd.vx v4, v9, t0
+    li t0, 0x5000
+    vadd.vx v5, v9, t0
+    li t0, 0x6000
+    vadd.vx v6, v9, t0
+    li t0, 0x7000
+    vadd.vx v7, v9, t0
+    li t0, 0x8000
+    vadd.vx v8, v9, t0
+
+    # Competing FP64 pattern in v14: v14[i] = 2.0d * (i + 1) + 2.0d = [4.0d, 6.0d, ...]
+    li t0, 0x40000000       # 2.0d
+    slli t0, t0, 32
+    fmv.d.x fa0, t0
+    vfmv.v.f v14, fa0
+    vadd.vi v11, v9, 1
+    vfcvt.f.x.v v15, v11
+    vfmacc.vf v14, fa0, v15
+
+    li s7, 20000000
+ctx_parent_loop:
+    csrr t0, vl
+    bne t0, s4, fail_ctx
+    csrr t0, vtype
+    bne t0, s5, fail_ctx
+
+    # Per-register, per-lane identity check across v1..v8
+    vid.v v10
+    li t0, 0x1000
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v1, v11
+    vcpop.m t1, v0
+    bne t1, s4, fail_ctx
+    li t0, 0x2000
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v2, v11
+    vcpop.m t1, v0
+    bne t1, s4, fail_ctx
+    li t0, 0x3000
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v3, v11
+    vcpop.m t1, v0
+    bne t1, s4, fail_ctx
+    li t0, 0x4000
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v4, v11
+    vcpop.m t1, v0
+    bne t1, s4, fail_ctx
+    li t0, 0x5000
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v5, v11
+    vcpop.m t1, v0
+    bne t1, s4, fail_ctx
+    li t0, 0x6000
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v6, v11
+    vcpop.m t1, v0
+    bne t1, s4, fail_ctx
+    li t0, 0x7000
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v7, v11
+    vcpop.m t1, v0
+    bne t1, s4, fail_ctx
+    li t0, 0x8000
+    vadd.vx v11, v10, t0
+    vmseq.vv v0, v8, v11
+    vcpop.m t1, v0
+    bne t1, s4, fail_ctx
+
+    # Per-lane bit-exact check on competing FP64 v14
+    li t0, 0x40000000       # 2.0d
+    slli t0, t0, 32
+    fmv.d.x fa0, t0
+    vfmv.v.f v12, fa0
+    vadd.vi v11, v10, 1
+    vfcvt.f.x.v v13, v11
+    vfmacc.vf v12, fa0, v13
+    vmseq.vv v0, v14, v12
+    vcpop.m t1, v0
+    bne t1, s4, fail_ctx
+
+    li t2, 1
+    amoswap.d t3, t2, (s3)
+    beq t3, t2, 1f
+    beqz t3, 1f
+    li t4, 1
+    addi t5, s3, 8
+    amoadd.d zero, t4, (t5)
+1:
+    ld t5, 8(s3)
+    li t6, 4
+    bge t5, t6, ctx_parent_done
+    addi s7, s7, -1
+    bnez s7, ctx_parent_loop
+    j fail_ctx
+
+ctx_parent_done:
+    li t0, 1
+    sd t0, 16(s3)
+    ld s10, 8(s3)
+
+    mv a0, s8
+    mv a1, sp
+    li a2, 0
+    li a3, 0
+    li a7, 260              # wait4
+    ecall
+    bltz a0, fail_ctx
+    lw t0, 0(sp)
+    bnez t0, fail_ctx
+
+    lla a1, str_ctx_ok
+    li a2, 16
+    jal ra, write_str
+    mv a0, s10
+    jal ra, print_u64
+    jal ra, print_nl
+
+    # 4. Real Linux signal delivery vector save/restore (SIGUSR1):
+    #    Parent loads sentinels into v2..v3, sets sig_ready, and spins in
+    #    userspace (no ecall) while child sends SIGUSR1 asynchronously.
+    #    sig_handler clobbers vtype/vl and v2..v3 with 0xBAD, then returns via
+    #    vDSO rt_sigreturn; parent verifies vl, vtype, and v2..v3 are restored.
+    lla t0, sig_handler
+    sd t0, 0(sp)
+    sd zero, 8(sp)
+    sd zero, 16(sp)
+    sd zero, 24(sp)
+    li a0, 10               # SIGUSR1
+    mv a1, sp
+    li a2, 0
+    li a3, 8
+    li a7, 134              # rt_sigaction
+    ecall
+    bltz a0, fail_sig
+
+    li a7, 172              # getpid
+    ecall
+    mv s2, a0
+
+    li a0, 17               # SIGCHLD
+    li a1, 0
+    li a2, 0
+    li a3, 0
+    li a4, 0
+    li a7, 220              # clone
+    ecall
+    bltz a0, fail_sig
+    bnez a0, sig_parent
+
+sig_child:
+    ld t0, 24(s3)
+    beqz t0, sig_child
+
+    mv a0, s2
+    li a1, 10               # SIGUSR1
+    li a7, 129              # kill
+    ecall
+
+    li a0, 0
+    li a7, 94
+    ecall
+
+sig_parent:
+    mv s10, a0              # child pid
+    vsetvli s4, x0, e64, m1, ta, ma
+    csrr t0, vlenb
+    srli t0, t0, 3
+    bne s4, t0, fail_sig
+    csrr s5, vtype
+
+    li s6, 0x12345678
+    slli s6, s6, 32
+    li t0, 0x7abcdef0
+    or s6, s6, t0
+
+    li s7, 0x0fedcba9
+    slli s7, s7, 32
+    li t0, 0x13572468
+    or s7, s7, t0
+
+    vid.v v9
+    vadd.vx v2, v9, s6
+    vadd.vx v3, v9, s7
+
+    li t0, 1
+    fence rw, rw
+    sd t0, 24(s3)           # signal child that v2..v3 hold live sentinels
+
+    lla t1, sig_done
+wait_sig_loop:
+    ld t2, 0(t1)
+    beqz t2, wait_sig_loop
+
+    csrr t0, vl
+    bne t0, s4, fail_sig
+    csrr t0, vtype
+    bne t0, s5, fail_sig
+
+    # Per-register, per-lane identity check: v2[i] == s6 + i and v3[i] == s7 + i
+    vid.v v10
+    vadd.vx v11, v10, s6
+    vmseq.vv v0, v2, v11
+    vcpop.m t3, v0
+    bne t3, s4, fail_sig
+    vadd.vx v11, v10, s7
+    vmseq.vv v0, v3, v11
+    vcpop.m t3, v0
+    bne t3, s4, fail_sig
+
+    mv a0, s10
+    mv a1, sp
+    li a2, 0
+    li a3, 0
+    li a7, 260              # wait4
+    ecall
+    bltz a0, fail_sig
+    lw t0, 0(sp)
+    bnez t0, fail_sig
+
+    lla a1, str_sig_ok
+    li a2, 13
+    jal ra, write_str
+
+    li a0, 0
+    li a7, 94
+    ecall
+
+sig_handler:
+    vsetvli t0, x0, e16, m1, ta, ma
+    li t1, 0xBAD
+    vmv.v.x v2, t1
+    vmv.v.x v3, t1
+    lla t2, sig_done
+    li t3, 1
+    sd t3, 0(t2)
+    ret
+
+fail_compute:
+    lla a1, str_fail_compute
+    li a2, 13
+    jal ra, write_str
+    li a0, 1
+    li a7, 94
+    ecall
+
+fail_ctx:
+    lla a1, str_fail_ctx
+    li a2, 9
+    jal ra, write_str
+    li a0, 2
+    li a7, 94
+    ecall
+
+fail_sig:
+    lla a1, str_fail_sig
+    li a2, 9
+    jal ra, write_str
+    li a0, 3
+    li a7, 94
+    ecall
+
+write_str:
+    li a0, 1
+    li a7, 64
+    ecall
+    ret
+
+print_nl:
+    addi sp, sp, -16
+    li t0, '\n'
+    sb t0, 0(sp)
+    li a0, 1
+    mv a1, sp
+    li a2, 1
+    li a7, 64
+    ecall
+    addi sp, sp, 16
+    ret
+
+print_u64:
+    addi sp, sp, -48
+    sd ra, 40(sp)
+    addi t0, sp, 32
+    li t1, 10
+    beqz a0, 2f
+1:
+    remu t2, a0, t1
+    divu a0, a0, t1
+    addi t2, t2, '0'
+    addi t0, t0, -1
+    sb t2, 0(t0)
+    bnez a0, 1b
+    j 3f
+2:
+    li t2, '0'
+    addi t0, t0, -1
+    sb t2, 0(t0)
+3:
+    addi a2, sp, 32
+    sub a2, a2, t0
+    mv a1, t0
+    li a0, 1
+    li a7, 64
+    ecall
+    ld ra, 40(sp)
+    addi sp, sp, 48
+    ret
+
+.align 3
+sig_done:
+    .dword 0
+
+str_vlenb_prefix:
+    .ascii "VLENB="
+str_compute_ok:
+    .ascii "COMPUTE=PASS INT=138 FP=42300000\n"
+str_ctx_ok:
+    .ascii "CTX_SWITCH=PASS:"
+str_sig_ok:
+    .ascii "SIG_RVV=PASS\n"
+str_fail_compute:
+    .ascii "COMPUTE=FAIL\n"
+str_fail_ctx:
+    .ascii "CTX=FAIL\n"
+str_fail_sig:
+    .ascii "SIG=FAIL\n"
+ASM
+
+if [ "$RVV_ASM_MODE" = "llvm" ]; then
+    llvm-mc --triple=riscv64 --mattr=+a,+v,+m,+f,+d,-c --filetype=obj \
+        "$WORKDIR/rvv_user_test.s" -o "$WORKDIR/rvv_user_test.o"
+    if command -v llvm-readelf >/dev/null 2>&1; then
+        llvm-readelf -r "$WORKDIR/rvv_user_test.o" | grep -q "There are no relocations"
+    fi
+    llvm-objcopy -O binary -j .text "$WORKDIR/rvv_user_test.o" "$WORKDIR/rvv_user_test.bin"
+else
+    "${RISCV_PREFIX}as" -march=rv64imafdv -mno-relax \
+        "$WORKDIR/rvv_user_test.s" -o "$WORKDIR/rvv_user_test.o"
+    "${RISCV_PREFIX}ld" -Ttext=0x10000 "$WORKDIR/rvv_user_test.o" -o "$WORKDIR/rvv_user_test.linked"
+    "${RISCV_PREFIX}objcopy" -O binary -j .text "$WORKDIR/rvv_user_test.linked" "$WORKDIR/rvv_user_test.bin"
+fi
+
+python3 - "$WORKDIR/rvv_user_test.bin" "$WORKDIR/rvv_user_test" <<'PY'
+import pathlib, struct, sys
+
+payload = pathlib.Path(sys.argv[1]).read_bytes()
+ehdr = struct.pack(
+    "<16sHHIQQQIHHHHHH",
+    b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
+    2,        # ET_EXEC
+    243,      # EM_RISCV
+    1,        # EV_CURRENT
+    0x10000,  # e_entry
+    64,       # e_phoff
+    0,        # e_shoff
+    4,        # e_flags (EF_RISCV_FLOAT_ABI_DOUBLE)
+    64,       # e_ehsize
+    56,       # e_phentsize
+    1,        # e_phnum
+    0, 0, 0,
+)
+phdr = struct.pack(
+    "<IIQQQQQQ",
+    1,                   # PT_LOAD
+    7,                   # PF_R | PF_W | PF_X
+    0x1000,              # p_offset
+    0x10000,             # p_vaddr
+    0x10000,             # p_paddr
+    len(payload),        # p_filesz
+    len(payload) + 4096, # p_memsz
+    0x1000,              # p_align
+)
+elf = ehdr + phdr + b"\x00" * (0x1000 - len(ehdr) - len(phdr)) + payload
+pathlib.Path(sys.argv[2]).write_bytes(elf)
+PY
+chmod +x "$WORKDIR/rvv_user_test"
+
+cat > "$WORKDIR/init_rva23v.sh" <<'EOF'
+#!/bin/sh
+export PATH=/bin:/sbin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+echo "=== RUSCV-RVA23V-READY ==="
+cat /proc/cpuinfo
+/bin/rvv_user_test
+echo "RVV-USER-RC:$?"
+poweroff -f
+EOF
+build_initramfs "$WORKDIR/init_rva23v.sh" "$WORKDIR/initramfs_rva23v.cpio.gz" "$WORKDIR/rvv_user_test"
+compile_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-rva23v.dts" "$WORKDIR/rva23v.dtb" "$INITRD_START" "$WORKDIR/initramfs_rva23v.cpio.gz"
+
+run_rva23v_case() {
+    local expected_vlenb="$1"
+    shift
+    local log_path="$1"
+    shift
+    local t0 t1 cycles
+    t0="$(now_ns)"
+    "$SIM_BIN" run \
+        --raw "$FW_JUMP" --isa rva23-scalar --rvv "$@" --ram-size 128M \
+        --dtb "$WORKDIR/rva23v.dtb" --dtb-addr 0x87000000 \
+        --kernel "$WORKDIR/Image" \
+        --initrd "$WORKDIR/initramfs_rva23v.cpio.gz" --initrd-addr "$INITRD_START" \
+        --console --max-cycles 2000000000 < /dev/null > "$log_path"
+    t1="$(now_ns)"
+
+    python3 - "$log_path" "$expected_vlenb" <<'PY'
+import pathlib, re, sys
+
+log_path, expected_vlenb = sys.argv[1], sys.argv[2]
+lines = [line.rstrip("\r") for line in pathlib.Path(log_path).read_text(errors="replace").splitlines()]
+assert "Boot HART Base ISA          : rv64imafdcv" in lines, "OpenSBI Boot HART Base ISA mismatch"
+assert "Boot HART ISA Extensions    : sstc,zicntr,zicboz,zicbom,v,f,d" in lines, "OpenSBI Boot HART ISA Extensions mismatch"
+isa_lines = [l for l in lines if re.match(r"^isa\s*:", l)]
+assert isa_lines, "missing /proc/cpuinfo isa line"
+for token in ("rv64imafdcv", "zve32f", "zve32x", "zve64d", "zve64f", "zve64x", "sstc"):
+    assert token in isa_lines[0], f"missing '{token}' in /proc/cpuinfo isa: {isa_lines[0]}"
+assert f"VLENB={expected_vlenb}" in lines, f"missing VLENB={expected_vlenb}"
+assert "COMPUTE=PASS INT=138 FP=42300000" in lines, "missing COMPUTE=PASS INT=138 FP=42300000"
+ctx_lines = [l for l in lines if l.startswith("CTX_SWITCH=PASS:")]
+assert ctx_lines and int(ctx_lines[0].split(":", 1)[1]) >= 4, f"invalid CTX_SWITCH line: {ctx_lines}"
+assert "SIG_RVV=PASS" in lines, "missing SIG_RVV=PASS"
+assert "RVV-USER-RC:0" in lines, "rvv_user_test did not exit 0"
+assert any(l == "Status:     SUCCESS" for l in lines), "simulator did not exit with Status: SUCCESS"
+print(f"    VLENB={expected_vlenb} COMPUTE=PASS {ctx_lines[0]} SIG_RVV=PASS")
+PY
+    cycles="$(grep -E '^Cycles:' "$log_path" | awk '{print $2}')"
+    echo "    PASS: RVA23+RVV (VLEN=$((expected_vlenb * 8))) Linux 6.12 userspace verified ($(format_timing "$cycles" "$t0" "$t1"))"
+}
+
+run_rva23v_case 16 "$WORKDIR/rva23v_128.log"
+run_rva23v_case 32 "$WORKDIR/rva23v_256.log" --vlen 256
 
 echo "Linux OS boot verification: ALL CHECKS PASSED"

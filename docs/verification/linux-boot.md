@@ -6,10 +6,11 @@
 
 ## 1. Platform Device Trees
 
-Two warning-free Device Tree Sources matching [`src/executor/bus.rs`](../../src/executor/bus.rs) and `TickPeriod::DEFAULT` (`1 ns` per Platform tick = `1 GHz` `timebase-frequency`) live under `docs/platforms/`:
+Three warning-free Device Tree Sources matching [`src/executor/bus.rs`](../../src/executor/bus.rs) and `TickPeriod::DEFAULT` (`1 ns` per Platform tick = `1 GHz` `timebase-frequency`) live under `docs/platforms/`:
 
 - [`docs/platforms/ruscv-virt.dts`](../platforms/ruscv-virt.dts) — default RV64GC (`--isa rv64imafdc`) + `Sstc` platform (`128 MiB` RAM at `0x8000_0000`, CLINT `0x0200_0000` at `1 GHz`, PLIC 1.0.0 `0x0C00_0000` with 31 external sources and M/S contexts, NS16550A UART `0x1000_0000` on PLIC 10, VirtIO-MMIO v2 block device `0x1000_1000` on PLIC 8, and SiFive Test Finisher syscon `0x0010_0000` for `poweroff`/`reboot`).
 - [`docs/platforms/ruscv-virt-rva23.dts`](../platforms/ruscv-virt-rva23.dts) — opt-in `--isa rva23-scalar` variant advertising the 16 named RVA23 non-vector scalar ISA extensions (`Zba`, `Zbb`, `Zbs`, `Zicond`, `Zcb`, `Zfa`, `Zfhmin`, `Zicbom`, `Zicboz`, `Zicbop`, `Zimop`, `Zcmop`, `Zawrs`, `Zihintpause`, `Zihintntl`, `Zicclsm`) in `riscv,isa`/`riscv,isa-extensions` and expressing `Zic64b` via the 64-byte `riscv,cbom-block-size`, `riscv,cboz-block-size`, and `riscv,cbop-block-size` properties.
+- [`docs/platforms/ruscv-virt-rva23v.dts`](../platforms/ruscv-virt-rva23v.dts) — opt-in `--isa rva23-scalar --rvv` variant modeled on `ruscv-virt-rva23.dts`, adding ratified RISC-V Vector 1.0 (`v` in `riscv,isa` as `rv64imafdcv_...` and `"v"` in `riscv,isa-extensions`).
 
 Compile a DTB locally with:
 
@@ -19,12 +20,17 @@ dtc -I dts -O dtb -o ruscv-virt.dtb docs/platforms/ruscv-virt.dts
 
 ## 2. One-Command Automated Verification
 
-[`scripts/verify_linux_boot.sh`](../../scripts/verify_linux_boot.sh) downloads pinned, SHA-256-verified upstream binaries (OpenSBI v1.9 `fw_jump.bin`, Alpine 3.21 `riscv64` Linux `6.12.120-0-lts`, and BusyBox `1.37.0` static) into a host cache outside the checkout (`RUSCV_LINUX_BOOT_CACHE`), prints wall-clock timing and effective MIPS for each boot, and executes four end-to-end checks on the release `ruscv-sim` binary:
+[`scripts/verify_linux_boot.sh`](../../scripts/verify_linux_boot.sh) downloads pinned, SHA-256-verified upstream binaries (OpenSBI v1.9 `fw_jump.bin`, Alpine 3.21 `riscv64` Linux `6.12.120-0-lts`, and BusyBox `1.37.0` static) into a host cache outside the checkout (`RUSCV_LINUX_BOOT_CACHE`), prints wall-clock timing and effective MIPS for each boot, and executes five end-to-end checks on the release `ruscv-sim` binary:
 
 1. **OpenSBI v1.9 Native vs TLM+DMI parity**: boots `fw_jump.bin` into an S-mode SBI SRST shutdown payload over both default native RAM and `--transport tlm --dmi`, asserting `aclint-mtimer @ 1000000000Hz`, identical cycle counts (`5,152,278` cycles), and clean `syscon-poweroff` exit.
 2. **RV64GC Linux 6.12 LTS + VirtIO-blk raw R/W**: boots to BusyBox `/init`, loads `virtio_ring`/`virtio`/`virtio_mmio`/`virtio_blk`, reads host-seeded sector 0 from `/dev/vda`, writes sector 1 + `sync`, verifies `/proc/interrupts` (`riscv-timer`, PLIC 10 `ttyS0`, PLIC 8 `virtio0`), powers off cleanly, and checks host `disk.img` persistence.
 3. **RVA23 Scalar Linux 6.12 LTS + interactive TTY**: boots with `--isa rva23-scalar`, asserts OpenSBI prints the exact line `Boot HART ISA Extensions    : sstc,zicntr,zicboz,zicbom,f,d` and Linux `/proc/cpuinfo` reports the 14 Linux 6.12 visible RVA23 scalar extensions (`zicbom`, `zicboz`, `zicond`, `zba`, `zbb`, `zbs`, `zcb`, `zcmop`, `zfa`, `zfhmin`, `zawrs`, `zihintpause`, `zihintntl`, `zimop`, plus `sstc`; Linux 6.12 omits `zicbop` and `zicclsm` from `/proc/cpuinfo`, while `Zic64b` is represented by the 64-byte `riscv,cbo{m,z,p}-block-size` DT properties rather than an ISA name), injects a command over host stdin after the prompt appears, verifies standalone output lines (`HELLO-INTERACTIVE-RVA23` and the `6.12.*-0-lts` release string), and powers off cleanly.
 4. **Ext4 mount & cold-reboot persistence**: formats a 4 MiB `ext4` image on `--disk`, mounts `/dev/vda` read-write on Boot 1, writes `/mnt/boot_marker`, unmounts and powers off, then cold-reboots on Boot 2 and verifies `/mnt/boot_marker` persists intact.
+5. **RVA23 + RVV 1.0 real Linux 6.12 userspace verification**: boots [`docs/platforms/ruscv-virt-rva23v.dts`](../platforms/ruscv-virt-rva23v.dts) under both `--isa rva23-scalar --rvv` (default `VLEN=128`) and `--isa rva23-scalar --rvv --vlen 256`, asserts OpenSBI reports `Boot HART Base ISA          : rv64imafdcv` and `Boot HART ISA Extensions    : sstc,zicntr,zicboz,zicbom,v,f,d` and Linux `/proc/cpuinfo` reports `rv64imafdcv`, `zve32f`, `zve32x`, `zve64d`, `zve64f`, `zve64x`, and `sstc`, and runs a freestanding static `riscv64` ELF64 userspace binary (`/bin/rvv_user_test` assembled from RVV 1.0 assembly) proving:
+   - **Userspace first use & `vlenb` detection**: executes `vsetvli` and `csrr vlenb` from userspace and verifies `VLENB=16` (`VLEN=128`) and `VLENB=32` (`VLEN=256`).
+   - **Full RVV 1.0 integer, memory & FP computation (V1–V4)**: runs `vid.v`, `vmv.v.i`, `vadd.vv`, `vmul.vx`, `vse32.v`/`vle32.v`, `vredsum.vs`, `vfmv.v.f`, `vfsqrt.v`, `vfmacc.vv`, `vfredosum.vs`, and `vfmv.f.s`, asserting exact checksums (`INT=138`, `FP=42300000`).
+   - **Preemptive kernel vector context switch (`clone` + `wait4`)**: forks a child process (`clone(SIGCHLD)`), keeps distinct live per-register/per-lane `v1..v8` patterns, competing FP `v14` patterns, explicit `vl == VLENB / (SEW / 8)`, and distinct `vtype` configurations (`e64, m1` vs `e32, m1`) in pure-userspace loops tracked via a shared `mmap` page across `CONFIG_PREEMPT` timer ticks (driving Linux 6.12 `__riscv_v_vstate_save` / `__riscv_v_vstate_restore` without `ecall` in the vector loop, as Linux 6.12's RISC-V vector syscall ABI discards vector state on `ecall`), verifying every register and lane via `vmseq.vv` + `vcpop.m == vl` and clean `wait4` exit.
+   - **Asynchronous `SIGUSR1` vector sigframe save/restore (`rt_sigaction` + `kill` + `rt_sigreturn`)**: installs a `SIGUSR1` handler, holds live per-lane sentinel values in `v2` (`s6 + i`) and `v3` (`s7 + i`) in userspace while a child sends `SIGUSR1`, clobbers `vtype`/`vl` and `v2..v3` with `0xBAD` inside the handler, returns through vDSO `rt_sigreturn`, and verifies `vl == VLENB / 8`, `vtype`, and every element of `v2` and `v3` individually via `vmseq.vv` + `vcpop.m == vl`.
 
 ```bash
 ./scripts/verify_linux_boot.sh --require-ext4
@@ -48,13 +54,15 @@ cargo run --release -- run \
 
 Note on OpenSBI `fw_jump.bin` FDT relocation: upstream `fw_jump.bin` copies the input DTB from `a1` (`--dtb-addr`) to `0x8220_0000` before jumping to S-mode at `0x8020_0000`. Keep the uncompressed kernel `Image` end below `0x8220_0000` and place `--initrd-addr` / `--dtb-addr` above `0x8220_0000` (e.g., `0x8500_0000` and `0x8700_0000` inside a `128M` RAM window).
 
-## 4. Observed Baseline (2026-12-09, Linux x86-64 release build, 1 GHz timebase)
+## 4. Observed Baseline (2026-12-10, Linux x86-64 release build, 1 GHz timebase)
 
 | Case | Profile / Transport | Cycles | Wall Time | Effective Rate | Result |
 | --- | --- | ---: | ---: | ---: | --- |
-| OpenSBI v1.9 -> SBI SRST shutdown | `rv64imafdc` / native | 5,152,278 | 0.07 s | 75.93 MIPS | `Exit Code: 0` |
-| OpenSBI v1.9 -> SBI SRST shutdown | `rv64imafdc` / `tlm --dmi` | 5,152,278 | 4.38 s | 1.18 MIPS | `Exit Code: 0` (exact cycle parity) |
-| Linux 6.12.120 + BusyBox + VirtIO-blk raw R/W | `rv64imafdc` / native | 388,037,765 | 3.20 s | 121.13 MIPS | `Exit Code: 0`, host disk sector 1 verified |
-| Linux 6.12.120 + BusyBox + interactive TTY | `rva23-scalar` / native | 353,635,412 | 2.94 s | 120.28 MIPS | `Exit Code: 0`, Linux 6.12 RVA23 subset + TTY verified |
-| Linux 6.12.120 ext4 write (boot 1) | `rva23-scalar` / native | 386,047,115 | 3.19 s | 121.18 MIPS | `Exit Code: 0`, `/mnt/boot_marker` written |
-| Linux 6.12.120 ext4 cold-reboot readback (boot 2) | `rva23-scalar` / native | 386,348,102 | 3.18 s | 121.45 MIPS | `Exit Code: 0`, `/mnt/boot_marker` persisted |
+| OpenSBI v1.9 -> SBI SRST shutdown | `rv64imafdc` / native | 5,152,278 | 0.07 s | 76.05 MIPS | `Exit Code: 0` |
+| OpenSBI v1.9 -> SBI SRST shutdown | `rv64imafdc` / `tlm --dmi` | 5,152,278 | 4.34 s | 1.19 MIPS | `Exit Code: 0` (exact cycle parity) |
+| Linux 6.12.120 + BusyBox + VirtIO-blk raw R/W | `rv64imafdc` / native | 389,027,242 | 3.28 s | 118.78 MIPS | `Exit Code: 0`, host disk sector 1 verified |
+| Linux 6.12.120 + BusyBox + interactive TTY | `rva23-scalar` / native | 353,627,262 | 2.87 s | 123.04 MIPS | `Exit Code: 0`, Linux 6.12 RVA23 subset + TTY verified |
+| Linux 6.12.120 ext4 write (boot 1) | `rva23-scalar` / native | 385,832,512 | 3.12 s | 123.52 MIPS | `Exit Code: 0`, `/mnt/boot_marker` written |
+| Linux 6.12.120 ext4 cold-reboot readback (boot 2) | `rva23-scalar` / native | 386,111,343 | 3.18 s | 121.38 MIPS | `Exit Code: 0`, `/mnt/boot_marker` persisted |
+| Linux 6.12.120 + RVV 1.0 userspace (`VLEN=128`) | `rva23-scalar --rvv` / native | 359,050,654 | 5.78 s | 62.11 MIPS | `Exit Code: 0`, `VLENB=16`, compute + 5 context switches + `SIGUSR1` restore |
+| Linux 6.12.120 + RVV 1.0 userspace (`VLEN=256`) | `rva23-scalar --rvv --vlen 256` / native | 359,946,191 | 5.70 s | 63.11 MIPS | `Exit Code: 0`, `VLENB=32`, compute + 5 context switches + `SIGUSR1` restore |
