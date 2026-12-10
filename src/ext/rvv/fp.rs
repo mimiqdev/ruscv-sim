@@ -556,6 +556,19 @@ fn ok_outcome(vs_status_changed: bool) -> Result<ExtensionExecOutcome, Extension
     })
 }
 
+#[inline]
+fn validate_source_eew_overlaps(sources: &[(u8, u8, u16)]) -> Result<(), ExtensionExecError> {
+    for i in 0..sources.len() {
+        let (reg_a, span_a, eew_a) = sources[i];
+        for &(reg_b, span_b, eew_b) in &sources[i + 1..] {
+            if eew_a != eew_b && ranges_overlap(reg_a, span_a, reg_b, span_b) {
+                return Err(ExtensionExecError::illegal_instruction());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_and_decode(
     raw: u32,
     host: &dyn ExtensionHost,
@@ -597,6 +610,15 @@ fn validate_and_decode(
 
     let base_span = span_from_lmul8(lmul_8);
     let mut wide_span = base_span;
+    let mut sources: [(u8, u8, u16); 4] = [(0, 0, 0); 4];
+    let mut num_sources = 0usize;
+    let mut push_src = |reg: u8, span: u8, eew: u16| {
+        sources[num_sources] = (reg, span, eew);
+        num_sources += 1;
+    };
+    if !vm {
+        push_src(0, 1, 1);
+    }
 
     match op {
         FpOp::SingleAlu(_) | FpOp::SingleFma(_) | FpOp::MergeOrMv => {
@@ -610,6 +632,15 @@ fn validate_and_decode(
             {
                 return Err(ExtensionExecError::illegal_instruction());
             }
+            if has_vs2 {
+                push_src(vs2, base_span, sew_bits);
+            }
+            if !is_scalar_src1 {
+                push_src(vs1, base_span, sew_bits);
+            }
+            if matches!(op, FpOp::SingleFma(_)) {
+                push_src(vd, base_span, sew_bits);
+            }
         }
         FpOp::Unary1(_) => {
             if !matches!(sew_bits, 32 | 64)
@@ -619,6 +650,7 @@ fn validate_and_decode(
             {
                 return Err(ExtensionExecError::illegal_instruction());
             }
+            push_src(vs2, base_span, sew_bits);
         }
         FpOp::Slide1Up => {
             if !matches!(sew_bits, 32 | 64)
@@ -629,6 +661,7 @@ fn validate_and_decode(
             {
                 return Err(ExtensionExecError::illegal_instruction());
             }
+            push_src(vs2, base_span, sew_bits);
         }
         FpOp::Slide1Down => {
             if !matches!(sew_bits, 32 | 64)
@@ -638,10 +671,14 @@ fn validate_and_decode(
             {
                 return Err(ExtensionExecError::illegal_instruction());
             }
+            push_src(vs2, base_span, sew_bits);
         }
         FpOp::MvFS | FpOp::MvSF => {
             if !matches!(sew_bits, 32 | 64) {
                 return Err(ExtensionExecError::illegal_instruction());
+            }
+            if matches!(op, FpOp::MvFS) {
+                push_src(vs2, 1, sew_bits);
             }
         }
         FpOp::Compare(_) => {
@@ -656,6 +693,10 @@ fn validate_and_decode(
                 || (!is_scalar_src1 && ranges_overlap(vd, 1, vs1, base_span) && vd != vs1)
             {
                 return Err(ExtensionExecError::illegal_instruction());
+            }
+            push_src(vs2, base_span, sew_bits);
+            if !is_scalar_src1 {
+                push_src(vs1, base_span, sew_bits);
             }
         }
         FpOp::WidenAlu(wop) => {
@@ -683,6 +724,10 @@ fn validate_and_decode(
             {
                 return Err(ExtensionExecError::illegal_instruction());
             }
+            push_src(vs2, vs2_span, if is_wv { 64 } else { 32 });
+            if !is_scalar_src1 {
+                push_src(vs1, base_span, 32);
+            }
         }
         FpOp::WidenFma(_) => {
             if sew_bits != 32 || lmul_8 > 32 || (!vm && vd == 0) {
@@ -695,16 +740,12 @@ fn validate_and_decode(
             {
                 return Err(ExtensionExecError::illegal_instruction());
             }
-            if ranges_overlap(vd, wide_span, vs2, base_span)
-                && !(lmul_8 >= 8 && (vd + wide_span) == (vs2 + base_span))
-            {
-                return Err(ExtensionExecError::illegal_instruction());
-            }
-            if !is_scalar_src1
-                && ranges_overlap(vd, wide_span, vs1, base_span)
-                && !(lmul_8 >= 8 && (vd + wide_span) == (vs1 + base_span))
-            {
-                return Err(ExtensionExecError::illegal_instruction());
+            // In widening FMA, `vd` is also a source operand with EEW=2*SEW (64),
+            // while `vs2`/`vs1` have EEW=SEW (32), so `vd` cannot overlap `vs2`/`vs1`.
+            push_src(vd, wide_span, 64);
+            push_src(vs2, base_span, 32);
+            if !is_scalar_src1 {
+                push_src(vs1, base_span, 32);
             }
         }
         FpOp::Convert(kind) => {
@@ -724,6 +765,7 @@ fn validate_and_decode(
                     {
                         return Err(ExtensionExecError::illegal_instruction());
                     }
+                    push_src(vs2, base_span, sew_bits);
                 }
                 CvtKind::WidenXuF
                 | CvtKind::WidenXF
@@ -748,6 +790,7 @@ fn validate_and_decode(
                     {
                         return Err(ExtensionExecError::illegal_instruction());
                     }
+                    push_src(vs2, base_span, sew_bits);
                 }
                 CvtKind::NarrowXuF
                 | CvtKind::NarrowXF
@@ -776,6 +819,7 @@ fn validate_and_decode(
                     if ranges_overlap(vd, base_span, vs2, wide_span) && vd != vs2 {
                         return Err(ExtensionExecError::illegal_instruction());
                     }
+                    push_src(vs2, wide_span, sew_bits * 2);
                 }
             }
         }
@@ -784,13 +828,21 @@ fn validate_and_decode(
             {
                 return Err(ExtensionExecError::illegal_instruction());
             }
+            push_src(vs2, base_span, sew_bits);
+            push_src(vs1, 1, sew_bits);
         }
         FpOp::RedWidenSum => {
             if sew_bits != 32 || state.vstart() != 0 || !vs2.is_multiple_of(base_span) {
                 return Err(ExtensionExecError::illegal_instruction());
             }
+            push_src(vs2, base_span, 32);
+            push_src(vs1, 1, 64);
         }
     }
+
+    // RVV 1.0 §5.2: no vector register may be read as source operands at two distinct EEWs
+    // (including the implicit EEW=1 mask source `v0` when `vm == 0`).
+    validate_source_eew_overlaps(&sources[..num_sources])?;
 
     Ok(DecodedFp {
         op,
@@ -1494,8 +1546,8 @@ fn eval_rec7(
 
     if out_exp <= 0 {
         let shift = (1 - out_exp) as u32;
-        let out_frac = ((0x80 | out_sig7) >> shift) << (frac_bits - 7);
-        return (sign_bit | out_frac, FpFlags::UF | FpFlags::NX);
+        let out_frac = ((0x80 | out_sig7) << (frac_bits - 7)) >> shift;
+        return (sign_bit | out_frac, FpFlags::empty());
     }
 
     let out_frac = out_sig7 << (frac_bits - 7);

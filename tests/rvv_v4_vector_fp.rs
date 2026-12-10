@@ -680,7 +680,7 @@ fn unary_sqrt_rsqrt7_rec7_and_classify() {
         &[
             0x0010_0000, // +subnormal (2^-129) -> overflow!
             0x8010_0000, // -subnormal (-2^-129) -> overflow!
-            0x7E80_0000, // +2^126 (exp=253) -> subnormal output + UF|NX!
+            0x7E80_0000, // +2^126 (exp=253) -> exact subnormal 0x007F_8000, zero flags
             0x7F80_0000, // +inf -> +0.0
         ],
     );
@@ -693,7 +693,7 @@ fn unary_sqrt_rsqrt7_rec7_and_classify() {
     step_n(&mut core2, 2);
     core2.state_mut().fcsr.write_frm_bits(1); // RTZ
     step_n(&mut core2, 1);
-    assert_eq!(core2.state().fcsr.flags_bits(), OF | UF | NX);
+    assert_eq!(core2.state().fcsr.flags_bits(), OF | NX);
 
     core2.state_mut().fcsr.clear_flags();
     core2.state_mut().fcsr.write_frm_bits(0); // RNE
@@ -704,7 +704,7 @@ fn unary_sqrt_rsqrt7_rec7_and_classify() {
 
     assert_eq!(
         read_u32_slice(&ram2, 0x2000, 4),
-        vec![0x7F7F_FFFF, 0xFF7F_FFFF, 0x007F_0000, 0x0000_0000] // RTZ -> ±FLT_MAX
+        vec![0x7F7F_FFFF, 0xFF7F_FFFF, 0x007F_8000, 0x0000_0000] // RTZ -> ±FLT_MAX, subnormal 0x007F_8000
     );
     assert_eq!(
         read_u32_slice(&ram2, 0x2010, 2),
@@ -1717,4 +1717,188 @@ fail:
         res.exit_code, 0,
         "cross-compiled RVV 1.0 FP assembly guest must pass"
     );
+}
+
+#[test]
+fn vfrec7_subnormal_outputs_preserve_significand_bits_with_zero_flags_and_fs_clean() {
+    // Isolated subnormal-producing lanes (no overflow lanes):
+    // - 0x7E80_0000 (1-bit shift) -> 0x007F_8000, zero flags
+    // - 0x7F76_5432 (2-bit shift, RVV 1.0 spec vector) -> 0x0021_4000, zero flags
+    let code = vec![
+        enc_vsetvli(0, 10, vtype_bits(false, false, 2, 0)), // SEW=32, LMUL=1, vl=2
+        enc_vle(2, 11, WIDTH_32),
+        enc_opv(0x13, true, 2, 5, FUNCT3_OPFVV, 4), // vfrec7.v v4, v2
+        enc_vse(4, 12, WIDTH_32),
+    ];
+    let (mut core, ram) = setup_core(
+        &code,
+        IsaProfile::Rv64imafdc,
+        CompositionRoute::Bounded,
+        128,
+        0x10000,
+    );
+    write_f32_slice(&ram, 0x1000, &[0x7E80_0000, 0x7F76_5432]);
+    core.state_mut().regs[10] = 2;
+    core.state_mut().regs[11] = RAM_BASE + 0x1000;
+    core.state_mut().regs[12] = RAM_BASE + 0x2000;
+
+    step_n(&mut core, 2); // vsetvli + vle
+    core.state_mut().fcsr.clear_flags();
+    let cur = core.state().csr.read(machine::MSTATUS).unwrap();
+    core.state_mut()
+        .csr
+        .write(machine::MSTATUS, (cur & !mstatus::FS) | mstatus::FS_INITIAL)
+        .unwrap();
+
+    step_n(&mut core, 1); // vfrec7.v
+    assert_eq!(
+        core.state().fcsr.flags_bits(),
+        0,
+        "vfrec7.v subnormal outputs must not raise UF or NX"
+    );
+    assert_eq!(
+        core.state().csr.read(machine::MSTATUS).unwrap() & mstatus::FS,
+        mstatus::FS_INITIAL,
+        "vfrec7.v with zero flags must not dirty mstatus.FS"
+    );
+
+    step_n(&mut core, 1); // vse
+    assert_eq!(
+        read_u32_slice(&ram, 0x2000, 2),
+        vec![0x007F_8000, 0x0021_4000]
+    );
+}
+
+#[test]
+fn multi_eew_source_overlaps_trap_and_masked_compare_into_v0_succeeds() {
+    // At e32, m1:
+    // 1) `vfwadd.wv v8, v4, v5` reads v5 as both 64-bit vs2 (v4..v5) and 32-bit vs1 (v5) -> trap.
+    // 2) `vfadd.vv v4, v0, v2, v0.t` reads v0 as both 32-bit vs2 and 1-bit mask -> trap.
+    // 3) Positive control: `vmfeq.vv v0, v2, v6, v0.t` writes v0 with disjoint data sources -> retire.
+    let setup = vec![
+        enc_vsetvli(0, 10, vtype_bits(false, false, 2, 0)), // SEW=32, LMUL=1, vl=4
+        enc_vle(0, 11, WIDTH_32),                           // v0 = mask (0b0101 in low byte)
+        enc_vle(2, 12, WIDTH_32),                           // v2 = [1.0, 2.0, 3.0, 4.0]
+        enc_vle(4, 13, WIDTH_32),                           // v4 = sentinel [0xDEAD_BEEF; 4]
+        enc_vle(6, 14, WIDTH_32),                           // v6 = [1.0, 9.0, 3.0, 9.0]
+        enc_vle(8, 13, WIDTH_32),                           // v8 = sentinel
+        enc_vle(9, 13, WIDTH_32),                           // v9 = sentinel
+    ];
+    let (mut core, ram) = setup_core(
+        &setup,
+        IsaProfile::Rv64imafdc,
+        CompositionRoute::Bounded,
+        128,
+        0x10000,
+    );
+    write_f32_slice(&ram, 0x1000, &[0x0000_0005, 0, 0, 0]);
+    write_f32_slice(
+        &ram,
+        0x1020,
+        &[
+            1.0f32.to_bits(),
+            2.0f32.to_bits(),
+            3.0f32.to_bits(),
+            4.0f32.to_bits(),
+        ],
+    );
+    write_f32_slice(&ram, 0x1040, &[0xDEAD_BEEF; 4]);
+    write_f32_slice(
+        &ram,
+        0x1060,
+        &[
+            1.0f32.to_bits(),
+            9.0f32.to_bits(),
+            3.0f32.to_bits(),
+            9.0f32.to_bits(),
+        ],
+    );
+    core.state_mut().regs[10] = 4;
+    core.state_mut().regs[11] = RAM_BASE + 0x1000;
+    core.state_mut().regs[12] = RAM_BASE + 0x1020;
+    core.state_mut().regs[13] = RAM_BASE + 0x1040;
+    core.state_mut().regs[14] = RAM_BASE + 0x1060;
+    core.state_mut().regs[15] = RAM_BASE + 0x2000;
+    core.state_mut().regs[16] = RAM_BASE + 0x2020;
+    core.state_mut().regs[17] = RAM_BASE + 0x2040;
+
+    step_n(&mut core, setup.len());
+
+    // Helper: execute one instruction at current PC and expect IllegalInstruction trap.
+    let expect_illegal =
+        |core: &mut RiscvCore, ram: &Arc<Mutex<SimpleMemory>>, word: u32, label: &str| {
+            let pc = core.state().pc;
+            ram.lock().unwrap().write_word(pc - RAM_BASE, word).unwrap();
+            let res = core.step_transition(false);
+            assert!(
+                matches!(
+                    res.outcome,
+                    StepOutcome::TrapEntered(info)
+                        if info.cause == Trap::Exception(ExceptionCause::IllegalInstruction)
+                ),
+                "{label} must trap as IllegalInstruction, got {:?}",
+                res.outcome
+            );
+            core.state_mut().pc = pc;
+        };
+
+    // Case 1: vfwadd.wv v8, v4, v5 (vs2=v4..v5 @ 64-bit overlaps vs1=v5 @ 32-bit)
+    core.state_mut().csr.write(CSR_VSTART, 2).unwrap();
+    core.state_mut().fcsr.clear_flags();
+    expect_illegal(
+        &mut core,
+        &ram,
+        enc_opv(0x34, true, 4, 5, FUNCT3_OPFVV, 8),
+        "vfwadd.wv v8, v4, v5",
+    );
+    assert_eq!(
+        core.state().csr.read_as_machine(CSR_VSTART).unwrap(),
+        2,
+        "vfwadd.wv trap must preserve vstart"
+    );
+    assert_eq!(
+        core.state().fcsr.flags_bits(),
+        0,
+        "vfwadd.wv trap must preserve fflags"
+    );
+
+    // Case 2: vfadd.vv v4, v0, v2, v0.t (vs2=v0 @ 32-bit overlaps mask v0 @ 1-bit)
+    expect_illegal(
+        &mut core,
+        &ram,
+        enc_opv(0x00, false, 0, 2, FUNCT3_OPFVV, 4),
+        "vfadd.vv v4, v0, v2, v0.t",
+    );
+    assert_eq!(
+        core.state().csr.read_as_machine(CSR_VSTART).unwrap(),
+        2,
+        "vfadd.vv trap must preserve vstart"
+    );
+    assert_eq!(
+        core.state().fcsr.flags_bits(),
+        0,
+        "vfadd.vv trap must preserve fflags"
+    );
+
+    // Verify v8 and v4 still hold sentinel values, then run positive control `vmfeq.vv v0, v2, v6, v0.t`.
+    core.state_mut().csr.write(CSR_VSTART, 0).unwrap();
+    let tail = [
+        enc_vse(8, 15, WIDTH_32),
+        enc_vse(4, 16, WIDTH_32),
+        enc_opv(0x18, false, 2, 6, FUNCT3_OPFVV, 0), // vmfeq.vv v0, v2, v6, v0.t (legal!)
+        enc_vse(0, 17, WIDTH_32),
+    ];
+    let pc = core.state().pc;
+    {
+        let mut m = ram.lock().unwrap();
+        for (i, &w) in tail.iter().enumerate() {
+            m.write_word(pc - RAM_BASE + (i as u64) * 4, w).unwrap();
+        }
+    }
+    step_n(&mut core, tail.len());
+
+    assert_eq!(read_u32_slice(&ram, 0x2000, 4), vec![0xDEAD_BEEF; 4]);
+    assert_eq!(read_u32_slice(&ram, 0x2020, 4), vec![0xDEAD_BEEF; 4]);
+    // v0 mask was 0b0101; lanes 0 and 2 are active and equal (1.0==1.0, 3.0==3.0) -> bits 0 & 2 = 1.
+    assert_eq!(read_u32_slice(&ram, 0x2040, 1)[0] & 0xF, 0b0101);
 }
