@@ -6,6 +6,7 @@
 //! per-turn physical transaction budgets before execution begins.
 
 pub mod oracle;
+pub mod rvv;
 pub mod zawrs;
 pub mod zba;
 pub mod zbb;
@@ -18,6 +19,7 @@ pub mod zicbom;
 pub mod zicond;
 pub mod zimop;
 
+pub use rvv::{rvv_extension, rvv_extension_128, RvvExtension, RvvState};
 pub use zawrs::{zawrs_extension, ZawrsExtension};
 pub use zba::{zba_extension, ZbaExtension};
 pub use zbb::{zbb_extension, ZbbExtension};
@@ -1124,6 +1126,10 @@ pub enum ExtensionConfigError {
         total: Option<u64>,
         limit: u64,
     },
+    #[error(
+        "RVV extension `{ext}` has invalid VLEN {vlen} (must be a power of two in 128..=65536)"
+    )]
+    InvalidVlen { ext: String, vlen: u32 },
 }
 
 /// Resolved match in the decode overlay.

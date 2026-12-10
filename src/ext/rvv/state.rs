@@ -1,0 +1,353 @@
+//! Per-Hart architectural state for the RVV 1.0 (`V`) extension.
+
+use std::any::Any;
+
+use crate::ext::ExtensionState;
+
+/// Architectural `ELEN` in bits for RVV 1.0 (`V`) on RV64.
+pub const RVV_ELEN: u16 = 64;
+
+/// Default vector register width `VLEN` in bits.
+pub const RVV_DEFAULT_VLEN: u32 = 128;
+
+/// Minimum supported `VLEN` in bits (`128`).
+pub const RVV_MIN_VLEN: u32 = 128;
+
+/// Maximum supported `VLEN` in bits (`65536`, RVV 1.0 §2).
+pub const RVV_MAX_VLEN: u32 = 65536;
+
+/// Value of `vtype` when `vill` (bit 63) is set and all other bits are zero (RVV 1.0 §3.4).
+pub const VTYPE_VILL: u64 = 1u64 << 63;
+
+/// Returns `true` iff `vlen` is a valid RVV `VLEN` (power of two in `128..=65536`).
+#[inline]
+pub const fn is_valid_vlen(vlen: u32) -> bool {
+    vlen >= RVV_MIN_VLEN && vlen <= RVV_MAX_VLEN && vlen.is_power_of_two()
+}
+
+/// Per-Hart RVV 1.0 architectural state (`v0..v31`, `vstart`, `vxsat`, `vxrm`, `vl`, `vtype`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RvvState {
+    vlen: u32,
+    vregs: Vec<u8>,
+    vstart: u64,
+    vxsat: bool,
+    vxrm: u8,
+    vl: u64,
+    vtype: u64,
+}
+
+impl RvvState {
+    /// Creates fresh reset RVV state for a validated `vlen` (power of two in `128..=65536`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `vlen` is not a power of two in `128..=65536`.
+    pub(crate) fn new_validated(vlen: u32) -> Self {
+        assert!(is_valid_vlen(vlen), "invalid RVV VLEN {vlen}");
+        let vlenb = (vlen / 8) as usize;
+        Self {
+            vlen,
+            vregs: vec![0u8; 32 * vlenb],
+            vstart: 0,
+            vxsat: false,
+            vxrm: 0,
+            vl: 0,
+            vtype: VTYPE_VILL,
+        }
+    }
+
+    /// Resets all RVV architectural state to architectural reset defaults (`vtype = vill`, `vl = 0`).
+    pub fn reset(&mut self) {
+        self.vregs.fill(0);
+        self.vstart = 0;
+        self.vxsat = false;
+        self.vxrm = 0;
+        self.vl = 0;
+        self.vtype = VTYPE_VILL;
+    }
+
+    /// Configured `VLEN` in bits (`128..=65536`).
+    #[inline]
+    pub const fn vlen(&self) -> u32 {
+        self.vlen
+    }
+
+    /// Vector register length in bytes (`VLEN / 8`, CSR `vlenb`).
+    #[inline]
+    pub const fn vlenb(&self) -> u64 {
+        (self.vlen / 8) as u64
+    }
+
+    /// Current `vstart` CSR value (masked to `0..VLEN`).
+    #[inline]
+    pub const fn vstart(&self) -> u64 {
+        self.vstart
+    }
+
+    /// Sets `vstart`, WARL-masked to `(VLEN - 1)` per RVV 1.0 §3.7.
+    #[inline]
+    pub fn set_vstart(&mut self, value: u64) {
+        self.vstart = value & (u64::from(self.vlen) - 1);
+    }
+
+    /// Current `vxsat` fixed-point saturation flag (bit 0).
+    #[inline]
+    pub const fn vxsat(&self) -> bool {
+        self.vxsat
+    }
+
+    /// Sets `vxsat` (bit 0).
+    #[inline]
+    pub fn set_vxsat(&mut self, value: bool) {
+        self.vxsat = value;
+    }
+
+    /// Current `vxrm` fixed-point rounding mode (bits `1:0`).
+    #[inline]
+    pub const fn vxrm(&self) -> u8 {
+        self.vxrm
+    }
+
+    /// Sets `vxrm`, WARL-masked to bits `1:0`.
+    #[inline]
+    pub fn set_vxrm(&mut self, value: u8) {
+        self.vxrm = value & 0x3;
+    }
+
+    /// Combined `vcsr` view (`(vxrm << 1) | vxsat`, bits `2:0`).
+    #[inline]
+    pub const fn vcsr(&self) -> u64 {
+        ((self.vxrm as u64) << 1) | (self.vxsat as u64)
+    }
+
+    /// Writes `vcsr`, updating `vxsat` (bit 0) and `vxrm` (bits `2:1`).
+    #[inline]
+    pub fn set_vcsr(&mut self, value: u64) {
+        self.vxsat = (value & 1) != 0;
+        self.vxrm = ((value >> 1) & 0x3) as u8;
+    }
+
+    /// Current vector length `vl`.
+    #[inline]
+    pub const fn vl(&self) -> u64 {
+        self.vl
+    }
+
+    /// Current `vtype` CSR value.
+    #[inline]
+    pub const fn vtype(&self) -> u64 {
+        self.vtype
+    }
+
+    /// Updates `vl` and `vtype` together.
+    #[inline]
+    pub(crate) fn set_vl_vtype(&mut self, vl: u64, vtype: u64) {
+        self.vl = vl;
+        self.vtype = vtype;
+    }
+
+    /// Returns `true` when `vtype.vill` (bit 63) is set.
+    #[inline]
+    pub const fn vill(&self) -> bool {
+        (self.vtype & VTYPE_VILL) != 0
+    }
+
+    /// Returns `true` when `vtype` is legal and `vma` (bit 7) is set (mask-agnostic).
+    #[inline]
+    pub const fn vma(&self) -> bool {
+        !self.vill() && ((self.vtype >> 7) & 1) != 0
+    }
+
+    /// Returns `true` when `vtype` is legal and `vta` (bit 6) is set (tail-agnostic).
+    #[inline]
+    pub const fn vta(&self) -> bool {
+        !self.vill() && ((self.vtype >> 6) & 1) != 0
+    }
+
+    /// Decoded `SEW` in bits (`8`, `16`, `32`, or `64`), or `None` when `vill` or reserved.
+    #[inline]
+    pub const fn sew_bits(&self) -> Option<u16> {
+        if self.vill() {
+            return None;
+        }
+        match (self.vtype >> 3) & 0b111 {
+            0 => Some(8),
+            1 => Some(16),
+            2 => Some(32),
+            3 => Some(64),
+            _ => None,
+        }
+    }
+
+    /// Decoded `LMUL * 8` (`1`, `2`, `4`, `8`, `16`, `32`, `64`), or `None` when `vill` or reserved.
+    #[inline]
+    pub const fn lmul_eighths(&self) -> Option<u8> {
+        if self.vill() {
+            return None;
+        }
+        match self.vtype & 0b111 {
+            0 => Some(8),
+            1 => Some(16),
+            2 => Some(32),
+            3 => Some(64),
+            5 => Some(1),
+            6 => Some(2),
+            7 => Some(4),
+            _ => None,
+        }
+    }
+
+    /// Computed `VLMAX = (VLEN * LMUL) / SEW`, or `None` when `vtype` has `vill` or is illegal.
+    #[inline]
+    pub fn vlmax(&self) -> Option<u64> {
+        let sew = u64::from(self.sew_bits()?);
+        let lmul_eighths = u64::from(self.lmul_eighths()?);
+        if sew > 8 * lmul_eighths {
+            return None;
+        }
+        Some((u64::from(self.vlen) * lmul_eighths) / (8 * sew))
+    }
+
+    /// Borrows the raw byte slice of architectural vector register `reg` (`0..32`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `reg >= 32`.
+    #[inline]
+    pub fn vreg(&self, reg: u8) -> &[u8] {
+        assert!(reg < 32, "vector register index {reg} out of range");
+        let vlenb = (self.vlen / 8) as usize;
+        let start = usize::from(reg) * vlenb;
+        &self.vregs[start..start + vlenb]
+    }
+
+    /// Mutably borrows the raw byte slice of architectural vector register `reg` (`0..32`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `reg >= 32`.
+    #[inline]
+    pub fn vreg_mut(&mut self, reg: u8) -> &mut [u8] {
+        assert!(reg < 32, "vector register index {reg} out of range");
+        let vlenb = (self.vlen / 8) as usize;
+        let start = usize::from(reg) * vlenb;
+        &mut self.vregs[start..start + vlenb]
+    }
+
+    /// Reads raw little-endian bytes from vector register `reg` (`dst.len() == vlenb`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `reg >= 32` or `dst.len() != vlenb`.
+    #[inline]
+    pub fn read_vreg(&self, reg: u8, dst: &mut [u8]) {
+        let src = self.vreg(reg);
+        assert_eq!(dst.len(), src.len(), "destination slice must match vlenb");
+        dst.copy_from_slice(src);
+    }
+
+    /// Writes raw little-endian bytes into vector register `reg` (`src.len() == vlenb`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `reg >= 32` or `src.len() != vlenb`.
+    #[inline]
+    pub fn write_vreg(&mut self, reg: u8, src: &[u8]) {
+        let dst = self.vreg_mut(reg);
+        assert_eq!(src.len(), dst.len(), "source slice must match vlenb");
+        dst.copy_from_slice(src);
+    }
+
+    /// Reads an 8-bit element starting from register group base `base_reg`.
+    #[inline]
+    pub fn read_elem_u8(&self, base_reg: u8, elem: usize) -> u8 {
+        let offset = self.elem_byte_offset(base_reg, elem, 1);
+        self.vregs[offset]
+    }
+
+    /// Reads a little-endian 16-bit element starting from register group base `base_reg`.
+    #[inline]
+    pub fn read_elem_u16(&self, base_reg: u8, elem: usize) -> u16 {
+        let offset = self.elem_byte_offset(base_reg, elem, 2);
+        u16::from_le_bytes(self.vregs[offset..offset + 2].try_into().unwrap())
+    }
+
+    /// Reads a little-endian 32-bit element starting from register group base `base_reg`.
+    #[inline]
+    pub fn read_elem_u32(&self, base_reg: u8, elem: usize) -> u32 {
+        let offset = self.elem_byte_offset(base_reg, elem, 4);
+        u32::from_le_bytes(self.vregs[offset..offset + 4].try_into().unwrap())
+    }
+
+    /// Reads a little-endian 64-bit element starting from register group base `base_reg`.
+    #[inline]
+    pub fn read_elem_u64(&self, base_reg: u8, elem: usize) -> u64 {
+        let offset = self.elem_byte_offset(base_reg, elem, 8);
+        u64::from_le_bytes(self.vregs[offset..offset + 8].try_into().unwrap())
+    }
+
+    /// Writes an 8-bit element starting from register group base `base_reg`.
+    #[inline]
+    pub fn write_elem_u8(&mut self, base_reg: u8, elem: usize, val: u8) {
+        let offset = self.elem_byte_offset(base_reg, elem, 1);
+        self.vregs[offset] = val;
+    }
+
+    /// Writes a little-endian 16-bit element starting from register group base `base_reg`.
+    #[inline]
+    pub fn write_elem_u16(&mut self, base_reg: u8, elem: usize, val: u16) {
+        let offset = self.elem_byte_offset(base_reg, elem, 2);
+        self.vregs[offset..offset + 2].copy_from_slice(&val.to_le_bytes());
+    }
+
+    /// Writes a little-endian 32-bit element starting from register group base `base_reg`.
+    #[inline]
+    pub fn write_elem_u32(&mut self, base_reg: u8, elem: usize, val: u32) {
+        let offset = self.elem_byte_offset(base_reg, elem, 4);
+        self.vregs[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
+    }
+
+    /// Writes a little-endian 64-bit element starting from register group base `base_reg`.
+    #[inline]
+    pub fn write_elem_u64(&mut self, base_reg: u8, elem: usize, val: u64) {
+        let offset = self.elem_byte_offset(base_reg, elem, 8);
+        self.vregs[offset..offset + 8].copy_from_slice(&val.to_le_bytes());
+    }
+
+    #[inline]
+    fn elem_byte_offset(&self, base_reg: u8, elem: usize, width_bytes: usize) -> usize {
+        assert!(
+            base_reg < 32,
+            "vector register index {base_reg} out of range"
+        );
+        let vlenb = (self.vlen / 8) as usize;
+        let offset = usize::from(base_reg) * vlenb + elem * width_bytes;
+        assert!(
+            offset + width_bytes <= self.vregs.len(),
+            "vector element byte range {offset}..{} exceeds register file",
+            offset + width_bytes
+        );
+        offset
+    }
+}
+
+impl Default for RvvState {
+    fn default() -> Self {
+        Self::new_validated(RVV_DEFAULT_VLEN)
+    }
+}
+
+impl ExtensionState for RvvState {
+    fn clone_box(&self) -> Box<dyn ExtensionState> {
+        Box::new(self.clone())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
