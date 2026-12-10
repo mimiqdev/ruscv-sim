@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use crate::ext::{
     ContextStatusClass, EncodingClaim, ExtensionClass, ExtensionDescriptor, ExtensionExecError,
-    ExtensionExecOutcome, ExtensionHost, ExtensionId, ExtensionInstruction, FastExecutionGuard,
-    FastLoweredOp, FastScalarImmOp, FastScalarRrOp, IsaExtension, TransactionBudget,
+    ExtensionExecOutcome, ExtensionHost, ExtensionId, ExtensionInstruction, FastLoweredOp,
+    FastScalarImmOp, FastScalarRrOp, IsaExtension, TransactionBudget,
 };
 
 const CLAIMS: &[(u32, u32)] = &[
@@ -59,35 +59,30 @@ impl ZbsExtension {
         let rd = ((raw >> 7) & 0x1F) as u8;
         let rs1 = ((raw >> 15) & 0x1F) as u8;
         let rs2 = ((raw >> 20) & 0x1F) as u8;
-        let guard = FastExecutionGuard::None;
         match instr.claim_index {
             0 => Some(FastLoweredOp::ScalarRr {
                 op: FastScalarRrOp::Bclr,
                 rd,
                 rs1,
                 rs2,
-                guard,
             }),
             1 => Some(FastLoweredOp::ScalarRr {
                 op: FastScalarRrOp::Bext,
                 rd,
                 rs1,
                 rs2,
-                guard,
             }),
             2 => Some(FastLoweredOp::ScalarRr {
                 op: FastScalarRrOp::Binv,
                 rd,
                 rs1,
                 rs2,
-                guard,
             }),
             3 => Some(FastLoweredOp::ScalarRr {
                 op: FastScalarRrOp::Bset,
                 rd,
                 rs1,
                 rs2,
-                guard,
             }),
             4..=7 => {
                 let op = match instr.claim_index {
@@ -102,7 +97,6 @@ impl ZbsExtension {
                     rd,
                     rs1,
                     imm: ((raw >> 20) & 0x3F) as i32,
-                    guard,
                 })
             }
             _ => None,
@@ -134,23 +128,10 @@ impl IsaExtension for ZbsExtension {
         instr: ExtensionInstruction,
         host: &mut dyn ExtensionHost,
     ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
-        let Some(lowered) = Self::decode_lowered(instr) else {
+        let Some(lowered) = self.lower_fast(instr) else {
             return Err(ExtensionExecError::illegal_instruction());
         };
-        match lowered {
-            FastLoweredOp::ScalarRr {
-                op, rd, rs1, rs2, ..
-            } => {
-                let val = op.eval(host.read_gpr(rs1), host.read_gpr(rs2));
-                host.write_gpr(rd, val);
-            }
-            FastLoweredOp::ScalarImm {
-                op, rd, rs1, imm, ..
-            } => {
-                let val = op.eval(host.read_gpr(rs1), imm);
-                host.write_gpr(rd, val);
-            }
-        }
+        lowered.apply(host);
         Ok(ExtensionExecOutcome::default())
     }
 }

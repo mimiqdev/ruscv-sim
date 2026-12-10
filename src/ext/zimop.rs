@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use crate::ext::{
     ContextStatusClass, EncodingClaim, ExtensionClass, ExtensionDescriptor, ExtensionExecError,
-    ExtensionExecOutcome, ExtensionHost, ExtensionId, ExtensionInstruction, FastExecutionGuard,
-    FastLoweredOp, FastScalarRrOp, IsaExtension, TransactionBudget,
+    ExtensionExecOutcome, ExtensionHost, ExtensionId, ExtensionInstruction, FastLoweredOp,
+    FastScalarRrOp, IsaExtension, TransactionBudget,
 };
 
 const CLAIMS: &[(u32, u32)] = &[
@@ -70,7 +70,6 @@ impl IsaExtension for ZimopExtension {
             rd,
             rs1: 0,
             rs2: 0,
-            guard: FastExecutionGuard::None,
         })
     }
 
@@ -79,8 +78,10 @@ impl IsaExtension for ZimopExtension {
         instr: ExtensionInstruction,
         host: &mut dyn ExtensionHost,
     ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
-        let rd = ((instr.raw >> 7) & 0x1F) as u8;
-        host.write_gpr(rd, FastScalarRrOp::Zero.eval(0, 0));
+        let Some(lowered) = self.lower_fast(instr) else {
+            return Err(ExtensionExecError::illegal_instruction());
+        };
+        lowered.apply(host);
         Ok(ExtensionExecOutcome::default())
     }
 }

@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use crate::ext::{
     ContextStatusClass, EncodingClaim, ExtensionClass, ExtensionDescriptor, ExtensionExecError,
-    ExtensionExecOutcome, ExtensionHost, ExtensionId, ExtensionInstruction, FastExecutionGuard,
-    FastLoweredOp, FastScalarRrOp, IsaExtension, TransactionBudget,
+    ExtensionExecOutcome, ExtensionHost, ExtensionId, ExtensionInstruction, FastLoweredOp,
+    FastScalarRrOp, IsaExtension, TransactionBudget,
 };
 
 /// 16-bit `(mask, match)` for `c.mop.N` (`op = 01`, `funct3 = 011`, `imm = 0`, odd `N < 16`).
@@ -65,15 +65,18 @@ impl IsaExtension for ZcmopExtension {
             rd: 0,
             rs1: 0,
             rs2: 0,
-            guard: FastExecutionGuard::None,
         })
     }
 
     fn execute(
         &self,
-        _instr: ExtensionInstruction,
-        _host: &mut dyn ExtensionHost,
+        instr: ExtensionInstruction,
+        host: &mut dyn ExtensionHost,
     ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+        let Some(lowered) = self.lower_fast(instr) else {
+            return Err(ExtensionExecError::illegal_instruction());
+        };
+        lowered.apply(host);
         Ok(ExtensionExecOutcome::default())
     }
 }

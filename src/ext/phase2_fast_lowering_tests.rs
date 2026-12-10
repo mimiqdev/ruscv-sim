@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use super::*;
-use crate::core::trap::{ExceptionCause, Trap};
 use crate::core::StepOutcome;
 use crate::csr::{machine, mstatus};
 use crate::elf::LoadImage;
@@ -113,176 +112,6 @@ fn phase2_zicond_runs_in_fast_batch_with_adjacent_op_and_fp_hint_parity() {
 }
 
 #[test]
-fn phase2_warm_cache_execution_guard_bails_exactly_once_on_vs_and_fs_off() {
-    #[derive(Debug)]
-    struct GuardedRatifiedExt {
-        desc: ExtensionDescriptor,
-        guard: FastExecutionGuard,
-        slow_hits: Arc<AtomicUsize>,
-    }
-    impl IsaExtension for GuardedRatifiedExt {
-        fn descriptor(&self) -> &ExtensionDescriptor {
-            &self.desc
-        }
-        fn supports_fast_lowering(&self) -> bool {
-            true
-        }
-        fn lower_fast(&self, instr: ExtensionInstruction) -> Option<FastLoweredOp> {
-            Some(FastLoweredOp::ScalarRr {
-                op: FastScalarRrOp::CzeroEqz,
-                rd: ((instr.raw >> 7) & 0x1F) as u8,
-                rs1: ((instr.raw >> 15) & 0x1F) as u8,
-                rs2: ((instr.raw >> 20) & 0x1F) as u8,
-                guard: self.guard,
-            })
-        }
-        fn execute(
-            &self,
-            instr: ExtensionInstruction,
-            host: &mut dyn ExtensionHost,
-        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
-            self.slow_hits.fetch_add(1, Ordering::SeqCst);
-            if self.guard == FastExecutionGuard::RequiresFsEnabled && !host.fp_state_enabled() {
-                return Err(ExtensionExecError::illegal_instruction());
-            }
-            let rd = ((instr.raw >> 7) & 0x1F) as u8;
-            let rs1 = ((instr.raw >> 15) & 0x1F) as u8;
-            let rs2 = ((instr.raw >> 20) & 0x1F) as u8;
-            let val = FastScalarRrOp::CzeroEqz.eval(host.read_gpr(rs1), host.read_gpr(rs2));
-            host.write_gpr(rd, val);
-            Ok(ExtensionExecOutcome::default())
-        }
-    }
-
-    let op_v = enc_r(0x00, 2, 1, 0b000, 3, 0x57);
-    let prog = [
-        enc_i(0, 0, 0, 0, 0x13), // 0x00: NOP (used to clear `edited` after CSR setup)
-        enc_i(11, 0, 0, 1, 0x13), // 0x04: x1 = 11
-        enc_i(1, 0, 0, 2, 0x13), // 0x08: x2 = 1
-        op_v,                    // 0x0C: guarded op -> x3 = 11
-        enc_i(99, 0, 0, 4, 0x13), // 0x10: x4 = 99
-    ];
-
-    let run_guard_case = |ext: Arc<dyn IsaExtension>,
-                          mask_bit: u64,
-                          init_bit: u64,
-                          expected_off_hits: usize,
-                          hits: Arc<AtomicUsize>| {
-        // 1) Pure single-step with status enabled must retire with identical x3 == 11, x4 == 99.
-        let mut m_step = build_owned(IsaProfile::Rv64imafdc, &prog, vec![ext.clone()]);
-        {
-            let st = m_step.state_mut();
-            let cur = st.csr.read(machine::MSTATUS).unwrap();
-            st.csr.write(machine::MSTATUS, cur | init_bit).unwrap();
-        }
-        for _ in 0..5 {
-            assert!(matches!(
-                m_step.step(false).unwrap().hart().outcome,
-                StepOutcome::InstructionRetired(_)
-            ));
-        }
-        assert_eq!((m_step.state().regs[3], m_step.state().regs[4]), (11, 99));
-        hits.store(0, Ordering::SeqCst);
-
-        // 2) Warm fast-batch with status enabled -> 0 slow hits, identical x3 == 11, x4 == 99.
-        let mut m = build_owned(IsaProfile::Rv64imafdc, &prog, vec![ext]);
-        {
-            let st = m.state_mut();
-            let cur = st.csr.read(machine::MSTATUS).unwrap();
-            st.csr.write(machine::MSTATUS, cur | init_bit).unwrap();
-        }
-        m.step(false).unwrap();
-        assert_eq!(m.run_fast_batch(4, TOHOST).unwrap().outcome.executed, 4);
-        assert_eq!(hits.load(Ordering::SeqCst), 0);
-        assert_eq!((m.state().regs[3], m.state().regs[4]), (11, 99));
-
-        // 3) Flip status Off -> fast-batch retires prefix (2 ops) and bails at 0x0C;
-        //    single-step traps IllegalInstruction with unchanged x3/x4.
-        {
-            let st = m.state_mut();
-            let cur = st.csr.read(machine::MSTATUS).unwrap();
-            st.csr.write(machine::MSTATUS, cur & !mask_bit).unwrap();
-            st.regs[3] = 0xDEAD;
-            st.regs[4] = 0xBEEF;
-            st.pc = BASE;
-        }
-        m.step(false).unwrap();
-        assert_eq!(m.run_fast_batch(4, TOHOST).unwrap().outcome.executed, 2);
-        assert_eq!(
-            (m.state().pc, m.state().regs[3], m.state().regs[4]),
-            (BASE + 0x0C, 0xDEAD, 0xBEEF)
-        );
-        let trap_turn = m.step(false).unwrap();
-        assert!(matches!(
-            trap_turn.hart().outcome,
-            StepOutcome::TrapEntered(ref t)
-                if t.cause == Trap::Exception(ExceptionCause::IllegalInstruction)
-        ));
-        assert_eq!((m.state().regs[3], m.state().regs[4]), (0xDEAD, 0xBEEF));
-        assert_eq!(hits.load(Ordering::SeqCst), expected_off_hits);
-    };
-
-    let mk_guard_ext = |id: &str,
-                        spec: &str,
-                        misa_bit: Option<u8>,
-                        ctx: ContextStatusClass,
-                        guard: FastExecutionGuard,
-                        hits: &Arc<AtomicUsize>| {
-        Arc::new(GuardedRatifiedExt {
-            desc: ExtensionDescriptor {
-                id: ExtensionId::new(id, "1.0"),
-                class: ExtensionClass::StandardOrDraft {
-                    spec_name: spec.into(),
-                    spec_version: "1.0".into(),
-                    ratified: true,
-                    misa_bit,
-                },
-                encodings: vec![EncodingClaim::new_32(0xFE00_707F, 0x0000_0057)],
-                csrs: vec![],
-                has_state: false,
-                context_status: ctx,
-                program_buffer_eligible: false,
-                budget: TransactionBudget::ZERO,
-            },
-            guard,
-            slow_hits: hits.clone(),
-        })
-    };
-
-    let vs_hits = Arc::new(AtomicUsize::new(0));
-    run_guard_case(
-        mk_guard_ext(
-            "rvv-guard-test",
-            "RVV",
-            Some(b'V' - b'A'),
-            ContextStatusClass::VectorVs,
-            FastExecutionGuard::RequiresVsEnabled,
-            &vs_hits,
-        ),
-        mstatus::VS,
-        mstatus::VS_INITIAL,
-        0,
-        vs_hits,
-    );
-
-    let fs_hits = Arc::new(AtomicUsize::new(0));
-    run_guard_case(
-        mk_guard_ext(
-            "fs-guard-test",
-            "TestFsGuard",
-            None,
-            ContextStatusClass::None,
-            FastExecutionGuard::RequiresFsEnabled,
-            &fs_hits,
-        ),
-        mstatus::FS,
-        mstatus::FS_INITIAL,
-        1,
-        fs_hits,
-    );
-}
-
-#[test]
 fn phase2_custom_draft_and_invalid_lowerings_are_rejected_by_block_builder() {
     #[derive(Debug)]
     struct BadLowerExt {
@@ -316,14 +145,12 @@ fn phase2_custom_draft_and_invalid_lowerings_are_rejected_by_block_builder() {
         rd: 3,
         rs1: 1,
         rs2: 2,
-        guard: FastExecutionGuard::None,
     };
     let bad_rd = FastLoweredOp::ScalarRr {
         op: FastScalarRrOp::CzeroEqz,
         rd: 32,
         rs1: 1,
         rs2: 2,
-        guard: FastExecutionGuard::None,
     };
     let mk =
         |name: &str, class: ExtensionClass, m: u32, st: ContextStatusClass| ExtensionDescriptor {
@@ -422,4 +249,82 @@ fn phase2_custom_draft_and_invalid_lowerings_are_rejected_by_block_builder() {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert_eq!(m.state().regs[3], 0x77);
     }
+}
+
+#[test]
+fn phase2_single_source_scalar_lowered_ops_parity_across_fast_step_and_x0() {
+    // Representative lowered ops across Zicond, Zba, Zbb, Zbs, Zimop (32-bit) and Zcb/Zcmop (16-bit),
+    // including rd=x0 immutability.
+    let prog_32 = [
+        enc_i(-1, 0, 0, 10, 0x13),           // x10 = -1 (non-zero before mop.r.0)
+        enc_i(0x123, 0, 0, 1, 0x13),         // x1 = 0x123
+        enc_i(0x45, 0, 0, 2, 0x13),          // x2 = 0x45
+        enc_r(0x07, 2, 1, 0b101, 3, 0x33),   // Zicond: czero.eqz x3, x1, x2
+        enc_r(0x10, 2, 1, 0b010, 4, 0x33),   // Zba: sh1add x4, x1, x2
+        enc_i(0x080 | 3, 1, 0b001, 5, 0x1B), // Zba: slli.uw x5, x1, 3
+        enc_r(0x20, 2, 1, 0b111, 6, 0x33),   // Zbb: andn x6, x1, x2
+        enc_i(0x600 | 5, 1, 0b101, 7, 0x13), // Zbb: rori x7, x1, 5
+        enc_r(0x14, 2, 1, 0b001, 8, 0x33),   // Zbs: bset x8, x1, x2
+        enc_i(0x480 | 4, 1, 0b101, 9, 0x13), // Zbs: bexti x9, x1, 4
+        enc_r(0x40, 28, 0, 0b100, 10, 0x73), // Zimop: mop.r.0 x10 (writes 0)
+        enc_r(0x10, 2, 1, 0b010, 0, 0x33),   // Zba: sh1add x0, x1, x2 (x0 stays 0)
+    ];
+
+    let mut m_fast = build_owned(IsaProfile::Rva23Scalar, &prog_32, vec![]);
+    let mut m_step = build_owned(IsaProfile::Rva23Scalar, &prog_32, vec![]);
+
+    let mut fast_total = 0u64;
+    while fast_total < prog_32.len() as u64 {
+        let b = m_fast
+            .run_fast_batch(prog_32.len() as u64 - fast_total, TOHOST)
+            .unwrap();
+        assert!(b.outcome.executed > 0);
+        fast_total += b.outcome.executed;
+    }
+    for _ in 0..prog_32.len() {
+        assert!(matches!(
+            m_step.step(false).unwrap().hart().outcome,
+            StepOutcome::InstructionRetired(_)
+        ));
+    }
+
+    assert_eq!(m_fast.state().pc, m_step.state().pc);
+    assert_eq!(m_fast.state().regs, m_step.state().regs);
+    assert_eq!(m_fast.state().regs[0], 0);
+    assert_eq!(m_fast.state().regs[10], 0);
+
+    // Verify 16-bit Zcb ALU + Zcmop parity.
+    let insns_16: [u16; 4] = [
+        0x4411, // c.li x8, 4
+        0x4495, // c.li x9, 5
+        0x9C45, // Zcb: c.mul x8, x9 -> x8 = 20
+        0x6081, // Zcmop: c.mop.1 -> NOP
+    ];
+    let mut bytes = vec![0u8; 0x10000];
+    for (i, &h) in insns_16.iter().enumerate() {
+        bytes[i * 2..i * 2 + 2].copy_from_slice(&h.to_le_bytes());
+    }
+    let image = Arc::new(LoadImage::from_raw_binary(BASE, BASE, &bytes).unwrap());
+    let mut cfg = MachineConfig::new(PlatformKind::Native);
+    cfg.isa = IsaProfile::Rva23Scalar;
+    let mut c_fast = OwnedMachine::new(cfg.clone(), image.clone()).unwrap();
+    let mut c_step = OwnedMachine::new(cfg, image).unwrap();
+
+    assert_eq!(
+        c_fast
+            .run_fast_batch(insns_16.len() as u64, TOHOST)
+            .unwrap()
+            .outcome
+            .executed,
+        insns_16.len() as u64
+    );
+    for _ in 0..insns_16.len() {
+        assert!(matches!(
+            c_step.step(false).unwrap().hart().outcome,
+            StepOutcome::InstructionRetired(_)
+        ));
+    }
+    assert_eq!(c_fast.state().pc, c_step.state().pc);
+    assert_eq!(c_fast.state().regs, c_step.state().regs);
+    assert_eq!(c_fast.state().regs[8], 20);
 }

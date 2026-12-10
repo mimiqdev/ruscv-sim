@@ -18,8 +18,8 @@ use crate::ext::oracle::{
     bounded_turn_transaction_limit_for_composition, worst_case_fetch_transactions,
 };
 use crate::ext::{
-    CompositionRoute, ExecutionAtomicity, ExtensionExecError, ExtensionHost, ExtensionInstruction,
-    ExtensionState, ExtensionStoreChunk, InstructionKind, MatchedExtension,
+    CompositionRoute, ExecutionAtomicity, ExtensionExecError, ExtensionExecOutcome, ExtensionHost,
+    ExtensionInstruction, ExtensionState, ExtensionStoreChunk, InstructionKind, MatchedExtension,
 };
 use crate::machine::IsaProfile;
 use crate::memory::MemoryError;
@@ -1578,7 +1578,12 @@ impl RiscvCore {
                 executed_cbo: false,
                 delegated_outcome: None,
             };
-            let mut res = ext.execute(ext_instr, &mut host);
+            let mut res = if let Some(lowered) = registry.lower_fast_matched(matched, instruction) {
+                lowered.apply(&mut host);
+                Ok(ExtensionExecOutcome::default())
+            } else {
+                ext.execute(ext_instr, &mut host)
+            };
 
             if let Some(delegated) = host.delegated_outcome.take() {
                 // CBO already trapped or failed; preserve latched/handler-returned

@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use crate::ext::{
     ContextStatusClass, EncodingClaim, ExtensionClass, ExtensionDescriptor, ExtensionExecError,
-    ExtensionExecOutcome, ExtensionHost, ExtensionId, ExtensionInstruction, FastExecutionGuard,
-    FastLoweredOp, FastScalarRrOp, IsaExtension, TransactionBudget,
+    ExtensionExecOutcome, ExtensionHost, ExtensionId, ExtensionInstruction, FastLoweredOp,
+    FastScalarRrOp, IsaExtension, TransactionBudget,
 };
 use crate::physical::PhysicalWidth;
 
@@ -71,7 +71,6 @@ impl ZcbExtension {
         let p = instr.raw;
         let rd = (8 + ((p >> 7) & 0b111)) as u8;
         let rs2 = (8 + ((p >> 2) & 0b111)) as u8;
-        let guard = FastExecutionGuard::None;
         let (op, r2) = match instr.claim_index {
             5 => (FastScalarRrOp::Mul, rs2),
             6 => (FastScalarRrOp::ZextB, 0),
@@ -87,7 +86,6 @@ impl ZcbExtension {
             rd,
             rs1: rd,
             rs2: r2,
-            guard,
         })
     }
 }
@@ -116,12 +114,8 @@ impl IsaExtension for ZcbExtension {
         instr: ExtensionInstruction,
         host: &mut dyn ExtensionHost,
     ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
-        if let Some(FastLoweredOp::ScalarRr {
-            op, rd, rs1, rs2, ..
-        }) = Self::decode_alu_lowered(instr)
-        {
-            let val = op.eval(host.read_gpr(rs1), host.read_gpr(rs2));
-            host.write_gpr(rd, val);
+        if let Some(lowered) = self.lower_fast(instr) {
+            lowered.apply(host);
             return Ok(ExtensionExecOutcome::default());
         }
 

@@ -281,7 +281,7 @@ impl Default for Executor {
 #[cold]
 #[inline(never)]
 fn try_exec_rva23_builtin_plugin(raw: u32, state: &mut CoreState) -> Option<Option<u8>> {
-    use crate::ext::{CompositionRoute, ExtensionRegistry, FastLoweredOp};
+    use crate::ext::{CompositionRoute, ExtensionRegistry};
     use crate::machine::IsaProfile;
     use std::sync::OnceLock;
 
@@ -296,22 +296,7 @@ fn try_exec_rva23_builtin_plugin(raw: u32, state: &mut CoreState) -> Option<Opti
     });
 
     if let Some(lowered) = reg.lower_fast(raw, 4) {
-        let (rd, val) = match lowered {
-            FastLoweredOp::ScalarRr {
-                op, rd, rs1, rs2, ..
-            } => (
-                rd,
-                op.eval(state.regs[rs1 as usize], state.regs[rs2 as usize]),
-            ),
-            FastLoweredOp::ScalarImm {
-                op, rd, rs1, imm, ..
-            } => (rd, op.eval(state.regs[rs1 as usize], imm)),
-        };
-        if rd != 0 {
-            state.regs[rd as usize] = val;
-            return Some(Some(rd));
-        }
-        return Some(None);
+        return Some(lowered.apply_regs(&mut state.regs));
     }
 
     // Only `Zawrs` (`wrs.nto` / `wrs.sto`) is intentionally not fast-lowered and retires as a no-op
