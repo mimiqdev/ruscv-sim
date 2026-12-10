@@ -1047,3 +1047,322 @@ fn hart_extension_in_place_undo_rolls_back_rvv_and_custom_fallback_on_failure_an
     }
     assert_eq!(rvv.vstart(), 0);
 }
+
+#[test]
+fn in_place_undo_rolls_back_state_when_descriptor_claims_has_state_false() {
+    use crate::core::trap::ExceptionCause;
+    use crate::core::{RiscvCore, StepOutcome};
+    use crate::csr::mstatus;
+    use crate::memory::{MemoryInterface, SimpleMemory};
+    use std::any::Any;
+    use std::sync::Mutex;
+
+    const BASE: u64 = 0x8000_0000;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct CustomState(u64);
+    impl ExtensionState for CustomState {
+        fn clone_box(&self) -> Box<dyn ExtensionState> {
+            Box::new(self.clone())
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    #[derive(Debug)]
+    struct MutateThenTrapFalseFlagExt {
+        desc: ExtensionDescriptor,
+    }
+    impl IsaExtension for MutateThenTrapFalseFlagExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.desc
+        }
+        fn init_state(&self) -> Box<dyn ExtensionState> {
+            Box::new(CustomState(42))
+        }
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            host.write_gpr(11, 0xDEAD_BEEF);
+            host.write_fpr(3, 0xCAFE_BABE);
+            host.accrue_fflags(0x1f);
+            host.state_mut()
+                .as_any_mut()
+                .downcast_mut::<CustomState>()
+                .unwrap()
+                .0 = 999;
+            Err(ExtensionExecError::Trap {
+                cause: ExceptionCause::IllegalInstruction,
+                tval: None,
+            })
+        }
+    }
+
+    let custom_ext = Arc::new(MutateThenTrapFalseFlagExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("mutate-trap-has-state-false", "1.0"),
+            class: ExtensionClass::Custom,
+            encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
+            csrs: vec![],
+            has_state: false,
+            context_status: ContextStatusClass::None,
+            program_buffer_eligible: false,
+            budget: TransactionBudget::ZERO,
+        },
+    });
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    let mut core = RiscvCore::new(ram.clone(), ram.clone());
+    core.compose_isa(
+        IsaProfile::Rv64imafdc,
+        vec![custom_ext],
+        CompositionRoute::Bounded,
+    )
+    .unwrap();
+    core.reset(BASE, BASE);
+    core.state_mut()
+        .csr
+        .write(crate::csr::machine::MTVEC, BASE + 0x400)
+        .unwrap();
+    core.state_mut()
+        .csr
+        .write(crate::csr::machine::MSTATUS, mstatus::FS_INITIAL)
+        .unwrap();
+    core.state_mut().regs[11] = 123;
+    core.state_mut()
+        .fpr
+        .write(3, crate::fpu::Fpr::from_bits(456));
+    ram.lock().unwrap().write_word(0, 0x0000_000B).unwrap();
+
+    let t = core.step_transition(true);
+    assert!(matches!(t.outcome, StepOutcome::TrapEntered(_)));
+    assert_eq!(core.state().regs[11], 123);
+    assert_eq!(core.state().fpr.read(3).bits(), 456);
+    assert_eq!(core.state().fcsr.read(), 0);
+    assert_eq!(
+        core.state().csr.mstatus() & mstatus::FS,
+        mstatus::FS_INITIAL
+    );
+    assert_eq!(
+        core.state()
+            .csr
+            .ext_state(0)
+            .as_any()
+            .downcast_ref::<CustomState>()
+            .unwrap()
+            .0,
+        42
+    );
+}
+
+#[test]
+fn cbo_delegated_trap_preserves_registers_mstatus_state_and_observation() {
+    use crate::core::{RiscvCore, StepOutcome};
+    use crate::csr::mstatus;
+    use crate::memory::{MemoryInterface, SimpleMemory};
+    use std::any::Any;
+    use std::sync::Mutex;
+
+    const BASE: u64 = 0x8000_0000;
+    const OUTSIDE_RAM: u64 = BASE + 0x20000;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct CustomState(u64);
+    impl ExtensionState for CustomState {
+        fn clone_box(&self) -> Box<dyn ExtensionState> {
+            Box::new(self.clone())
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    // Case A: `write_fpr` before `execute_cache_block_op`, then `write_gpr` after.
+    // The sole-operation precheck rejects CBO before entering a trap and rolls back
+    // all staged register/mstatus changes cleanly.
+    #[derive(Debug)]
+    struct PreFprThenCboExt {
+        desc: ExtensionDescriptor,
+    }
+    impl IsaExtension for PreFprThenCboExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.desc
+        }
+        fn init_state(&self) -> Box<dyn ExtensionState> {
+            Box::new(CustomState(42))
+        }
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            host.write_fpr(3, 203);
+            let _ = host.execute_cache_block_op(CacheBlockOp::Zero, OUTSIDE_RAM);
+            host.write_gpr(11, 0xDEAD_BEEF);
+            Ok(ExtensionExecOutcome::default())
+        }
+    }
+
+    let ext_a = Arc::new(PreFprThenCboExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("pre-fpr-cbo", "1.0"),
+            class: ExtensionClass::Custom,
+            encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
+            csrs: vec![],
+            has_state: true,
+            context_status: ContextStatusClass::None,
+            program_buffer_eligible: false,
+            budget: TransactionBudget {
+                max_data_translations: 1,
+                max_data_transactions: 8,
+            },
+        },
+    });
+    let ram_a = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    let mut core_a = RiscvCore::new(ram_a.clone(), ram_a.clone());
+    core_a
+        .compose_isa(
+            IsaProfile::Rv64imafdc,
+            vec![ext_a],
+            CompositionRoute::UnboundedNative,
+        )
+        .unwrap();
+    core_a.set_ram_window(BASE, 0x4000);
+    core_a.reset(BASE, BASE);
+    core_a
+        .state_mut()
+        .csr
+        .write(crate::csr::machine::MTVEC, BASE + 0x400)
+        .unwrap();
+    core_a
+        .state_mut()
+        .csr
+        .write(crate::csr::machine::MSTATUS, mstatus::FS_INITIAL)
+        .unwrap();
+    core_a.state_mut().regs[11] = 123;
+    core_a
+        .state_mut()
+        .fpr
+        .write(3, crate::fpu::Fpr::from_bits(456));
+    ram_a.lock().unwrap().write_word(0, 0x0000_000B).unwrap();
+
+    let ta = core_a.step_transition(true);
+    assert!(matches!(ta.outcome, StepOutcome::SimulatorFailure(_)));
+    assert_eq!(core_a.state().regs[11], 123);
+    assert_eq!(core_a.state().fpr.read(3).bits(), 456);
+    assert_eq!(core_a.state().fcsr.read(), 0);
+    assert_eq!(
+        core_a.state().csr.mstatus() & mstatus::FS,
+        mstatus::FS_INITIAL
+    );
+
+    // Case B: `execute_cache_block_op` traps (delegated StoreAccessFault), and the
+    // handler subsequently attempts `write_gpr`, `write_fpr`, `accrue_fflags`, and
+    // `state_mut` before returning `Ok(Retired)`.
+    #[derive(Debug)]
+    struct CboTrapThenMutateExt {
+        desc: ExtensionDescriptor,
+    }
+    impl IsaExtension for CboTrapThenMutateExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.desc
+        }
+        fn init_state(&self) -> Box<dyn ExtensionState> {
+            Box::new(CustomState(42))
+        }
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            host.execute_cache_block_op(CacheBlockOp::Zero, OUTSIDE_RAM)?;
+            host.write_gpr(11, 0xDEAD_BEEF);
+            host.write_fpr(3, 203);
+            host.accrue_fflags(0x1f);
+            host.state_mut()
+                .as_any_mut()
+                .downcast_mut::<CustomState>()
+                .unwrap()
+                .0 = 999;
+            Ok(ExtensionExecOutcome::default())
+        }
+    }
+
+    let ext_b = Arc::new(CboTrapThenMutateExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("cbo-trap-then-mutate", "1.0"),
+            class: ExtensionClass::Custom,
+            encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
+            csrs: vec![],
+            has_state: true,
+            context_status: ContextStatusClass::None,
+            program_buffer_eligible: false,
+            budget: TransactionBudget {
+                max_data_translations: 1,
+                max_data_transactions: 8,
+            },
+        },
+    });
+    let ram_b = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    let mut core_b = RiscvCore::new(ram_b.clone(), ram_b.clone());
+    core_b
+        .compose_isa(
+            IsaProfile::Rv64imafdc,
+            vec![ext_b],
+            CompositionRoute::UnboundedNative,
+        )
+        .unwrap();
+    core_b.set_ram_window(BASE, 0x4000);
+    core_b.reset(BASE, BASE);
+    core_b
+        .state_mut()
+        .csr
+        .write(crate::csr::machine::MTVEC, BASE + 0x400)
+        .unwrap();
+    core_b
+        .state_mut()
+        .csr
+        .write(crate::csr::machine::MSTATUS, mstatus::FS_INITIAL)
+        .unwrap();
+    core_b.state_mut().regs[11] = 123;
+    core_b
+        .state_mut()
+        .fpr
+        .write(3, crate::fpu::Fpr::from_bits(456));
+    ram_b.lock().unwrap().write_word(0, 0x0000_000B).unwrap();
+
+    let tb = core_b.step_transition(true);
+    assert!(matches!(tb.outcome, StepOutcome::TrapEntered(_)));
+    let Some(crate::core::observation::Observation::Trap(record)) = tb.observation else {
+        panic!("expected Trap observation, got {:?}", tb.observation);
+    };
+    assert!(record.effects.fpr.is_empty());
+    assert!(record.effects.gpr.is_empty());
+    assert!(record.effects.fcsr.is_none());
+    assert_eq!(core_b.state().regs[11], 123);
+    assert_eq!(core_b.state().fpr.read(3).bits(), 456);
+    assert_eq!(core_b.state().fcsr.read(), 0);
+    assert_eq!(
+        core_b.state().csr.mstatus() & mstatus::FS,
+        mstatus::FS_INITIAL
+    );
+    assert_eq!(
+        core_b
+            .state()
+            .csr
+            .ext_state(0)
+            .as_any()
+            .downcast_ref::<CustomState>()
+            .unwrap()
+            .0,
+        42
+    );
+}

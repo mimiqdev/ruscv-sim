@@ -76,8 +76,8 @@ impl<const N: usize> UndoRegStack<N> {
 struct HartExtensionHost<'a> {
     core: &'a mut RiscvCore,
     ext_index: usize,
-    ext_has_state: bool,
     ext_state_in_place_undo: bool,
+    ext_state_mutated: bool,
     fallback_ext_snapshot: Option<Box<dyn ExtensionState>>,
     old_pc: u64,
     old_branch_taken: bool,
@@ -867,31 +867,25 @@ impl<'a> HartExtensionHost<'a> {
     }
 
     fn rollback_ext_state(&mut self) {
-        if !self.ext_has_state {
-            return;
-        }
-        if !self
-            .core
-            .state
-            .csr
-            .ext_state_mut(self.ext_index)
-            .rollback_undo()
-        {
-            if let Some(snap) = self.fallback_ext_snapshot.take() {
-                self.core.state.csr.replace_ext_state(self.ext_index, snap);
-            }
+        if let Some(snap) = self.fallback_ext_snapshot.take() {
+            self.core.state.csr.replace_ext_state(self.ext_index, snap);
+        } else if self.ext_state_in_place_undo {
+            self.core
+                .state
+                .csr
+                .ext_state_mut(self.ext_index)
+                .rollback_undo();
         }
     }
 
     fn commit_ext_state(&mut self) {
-        if !self.ext_has_state {
-            return;
+        if self.ext_state_in_place_undo {
+            self.core
+                .state
+                .csr
+                .ext_state_mut(self.ext_index)
+                .commit_undo();
         }
-        self.core
-            .state
-            .csr
-            .ext_state_mut(self.ext_index)
-            .commit_undo();
         self.fallback_ext_snapshot = None;
     }
 
@@ -956,6 +950,9 @@ impl ExtensionHost for HartExtensionHost<'_> {
     }
 
     fn write_gpr(&mut self, index: u8, value: u64) {
+        if self.delegated_outcome.is_some() {
+            return;
+        }
         let idx = (index & 0x1f) as usize;
         if idx != 0 {
             let bit = 1u32 << idx;
@@ -972,6 +969,9 @@ impl ExtensionHost for HartExtensionHost<'_> {
     }
 
     fn write_fpr(&mut self, index: u8, bits: u64) {
+        if self.delegated_outcome.is_some() {
+            return;
+        }
         let idx = (index & 0x1f) as usize;
         let bit = 1u32 << idx;
         if (self.saved_fpr_mask & bit) == 0 {
@@ -991,6 +991,9 @@ impl ExtensionHost for HartExtensionHost<'_> {
     }
 
     fn accrue_fflags(&mut self, flags: u8) {
+        if self.delegated_outcome.is_some() {
+            return;
+        }
         let masked = flags & 0x1f;
         if masked == 0 {
             return;
@@ -1026,6 +1029,12 @@ impl ExtensionHost for HartExtensionHost<'_> {
         if !self.pending_stores.is_empty()
             || !self.committed_rollbacks.is_empty()
             || self.gpr_destinations != 0
+            || self.saved_fpr_mask != 0
+            || self.core.state.fcsr.read() != self.old_fcsr
+            || self.core.state.csr.mstatus() != self.old_mstatus
+            || self.core.state.pc != self.old_pc
+            || self.core.state.branch_taken != self.old_branch_taken
+            || self.ext_state_mutated
             || self.delegated_outcome.is_some()
         {
             return Err(self.latch_failure(
@@ -1087,8 +1096,8 @@ impl ExtensionHost for HartExtensionHost<'_> {
     }
 
     fn state_mut(&mut self) -> &mut dyn ExtensionState {
-        if self.ext_has_state
-            && !self.ext_state_in_place_undo
+        self.ext_state_mutated = true;
+        if (!self.ext_state_in_place_undo || self.delegated_outcome.is_some())
             && self.fallback_ext_snapshot.is_none()
         {
             self.fallback_ext_snapshot =
@@ -1499,13 +1508,11 @@ impl RiscvCore {
         let old_instruction_length = self.state.instruction_length;
         let old_mstatus = self.state.csr.mstatus();
         let old_fcsr = self.state.fcsr.read();
-        let ext_has_state = desc.has_state;
-        let ext_state_in_place_undo = ext_has_state
-            && self
-                .state
-                .csr
-                .ext_state(matched.ext_index)
-                .supports_in_place_undo();
+        let ext_state_in_place_undo = self
+            .state
+            .csr
+            .ext_state(matched.ext_index)
+            .supports_in_place_undo();
 
         self.state.instruction_length = instruction_length;
         if self.observation_demand {
@@ -1513,7 +1520,7 @@ impl RiscvCore {
             self.state.csr.begin_fp_csr_observation(true);
             self.state.fpr.begin_observation(true);
         }
-        if ext_has_state {
+        if ext_state_in_place_undo {
             self.state.csr.ext_state_mut(matched.ext_index).begin_undo();
         }
 
@@ -1536,8 +1543,8 @@ impl RiscvCore {
             let mut host = HartExtensionHost {
                 core: self,
                 ext_index: matched.ext_index,
-                ext_has_state,
                 ext_state_in_place_undo,
+                ext_state_mutated: false,
                 fallback_ext_snapshot: None,
                 old_pc,
                 old_branch_taken,
@@ -1589,23 +1596,16 @@ impl RiscvCore {
                         _ => {}
                     }
                 }
-                if host.saved_fpr_mask != 0 {
-                    host.saved_fprs.restore_fprs(&mut host.core.state.fpr);
-                }
-                if host.core.state.fcsr.read() != host.old_fcsr {
-                    host.core.state.fcsr.write(host.old_fcsr);
-                }
                 host.rollback_ext_state();
                 let final_delegated = if host.latched_unknown_completion.is_some()
                     || host.latched_simulator_failure.is_some()
                 {
-                    if host.core.observation_demand {
-                        host.core.state.csr.begin_observation(false);
-                        host.core.state.csr.begin_fp_csr_observation(false);
-                        host.core.state.fpr.begin_observation(false);
-                    }
+                    host.rollback_non_ext_state();
                     None
                 } else {
+                    if host.gpr_destinations != 0 {
+                        host.saved_gprs.restore_gprs(&mut host.core.state.regs);
+                    }
                     Some(delegated)
                 };
                 (
