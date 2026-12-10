@@ -7,6 +7,7 @@
 
 pub mod oracle;
 pub mod rvv;
+pub mod testing;
 pub mod zawrs;
 pub mod zba;
 pub mod zbb;
