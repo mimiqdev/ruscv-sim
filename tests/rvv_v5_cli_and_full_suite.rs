@@ -649,9 +649,10 @@ fn cli_rvv_and_vlen_end_to_end_and_negative_validation() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    // 5b. Dedicated vector-FP-on-rv64ima negative guest: executes `vsetivli` (succeeds under
-    // `--rvv --isa rv64ima`), then executes `vfadd.vv` (no prior scalar FP op!) and verifies
-    // `mcause == 2` (IllegalInstruction) and `mepc == fault_site`, returning distinctive tohost 0x56.
+    // 5b. Dedicated vector-FP-on-rv64ima negative guest: enables BOTH mstatus.FS and mstatus.VS
+    // (`0x2600`), executes `vsetivli`, then executes `vfadd.vv` (no prior scalar FP op!).
+    // - Under `--rvv --isa rv64ima`: `vfadd.vv` traps with `mcause == 2` and `mepc == fault_site` -> 0x56.
+    // - Positive control under `--rvv --isa rv64imafdc`: same ELF retires `vfadd.vv` -> exit 0!
     const IMA_VEC_FP_TRAP_ASM: &str = r#"
 .section .text
 .globl _start
@@ -659,21 +660,21 @@ _start:
     la t0, trap_handler
     csrw mtvec, t0
 
-    # Enable mstatus.VS = Initial (0x600)
+    # Enable BOTH mstatus.FS = Initial (0x2000) and mstatus.VS = Initial (0x0600)
     csrr t0, mstatus
-    li t1, 0x600
+    li t1, 0x2600
     or t0, t0, t1
     csrw mstatus, t0
 
-    # Legal RVV config instruction under `--rvv --isa rv64ima`
+    # Legal RVV config instruction under `--rvv --isa rv64ima` and `rv64imafdc`
     vsetivli t0, 4, e32, m1, ta, ma
 
 fault_site:
     vfadd.vv v3, v1, v2
 
-    # Must not reach here
+    # Reached when FP is enabled (`--rvv --isa rv64imafdc`) -> exit code 0
     li t2, 0x80001000
-    li t3, 0xEF
+    li t3, 1
     sd t3, 0(t2)
 1:  j 1b
 
@@ -712,9 +713,25 @@ bad_trap:
         String::from_utf8_lossy(&out_ima_fp.stdout),
         String::from_utf8_lossy(&out_ima_fp.stderr),
     );
+    let out_imafdc_fp = Command::new(bin)
+        .arg("run")
+        .arg(&ima_fp_path)
+        .args(["--rvv", "--isa", "rv64imafdc", "--max-cycles", "200"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_imafdc_fp.status.code(),
+        Some(0),
+        "positive control: same ELF under `--rvv --isa rv64imafdc` must retire `vfadd.vv` and exit 0, got {:?}\nstdout: {}\nstderr: {}",
+        out_imafdc_fp.status,
+        String::from_utf8_lossy(&out_imafdc_fp.stdout),
+        String::from_utf8_lossy(&out_imafdc_fp.stderr),
+    );
 
-    // 6. Dedicated no-RVV negative guest: executes `vsetivli` WITHOUT `--rvv` and verifies
-    // `mcause == 2` (IllegalInstruction) and `mepc == fault_site`, returning distinctive tohost 0x55.
+    // 6. Dedicated no-RVV negative guest: enables mstatus.VS = Initial (`0x600`), then executes
+    // `vsetivli`.
+    // - WITHOUT `--rvv`: `vsetivli` traps with `mcause == 2` and `mepc == fault_site` -> 0x55.
+    // - Positive control WITH `--rvv`: same ELF retires `vsetivli` -> exit 0!
     const NO_RVV_TRAP_ASM: &str = r#"
 .section .text
 .globl _start
@@ -722,12 +739,18 @@ _start:
     la t0, trap_handler
     csrw mtvec, t0
 
+    # Enable mstatus.VS = Initial (0x600) so only RVV presence distinguishes trap vs retire
+    csrr t0, mstatus
+    li t1, 0x600
+    or t0, t0, t1
+    csrw mstatus, t0
+
 fault_site:
     vsetivli t0, 4, e32, m1, ta, ma
 
-    # Must not reach here
+    # Reached when `--rvv` is enabled -> exit code 0
     li t2, 0x80001000
-    li t3, 0xEF
+    li t3, 1
     sd t3, 0(t2)
 1:  j 1b
 
@@ -765,6 +788,20 @@ bad_trap:
         out_no_rvv.status,
         String::from_utf8_lossy(&out_no_rvv.stdout),
         String::from_utf8_lossy(&out_no_rvv.stderr),
+    );
+    let out_with_rvv = Command::new(bin)
+        .arg("run")
+        .arg(&no_rvv_path)
+        .args(["--rvv", "--max-cycles", "200"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_with_rvv.status.code(),
+        Some(0),
+        "positive control: same ELF WITH `--rvv` must retire `vsetivli` and exit 0, got {:?}\nstdout: {}\nstderr: {}",
+        out_with_rvv.status,
+        String::from_utf8_lossy(&out_with_rvv.stdout),
+        String::from_utf8_lossy(&out_with_rvv.stderr),
     );
 }
 
