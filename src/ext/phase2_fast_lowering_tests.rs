@@ -182,6 +182,7 @@ fn phase2_custom_draft_and_invalid_lowerings_are_rejected_by_block_builder() {
             ),
             valid,
             false,
+            false,
         ),
         (
             enc_r(0, 2, 1, 0, 3, 0x57),
@@ -192,6 +193,7 @@ fn phase2_custom_draft_and_invalid_lowerings_are_rejected_by_block_builder() {
                 ContextStatusClass::None,
             ),
             valid,
+            false,
             false,
         ),
         (
@@ -204,6 +206,7 @@ fn phase2_custom_draft_and_invalid_lowerings_are_rejected_by_block_builder() {
             ),
             bad_rd,
             false,
+            true,
         ),
         (
             enc_r(0, 2, 1, 0, 3, 0x57),
@@ -215,10 +218,11 @@ fn phase2_custom_draft_and_invalid_lowerings_are_rejected_by_block_builder() {
             ),
             valid,
             true,
+            true,
         ),
     ];
 
-    for (word, desc, lowered, enable_vs) in cases {
+    for (word, desc, lowered, enable_vs, admits_ext_call) in cases {
         let hits = Arc::new(AtomicUsize::new(0));
         let ext = Arc::new(BadLowerExt {
             desc,
@@ -238,16 +242,25 @@ fn phase2_custom_draft_and_invalid_lowerings_are_rejected_by_block_builder() {
                 .unwrap();
         }
         m.step(false).unwrap(); // 0x00 -> 0x04
-        assert_eq!(m.run_fast_batch(2, TOHOST).unwrap().outcome.executed, 1);
-        assert_eq!(m.state().pc, BASE + 8);
-        assert_eq!(hits.load(Ordering::SeqCst), 0);
-        let t = m.step(false).unwrap();
-        assert!(matches!(
-            t.hart().outcome,
-            StepOutcome::InstructionRetired(_)
-        ));
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
-        assert_eq!(m.state().regs[3], 0x77);
+        if admits_ext_call {
+            // Scalar lowering is still rejected (so `valid`/`bad_rd` never run),
+            // and the ratified non-memory op executes authoritatively in-batch via ExtCall.
+            assert_eq!(m.run_fast_batch(2, TOHOST).unwrap().outcome.executed, 2);
+            assert_eq!(m.state().pc, BASE + 12);
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            assert_eq!(m.state().regs[3], 0x77);
+        } else {
+            assert_eq!(m.run_fast_batch(2, TOHOST).unwrap().outcome.executed, 1);
+            assert_eq!(m.state().pc, BASE + 8);
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+            let t = m.step(false).unwrap();
+            assert!(matches!(
+                t.hart().outcome,
+                StepOutcome::InstructionRetired(_)
+            ));
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            assert_eq!(m.state().regs[3], 0x77);
+        }
     }
 }
 

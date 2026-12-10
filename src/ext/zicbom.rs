@@ -38,7 +38,9 @@ impl ZicbomExtension {
                 },
                 encodings: CLAIMS
                     .iter()
-                    .map(|&(mask, match_bits)| EncodingClaim::new_32(mask, match_bits))
+                    .map(|&(mask, match_bits)| {
+                        EncodingClaim::new_32(mask, match_bits).with_memory_access()
+                    })
                     .collect(),
                 csrs: Vec::new(),
                 has_state: false,

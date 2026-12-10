@@ -78,7 +78,15 @@ impl ZfhminExtension {
                 },
                 encodings: CLAIMS
                     .iter()
-                    .map(|&(mask, match_bits)| EncodingClaim::new_32(mask, match_bits))
+                    .enumerate()
+                    .map(|(idx, &(mask, match_bits))| {
+                        let claim = EncodingClaim::new_32(mask, match_bits);
+                        if idx <= 1 {
+                            claim.with_memory_access()
+                        } else {
+                            claim
+                        }
+                    })
                     .collect(),
                 csrs: Vec::new(),
                 has_state: false,

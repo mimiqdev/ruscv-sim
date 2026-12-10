@@ -50,7 +50,15 @@ impl ZcbExtension {
                 },
                 encodings: CLAIMS_16
                     .iter()
-                    .map(|&(mask, match_bits)| EncodingClaim::new_16(mask, match_bits))
+                    .enumerate()
+                    .map(|(idx, &(mask, match_bits))| {
+                        let claim = EncodingClaim::new_16(mask, match_bits);
+                        if idx <= 4 {
+                            claim.with_memory_access()
+                        } else {
+                            claim
+                        }
+                    })
                     .collect(),
                 csrs: Vec::new(),
                 has_state: false,
