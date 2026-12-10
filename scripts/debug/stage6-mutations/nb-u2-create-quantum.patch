@@ -2,7 +2,7 @@ diff --git i/src/capi/host.rs w/src/capi/host.rs
 index 9a0af82..3388c75 100644
 --- i/src/capi/host.rs
 +++ w/src/capi/host.rs
-@@ -970,19 +970,8 @@ pub(crate) fn validate_quantum(
+@@ -1146,19 +1146,8 @@ pub(crate) fn validate_quantum(
               no local offset to bound",
          ));
      };
@@ -21,6 +21,6 @@ index 9a0af82..3388c75 100644
 -    }
 +    // MUTATION: a suspending table may select a quantum at create; only the
 +    // Machine's own admission still refuses it, after an image is installed.
-     let turn_bound = TurnCompletionBound::new(target.declared_max_delay(), period)
-         .map_err(|error| {
-             ApiError::new(
+     let turn_bound = TurnCompletionBound::new_for_composition(
+         target.declared_max_delay(),
+         period,

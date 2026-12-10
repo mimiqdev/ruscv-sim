@@ -170,5 +170,6 @@ pub(super) fn execute_vset(
             vs_status_changed: true,
             ..Default::default()
         },
+        ..Default::default()
     })
 }
