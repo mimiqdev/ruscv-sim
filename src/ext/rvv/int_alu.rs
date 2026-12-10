@@ -227,28 +227,6 @@ pub(super) fn encoding_claims() -> Vec<EncodingClaim> {
     claims
 }
 
-/// Returns `true` when `raw` matches one of `int_alu`'s claimed encodings.
-#[inline]
-pub(super) fn handles(raw: u32) -> bool {
-    if (raw & 0x7F) != OPCODE_OP_V {
-        return false;
-    }
-    let funct6 = ((raw >> 26) & 0x3F) as u8;
-    let vm = ((raw >> 25) & 1) != 0;
-    let vs2 = ((raw >> 20) & 0x1F) as u8;
-    let vs1 = ((raw >> 15) & 0x1F) as u8;
-    let funct3 = ((raw >> 12) & 0x7) as u8;
-    if matches!(funct3, FUNCT3_OPIVV | FUNCT3_OPIVX | FUNCT3_OPIVI) {
-        if funct6 == 0x17 && vm && vs2 != 0 {
-            return false;
-        }
-        if (funct6 == 0x10 || (funct6 == 0x12 && funct3 != FUNCT3_OPIVI)) && vm {
-            return false;
-        }
-    }
-    decode_op(funct6, funct3, vs1).is_some()
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Src1Kind {
     Vec,

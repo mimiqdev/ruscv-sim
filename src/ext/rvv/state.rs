@@ -27,8 +27,17 @@ pub const fn is_valid_vlen(vlen: u32) -> bool {
     vlen >= RVV_MIN_VLEN && vlen <= RVV_MAX_VLEN && vlen.is_power_of_two()
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RvvCsrSnapshot {
+    vstart: u64,
+    vxsat: bool,
+    vxrm: u8,
+    vl: u64,
+    vtype: u64,
+}
+
 /// Per-Hart RVV 1.0 architectural state (`v0..v31`, `vstart`, `vxsat`, `vxrm`, `vl`, `vtype`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct RvvState {
     vlen: u32,
     vregs: Vec<u8>,
@@ -37,7 +46,43 @@ pub struct RvvState {
     vxrm: u8,
     vl: u64,
     vtype: u64,
+    undo_active: bool,
+    undo_dirty_mask: u32,
+    undo_csrs: RvvCsrSnapshot,
+    undo_vregs: Vec<u8>,
 }
+
+impl Clone for RvvState {
+    fn clone(&self) -> Self {
+        Self {
+            vlen: self.vlen,
+            vregs: self.vregs.clone(),
+            vstart: self.vstart,
+            vxsat: self.vxsat,
+            vxrm: self.vxrm,
+            vl: self.vl,
+            vtype: self.vtype,
+            undo_active: false,
+            undo_dirty_mask: 0,
+            undo_csrs: RvvCsrSnapshot::default(),
+            undo_vregs: Vec::new(),
+        }
+    }
+}
+
+impl PartialEq for RvvState {
+    fn eq(&self, other: &Self) -> bool {
+        self.vlen == other.vlen
+            && self.vregs == other.vregs
+            && self.vstart == other.vstart
+            && self.vxsat == other.vxsat
+            && self.vxrm == other.vxrm
+            && self.vl == other.vl
+            && self.vtype == other.vtype
+    }
+}
+
+impl Eq for RvvState {}
 
 impl RvvState {
     /// Creates fresh reset RVV state for a validated `vlen` (power of two in `128..=65536`).
@@ -56,6 +101,10 @@ impl RvvState {
             vxrm: 0,
             vl: 0,
             vtype: VTYPE_VILL,
+            undo_active: false,
+            undo_dirty_mask: 0,
+            undo_csrs: RvvCsrSnapshot::default(),
+            undo_vregs: Vec::new(),
         }
     }
 
@@ -67,6 +116,8 @@ impl RvvState {
         self.vxrm = 0;
         self.vl = 0;
         self.vtype = VTYPE_VILL;
+        self.undo_active = false;
+        self.undo_dirty_mask = 0;
     }
 
     /// Configured `VLEN` in bits (`128..=65536`).
@@ -238,6 +289,7 @@ impl RvvState {
     #[inline]
     pub fn vreg_mut(&mut self, reg: u8) -> &mut [u8] {
         assert!(reg < 32, "vector register index {reg} out of range");
+        self.save_undo_vreg(reg);
         let vlenb = (self.vlen / 8) as usize;
         let start = usize::from(reg) * vlenb;
         &mut self.vregs[start..start + vlenb]
@@ -298,28 +350,28 @@ impl RvvState {
     /// Writes an 8-bit element starting from register group base `base_reg`.
     #[inline]
     pub fn write_elem_u8(&mut self, base_reg: u8, elem: usize, val: u8) {
-        let offset = self.elem_byte_offset(base_reg, elem, 1);
+        let offset = self.elem_write_offset(base_reg, elem, 1);
         self.vregs[offset] = val;
     }
 
     /// Writes a little-endian 16-bit element starting from register group base `base_reg`.
     #[inline]
     pub fn write_elem_u16(&mut self, base_reg: u8, elem: usize, val: u16) {
-        let offset = self.elem_byte_offset(base_reg, elem, 2);
+        let offset = self.elem_write_offset(base_reg, elem, 2);
         self.vregs[offset..offset + 2].copy_from_slice(&val.to_le_bytes());
     }
 
     /// Writes a little-endian 32-bit element starting from register group base `base_reg`.
     #[inline]
     pub fn write_elem_u32(&mut self, base_reg: u8, elem: usize, val: u32) {
-        let offset = self.elem_byte_offset(base_reg, elem, 4);
+        let offset = self.elem_write_offset(base_reg, elem, 4);
         self.vregs[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
     }
 
     /// Writes a little-endian 64-bit element starting from register group base `base_reg`.
     #[inline]
     pub fn write_elem_u64(&mut self, base_reg: u8, elem: usize, val: u64) {
-        let offset = self.elem_byte_offset(base_reg, elem, 8);
+        let offset = self.elem_write_offset(base_reg, elem, 8);
         self.vregs[offset..offset + 8].copy_from_slice(&val.to_le_bytes());
     }
 
@@ -345,7 +397,7 @@ impl RvvState {
         width_bytes: usize,
         data: &[u8],
     ) {
-        let offset = self.elem_byte_offset(base_reg, elem, width_bytes);
+        let offset = self.elem_write_offset(base_reg, elem, width_bytes);
         self.vregs[offset..offset + width_bytes].copy_from_slice(&data[..width_bytes]);
     }
 
@@ -356,6 +408,46 @@ impl RvvState {
         let mut padded = [0u8; 8];
         padded[..index_bytes].copy_from_slice(&self.vregs[offset..offset + index_bytes]);
         u64::from_le_bytes(padded)
+    }
+
+    #[inline]
+    fn save_undo_vreg(&mut self, reg: u8) {
+        if !self.undo_active {
+            return;
+        }
+        let bit = 1u32 << reg;
+        if (self.undo_dirty_mask & bit) != 0 {
+            return;
+        }
+        self.save_undo_vreg_copy(reg, bit);
+    }
+
+    #[inline(never)]
+    fn save_undo_vreg_copy(&mut self, reg: u8, bit: u32) {
+        self.undo_dirty_mask |= bit;
+        let vlenb = (self.vlen / 8) as usize;
+        let total = 32 * vlenb;
+        if self.undo_vregs.len() != total {
+            self.undo_vregs.resize(total, 0);
+        }
+        let start = usize::from(reg) * vlenb;
+        let end = start + vlenb;
+        self.undo_vregs[start..end].copy_from_slice(&self.vregs[start..end]);
+    }
+
+    #[inline]
+    fn elem_write_offset(&mut self, base_reg: u8, elem: usize, width_bytes: usize) -> usize {
+        let offset = self.elem_byte_offset(base_reg, elem, width_bytes);
+        if self.undo_active && width_bytes > 0 {
+            let vlenb = (self.vlen / 8) as usize;
+            let first_reg = (offset / vlenb) as u8;
+            self.save_undo_vreg(first_reg);
+            let last_reg = ((offset + width_bytes - 1) / vlenb) as u8;
+            if last_reg != first_reg {
+                self.save_undo_vreg(last_reg);
+            }
+        }
+        offset
     }
 
     #[inline]
@@ -442,5 +534,53 @@ impl ExtensionState for RvvState {
                 });
             }
         }
+    }
+
+    #[inline]
+    fn supports_in_place_undo(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn begin_undo(&mut self) {
+        self.undo_active = true;
+        self.undo_dirty_mask = 0;
+        self.undo_csrs = RvvCsrSnapshot {
+            vstart: self.vstart,
+            vxsat: self.vxsat,
+            vxrm: self.vxrm,
+            vl: self.vl,
+            vtype: self.vtype,
+        };
+    }
+
+    #[inline]
+    fn commit_undo(&mut self) {
+        self.undo_active = false;
+        self.undo_dirty_mask = 0;
+    }
+
+    #[inline]
+    fn rollback_undo(&mut self) -> bool {
+        if !self.undo_active {
+            return false;
+        }
+        self.vstart = self.undo_csrs.vstart;
+        self.vxsat = self.undo_csrs.vxsat;
+        self.vxrm = self.undo_csrs.vxrm;
+        self.vl = self.undo_csrs.vl;
+        self.vtype = self.undo_csrs.vtype;
+        let vlenb = (self.vlen / 8) as usize;
+        let mut mask = self.undo_dirty_mask;
+        while mask != 0 {
+            let reg = mask.trailing_zeros() as usize;
+            let start = reg * vlenb;
+            let end = start + vlenb;
+            self.vregs[start..end].copy_from_slice(&self.undo_vregs[start..end]);
+            mask &= mask - 1;
+        }
+        self.undo_dirty_mask = 0;
+        self.undo_active = false;
+        true
     }
 }

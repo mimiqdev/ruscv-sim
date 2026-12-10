@@ -621,3 +621,748 @@ fn rejects_draft_misa_bit_missing_spec_and_standard_claims_in_custom_space() {
         Err(ExtensionConfigError::CsrOutOfSpace { addr: 0x800, .. })
     ));
 }
+
+fn linear_lookup_reference(
+    registry: &ExtensionRegistry,
+    raw: u32,
+    length_bytes: u8,
+) -> Option<MatchedExtension> {
+    let target_len = if length_bytes == 2 {
+        InstructionLength::Len16
+    } else {
+        InstructionLength::Len32
+    };
+    for (ext_index, ext) in registry.extensions().iter().enumerate() {
+        for (claim_index, &claim) in ext.descriptor().encodings.iter().enumerate() {
+            if claim.length == target_len && claim.matches(raw) {
+                return Some(MatchedExtension {
+                    ext_index,
+                    claim_index,
+                    claim,
+                });
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn indexed_lookup_instruction_matches_linear_scan_across_rvv_rva23_and_wildcard_claims() {
+    // Registry 1: Rva23Scalar + RVV 1.0 + custom wildcard-opcode claim (mask does not fix bits 0..7).
+    let wildcard_opcode_ext = DummyExt::custom(
+        "wildcard-opcode",
+        vec![EncodingClaim::new_32(0x0000_005F, 0x0000_000B)],
+        vec![],
+        TransactionBudget::ZERO,
+    );
+    let reg_rvv = ExtensionRegistry::build(
+        IsaProfile::Rva23Scalar,
+        CompositionRoute::Bounded,
+        vec![super::rvv_extension_128(), wildcard_opcode_ext],
+    )
+    .expect("Rva23Scalar + RVV + wildcard custom-0/1 should compose");
+
+    // Verify all declared claim match_bits (16-bit and 32-bit) and bit-flipped neighbors.
+    for ext in reg_rvv.extensions() {
+        for claim in &ext.descriptor().encodings {
+            let len_bytes = match claim.length {
+                InstructionLength::Len16 => 2,
+                InstructionLength::Len32 => 4,
+            };
+            let base = claim.match_bits;
+            assert_eq!(
+                reg_rvv.lookup_instruction(base, len_bytes),
+                linear_lookup_reference(&reg_rvv, base, len_bytes),
+                "mismatch at claim match_bits={base:#010x}"
+            );
+            for bit in 0..32 {
+                let probe = base ^ (1u32 << bit);
+                assert_eq!(
+                    reg_rvv.lookup_instruction(probe, len_bytes),
+                    linear_lookup_reference(&reg_rvv, probe, len_bytes),
+                    "mismatch at probe={probe:#010x} (base={base:#010x}, bit={bit})"
+                );
+            }
+        }
+    }
+
+    // Sweep OP-V (0x57) space across all funct3, funct6, vm, and representative vs1/vs2 values.
+    for funct3 in 0u32..8 {
+        for funct6 in 0u32..64 {
+            for vm in 0u32..2 {
+                for vs1 in [0u32, 1, 2, 7, 16, 17, 31] {
+                    for vs2 in [0u32, 1, 15, 31] {
+                        let raw = (funct6 << 26)
+                            | (vm << 25)
+                            | (vs2 << 20)
+                            | (vs1 << 15)
+                            | (funct3 << 12)
+                            | (3 << 7)
+                            | 0x57;
+                        assert_eq!(
+                            reg_rvv.lookup_instruction(raw, 4),
+                            linear_lookup_reference(&reg_rvv, raw, 4),
+                            "OP-V mismatch at raw={raw:#010x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Sweep wildcard-opcode custom space (0x0B and 0x2B) and unrelated opcodes.
+    for opcode in [0x07u32, 0x0B, 0x13, 0x27, 0x2B, 0x33, 0x53, 0x57, 0x73] {
+        for funct3 in 0u32..8 {
+            let raw = (0x1234 << 15) | (funct3 << 12) | (5 << 7) | opcode;
+            assert_eq!(
+                reg_rvv.lookup_instruction(raw, 4),
+                linear_lookup_reference(&reg_rvv, raw, 4),
+                "opcode={opcode:#04x} raw={raw:#010x}"
+            );
+        }
+    }
+
+    // Registry 2: standard/draft 0x57 claim whose mask does not fix all 3 bits of funct3 -> fallback bucket.
+    let partial_opv_ext = DummyExt::draft(
+        "partial-opv",
+        vec![EncodingClaim::new_32(0x0000_307F, 0x0000_0057)],
+        vec![],
+        TransactionBudget::ZERO,
+        None,
+    );
+    let reg_partial_opv = ExtensionRegistry::build(
+        IsaProfile::Rv64imafdc,
+        CompositionRoute::Bounded,
+        vec![partial_opv_ext],
+    )
+    .expect("custom partial-funct3 0x57 claim should compose");
+    for funct3 in 0u32..8 {
+        let raw = (funct3 << 12) | 0x57;
+        assert_eq!(
+            reg_partial_opv.lookup_instruction(raw, 4),
+            linear_lookup_reference(&reg_partial_opv, raw, 4),
+            "partial-opv mismatch for funct3={funct3}"
+        );
+    }
+}
+
+#[test]
+fn rvv_state_in_place_undo_commit_and_rollback_preserve_exact_state() {
+    let mut state = RvvState::new_validated(256);
+    assert!(state.supports_in_place_undo());
+
+    // Seed non-zero register and CSR baseline across all 32 registers.
+    for reg in 0u8..32 {
+        let fill = [reg.wrapping_mul(17).wrapping_add(1); 32];
+        state.write_vreg(reg, &fill);
+    }
+    state.set_vstart(3);
+    state.set_vxsat(true);
+    state.set_vxrm(2);
+    state.set_vl_vtype(5, 0xD0);
+
+    // Rollback outside active transaction is a no-op returning false.
+    assert!(!state.rollback_undo());
+
+    // 1. Rollback restores touched vregs (via vreg_mut and write_elem_*) and all 5 scalar CSRs.
+    let before_rollback = state.clone();
+    state.begin_undo();
+    state.vreg_mut(0).fill(0xAA);
+    state.write_elem_u8(5, 7, 0xEE);
+    state.write_elem_u16(5, 17, 0xBEEF); // crosses into v6 (LMUL>1 style indexing)
+    state.write_elem_u32(12, 3, 0xDEAD_C0DE);
+    state.write_elem_u64(31, 2, 0x0123_4567_89AB_CDEF);
+    state.write_elem_bytes(20, 1, 4, &[1, 2, 3, 4]);
+    state.set_vstart(0);
+    state.set_vxsat(false);
+    state.set_vxrm(1);
+    state.set_vl_vtype(11, 0xD8);
+    assert_ne!(state, before_rollback);
+    assert!(state.rollback_undo());
+    assert_eq!(state, before_rollback);
+
+    // 2. Commit preserves mutated vregs/CSRs and clears dirty mask cleanly.
+    state.begin_undo();
+    state.vreg_mut(3).fill(0x55);
+    state.write_elem_u64(8, 1, 0xCAFE_BABE_1234_5678);
+    state.set_vstart(0);
+    state.set_vxsat(false);
+    state.set_vl_vtype(9, 0xC8);
+    state.commit_undo();
+    let after_commit = state.clone();
+    assert_eq!(after_commit.vstart(), 0);
+    assert!(!after_commit.vxsat());
+    assert_eq!(after_commit.vxrm(), 2);
+    assert_eq!(after_commit.vl(), 9);
+    assert_eq!(after_commit.vtype(), 0xC8);
+    assert_eq!(after_commit.vreg(3), &[0x55; 32]);
+    assert_eq!(after_commit.read_elem_u64(8, 1), 0xCAFE_BABE_1234_5678);
+
+    // 3. Subsequent transaction after commit sees zero stale dirty bits and rolls back only new writes.
+    state.begin_undo();
+    state.vreg_mut(1).fill(0x99);
+    state.set_vstart(4);
+    assert!(state.rollback_undo());
+    assert_eq!(state, after_commit);
+    assert_eq!(state.vreg(3), &[0x55; 32]);
+}
+
+#[test]
+fn hart_extension_in_place_undo_rolls_back_rvv_and_custom_fallback_on_failure_and_trap() {
+    use std::any::Any;
+    use std::sync::{Arc, Mutex};
+
+    use crate::core::trap::ExceptionCause;
+    use crate::core::{RiscvCore, StepOutcome};
+    use crate::csr::mstatus;
+    use crate::ext::rvv::{rvv_extension_128, RvvState};
+    use crate::memory::{MemoryError, MemoryInterface, SimpleMemory};
+
+    const BASE: u64 = 0x8000_0000;
+
+    // 1. Custom stateful extension using default `clone_box()` fallback rolls back
+    //    GPR, FPR, fcsr, mstatus, PC, and extension state atomically on trap.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct CustomState(u64);
+    impl ExtensionState for CustomState {
+        fn clone_box(&self) -> Box<dyn ExtensionState> {
+            Box::new(self.clone())
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+    #[derive(Debug)]
+    struct MutateThenTrapExt {
+        desc: ExtensionDescriptor,
+    }
+    impl IsaExtension for MutateThenTrapExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.desc
+        }
+        fn init_state(&self) -> Box<dyn ExtensionState> {
+            Box::new(CustomState(42))
+        }
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            host.write_gpr(11, 0xDEAD_BEEF);
+            host.write_fpr(3, 0xCAFE_BABE);
+            host.accrue_fflags(0x1f);
+            host.set_next_pc(BASE + 0x100)?;
+            host.state_mut()
+                .as_any_mut()
+                .downcast_mut::<CustomState>()
+                .unwrap()
+                .0 = 999;
+            Err(ExtensionExecError::Trap {
+                cause: ExceptionCause::IllegalInstruction,
+                tval: None,
+            })
+        }
+    }
+
+    let custom_ext = Arc::new(MutateThenTrapExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("mutate-trap", "1.0"),
+            class: ExtensionClass::Custom,
+            encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
+            csrs: vec![],
+            has_state: true,
+            context_status: ContextStatusClass::None,
+            program_buffer_eligible: false,
+            budget: TransactionBudget::ZERO,
+        },
+    });
+    let ram1 = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    let mut core1 = RiscvCore::new(ram1.clone(), ram1.clone());
+    core1
+        .compose_isa(
+            IsaProfile::Rv64imafdc,
+            vec![custom_ext],
+            CompositionRoute::Bounded,
+        )
+        .unwrap();
+    core1.reset(BASE, BASE);
+    core1
+        .state_mut()
+        .csr
+        .write(crate::csr::machine::MTVEC, BASE + 0x400)
+        .unwrap();
+    core1
+        .state_mut()
+        .csr
+        .write(crate::csr::machine::MSTATUS, mstatus::FS_INITIAL)
+        .unwrap();
+    core1.state_mut().regs[11] = 123;
+    core1
+        .state_mut()
+        .fpr
+        .write(3, crate::fpu::Fpr::from_bits(456));
+    ram1.lock().unwrap().write_word(0, 0x0000_000B).unwrap();
+
+    let t1 = core1.step_transition(true);
+    assert!(matches!(t1.outcome, StepOutcome::TrapEntered(_)));
+    assert_eq!(core1.state().regs[11], 123);
+    assert_eq!(core1.state().fpr.read(3).bits(), 456);
+    assert_eq!(core1.state().fcsr.read(), 0);
+    assert_eq!(
+        core1.state().csr.mstatus() & mstatus::FS,
+        mstatus::FS_INITIAL
+    );
+    assert_eq!(
+        core1
+            .state()
+            .csr
+            .ext_state(0)
+            .as_any()
+            .downcast_ref::<CustomState>()
+            .unwrap()
+            .0,
+        42
+    );
+
+    // 2. Real RvvExtension (`RvvState` in-place undo): UnknownCompletion after element 0..2
+    //    writes rolls back `RvvState::vregs` without `CoreState::clone()`.
+    struct InjectUnknownMem {
+        inner: SimpleMemory,
+        unknown_addr: u64,
+    }
+    impl MemoryInterface for InjectUnknownMem {
+        fn read_byte(&self, addr: u64) -> Result<u8, MemoryError> {
+            self.inner.read_byte(addr)
+        }
+        fn read_half(&self, addr: u64) -> Result<u16, MemoryError> {
+            self.inner.read_half(addr)
+        }
+        fn read_word(&self, addr: u64) -> Result<u32, MemoryError> {
+            if addr == self.unknown_addr {
+                return Err(MemoryError::Unknown("injected unknown".into()));
+            }
+            self.inner.read_word(addr)
+        }
+        fn read_dword(&self, addr: u64) -> Result<u64, MemoryError> {
+            self.inner.read_dword(addr)
+        }
+        fn read_word_zext(&self, addr: u64) -> Result<u64, MemoryError> {
+            self.inner.read_word_zext(addr)
+        }
+        fn read_half_zext(&self, addr: u64) -> Result<u64, MemoryError> {
+            self.inner.read_half_zext(addr)
+        }
+        fn read_byte_zext(&self, addr: u64) -> Result<u64, MemoryError> {
+            self.inner.read_byte_zext(addr)
+        }
+        fn read_word_sext(&self, addr: u64) -> Result<u64, MemoryError> {
+            self.inner.read_word_sext(addr)
+        }
+        fn read_half_sext(&self, addr: u64) -> Result<u64, MemoryError> {
+            self.inner.read_half_sext(addr)
+        }
+        fn read_byte_sext(&self, addr: u64) -> Result<u64, MemoryError> {
+            self.inner.read_byte_sext(addr)
+        }
+        fn write_byte(&mut self, addr: u64, value: u8) -> Result<(), MemoryError> {
+            self.inner.write_byte(addr, value)
+        }
+        fn write_half(&mut self, addr: u64, value: u16) -> Result<(), MemoryError> {
+            self.inner.write_half(addr, value)
+        }
+        fn write_word(&mut self, addr: u64, value: u32) -> Result<(), MemoryError> {
+            self.inner.write_word(addr, value)
+        }
+        fn write_dword(&mut self, addr: u64, value: u64) -> Result<(), MemoryError> {
+            self.inner.write_dword(addr, value)
+        }
+        fn size(&self) -> usize {
+            self.inner.size()
+        }
+    }
+
+    let mut mem = InjectUnknownMem {
+        inner: SimpleMemory::new(0x4000),
+        unknown_addr: 0x1008,
+    };
+    mem.write_word(0, (0x0D0u32 << 20) | (7 << 12) | (5 << 7) | 0x57)
+        .unwrap(); // vsetvli x5, x0, e32, m1, ta, ma
+    mem.write_word(
+        4,
+        (0b010111u32 << 26) | (1 << 25) | (7 << 15) | (0b011 << 12) | (2 << 7) | 0x57,
+    )
+    .unwrap(); // vmv.v.i v2, 7
+    mem.write_word(
+        8,
+        (1u32 << 25) | (10 << 15) | (0b110 << 12) | (2 << 7) | 0x07,
+    )
+    .unwrap(); // vle32.v v2, (x10)
+    mem.write_word(0x1000, 0x1111_1111).unwrap();
+    mem.write_word(0x1004, 0x2222_2222).unwrap();
+    mem.write_word(0x1008, 0x3333_3333).unwrap();
+    mem.write_word(0x100C, 0x4444_4444).unwrap();
+
+    let ram2 = Arc::new(Mutex::new(mem));
+    let mut core2 = RiscvCore::new(ram2.clone(), ram2);
+    core2
+        .compose_isa(
+            IsaProfile::Rv64imafdc,
+            vec![rvv_extension_128()],
+            CompositionRoute::Bounded,
+        )
+        .unwrap();
+    core2.set_ram_window(BASE, 0x4000);
+    core2.reset(BASE, BASE);
+    core2
+        .state_mut()
+        .csr
+        .write(crate::csr::machine::MSTATUS, mstatus::VS_INITIAL)
+        .unwrap();
+    core2.state_mut().regs[10] = BASE + 0x1000;
+
+    assert!(matches!(
+        core2.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert!(matches!(
+        core2.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert!(matches!(
+        core2.step_outcome(),
+        StepOutcome::SimulatorFailure(_)
+    ));
+    let rvv = core2
+        .state()
+        .csr
+        .ext_state(0)
+        .as_any()
+        .downcast_ref::<RvvState>()
+        .unwrap();
+    for elem in 0..4 {
+        assert_eq!(rvv.read_elem_u32(2, elem), 7);
+    }
+    assert_eq!(rvv.vstart(), 0);
+}
+
+#[test]
+fn in_place_undo_rolls_back_state_when_descriptor_claims_has_state_false() {
+    use crate::core::trap::ExceptionCause;
+    use crate::core::{RiscvCore, StepOutcome};
+    use crate::csr::mstatus;
+    use crate::memory::{MemoryInterface, SimpleMemory};
+    use std::any::Any;
+    use std::sync::Mutex;
+
+    const BASE: u64 = 0x8000_0000;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct CustomState(u64);
+    impl ExtensionState for CustomState {
+        fn clone_box(&self) -> Box<dyn ExtensionState> {
+            Box::new(self.clone())
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    #[derive(Debug)]
+    struct MutateThenTrapFalseFlagExt {
+        desc: ExtensionDescriptor,
+    }
+    impl IsaExtension for MutateThenTrapFalseFlagExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.desc
+        }
+        fn init_state(&self) -> Box<dyn ExtensionState> {
+            Box::new(CustomState(42))
+        }
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            host.write_gpr(11, 0xDEAD_BEEF);
+            host.write_fpr(3, 0xCAFE_BABE);
+            host.accrue_fflags(0x1f);
+            host.state_mut()
+                .as_any_mut()
+                .downcast_mut::<CustomState>()
+                .unwrap()
+                .0 = 999;
+            Err(ExtensionExecError::Trap {
+                cause: ExceptionCause::IllegalInstruction,
+                tval: None,
+            })
+        }
+    }
+
+    let custom_ext = Arc::new(MutateThenTrapFalseFlagExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("mutate-trap-has-state-false", "1.0"),
+            class: ExtensionClass::Custom,
+            encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
+            csrs: vec![],
+            has_state: false,
+            context_status: ContextStatusClass::None,
+            program_buffer_eligible: false,
+            budget: TransactionBudget::ZERO,
+        },
+    });
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    let mut core = RiscvCore::new(ram.clone(), ram.clone());
+    core.compose_isa(
+        IsaProfile::Rv64imafdc,
+        vec![custom_ext],
+        CompositionRoute::Bounded,
+    )
+    .unwrap();
+    core.reset(BASE, BASE);
+    core.state_mut()
+        .csr
+        .write(crate::csr::machine::MTVEC, BASE + 0x400)
+        .unwrap();
+    core.state_mut()
+        .csr
+        .write(crate::csr::machine::MSTATUS, mstatus::FS_INITIAL)
+        .unwrap();
+    core.state_mut().regs[11] = 123;
+    core.state_mut()
+        .fpr
+        .write(3, crate::fpu::Fpr::from_bits(456));
+    ram.lock().unwrap().write_word(0, 0x0000_000B).unwrap();
+
+    let t = core.step_transition(true);
+    assert!(matches!(t.outcome, StepOutcome::TrapEntered(_)));
+    assert_eq!(core.state().regs[11], 123);
+    assert_eq!(core.state().fpr.read(3).bits(), 456);
+    assert_eq!(core.state().fcsr.read(), 0);
+    assert_eq!(
+        core.state().csr.mstatus() & mstatus::FS,
+        mstatus::FS_INITIAL
+    );
+    assert_eq!(
+        core.state()
+            .csr
+            .ext_state(0)
+            .as_any()
+            .downcast_ref::<CustomState>()
+            .unwrap()
+            .0,
+        42
+    );
+}
+
+#[test]
+fn cbo_delegated_trap_preserves_registers_mstatus_state_and_observation() {
+    use crate::core::{RiscvCore, StepOutcome};
+    use crate::csr::mstatus;
+    use crate::memory::{MemoryInterface, SimpleMemory};
+    use std::any::Any;
+    use std::sync::Mutex;
+
+    const BASE: u64 = 0x8000_0000;
+    const OUTSIDE_RAM: u64 = BASE + 0x20000;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct CustomState(u64);
+    impl ExtensionState for CustomState {
+        fn clone_box(&self) -> Box<dyn ExtensionState> {
+            Box::new(self.clone())
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    // Case A: `write_fpr` before `execute_cache_block_op`, then `write_gpr` after.
+    // The sole-operation precheck rejects CBO before entering a trap and rolls back
+    // all staged register/mstatus changes cleanly.
+    #[derive(Debug)]
+    struct PreFprThenCboExt {
+        desc: ExtensionDescriptor,
+    }
+    impl IsaExtension for PreFprThenCboExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.desc
+        }
+        fn init_state(&self) -> Box<dyn ExtensionState> {
+            Box::new(CustomState(42))
+        }
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            host.write_fpr(3, 203);
+            let _ = host.execute_cache_block_op(CacheBlockOp::Zero, OUTSIDE_RAM);
+            host.write_gpr(11, 0xDEAD_BEEF);
+            Ok(ExtensionExecOutcome::default())
+        }
+    }
+
+    let ext_a = Arc::new(PreFprThenCboExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("pre-fpr-cbo", "1.0"),
+            class: ExtensionClass::Custom,
+            encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
+            csrs: vec![],
+            has_state: true,
+            context_status: ContextStatusClass::None,
+            program_buffer_eligible: false,
+            budget: TransactionBudget {
+                max_data_translations: 1,
+                max_data_transactions: 8,
+            },
+        },
+    });
+    let ram_a = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    let mut core_a = RiscvCore::new(ram_a.clone(), ram_a.clone());
+    core_a
+        .compose_isa(
+            IsaProfile::Rv64imafdc,
+            vec![ext_a],
+            CompositionRoute::UnboundedNative,
+        )
+        .unwrap();
+    core_a.set_ram_window(BASE, 0x4000);
+    core_a.reset(BASE, BASE);
+    core_a
+        .state_mut()
+        .csr
+        .write(crate::csr::machine::MTVEC, BASE + 0x400)
+        .unwrap();
+    core_a
+        .state_mut()
+        .csr
+        .write(crate::csr::machine::MSTATUS, mstatus::FS_INITIAL)
+        .unwrap();
+    core_a.state_mut().regs[11] = 123;
+    core_a
+        .state_mut()
+        .fpr
+        .write(3, crate::fpu::Fpr::from_bits(456));
+    ram_a.lock().unwrap().write_word(0, 0x0000_000B).unwrap();
+
+    let ta = core_a.step_transition(true);
+    assert!(matches!(ta.outcome, StepOutcome::SimulatorFailure(_)));
+    assert_eq!(core_a.state().regs[11], 123);
+    assert_eq!(core_a.state().fpr.read(3).bits(), 456);
+    assert_eq!(core_a.state().fcsr.read(), 0);
+    assert_eq!(
+        core_a.state().csr.mstatus() & mstatus::FS,
+        mstatus::FS_INITIAL
+    );
+
+    // Case B: `execute_cache_block_op` traps (delegated StoreAccessFault), and the
+    // handler subsequently attempts `write_gpr`, `write_fpr`, `accrue_fflags`, and
+    // `state_mut` before returning `Ok(Retired)`.
+    #[derive(Debug)]
+    struct CboTrapThenMutateExt {
+        desc: ExtensionDescriptor,
+    }
+    impl IsaExtension for CboTrapThenMutateExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.desc
+        }
+        fn init_state(&self) -> Box<dyn ExtensionState> {
+            Box::new(CustomState(42))
+        }
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            host.execute_cache_block_op(CacheBlockOp::Zero, OUTSIDE_RAM)?;
+            host.write_gpr(11, 0xDEAD_BEEF);
+            host.write_fpr(3, 203);
+            host.accrue_fflags(0x1f);
+            host.state_mut()
+                .as_any_mut()
+                .downcast_mut::<CustomState>()
+                .unwrap()
+                .0 = 999;
+            Ok(ExtensionExecOutcome::default())
+        }
+    }
+
+    let ext_b = Arc::new(CboTrapThenMutateExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("cbo-trap-then-mutate", "1.0"),
+            class: ExtensionClass::Custom,
+            encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
+            csrs: vec![],
+            has_state: true,
+            context_status: ContextStatusClass::None,
+            program_buffer_eligible: false,
+            budget: TransactionBudget {
+                max_data_translations: 1,
+                max_data_transactions: 8,
+            },
+        },
+    });
+    let ram_b = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    let mut core_b = RiscvCore::new(ram_b.clone(), ram_b.clone());
+    core_b
+        .compose_isa(
+            IsaProfile::Rv64imafdc,
+            vec![ext_b],
+            CompositionRoute::UnboundedNative,
+        )
+        .unwrap();
+    core_b.set_ram_window(BASE, 0x4000);
+    core_b.reset(BASE, BASE);
+    core_b
+        .state_mut()
+        .csr
+        .write(crate::csr::machine::MTVEC, BASE + 0x400)
+        .unwrap();
+    core_b
+        .state_mut()
+        .csr
+        .write(crate::csr::machine::MSTATUS, mstatus::FS_INITIAL)
+        .unwrap();
+    core_b.state_mut().regs[11] = 123;
+    core_b
+        .state_mut()
+        .fpr
+        .write(3, crate::fpu::Fpr::from_bits(456));
+    ram_b.lock().unwrap().write_word(0, 0x0000_000B).unwrap();
+
+    let tb = core_b.step_transition(true);
+    assert!(matches!(tb.outcome, StepOutcome::TrapEntered(_)));
+    let Some(crate::core::observation::Observation::Trap(record)) = tb.observation else {
+        panic!("expected Trap observation, got {:?}", tb.observation);
+    };
+    assert!(record.effects.fpr.is_empty());
+    assert!(record.effects.gpr.is_empty());
+    assert!(record.effects.fcsr.is_none());
+    assert_eq!(core_b.state().regs[11], 123);
+    assert_eq!(core_b.state().fpr.read(3).bits(), 456);
+    assert_eq!(core_b.state().fcsr.read(), 0);
+    assert_eq!(
+        core_b.state().csr.mstatus() & mstatus::FS,
+        mstatus::FS_INITIAL
+    );
+    assert_eq!(
+        core_b
+            .state()
+            .csr
+            .ext_state(0)
+            .as_any()
+            .downcast_ref::<CustomState>()
+            .unwrap()
+            .0,
+        42
+    );
+}

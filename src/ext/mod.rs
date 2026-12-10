@@ -752,6 +752,26 @@ pub trait ExtensionState: Any + Send + Sync + fmt::Debug {
         _vrf_writes: &mut Vec<crate::core::observation::VectorRegisterWrite>,
     ) {
     }
+
+    /// Returns `true` when this state handles transaction undo in place via
+    /// [`begin_undo`](Self::begin_undo), [`commit_undo`](Self::commit_undo), and
+    /// [`rollback_undo`](Self::rollback_undo), avoiding a `clone_box()` fallback snapshot.
+    fn supports_in_place_undo(&self) -> bool {
+        false
+    }
+
+    /// Starts an in-place undo transaction before an extension instruction executes.
+    fn begin_undo(&mut self) {}
+
+    /// Commits an in-place undo transaction on retirement or surviving resumable progress.
+    fn commit_undo(&mut self) {}
+
+    /// Rolls back an in-place undo transaction on trap or failure.
+    ///
+    /// Returns `true` if handled in place without needing a `clone_box()` fallback.
+    fn rollback_undo(&mut self) -> bool {
+        false
+    }
 }
 
 /// Default empty state for stateless extensions.
@@ -1194,8 +1214,13 @@ pub struct ExtensionRegistry {
     csr_map: Box<[Option<u16>; 4096]>,
     /// Precomputed 16-bit claims: `(ext_index, claim_index, claim)`.
     claims_16: Vec<(usize, usize, EncodingClaim)>,
-    /// Precomputed 32-bit claims: `(ext_index, claim_index, claim)`.
-    claims_32: Vec<(usize, usize, EncodingClaim)>,
+    /// Precomputed 32-bit claims indexed by fixed opcode (`mask & 0x7F == 0x7F`, `opcode != 0x57`):
+    /// `(ext_index, claim_index, claim)`.
+    claims_32_by_opcode: Box<[Vec<(usize, usize, EncodingClaim)>; 128]>,
+    /// Precomputed `OP-V` (`opcode == 0x57`) 32-bit claims indexed by `funct3` (`mask & 0x7000 == 0x7000`).
+    claims_32_opv_by_funct3: Box<[Vec<(usize, usize, EncodingClaim)>; 8]>,
+    /// Fallback 32-bit claims whose mask does not fix bits `0..7` (or `funct3` for `opcode == 0x57`).
+    claims_32_fallback: Vec<(usize, usize, EncodingClaim)>,
     /// True if at least one `ExtensionClass::Custom` extension is registered (`misa.X == 1`).
     has_custom: bool,
     /// Additional ratified standard `misa` bits declared by `StandardOrDraft` extensions.
@@ -1225,7 +1250,11 @@ impl ExtensionRegistry {
 
         let mut csr_map = Box::new([None; 4096]);
         let mut claims_16 = Vec::new();
-        let mut claims_32 = Vec::new();
+        let mut claims_32_by_opcode: Box<[Vec<(usize, usize, EncodingClaim)>; 128]> =
+            Box::new(std::array::from_fn(|_| Vec::new()));
+        let mut claims_32_opv_by_funct3: Box<[Vec<(usize, usize, EncodingClaim)>; 8]> =
+            Box::new(std::array::from_fn(|_| Vec::new()));
+        let mut claims_32_fallback = Vec::new();
         let mut has_custom = false;
         let mut extra_misa_bits = 0u64;
         let mut has_xs_extensions = false;
@@ -1263,7 +1292,24 @@ impl ExtensionRegistry {
                 }
                 match claim.length {
                     InstructionLength::Len16 => claims_16.push((ext_idx, claim_idx, claim)),
-                    InstructionLength::Len32 => claims_32.push((ext_idx, claim_idx, claim)),
+                    InstructionLength::Len32 => {
+                        if (claim.mask & 0x7F) == 0x7F {
+                            let opcode = (claim.match_bits & 0x7F) as usize;
+                            if opcode == 0x57 {
+                                if (claim.mask & 0x7000) == 0x7000 {
+                                    let funct3 = ((claim.match_bits >> 12) & 0x7) as usize;
+                                    claims_32_opv_by_funct3[funct3]
+                                        .push((ext_idx, claim_idx, claim));
+                                } else {
+                                    claims_32_fallback.push((ext_idx, claim_idx, claim));
+                                }
+                            } else {
+                                claims_32_by_opcode[opcode].push((ext_idx, claim_idx, claim));
+                            }
+                        } else {
+                            claims_32_fallback.push((ext_idx, claim_idx, claim));
+                        }
+                    }
                 }
             }
             for range in &desc.csrs {
@@ -1280,7 +1326,9 @@ impl ExtensionRegistry {
             extensions,
             csr_map,
             claims_16,
-            claims_32,
+            claims_32_by_opcode,
+            claims_32_opv_by_funct3,
+            claims_32_fallback,
             has_custom,
             extra_misa_bits,
             has_xs_extensions,
@@ -1435,18 +1483,42 @@ impl ExtensionRegistry {
         raw: u32,
         length_bytes: u8,
     ) -> Option<MatchedExtension> {
-        let claims = if length_bytes == 2 {
-            &self.claims_16
+        if length_bytes == 2 {
+            for &(ext_index, claim_index, claim) in &self.claims_16 {
+                if claim.matches(raw) {
+                    return Some(MatchedExtension {
+                        ext_index,
+                        claim_index,
+                        claim,
+                    });
+                }
+            }
+            return None;
+        }
+        let opcode = (raw & 0x7F) as usize;
+        let primary = if opcode == 0x57 {
+            &self.claims_32_opv_by_funct3[((raw >> 12) & 0x7) as usize]
         } else {
-            &self.claims_32
+            &self.claims_32_by_opcode[opcode]
         };
-        for &(ext_index, claim_index, claim) in claims {
+        for &(ext_index, claim_index, claim) in primary {
             if claim.matches(raw) {
                 return Some(MatchedExtension {
                     ext_index,
                     claim_index,
                     claim,
                 });
+            }
+        }
+        if !self.claims_32_fallback.is_empty() {
+            for &(ext_index, claim_index, claim) in &self.claims_32_fallback {
+                if claim.matches(raw) {
+                    return Some(MatchedExtension {
+                        ext_index,
+                        claim_index,
+                        claim,
+                    });
+                }
             }
         }
         None

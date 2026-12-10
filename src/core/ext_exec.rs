@@ -11,7 +11,7 @@
 use super::observation::MemoryEffect;
 use super::trap::{ExceptionCause, Trap};
 use super::{
-    translation, CoreState, InstructionInProgress, InstructionRetired, PrivilegeMode, RiscvCore,
+    translation, InstructionInProgress, InstructionRetired, PrivilegeMode, RiscvCore,
     SimulatorFailureKind, StepOutcome,
 };
 use crate::ext::oracle::{
@@ -25,10 +25,68 @@ use crate::machine::IsaProfile;
 use crate::memory::MemoryError;
 use crate::physical::{PhysicalAccessError, PhysicalRequest, PhysicalWidth};
 
+struct UndoRegStack<const N: usize> {
+    inline: [(u8, u64); N],
+    inline_len: u8,
+    overflow: Vec<(u8, u64)>,
+}
+
+impl<const N: usize> UndoRegStack<N> {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            inline: [(0, 0); N],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, reg: u8, value: u64) {
+        let len = usize::from(self.inline_len);
+        if len < N {
+            self.inline[len] = (reg, value);
+            self.inline_len += 1;
+        } else {
+            self.overflow.push((reg, value));
+        }
+    }
+
+    #[inline]
+    fn restore_gprs(&self, regs: &mut [u64; 32]) {
+        for &(reg, val) in &self.inline[..usize::from(self.inline_len)] {
+            regs[usize::from(reg)] = val;
+        }
+        for &(reg, val) in &self.overflow {
+            regs[usize::from(reg)] = val;
+        }
+    }
+
+    #[inline]
+    fn restore_fprs(&self, fpr: &mut crate::fpu::FpuRegisterFile) {
+        for &(reg, bits) in &self.inline[..usize::from(self.inline_len)] {
+            fpr.write(usize::from(reg), crate::fpu::Fpr::from_bits(bits));
+        }
+        for &(reg, bits) in &self.overflow {
+            fpr.write(usize::from(reg), crate::fpu::Fpr::from_bits(bits));
+        }
+    }
+}
+
 struct HartExtensionHost<'a> {
     core: &'a mut RiscvCore,
-    staged: &'a mut CoreState,
     ext_index: usize,
+    ext_state_in_place_undo: bool,
+    ext_state_mutated: bool,
+    fallback_ext_snapshot: Option<Box<dyn ExtensionState>>,
+    old_pc: u64,
+    old_branch_taken: bool,
+    old_instruction_length: u8,
+    old_mstatus: u64,
+    old_fcsr: u32,
+    saved_gprs: UndoRegStack<4>,
+    saved_fpr_mask: u32,
+    saved_fprs: UndoRegStack<4>,
     atomicity: ExecutionAtomicity,
     pc_before: u64,
     instruction: u32,
@@ -787,7 +845,51 @@ impl<'a> HartExtensionHost<'a> {
         Ok(())
     }
 
-    /// Commits deferred `host.store` requests upon instruction retirement.
+    fn rollback_non_ext_state(&mut self) {
+        self.core.state.pc = self.old_pc;
+        self.core.state.branch_taken = self.old_branch_taken;
+        self.core.state.instruction_length = self.old_instruction_length;
+        self.saved_gprs.restore_gprs(&mut self.core.state.regs);
+        if self.saved_fpr_mask != 0 {
+            self.saved_fprs.restore_fprs(&mut self.core.state.fpr);
+        }
+        if self.core.state.fcsr.read() != self.old_fcsr {
+            self.core.state.fcsr.write(self.old_fcsr);
+        }
+        if self.core.state.csr.mstatus() != self.old_mstatus {
+            self.core.state.csr.restore_mstatus_raw(self.old_mstatus);
+        }
+        if self.core.observation_demand {
+            self.core.state.csr.begin_observation(false);
+            self.core.state.csr.begin_fp_csr_observation(false);
+            self.core.state.fpr.begin_observation(false);
+        }
+    }
+
+    fn rollback_ext_state(&mut self) {
+        if let Some(snap) = self.fallback_ext_snapshot.take() {
+            self.core.state.csr.replace_ext_state(self.ext_index, snap);
+        } else if self.ext_state_in_place_undo {
+            self.core
+                .state
+                .csr
+                .ext_state_mut(self.ext_index)
+                .rollback_undo();
+        }
+    }
+
+    fn commit_ext_state(&mut self) {
+        if self.ext_state_in_place_undo {
+            self.core
+                .state
+                .csr
+                .ext_state_mut(self.ext_index)
+                .commit_undo();
+        }
+        self.fallback_ext_snapshot = None;
+    }
+
+    /// Commits pending deferred `host.store` requests upon instruction retirement.
     ///
     /// - A single deferred store with no prior committed chunks issues one physical write
     ///   directly (preserving the 18-tx legacy bounded turn budget without an extra snapshot).
@@ -821,7 +923,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
     }
 
     fn privilege(&self) -> PrivilegeMode {
-        self.staged.privilege
+        self.core.state.privilege
     }
 
     fn isa(&self) -> IsaProfile {
@@ -833,8 +935,9 @@ impl ExtensionHost for HartExtensionHost<'_> {
     }
 
     fn fp_state_enabled(&self) -> bool {
-        self.staged.csr.has_fp()
-            && (self.staged.csr.mstatus() & crate::csr::mstatus::FS != crate::csr::mstatus::FS_OFF)
+        self.core.state.csr.has_fp()
+            && (self.core.state.csr.mstatus() & crate::csr::mstatus::FS
+                != crate::csr::mstatus::FS_OFF)
     }
 
     fn read_gpr(&self, index: u8) -> u64 {
@@ -842,44 +945,66 @@ impl ExtensionHost for HartExtensionHost<'_> {
         if idx == 0 {
             0
         } else {
-            self.staged.regs[idx]
+            self.core.state.regs[idx]
         }
     }
 
     fn write_gpr(&mut self, index: u8, value: u64) {
+        if self.delegated_outcome.is_some() {
+            return;
+        }
         let idx = (index & 0x1f) as usize;
         if idx != 0 {
-            self.staged.regs[idx] = value;
-            self.gpr_destinations |= 1u32 << idx;
+            let bit = 1u32 << idx;
+            if (self.gpr_destinations & bit) == 0 {
+                self.saved_gprs.push(idx as u8, self.core.state.regs[idx]);
+                self.gpr_destinations |= bit;
+            }
+            self.core.state.regs[idx] = value;
         }
     }
 
     fn read_fpr(&self, index: u8) -> u64 {
-        self.staged.fpr.read((index & 0x1f) as usize).bits()
+        self.core.state.fpr.read((index & 0x1f) as usize).bits()
     }
 
     fn write_fpr(&mut self, index: u8, bits: u64) {
-        self.staged
+        if self.delegated_outcome.is_some() {
+            return;
+        }
+        let idx = (index & 0x1f) as usize;
+        let bit = 1u32 << idx;
+        if (self.saved_fpr_mask & bit) == 0 {
+            self.saved_fprs
+                .push(idx as u8, self.core.state.fpr.read(idx).bits());
+            self.saved_fpr_mask |= bit;
+        }
+        self.core
+            .state
             .fpr
-            .write((index & 0x1f) as usize, crate::fpu::Fpr::from_bits(bits));
-        self.staged.mark_fs_dirty();
+            .write(idx, crate::fpu::Fpr::from_bits(bits));
+        self.core.state.mark_fs_dirty();
     }
 
     fn read_fcsr(&self) -> u32 {
-        self.staged.fcsr.read()
+        self.core.state.fcsr.read()
     }
 
     fn accrue_fflags(&mut self, flags: u8) {
+        if self.delegated_outcome.is_some() {
+            return;
+        }
         let masked = flags & 0x1f;
         if masked == 0 {
             return;
         }
-        let next = self.staged.fcsr.flags_bits() | masked;
-        self.staged.fcsr.write_flags_bits(next);
-        self.staged
+        let next = self.core.state.fcsr.flags_bits() | masked;
+        self.core.state.fcsr.write_flags_bits(next);
+        self.core
+            .state
             .csr
             .observe_fp_csr_write(super::FpCsrAlias::Fflags, u64::from(next));
-        self.staged.mark_fs_dirty();
+        self.core.state.mark_fs_dirty();
     }
 
     fn execute_cache_block_op(
@@ -904,6 +1029,12 @@ impl ExtensionHost for HartExtensionHost<'_> {
         if !self.pending_stores.is_empty()
             || !self.committed_rollbacks.is_empty()
             || self.gpr_destinations != 0
+            || self.saved_fpr_mask != 0
+            || self.core.state.fcsr.read() != self.old_fcsr
+            || self.core.state.csr.mstatus() != self.old_mstatus
+            || self.core.state.pc != self.old_pc
+            || self.core.state.branch_taken != self.old_branch_taken
+            || self.ext_state_mutated
             || self.delegated_outcome.is_some()
         {
             return Err(self.latch_failure(
@@ -925,11 +1056,13 @@ impl ExtensionHost for HartExtensionHost<'_> {
             crate::ext::CacheBlockOp::Flush => crate::isa::rva23::CboOp::Flush,
             crate::ext::CacheBlockOp::Zero => crate::isa::rva23::CboOp::Zero,
         };
+        self.core.state.instruction_length = self.old_instruction_length;
         match self
             .core
             .execute_cbo_op_raw(cbo_op, vaddr, self.pc_before, self.instruction)
         {
             Ok(()) => {
+                self.core.state.instruction_length = self.instruction_length;
                 self.executed_cbo = true;
                 Ok(())
             }
@@ -953,17 +1086,24 @@ impl ExtensionHost for HartExtensionHost<'_> {
         if target & (self.core.isa.ialign_bytes() - 1) != 0 {
             return Err(self.latch_trap(ExceptionCause::InstructionAddressMisaligned, target));
         }
-        self.staged.pc = target;
-        self.staged.branch_taken = true;
+        self.core.state.pc = target;
+        self.core.state.branch_taken = true;
         Ok(())
     }
 
     fn state(&self) -> &dyn ExtensionState {
-        self.staged.csr.ext_state(self.ext_index)
+        self.core.state.csr.ext_state(self.ext_index)
     }
 
     fn state_mut(&mut self) -> &mut dyn ExtensionState {
-        self.staged.csr.ext_state_mut(self.ext_index)
+        self.ext_state_mutated = true;
+        if (!self.ext_state_in_place_undo || self.delegated_outcome.is_some())
+            && self.fallback_ext_snapshot.is_none()
+        {
+            self.fallback_ext_snapshot =
+                Some(self.core.state.csr.ext_state(self.ext_index).clone_box());
+        }
+        self.core.state.csr.ext_state_mut(self.ext_index)
     }
 
     fn load(&mut self, vaddr: u64, width: PhysicalWidth) -> Result<[u8; 8], ExtensionExecError> {
@@ -1363,12 +1503,25 @@ impl RiscvCore {
         });
         let fetch_tx_worst_case = worst_case_fetch_transactions(self.isa);
 
-        let mut staged = self.state.clone();
-        staged.instruction_length = instruction_length;
+        let old_pc = self.state.pc;
+        let old_branch_taken = self.state.branch_taken;
+        let old_instruction_length = self.state.instruction_length;
+        let old_mstatus = self.state.csr.mstatus();
+        let old_fcsr = self.state.fcsr.read();
+        let ext_state_in_place_undo = self
+            .state
+            .csr
+            .ext_state(matched.ext_index)
+            .supports_in_place_undo();
+
+        self.state.instruction_length = instruction_length;
         if self.observation_demand {
-            staged.csr.begin_observation(true);
-            staged.csr.begin_fp_csr_observation(true);
-            staged.fpr.begin_observation(true);
+            self.state.csr.begin_observation(true);
+            self.state.csr.begin_fp_csr_observation(true);
+            self.state.fpr.begin_observation(true);
+        }
+        if ext_state_in_place_undo {
+            self.state.csr.ext_state_mut(matched.ext_index).begin_undo();
         }
 
         let ext_instr = ExtensionInstruction {
@@ -1389,8 +1542,18 @@ impl RiscvCore {
         ) = {
             let mut host = HartExtensionHost {
                 core: self,
-                staged: &mut staged,
                 ext_index: matched.ext_index,
+                ext_state_in_place_undo,
+                ext_state_mutated: false,
+                fallback_ext_snapshot: None,
+                old_pc,
+                old_branch_taken,
+                old_instruction_length,
+                old_mstatus,
+                old_fcsr,
+                saved_gprs: UndoRegStack::new(),
+                saved_fpr_mask: 0,
+                saved_fprs: UndoRegStack::new(),
                 atomicity: matched.claim.atomicity,
                 pc_before,
                 instruction,
@@ -1433,11 +1596,16 @@ impl RiscvCore {
                         _ => {}
                     }
                 }
+                host.rollback_ext_state();
                 let final_delegated = if host.latched_unknown_completion.is_some()
                     || host.latched_simulator_failure.is_some()
                 {
+                    host.rollback_non_ext_state();
                     None
                 } else {
+                    if host.gpr_destinations != 0 {
+                        host.saved_gprs.restore_gprs(&mut host.core.state.regs);
+                    }
                     Some(delegated)
                 };
                 (
@@ -1513,7 +1681,9 @@ impl RiscvCore {
                                         "InstructionInProgress requires at least one committed resumable element"
                                             .to_string(),
                                     );
-                                } else if host.staged.branch_taken || host.staged.pc != pc_before {
+                                } else if host.core.state.branch_taken
+                                    || host.core.state.pc != pc_before
+                                {
                                     let _ = host.latch_failure(
                                         "InstructionInProgress must leave PC unchanged".to_string(),
                                     );
@@ -1558,6 +1728,21 @@ impl RiscvCore {
                             }
                         }
                     }
+                }
+
+                if host.latched_unknown_completion.is_some()
+                    || host.latched_simulator_failure.is_some()
+                {
+                    host.rollback_non_ext_state();
+                    host.rollback_ext_state();
+                } else if matches!(res, Err(ExtensionExecError::ResumableTrap { .. })) {
+                    host.rollback_non_ext_state();
+                    host.commit_ext_state();
+                } else if host.latched_trap.is_some() || res.is_err() {
+                    host.rollback_non_ext_state();
+                    host.rollback_ext_state();
+                } else {
+                    host.commit_ext_state();
                 }
 
                 (
@@ -1613,10 +1798,6 @@ impl RiscvCore {
                 };
                 (cause, resolved_tval)
             };
-            let surviving_ext_state = staged.csr.ext_state(matched.ext_index).clone_box();
-            self.state
-                .csr
-                .replace_ext_state(matched.ext_index, surviving_ext_state);
             if desc.tracks_vs() && vs_dirty && self.state.csr.vector_state_enabled() {
                 self.state.csr.mark_vs_dirty();
                 self.state.csr.sync_xs_sd();
@@ -1690,21 +1871,20 @@ impl RiscvCore {
             journal.borrow_mut().extend(staged_effects);
         }
 
-        staged.csr.apply_side_effects_for(
+        self.state.csr.apply_side_effects_for(
             exec_outcome.side_effects,
             desc.tracks_xs(),
             desc.tracks_vs(),
         );
-        staged.csr.sync_xs_sd();
-        staged.regs[0] = 0;
+        self.state.csr.sync_xs_sd();
+        self.state.regs[0] = 0;
 
         if exec_outcome.in_progress {
-            let minstret = staged.csr.minstret_value();
-            staged.csr.increment_mcycle();
-            let invalidate_fast = staged.csr.take_fast_cache_invalidation() || wrote_ram;
+            let minstret = self.state.csr.minstret_value();
+            self.state.csr.increment_mcycle();
+            let invalidate_fast = self.state.csr.take_fast_cache_invalidation() || wrote_ram;
             let privilege = self.state.privilege;
             self.gpr_destinations = gpr_destinations;
-            self.state = staged;
 
             if invalidate_fast {
                 self.invalidate_fast_cache();
@@ -1722,25 +1902,24 @@ impl RiscvCore {
             });
         }
 
-        if !staged.branch_taken {
-            staged.pc = staged.pc.wrapping_add(u64::from(instruction_length));
+        if !self.state.branch_taken {
+            self.state.pc = self.state.pc.wrapping_add(u64::from(instruction_length));
         }
 
         let debugging = self.debug_word.is_some();
         let minstret = if debugging {
-            staged.csr.minstret_value()
+            self.state.csr.minstret_value()
         } else {
-            staged.csr.increment_minstret()
+            self.state.csr.increment_minstret()
         };
         if !debugging {
-            staged.csr.increment_mcycle();
+            self.state.csr.increment_mcycle();
         }
-        let invalidate_fast = staged.csr.take_fast_cache_invalidation() || wrote_ram;
+        let invalidate_fast = self.state.csr.take_fast_cache_invalidation() || wrote_ram;
         let privilege = self.state.privilege;
-        let next_privilege = staged.privilege;
-        let next_pc = staged.pc;
+        let next_privilege = self.state.privilege;
+        let next_pc = self.state.pc;
         self.gpr_destinations = gpr_destinations;
-        self.state = staged;
 
         if invalidate_fast {
             self.invalidate_fast_cache();

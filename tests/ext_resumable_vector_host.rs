@@ -2726,3 +2726,111 @@ fn mixed_atomicity_module_uses_composition_54_tx_bound_at_execution() {
         (1..=4).sum::<u64>()
     );
 }
+
+#[test]
+fn rvv_extension_in_place_undo_preserves_trap_rollback_and_resumable_progress() {
+    use ruscv_sim::ext::rvv::{rvv_extension_128, CSR_VSTART};
+
+    let mut bytes = build_code_image(
+        &[
+            enc_auipc(10, 1), // 0x00: x10 = RAM_BASE + 0x1000
+            // 0x04: addi x6, x0, 0x200 (mstatus.VS = Initial)
+            (0x200u32 << 20) | (6 << 7) | 0x13,
+            // 0x08: csrrs x0, mstatus, x6
+            (u32::from(machine::MSTATUS) << 20) | (6 << 15) | (0b010 << 12) | 0x73,
+            // 0x0C: vsetvli x5, x0, e32, m1, ta, ma -> vl = 4
+            (0x0D0u32 << 20) | (7 << 12) | (5 << 7) | 0x57,
+            // 0x10: vmv.v.i v2, 7 -> v2 = [7, 7, 7, 7]
+            (0b010111u32 << 26) | (1 << 25) | (7 << 15) | (0b011 << 12) | (2 << 7) | 0x57,
+            // 0x14: vle32.v v2, (x10)
+            (1u32 << 25) | (10 << 15) | (0b110 << 12) | (2 << 7) | 0x07,
+            enc_jal(0, 0),
+        ],
+        0x2000,
+    );
+    for (i, val) in [0x1111_1111u32, 0x2222_2222, 0x3333_3333, 0x4444_4444]
+        .into_iter()
+        .enumerate()
+    {
+        bytes[0x1000 + i * 4..0x1004 + i * 4].copy_from_slice(&val.to_le_bytes());
+    }
+    let image = Arc::new(LoadImage::from_raw_binary(RAM_BASE, RAM_BASE, &bytes).unwrap());
+
+    // Case 1: UnknownCompletion at element 2 (after elements 0..2 mutated RvvState::vregs)
+    // must roll back ALL partial v2 mutations and keep vstart=0.
+    {
+        let mut target = ScriptedTlmRam::new(0);
+        target.unknown_read_addr = Some(RAM_BASE + 0x1008);
+        let mut cfg = MachineConfig::new(PlatformKind::Native);
+        cfg.isa = IsaProfile::Rv64imafdc;
+        cfg.transport = Transport::Tlm(Arc::new(target));
+        cfg.extensions = vec![rvv_extension_128()];
+        let machine = Machine::new(cfg);
+        machine.install(image.clone()).unwrap();
+        machine.resume().unwrap();
+
+        for _ in 0..5 {
+            assert!(matches!(
+                machine.step(false).unwrap().hart().outcome,
+                StepOutcome::InstructionRetired(_)
+            ));
+        }
+        let step_vle = machine.step(false).unwrap();
+        assert!(matches!(
+            step_vle.hart().outcome,
+            StepOutcome::SimulatorFailure(_)
+        ));
+        assert!(step_vle.boundary().uncertain);
+        drop(step_vle);
+
+        assert!(matches!(
+            machine.inspect(),
+            Err(MachineError::UnknownCompletion)
+        ));
+    }
+
+    // Case 2: ResumableTrap (AddressError) at element 2 must preserve elements 0..2 and vstart=2.
+    {
+        let mut target = ScriptedTlmRam::new(0);
+        target.reject_read_addr = Some(RAM_BASE + 0x1008);
+        let mut cfg = MachineConfig::new(PlatformKind::Native);
+        cfg.isa = IsaProfile::Rv64imafdc;
+        cfg.transport = Transport::Tlm(Arc::new(target));
+        cfg.extensions = vec![rvv_extension_128()];
+        let machine = Machine::new(cfg);
+        machine.install(image).unwrap();
+        machine.resume().unwrap();
+
+        for _ in 0..5 {
+            assert!(matches!(
+                machine.step(false).unwrap().hart().outcome,
+                StepOutcome::InstructionRetired(_)
+            ));
+        }
+        let step_vle = machine.step(true).unwrap();
+        assert!(matches!(
+            step_vle.hart().outcome,
+            StepOutcome::TrapEntered(_)
+        ));
+        let Some(Observation::Trap(trap_rec)) = &step_vle.hart().observation else {
+            panic!("expected TrapRecord for ResumableTrap");
+        };
+        assert_eq!(trap_rec.effects.vrf.len(), 1);
+        assert_eq!(trap_rec.effects.vrf[0].index, 2);
+        let mut expected_before = Vec::with_capacity(16);
+        for _ in 0..4 {
+            expected_before.extend_from_slice(&7u32.to_le_bytes());
+        }
+        let mut expected_after = Vec::with_capacity(16);
+        expected_after.extend_from_slice(&0x1111_1111u32.to_le_bytes());
+        expected_after.extend_from_slice(&0x2222_2222u32.to_le_bytes());
+        expected_after.extend_from_slice(&7u32.to_le_bytes());
+        expected_after.extend_from_slice(&7u32.to_le_bytes());
+        assert_eq!(trap_rec.effects.vrf[0].before, expected_before);
+        assert_eq!(trap_rec.effects.vrf[0].after, expected_after);
+        drop(step_vle);
+
+        let hart = machine.inspect().unwrap().hart;
+        assert_eq!(hart.csr.read_as_machine(CSR_VSTART).unwrap(), 2);
+    }
+}
