@@ -351,25 +351,69 @@ impl<'a> HartExtensionHost<'a> {
         self.require_reversible_target_len(vaddr, paddr, width.bytes(), fault)
     }
 
-    fn require_no_ram_tohost_overlap_len(
-        &mut self,
+    fn first_ram_tohost_overlap_byte_vaddr_len(
+        &self,
         vaddr: u64,
         paddr: u64,
         len: usize,
-    ) -> Result<(), ExtensionExecError> {
-        let Some(tohost_start) = self.core.ram_tohost_window else {
-            return Ok(());
-        };
+    ) -> Option<u64> {
+        let tohost_start = self.core.ram_tohost_window?;
         if len == 0 {
-            return Ok(());
+            return None;
         }
         let tohost_last = tohost_start.saturating_add(7);
         let access_last = paddr.saturating_add(len as u64 - 1);
         let overlap_start = paddr.max(tohost_start);
         let overlap_last = access_last.min(tohost_last);
         if overlap_start <= overlap_last {
-            let offending_vaddr = vaddr.wrapping_add(overlap_start - paddr);
+            Some(vaddr.wrapping_add(overlap_start - paddr))
+        } else {
+            None
+        }
+    }
+
+    fn require_no_ram_tohost_overlap_len(
+        &mut self,
+        vaddr: u64,
+        paddr: u64,
+        len: usize,
+    ) -> Result<(), ExtensionExecError> {
+        if let Some(offending_vaddr) =
+            self.first_ram_tohost_overlap_byte_vaddr_len(vaddr, paddr, len)
+        {
             return Err(self.latch_trap(ExceptionCause::StoreAccessFault, offending_vaddr));
+        }
+        Ok(())
+    }
+
+    fn preflight_resumable_span(
+        &mut self,
+        vaddr: u64,
+        paddr: u64,
+        len: usize,
+        is_store: bool,
+        fault: ExceptionCause,
+    ) -> Result<(), ExtensionExecError> {
+        let ram_bad = self.first_non_reversible_byte_vaddr_len(vaddr, paddr, len);
+        let tohost_bad = if is_store {
+            self.first_ram_tohost_overlap_byte_vaddr_len(vaddr, paddr, len)
+        } else {
+            None
+        };
+        let earliest = match (ram_bad, tohost_bad) {
+            (Some(a), Some(b)) => {
+                if a.wrapping_sub(vaddr) <= b.wrapping_sub(vaddr) {
+                    Some(a)
+                } else {
+                    Some(b)
+                }
+            }
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(offending_vaddr) = earliest {
+            return Err(self.latch_trap(fault, offending_vaddr));
         }
         Ok(())
     }
@@ -461,15 +505,9 @@ impl<'a> HartExtensionHost<'a> {
             None
         };
 
-        self.require_reversible_target_len(vaddr, pa0, n0, fault)?;
+        self.preflight_resumable_span(vaddr, pa0, n0, is_store, fault)?;
         if let Some(pa1) = pa1 {
-            self.require_reversible_target_len(va1, pa1, n1, fault)?;
-        }
-        if is_store {
-            self.require_no_ram_tohost_overlap_len(vaddr, pa0, n0)?;
-            if let Some(pa1) = pa1 {
-                self.require_no_ram_tohost_overlap_len(va1, pa1, n1)?;
-            }
+            self.preflight_resumable_span(va1, pa1, n1, is_store, fault)?;
         }
 
         let mut chunks = [(0u64, 0u64, PhysicalWidth::Byte, 0usize); 12];

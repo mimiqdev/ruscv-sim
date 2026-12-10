@@ -218,7 +218,21 @@ pub(crate) fn build(
     let mut csr = after.csr.take_observed_writes();
     let before_mstatus = before.csr.mstatus();
     let after_mstatus = after.csr.mstatus();
-    if before_mstatus != after_mstatus && !csr.iter().any(|c| c.addr == machine::MSTATUS) {
+    if let Some(first_idx) = csr.iter().position(|c| c.addr == machine::MSTATUS) {
+        if let Some(first_old) = csr[first_idx].old_value {
+            if first_old != before_mstatus {
+                csr.insert(
+                    first_idx,
+                    CsrAccess {
+                        addr: machine::MSTATUS,
+                        old_value: Some(before_mstatus),
+                        new_value: first_old,
+                        wrote: true,
+                    },
+                );
+            }
+        }
+    } else if before_mstatus != after_mstatus {
         csr.push(CsrAccess {
             addr: machine::MSTATUS,
             old_value: Some(before_mstatus),

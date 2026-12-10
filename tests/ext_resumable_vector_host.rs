@@ -2317,6 +2317,29 @@ fn coalesced_64b_straddling_page_load_and_store_within_54_tx_budget_and_out_of_r
     assert_eq!(trap_th.mtval, tohost_paddr);
     assert_eq!(reads2.load(Ordering::Relaxed), 0);
     assert_eq!(writes2.load(Ordering::Relaxed), 0);
+
+    // Combined case: store overlaps BOTH `tohost` (at RAM_END - 8) AND the end of RAM (RAM_END).
+    // Earliest offending virtual byte is `RAM_END - 4` (`tohost` overlap precedes OOB at `RAM_END`).
+    core2.set_ram_tohost_window(Some(RAM_END - 8));
+    core2.state_mut().pc = RAM_BASE + 8;
+    core2.state_mut().privilege = PrivilegeMode::Machine;
+    core2.state_mut().regs[10] = RAM_END - 4;
+    core2.state_mut().regs[11] = 8;
+    let t_both = core2.step_transition(true);
+    let StepOutcome::TrapEntered(trap_both) = t_both.outcome else {
+        panic!("expected StoreAccessFault trap on combined tohost + RAM-end overlap");
+    };
+    assert_eq!(
+        trap_both.cause,
+        Trap::Exception(ExceptionCause::StoreAccessFault)
+    );
+    assert_eq!(
+        trap_both.mtval,
+        RAM_END - 4,
+        "must report earliest offending virtual byte (tohost overlap at RAM_END - 4, not RAM_END)"
+    );
+    assert_eq!(reads2.load(Ordering::Relaxed), 0);
+    assert_eq!(writes2.load(Ordering::Relaxed), 0);
     core2.set_ram_tohost_window(None);
 
     // 3. Length == 0 returns Ok(()), length > 64 latches SimulatorFailure, and AtomicInstruction latches SimulatorFailure.
@@ -2384,14 +2407,39 @@ fn observation_captures_resumable_trap_and_rvv_state_deltas_without_duplication(
     let Some(Observation::Trap(trap_rec)) = &t.observation else {
         panic!("expected TrapRecord");
     };
-    let mstatus_trap = trap_rec
+    let mstatus_entries: Vec<&ruscv_sim::csr::CsrAccess> = trap_rec
         .effects
         .csr
         .iter()
-        .find(|c| c.addr == machine::MSTATUS)
-        .expect("TrapRecord must include MSTATUS");
-    assert_eq!(mstatus_trap.new_value & mstatus::VS, mstatus::VS_DIRTY);
-    assert_ne!(mstatus_trap.new_value & (1 << 63), 0);
+        .filter(|c| c.addr == machine::MSTATUS)
+        .collect();
+    assert!(
+        mstatus_entries.len() >= 2,
+        "TrapRecord must account for both VS Initial->Dirty transition and trap-entry mstatus update, got {mstatus_entries:?}"
+    );
+    assert_eq!(
+        mstatus_entries[0].old_value.unwrap() & mstatus::VS,
+        mstatus::VS_INITIAL,
+        "first MSTATUS delta must start from incoming VS=Initial"
+    );
+    assert_eq!(
+        mstatus_entries[0].old_value.unwrap() & (1 << 63),
+        0,
+        "first MSTATUS delta must start from incoming SD=0"
+    );
+    assert_eq!(
+        mstatus_entries[0].new_value & mstatus::VS,
+        mstatus::VS_DIRTY,
+        "first MSTATUS delta must transition VS to Dirty"
+    );
+    assert_ne!(
+        mstatus_entries[0].new_value & (1 << 63),
+        0,
+        "first MSTATUS delta must set SD=1"
+    );
+    let mstatus_last = mstatus_entries.last().unwrap();
+    assert_eq!(mstatus_last.new_value & mstatus::VS, mstatus::VS_DIRTY);
+    assert_ne!(mstatus_last.new_value & (1 << 63), 0);
     let vstart_trap = trap_rec
         .effects
         .csr
