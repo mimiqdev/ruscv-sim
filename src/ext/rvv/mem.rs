@@ -287,16 +287,21 @@ fn decode_and_validate(
         return Err(ExtensionExecError::illegal_instruction());
     }
 
-    // Masked load overlap rule (RVV 1.0 §§5.3, 7.4–7.8):
-    // Destination group cannot overlap `v0` when `nf * reg_span > 1`.
-    if is_load && !vm && vreg == 0 && (nf > 1 || reg_span > 1) {
+    // Masked overlap rules (RVV 1.0 §§5.2–5.3, 7.4–7.8):
+    // - A masked load cannot overwrite its own mask register `v0` at any `EMUL`/`nf`.
+    // - A masked store cannot read `v0` as both 1-bit mask (`EEW=1`) and store data (`EEW>=8`).
+    if !vm && vreg == 0 {
         return Err(ExtensionExecError::illegal_instruction());
     }
 
-    // Indexed source-vs-destination overlap rules (RVV 1.0 §§5.2, 7.6, 7.8).
+    // Indexed source-vs-destination and source-vs-source overlap rules (RVV 1.0 §§5.2, 7.6, 7.8).
     if let Some((vs2, idx_eew_bits, idx_emul_8)) = idx_info {
         let idx_span = (idx_emul_8 / 8).max(1);
         if !vs2.is_multiple_of(idx_span) {
+            return Err(ExtensionExecError::illegal_instruction());
+        }
+        // A masked indexed load or store cannot read `v0` as both 1-bit mask and index (`EEW>=8`).
+        if !vm && vs2 == 0 {
             return Err(ExtensionExecError::illegal_instruction());
         }
         if is_load && ranges_overlap(vreg, nf * reg_span, vs2, idx_span) {
@@ -312,6 +317,14 @@ fn decode_and_validate(
             if !legal_overlap {
                 return Err(ExtensionExecError::illegal_instruction());
             }
+        }
+        // Source operands (`vs3` data group, including segment fields, and `vs2` index group)
+        // cannot overlap when read at different EEWs; equal-EEW source overlap remains legal.
+        if !is_load
+            && data_eew_bits != idx_eew_bits
+            && ranges_overlap(vreg, nf * reg_span, vs2, idx_span)
+        {
+            return Err(ExtensionExecError::illegal_instruction());
         }
     }
 

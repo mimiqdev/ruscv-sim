@@ -1,5 +1,8 @@
 //! Integration tests for RVV 1.0 Milestone V2: Full Vector Loads & Stores (`src/ext/rvv/mem.rs`).
 
+#[allow(dead_code)]
+mod common;
+
 use ruscv_sim::blocking::{
     BlockingCommand, BlockingDebug, BlockingResponseStatus, BlockingTarget, BlockingTransaction,
     Femtoseconds, Transport, ZeroDelayRam,
@@ -9,9 +12,7 @@ use ruscv_sim::core::trap::{ExceptionCause, Trap};
 use ruscv_sim::core::{PrivilegeMode, RiscvCore, StepOutcome};
 use ruscv_sim::csr::{machine, mstatus, supervisor};
 use ruscv_sim::elf::LoadImage;
-use ruscv_sim::executor::{
-    load_and_run_image_with_config_and_rx, SYSTEM_BUS_HTIF_BASE, SYSTEM_BUS_UART_BASE,
-};
+use ruscv_sim::executor::{load_and_run_image_with_config_and_rx, SYSTEM_BUS_UART_BASE};
 use ruscv_sim::ext::rvv::{CSR_VL, CSR_VSTART, VTYPE_VILL};
 use ruscv_sim::ext::{rvv_extension, rvv_extension_128, CompositionRoute, ExtensionRegistry};
 use ruscv_sim::machine::{IsaProfile, Machine, MachineConfig, PlatformKind};
@@ -146,6 +147,7 @@ fn enc_addi(rd: u32, rs1: u32, imm: i32) -> u32 {
     (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (rd << 7) | 0x13
 }
 
+#[allow(dead_code)]
 fn enc_lui(rd: u32, imm20: u32) -> u32 {
     (imm20 << 12) | (rd << 7) | 0x37
 }
@@ -1380,43 +1382,138 @@ fn bounded_vs_unbounded_equivalence_disjoint_observations_and_public_elf_path() 
         }
     }
 
-    let runner_words = vec![
-        enc_addi(1, 0, 0x200),
-        enc_csrrs(0, machine::MSTATUS, 1),
-        enc_addi(10, 0, 8),
-        enc_vsetvli(0, 10, vtype_bits(false, false, 2, 1)),
-        enc_auipc(11, 1),
-        enc_addi(11, 11, -0x10),
-        enc_vle(4, 11, WIDTH_32, true),
-        enc_addi(12, 11, 0x100),
-        enc_vse(4, 12, WIDTH_32, true),
-        enc_lui(14, 0x40008),
-        enc_addi(15, 0, 1),
-        enc_sd(15, 14, 0),
-        enc_jal(0, 0),
-    ];
-    let mut runner_bytes = build_code_image(&runner_words, 0x2000);
-    for i in 0..8u32 {
-        let off = 0x1000 + (i as usize) * 4;
-        runner_bytes[off..off + 4].copy_from_slice(&(0xA000 + i).to_le_bytes());
+    // Public ELF path: build a real ELF64 image via `common::public_elf::elf_with_signature`,
+    // load via `LoadImage::parse`, exercise unit-stride (`vle32`/`vse32`), strided
+    // (`vlse32`/`vsse32`), and indexed (`vluxei16`/`vsoxei16`) vector memory ops, and verify
+    // every transferred word in guest code before writing `tohost = 1` (pass) vs `tohost = 3` (fail).
+    let enc_sw = |rs2: u8, rs1: u8, imm: i32| -> u32 {
+        let u = imm as u32;
+        (((u >> 5) & 0x7F) << 25)
+            | (u32::from(rs2) << 20)
+            | (u32::from(rs1) << 15)
+            | (0b010 << 12)
+            | ((u & 0x1F) << 7)
+            | 0x23
+    };
+    let enc_sh = |rs2: u8, rs1: u8, imm: i32| -> u32 {
+        let u = imm as u32;
+        (((u >> 5) & 0x7F) << 25)
+            | (u32::from(rs2) << 20)
+            | (u32::from(rs1) << 15)
+            | (0b001 << 12)
+            | ((u & 0x1F) << 7)
+            | 0x23
+    };
+    let enc_lw = |rd: u8, rs1: u8, imm: i32| -> u32 {
+        (((imm as u32) & 0xFFF) << 20)
+            | (u32::from(rs1) << 15)
+            | (0b010 << 12)
+            | (u32::from(rd) << 7)
+            | 0x03
+    };
+    let enc_bne = |rs1: u8, rs2: u8, imm: i32| -> u32 {
+        let u = imm as u32;
+        let b12 = (u >> 12) & 1;
+        let b11 = (u >> 11) & 1;
+        let b10_5 = (u >> 5) & 0x3F;
+        let b4_1 = (u >> 1) & 0xF;
+        (b12 << 31)
+            | (b10_5 << 25)
+            | (u32::from(rs2) << 20)
+            | (u32::from(rs1) << 15)
+            | (0b001 << 12)
+            | (b4_1 << 8)
+            | (b11 << 7)
+            | 0x63
+    };
+
+    let mut guest: Vec<u32> = Vec::new();
+    let mut bne_fixups: Vec<usize> = Vec::new();
+    // Enable mstatus.VS = Initial
+    guest.push(enc_addi(1, 0, 0x200));
+    guest.push(enc_csrrs(0, machine::MSTATUS, 1));
+    // x11 = BASE + 0x2000 (data scratch base, well past code & .tohost @ BASE + 0x1000)
+    guest.push(enc_auipc(11, 2)); // PC=8 -> x11 = BASE + 0x2008
+    guest.push(enc_addi(11, 11, -8)); // x11 = BASE + 0x2000
+                                      // Seed 4 source words at [x11 + 0..16]: [101, 202, 303, 404]
+    for (i, val) in [101i32, 202, 303, 404].iter().enumerate() {
+        guest.push(enc_addi(2, 0, *val));
+        guest.push(enc_sw(2, 11, (i as i32) * 4));
     }
-    let image = Arc::new(LoadImage::from_raw_binary(RAM_BASE, RAM_BASE, &runner_bytes).unwrap());
+    // Seed 4 16-bit byte-offsets at [x11 + 0x40..0x48]: [12, 8, 4, 0] (reverse order)
+    for (i, off) in [12i32, 8, 4, 0].iter().enumerate() {
+        guest.push(enc_addi(2, 0, *off));
+        guest.push(enc_sh(2, 11, 0x40 + (i as i32) * 2));
+    }
+    // vsetvli x0, x10(=4), e32, m1
+    guest.push(enc_addi(10, 0, 4));
+    guest.push(enc_vsetvli(0, 10, vtype_bits(false, false, 2, 0)));
+    // 1) Unit-stride: vle32 v4, (x11) -> vse32 v4, (x11 + 0x100)
+    guest.push(enc_vle(4, 11, WIDTH_32, true));
+    guest.push(enc_addi(12, 11, 0x100));
+    guest.push(enc_vse(4, 12, WIDTH_32, true));
+    // 2) Strided (stride = 8): vsse32 v4, (x11 + 0x200), x13(=8) -> vlse32 v5, (x11 + 0x200), x13(=8)
+    //    -> vse32 v5, (x11 + 0x280)
+    guest.push(enc_addi(12, 11, 0x200));
+    guest.push(enc_addi(13, 0, 8));
+    guest.push(enc_vsse(4, 12, 13, WIDTH_32, true));
+    guest.push(enc_vlse(5, 12, 13, WIDTH_32, true));
+    guest.push(enc_addi(12, 11, 0x280));
+    guest.push(enc_vse(5, 12, WIDTH_32, true));
+    // 3) Indexed (16-bit indices in v2): vle16 v2, (x11 + 0x40); vluxei16 v6, (x11), v2;
+    //    vsoxei16 v6, (x11 + 0x300), v2  (reversing twice restores [101, 202, 303, 404]!)
+    guest.push(enc_addi(12, 11, 0x40));
+    guest.push(enc_vle(2, 12, WIDTH_16, true));
+    guest.push(enc_vluxei(6, 11, 2, WIDTH_16, true));
+    guest.push(enc_addi(12, 11, 0x300));
+    guest.push(enc_vsoxei(6, 12, 2, WIDTH_16, true));
+    // Verify all 4 words in each of the 3 output buffers (0x100, 0x280, 0x300)
+    for buf_off in [0x100i32, 0x280, 0x300] {
+        for (i, expected) in [101i32, 202, 303, 404].iter().enumerate() {
+            guest.push(enc_lw(3, 11, buf_off + (i as i32) * 4));
+            guest.push(enc_addi(4, 0, *expected));
+            bne_fixups.push(guest.len());
+            guest.push(0); // placeholder for bne x3, x4, fail
+        }
+    }
+    // Pass path: write 1 to .tohost @ BASE + 0x1000 (x11 - 0x1000)
+    guest.push(enc_addi(14, 11, -2048));
+    guest.push(enc_addi(14, 14, -2048));
+    guest.push(enc_addi(15, 0, 1));
+    guest.push(enc_sd(15, 14, 0));
+    guest.push(enc_jal(0, 0));
+    // Fail path: write 3 to .tohost (exit_code = 1)
+    let fail_idx = guest.len();
+    guest.push(enc_addi(14, 11, -2048));
+    guest.push(enc_addi(14, 14, -2048));
+    guest.push(enc_addi(15, 0, 3));
+    guest.push(enc_sd(15, 14, 0));
+    guest.push(enc_jal(0, 0));
+    for idx in bne_fixups {
+        let disp = ((fail_idx as i32) - (idx as i32)) * 4;
+        guest[idx] = enc_bne(3, 4, disp);
+    }
+
+    let elf_bytes = common::public_elf::elf_with_signature(
+        &guest,
+        0,
+        common::public_elf::BASE,
+        Some(common::public_elf::TOHOST),
+        None,
+        0x4000,
+    );
+    let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
     let mut cfg = MachineConfig::new(PlatformKind::Native);
     cfg.isa = IsaProfile::Rva23Scalar;
     cfg.extensions = vec![rvv_extension_128()];
-    let res = load_and_run_image_with_config_and_rx(
-        image,
-        cfg,
-        Some(100),
-        Some(SYSTEM_BUS_HTIF_BASE),
-        None,
-        false,
-        None,
-        None,
-    )
-    .unwrap();
+    let res =
+        load_and_run_image_with_config_and_rx(image, cfg, Some(500), None, None, false, None, None)
+            .unwrap();
     assert!(!res.timed_out && res.error.is_none());
-    assert_eq!(res.exit_code, 0);
+    assert_eq!(
+        res.exit_code, 0,
+        "public ELF guest must pass unit-stride, strided, and indexed data verification"
+    );
 }
 
 #[test]
@@ -1453,6 +1550,12 @@ fn legality_negative_tests_and_mmio_tohost_exclusion_preserve_vstart() {
         );
         assert_eq!(trap.mtval, u64::from(instr));
         assert_eq!(read_vstart(&c), 3, "illegal trap must preserve vstart");
+        if let Some(Observation::Trap(rec)) = &t.observation {
+            assert!(
+                rec.effects.memory.iter().all(|m| m.implicit),
+                "illegal trap for {instr:#010x} must issue zero explicit data accesses"
+            );
+        }
     };
 
     let vtype_sew32_lmul1 = u64::from(vtype_bits(false, false, 2, 0));
@@ -1478,8 +1581,53 @@ fn legality_negative_tests_and_mmio_tohost_exclusion_preserve_vstart() {
     probe_illegal(vtype_sew32_lmul2, 4, enc_vlseg(5, 8, 11, WIDTH_32, true));
     probe_illegal(vtype_sew32_lmul2, 4, enc_vlseg(2, 30, 11, WIDTH_32, true));
 
+    // Masked loads cannot overwrite `v0` even at single-register LMUL=1, and masked stores /
+    // indexed ops cannot read `v0` as both 1-bit mask and store data / index (RVV 1.0 §§5.2–5.3).
+    probe_illegal(vtype_sew32_lmul1, 4, enc_vle(0, 11, WIDTH_8, false));
     probe_illegal(vtype_sew32_lmul2, 4, enc_vle(0, 11, WIDTH_32, false));
     probe_illegal(vtype_sew32_lmul1, 4, enc_vlseg(2, 0, 11, WIDTH_32, false));
+    probe_illegal(vtype_sew32_lmul1, 4, enc_vse(0, 11, WIDTH_8, false));
+    probe_illegal(vtype_sew32_lmul1, 4, enc_vluxei(4, 11, 0, WIDTH_8, false));
+    probe_illegal(vtype_sew32_lmul1, 4, enc_vsuxei(4, 11, 0, WIDTH_8, false));
+    // Indexed stores cannot read overlapping source groups (`vs3` and `vs2`) at different EEWs.
+    probe_illegal(vtype_sew32_lmul1, 4, enc_vsuxei(4, 11, 4, WIDTH_16, true));
+    probe_illegal(
+        vtype_sew32_lmul1,
+        4,
+        enc_vec_mem(1, 0, 0b01, true, 5, 11, WIDTH_16, 4, 0x27),
+    );
+
+    // Equal-EEW indexed store source overlap (`vsuxei32.v v4, (x11), v4` at SEW=32, LMUL=1)
+    // remains legal and writes RAM.
+    {
+        let code = vec![
+            enc_vsetvli(0, 10, vtype_bits(false, false, 2, 0)),
+            enc_vle(4, 11, WIDTH_32, true),
+            enc_vsuxei(4, 12, 4, WIDTH_32, true),
+        ];
+        let (mut c, ram) = setup_core(
+            &code,
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::Bounded,
+            128,
+            0x4000,
+        );
+        {
+            let mut m = ram.lock().unwrap();
+            for i in 0..4u32 {
+                // Element values = byte offsets [0, 4, 8, 12]
+                m.write_word(0x1000 + u64::from(i) * 4, i * 4).unwrap();
+            }
+        }
+        c.state_mut().regs[10] = 4;
+        c.state_mut().regs[11] = RAM_BASE + 0x1000;
+        c.state_mut().regs[12] = RAM_BASE + 0x2000;
+        step_until_pc(&mut c, RAM_BASE + 12, false);
+        let m = ram.lock().unwrap();
+        for i in 0..4u32 {
+            assert_eq!(m.read_word(0x2000 + u64::from(i) * 4).unwrap(), i * 4);
+        }
+    }
 
     probe_illegal(
         vtype_sew32_lmul1,
