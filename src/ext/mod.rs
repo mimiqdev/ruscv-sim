@@ -167,6 +167,9 @@ pub struct EncodingClaim {
     pub kind: InstructionKind,
     /// Per-encoding execution atomicity policy.
     pub atomicity: ExecutionAtomicity,
+    /// True if executing this encoding can access data memory or perform a cache-block op
+    /// (excluded from in-batch `ExtCall` block admission).
+    pub may_access_memory: bool,
 }
 
 impl EncodingClaim {
@@ -178,6 +181,7 @@ impl EncodingClaim {
             match_bits,
             kind: InstructionKind::RegisterCsrData,
             atomicity: ExecutionAtomicity::AtomicInstruction,
+            may_access_memory: false,
         }
     }
 
@@ -189,6 +193,7 @@ impl EncodingClaim {
             match_bits: match_bits as u32,
             kind: InstructionKind::RegisterCsrData,
             atomicity: ExecutionAtomicity::AtomicInstruction,
+            may_access_memory: false,
         }
     }
 
@@ -201,6 +206,12 @@ impl EncodingClaim {
     /// Overrides the per-encoding execution atomicity policy.
     pub const fn with_atomicity(mut self, atomicity: ExecutionAtomicity) -> Self {
         self.atomicity = atomicity;
+        self
+    }
+
+    /// Marks this claim as accessing data memory or issuing a cache-block operation.
+    pub const fn with_memory_access(mut self) -> Self {
+        self.may_access_memory = true;
         self
     }
 
@@ -1480,6 +1491,24 @@ impl ExtensionRegistry {
         }
         let matched = self.lookup_instruction(raw, length_bytes)?;
         self.lower_fast_matched(matched, raw)
+    }
+
+    /// Returns `true` when a pre-matched extension instruction is eligible for in-batch
+    /// authoritative execution via `FastOpKind::ExtCall` (ADR-0005 §2.4.5).
+    ///
+    /// Admits only ratified standard (`!Custom`, `ratified == true`), `AtomicInstruction`,
+    /// `RegisterCsrData`, non-memory claims.
+    #[inline]
+    pub(crate) fn can_admit_ext_call(&self, matched: MatchedExtension) -> bool {
+        if matched.claim.atomicity != ExecutionAtomicity::AtomicInstruction
+            || matched.claim.kind != InstructionKind::RegisterCsrData
+            || matched.claim.may_access_memory
+        {
+            return false;
+        }
+        self.extensions[matched.ext_index]
+            .descriptor()
+            .is_ratified_standard()
     }
 
     /// Composed `misa` value for this profile + extension set (ADR-0005 §2.1.7).

@@ -39,7 +39,8 @@ pub(super) fn encoding_claims() -> Vec<EncodingClaim> {
         for width in RVV_WIDTHS {
             claims.push(
                 EncodingClaim::new_32(0x1DF0_707F, (width << 12) | opcode)
-                    .with_atomicity(ExecutionAtomicity::ElementResumable),
+                    .with_atomicity(ExecutionAtomicity::ElementResumable)
+                    .with_memory_access(),
             );
         }
     }
@@ -52,7 +53,8 @@ pub(super) fn encoding_claims() -> Vec<EncodingClaim> {
                 (nf_raw << 29) | (1 << 25) | (0b01000 << 20) | (width << 12) | OPCODE_LOAD_FP;
             claims.push(
                 EncodingClaim::new_32(0xFFF0_707F, match_bits)
-                    .with_atomicity(ExecutionAtomicity::ElementResumable),
+                    .with_atomicity(ExecutionAtomicity::ElementResumable)
+                    .with_memory_access(),
             );
         }
     }
@@ -63,7 +65,8 @@ pub(super) fn encoding_claims() -> Vec<EncodingClaim> {
         let match_bits = (nf_raw << 29) | (1 << 25) | (0b01000 << 20) | OPCODE_STORE_FP;
         claims.push(
             EncodingClaim::new_32(0xFFF0_707F, match_bits)
-                .with_atomicity(ExecutionAtomicity::ElementResumable),
+                .with_atomicity(ExecutionAtomicity::ElementResumable)
+                .with_memory_access(),
         );
     }
 
@@ -73,7 +76,8 @@ pub(super) fn encoding_claims() -> Vec<EncodingClaim> {
         let match_bits = (1 << 25) | (0b01011 << 20) | opcode;
         claims.push(
             EncodingClaim::new_32(0xFFF0_707F, match_bits)
-                .with_atomicity(ExecutionAtomicity::ElementResumable),
+                .with_atomicity(ExecutionAtomicity::ElementResumable)
+                .with_memory_access(),
         );
     }
 
@@ -83,7 +87,8 @@ pub(super) fn encoding_claims() -> Vec<EncodingClaim> {
         let match_bits = (0b10000 << 20) | (width << 12) | OPCODE_LOAD_FP;
         claims.push(
             EncodingClaim::new_32(0x1DF0_707F, match_bits)
-                .with_atomicity(ExecutionAtomicity::FaultOnlyFirst),
+                .with_atomicity(ExecutionAtomicity::FaultOnlyFirst)
+                .with_memory_access(),
         );
     }
 
@@ -95,7 +100,8 @@ pub(super) fn encoding_claims() -> Vec<EncodingClaim> {
                 let match_bits = (mop << 26) | (width << 12) | opcode;
                 claims.push(
                     EncodingClaim::new_32(0x1C00_707F, match_bits)
-                        .with_atomicity(ExecutionAtomicity::ElementResumable),
+                        .with_atomicity(ExecutionAtomicity::ElementResumable)
+                        .with_memory_access(),
                 );
             }
         }
