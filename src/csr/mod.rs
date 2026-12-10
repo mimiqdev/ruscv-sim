@@ -653,6 +653,11 @@ impl CsrFile {
         }
     }
 
+    /// Borrows all registered extensions' per-Hart states in registry index order.
+    pub(crate) fn ext_states(&self) -> &[Box<dyn crate::ext::ExtensionState>] {
+        &self.ext_states
+    }
+
     /// Borrows a registered extension's per-Hart state by index.
     pub(crate) fn ext_state(&self, index: usize) -> &dyn crate::ext::ExtensionState {
         self.ext_states[index].as_ref()

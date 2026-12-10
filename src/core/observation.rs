@@ -16,6 +16,14 @@ pub struct RegisterWrite {
     pub after: u64,
 }
 
+/// One architectural vector register write (`v0..v31`), emitted when bytes changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VectorRegisterWrite {
+    pub index: u8,
+    pub before: Vec<u8>,
+    pub after: Vec<u8>,
+}
+
 /// A completed memory operation, captured from the response accepted by Hart.
 /// Bytes are little endian; only the first `width.bytes()` bytes are significant.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +78,7 @@ pub struct ReservationChange {
 pub struct ArchitecturalEffects {
     pub gpr: Vec<RegisterWrite>,
     pub fpr: Vec<RegisterWrite>,
+    pub vrf: Vec<VectorRegisterWrite>,
     /// Explicit and implicit accepted CSR writes in execution order. MINSTRET
     /// is included here rather than invented by outer budget accounting.
     pub csr: Vec<CsrAccess>,
@@ -206,10 +215,33 @@ pub(crate) fn build(
             after: after.fpr.read(index).bits(),
         })
         .collect();
+    let mut csr = after.csr.take_observed_writes();
+    let before_mstatus = before.csr.mstatus();
+    let after_mstatus = after.csr.mstatus();
+    if before_mstatus != after_mstatus && !csr.iter().any(|c| c.addr == machine::MSTATUS) {
+        csr.push(CsrAccess {
+            addr: machine::MSTATUS,
+            old_value: Some(before_mstatus),
+            new_value: after_mstatus,
+            wrote: true,
+        });
+    }
+    let mut vrf = Vec::new();
+    if before.csr.ext_states().len() == after.csr.ext_states().len() {
+        for (before_ext, after_ext) in before
+            .csr
+            .ext_states()
+            .iter()
+            .zip(after.csr.ext_states().iter())
+        {
+            after_ext.observe_delta(before_ext.as_ref(), &mut csr, &mut vrf);
+        }
+    }
     let effects = ArchitecturalEffects {
         gpr,
         fpr,
-        csr: after.csr.take_observed_writes(),
+        vrf,
+        csr,
         fcsr: (before.fcsr.read() != after.fcsr.read())
             .then(|| (before.fcsr.read(), after.fcsr.read())),
         fp_csr_writes: after.csr.take_observed_fp_csr_writes(),

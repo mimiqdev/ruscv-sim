@@ -10,10 +10,10 @@ use ruscv_sim::blocking::{
     MAX_GUEST_TRANSACTIONS_PER_TURN, RVA23_SCALAR_MAX_GUEST_TRANSACTIONS_PER_TURN,
     RVV_BOUNDED_MAX_GUEST_TRANSACTIONS_PER_TURN,
 };
-use ruscv_sim::core::observation::{MemoryEffect, Observation};
+use ruscv_sim::core::observation::{MemoryEffect, Observation, VectorRegisterWrite};
 use ruscv_sim::core::trap::{ExceptionCause, Trap};
 use ruscv_sim::core::{DebugCause, DebugExecOutcome, PrivilegeMode, RiscvCore, StepOutcome};
-use ruscv_sim::csr::{machine, mstatus, supervisor, CsrError};
+use ruscv_sim::csr::{machine, mstatus, supervisor, CsrAccess, CsrError};
 use ruscv_sim::elf::LoadImage;
 use ruscv_sim::executor::{
     load_and_run_image_with_config_and_rx, SYSTEM_BUS_HTIF_BASE, SYSTEM_BUS_UART_BASE,
@@ -28,7 +28,11 @@ use ruscv_sim::machine::{
     IsaProfile, Lifecycle, Machine, MachineConfig, MachineError, PlatformKind,
 };
 use ruscv_sim::memory::{MemoryInterface, SimpleMemory};
-use ruscv_sim::physical::{NativeRamBackend, PhysicalWidth, ValidatedPhysicalAccess};
+use ruscv_sim::physical::{
+    AtomicAccess, AtomicAccessError, AtomicRequest, AtomicResponse, NativeRamBackend,
+    PhysicalAccess, PhysicalAccessError, PhysicalAccessKind, PhysicalRequest, PhysicalResponse,
+    PhysicalWidth, ValidatedPhysicalAccess,
+};
 use std::any::Any;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -56,6 +60,9 @@ const ENC_RESUME_LOAD: u32 = 0x0000_0007;
 const ENC_RESUME_STORE: u32 = 0x0000_0027;
 const ENC_FOF_LOAD: u32 = 0x0000_4007;
 const ENC_BAD_ATOMIC: u32 = 0x0000_7057;
+const ENC_COALESCED_LOAD: u32 = 0x0000_5007;
+const ENC_COALESCED_STORE: u32 = 0x0000_5027;
+const ENC_EMPTY_OR_FORCE_YIELD: u32 = 0x0000_5057;
 
 #[derive(Debug, Clone)]
 struct MockVecState {
@@ -83,6 +90,41 @@ impl ExtensionState for MockVecState {
     }
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+    fn observe_delta(
+        &self,
+        before: &dyn ExtensionState,
+        csr_writes: &mut Vec<CsrAccess>,
+        vrf_writes: &mut Vec<VectorRegisterWrite>,
+    ) {
+        let Some(before) = before.as_any().downcast_ref::<MockVecState>() else {
+            return;
+        };
+        if before.vstart != self.vstart && !csr_writes.iter().any(|c| c.addr == CSR_VSTART) {
+            csr_writes.push(CsrAccess {
+                addr: CSR_VSTART,
+                old_value: Some(before.vstart),
+                new_value: self.vstart,
+                wrote: true,
+            });
+        }
+        if before.vl != self.vl && !csr_writes.iter().any(|c| c.addr == CSR_VL) {
+            csr_writes.push(CsrAccess {
+                addr: CSR_VL,
+                old_value: Some(before.vl),
+                new_value: self.vl,
+                wrote: true,
+            });
+        }
+        for i in 0..16 {
+            if before.vreg[i] != self.vreg[i] {
+                vrf_writes.push(VectorRegisterWrite {
+                    index: i as u8,
+                    before: before.vreg[i].to_le_bytes().to_vec(),
+                    after: self.vreg[i].to_le_bytes().to_vec(),
+                });
+            }
+        }
     }
 }
 
@@ -113,6 +155,12 @@ impl MockResumableVecExt {
                 EncodingClaim::new_32(0x0000_707F, ENC_FOF_LOAD)
                     .with_atomicity(ExecutionAtomicity::FaultOnlyFirst),
                 EncodingClaim::new_32(0x0000_707F, ENC_BAD_ATOMIC),
+                EncodingClaim::new_32(0x0000_707F, ENC_COALESCED_LOAD)
+                    .with_atomicity(ExecutionAtomicity::ElementResumable),
+                EncodingClaim::new_32(0x0000_707F, ENC_COALESCED_STORE)
+                    .with_atomicity(ExecutionAtomicity::ElementResumable),
+                EncodingClaim::new_32(0x0000_707F, ENC_EMPTY_OR_FORCE_YIELD)
+                    .with_atomicity(ExecutionAtomicity::ElementResumable),
             ],
             csrs: vec![
                 CsrRange::single(CSR_VSTART),
@@ -477,8 +525,117 @@ impl IsaExtension for MockResumableVecExt {
                         assert!(host.take_latched_trap_for_fault_only_first().is_none());
                         Ok(ExtensionExecOutcome::default())
                     }
+                    4 => {
+                        let mut buf = [0u8; 8];
+                        host.load_resumable_element(host.read_gpr(10), &mut buf)?;
+                        Ok(ExtensionExecOutcome::default())
+                    }
+                    5 => {
+                        let buf = [0u8; 8];
+                        host.store_resumable_element(host.read_gpr(10), &buf)?;
+                        Ok(ExtensionExecOutcome::default())
+                    }
                     _ => Err(ExtensionExecError::illegal_instruction()),
                 }
+            }
+            // COALESCED_LOAD: loads `x11` bytes (0..=65) at `x10` into `vreg[0..8]`.
+            4 => {
+                let base = host.read_gpr(10);
+                let len = host.read_gpr(11) as usize;
+                let mut buf = vec![0u8; len];
+                match host.load_resumable_element(base, &mut buf) {
+                    Ok(()) => {
+                        if len > 0 && len <= 64 {
+                            let st = host
+                                .state_mut()
+                                .as_any_mut()
+                                .downcast_mut::<MockVecState>()
+                                .unwrap();
+                            let mut padded = [0u8; 64];
+                            padded[..len].copy_from_slice(&buf);
+                            for (idx, chunk) in padded.as_chunks::<8>().0.iter().enumerate() {
+                                st.vreg[idx] = u64::from_le_bytes(*chunk);
+                            }
+                        }
+                        host.commit_resumable_element()?;
+                        Ok(ExtensionExecOutcome {
+                            side_effects: CsrSideEffects {
+                                vs_status_changed: true,
+                                ..Default::default()
+                            },
+                            in_progress: false,
+                        })
+                    }
+                    Err(ExtensionExecError::Trap { cause, tval }) => {
+                        Err(ExtensionExecError::ResumableTrap {
+                            cause,
+                            tval,
+                            vs_dirty: false,
+                        })
+                    }
+                    Err(other) => Err(other),
+                }
+            }
+            // COALESCED_STORE: stores `x11` bytes (0..=65) from `vreg[0..8]` to `x10`.
+            5 => {
+                let base = host.read_gpr(10);
+                let len = host.read_gpr(11) as usize;
+                let mut padded = [0u8; 64];
+                {
+                    let st = host
+                        .state()
+                        .as_any()
+                        .downcast_ref::<MockVecState>()
+                        .unwrap();
+                    for (idx, chunk) in padded.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                        chunk.copy_from_slice(&st.vreg[idx].to_le_bytes());
+                    }
+                }
+                let data: Vec<u8> = if len <= 64 {
+                    padded[..len].to_vec()
+                } else {
+                    vec![0xAB; len]
+                };
+                host.store_resumable_element(base, &data)?;
+                host.commit_resumable_element()?;
+                Ok(ExtensionExecOutcome {
+                    side_effects: CsrSideEffects {
+                        vs_status_changed: true,
+                        ..Default::default()
+                    },
+                    in_progress: false,
+                })
+            }
+            // EMPTY_OR_FORCE_YIELD: mode x11 == 0 yields with 0 committed elements;
+            // mode x11 == 1 commits 1 element then yields (for testing UnboundedNative rejection).
+            6 => {
+                let mode = host.read_gpr(11);
+                if mode == 1 {
+                    let vaddr = host.read_gpr(10);
+                    let bytes = host.load(vaddr, PhysicalWidth::Doubleword)?;
+                    let st = host
+                        .state_mut()
+                        .as_any_mut()
+                        .downcast_mut::<MockVecState>()
+                        .unwrap();
+                    st.vreg[0] = u64::from_le_bytes(bytes);
+                    st.vstart = 1;
+                    host.commit_resumable_element()?;
+                } else {
+                    let st = host
+                        .state_mut()
+                        .as_any_mut()
+                        .downcast_mut::<MockVecState>()
+                        .unwrap();
+                    st.vstart = 1;
+                }
+                Ok(ExtensionExecOutcome {
+                    side_effects: CsrSideEffects {
+                        vs_status_changed: true,
+                        ..Default::default()
+                    },
+                    in_progress: true,
+                })
             }
             _ => Err(ExtensionExecError::illegal_instruction()),
         }
@@ -871,6 +1028,47 @@ fn element_resumable_multi_slice_disjoint_observations_and_native_vs_bounded_equ
     assert_eq!(rec1.effects.memory.len(), 2);
     assert_eq!(rec1.effects.memory[0].guest_address, RAM_BASE + 0x1000);
     assert_eq!(rec1.effects.memory[1].guest_address, RAM_BASE + 0x1008);
+    // Finding 3: ProgressRecord carries exact mstatus (Clean->Dirty), vstart (0->2), and vrf [0, 1] deltas.
+    let mstatus_eff1 = rec1
+        .effects
+        .csr
+        .iter()
+        .find(|c| c.addr == machine::MSTATUS)
+        .expect("slice 1 ProgressRecord must record implicit mstatus.VS Clean->Dirty");
+    assert_eq!(
+        mstatus_eff1.old_value.unwrap() & mstatus::VS,
+        mstatus::VS_CLEAN
+    );
+    assert_eq!(mstatus_eff1.new_value & mstatus::VS, mstatus::VS_DIRTY);
+    assert_ne!(
+        mstatus_eff1.new_value & (1 << 63),
+        0,
+        "mstatus.SD must be 1"
+    );
+    let vstart_eff1 = rec1
+        .effects
+        .csr
+        .iter()
+        .find(|c| c.addr == CSR_VSTART)
+        .expect("slice 1 ProgressRecord must record vstart 0->2");
+    assert_eq!((vstart_eff1.old_value, vstart_eff1.new_value), (Some(0), 2));
+    assert_eq!(rec1.effects.vrf.len(), 2);
+    assert_eq!(
+        rec1.effects.vrf[0],
+        VectorRegisterWrite {
+            index: 0,
+            before: 0u64.to_le_bytes().to_vec(),
+            after: 0x1122_3344_5566_7700u64.to_le_bytes().to_vec(),
+        }
+    );
+    assert_eq!(
+        rec1.effects.vrf[1],
+        VectorRegisterWrite {
+            index: 1,
+            before: 0u64.to_le_bytes().to_vec(),
+            after: 0x1122_3344_5566_7701u64.to_le_bytes().to_vec(),
+        }
+    );
     let delay_after_s1 = t_s1.boundary().transport_delay_femtoseconds;
     assert!(delay_after_s1 > 0);
     drop(t_s1);
@@ -923,6 +1121,20 @@ fn element_resumable_multi_slice_disjoint_observations_and_native_vs_bounded_equ
     assert_eq!(rec2.effects.memory.len(), 2);
     assert_eq!(rec2.effects.memory[0].guest_address, RAM_BASE + 0x1010);
     assert_eq!(rec2.effects.memory[1].guest_address, RAM_BASE + 0x1018);
+    assert!(
+        !rec2.effects.csr.iter().any(|c| c.addr == machine::MSTATUS),
+        "slice 2 must not re-emit unchanged mstatus"
+    );
+    let vstart_eff2 = rec2
+        .effects
+        .csr
+        .iter()
+        .find(|c| c.addr == CSR_VSTART)
+        .expect("slice 2 ProgressRecord must record vstart 2->4");
+    assert_eq!((vstart_eff2.old_value, vstart_eff2.new_value), (Some(2), 4));
+    assert_eq!(rec2.effects.vrf.len(), 2);
+    assert_eq!(rec2.effects.vrf[0].index, 2);
+    assert_eq!(rec2.effects.vrf[1].index, 3);
     drop(t_s2);
 
     // Slice 3 of RESUME_LOAD: element [4..5), terminal InstructionRetired
@@ -942,6 +1154,24 @@ fn element_resumable_multi_slice_disjoint_observations_and_native_vs_bounded_equ
     // Disjoint: terminal CommitRecord has ONLY element 4 (zero duplicates from slices 1 & 2)!
     assert_eq!(comm_load.effects.memory.len(), 1);
     assert_eq!(comm_load.effects.memory[0].guest_address, RAM_BASE + 0x1020);
+    assert!(!comm_load
+        .effects
+        .csr
+        .iter()
+        .any(|c| c.addr == machine::MSTATUS));
+    let vstart_eff3 = comm_load
+        .effects
+        .csr
+        .iter()
+        .find(|c| c.addr == CSR_VSTART)
+        .expect("terminal CommitRecord must record vstart 4->0");
+    assert_eq!((vstart_eff3.old_value, vstart_eff3.new_value), (Some(4), 0));
+    assert_eq!(comm_load.effects.vrf.len(), 1);
+    assert_eq!(comm_load.effects.vrf[0].index, 4);
+    assert_eq!(
+        comm_load.effects.vrf[0].after,
+        0x1122_3344_5566_7704u64.to_le_bytes().to_vec()
+    );
     drop(t_s3);
 
     // Execute addi x10, addi x11, then 3 slices of RESUME_STORE (mode = 1 store_multi_chunk).
@@ -1482,6 +1712,15 @@ fn sv39_ad_bit_update_is_disjoint_across_progress_slices_and_persists_on_late_fa
         .set_privilege(PrivilegeMode::Supervisor);
     core.state_mut().regs[10] = 0x1_0FF0; // element 0 @ 0x1_0FF0, element 1 @ 0x1_0FF8, element 2 @ 0x1_1000 (unmapped)
     core.state_mut().csr.write(CSR_SET_VL, 3).unwrap();
+    // Reset mstatus.VS back to Initial in Machine mode before entering Supervisor mode.
+    core.state_mut().csr.set_privilege(PrivilegeMode::Machine);
+    core.state_mut()
+        .csr
+        .write(machine::MSTATUS, mstatus::VS_INITIAL)
+        .unwrap();
+    core.state_mut()
+        .csr
+        .set_privilege(PrivilegeMode::Supervisor);
 
     // Slice 1: elements 0 & 1 succeed -> ProgressRecord has 1 implicit A-bit write + 2 explicit reads.
     let t1 = core.step_transition(true);
@@ -1500,6 +1739,16 @@ fn sv39_ad_bit_update_is_disjoint_across_progress_slices_and_persists_on_late_fa
         "expected 1 implicit A-bit update in slice 1"
     );
     assert_eq!(explicit_count, 2, "expected 2 explicit reads in slice 1");
+    assert!(prog.effects.csr.iter().any(|c| c.addr == machine::MSTATUS));
+    assert!(prog
+        .effects
+        .csr
+        .iter()
+        .any(|c| c.addr == CSR_VSTART && c.old_value == Some(0) && c.new_value == 2));
+    assert_eq!(
+        prog.effects.vrf.iter().map(|v| v.index).collect::<Vec<_>>(),
+        vec![0, 1]
+    );
 
     // Slice 2: element 2 faults LoadPageFault at 0x1_1000 -> TrapRecord has ZERO implicit/explicit effects from slice 1!
     let t2 = core.step_transition(true);
@@ -1515,6 +1764,15 @@ fn sv39_ad_bit_update_is_disjoint_across_progress_slices_and_persists_on_late_fa
         trap_rec.effects.memory.is_empty(),
         "slice 2 TrapRecord must not duplicate slice 1's implicit A-bit or explicit reads: {:?}",
         trap_rec.effects.memory
+    );
+    assert!(
+        trap_rec.effects.vrf.is_empty(),
+        "slice 2 TrapRecord must not duplicate slice 1's VRF writes: {:?}",
+        trap_rec.effects.vrf
+    );
+    assert!(
+        !trap_rec.effects.csr.iter().any(|c| c.addr == CSR_VSTART),
+        "slice 2 TrapRecord must not re-emit unchanged vstart"
     );
     assert_eq!(core.state().csr.read_as_machine(CSR_VSTART).unwrap(), 2);
     assert_eq!(
@@ -1681,4 +1939,742 @@ fn dcsr_step_and_haltreq_and_program_buffer_and_atomic_guards() {
     assert_eq!(res.exit_code, 0);
     // 4 setup + 2 RESUME_LOAD turns + 3 exit store turns = 9 turns
     assert_eq!(res.cycles, 9);
+}
+
+#[derive(Debug)]
+struct CountingDataAccess<T> {
+    inner: T,
+    reads: Arc<AtomicU64>,
+    writes: Arc<AtomicU64>,
+}
+
+impl<T: PhysicalAccess> PhysicalAccess for CountingDataAccess<T> {
+    fn access(
+        &mut self,
+        request: PhysicalRequest<'_>,
+    ) -> Result<PhysicalResponse, PhysicalAccessError> {
+        if request.category() == PhysicalAccessKind::DataWrite {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.access(request)
+    }
+}
+
+impl<T: AtomicAccess> AtomicAccess for CountingDataAccess<T> {
+    fn access_atomic(
+        &mut self,
+        request: AtomicRequest<'_>,
+    ) -> Result<AtomicResponse, AtomicAccessError> {
+        self.inner.access_atomic(request)
+    }
+}
+
+#[test]
+fn coalesced_64b_straddling_page_load_and_store_within_54_tx_budget_and_out_of_ram_preflight() {
+    // 1. 64-byte element at offset `1 mod 8` straddling a 4 KiB page boundary (`0x...FFC1..0x...0001`,
+    //    11 chunks: 1 + 2 + 4 + 7*8 + 1) succeeds on CompositionRoute::Bounded within 54 tx for
+    //    both `load_resumable_element` and `store_resumable_element`, with <= 2 Sv39 walks!
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x10000)));
+    let data_reads = Arc::new(AtomicU64::new(0));
+    let data_writes = Arc::new(AtomicU64::new(0));
+    let fetch_port = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
+        NativeRamBackend::new(ram.clone(), 0, 0x10000),
+    )));
+    let data_port = Arc::new(Mutex::new(CountingDataAccess {
+        inner: ValidatedPhysicalAccess::new(NativeRamBackend::new(ram.clone(), 0, 0x10000)),
+        reads: data_reads.clone(),
+        writes: data_writes.clone(),
+    }));
+    let mut core =
+        RiscvCore::new_with_physical_ports(ram.clone(), ram.clone(), fetch_port, data_port);
+    core.compose_isa(
+        IsaProfile::Rv64imafdc,
+        vec![MockResumableVecExt::new(2)],
+        CompositionRoute::Bounded,
+    )
+    .unwrap();
+    core.set_ram_window(RAM_BASE, 0x10000);
+    core.reset(RAM_BASE, RAM_BASE);
+
+    let mut pattern = [0u8; 64];
+    for (i, b) in pattern.iter_mut().enumerate() {
+        *b = (0xA0 + i) as u8;
+    }
+
+    // Sv39 setup:
+    // - VA 0x8000_0000 -> PA 0x8000_0000 (1 GiB leaf for code, A=1,D=1)
+    // - VA 0x0001_0000 -> PA RAM_BASE + 0x2000 (4 KiB leaf, A=0,D=0,R=1,W=1,V=1)
+    // - VA 0x0001_1000 -> PA RAM_BASE + 0x3000 (4 KiB leaf, A=0,D=0,R=1,W=1,V=1)
+    // - VA 0x0001_2000 -> PA RAM_BASE + 0x7000 (4 KiB leaf, A=0,D=0,R=1,W=1,V=1)
+    // - VA 0x0001_3000 -> PA RAM_BASE + 0x8000 (4 KiB leaf, A=0,D=0,R=1,W=1,V=1)
+    {
+        let mut m = ram.lock().unwrap();
+        m.write_word(0, ENC_COALESCED_LOAD).unwrap();
+        m.write_word(4, ENC_COALESCED_STORE).unwrap();
+        for (i, &b) in pattern.iter().enumerate() {
+            // Write pattern across 0x2FC1..0x3001 (straddling 0x2000->0x3000 page boundary)
+            m.write_byte(0x2FC1 + i as u64, b).unwrap();
+        }
+        let l1_pa = RAM_BASE + 0x5000;
+        let l0_pa = RAM_BASE + 0x6000;
+        m.write_dword(0x4000 + 2 * 8, ((RAM_BASE >> 12) << 10) | 0xCF)
+            .unwrap();
+        m.write_dword(0x4000, ((l1_pa >> 12) << 10) | 0x01).unwrap();
+        m.write_dword(0x5000, ((l0_pa >> 12) << 10) | 0x01).unwrap();
+        m.write_dword(
+            0x6000 + 0x10 * 8,
+            (((RAM_BASE + 0x2000) >> 12) << 10) | 0x07,
+        )
+        .unwrap();
+        m.write_dword(
+            0x6000 + 0x11 * 8,
+            (((RAM_BASE + 0x3000) >> 12) << 10) | 0x07,
+        )
+        .unwrap();
+        m.write_dword(
+            0x6000 + 0x12 * 8,
+            (((RAM_BASE + 0x7000) >> 12) << 10) | 0x07,
+        )
+        .unwrap();
+        m.write_dword(
+            0x6000 + 0x13 * 8,
+            (((RAM_BASE + 0x8000) >> 12) << 10) | 0x07,
+        )
+        .unwrap();
+    }
+
+    core.state_mut()
+        .csr
+        .write(machine::MSTATUS, mstatus::VS_INITIAL)
+        .unwrap();
+    core.state_mut()
+        .csr
+        .write(supervisor::SATP, (8u64 << 60) | ((RAM_BASE + 0x4000) >> 12))
+        .unwrap();
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut()
+        .csr
+        .set_privilege(PrivilegeMode::Supervisor);
+
+    // Load 64 bytes from VA 0x0001_0FC1 (straddles 0x0001_0FFF -> 0x0001_1000).
+    core.state_mut().regs[10] = 0x1_0FC1;
+    core.state_mut().regs[11] = 64;
+    data_reads.store(0, Ordering::Relaxed);
+    data_writes.store(0, Ordering::Relaxed);
+    let t_load = core.step_transition(true);
+    let StepOutcome::InstructionRetired(_) = t_load.outcome else {
+        panic!(
+            "64B straddling load must retire cleanly: {:?}",
+            t_load.outcome
+        );
+    };
+    let Some(Observation::Commit(rec_load)) = &t_load.observation else {
+        panic!("expected CommitRecord");
+    };
+    // <= 2 Sv39 walks (here exactly 2 implicit A-bit updates for the 2 pages, never 11!)
+    let load_implicit: Vec<_> = rec_load
+        .effects
+        .memory
+        .iter()
+        .filter(|e| e.implicit)
+        .collect();
+    let load_explicit: Vec<_> = rec_load
+        .effects
+        .memory
+        .iter()
+        .filter(|e| !e.implicit)
+        .collect();
+    assert_eq!(
+        load_implicit.len(),
+        2,
+        "must translate each page at most once"
+    );
+    assert_eq!(
+        load_explicit.len(),
+        11,
+        "worst-case 1 mod 8 straddle must coalesce into 11 chunks"
+    );
+    let widths: Vec<_> = load_explicit.iter().map(|e| e.width).collect();
+    assert_eq!(
+        widths,
+        vec![
+            PhysicalWidth::Byte,
+            PhysicalWidth::Halfword,
+            PhysicalWidth::Word,
+            PhysicalWidth::Doubleword,
+            PhysicalWidth::Doubleword,
+            PhysicalWidth::Doubleword,
+            PhysicalWidth::Doubleword,
+            PhysicalWidth::Doubleword,
+            PhysicalWidth::Doubleword,
+            PhysicalWidth::Doubleword,
+            PhysicalWidth::Byte,
+        ]
+    );
+    // Verify loaded VRF contents match pattern
+    let mut loaded_bytes = [0u8; 64];
+    for i in 0..8usize {
+        let v = core
+            .state()
+            .csr
+            .read_as_machine(CSR_VREG_BASE + i as u16)
+            .unwrap();
+        loaded_bytes[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    assert_eq!(loaded_bytes, pattern);
+
+    // Store 64 bytes to VA 0x0001_2FC1 (straddles 0x0001_2FFF -> 0x0001_3000).
+    core.state_mut().regs[10] = 0x1_2FC1;
+    core.state_mut().regs[11] = 64;
+    let t_store = core.step_transition(true);
+    let StepOutcome::InstructionRetired(_) = t_store.outcome else {
+        panic!(
+            "64B straddling store must retire cleanly: {:?}",
+            t_store.outcome
+        );
+    };
+    let Some(Observation::Commit(rec_store)) = &t_store.observation else {
+        panic!("expected CommitRecord");
+    };
+    let store_implicit: Vec<_> = rec_store
+        .effects
+        .memory
+        .iter()
+        .filter(|e| e.implicit)
+        .collect();
+    let store_explicit: Vec<_> = rec_store
+        .effects
+        .memory
+        .iter()
+        .filter(|e| !e.implicit)
+        .collect();
+    assert_eq!(
+        store_implicit.len(),
+        2,
+        "store must translate each page at most once"
+    );
+    assert_eq!(
+        store_explicit.len(),
+        11,
+        "store must emit 11 coalesced writes (no snapshot reads)"
+    );
+    assert!(store_explicit
+        .iter()
+        .all(|e| e.read.is_none() && e.write.is_some()));
+    {
+        let m = ram.lock().unwrap();
+        for (i, &expected) in pattern.iter().enumerate() {
+            let offset = if i < 63 { 0x7FC1 + i } else { 0x8000 };
+            assert_eq!(m.read_byte(offset as u64).unwrap(), expected);
+        }
+    }
+
+    // Also verify on Machine with ScriptedTlmRam that total TLM transactions stay <= 54!
+    let tlm = Arc::new(ScriptedTlmRam::new(1_000_000));
+    let mut tlm_bytes = build_code_image(
+        &[
+            enc_addi(1, 0, 0x200),
+            enc_csrrs(0, machine::MSTATUS, 1),
+            enc_auipc(10, 2), // PC = RAM_BASE + 0x08 -> x10 = RAM_BASE + 0x2008
+            enc_addi(10, 10, -0x47), // x10 = RAM_BASE + 0x1FC1 (offset 1 mod 8 straddling 0x8000_2000!)
+            enc_addi(11, 0, 64),
+            ENC_COALESCED_LOAD,
+            enc_auipc(10, 4), // PC = RAM_BASE + 0x18 -> x10 = RAM_BASE + 0x4018
+            enc_addi(10, 10, -0x57), // x10 = RAM_BASE + 0x3FC1 (straddling 0x8000_4000!)
+            ENC_COALESCED_STORE,
+            enc_jal(0, 0),
+        ],
+        0x5000,
+    );
+    for (i, &b) in pattern.iter().enumerate() {
+        tlm_bytes[0x1FC1 + i] = b;
+    }
+    let tlm_image = Arc::new(LoadImage::from_raw_binary(RAM_BASE, RAM_BASE, &tlm_bytes).unwrap());
+    let mut cfg = MachineConfig::new(PlatformKind::Native);
+    cfg.isa = IsaProfile::Rv64imafdc;
+    cfg.transport = Transport::Tlm(tlm.clone());
+    cfg.extensions = vec![MockResumableVecExt::new(2)];
+    let machine = Machine::new(cfg);
+    machine.install(tlm_image).unwrap();
+    machine.resume().unwrap();
+    for _ in 0..5 {
+        assert!(matches!(
+            machine.step(false).unwrap().hart().outcome,
+            StepOutcome::InstructionRetired(_)
+        ));
+    }
+    tlm.tx_count.store(0, Ordering::Relaxed);
+    assert!(matches!(
+        machine.step(false).unwrap().hart().outcome,
+        StepOutcome::InstructionRetired(_)
+    ));
+    let load_tx = tlm.tx_count.load(Ordering::Relaxed);
+    assert!(
+        load_tx <= 54,
+        "64B straddling load tx={load_tx} exceeded 54"
+    );
+    for _ in 0..2 {
+        assert!(matches!(
+            machine.step(false).unwrap().hart().outcome,
+            StepOutcome::InstructionRetired(_)
+        ));
+    }
+    tlm.tx_count.store(0, Ordering::Relaxed);
+    assert!(matches!(
+        machine.step(false).unwrap().hart().outcome,
+        StepOutcome::InstructionRetired(_)
+    ));
+    let store_tx = tlm.tx_count.load(Ordering::Relaxed);
+    assert!(
+        store_tx <= 54,
+        "64B straddling store tx={store_tx} exceeded 54"
+    );
+    let stored = machine.read_mem(0x3FC1, 64).unwrap();
+    assert_eq!(stored.as_slice(), &pattern);
+
+    // 2. 2-word element where word 0 is in RAM and word 1 is outside RAM (`load_resumable_element`)
+    //    traps `LoadAccessFault` with `mtval = RAM_END` and ZERO explicit backend data reads!
+    let ram2 = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    let reads2 = Arc::new(AtomicU64::new(0));
+    let writes2 = Arc::new(AtomicU64::new(0));
+    let fetch_port2 = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
+        NativeRamBackend::new(ram2.clone(), 0, 0x4000),
+    )));
+    let data_port2 = Arc::new(Mutex::new(CountingDataAccess {
+        inner: ValidatedPhysicalAccess::new(NativeRamBackend::new(ram2.clone(), 0, 0x4000)),
+        reads: reads2.clone(),
+        writes: writes2.clone(),
+    }));
+    let mut core2 =
+        RiscvCore::new_with_physical_ports(ram2.clone(), ram2.clone(), fetch_port2, data_port2);
+    core2
+        .compose_isa(
+            IsaProfile::Rv64imafdc,
+            vec![MockResumableVecExt::new(2)],
+            CompositionRoute::Bounded,
+        )
+        .unwrap();
+    const RAM_SIZE: usize = 0x4000;
+    const RAM_END: u64 = RAM_BASE + RAM_SIZE as u64;
+    core2.set_ram_window(RAM_BASE, RAM_SIZE);
+    core2.reset(RAM_BASE, RAM_BASE);
+    core2
+        .state_mut()
+        .csr
+        .write(machine::MSTATUS, mstatus::VS_INITIAL)
+        .unwrap();
+    core2
+        .state_mut()
+        .csr
+        .write(machine::MTVEC, RAM_BASE + 0x400)
+        .unwrap();
+    ram2.lock()
+        .unwrap()
+        .write_word(0, ENC_COALESCED_LOAD)
+        .unwrap();
+    ram2.lock().unwrap().write_word(4, ENC_BAD_ATOMIC).unwrap();
+    ram2.lock()
+        .unwrap()
+        .write_word(8, ENC_COALESCED_STORE)
+        .unwrap();
+    // Word 0 @ RAM_END - 4 (inside RAM), word 1 @ RAM_END (outside RAM)
+    core2.state_mut().regs[10] = RAM_END - 4;
+    core2.state_mut().regs[11] = 8; // 2 words = 8 bytes
+    let t_oob = core2.step_transition(true);
+    let StepOutcome::TrapEntered(trap) = t_oob.outcome else {
+        panic!("expected LoadAccessFault trap, got {:?}", t_oob.outcome);
+    };
+    assert_eq!(trap.cause, Trap::Exception(ExceptionCause::LoadAccessFault));
+    assert_eq!(trap.mtval, RAM_END);
+    assert_eq!(
+        reads2.load(Ordering::Relaxed),
+        0,
+        "whole-element preflight must issue ZERO explicit backend data reads when word 1 is outside RAM"
+    );
+    assert_eq!(writes2.load(Ordering::Relaxed), 0);
+    let Some(Observation::Trap(trap_rec)) = &t_oob.observation else {
+        panic!("expected TrapRecord");
+    };
+    assert!(trap_rec.effects.memory.is_empty());
+
+    // Whole-element store preflight against RAM-backed `tohost` issues zero reads/writes!
+    let tohost_paddr = RAM_BASE + 0x1008;
+    core2.set_ram_tohost_window(Some(tohost_paddr));
+    core2.state_mut().pc = RAM_BASE + 8;
+    core2.state_mut().privilege = PrivilegeMode::Machine;
+    core2.state_mut().regs[10] = tohost_paddr - 4;
+    core2.state_mut().regs[11] = 8;
+    let t_tohost = core2.step_transition(true);
+    let StepOutcome::TrapEntered(trap_th) = t_tohost.outcome else {
+        panic!("expected StoreAccessFault trap on tohost overlap");
+    };
+    assert_eq!(
+        trap_th.cause,
+        Trap::Exception(ExceptionCause::StoreAccessFault)
+    );
+    assert_eq!(trap_th.mtval, tohost_paddr);
+    assert_eq!(reads2.load(Ordering::Relaxed), 0);
+    assert_eq!(writes2.load(Ordering::Relaxed), 0);
+    core2.set_ram_tohost_window(None);
+
+    // 3. Length == 0 returns Ok(()), length > 64 latches SimulatorFailure, and AtomicInstruction latches SimulatorFailure.
+    core2.state_mut().pc = RAM_BASE;
+    core2.state_mut().privilege = PrivilegeMode::Machine;
+    core2.state_mut().regs[10] = RAM_BASE + 0x1000;
+    core2.state_mut().regs[11] = 0;
+    assert!(matches!(
+        core2.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+
+    core2.state_mut().pc = RAM_BASE;
+    core2.state_mut().regs[11] = 65;
+    assert!(matches!(
+        core2.step_outcome(),
+        StepOutcome::SimulatorFailure(_)
+    ));
+
+    for bad_mode in [4u64, 5] {
+        core2.state_mut().pc = RAM_BASE + 4;
+        core2.state_mut().regs[11] = bad_mode;
+        assert!(matches!(
+            core2.step_outcome(),
+            StepOutcome::SimulatorFailure(_)
+        ));
+    }
+}
+
+#[test]
+fn observation_captures_resumable_trap_and_rvv_state_deltas_without_duplication() {
+    // 1. ResumableTrap after element 0 commits when mstatus.VS starts Initial:
+    //    TrapRecord includes mstatus (VS=Dirty), vstart (0->1), and vrf (v0).
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    let mut core = RiscvCore::new(ram.clone(), ram.clone());
+    core.compose_isa(
+        IsaProfile::Rv64imafdc,
+        vec![MockResumableVecExt::new(4)],
+        CompositionRoute::Bounded,
+    )
+    .unwrap();
+    core.set_ram_window(RAM_BASE, 0x2000); // RAM_END = RAM_BASE + 0x2000
+    core.reset(RAM_BASE, RAM_BASE);
+    core.state_mut()
+        .csr
+        .write(machine::MSTATUS, mstatus::VS_INITIAL)
+        .unwrap();
+    core.state_mut()
+        .csr
+        .write(machine::MTVEC, RAM_BASE + 0x400)
+        .unwrap();
+    ram.lock().unwrap().write_word(0, ENC_RESUME_LOAD).unwrap();
+    ram.lock()
+        .unwrap()
+        .write_dword(0x1FF8, 0xCAFE_BABE_1234_5678)
+        .unwrap();
+    // Element 0 @ RAM_BASE + 0x1FF8 (in RAM), Element 1 @ RAM_BASE + 0x2000 (outside RAM -> traps!)
+    core.state_mut().regs[10] = RAM_BASE + 0x1FF8;
+    let t = core.step_transition(true);
+    let StepOutcome::TrapEntered(trap) = t.outcome else {
+        panic!("expected TrapEntered, got {:?}", t.outcome);
+    };
+    assert_eq!(trap.cause, Trap::Exception(ExceptionCause::LoadAccessFault));
+    assert_eq!(trap.mtval, RAM_BASE + 0x2000);
+    let Some(Observation::Trap(trap_rec)) = &t.observation else {
+        panic!("expected TrapRecord");
+    };
+    let mstatus_trap = trap_rec
+        .effects
+        .csr
+        .iter()
+        .find(|c| c.addr == machine::MSTATUS)
+        .expect("TrapRecord must include MSTATUS");
+    assert_eq!(mstatus_trap.new_value & mstatus::VS, mstatus::VS_DIRTY);
+    assert_ne!(mstatus_trap.new_value & (1 << 63), 0);
+    let vstart_trap = trap_rec
+        .effects
+        .csr
+        .iter()
+        .find(|c| c.addr == CSR_VSTART)
+        .expect("TrapRecord must include vstart=1 delta");
+    assert_eq!((vstart_trap.old_value, vstart_trap.new_value), (Some(0), 1));
+    assert_eq!(trap_rec.effects.vrf.len(), 1);
+    assert_eq!(
+        trap_rec.effects.vrf[0],
+        VectorRegisterWrite {
+            index: 0,
+            before: 0u64.to_le_bytes().to_vec(),
+            after: 0xCAFE_BABE_1234_5678u64.to_le_bytes().to_vec(),
+        }
+    );
+
+    // 2. Real RvvExtension (`RvvState::observe_delta`): `vsetvli` and explicit `csrw vstart`
+    //    emit disjoint CSR deltas (mstatus, vl, vtype, vstart) without duplicating explicit CSR writes!
+    let ram_rvv = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    let mut core_rvv = RiscvCore::new(ram_rvv.clone(), ram_rvv.clone());
+    core_rvv
+        .compose_isa(
+            IsaProfile::Rv64imafdc,
+            vec![ruscv_sim::ext::rvv::rvv_extension_128()],
+            CompositionRoute::Bounded,
+        )
+        .unwrap();
+    core_rvv.reset(RAM_BASE, RAM_BASE);
+    core_rvv
+        .state_mut()
+        .csr
+        .write(machine::MSTATUS, mstatus::VS_INITIAL)
+        .unwrap();
+    // vsetvli x5, x6, e32, m1, ta, ma (vtypei = 0xD0 -> bits[31:20]=0x0D0, rs1=6, funct3=7, rd=5, opcode=0x57)
+    let vsetvli = (0x0D0u32 << 20) | (6 << 15) | (7 << 12) | (5 << 7) | 0x57;
+    let csrw_vstart = enc_csrrw(0, ruscv_sim::ext::rvv::CSR_VSTART, 7);
+    ram_rvv.lock().unwrap().write_word(0, vsetvli).unwrap();
+    ram_rvv.lock().unwrap().write_word(4, csrw_vstart).unwrap();
+    core_rvv.state_mut().regs[6] = 4;
+    core_rvv.state_mut().regs[7] = 3;
+
+    let tv = core_rvv.step_transition(true);
+    let Some(Observation::Commit(rec_v)) = &tv.observation else {
+        panic!("expected CommitRecord for vsetvli");
+    };
+    assert_eq!(
+        rec_v
+            .effects
+            .csr
+            .iter()
+            .filter(|c| c.addr == machine::MSTATUS)
+            .count(),
+        1
+    );
+    assert_eq!(
+        rec_v
+            .effects
+            .csr
+            .iter()
+            .find(|c| c.addr == ruscv_sim::ext::rvv::CSR_VL)
+            .map(|c| (c.old_value, c.new_value)),
+        Some((Some(0), 4))
+    );
+    assert_eq!(
+        rec_v
+            .effects
+            .csr
+            .iter()
+            .find(|c| c.addr == ruscv_sim::ext::rvv::CSR_VTYPE)
+            .map(|c| c.new_value),
+        Some(0xD0)
+    );
+
+    let t_csrw = core_rvv.step_transition(true);
+    let Some(Observation::Commit(rec_c)) = &t_csrw.observation else {
+        panic!("expected CommitRecord for csrw vstart");
+    };
+    assert_eq!(
+        rec_c
+            .effects
+            .csr
+            .iter()
+            .filter(|c| c.addr == ruscv_sim::ext::rvv::CSR_VSTART)
+            .count(),
+        1,
+        "explicit Zicsr write to vstart must not be duplicated by observe_delta"
+    );
+}
+
+#[test]
+fn empty_in_progress_slice_and_unbounded_native_yield_latch_simulator_failure() {
+    // 1. Empty InstructionInProgress slice (0 committed elements) -> SimulatorFailure with pre-step PC/state preserved!
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    let mut core_b = RiscvCore::new(ram.clone(), ram.clone());
+    core_b
+        .compose_isa(
+            IsaProfile::Rv64imafdc,
+            vec![MockResumableVecExt::new(2)],
+            CompositionRoute::Bounded,
+        )
+        .unwrap();
+    core_b.set_ram_window(RAM_BASE, 0x4000);
+    core_b.reset(RAM_BASE, RAM_BASE);
+    core_b
+        .state_mut()
+        .csr
+        .write(machine::MSTATUS, mstatus::VS_INITIAL)
+        .unwrap();
+    ram.lock()
+        .unwrap()
+        .write_word(0, ENC_EMPTY_OR_FORCE_YIELD)
+        .unwrap();
+    core_b.state_mut().regs[11] = 0; // yield with 0 committed elements
+    let before_vstart = core_b.state().csr.read_as_machine(CSR_VSTART).unwrap();
+    let before_mstatus = core_b.state().csr.read(machine::MSTATUS).unwrap();
+    let t_empty = core_b.step_transition(true);
+    assert!(
+        matches!(t_empty.outcome, StepOutcome::SimulatorFailure(_)),
+        "empty InstructionInProgress slice must latch SimulatorFailure, got {:?}",
+        t_empty.outcome
+    );
+    assert!(t_empty.observation.is_none());
+    assert_eq!(
+        core_b.state().pc,
+        RAM_BASE,
+        "PC must stay at pre-step address"
+    );
+    assert_eq!(
+        core_b.state().csr.read_as_machine(CSR_VSTART).unwrap(),
+        before_vstart,
+        "vstart must stay at pre-step value"
+    );
+    assert_eq!(
+        core_b.state().csr.read(machine::MSTATUS).unwrap(),
+        before_mstatus,
+        "mstatus must stay at pre-step value"
+    );
+
+    // 2. Yielding InstructionInProgress on CompositionRoute::UnboundedNative -> SimulatorFailure!
+    let ram_n = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    let mut core_n = RiscvCore::new(ram_n.clone(), ram_n.clone());
+    core_n
+        .compose_isa(
+            IsaProfile::Rv64imafdc,
+            vec![MockResumableVecExt::new(2)],
+            CompositionRoute::UnboundedNative,
+        )
+        .unwrap();
+    core_n.set_ram_window(RAM_BASE, 0x4000);
+    core_n.reset(RAM_BASE, RAM_BASE);
+    core_n
+        .state_mut()
+        .csr
+        .write(machine::MSTATUS, mstatus::VS_INITIAL)
+        .unwrap();
+    ram_n
+        .lock()
+        .unwrap()
+        .write_word(0, ENC_EMPTY_OR_FORCE_YIELD)
+        .unwrap();
+    ram_n
+        .lock()
+        .unwrap()
+        .write_dword(0x1000, 0x1234_5678)
+        .unwrap();
+    core_n.state_mut().regs[10] = RAM_BASE + 0x1000;
+    core_n.state_mut().regs[11] = 1; // commits 1 element then attempts to yield in_progress=true
+    let t_unbounded = core_n.step_transition(true);
+    assert!(
+        matches!(t_unbounded.outcome, StepOutcome::SimulatorFailure(_)),
+        "in_progress on UnboundedNative must latch SimulatorFailure, got {:?}",
+        t_unbounded.outcome
+    );
+    assert!(t_unbounded.observation.is_none());
+}
+
+#[test]
+fn mixed_atomicity_module_uses_composition_54_tx_bound_at_execution() {
+    #[derive(Debug)]
+    struct MixedAtomicityExt {
+        desc: ExtensionDescriptor,
+    }
+    impl MixedAtomicityExt {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                desc: ExtensionDescriptor {
+                    id: ExtensionId::new("mixed-atomicity", "1.0"),
+                    class: ExtensionClass::Custom,
+                    encodings: vec![
+                        // Claim 0: AtomicInstruction (declared budget covers 28 data + 12 fetch = 40 tx)
+                        EncodingClaim::new_32(0x0000_707F, 0x0000_000B)
+                            .with_atomicity(ExecutionAtomicity::AtomicInstruction),
+                        // Claim 1: ElementResumable (elevates composition bound to 54 tx)
+                        EncodingClaim::new_32(0x0000_707F, 0x0000_100B)
+                            .with_atomicity(ExecutionAtomicity::ElementResumable),
+                    ],
+                    csrs: Vec::new(),
+                    has_state: false,
+                    context_status: ContextStatusClass::None,
+                    program_buffer_eligible: true,
+                    budget: TransactionBudget {
+                        max_data_translations: 4,
+                        max_data_transactions: 8, // data=28, + 12 fetch = 40 <= 54
+                    },
+                },
+            })
+        }
+    }
+    impl IsaExtension for MixedAtomicityExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.desc
+        }
+        fn execute(
+            &self,
+            instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            match instr.claim_index {
+                0 => {
+                    // AtomicInstruction performing 4 translations (20 tx) + 4 loads (4 tx) = 24 data tx.
+                    // With worst_case_fetch=12, total=36 tx (> 18 legacy bound, <= 40 declared & <= 54 composed bound).
+                    let base = host.read_gpr(10);
+                    let mut sum = 0u64;
+                    for i in 0..4u64 {
+                        let bytes =
+                            host.load(base.wrapping_add(i * 8), PhysicalWidth::Doubleword)?;
+                        sum = sum.wrapping_add(u64::from_le_bytes(bytes));
+                    }
+                    host.write_gpr(11, sum);
+                    Ok(ExtensionExecOutcome::default())
+                }
+                1 => Ok(ExtensionExecOutcome::default()),
+                _ => Err(ExtensionExecError::illegal_instruction()),
+            }
+        }
+    }
+
+    let ext = MixedAtomicityExt::new();
+    let reg = ExtensionRegistry::build(
+        IsaProfile::Rv64imafdc,
+        CompositionRoute::Bounded,
+        vec![ext.clone()],
+    )
+    .expect("mixed-atomicity module with 40 total tx must be admitted on Bounded");
+    assert!(reg.has_resumable_claims());
+
+    let mut bytes = build_code_image(
+        &[
+            enc_auipc(10, 1), // x10 = RAM_BASE + 0x1000
+            0x0000_000B,      // AtomicInstruction claim 0
+            enc_jal(0, 0),
+        ],
+        0x2000,
+    );
+    for i in 0..12u64 {
+        bytes[0x1000 + (i as usize) * 8..0x1000 + (i as usize) * 8 + 8]
+            .copy_from_slice(&(i + 1).to_le_bytes());
+    }
+    let image = Arc::new(LoadImage::from_raw_binary(RAM_BASE, RAM_BASE, &bytes).unwrap());
+    let mut cfg = MachineConfig::new(PlatformKind::Native);
+    cfg.isa = IsaProfile::Rv64imafdc;
+    cfg.transport = Transport::Tlm(Arc::new(ScriptedTlmRam::new(1_000_000)));
+    cfg.extensions = vec![ext];
+    let machine = Machine::new(cfg);
+    machine.install(image).unwrap();
+    machine.resume().unwrap();
+
+    // auipc
+    assert!(matches!(
+        machine.step(false).unwrap().hart().outcome,
+        StepOutcome::InstructionRetired(_)
+    ));
+    // Mixed-atomicity AtomicInstruction must execute cleanly under the 54-tx composed bound!
+    let t = machine.step(true).unwrap();
+    assert!(
+        matches!(t.hart().outcome, StepOutcome::InstructionRetired(_)),
+        "mixed-atomicity AtomicInstruction must retire without spurious SimulatorFailure, got {:?}",
+        t.hart().outcome
+    );
+    drop(t);
+    assert_eq!(
+        machine.inspect().unwrap().hart.regs[11],
+        (1..=4).sum::<u64>()
+    );
 }

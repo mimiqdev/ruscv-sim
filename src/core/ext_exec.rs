@@ -15,7 +15,7 @@ use super::{
     SimulatorFailureKind, StepOutcome,
 };
 use crate::ext::oracle::{
-    bounded_turn_transaction_limit_with_resumable, worst_case_fetch_transactions,
+    bounded_turn_transaction_limit_for_composition, worst_case_fetch_transactions,
 };
 use crate::ext::{
     CompositionRoute, ExecutionAtomicity, ExtensionExecError, ExtensionHost, ExtensionInstruction,
@@ -38,6 +38,7 @@ struct HartExtensionHost<'a> {
     fetch_tx_worst_case: u64,
     element_data_translations_used: u64,
     element_data_transactions_used: u64,
+    committed_resumable_elements: u64,
     data_translations_used: u64,
     data_transactions_used: u64,
     gpr_destinations: u32,
@@ -277,13 +278,12 @@ impl<'a> HartExtensionHost<'a> {
         }
     }
 
-    fn first_non_reversible_byte_vaddr(
+    fn first_non_reversible_byte_vaddr_len(
         &self,
         vaddr: u64,
         paddr: u64,
-        width: PhysicalWidth,
+        len: usize,
     ) -> Option<u64> {
-        let len = width.bytes();
         if let Some((ram_base, ram_size)) = self.core.ram_window {
             if crate::memory::contains_range(ram_base, ram_size, paddr, len) {
                 return None;
@@ -328,6 +328,19 @@ impl<'a> HartExtensionHost<'a> {
         false
     }
 
+    fn require_reversible_target_len(
+        &mut self,
+        vaddr: u64,
+        paddr: u64,
+        len: usize,
+        fault: ExceptionCause,
+    ) -> Result<(), ExtensionExecError> {
+        if let Some(offending_vaddr) = self.first_non_reversible_byte_vaddr_len(vaddr, paddr, len) {
+            return Err(self.latch_trap(fault, offending_vaddr));
+        }
+        Ok(())
+    }
+
     fn require_reversible_target(
         &mut self,
         vaddr: u64,
@@ -335,8 +348,28 @@ impl<'a> HartExtensionHost<'a> {
         width: PhysicalWidth,
         fault: ExceptionCause,
     ) -> Result<(), ExtensionExecError> {
-        if let Some(offending_vaddr) = self.first_non_reversible_byte_vaddr(vaddr, paddr, width) {
-            return Err(self.latch_trap(fault, offending_vaddr));
+        self.require_reversible_target_len(vaddr, paddr, width.bytes(), fault)
+    }
+
+    fn require_no_ram_tohost_overlap_len(
+        &mut self,
+        vaddr: u64,
+        paddr: u64,
+        len: usize,
+    ) -> Result<(), ExtensionExecError> {
+        let Some(tohost_start) = self.core.ram_tohost_window else {
+            return Ok(());
+        };
+        if len == 0 {
+            return Ok(());
+        }
+        let tohost_last = tohost_start.saturating_add(7);
+        let access_last = paddr.saturating_add(len as u64 - 1);
+        let overlap_start = paddr.max(tohost_start);
+        let overlap_last = access_last.min(tohost_last);
+        if overlap_start <= overlap_last {
+            let offending_vaddr = vaddr.wrapping_add(overlap_start - paddr);
+            return Err(self.latch_trap(ExceptionCause::StoreAccessFault, offending_vaddr));
         }
         Ok(())
     }
@@ -347,18 +380,110 @@ impl<'a> HartExtensionHost<'a> {
         paddr: u64,
         width: PhysicalWidth,
     ) -> Result<(), ExtensionExecError> {
-        let Some(tohost_start) = self.core.ram_tohost_window else {
-            return Ok(());
-        };
-        let tohost_last = tohost_start.saturating_add(7);
-        let access_last = paddr.saturating_add(width.bytes() as u64 - 1);
-        let overlap_start = paddr.max(tohost_start);
-        let overlap_last = access_last.min(tohost_last);
-        if overlap_start <= overlap_last {
-            let offending_vaddr = vaddr.wrapping_add(overlap_start - paddr);
-            return Err(self.latch_trap(ExceptionCause::StoreAccessFault, offending_vaddr));
+        self.require_no_ram_tohost_overlap_len(vaddr, paddr, width.bytes())
+    }
+
+    fn largest_aligned_width(paddr: u64, remaining: usize) -> PhysicalWidth {
+        if remaining >= 8 && paddr.is_multiple_of(8) {
+            PhysicalWidth::Doubleword
+        } else if remaining >= 4 && paddr.is_multiple_of(4) {
+            PhysicalWidth::Word
+        } else if remaining >= 2 && paddr.is_multiple_of(2) {
+            PhysicalWidth::Halfword
+        } else {
+            PhysicalWidth::Byte
         }
-        Ok(())
+    }
+
+    fn decompose_span_chunks(
+        span_va: u64,
+        span_pa: u64,
+        span_len: usize,
+        base_off: usize,
+        chunks: &mut [(u64, u64, PhysicalWidth, usize); 12],
+        chunk_count: &mut usize,
+    ) {
+        let mut off = 0usize;
+        while off < span_len {
+            let chunk_va = span_va.wrapping_add(off as u64);
+            let chunk_pa = span_pa.wrapping_add(off as u64);
+            let width = Self::largest_aligned_width(chunk_pa, span_len - off);
+            let w = width.bytes();
+            chunks[*chunk_count] = (chunk_va, chunk_pa, width, base_off + off);
+            *chunk_count += 1;
+            off += w;
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn prepare_resumable_element(
+        &mut self,
+        vaddr: u64,
+        len: usize,
+        is_store: bool,
+    ) -> Result<Option<([(u64, u64, PhysicalWidth, usize); 12], usize)>, ExtensionExecError> {
+        self.check_can_issue_access()?;
+        if !self.is_resumable_atomicity() || self.core.debug_word.is_some() {
+            return Err(self.latch_failure(
+                "resumable element access is only valid for ElementResumable/FaultOnlyFirst in guest mode"
+                    .to_string(),
+            ));
+        }
+        if len == 0 {
+            return Ok(None);
+        }
+        if len > 64 {
+            return Err(self.latch_failure(format!(
+                "resumable element length {len} exceeds 64-byte maximum"
+            )));
+        }
+
+        let (kind, fault) = if is_store {
+            (
+                translation::AccessKind::Store,
+                ExceptionCause::StoreAccessFault,
+            )
+        } else {
+            (
+                translation::AccessKind::Load,
+                ExceptionCause::LoadAccessFault,
+            )
+        };
+
+        let n0 = len.min(4096 - (vaddr & 0xFFF) as usize);
+        let n1 = len - n0;
+        let va1 = vaddr.wrapping_add(n0 as u64);
+
+        let pa0 = self.translate_data(vaddr, kind)?;
+        let pa1 = if n1 > 0 {
+            Some(self.translate_data(va1, kind)?)
+        } else {
+            None
+        };
+
+        self.require_reversible_target_len(vaddr, pa0, n0, fault)?;
+        if let Some(pa1) = pa1 {
+            self.require_reversible_target_len(va1, pa1, n1, fault)?;
+        }
+        if is_store {
+            self.require_no_ram_tohost_overlap_len(vaddr, pa0, n0)?;
+            if let Some(pa1) = pa1 {
+                self.require_no_ram_tohost_overlap_len(va1, pa1, n1)?;
+            }
+        }
+
+        let mut chunks = [(0u64, 0u64, PhysicalWidth::Byte, 0usize); 12];
+        let mut chunk_count = 0usize;
+        Self::decompose_span_chunks(vaddr, pa0, n0, 0, &mut chunks, &mut chunk_count);
+        if let Some(pa1) = pa1 {
+            Self::decompose_span_chunks(va1, pa1, n1, n0, &mut chunks, &mut chunk_count);
+        }
+
+        for &(chunk_va, chunk_pa, chunk_width, _) in &chunks[..chunk_count] {
+            let _ = self.issued_address(chunk_pa, chunk_width, fault, chunk_va)?;
+        }
+
+        Ok(Some((chunks, chunk_count)))
     }
 
     fn has_overlapping_pending_store(&self, paddr: u64, width: PhysicalWidth) -> bool {
@@ -868,6 +993,30 @@ impl ExtensionHost for HartExtensionHost<'_> {
         Ok(u16::from_le_bytes([b0, b1]))
     }
 
+    fn load_resumable_element(
+        &mut self,
+        vaddr: u64,
+        out: &mut [u8],
+    ) -> Result<(), ExtensionExecError> {
+        let Some((chunks, chunk_count)) =
+            self.prepare_resumable_element(vaddr, out.len(), false)?
+        else {
+            return Ok(());
+        };
+        for &(chunk_va, chunk_pa, chunk_width, out_off) in &chunks[..chunk_count] {
+            let bytes = self.raw_read(
+                chunk_va,
+                chunk_pa,
+                chunk_width,
+                true,
+                ExceptionCause::LoadAccessFault,
+            )?;
+            let w = chunk_width.bytes();
+            out[out_off..out_off + w].copy_from_slice(&bytes[..w]);
+        }
+        Ok(())
+    }
+
     fn store(
         &mut self,
         vaddr: u64,
@@ -897,6 +1046,26 @@ impl ExtensionHost for HartExtensionHost<'_> {
         // store_multi_chunk) so a subsequent fault or handler rejection leaves zero
         // partial backing-memory or MMIO side effects (ADR-0005 §2.2.2).
         self.pending_stores.push((vaddr, paddr, width, padded));
+        Ok(())
+    }
+
+    fn store_resumable_element(
+        &mut self,
+        vaddr: u64,
+        bytes: &[u8],
+    ) -> Result<(), ExtensionExecError> {
+        let Some((chunks, chunk_count)) =
+            self.prepare_resumable_element(vaddr, bytes.len(), true)?
+        else {
+            return Ok(());
+        };
+        for &(chunk_va, chunk_pa, chunk_width, byte_off) in &chunks[..chunk_count] {
+            let w = chunk_width.bytes();
+            let mut padded = [0u8; 8];
+            padded[..w].copy_from_slice(&bytes[byte_off..byte_off + w]);
+            self.pending_stores
+                .push((chunk_va, chunk_pa, chunk_width, padded));
+        }
         Ok(())
     }
 
@@ -1065,6 +1234,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
         self.committed_rollbacks.clear();
         self.element_data_translations_used = 0;
         self.element_data_transactions_used = 0;
+        self.committed_resumable_elements += 1;
         Ok(())
     }
 
@@ -1149,13 +1319,10 @@ impl RiscvCore {
             );
         }
 
-        let is_resumable_claim = matches!(
-            matched.claim.atomicity,
-            ExecutionAtomicity::ElementResumable | ExecutionAtomicity::FaultOnlyFirst
-        );
         let declared_data_budget = desc.budget.data_side_transactions().unwrap_or(u64::MAX);
-        let bounded_turn_limit = (registry.route() == CompositionRoute::Bounded)
-            .then(|| bounded_turn_transaction_limit_with_resumable(self.isa, is_resumable_claim));
+        let bounded_turn_limit = (registry.route() == CompositionRoute::Bounded).then(|| {
+            bounded_turn_transaction_limit_for_composition(self.isa, Some(registry.as_ref()))
+        });
         let fetch_tx_worst_case = worst_case_fetch_transactions(self.isa);
 
         let mut staged = self.state.clone();
@@ -1195,6 +1362,7 @@ impl RiscvCore {
                 fetch_tx_worst_case,
                 element_data_translations_used: 0,
                 element_data_transactions_used: 0,
+                committed_resumable_elements: 0,
                 data_translations_used: 0,
                 data_transactions_used: 0,
                 gpr_destinations: 0,
@@ -1295,6 +1463,16 @@ impl RiscvCore {
                                 {
                                     let _ = host.latch_failure(
                                         "InstructionInProgress is only valid for ElementResumable/FaultOnlyFirst in guest mode"
+                                            .to_string(),
+                                    );
+                                } else if host.bounded_turn_limit.is_none() {
+                                    let _ = host.latch_failure(
+                                        "InstructionInProgress is forbidden on UnboundedNative composition route"
+                                            .to_string(),
+                                    );
+                                } else if host.committed_resumable_elements == 0 {
+                                    let _ = host.latch_failure(
+                                        "InstructionInProgress requires at least one committed resumable element"
                                             .to_string(),
                                     );
                                 } else if host.staged.branch_taken || host.staged.pc != pc_before {

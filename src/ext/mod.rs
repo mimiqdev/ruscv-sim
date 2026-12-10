@@ -739,6 +739,19 @@ pub trait ExtensionState: Any + Send + Sync + fmt::Debug {
     fn xs_status(&self) -> ExtensionStatus {
         ExtensionStatus::Off
     }
+
+    /// Appends per-turn architectural CSR and vector register (`v0..v31`) deltas relative to
+    /// `before` into `csr_writes` and `vrf_writes` for observation (`ProgressRecord` /
+    /// `CommitRecord` / `TrapRecord`).
+    ///
+    /// Implementations should avoid duplicating any CSR address already present in `csr_writes`.
+    fn observe_delta(
+        &self,
+        _before: &dyn ExtensionState,
+        _csr_writes: &mut Vec<crate::csr::CsrAccess>,
+        _vrf_writes: &mut Vec<crate::core::observation::VectorRegisterWrite>,
+    ) {
+    }
 }
 
 /// Default empty state for stateless extensions.
@@ -893,11 +906,40 @@ pub trait ExtensionHost {
     /// lie in reversible RAM before issuing either read, and returns the little-endian `u16`.
     fn load_misaligned_halfword(&mut self, vaddr: u64) -> Result<u16, ExtensionExecError>;
 
+    /// Loads a contiguous `1..=64`-byte resumable element at `vaddr` into `out` using at most
+    /// two 4 KiB page translations, whole-span reversible-RAM preflight before any explicit
+    /// data read, and coalesced naturally aligned `1/2/4/8`-byte bus chunks (`<= 11` chunks for
+    /// legal RVV element lengths).
+    ///
+    /// Valid only for `ElementResumable` or `FaultOnlyFirst` encodings in guest mode.
+    /// Returns `Ok(())` when `out.is_empty()` and latches `SimulatorFailure` for `out.len() > 64`
+    /// or `AtomicInstruction` / Debug Mode callers.
+    fn load_resumable_element(
+        &mut self,
+        vaddr: u64,
+        out: &mut [u8],
+    ) -> Result<(), ExtensionExecError>;
+
     /// Translates `vaddr` and stores `width` bytes through the Hart's physical data port.
     fn store(
         &mut self,
         vaddr: u64,
         width: PhysicalWidth,
+        bytes: &[u8],
+    ) -> Result<(), ExtensionExecError>;
+
+    /// Stages a contiguous `1..=64`-byte resumable element store at `vaddr` from `bytes` using
+    /// at most two 4 KiB page translations, whole-span reversible-RAM & `tohost`-exclusion
+    /// preflight before any write, and coalesced naturally aligned `1/2/4/8`-byte chunks
+    /// (`<= 11` chunks for legal RVV element lengths) committed via
+    /// [`Self::commit_resumable_element`].
+    ///
+    /// Valid only for `ElementResumable` or `FaultOnlyFirst` encodings in guest mode.
+    /// Returns `Ok(())` when `bytes.is_empty()` and latches `SimulatorFailure` for
+    /// `bytes.len() > 64` or `AtomicInstruction` / Debug Mode callers.
+    fn store_resumable_element(
+        &mut self,
+        vaddr: u64,
         bytes: &[u8],
     ) -> Result<(), ExtensionExecError>;
 

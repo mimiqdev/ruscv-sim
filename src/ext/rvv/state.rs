@@ -2,6 +2,8 @@
 
 use std::any::Any;
 
+use crate::core::observation::VectorRegisterWrite;
+use crate::csr::CsrAccess;
 use crate::ext::ExtensionState;
 
 /// Architectural `ELEN` in bits for RVV 1.0 (`V`) on RV64.
@@ -349,5 +351,55 @@ impl ExtensionState for RvvState {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+
+    fn observe_delta(
+        &self,
+        before: &dyn ExtensionState,
+        csr_writes: &mut Vec<CsrAccess>,
+        vrf_writes: &mut Vec<VectorRegisterWrite>,
+    ) {
+        let Some(before) = before.as_any().downcast_ref::<RvvState>() else {
+            return;
+        };
+        if before.vlen != self.vlen {
+            return;
+        }
+        let csr_deltas = [
+            (super::CSR_VSTART, before.vstart, self.vstart),
+            (
+                super::CSR_VXSAT,
+                u64::from(before.vxsat),
+                u64::from(self.vxsat),
+            ),
+            (
+                super::CSR_VXRM,
+                u64::from(before.vxrm),
+                u64::from(self.vxrm),
+            ),
+            (super::CSR_VL, before.vl, self.vl),
+            (super::CSR_VTYPE, before.vtype, self.vtype),
+        ];
+        for (addr, old_value, new_value) in csr_deltas {
+            if old_value != new_value && !csr_writes.iter().any(|c| c.addr == addr) {
+                csr_writes.push(CsrAccess {
+                    addr,
+                    old_value: Some(old_value),
+                    new_value,
+                    wrote: true,
+                });
+            }
+        }
+        for index in 0u8..32 {
+            let before_bytes = before.vreg(index);
+            let after_bytes = self.vreg(index);
+            if before_bytes != after_bytes {
+                vrf_writes.push(VectorRegisterWrite {
+                    index,
+                    before: before_bytes.to_vec(),
+                    after: after_bytes.to_vec(),
+                });
+            }
+        }
     }
 }
