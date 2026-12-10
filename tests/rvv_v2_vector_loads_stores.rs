@@ -1452,19 +1452,41 @@ fn bounded_vs_unbounded_equivalence_disjoint_observations_and_public_elf_path() 
     guest.push(enc_vle(4, 11, WIDTH_32, true));
     guest.push(enc_addi(12, 11, 0x100));
     guest.push(enc_vse(4, 12, WIDTH_32, true));
-    // 2) Strided (stride = 8): vsse32 v4, (x11 + 0x200), x13(=8) -> vlse32 v5, (x11 + 0x200), x13(=8)
-    //    -> vse32 v5, (x11 + 0x280)
+    // 2) Strided (stride = 8): vsse32 v4, (x11 + 0x200), x13(=8) -> verify stride-8 layout
+    //    directly in RAM ([0x200, 0x208, 0x210, 0x218] == [101, 202, 303, 404] and gaps == 0)
+    //    -> vlse32 v5, (x11 + 0x200), x13(=8) -> vse32 v5, (x11 + 0x280)
     guest.push(enc_addi(12, 11, 0x200));
     guest.push(enc_addi(13, 0, 8));
     guest.push(enc_vsse(4, 12, 13, WIDTH_32, true));
+    for (i, expected) in [101i32, 202, 303, 404].iter().enumerate() {
+        guest.push(enc_lw(3, 11, 0x200 + (i as i32) * 8));
+        guest.push(enc_addi(4, 0, *expected));
+        bne_fixups.push(guest.len());
+        guest.push(0);
+    }
+    guest.push(enc_addi(4, 0, 0));
+    for i in 0..3i32 {
+        guest.push(enc_lw(3, 11, 0x204 + i * 8));
+        bne_fixups.push(guest.len());
+        guest.push(0); // bne x3, x4(=0), fail
+    }
     guest.push(enc_vlse(5, 12, 13, WIDTH_32, true));
     guest.push(enc_addi(12, 11, 0x280));
     guest.push(enc_vse(5, 12, WIDTH_32, true));
     // 3) Indexed (16-bit indices in v2): vle16 v2, (x11 + 0x40); vluxei16 v6, (x11), v2;
-    //    vsoxei16 v6, (x11 + 0x300), v2  (reversing twice restores [101, 202, 303, 404]!)
+    //    dump gathered v6 contiguously at 0x2C0 to verify [404, 303, 202, 101] independently
+    //    before scattering v6 via vsoxei16 to 0x300 (restoring [101, 202, 303, 404]!).
     guest.push(enc_addi(12, 11, 0x40));
     guest.push(enc_vle(2, 12, WIDTH_16, true));
     guest.push(enc_vluxei(6, 11, 2, WIDTH_16, true));
+    guest.push(enc_addi(12, 11, 0x2C0));
+    guest.push(enc_vse(6, 12, WIDTH_32, true));
+    for (i, expected) in [404i32, 303, 202, 101].iter().enumerate() {
+        guest.push(enc_lw(3, 11, 0x2C0 + (i as i32) * 4));
+        guest.push(enc_addi(4, 0, *expected));
+        bne_fixups.push(guest.len());
+        guest.push(0);
+    }
     guest.push(enc_addi(12, 11, 0x300));
     guest.push(enc_vsoxei(6, 12, 2, WIDTH_16, true));
     // Verify all 4 words in each of the 3 output buffers (0x100, 0x280, 0x300)
