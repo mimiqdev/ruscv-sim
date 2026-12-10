@@ -4,6 +4,7 @@
 //! `vl`, `vtype`, `vlenb`), configuration instructions (`vsetvli`, `vsetivli`, `vsetvl`),
 //! and §7 vector loads and stores (`LOAD-FP` / `STORE-FP`).
 
+mod int_alu;
 mod mem;
 pub mod state;
 mod vsetvl;
@@ -58,6 +59,7 @@ impl RvvExtension {
         }
         let mut encodings = vsetvl::encoding_claims();
         encodings.extend(mem::encoding_claims());
+        encodings.extend(int_alu::encoding_claims());
         Ok(Self {
             vlen,
             descriptor: ExtensionDescriptor {
@@ -120,7 +122,15 @@ impl IsaExtension for RvvExtension {
         host: &mut dyn ExtensionHost,
     ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
         match instr.raw & 0x7F {
-            0x57 => vsetvl::execute_vset(instr.raw, host),
+            0x57 => {
+                if ((instr.raw >> 12) & 0x7) == 0b111 {
+                    vsetvl::execute_vset(instr.raw, host)
+                } else if int_alu::handles(instr.raw) {
+                    int_alu::execute_int_alu(instr.raw, host)
+                } else {
+                    Err(ExtensionExecError::illegal_instruction())
+                }
+            }
             0x07 | 0x27 => mem::execute_mem(instr.raw, host),
             _ => Err(ExtensionExecError::illegal_instruction()),
         }
