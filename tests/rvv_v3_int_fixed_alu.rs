@@ -1934,3 +1934,219 @@ fn public_elf_rvv_int_fixed_alu_guest_passes() {
         "public ELF RVV V3 Slice A guest must pass"
     );
 }
+
+#[test]
+fn ext_legal_highest_part_overlap_and_illegal_lower_overlap() {
+    // RVV 1.0 §5.2 example: at e32, m8, `vzext.vf4 v0, v6` reads v6..v7 (EMUL_src = 2 >= 1)
+    // and writes v0..v7 (EMUL_dst = 8), so the source occupies the highest-numbered part of vd.
+    let src_bytes: Vec<u8> = (0u8..32)
+        .map(|i| 0x80u8.wrapping_add(i.wrapping_mul(3)))
+        .collect();
+    let prog = [
+        enc_addi(10, 0, 32),
+        enc_vsetvli(0, 10, vtype_bits(false, false, 0, 1)), // e8, m2, vl = 32
+        enc_vle(6, 11, WIDTH_8, true),
+        enc_vsetvli(0, 10, vtype_bits(false, false, 2, 3)), // e32, m8, vl = 32
+        enc_opv(0x12, true, 6, 4, OPMVV, 0),                // vzext.vf4 v0, v6 (legal overlap!)
+        enc_vse(0, 12, WIDTH_32, true),                     // store 32 x u32 to [x12]
+        enc_opv(0x12, true, 4, 4, OPMVV, 0),                // vzext.vf4 v0, v4 (illegal overlap!)
+    ];
+    let (mut core, ram) = setup_core(&prog, CompositionRoute::Bounded, 128, 0x10000);
+    write_ram_bytes(&ram, 0x2000, &src_bytes);
+    core.state_mut().regs[11] = RAM_BASE + 0x2000;
+    core.state_mut().regs[12] = RAM_BASE + 0x2100;
+
+    step_until_pc(&mut core, RAM_BASE + 6 * 4);
+    let out_bytes = read_ram_bytes(&ram, 0x2100, 32 * 4);
+    for (idx, b) in src_bytes.iter().enumerate() {
+        let got = u32::from_le_bytes(out_bytes[idx * 4..idx * 4 + 4].try_into().unwrap());
+        assert_eq!(got, u32::from(*b), "vzext.vf4 v0, v6 lane {idx}");
+    }
+
+    // `vzext.vf4 v0, v4` overlaps a non-highest part of v0..v7 and must trap.
+    let trap_res = core.step_transition(false);
+    assert!(matches!(
+        trap_res.outcome,
+        StepOutcome::TrapEntered(info) if info.cause == Trap::Exception(ExceptionCause::IllegalInstruction)
+    ));
+}
+
+#[test]
+fn int_alu_descriptor_claims_exclude_reserved_selectors_and_fixed_bits() {
+    let ext = rvv_extension_128();
+    let claims = &ext.descriptor().encodings;
+    let is_claimed = |word: u32| claims.iter().any(|c| c.matches(word));
+
+    // Integer extensions (funct6 = 0x12, OPMVV): only vs1 in 2..=7 are claimed.
+    for vs1 in 2u32..=7 {
+        assert!(
+            is_claimed(enc_opv(0x12, true, 4, vs1, OPMVV, 2)),
+            "vs1={vs1} must be claimed"
+        );
+    }
+    for vs1 in [0u32, 1, 8, 15, 31] {
+        assert!(
+            !is_claimed(enc_opv(0x12, true, 4, vs1, OPMVV, 2)),
+            "reserved VXUNARY0 vs1={vs1} must NOT be claimed"
+        );
+    }
+
+    // vadc/vsbc require vm = 0; vm = 1 is reserved.
+    assert!(is_claimed(enc_opv(0x10, false, 2, 1, OPIVV, 3)));
+    assert!(!is_claimed(enc_opv(0x10, true, 2, 1, OPIVV, 3)));
+    assert!(is_claimed(enc_opv(0x12, false, 2, 1, OPIVX, 3)));
+    assert!(!is_claimed(enc_opv(0x12, true, 2, 1, OPIVX, 3)));
+
+    // vmerge uses vm = 0 (any vs2); vmv.v.* uses vm = 1, vs2 = 0 (vm = 1, vs2 != 0 is reserved).
+    assert!(is_claimed(enc_opv(0x17, false, 5, 1, OPIVV, 3)));
+    assert!(is_claimed(enc_opv(0x17, true, 0, 1, OPIVI, 3)));
+    assert!(!is_claimed(enc_opv(0x17, true, 5, 1, OPIVI, 3)));
+}
+
+#[test]
+fn cross_compiled_rvv_v3_guest_runs_on_public_elf_path() {
+    use std::process::Command;
+
+    // Real RVV 1.0 assembly mnemonics (no local Rust instruction encoders).
+    // Computes a checksum across V3 integer ALU, fixed-point saturation, mask ops,
+    // reductions, slides, and scalar extraction, writing 1 to tohost (0x8000_1000) iff exact.
+    // Expected result:
+    //   v1 = [1, 2, 3, 4] via vid.v + vadd.vi(1)
+    //   v2 = v1 * 3 = [3, 6, 9, 12] via vmul.vx
+    //   v3 = vslide1up.vx v2, 5 = [5, 3, 6, 9]
+    //   v4 = vadd.vv v2, v3 = [8, 9, 15, 21]
+    //   v0 = vmsgt.vi v4, 8 -> mask bits [0, 1, 1, 1] -> vcpop.m = 3
+    //   v5 = vredsum.vs v4, v1[0]=1 -> lane 0 = 1 + 8 + 9 + 15 + 21 = 54
+    //   v6 = vsaddu.vi [0xFFFF_FFFF, ...], 1 (via vmv.v.i -1 + vsaddu.vi 1) -> saturates, vxsat = 1
+    //   checksum = (54 << 4) | (3 << 1) | 1 = 871
+    let asm_src = r#"
+.section .text
+.globl _start
+_start:
+    # Enable mstatus.VS = Initial (0x600)
+    csrr t0, mstatus
+    li t1, 0x600
+    or t0, t0, t1
+    csrw mstatus, t0
+
+    vsetivli t0, 4, e32, m1, ta, ma
+    vid.v v1
+    vadd.vi v1, v1, 1
+
+    li a1, 3
+    vmul.vx v2, v1, a1
+
+    li a2, 5
+    vslide1up.vx v3, v2, a2
+
+    vadd.vv v4, v2, v3
+
+    vmsgt.vi v0, v4, 8
+    vcpop.m s1, v0
+
+    vredsum.vs v5, v4, v1
+    vmv.x.s s2, v5
+
+    vmv.v.i v6, -1
+    vsaddu.vi v6, v6, 1
+    csrr s3, vxsat
+
+    slli s4, s2, 4
+    slli s5, s1, 1
+    or s4, s4, s5
+    or s4, s4, s3
+
+    li s6, 871
+    li t2, 0x80001000
+    bne s4, s6, 1f
+    li t3, 1
+    sd t3, 0(t2)
+2:  j 2b
+1:  li t3, 3
+    sd t3, 0(t2)
+3:  j 3b
+"#;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("ruscv_sim_rvv_v3_cross_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let src_path = tmp_dir.join("guest.S");
+    let obj_path = tmp_dir.join("guest.o");
+    let bin_path = tmp_dir.join("guest.bin");
+    std::fs::write(&src_path, asm_src).unwrap();
+
+    let prefix = std::env::var("RISCV_PREFIX").unwrap_or_else(|_| "riscv64-unknown-elf-".into());
+    let gnu_ok = Command::new(format!("{prefix}as"))
+        .args(["-march=rv64gcv", "-mabi=lp64d"])
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&obj_path)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+        && Command::new(format!("{prefix}objcopy"))
+            .args(["-O", "binary", "-j", ".text"])
+            .arg(&obj_path)
+            .arg(&bin_path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    let assembled = gnu_ok
+        || (Command::new("llvm-mc")
+            .args(["--triple=riscv64", "--mattr=+v", "--filetype=obj"])
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&obj_path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+            && Command::new("llvm-objcopy")
+                .args(["-O", "binary", "-j", ".text"])
+                .arg(&obj_path)
+                .arg(&bin_path)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false));
+
+    if !assembled {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        if std::env::var_os("CI").is_some() {
+            panic!("neither {prefix}as+objcopy nor llvm-mc+llvm-objcopy available in CI");
+        }
+        return;
+    }
+
+    let text_bytes = std::fs::read(&bin_path).unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert!(
+        !text_bytes.is_empty() && text_bytes.len().is_multiple_of(4),
+        "assembled RVV guest .text must be non-empty 32-bit instructions"
+    );
+    let words: Vec<u32> = text_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_le_bytes(c))
+        .collect();
+
+    let elf_bytes = common::public_elf::elf_with_signature(
+        &words,
+        0,
+        common::public_elf::BASE,
+        Some(common::public_elf::TOHOST),
+        None,
+        0x4000,
+    );
+    let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
+    let mut cfg = MachineConfig::new(PlatformKind::Native);
+    cfg.isa = IsaProfile::Rva23Scalar;
+    cfg.extensions = vec![rvv_extension_128()];
+    let res =
+        load_and_run_image_with_config_and_rx(image, cfg, Some(500), None, None, false, None, None)
+            .unwrap();
+    assert!(!res.timed_out && res.error.is_none());
+    assert_eq!(
+        res.exit_code, 0,
+        "cross-compiled RVV 1.0 assembly guest must pass"
+    );
+}

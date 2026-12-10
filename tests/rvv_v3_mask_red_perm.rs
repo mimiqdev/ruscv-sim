@@ -1424,3 +1424,151 @@ fn public_elf_guest_verifies_mask_reductions_moves_slides_gathers_and_compress()
     assert!(!res.timed_out && res.error.is_none());
     assert_eq!(res.exit_code, 0, "public ELF RVV Slice B guest must pass");
 }
+
+#[test]
+fn whole_reg_move_sew32_vstart_scales_by_sew_and_vmv_s_x_writes_when_vstart_lt_vl() {
+    // Prepare distinct source (v4) and destination (v8..v11) bytes.
+    let src_bytes: [u8; 16] = [
+        0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE,
+        0xAF,
+    ];
+    let dst_bytes: [u8; 16] = [
+        0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E,
+        0x5F,
+    ];
+
+    // 1) VLEN=128, SEW=32 -> evl = 128/32 = 4.
+    //    vmv1r.v v8, v4 with vstart = 1 must keep bytes 0..4 of v8 intact and copy bytes 4..16.
+    // 2) vmv1r.v v9, v4 with vstart = 4 (>= evl) must keep all 16 bytes of v9 intact.
+    // 3) vmv.s.x v10, x16 with vl = 4, vstart = 1 must write element 0 and clear vstart.
+    // 4) vmv.s.x v11, x16 with vl = 4, vstart = 4 must leave element 0 at sentinel and clear vstart.
+    let prog = [
+        enc_vsetvli(0, 10, vtype_bits(false, false, 2, 0)), // e32, m1, vl = 4
+        enc_vle(4, 11, WIDTH_32, true),                     // v4 = src_bytes (16 bytes)
+        enc_vle(8, 12, WIDTH_32, true),                     // v8 = dst_bytes (16 bytes)
+        enc_vle(9, 12, WIDTH_32, true),                     // v9 = dst_bytes (16 bytes)
+        enc_vle(10, 12, WIDTH_32, true),                    // v10 = dst_bytes (elem0 = 0x53525150)
+        enc_vle(11, 12, WIDTH_32, true),                    // v11 = dst_bytes (elem0 = 0x53525150)
+        // Case 1: vstart = 1, vmv1r.v v8, v4
+        enc_vmvnr(1, 8, 4),
+        enc_vse(8, 14, WIDTH_32, true),
+        // Case 2: vstart = 4, vmv1r.v v9, v4
+        enc_vmvnr(1, 9, 4),
+        enc_vse(9, 15, WIDTH_32, true),
+        // Case 3: vl = 4, vstart = 1, vmv.s.x v10, x16
+        enc_vmv_s_x(10, 16),
+        enc_vse(10, 18, WIDTH_32, true),
+        // Case 4: vl = 4, vstart = 4, vmv.s.x v11, x16
+        enc_vmv_s_x(11, 16),
+        enc_vse(11, 20, WIDTH_32, true),
+    ];
+    let (mut core, ram) = setup_core(
+        &prog,
+        IsaProfile::Rv64imafdc,
+        CompositionRoute::Bounded,
+        128,
+        0x10000,
+    );
+    {
+        let mut m = ram.lock().unwrap();
+        for i in 0..16 {
+            m.write_byte(0x2000 + i as u64, src_bytes[i]).unwrap();
+            m.write_byte(0x2020 + i as u64, dst_bytes[i]).unwrap();
+        }
+    }
+    core.state_mut().regs[10] = 4;
+    core.state_mut().regs[11] = RAM_BASE + 0x2000;
+    core.state_mut().regs[12] = RAM_BASE + 0x2020;
+    core.state_mut().regs[14] = RAM_BASE + 0x2040;
+    core.state_mut().regs[15] = RAM_BASE + 0x2060;
+    core.state_mut().regs[16] = 0x1234_5678;
+    core.state_mut().regs[18] = RAM_BASE + 0x2080;
+    core.state_mut().regs[20] = RAM_BASE + 0x20A0;
+
+    // Retire setup loads (6 instructions)
+    step_n(&mut core, 6);
+
+    // Case 1: vstart = 1, vmv1r.v v8, v4 + vse
+    write_vstart(&mut core, 1);
+    step_n(&mut core, 1);
+    assert_eq!(read_vstart(&core), 0, "vmv1r.v vstart=1 must clear vstart");
+    step_n(&mut core, 1);
+
+    // Case 2: vstart = 4, vmv1r.v v9, v4 + vse
+    write_vstart(&mut core, 4);
+    step_n(&mut core, 1);
+    assert_eq!(read_vstart(&core), 0, "vmv1r.v vstart=4 must clear vstart");
+    step_n(&mut core, 1);
+
+    // Case 3: vl = 4, vstart = 1, vmv.s.x v10, x16 + vse
+    write_vstart(&mut core, 1);
+    step_n(&mut core, 1);
+    assert_eq!(read_vstart(&core), 0, "vmv.s.x vstart=1 must clear vstart");
+    step_n(&mut core, 1);
+
+    // Case 4: vl = 4, vstart = 4, vmv.s.x v11, x16 + vse
+    write_vstart(&mut core, 4);
+    step_n(&mut core, 1);
+    assert_eq!(read_vstart(&core), 0, "vmv.s.x vstart=4 must clear vstart");
+    step_n(&mut core, 1);
+
+    let m = ram.lock().unwrap();
+    // Check Case 1: bytes 0..4 preserved from dst_bytes, bytes 4..16 copied from src_bytes.
+    for i in 0..16 {
+        let got = m.read_byte(0x2040 + i as u64).unwrap();
+        let exp = if i < 4 { dst_bytes[i] } else { src_bytes[i] };
+        assert_eq!(got, exp, "vmv1r.v SEW=32 vstart=1 byte {i}");
+    }
+    // Check Case 2: vstart == evl (4) leaves all 16 bytes of v9 intact.
+    for (i, &exp) in dst_bytes.iter().enumerate() {
+        let got = m.read_byte(0x2060 + i as u64).unwrap();
+        assert_eq!(got, exp, "vmv1r.v SEW=32 vstart=4 byte {i}");
+    }
+    // Check Case 3: vmv.s.x with 0 < vstart < vl writes element 0.
+    assert_eq!(
+        m.read_word(0x2080).unwrap(),
+        0x1234_5678,
+        "vmv.s.x vstart=1 < vl=4 must update element 0"
+    );
+    // Check Case 4: vmv.s.x with vstart == vl leaves element 0 at sentinel.
+    assert_eq!(
+        m.read_word(0x20A0).unwrap(),
+        0x5352_5150,
+        "vmv.s.x vstart=4 == vl must leave element 0 unchanged"
+    );
+}
+
+#[test]
+fn mask_perm_descriptor_claims_exclude_reserved_fixed_bits() {
+    let ext = rvv_extension_128();
+    let claims = &ext.descriptor().encodings;
+    let is_claimed = |word: u32| claims.iter().any(|c| c.matches(word));
+
+    // Mask-register logical (funct6 = 0x18..=0x1F, OPMVV): vm = 1 only.
+    for funct6 in 0x18u32..=0x1F {
+        assert!(is_claimed(enc_opv(funct6, true, 2, 1, FUNCT3_OPMVV, 3)));
+        assert!(
+            !is_claimed(enc_opv(funct6, false, 2, 1, FUNCT3_OPMVV, 3)),
+            "mask-logical funct6={funct6:#x} with vm=0 must NOT be claimed"
+        );
+    }
+
+    // vid.v (funct6 = 0x14, OPMVV, vs1 = 0x11): vs2 = 0 only (both vm=0 and vm=1 legal).
+    assert!(is_claimed(enc_opv(0x14, true, 0, 0x11, FUNCT3_OPMVV, 3)));
+    assert!(is_claimed(enc_opv(0x14, false, 0, 0x11, FUNCT3_OPMVV, 3)));
+    assert!(!is_claimed(enc_opv(0x14, true, 1, 0x11, FUNCT3_OPMVV, 3)));
+
+    // vcompress.vm (funct6 = 0x17, OPMVV): vm = 1 only.
+    assert!(is_claimed(enc_opv(0x17, true, 2, 1, FUNCT3_OPMVV, 3)));
+    assert!(!is_claimed(enc_opv(0x17, false, 2, 1, FUNCT3_OPMVV, 3)));
+
+    // vmv{1,2,4,8}r.v (funct6 = 0x27, OPIVI): vm = 1 only.
+    assert!(is_claimed(enc_opv(0x27, true, 2, 0, FUNCT3_OPIVI, 3)));
+    assert!(!is_claimed(enc_opv(0x27, false, 2, 0, FUNCT3_OPIVI, 3)));
+
+    // vmv.x.s (funct6 = 0x10, OPMVV, vs1 = 0) and vmv.s.x (funct6 = 0x10, OPMVX, vs2 = 0): vm = 1 only.
+    assert!(is_claimed(enc_opv(0x10, true, 2, 0, FUNCT3_OPMVV, 3)));
+    assert!(!is_claimed(enc_opv(0x10, false, 2, 0, FUNCT3_OPMVV, 3)));
+    assert!(is_claimed(enc_opv(0x10, true, 0, 2, FUNCT3_OPMVX, 3)));
+    assert!(!is_claimed(enc_opv(0x10, false, 0, 2, FUNCT3_OPMVX, 3)));
+}

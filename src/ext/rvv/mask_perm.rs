@@ -48,9 +48,9 @@ const FUNCT6_VWREDSUM: u8 = 0x31;
 pub(super) fn encoding_claims() -> Vec<EncodingClaim> {
     let mut claims = Vec::with_capacity(38);
 
-    // Mask-register logical (`OPMVV`, funct6 = 0x18..=0x1F).
+    // Mask-register logical (`OPMVV`, funct6 = 0x18..=0x1F, vm = 1).
     for funct6 in FUNCT6_VMANDN..=FUNCT6_VMXNOR {
-        claims.push(claim_funct6_funct3(funct6, FUNCT3_OPMVV));
+        claims.push(claim_funct6_vm1_funct3(funct6, FUNCT3_OPMVV));
     }
 
     // Single-width integer reductions (`OPMVV`, funct6 = 0x00..=0x07).
@@ -62,25 +62,46 @@ pub(super) fn encoding_claims() -> Vec<EncodingClaim> {
     claims.push(claim_funct6_funct3(FUNCT6_VWREDSUMU, FUNCT3_OPIVV));
     claims.push(claim_funct6_funct3(FUNCT6_VWREDSUM, FUNCT3_OPIVV));
 
-    // `vmv.x.s`, `vcpop.m`, `vfirst.m` (`OPMVV`, funct6 = 0x10, vs1 in {0, 0x10, 0x11}).
-    for vs1 in [0b00000u8, 0b10000, 0b10001] {
+    // `vmv.x.s` (`OPMVV`, funct6 = 0x10, vm = 1, vs1 = 0).
+    claims.push(claim_funct6_vm1_vs1_funct3(
+        FUNCT6_VWXUNARY0,
+        0b00000,
+        FUNCT3_OPMVV,
+    ));
+    // `vcpop.m`, `vfirst.m` (`OPMVV`, funct6 = 0x10, vs1 in {0x10, 0x11}).
+    for vs1 in [0b10000u8, 0b10001] {
         claims.push(claim_funct6_vs1_funct3(FUNCT6_VWXUNARY0, vs1, FUNCT3_OPMVV));
     }
 
-    // `vmv.s.x` (`OPMVX`, funct6 = 0x10, vs2 = 0).
+    // `vmv.s.x` (`OPMVX`, funct6 = 0x10, vm = 1, vs2 = 0).
     claims.push(EncodingClaim::new_32(
-        0xFDF0_707F,
-        (u32::from(FUNCT6_VWXUNARY0) << 26) | (u32::from(FUNCT3_OPMVX) << 12) | OPCODE_OPV,
+        0xFFF0_707F,
+        (u32::from(FUNCT6_VWXUNARY0) << 26)
+            | (1 << 25)
+            | (u32::from(FUNCT3_OPMVX) << 12)
+            | OPCODE_OPV,
     ));
 
-    // `vmsbf.m`, `vmsof.m`, `vmsif.m`, `viota.m`, `vid.v` (`OPMVV`, funct6 = 0x14, vs1 in {1,2,3,0x10,0x11}).
-    for vs1 in [0b00001u8, 0b00010, 0b00011, 0b10000, 0b10001] {
+    // `vmsbf.m`, `vmsof.m`, `vmsif.m`, `viota.m` (`OPMVV`, funct6 = 0x14, vs1 in {1,2,3,0x10}).
+    for vs1 in [0b00001u8, 0b00010, 0b00011, 0b10000] {
         claims.push(claim_funct6_vs1_funct3(FUNCT6_VMUNARY0, vs1, FUNCT3_OPMVV));
     }
+    // `vid.v` (`OPMVV`, funct6 = 0x14, vs2 = 0, vs1 = 0x11).
+    claims.push(EncodingClaim::new_32(
+        0xFDFF_F07F,
+        (u32::from(FUNCT6_VMUNARY0) << 26)
+            | (0b10001u32 << 15)
+            | (u32::from(FUNCT3_OPMVV) << 12)
+            | OPCODE_OPV,
+    ));
 
-    // Whole-register moves `vmv{1,2,4,8}r.v` (`OPIVI`, funct6 = 0x27, simm5 in {0,1,3,7}).
+    // Whole-register moves `vmv{1,2,4,8}r.v` (`OPIVI`, funct6 = 0x27, vm = 1, simm5 in {0,1,3,7}).
     for simm5 in [0u8, 1, 3, 7] {
-        claims.push(claim_funct6_vs1_funct3(FUNCT6_VMVNR, simm5, FUNCT3_OPIVI));
+        claims.push(claim_funct6_vm1_vs1_funct3(
+            FUNCT6_VMVNR,
+            simm5,
+            FUNCT3_OPIVI,
+        ));
     }
 
     // Slides (`vslideup`, `vslidedown`, `vslide1up`, `vslide1down`).
@@ -97,8 +118,8 @@ pub(super) fn encoding_claims() -> Vec<EncodingClaim> {
     claims.push(claim_funct6_funct3(FUNCT6_VRGATHER, FUNCT3_OPIVI));
     claims.push(claim_funct6_funct3(FUNCT6_VSLIDEUP_OR_EI16, FUNCT3_OPIVV));
 
-    // Compress (`vcompress.vm`).
-    claims.push(claim_funct6_funct3(FUNCT6_VCOMPRESS, FUNCT3_OPMVV));
+    // Compress (`vcompress.vm`, vm = 1).
+    claims.push(claim_funct6_vm1_funct3(FUNCT6_VCOMPRESS, FUNCT3_OPMVV));
 
     claims
 }
@@ -112,10 +133,30 @@ const fn claim_funct6_funct3(funct6: u8, funct3: u8) -> EncodingClaim {
 }
 
 #[inline]
+const fn claim_funct6_vm1_funct3(funct6: u8, funct3: u8) -> EncodingClaim {
+    EncodingClaim::new_32(
+        0xFE00_707F,
+        ((funct6 as u32) << 26) | (1 << 25) | ((funct3 as u32) << 12) | OPCODE_OPV,
+    )
+}
+
+#[inline]
 const fn claim_funct6_vs1_funct3(funct6: u8, vs1: u8, funct3: u8) -> EncodingClaim {
     EncodingClaim::new_32(
         0xFC0F_F07F,
         ((funct6 as u32) << 26) | ((vs1 as u32) << 15) | ((funct3 as u32) << 12) | OPCODE_OPV,
+    )
+}
+
+#[inline]
+const fn claim_funct6_vm1_vs1_funct3(funct6: u8, vs1: u8, funct3: u8) -> EncodingClaim {
+    EncodingClaim::new_32(
+        0xFE0F_F07F,
+        ((funct6 as u32) << 26)
+            | (1 << 25)
+            | ((vs1 as u32) << 15)
+            | ((funct3 as u32) << 12)
+            | OPCODE_OPV,
     )
 }
 
@@ -125,6 +166,7 @@ pub(super) const fn handles(raw: u32) -> bool {
         return false;
     }
     let funct6 = ((raw >> 26) & 0x3F) as u8;
+    let vm = ((raw >> 25) & 1) != 0;
     let vs2 = ((raw >> 20) & 0x1F) as u8;
     let vs1 = ((raw >> 15) & 0x1F) as u8;
     let funct3 = ((raw >> 12) & 0x07) as u8;
@@ -134,16 +176,17 @@ pub(super) const fn handles(raw: u32) -> bool {
             FUNCT6_VRGATHER | FUNCT6_VSLIDEUP_OR_EI16 | FUNCT6_VWREDSUMU | FUNCT6_VWREDSUM
         ),
         FUNCT3_OPMVV => match funct6 {
-            FUNCT6_VREDSUM..=FUNCT6_VREDMAX | FUNCT6_VCOMPRESS | FUNCT6_VMANDN..=FUNCT6_VMXNOR => {
-                true
+            FUNCT6_VREDSUM..=FUNCT6_VREDMAX => true,
+            FUNCT6_VCOMPRESS | FUNCT6_VMANDN..=FUNCT6_VMXNOR => vm,
+            FUNCT6_VWXUNARY0 => (vs1 == 0b00000 && vm) || matches!(vs1, 0b10000 | 0b10001),
+            FUNCT6_VMUNARY0 => {
+                matches!(vs1, 0b00001 | 0b00010 | 0b00011 | 0b10000) || (vs1 == 0b10001 && vs2 == 0)
             }
-            FUNCT6_VWXUNARY0 => matches!(vs1, 0b00000 | 0b10000 | 0b10001),
-            FUNCT6_VMUNARY0 => matches!(vs1, 0b00001 | 0b00010 | 0b00011 | 0b10000 | 0b10001),
             _ => false,
         },
         FUNCT3_OPIVI => match funct6 {
             FUNCT6_VRGATHER | FUNCT6_VSLIDEUP_OR_EI16 | FUNCT6_VSLIDEDOWN => true,
-            FUNCT6_VMVNR => matches!(vs1, 0 | 1 | 3 | 7),
+            FUNCT6_VMVNR => vm && matches!(vs1, 0 | 1 | 3 | 7),
             _ => false,
         },
         FUNCT3_OPIVX => matches!(
@@ -152,7 +195,7 @@ pub(super) const fn handles(raw: u32) -> bool {
         ),
         FUNCT3_OPMVX => match funct6 {
             FUNCT6_VSLIDEUP_OR_EI16 | FUNCT6_VSLIDEDOWN => true,
-            FUNCT6_VWXUNARY0 => vs2 == 0,
+            FUNCT6_VWXUNARY0 => vm && vs2 == 0,
             _ => false,
         },
         _ => false,
@@ -692,7 +735,7 @@ fn exec_vmv_s_x(
     let state = rvv_state_mut(host)?;
     let (sew_bits, _, _) = require_valid_vtype(state)?;
     let vstart_in = state.vstart();
-    let wrote_elem = vstart_in == 0 && state.vl() > 0;
+    let wrote_elem = vstart_in < state.vl();
     if wrote_elem {
         write_elem_sew(state, op.vd, 0, sew_bits, scalar);
     }
@@ -718,12 +761,25 @@ fn exec_whole_reg_move(
     let state = rvv_state_mut(host)?;
     let vlenb = state.vlenb() as usize;
     let total_bytes = usize::from(n) * vlenb;
-    let vstart = state.vstart() as usize;
+    // RVV 1.0 §16.6: whole-register moves execute even when `vill` is set, operating as if
+    // `EEW = SEW`, `EMUL = NREG`, and `evl = NREG * VLEN / SEW` (with `vsew = 0 => SEW = 8`
+    // when `vill` is set via `vsetvl*`).
+    let eew_bytes = if state.vill() {
+        1usize
+    } else {
+        match state.sew_bits() {
+            Some(bits) => usize::from(bits / 8),
+            None => 1usize,
+        }
+    };
+    let evl = (total_bytes / eew_bytes) as u64;
+    let vstart = state.vstart();
 
-    if vstart < total_bytes && op.vd != op.vs2 {
+    if vstart < evl && op.vd != op.vs2 {
+        let byte_start = (vstart as usize) * eew_bytes;
         let src_snap = snapshot_reg_group(state, op.vs2, n);
-        let first_reg = vstart / vlenb;
-        let first_off = vstart % vlenb;
+        let first_reg = byte_start / vlenb;
+        let first_off = byte_start % vlenb;
         for r in first_reg..usize::from(n) {
             let start_in_reg = if r == first_reg { first_off } else { 0 };
             let src_start = r * vlenb + start_in_reg;

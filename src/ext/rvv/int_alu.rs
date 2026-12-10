@@ -52,18 +52,12 @@ const ENCODING_TABLE: &[(u8, u8)] = &[
     (0x29, FUNCT3_OPIVV), // vsra.vv
     (0x29, FUNCT3_OPIVX), // vsra.vx
     (0x29, FUNCT3_OPIVI), // vsra.vi
-    (0x17, FUNCT3_OPIVV), // vmerge.vvm / vmv.v.v
-    (0x17, FUNCT3_OPIVX), // vmerge.vxm / vmv.v.x
-    (0x17, FUNCT3_OPIVI), // vmerge.vim / vmv.v.i
-    // Carry / borrow
-    (0x10, FUNCT3_OPIVV), // vadc.vvm
-    (0x10, FUNCT3_OPIVX), // vadc.vxm
-    (0x10, FUNCT3_OPIVI), // vadc.vim
+    // vmerge (vm = 0) / vmv.v.* (vm = 1, vs2 = 0) and vadc/vsbc (vm = 0) are emitted with
+    // exact fixed-bit masks in `encoding_claims()` below.
+    // Carry / borrow with mask destination (both vm = 0 and vm = 1 are legal)
     (0x11, FUNCT3_OPIVV), // vmadc.vvm / vmadc.vv
     (0x11, FUNCT3_OPIVX), // vmadc.vxm / vmadc.vx
     (0x11, FUNCT3_OPIVI), // vmadc.vim / vmadc.vi
-    (0x12, FUNCT3_OPIVV), // vsbc.vvm
-    (0x12, FUNCT3_OPIVX), // vsbc.vxm
     (0x13, FUNCT3_OPIVV), // vmsbc.vvm / vmsbc.vv
     (0x13, FUNCT3_OPIVX), // vmsbc.vxm / vmsbc.vx
     // Integer compare
@@ -126,8 +120,7 @@ const ENCODING_TABLE: &[(u8, u8)] = &[
     (0x2F, FUNCT3_OPIVV), // vnclip.wv
     (0x2F, FUNCT3_OPIVX), // vnclip.wx
     (0x2F, FUNCT3_OPIVI), // vnclip.wi
-    // Integer extensions (VXUNARY0)
-    (0x12, FUNCT3_OPMVV), // vzext.vf{2,4,8} / vsext.vf{2,4,8}
+    // Integer extensions (VXUNARY0, funct6 = 0x12, vs1 in 2..=7) are emitted in `encoding_claims()`.
     // Integer multiply, divide, MACC (OPMVV / OPMVX)
     (0x20, FUNCT3_OPMVV), // vdivu.vv
     (0x20, FUNCT3_OPMVX), // vdivu.vx
@@ -187,7 +180,7 @@ const ENCODING_TABLE: &[(u8, u8)] = &[
 
 /// Returns all `OP-V` encoding claims owned by `int_alu`.
 pub(super) fn encoding_claims() -> Vec<EncodingClaim> {
-    ENCODING_TABLE
+    let mut claims: Vec<EncodingClaim> = ENCODING_TABLE
         .iter()
         .map(|&(funct6, funct3)| {
             EncodingClaim::new_32(
@@ -195,19 +188,65 @@ pub(super) fn encoding_claims() -> Vec<EncodingClaim> {
                 (u32::from(funct6) << 26) | (u32::from(funct3) << 12) | OPCODE_OP_V,
             )
         })
-        .collect()
+        .collect();
+
+    // `vmerge.{vvm,vxm,vim}` (`funct6 = 0x17`, `vm = 0`) and `vmv.v.{v,x,i}` (`funct6 = 0x17`, `vm = 1`, `vs2 = 0`).
+    for funct3 in [FUNCT3_OPIVV, FUNCT3_OPIVX, FUNCT3_OPIVI] {
+        claims.push(EncodingClaim::new_32(
+            0xFE00_707F,
+            (0x17u32 << 26) | (u32::from(funct3) << 12) | OPCODE_OP_V,
+        ));
+        claims.push(EncodingClaim::new_32(
+            0xFFF0_707F,
+            (0x17u32 << 26) | (1 << 25) | (u32::from(funct3) << 12) | OPCODE_OP_V,
+        ));
+    }
+
+    // `vadc.{vvm,vxm,vim}` (`funct6 = 0x10`, `vm = 0`) and `vsbc.{vvm,vxm}` (`funct6 = 0x12`, `vm = 0`).
+    for (funct6, funct3) in [
+        (0x10u8, FUNCT3_OPIVV),
+        (0x10, FUNCT3_OPIVX),
+        (0x10, FUNCT3_OPIVI),
+        (0x12, FUNCT3_OPIVV),
+        (0x12, FUNCT3_OPIVX),
+    ] {
+        claims.push(EncodingClaim::new_32(
+            0xFE00_707F,
+            (u32::from(funct6) << 26) | (u32::from(funct3) << 12) | OPCODE_OP_V,
+        ));
+    }
+
+    // Integer extensions `vzext.vf{2,4,8}` / `vsext.vf{2,4,8}` (`OPMVV`, `funct6 = 0x12`, `vs1 in 2..=7`).
+    for vs1 in 2u32..=7 {
+        claims.push(EncodingClaim::new_32(
+            0xFC0F_F07F,
+            (0x12u32 << 26) | (vs1 << 15) | (u32::from(FUNCT3_OPMVV) << 12) | OPCODE_OP_V,
+        ));
+    }
+
+    claims
 }
 
-/// Returns `true` when `raw` matches one of `int_alu`'s claimed `(funct6, funct3)` pairs.
+/// Returns `true` when `raw` matches one of `int_alu`'s claimed encodings.
 #[inline]
 pub(super) fn handles(raw: u32) -> bool {
     if (raw & 0x7F) != OPCODE_OP_V {
         return false;
     }
     let funct6 = ((raw >> 26) & 0x3F) as u8;
+    let vm = ((raw >> 25) & 1) != 0;
+    let vs2 = ((raw >> 20) & 0x1F) as u8;
+    let vs1 = ((raw >> 15) & 0x1F) as u8;
     let funct3 = ((raw >> 12) & 0x7) as u8;
-    decode_op(funct6, funct3, ((raw >> 15) & 0x1F) as u8).is_some()
-        || (funct3 == FUNCT3_OPMVV && funct6 == 0x12)
+    if matches!(funct3, FUNCT3_OPIVV | FUNCT3_OPIVX | FUNCT3_OPIVI) {
+        if funct6 == 0x17 && vm && vs2 != 0 {
+            return false;
+        }
+        if (funct6 == 0x10 || (funct6 == 0x12 && funct3 != FUNCT3_OPIVI)) && vm {
+            return false;
+        }
+    }
+    decode_op(funct6, funct3, vs1).is_some()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -589,8 +628,11 @@ fn decode_and_validate(raw: u32, state: &RvvState) -> Result<DecodedInstr, Exten
             if !vd.is_multiple_of(base_span) || !vs2.is_multiple_of(src_span) {
                 return Err(ExtensionExecError::illegal_instruction());
             }
-            // RVV 1.0 §11.15: destination cannot overlap source at all.
-            if ranges_overlap(vd, base_span, vs2, src_span) {
+            // RVV 1.0 §5.2: `EEW_dest > EEW_src` overlap is legal iff `EMUL_src >= 1`
+            // and `vs2` occupies the highest-numbered part of `vd`.
+            if ranges_overlap(vd, base_span, vs2, src_span)
+                && !(src_emul_8 >= 8 && (vd + base_span) == (vs2 + src_span))
+            {
                 return Err(ExtensionExecError::illegal_instruction());
             }
         }
