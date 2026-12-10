@@ -11,6 +11,7 @@
 //! outside RAM) stops the batch at the exact pre-instruction boundary so the
 //! single-step engine handles it with full architectural fidelity (ADR-0001 §1).
 
+use super::ext_exec::{ExtAttempt, HostMemory};
 use super::fast_fp::{exec_fp_compute, FpSubOp};
 use super::translation::{AccessKind, SoftwareTlb};
 use super::{CoreState, PrivilegeMode, RiscvCore};
@@ -18,6 +19,7 @@ use crate::csr::mstatus;
 use crate::decode::{
     DecodedInstruction, FpFormat, FpOp, Funct3, InstructionDecoder, IntWidth, Opcode,
 };
+use crate::ext::MatchedExtension;
 use crate::fpu::Fpr;
 use crate::isa::rv64c::{CompressedDecoder, ZcaProfile};
 use crate::machine::IsaProfile;
@@ -117,6 +119,9 @@ enum FastOpKind {
     // Phase 2 ratified extension lowered scalar ops:
     // `op.rm < 128` -> `FastScalarRrOp`, `op.rm >= 128` -> `FastScalarImmOp` (imm in `op.imm`).
     ExtScalar,
+    // In-batch ratified non-memory register extension call via the single authoritative
+    // `ExtensionHost` (`HostMemory::Denied`). Always a block terminator.
+    ExtCall,
 }
 
 impl FastOpKind {
@@ -132,6 +137,7 @@ impl FastOpKind {
                 | Self::Bgeu
                 | Self::Jal
                 | Self::Jalr
+                | Self::ExtCall
         )
     }
 }
@@ -399,27 +405,52 @@ impl FastBlockCache {
     /// instruction straddling a 4 KiB boundary (`offset == 0xFFE`) so single-step
     /// translates both parcels independently. Returns `true` if at least one
     /// fast-path op was cached at `slot_idx`.
+    /// Attempts to encode an unclaimed extension instruction into a `FastOp`
+    /// (`ExtScalar` for optional scalar lowering, or `ExtCall` terminator for
+    /// ratified non-memory `RegisterCsrData` `AtomicInstruction` ops).
     #[cold]
     #[inline(never)]
-    fn try_lower_ext_fast(
+    fn try_build_ext_op(
         &mut self,
         extensions: Option<&crate::ext::ExtensionRegistry>,
         raw_bits: u32,
         instr_len: u8,
         pc_offset: u8,
     ) -> Option<FastOp> {
-        let reg = extensions.filter(|r| r.has_fast_lowering())?;
-        let lowered = reg.lower_fast(raw_bits, instr_len)?;
-        let (rd, rs1, rs2, rm, imm) = lowered.into_compact_parts();
+        let reg = extensions?;
+        let matched = reg.lookup_instruction(raw_bits, instr_len)?;
+        if let Some(lowered) = reg.lower_fast_matched(matched, raw_bits) {
+            let (rd, rs1, rs2, rm, imm) = lowered.into_compact_parts();
+            return Some(FastOp {
+                imm,
+                kind: FastOpKind::ExtScalar,
+                rd,
+                rs1,
+                rs2,
+                len: instr_len,
+                pc_offset,
+                rs3: 0,
+                rm,
+            });
+        }
+        if !reg.can_admit_ext_call(matched) {
+            return None;
+        }
+        let ext_index = u16::try_from(matched.ext_index).ok()?;
+        if matched.claim_index > 0x00FF_FFFF {
+            return None;
+        }
+        let [rd, rs1] = ext_index.to_le_bytes();
+        let [rs2, rs3, rm, _] = (matched.claim_index as u32).to_le_bytes();
         Some(FastOp {
-            imm,
-            kind: FastOpKind::ExtScalar,
+            imm: raw_bits as i32,
+            kind: FastOpKind::ExtCall,
             rd,
             rs1,
             rs2,
             len: instr_len,
             pc_offset,
-            rs3: 0,
+            rs3,
             rm,
         })
     }
@@ -484,12 +515,9 @@ impl FastBlockCache {
                         (op, 2u8)
                     }
                     _ => {
-                        let Some(op) = self.try_lower_ext_fast(
-                            extensions,
-                            u32::from(parcel),
-                            2,
-                            byte_off as u8,
-                        ) else {
+                        let Some(op) =
+                            self.try_build_ext_op(extensions, u32::from(parcel), 2, byte_off as u8)
+                        else {
                             break;
                         };
                         (op, 2u8)
@@ -519,7 +547,7 @@ impl FastBlockCache {
                         (op, 4u8)
                     }
                     _ => {
-                        let Some(op) = self.try_lower_ext_fast(extensions, word, 4, byte_off as u8)
+                        let Some(op) = self.try_build_ext_op(extensions, word, 4, byte_off as u8)
                         else {
                             break;
                         };
@@ -1464,6 +1492,7 @@ impl RiscvCore {
             let fpr = &mut self.state.fpr;
             let fcsr = &mut self.state.fcsr;
             let mut terminated_by_control = false;
+            let mut pending_ext_call: Option<(usize, FastOp, u8)> = None;
 
             // Helper macro for exact pre-op early exit: commit ops `0..i` and
             // leave `pc` pointing at op `i` for the single-step engine.
@@ -1924,6 +1953,12 @@ impl RiscvCore {
                         };
                         set_rd!(val);
                     }
+                    FastOpKind::ExtCall => {
+                        let prev_len = if i > 0 { block.ops[i - 1].len } else { 0 };
+                        pending_ext_call = Some((i, op, prev_len));
+                        terminated_by_control = true;
+                        break;
+                    }
                     FastOpKind::Beq
                     | FastOpKind::Bne
                     | FastOpKind::Blt
@@ -1987,7 +2022,44 @@ impl RiscvCore {
                 }
             }
 
-            if !terminated_by_control {
+            if let Some((ext_idx_in_block, ext_op, prev_len)) = pending_ext_call {
+                let cur_pc = block_pc.wrapping_add(ext_op.pc_offset as u64);
+                match self.ext_call_in_batch(ext_op, cur_pc) {
+                    ExtCallBatchAction::Continue {
+                        next_pc,
+                        branch_taken,
+                        len,
+                        end_batch,
+                        invalidate_cache,
+                        invalidate_tlb,
+                    } => {
+                        pc = next_pc;
+                        last_branch_taken = branch_taken;
+                        last_len = len;
+                        executed += (ext_idx_in_block + 1) as u64;
+                        if invalidate_cache {
+                            invalidate_after = true;
+                        }
+                        if invalidate_tlb {
+                            if let Some(tlb_ref) = tlb.as_deref_mut() {
+                                tlb_ref.invalidate_all();
+                            }
+                        }
+                        if end_batch {
+                            break 'batch;
+                        }
+                    }
+                    ExtCallBatchAction::BailBeforeOp => {
+                        pc = cur_pc;
+                        executed += ext_idx_in_block as u64;
+                        if ext_idx_in_block > 0 {
+                            last_branch_taken = false;
+                            last_len = prev_len;
+                        }
+                        break 'batch;
+                    }
+                }
+            } else if !terminated_by_control {
                 let last_op = block.ops[run_len - 1];
                 pc = block_pc.wrapping_add(last_op.pc_offset as u64 + last_op.len as u64);
                 executed += run_len as u64;
@@ -2046,6 +2118,65 @@ impl RiscvCore {
 fn eval_fast_ext_scalar(rm: u8, imm: i32, r1: u64, r2: u64) -> Option<u64> {
     crate::ext::FastLoweredOp::eval_compact(rm, imm, r1, r2)
 }
+
+enum ExtCallBatchAction {
+    Continue {
+        next_pc: u64,
+        branch_taken: bool,
+        len: u8,
+        end_batch: bool,
+        invalidate_cache: bool,
+        invalidate_tlb: bool,
+    },
+    BailBeforeOp,
+}
+
+impl RiscvCore {
+    #[cold]
+    #[inline(never)]
+    fn ext_call_in_batch(&mut self, op: FastOp, cur_pc: u64) -> ExtCallBatchAction {
+        let raw = op.imm as u32;
+        let ext_index = usize::from(u16::from_le_bytes([op.rd, op.rs1]));
+        let claim_index = u32::from_le_bytes([op.rs2, op.rs3, op.rm, 0]) as usize;
+        let Some(registry) = self.extensions.as_ref() else {
+            return ExtCallBatchAction::BailBeforeOp;
+        };
+        let Some(ext) = registry.extensions().get(ext_index) else {
+            return ExtCallBatchAction::BailBeforeOp;
+        };
+        let Some(&claim) = ext.descriptor().encodings.get(claim_index) else {
+            return ExtCallBatchAction::BailBeforeOp;
+        };
+        let matched = MatchedExtension {
+            ext_index,
+            claim_index,
+            claim,
+        };
+        match self.attempt_extension(matched, cur_pc, raw, op.len, HostMemory::Denied) {
+            ExtAttempt::Retired {
+                next_pc,
+                branch_taken,
+                instruction_length,
+                wrote_ram,
+                invalidate_fast_cache,
+                translation_epoch_changed,
+                ..
+            } => ExtCallBatchAction::Continue {
+                next_pc,
+                branch_taken,
+                len: instruction_length,
+                end_batch: invalidate_fast_cache || wrote_ram || translation_epoch_changed,
+                invalidate_cache: invalidate_fast_cache,
+                invalidate_tlb: translation_epoch_changed,
+            },
+            ExtAttempt::NotRetired(_) => ExtCallBatchAction::BailBeforeOp,
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "fast_ext_call_tests.rs"]
+mod ext_call_tests;
 
 #[cfg(test)]
 mod tests {

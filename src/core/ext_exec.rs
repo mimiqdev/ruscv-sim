@@ -73,8 +73,62 @@ impl<const N: usize> UndoRegStack<N> {
     }
 }
 
+/// Memory access policy for [`HartExtensionHost`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostMemory {
+    /// Full single-step memory access via Sv39 translation and `data_access` / `data_mem`.
+    Port,
+    /// In-batch register-only mode: any memory or cache-block access latches a bail-out
+    /// immediately without touching `data_access` or `data_mem` (ADR-0005 §2.4.5).
+    Denied,
+}
+
+/// Reason an extension execution attempt did not retire normally.
+#[derive(Debug)]
+pub(crate) enum ExtNotRetiredReason {
+    DelegatedOutcome(StepOutcome),
+    InProgress {
+        instruction_length: u8,
+        wrote_ram: bool,
+        invalidate_fast_cache: bool,
+        gpr_destinations: u32,
+    },
+    Trap {
+        cause: ExceptionCause,
+        tval: u64,
+        wrote_ram: bool,
+        vs_dirty: bool,
+    },
+    SimulatorFailure {
+        kind: SimulatorFailureKind,
+        msg: String,
+        wrote_ram: bool,
+    },
+    UnknownCompletion {
+        msg: String,
+        wrote_ram: bool,
+    },
+    MemoryDenied,
+}
+
+/// Result of attempting one extension instruction through the single [`HartExtensionHost`].
+#[derive(Debug)]
+pub(crate) enum ExtAttempt {
+    Retired {
+        next_pc: u64,
+        branch_taken: bool,
+        instruction_length: u8,
+        wrote_ram: bool,
+        invalidate_fast_cache: bool,
+        translation_epoch_changed: bool,
+        gpr_destinations: u32,
+    },
+    NotRetired(ExtNotRetiredReason),
+}
+
 struct HartExtensionHost<'a> {
     core: &'a mut RiscvCore,
+    memory: HostMemory,
     ext_index: usize,
     ext_state_in_place_undo: bool,
     ext_state_mutated: bool,
@@ -101,6 +155,8 @@ struct HartExtensionHost<'a> {
     data_transactions_used: u64,
     gpr_destinations: u32,
     wrote_ram: bool,
+    /// True once a `HostMemory::Denied` call attempted any memory or cache-block access.
+    latched_memory_denied: bool,
     /// True once a non-reversible (MMIO/device) load has been issued; any subsequent fallible
     /// access or handler-reported trap latches `SimulatorFailure` (ADR-0005 §2.2.3).
     issued_non_reversible_read: bool,
@@ -155,7 +211,23 @@ impl<'a> HartExtensionHost<'a> {
         }
     }
 
+    #[inline]
+    fn deny_memory_if_blocked(&mut self) -> Result<(), ExtensionExecError> {
+        if matches!(self.memory, HostMemory::Denied) {
+            self.latched_memory_denied = true;
+            return Err(ExtensionExecError::SimulatorFailure(
+                "memory access denied during in-batch extension execution".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     fn check_not_latched(&self) -> Result<(), ExtensionExecError> {
+        if self.latched_memory_denied {
+            return Err(ExtensionExecError::SimulatorFailure(
+                "memory access denied during in-batch extension execution".to_string(),
+            ));
+        }
         if let Some(msg) = &self.latched_unknown_completion {
             return Err(ExtensionExecError::UnknownCompletion(msg.clone()));
         }
@@ -524,6 +596,7 @@ impl<'a> HartExtensionHost<'a> {
         len: usize,
         is_store: bool,
     ) -> Result<Option<([(u64, u64, PhysicalWidth, usize); 12], usize)>, ExtensionExecError> {
+        self.deny_memory_if_blocked()?;
         self.check_can_issue_access()?;
         if !self.is_resumable_atomicity() || self.core.debug_word.is_some() {
             return Err(self.latch_failure(
@@ -1012,6 +1085,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
         op: crate::ext::CacheBlockOp,
         vaddr: u64,
     ) -> Result<(), ExtensionExecError> {
+        self.deny_memory_if_blocked()?;
         self.check_can_issue_access()?;
         if self.is_resumable_atomicity() {
             return Err(self.latch_failure(
@@ -1107,6 +1181,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
     }
 
     fn load(&mut self, vaddr: u64, width: PhysicalWidth) -> Result<[u8; 8], ExtensionExecError> {
+        self.deny_memory_if_blocked()?;
         self.check_can_issue_access()?;
         if !vaddr.is_multiple_of(width.bytes() as u64) {
             return Err(self.latch_trap(ExceptionCause::LoadAddressMisaligned, vaddr));
@@ -1136,6 +1211,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
     }
 
     fn load_misaligned_halfword(&mut self, vaddr: u64) -> Result<u16, ExtensionExecError> {
+        self.deny_memory_if_blocked()?;
         self.check_can_issue_access()?;
         let va1 = vaddr.wrapping_add(1);
         let pa0 = self.translate_data(vaddr, translation::AccessKind::Load)?;
@@ -1201,6 +1277,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
         width: PhysicalWidth,
         bytes: &[u8],
     ) -> Result<(), ExtensionExecError> {
+        self.deny_memory_if_blocked()?;
         self.check_can_issue_access()?;
         let n = width.bytes();
         if bytes.len() < n {
@@ -1251,6 +1328,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
         &mut self,
         chunks: &[ExtensionStoreChunk],
     ) -> Result<(), ExtensionExecError> {
+        self.deny_memory_if_blocked()?;
         self.check_can_issue_access()?;
         if chunks.is_empty() {
             return Ok(());
@@ -1352,6 +1430,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
     }
 
     fn commit_resumable_element(&mut self) -> Result<(), ExtensionExecError> {
+        self.deny_memory_if_blocked()?;
         self.check_not_latched()?;
         if !self.is_resumable_atomicity() || self.core.debug_word.is_some() {
             return Err(self.latch_failure(
@@ -1417,7 +1496,8 @@ impl ExtensionHost for HartExtensionHost<'_> {
     }
 
     fn take_latched_trap_for_fault_only_first(&mut self) -> Option<(ExceptionCause, u64)> {
-        if self.atomicity != ExecutionAtomicity::FaultOnlyFirst
+        if self.latched_memory_denied
+            || self.atomicity != ExecutionAtomicity::FaultOnlyFirst
             || self.core.debug_word.is_some()
             || self.latched_unknown_completion.is_some()
             || self.latched_simulator_failure.is_some()
@@ -1447,22 +1527,30 @@ impl ExtensionHost for HartExtensionHost<'_> {
 }
 
 impl RiscvCore {
-    pub(super) fn execute_extension_instruction(
+    pub(crate) fn attempt_extension(
         &mut self,
         matched: MatchedExtension,
         pc_before: u64,
         instruction: u32,
         instruction_length: u8,
-    ) -> StepOutcome {
+        memory: HostMemory,
+    ) -> ExtAttempt {
         let Some(registry) = self.extensions.clone() else {
-            return self.enter_trap(
-                Trap::Exception(ExceptionCause::IllegalInstruction),
-                pc_before,
-                self.illegal_word_tval(instruction),
-                Some(instruction),
-            );
+            return ExtAttempt::NotRetired(ExtNotRetiredReason::Trap {
+                cause: ExceptionCause::IllegalInstruction,
+                tval: self.illegal_word_tval(instruction),
+                wrote_ram: false,
+                vs_dirty: false,
+            });
         };
-        let ext = registry.extensions()[matched.ext_index].clone();
+        let Some(ext) = registry.extensions().get(matched.ext_index).cloned() else {
+            return ExtAttempt::NotRetired(ExtNotRetiredReason::Trap {
+                cause: ExceptionCause::IllegalInstruction,
+                tval: self.illegal_word_tval(instruction),
+                wrote_ram: false,
+                vs_dirty: false,
+            });
+        };
         let desc = ext.descriptor();
 
         // Centralized `mstatus.VS == Off` gate for VectorVs modules before any callback or side
@@ -1473,12 +1561,12 @@ impl RiscvCore {
             } else {
                 self.illegal_word_tval(instruction)
             };
-            return self.enter_trap(
-                Trap::Exception(ExceptionCause::IllegalInstruction),
-                pc_before,
-                illegal_tval,
-                Some(instruction),
-            );
+            return ExtAttempt::NotRetired(ExtNotRetiredReason::Trap {
+                cause: ExceptionCause::IllegalInstruction,
+                tval: illegal_tval,
+                wrote_ram: false,
+                vs_dirty: false,
+            });
         }
 
         // Debug Mode program-buffer eligibility (ADR-0005 §2.2.6):
@@ -1489,12 +1577,12 @@ impl RiscvCore {
                 || matched.claim.kind != InstructionKind::RegisterCsrData
                 || matched.claim.atomicity != ExecutionAtomicity::AtomicInstruction)
         {
-            return self.enter_trap(
-                Trap::Exception(ExceptionCause::IllegalInstruction),
-                pc_before,
-                self.illegal_word_tval(instruction),
-                Some(instruction),
-            );
+            return ExtAttempt::NotRetired(ExtNotRetiredReason::Trap {
+                cause: ExceptionCause::IllegalInstruction,
+                tval: self.illegal_word_tval(instruction),
+                wrote_ram: false,
+                vs_dirty: false,
+            });
         }
 
         let declared_data_budget = desc.budget.data_side_transactions().unwrap_or(u64::MAX);
@@ -1514,6 +1602,8 @@ impl RiscvCore {
             .ext_state(matched.ext_index)
             .supports_in_place_undo();
 
+        self.state.pc = pc_before;
+        self.state.branch_taken = false;
         self.state.instruction_length = instruction_length;
         if self.observation_demand {
             self.state.csr.begin_observation(true);
@@ -1534,6 +1624,7 @@ impl RiscvCore {
             exec_result,
             gpr_destinations,
             wrote_ram,
+            memory_denied,
             latched_unknown,
             latched_failure,
             latched_trap,
@@ -1542,6 +1633,7 @@ impl RiscvCore {
         ) = {
             let mut host = HartExtensionHost {
                 core: self,
+                memory,
                 ext_index: matched.ext_index,
                 ext_state_in_place_undo,
                 ext_state_mutated: false,
@@ -1568,6 +1660,7 @@ impl RiscvCore {
                 data_transactions_used: 0,
                 gpr_destinations: 0,
                 wrote_ram: false,
+                latched_memory_denied: false,
                 issued_non_reversible_read: false,
                 pending_stores: Vec::new(),
                 committed_rollbacks: Vec::new(),
@@ -1585,7 +1678,13 @@ impl RiscvCore {
                 ext.execute(ext_instr, &mut host)
             };
 
-            if let Some(delegated) = host.delegated_outcome.take() {
+            if host.latched_memory_denied {
+                host.pending_stores.clear();
+                host.staged_memory_effects.clear();
+                host.rollback_non_ext_state();
+                host.rollback_ext_state();
+                (res, 0, false, true, None, None, None, Vec::new(), None)
+            } else if let Some(delegated) = host.delegated_outcome.take() {
                 // CBO already trapped or failed; preserve latched/handler-returned
                 // UnknownCompletion / SimulatorFailure precedence over the delegated trap.
                 if host.latched_unknown_completion.is_none()
@@ -1616,6 +1715,7 @@ impl RiscvCore {
                 (
                     res,
                     0,
+                    false,
                     false,
                     host.latched_unknown_completion.take(),
                     host.latched_simulator_failure.take(),
@@ -1754,6 +1854,7 @@ impl RiscvCore {
                     res,
                     host.gpr_destinations,
                     host.wrote_ram,
+                    false,
                     host.latched_unknown_completion,
                     host.latched_simulator_failure,
                     host.latched_trap,
@@ -1763,23 +1864,26 @@ impl RiscvCore {
             }
         };
 
+        if memory_denied {
+            return ExtAttempt::NotRetired(ExtNotRetiredReason::MemoryDenied);
+        }
+
         if let Some(outcome) = delegated_outcome {
-            return outcome;
+            return ExtAttempt::NotRetired(ExtNotRetiredReason::DelegatedOutcome(outcome));
         }
 
         if let Some(msg) = latched_unknown {
-            if wrote_ram {
-                self.invalidate_fast_cache();
-                self.invalidate_tlb();
-            }
-            return self.unresolved_physical_failure(pc_before, msg);
+            return ExtAttempt::NotRetired(ExtNotRetiredReason::UnknownCompletion {
+                msg,
+                wrote_ram,
+            });
         }
         if let Some((kind, msg)) = latched_failure {
-            if wrote_ram {
-                self.invalidate_fast_cache();
-                self.invalidate_tlb();
-            }
-            return self.simulator_failure(pc_before, kind, msg);
+            return ExtAttempt::NotRetired(ExtNotRetiredReason::SimulatorFailure {
+                kind,
+                msg,
+                wrote_ram,
+            });
         }
         if let Err(ExtensionExecError::ResumableTrap {
             cause,
@@ -1803,29 +1907,22 @@ impl RiscvCore {
                 };
                 (cause, resolved_tval)
             };
-            if desc.tracks_vs() && vs_dirty && self.state.csr.vector_state_enabled() {
-                self.state.csr.mark_vs_dirty();
-                self.state.csr.sync_xs_sd();
-            }
-            if wrote_ram {
-                self.invalidate_fast_cache();
-                self.invalidate_tlb();
-            }
-            return self.enter_trap(
-                Trap::Exception(final_cause),
-                pc_before,
-                final_tval,
-                Some(instruction),
-            );
+            return ExtAttempt::NotRetired(ExtNotRetiredReason::Trap {
+                cause: final_cause,
+                tval: final_tval,
+                wrote_ram,
+                vs_dirty: desc.tracks_vs() && vs_dirty,
+            });
         }
         if let Some((cause, tval)) = latched_trap {
-            // Rollback has already succeeded; now enter the guest trap cleanly so
+            // Rollback has already succeeded; caller enters the guest trap cleanly so
             // `self.state` is never mutated into a trap handler on rollback failure.
-            if wrote_ram {
-                self.invalidate_fast_cache();
-                self.invalidate_tlb();
-            }
-            return self.enter_trap(Trap::Exception(cause), pc_before, tval, Some(instruction));
+            return ExtAttempt::NotRetired(ExtNotRetiredReason::Trap {
+                cause,
+                tval,
+                wrote_ram,
+                vs_dirty: false,
+            });
         }
 
         let exec_outcome = match exec_result {
@@ -1842,33 +1939,28 @@ impl RiscvCore {
                     (_, Some(v)) => v,
                     (_, None) => 0,
                 };
-                if wrote_ram {
-                    self.invalidate_fast_cache();
-                    self.invalidate_tlb();
-                }
-                return self.enter_trap(
-                    Trap::Exception(cause),
-                    pc_before,
-                    resolved_tval,
-                    Some(instruction),
-                );
+                return ExtAttempt::NotRetired(ExtNotRetiredReason::Trap {
+                    cause,
+                    tval: resolved_tval,
+                    wrote_ram,
+                    vs_dirty: false,
+                });
             }
             Err(ExtensionExecError::ResumableTrap { .. }) => {
                 unreachable!("ResumableTrap handled above")
             }
             Err(ExtensionExecError::SimulatorFailure(msg)) => {
-                if wrote_ram {
-                    self.invalidate_fast_cache();
-                    self.invalidate_tlb();
-                }
-                return self.simulator_failure(pc_before, SimulatorFailureKind::Invariant, msg);
+                return ExtAttempt::NotRetired(ExtNotRetiredReason::SimulatorFailure {
+                    kind: SimulatorFailureKind::Invariant,
+                    msg,
+                    wrote_ram,
+                });
             }
             Err(ExtensionExecError::UnknownCompletion(msg)) => {
-                if wrote_ram {
-                    self.invalidate_fast_cache();
-                    self.invalidate_tlb();
-                }
-                return self.unresolved_physical_failure(pc_before, msg);
+                return ExtAttempt::NotRetired(ExtNotRetiredReason::UnknownCompletion {
+                    msg,
+                    wrote_ram,
+                });
             }
         };
 
@@ -1885,25 +1977,12 @@ impl RiscvCore {
         self.state.regs[0] = 0;
 
         if exec_outcome.in_progress {
-            let minstret = self.state.csr.minstret_value();
-            self.state.csr.increment_mcycle();
-            let invalidate_fast = self.state.csr.take_fast_cache_invalidation() || wrote_ram;
-            let privilege = self.state.privilege;
-            self.gpr_destinations = gpr_destinations;
-
-            if invalidate_fast {
-                self.invalidate_fast_cache();
-            }
-            if wrote_ram {
-                self.invalidate_tlb();
-            }
-
-            return StepOutcome::InstructionInProgress(InstructionInProgress {
-                pc: pc_before,
-                instruction,
+            let invalidate_fast_cache = self.state.csr.take_fast_cache_invalidation() || wrote_ram;
+            return ExtAttempt::NotRetired(ExtNotRetiredReason::InProgress {
                 instruction_length,
-                privilege,
-                minstret,
+                wrote_ram,
+                invalidate_fast_cache,
+                gpr_destinations,
             });
         }
 
@@ -1911,37 +1990,137 @@ impl RiscvCore {
             self.state.pc = self.state.pc.wrapping_add(u64::from(instruction_length));
         }
 
-        let debugging = self.debug_word.is_some();
-        let minstret = if debugging {
-            self.state.csr.minstret_value()
-        } else {
-            self.state.csr.increment_minstret()
-        };
-        if !debugging {
-            self.state.csr.increment_mcycle();
+        let invalidate_fast_cache = self.state.csr.take_fast_cache_invalidation() || wrote_ram;
+        ExtAttempt::Retired {
+            next_pc: self.state.pc,
+            branch_taken: self.state.branch_taken,
+            instruction_length,
+            wrote_ram,
+            invalidate_fast_cache,
+            translation_epoch_changed: exec_outcome.side_effects.translation_epoch_changed,
+            gpr_destinations,
         }
-        let invalidate_fast = self.state.csr.take_fast_cache_invalidation() || wrote_ram;
-        let privilege = self.state.privilege;
-        let next_privilege = self.state.privilege;
-        let next_pc = self.state.pc;
-        self.gpr_destinations = gpr_destinations;
+    }
 
-        if invalidate_fast {
-            self.invalidate_fast_cache();
-        }
-        if wrote_ram {
-            self.invalidate_tlb();
-        }
-
-        StepOutcome::InstructionRetired(InstructionRetired {
-            pc: pc_before,
-            next_pc,
+    pub(super) fn execute_extension_instruction(
+        &mut self,
+        matched: MatchedExtension,
+        pc_before: u64,
+        instruction: u32,
+        instruction_length: u8,
+    ) -> StepOutcome {
+        match self.attempt_extension(
+            matched,
+            pc_before,
             instruction,
             instruction_length,
-            privilege,
-            next_privilege,
-            minstret,
-            explicit_minstret_write: false,
-        })
+            HostMemory::Port,
+        ) {
+            ExtAttempt::Retired {
+                next_pc,
+                instruction_length,
+                wrote_ram,
+                invalidate_fast_cache,
+                gpr_destinations,
+                ..
+            } => {
+                let debugging = self.debug_word.is_some();
+                let minstret = if debugging {
+                    self.state.csr.minstret_value()
+                } else {
+                    self.state.csr.increment_minstret()
+                };
+                if !debugging {
+                    self.state.csr.increment_mcycle();
+                }
+                let privilege = self.state.privilege;
+                let next_privilege = self.state.privilege;
+                self.gpr_destinations = gpr_destinations;
+
+                if invalidate_fast_cache {
+                    self.invalidate_fast_cache();
+                }
+                if wrote_ram {
+                    self.invalidate_tlb();
+                }
+
+                StepOutcome::InstructionRetired(InstructionRetired {
+                    pc: pc_before,
+                    next_pc,
+                    instruction,
+                    instruction_length,
+                    privilege,
+                    next_privilege,
+                    minstret,
+                    explicit_minstret_write: false,
+                })
+            }
+            ExtAttempt::NotRetired(reason) => match reason {
+                ExtNotRetiredReason::DelegatedOutcome(outcome) => outcome,
+                ExtNotRetiredReason::InProgress {
+                    instruction_length,
+                    wrote_ram,
+                    invalidate_fast_cache,
+                    gpr_destinations,
+                } => {
+                    let minstret = self.state.csr.minstret_value();
+                    self.state.csr.increment_mcycle();
+                    let privilege = self.state.privilege;
+                    self.gpr_destinations = gpr_destinations;
+
+                    if invalidate_fast_cache {
+                        self.invalidate_fast_cache();
+                    }
+                    if wrote_ram {
+                        self.invalidate_tlb();
+                    }
+
+                    StepOutcome::InstructionInProgress(InstructionInProgress {
+                        pc: pc_before,
+                        instruction,
+                        instruction_length,
+                        privilege,
+                        minstret,
+                    })
+                }
+                ExtNotRetiredReason::Trap {
+                    cause,
+                    tval,
+                    wrote_ram,
+                    vs_dirty,
+                } => {
+                    if vs_dirty && self.state.csr.vector_state_enabled() {
+                        self.state.csr.mark_vs_dirty();
+                        self.state.csr.sync_xs_sd();
+                    }
+                    if wrote_ram {
+                        self.invalidate_fast_cache();
+                        self.invalidate_tlb();
+                    }
+                    self.enter_trap(Trap::Exception(cause), pc_before, tval, Some(instruction))
+                }
+                ExtNotRetiredReason::SimulatorFailure {
+                    kind,
+                    msg,
+                    wrote_ram,
+                } => {
+                    if wrote_ram {
+                        self.invalidate_fast_cache();
+                        self.invalidate_tlb();
+                    }
+                    self.simulator_failure(pc_before, kind, msg)
+                }
+                ExtNotRetiredReason::UnknownCompletion { msg, wrote_ram } => {
+                    if wrote_ram {
+                        self.invalidate_fast_cache();
+                        self.invalidate_tlb();
+                    }
+                    self.unresolved_physical_failure(pc_before, msg)
+                }
+                ExtNotRetiredReason::MemoryDenied => {
+                    unreachable!("HostMemory::Port never latches MemoryDenied")
+                }
+            },
+        }
     }
 }
