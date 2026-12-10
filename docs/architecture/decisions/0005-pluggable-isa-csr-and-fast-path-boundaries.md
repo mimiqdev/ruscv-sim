@@ -163,13 +163,17 @@ instruction implementations of RVV 1.0, P-extension, or `PMP`/`Sv48`/`Sv57`/`H`.
    - **Bounded / TLM routes:**
      - Scalar (`AtomicInstruction`) extensions MUST fit within the active
        profile's per-turn limit (`18` legacy / `33` `rva23-scalar`).
-     - **Unconditional resumable gate on bounded routes:** every
-       `ElementResumable` or `FaultOnlyFirst` claim MUST be rejected on
-       bounded/TLM routes (even if its declared scalar budget happens to fit)
-       until an explicit [ADR-0004](0004-interrupt-time-scheduling-and-stop-boundaries.md)
-       amendment defines the vector `TurnCompletionBound` covering enabled
-       `VLEN`, segment fields, repeated translations, snapshots, and rollback
-       traffic.
+     - **Bounded resumable vector admission (2026-12-10 ADR-0004 amendment):**
+       `ElementResumable` and `FaultOnlyFirst` RVV 1.0 modules are admitted on
+       `CompositionRoute::Bounded` when their **per-element** worst-case budget
+       satisfies `worst_case_fetch + element_data_side <= 54`
+       (`RVV_BOUNDED_MAX_GUEST_TRANSACTIONS_PER_TURN`), enforced by the single
+       composition-derived `TurnCompletionBound` shared across the oracle,
+       blocking TLM adapter, and C ABI host, and yielding via
+       `InstructionInProgress` whenever the next active element could exceed
+       the remaining turn budget. Non-reversible MMIO/device windows and
+       vector stores overlapping RAM-backed `tohost` trap before any explicit
+       element data access (or shorten `vl` for `FaultOnlyFirst` at `i > 0`).
    - **Runtime enforcement:** budget overshoot immediately latches
      `SimulatorFailure` at the Hart boundary and blocks further backend
      requests regardless of handler return value.
@@ -289,9 +293,11 @@ instruction implementations of RVV 1.0, P-extension, or `PMP`/`Sv48`/`Sv57`/`H`.
        retry at `i` can never duplicate a non-reversible device effect.
      - `vstart` is updated to `i`, `mstatus.VS` becomes `Dirty`, and the Hart
        emits **one** `TrapRecord` carrying the faulting PC, faulting address,
-       updated `vstart` & `mstatus`, and all surviving register, memory,
-       reservation, and implicit PTE effects (zero retirements). Retrying the
-       instruction skips `0..i`.
+       updated `vstart` & `mstatus`, and **that turn's** surviving register,
+       memory (explicit reads/writes and implicit PTE effects), and reservation
+       effects (zero retirements; under the 2026-12-10 ADR-0001 amendment,
+       effects already published in earlier `ProgressRecord` slices are not
+       duplicated). Retrying the instruction skips `0..i`.
      - On normal completion, `vstart` is cleared to `0` and one `CommitRecord`
        is emitted.
      - If an access reports `UnknownCompletion`, the Hart emits zero guest trap
