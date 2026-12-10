@@ -381,6 +381,17 @@ pub const MAX_GUEST_TRANSACTIONS_PER_TURN: u64 = 18;
 /// zero writes = 13 tx -> 25 total).
 pub const RVA23_SCALAR_MAX_GUEST_TRANSACTIONS_PER_TURN: u64 = 33;
 
+/// Worst-case guest RAM transactions in one bounded resumable vector Hart turn
+/// (ADR-0004 2026-12-10 amendment).
+///
+/// Straddling instruction fetch (up to 2 parcels × 6 tx = 12 tx) plus one
+/// complete worst-case 64-byte (`nf = 8`, `EEW = 64`) element crossing a 4 KiB
+/// page boundary (2 reused Sv39 page walks × 5 tx = 10 tx) and up to 11
+/// coalesced bus chunks with snapshot-and-rollback protection (11 snapshots + 11
+/// writes + up to 10 rollbacks = 32 tx) yields a conservative bound of
+/// `12 + 10 + 32 = 54` transactions, independent of `VLEN` and `LMUL`.
+pub const RVV_BOUNDED_MAX_GUEST_TRANSACTIONS_PER_TURN: u64 = 54;
+
 /// One guest Hart turn's conservative completion bound (dev-plan D7).
 ///
 /// ADR-0004 §7.2 adds the target's declared per-transaction maximum delay once
@@ -406,11 +417,20 @@ impl TurnCompletionBound {
         period: TickPeriod,
         isa: crate::machine::IsaProfile,
     ) -> Result<Self, DelayConversionError> {
-        let transactions = if isa.has_rva23_scalar() {
-            RVA23_SCALAR_MAX_GUEST_TRANSACTIONS_PER_TURN
-        } else {
-            MAX_GUEST_TRANSACTIONS_PER_TURN
-        };
+        Self::new_for_composition(max_delay, period, isa, None)
+    }
+
+    /// Builds the bound for one guest turn sized for the composed `(isa, extensions)`
+    /// configuration (`54` when `extensions` contains any `ElementResumable` or
+    /// `FaultOnlyFirst` claim, `33` when `isa.has_rva23_scalar()`, else `18`).
+    pub fn new_for_composition(
+        max_delay: Femtoseconds,
+        period: TickPeriod,
+        isa: crate::machine::IsaProfile,
+        extensions: Option<&crate::ext::ExtensionRegistry>,
+    ) -> Result<Self, DelayConversionError> {
+        let transactions =
+            crate::ext::oracle::bounded_turn_transaction_limit_for_composition(isa, extensions);
         Self::with_transactions(max_delay, period, transactions)
     }
 

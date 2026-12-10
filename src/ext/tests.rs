@@ -448,6 +448,50 @@ fn enforces_transaction_budget_on_bounded_routes_including_repeated_same_page_wa
         vec![three_loads]
     )
     .is_ok());
+
+    // Resumable extension raises composition turn bound to 54 (RVV_BOUNDED_MAX_GUEST_TRANSACTIONS_PER_TURN)
+    // for its own per-element budget and TurnCompletionBound::new_for_composition, while
+    // scalar AtomicInstruction extensions still remain capped at 18 / 33.
+    let resumable_ok = Arc::new(DummyExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("resumable_ok", "1.0"),
+            class: ExtensionClass::StandardOrDraft {
+                spec_name: "RVV".into(),
+                spec_version: "1.0".into(),
+                ratified: true,
+                misa_bit: Some(b'V' - b'A'),
+            },
+            encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_0057)
+                .with_atomicity(ExecutionAtomicity::ElementResumable)],
+            csrs: vec![],
+            has_state: false,
+            context_status: ContextStatusClass::VectorVs,
+            program_buffer_eligible: false,
+            budget: TransactionBudget {
+                max_data_translations: 2,
+                max_data_transactions: 32,
+            },
+        },
+    });
+    let reg = ExtensionRegistry::build(
+        IsaProfile::Rv64imafdc,
+        CompositionRoute::Bounded,
+        vec![resumable_ok],
+    )
+    .unwrap();
+    assert!(reg.has_resumable_claims());
+    assert_eq!(
+        oracle::bounded_turn_transaction_limit_for_composition(IsaProfile::Rv64ima, Some(&reg)),
+        54
+    );
+    assert_eq!(
+        oracle::bounded_turn_transaction_limit_for_composition(IsaProfile::Rv64imafdc, None),
+        18
+    );
+    assert_eq!(
+        oracle::bounded_turn_transaction_limit_for_composition(IsaProfile::Rva23Scalar, None),
+        33
+    );
 }
 
 #[test]

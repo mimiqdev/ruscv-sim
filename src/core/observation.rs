@@ -1,7 +1,9 @@
 //! Optional Hart-owned facts. No sink is stored in or called by the Hart.
 //! Records own their data and are delivered by shared borrow after a transition.
 
-use super::{CoreState, InstructionRetired, PrivilegeMode, StepOutcome, TrapEntered};
+use super::{
+    CoreState, InstructionInProgress, InstructionRetired, PrivilegeMode, StepOutcome, TrapEntered,
+};
 use crate::csr::{machine, CsrAccess};
 use crate::physical::{AtomicAccessKind, AtomicOrdering, ConditionalStatus, PhysicalWidth};
 use std::cell::RefCell;
@@ -126,10 +128,21 @@ pub struct TrapRecord {
     pub effects: ArchitecturalEffects,
 }
 
+/// One non-terminal slice of a bounded resumable vector instruction, carrying
+/// only the disjoint architectural effects committed during that slice (ADR-0001).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressRecord {
+    pub hart_id: u64,
+    pub progress: InstructionInProgress,
+    pub instruction_length: u8,
+    pub effects: ArchitecturalEffects,
+}
+
 /// Materialized only on demand at an accepted completed boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Observation {
     Commit(CommitRecord),
+    Progress(ProgressRecord),
     Trap(TrapRecord),
 }
 
@@ -214,6 +227,14 @@ pub(crate) fn build(
             instruction_length: retired.instruction_length,
             effects,
         })),
+        StepOutcome::InstructionInProgress(progress) => {
+            Some(Observation::Progress(ProgressRecord {
+                hart_id,
+                progress: *progress,
+                instruction_length: progress.instruction_length,
+                effects,
+            }))
+        }
         StepOutcome::TrapEntered(trap) => Some(Observation::Trap(TrapRecord {
             hart_id,
             trap: *trap,

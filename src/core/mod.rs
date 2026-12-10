@@ -74,6 +74,22 @@ pub struct InstructionRetired {
     pub explicit_minstret_write: bool,
 }
 
+/// Facts for one non-terminal slice of a bounded resumable vector instruction
+/// (ADR-0001 2026-12-10 amendment).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstructionInProgress {
+    /// Architectural PC (unchanged across the slice).
+    pub pc: u64,
+    /// Instruction bits fetched by the Hart.
+    pub instruction: u32,
+    /// Instruction length in bytes (`2` or `4`).
+    pub instruction_length: u8,
+    /// Privilege in which the slice executed.
+    pub privilege: PrivilegeMode,
+    /// Authoritative `minstret` value (unincremented on this slice).
+    pub minstret: u64,
+}
+
 /// Facts for one completed trap entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrapEntered {
@@ -127,6 +143,9 @@ pub struct SimulatorFailure {
 pub enum StepOutcome {
     /// One guest instruction retired exactly once.
     InstructionRetired(InstructionRetired),
+    /// One non-terminal slice of a resumable vector instruction committed forward progress
+    /// (`vstart` updated, `PC` unchanged, zero retirements).
+    InstructionInProgress(InstructionInProgress),
     /// Architectural trap entry completed; no instruction retired.
     TrapEntered(TrapEntered),
     /// The Hart could not complete an architectural operation.
@@ -405,6 +424,9 @@ pub struct RiscvCore {
     /// Declared guest-physical RAM window `(ram_base, ram_size)` for both
     /// Native and Flat platforms, used by `Zicbo*` and `Zicclsm` pre-checks.
     ram_window: Option<(u64, usize)>,
+    /// Optional guest-physical base address of the RAM-backed `tohost` 8-byte word
+    /// (`[tohost_paddr .. tohost_paddr + 8)`), excluded from resumable vector stores.
+    ram_tohost_window: Option<u64>,
     /// A completion whose effect cannot be established is terminal for this
     /// Hart until the host explicitly resolves/reconstructs the physical
     /// domain.  Keeping the fact here prevents an accidental retry.
@@ -484,6 +506,7 @@ impl RiscvCore {
             data_access: None,
             physical_storage_alignment: None,
             ram_window: None,
+            ram_tohost_window: None,
             unresolved_physical_access: None,
             observation_demand: false,
             memory_journal: None,
@@ -616,13 +639,22 @@ impl RiscvCore {
         } else {
             Some(Arc::new(built))
         };
+        self.install_composed_registry(isa, installed);
+        Ok(())
+    }
+
+    /// Installs a pre-validated extension registry for `isa`.
+    pub(crate) fn install_composed_registry(
+        &mut self,
+        isa: crate::machine::IsaProfile,
+        installed: Option<Arc<crate::ext::ExtensionRegistry>>,
+    ) {
         self.isa = isa;
         self.debug.compressed = isa.allows_compressed();
         self.extensions = installed.clone();
         self.state.csr.set_extensions(installed);
         self.state.csr.set_isa(isa);
         self.invalidate_fast_cache();
-        Ok(())
     }
 
     /// Atomically switches the Hart's ISA profile while re-validating any installed caller
@@ -740,6 +772,13 @@ impl RiscvCore {
     /// span before issuing any physical write.
     pub fn set_ram_window(&mut self, ram_base: u64, ram_size: usize) {
         self.ram_window = Some((ram_base, ram_size));
+    }
+
+    /// Configures the guest-physical base address of the RAM-backed `tohost` 8-byte word
+    /// (`[tohost_paddr .. tohost_paddr + 8)`). Resumable vector stores preflight-reject any
+    /// overlap with this window before issuing explicit element data accesses.
+    pub fn set_ram_tohost_window(&mut self, tohost_paddr: Option<u64>) {
+        self.ram_tohost_window = tohost_paddr;
     }
 
     /// Returns the unresolved physical completion, if this Hart is terminal.
@@ -1088,6 +1127,13 @@ impl RiscvCore {
         self.state.regs[0] = 0;
         match outcome {
             StepOutcome::InstructionRetired(_) => DebugExecOutcome::Completed,
+            StepOutcome::InstructionInProgress(_) => DebugExecOutcome::Failure(SimulatorFailure {
+                pc: saved_pc,
+                kind: SimulatorFailureKind::Invariant,
+                message:
+                    "InstructionInProgress is forbidden in Debug Mode program-buffer execution"
+                        .to_string(),
+            }),
             StepOutcome::DebugHalted { .. } => DebugExecOutcome::Ebreak,
             StepOutcome::TrapEntered(_) => DebugExecOutcome::Exception,
             StepOutcome::SimulatorFailure(failure) => DebugExecOutcome::Failure(failure),
@@ -1307,13 +1353,15 @@ impl RiscvCore {
 
     fn finish_step(&mut self, outcome: StepOutcome) -> StepOutcome {
         match outcome {
-            StepOutcome::DebugHalted { .. } | StepOutcome::SimulatorFailure(_) => outcome,
+            StepOutcome::DebugHalted { .. }
+            | StepOutcome::SimulatorFailure(_)
+            | StepOutcome::InstructionInProgress(_)
+            | StepOutcome::Waiting => outcome,
             StepOutcome::InstructionRetired(retired) => {
                 self.wfi_wait = false;
                 self.enter_debug(DebugCause::Step, retired.next_pc, true)
             }
             StepOutcome::TrapEntered(_) => self.enter_debug(DebugCause::Step, self.state.pc, true),
-            StepOutcome::Waiting => outcome,
         }
     }
 
@@ -2077,6 +2125,7 @@ impl RiscvCore {
     pub fn step(&mut self) -> Result<()> {
         match self.step_outcome() {
             StepOutcome::InstructionRetired(_)
+            | StepOutcome::InstructionInProgress(_)
             | StepOutcome::TrapEntered(_)
             | StepOutcome::Waiting
             | StepOutcome::DebugHalted { .. } => Ok(()),
@@ -2724,7 +2773,9 @@ impl RiscvCore {
         let mut cycles = 0;
         while cycles < max_cycles {
             match self.step_outcome() {
-                StepOutcome::InstructionRetired(_) | StepOutcome::TrapEntered(_) => {
+                StepOutcome::InstructionRetired(_)
+                | StepOutcome::InstructionInProgress(_)
+                | StepOutcome::TrapEntered(_) => {
                     cycles += 1;
                 }
                 StepOutcome::Waiting => return Ok(cycles),

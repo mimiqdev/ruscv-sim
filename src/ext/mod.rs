@@ -130,12 +130,12 @@ pub enum ExecutionAtomicity {
     #[default]
     AtomicInstruction,
     /// Precise element-granularity `vstart` resumable vector memory (Phase 3 RVV;
-    /// rejected at composition time in Phase 1 and unconditionally on bounded/TLM routes
-    /// until an ADR-0004 vector `TurnCompletionBound` amendment lands).
+    /// admitted on both `UnboundedNative` and `Bounded` routes under the 2026-12-10
+    /// ADR-0004 54-transaction turn bound).
     ElementResumable,
     /// RVV fault-only-first load shortening `vl` on non-zero element faults (Phase 3 RVV;
-    /// rejected at composition time in Phase 1 and unconditionally on bounded/TLM routes
-    /// until an ADR-0004 amendment lands).
+    /// admitted on both `UnboundedNative` and `Bounded` routes under the 2026-12-10
+    /// ADR-0004 54-transaction turn bound).
     FaultOnlyFirst,
 }
 
@@ -768,11 +768,15 @@ pub struct ExtensionInstruction {
     pub claim_index: usize,
 }
 
-/// Outcome returned by a retired extension instruction.
+/// Outcome returned by a retired or in-progress extension instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ExtensionExecOutcome {
     /// Optional Hart-level side-effect flags (e.g., TLB/fast-cache invalidation, `XS` change).
     pub side_effects: CsrSideEffects,
+    /// True when an `ElementResumable` or `FaultOnlyFirst` instruction committed a non-empty
+    /// prefix of active elements `[vstart .. k)` (`k < evl`) and yields at `vstart = k` with
+    /// `PC` unchanged and zero retirements (`StepOutcome::InstructionInProgress`).
+    pub in_progress: bool,
 }
 
 /// Error returned by an extension instruction during execution.
@@ -783,6 +787,15 @@ pub enum ExtensionExecError {
     Trap {
         cause: ExceptionCause,
         tval: Option<u64>,
+    },
+    /// Precise element-level trap raised by an `ElementResumable` instruction after
+    /// `[vstart .. i)` active elements committed. Preserves completed elements' RAM writes,
+    /// surviving `ExtensionState` (e.g., updated `vstart = i`, completed destination elements),
+    /// and optional `mstatus.VS = Dirty`.
+    ResumableTrap {
+        cause: ExceptionCause,
+        tval: Option<u64>,
+        vs_dirty: bool,
     },
     /// Deterministic simulator failure (e.g., budget overshoot, failed multi-chunk rollback,
     /// or backend/protocol error). Emits no guest trap or retirement record.
@@ -900,6 +913,29 @@ pub trait ExtensionHost {
         &mut self,
         chunks: &[ExtensionStoreChunk],
     ) -> Result<(), ExtensionExecError>;
+
+    /// Commits the current completed active element of an `ElementResumable` or
+    /// `FaultOnlyFirst` instruction: flushes any pending deferred element stores with
+    /// per-element snapshot+rollback on reversible RAM, promotes this element's explicit
+    /// architectural memory reads/writes into the Hart's current-turn observation journal,
+    /// clears per-element rollback state, and resets the per-element budget counter so
+    /// completed elements `[vstart .. i)` survive any later fault or `InstructionInProgress`
+    /// yield.
+    ///
+    /// Rejects `AtomicInstruction` encodings or Debug Mode program-buffer execution with
+    /// `SimulatorFailure`.
+    fn commit_resumable_element(&mut self) -> Result<(), ExtensionExecError>;
+
+    /// Consumes a Hart-latched memory/translation fault for `FaultOnlyFirst` at active element
+    /// `i > 0` in guest mode (`debug_word.is_none()`), returning `None` when not
+    /// `FaultOnlyFirst`, in Debug Mode, or when `UnknownCompletion` / `SimulatorFailure` is
+    /// latched. On `Some((cause, tval))`, rolls back any uncommitted current-element stores
+    /// and clears the latched trap so the handler can shorten `vl = i` and retire cleanly.
+    fn take_latched_trap_for_fault_only_first(&mut self) -> Option<(ExceptionCause, u64)>;
+
+    /// Returns the remaining bounded-route physical transactions in the current Hart turn
+    /// (`Some(remaining)` on `CompositionRoute::Bounded`, `None` on `UnboundedNative`).
+    fn remaining_turn_transactions(&self) -> Option<u64>;
 }
 
 /// Pluggable ISA and/or CSR extension trait (ADR-0005).
@@ -1122,6 +1158,8 @@ pub struct ExtensionRegistry {
     vector_vs_ext_index: Option<usize>,
     /// True if at least one ratified standard extension opted into Phase 2 fast-path lowering.
     has_fast_lowering: bool,
+    /// True if at least one registered extension declares `ElementResumable` or `FaultOnlyFirst`.
+    has_resumable_claims: bool,
 }
 
 impl ExtensionRegistry {
@@ -1145,6 +1183,7 @@ impl ExtensionRegistry {
         let mut has_xs_extensions = false;
         let mut vector_vs_ext_index = None;
         let mut has_fast_lowering = false;
+        let mut has_resumable_claims = false;
 
         for (ext_idx, ext) in extensions.iter().enumerate() {
             let desc = ext.descriptor();
@@ -1168,6 +1207,12 @@ impl ExtensionRegistry {
                 has_fast_lowering = true;
             }
             for (claim_idx, &claim) in desc.encodings.iter().enumerate() {
+                if matches!(
+                    claim.atomicity,
+                    ExecutionAtomicity::ElementResumable | ExecutionAtomicity::FaultOnlyFirst
+                ) {
+                    has_resumable_claims = true;
+                }
                 match claim.length {
                     InstructionLength::Len16 => claims_16.push((ext_idx, claim_idx, claim)),
                     InstructionLength::Len32 => claims_32.push((ext_idx, claim_idx, claim)),
@@ -1193,6 +1238,7 @@ impl ExtensionRegistry {
             has_xs_extensions,
             vector_vs_ext_index,
             has_fast_lowering,
+            has_resumable_claims,
         })
     }
 
@@ -1231,6 +1277,13 @@ impl ExtensionRegistry {
     #[inline]
     pub const fn has_fast_lowering(&self) -> bool {
         self.has_fast_lowering
+    }
+
+    /// True if at least one registered extension declares `ElementResumable` or
+    /// `FaultOnlyFirst` encodings (ADR-0004 2026-12-10 amendment).
+    #[inline]
+    pub const fn has_resumable_claims(&self) -> bool {
+        self.has_resumable_claims
     }
 
     /// Attempts Hart-validated Phase 2 fast-path lowering for an unclaimed raw instruction

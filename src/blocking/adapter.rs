@@ -173,6 +173,7 @@ impl TlmRamAdapter {
     }
 
     /// Wraps one shared blocking target with a per-ISA-profile turn completion bound.
+    #[allow(dead_code)]
     pub(crate) fn with_tick_period_and_isa(
         target: Arc<dyn BlockingTarget>,
         period: TickPeriod,
@@ -180,7 +181,24 @@ impl TlmRamAdapter {
         quantum: bool,
         isa: crate::machine::IsaProfile,
     ) -> Result<Self, DelayConversionError> {
-        let bound = TurnCompletionBound::new_for_isa(target.declared_max_delay(), period, isa)?;
+        Self::with_tick_period_and_composition(target, period, direct_mem, quantum, isa, None)
+    }
+
+    /// Wraps one shared blocking target with a composition-derived turn completion bound.
+    pub(crate) fn with_tick_period_and_composition(
+        target: Arc<dyn BlockingTarget>,
+        period: TickPeriod,
+        direct_mem: bool,
+        quantum: bool,
+        isa: crate::machine::IsaProfile,
+        extensions: Option<&crate::ext::ExtensionRegistry>,
+    ) -> Result<Self, DelayConversionError> {
+        let bound = TurnCompletionBound::new_for_composition(
+            target.declared_max_delay(),
+            period,
+            isa,
+            extensions,
+        )?;
         let mut adapter = Self::with_tick_period(target, period, direct_mem, quantum)?;
         adapter.bound = bound;
         Ok(adapter)

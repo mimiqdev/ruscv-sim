@@ -663,6 +663,16 @@ impl CsrFile {
         self.ext_states[index].as_mut()
     }
 
+    /// Replaces a registered extension's per-Hart state by index (used when committing
+    /// surviving `ElementResumable` state on a precise element trap).
+    pub(crate) fn replace_ext_state(
+        &mut self,
+        index: usize,
+        state: Box<dyn crate::ext::ExtensionState>,
+    ) {
+        self.ext_states[index] = state;
+    }
+
     fn access_context(&self, is_debug_abstract: bool) -> crate::ext::CsrAccessContext {
         crate::ext::CsrAccessContext {
             privilege: if is_debug_abstract {

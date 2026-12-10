@@ -35,10 +35,11 @@ pub use blocking::{
     Transport, ZeroDelayRam,
 };
 pub use core::{
-    CoreState, CoreStepOutcome, DebugMemFault, HartStepOutcome, InstructionRetired,
-    LegacyTypedMemoryAdapter, MemoryAdapter, PhysicalAtomicAdapter, PhysicalMemoryAdapter,
-    PrivilegeMode, RiscvCore, SharedDataAccess, SharedPhysicalAccess, SimulatorFailure,
-    SimulatorFailureKind, StepOutcome, TrapContinuationPolicy, TrapEntered, TrapEntryError,
+    CoreState, CoreStepOutcome, DebugMemFault, HartStepOutcome, InstructionInProgress,
+    InstructionRetired, LegacyTypedMemoryAdapter, MemoryAdapter, PhysicalAtomicAdapter,
+    PhysicalMemoryAdapter, PrivilegeMode, RiscvCore, SharedDataAccess, SharedPhysicalAccess,
+    SimulatorFailure, SimulatorFailureKind, StepOutcome, TrapContinuationPolicy, TrapEntered,
+    TrapEntryError,
 };
 pub use csr::{CsrAccess, CsrError, CsrFile};
 pub use decode::{DecodeError, DecodedInstruction, InstructionDecoder, InstructionFormat};

@@ -106,6 +106,7 @@ impl RamSlot {
         )
     }
 
+    #[allow(dead_code)]
     pub(crate) fn tlm_for_isa(
         target: Arc<dyn BlockingTarget>,
         base: u64,
@@ -115,12 +116,26 @@ impl RamSlot {
         quantum: bool,
         isa: crate::machine::IsaProfile,
     ) -> Result<Self, DelayConversionError> {
+        Self::tlm_for_composition(target, base, size, period, direct_mem, quantum, isa, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tlm_for_composition(
+        target: Arc<dyn BlockingTarget>,
+        base: u64,
+        size: usize,
+        period: TickPeriod,
+        direct_mem: bool,
+        quantum: bool,
+        isa: crate::machine::IsaProfile,
+        extensions: Option<&crate::ext::ExtensionRegistry>,
+    ) -> Result<Self, DelayConversionError> {
         Ok(Self {
             inner: Arc::new(RamSlotInner {
                 base,
                 size,
-                kind: RamKind::Tlm(TlmRamAdapter::with_tick_period_and_isa(
-                    target, period, direct_mem, quantum, isa,
+                kind: RamKind::Tlm(TlmRamAdapter::with_tick_period_and_composition(
+                    target, period, direct_mem, quantum, isa, extensions,
                 )?),
             }),
         })

@@ -154,7 +154,20 @@ impl OwnedMachine {
     }
     pub(crate) fn select_signal(&mut self, address: u64) {
         if self.control.status().is_ok_and(|status| !status.uncertain) {
-            self.domain_mut().platform.selected_tohost = address;
+            let platform_kind = self.control.inner.config.platform;
+            let domain = self.domain_mut();
+            domain.platform.selected_tohost = address;
+            let base = domain.image.base_addr();
+            let ram_size = domain.platform.ram_size();
+            let offset = match platform_kind {
+                PlatformKind::Native => address.checked_sub(base),
+                PlatformKind::Flat => Some(address),
+            }
+            .filter(|off| crate::memory::contains_range(0, ram_size, *off, 8));
+            domain.platform.ram_tohost_offset = offset;
+            domain
+                .core
+                .set_ram_tohost_window(offset.map(|off| base + off));
         }
     }
 

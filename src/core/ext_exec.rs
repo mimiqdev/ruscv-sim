@@ -11,13 +11,15 @@
 use super::observation::MemoryEffect;
 use super::trap::{ExceptionCause, Trap};
 use super::{
-    translation, CoreState, InstructionRetired, PrivilegeMode, RiscvCore, SimulatorFailureKind,
-    StepOutcome,
+    translation, CoreState, InstructionInProgress, InstructionRetired, PrivilegeMode, RiscvCore,
+    SimulatorFailureKind, StepOutcome,
 };
-use crate::ext::oracle::{bounded_turn_transaction_limit, worst_case_fetch_transactions};
+use crate::ext::oracle::{
+    bounded_turn_transaction_limit_with_resumable, worst_case_fetch_transactions,
+};
 use crate::ext::{
-    CompositionRoute, ExtensionExecError, ExtensionHost, ExtensionInstruction, ExtensionState,
-    ExtensionStoreChunk, InstructionKind, MatchedExtension,
+    CompositionRoute, ExecutionAtomicity, ExtensionExecError, ExtensionHost, ExtensionInstruction,
+    ExtensionState, ExtensionStoreChunk, InstructionKind, MatchedExtension,
 };
 use crate::machine::IsaProfile;
 use crate::memory::MemoryError;
@@ -27,12 +29,15 @@ struct HartExtensionHost<'a> {
     core: &'a mut RiscvCore,
     staged: &'a mut CoreState,
     ext_index: usize,
+    atomicity: ExecutionAtomicity,
     pc_before: u64,
     instruction: u32,
     instruction_length: u8,
     declared_data_budget: u64,
     bounded_turn_limit: Option<u64>,
     fetch_tx_worst_case: u64,
+    element_data_translations_used: u64,
+    element_data_transactions_used: u64,
     data_translations_used: u64,
     data_transactions_used: u64,
     gpr_destinations: u32,
@@ -122,35 +127,68 @@ impl<'a> HartExtensionHost<'a> {
         Ok(())
     }
 
+    fn is_resumable_atomicity(&self) -> bool {
+        matches!(
+            self.atomicity,
+            ExecutionAtomicity::ElementResumable | ExecutionAtomicity::FaultOnlyFirst
+        )
+    }
+
     fn check_budget(
         &mut self,
         add_translations: u64,
         add_transactions: u64,
     ) -> Result<(), ExtensionExecError> {
         self.check_not_latched()?;
-        let Some(next_tr) = self.data_translations_used.checked_add(add_translations) else {
+        let Some(next_elem_tr) = self
+            .element_data_translations_used
+            .checked_add(add_translations)
+        else {
             return Err(
                 self.latch_failure("extension data translation counter overflow".to_string())
             );
         };
-        let Some(next_tx) = self.data_transactions_used.checked_add(add_transactions) else {
+        let Some(next_elem_tx) = self
+            .element_data_transactions_used
+            .checked_add(add_transactions)
+        else {
             return Err(
                 self.latch_failure("extension data transaction counter overflow".to_string())
             );
         };
-        let Some(data_used) = next_tr.checked_mul(5).and_then(|w| w.checked_add(next_tx)) else {
+        let Some(elem_data_used) = next_elem_tr
+            .checked_mul(5)
+            .and_then(|w| w.checked_add(next_elem_tx))
+        else {
             return Err(
                 self.latch_failure("extension transaction budget arithmetic overflow".to_string())
             );
         };
-        if data_used > self.declared_data_budget {
+        if elem_data_used > self.declared_data_budget {
             return Err(self.latch_failure(format!(
-                "extension exceeded declared data transaction budget ({data_used} > {})",
+                "extension exceeded declared data transaction budget ({elem_data_used} > {})",
                 self.declared_data_budget
             )));
         }
+
+        let Some(next_tr) = self.data_translations_used.checked_add(add_translations) else {
+            return Err(
+                self.latch_failure("extension turn data translation counter overflow".to_string())
+            );
+        };
+        let Some(next_tx) = self.data_transactions_used.checked_add(add_transactions) else {
+            return Err(
+                self.latch_failure("extension turn data transaction counter overflow".to_string())
+            );
+        };
+        let Some(turn_data_used) = next_tr.checked_mul(5).and_then(|w| w.checked_add(next_tx))
+        else {
+            return Err(self.latch_failure(
+                "extension turn transaction budget arithmetic overflow".to_string(),
+            ));
+        };
         if let Some(limit) = self.bounded_turn_limit {
-            let total = self.fetch_tx_worst_case.saturating_add(data_used);
+            let total = self.fetch_tx_worst_case.saturating_add(turn_data_used);
             if total > limit {
                 return Err(self.latch_failure(format!(
                     "extension exceeded bounded per-turn transaction limit ({total} > {limit})"
@@ -162,12 +200,14 @@ impl<'a> HartExtensionHost<'a> {
 
     fn charge_translation(&mut self) -> Result<(), ExtensionExecError> {
         self.check_budget(1, 0)?;
+        self.element_data_translations_used += 1;
         self.data_translations_used += 1;
         Ok(())
     }
 
     fn charge_transaction(&mut self) -> Result<(), ExtensionExecError> {
         self.check_budget(0, 1)?;
+        self.element_data_transactions_used += 1;
         self.data_transactions_used += 1;
         Ok(())
     }
@@ -237,6 +277,39 @@ impl<'a> HartExtensionHost<'a> {
         }
     }
 
+    fn first_non_reversible_byte_vaddr(
+        &self,
+        vaddr: u64,
+        paddr: u64,
+        width: PhysicalWidth,
+    ) -> Option<u64> {
+        let len = width.bytes();
+        if let Some((ram_base, ram_size)) = self.core.ram_window {
+            if crate::memory::contains_range(ram_base, ram_size, paddr, len) {
+                return None;
+            }
+            let ram_end = ram_base.saturating_add(ram_size as u64);
+            if paddr < ram_base || paddr >= ram_end || ram_size == 0 {
+                return Some(vaddr);
+            }
+            return Some(vaddr.wrapping_add(ram_end - paddr));
+        }
+        if let Some((storage_base, storage_size)) = self.core.physical_storage_alignment {
+            let Some(issued) = paddr.checked_sub(self.core.base_addr) else {
+                return Some(vaddr);
+            };
+            if crate::memory::contains_range(storage_base, storage_size, issued, len) {
+                return None;
+            }
+            let storage_end = storage_base.saturating_add(storage_size as u64);
+            if issued < storage_base || issued >= storage_end || storage_size == 0 {
+                return Some(vaddr);
+            }
+            return Some(vaddr.wrapping_add(storage_end - issued));
+        }
+        Some(vaddr)
+    }
+
     fn is_reversible_target(&self, paddr: u64, width: PhysicalWidth) -> bool {
         if let Some((ram_base, ram_size)) = self.core.ram_window {
             return crate::memory::contains_range(ram_base, ram_size, paddr, width.bytes());
@@ -262,8 +335,28 @@ impl<'a> HartExtensionHost<'a> {
         width: PhysicalWidth,
         fault: ExceptionCause,
     ) -> Result<(), ExtensionExecError> {
-        if !self.is_reversible_target(paddr, width) {
-            return Err(self.latch_trap(fault, vaddr));
+        if let Some(offending_vaddr) = self.first_non_reversible_byte_vaddr(vaddr, paddr, width) {
+            return Err(self.latch_trap(fault, offending_vaddr));
+        }
+        Ok(())
+    }
+
+    fn require_no_ram_tohost_overlap(
+        &mut self,
+        vaddr: u64,
+        paddr: u64,
+        width: PhysicalWidth,
+    ) -> Result<(), ExtensionExecError> {
+        let Some(tohost_start) = self.core.ram_tohost_window else {
+            return Ok(());
+        };
+        let tohost_last = tohost_start.saturating_add(7);
+        let access_last = paddr.saturating_add(width.bytes() as u64 - 1);
+        let overlap_start = paddr.max(tohost_start);
+        let overlap_last = access_last.min(tohost_last);
+        if overlap_start <= overlap_last {
+            let offending_vaddr = vaddr.wrapping_add(overlap_start - paddr);
+            return Err(self.latch_trap(ExceptionCause::StoreAccessFault, offending_vaddr));
         }
         Ok(())
     }
@@ -479,6 +572,9 @@ impl<'a> HartExtensionHost<'a> {
         }
         for &(vaddr, paddr, width, _) in &stores {
             self.require_reversible_target(vaddr, paddr, width, ExceptionCause::StoreAccessFault)?;
+            if self.is_resumable_atomicity() {
+                self.require_no_ram_tohost_overlap(vaddr, paddr, width)?;
+            }
         }
         let mut snapshots = Vec::with_capacity(stores.len());
         for &(vaddr, paddr, width, _) in &stores {
@@ -492,6 +588,7 @@ impl<'a> HartExtensionHost<'a> {
             }
         }
 
+        let effects_checkpoint = self.staged_memory_effects.len();
         for (i, &(vaddr, paddr, width, bytes)) in stores.iter().enumerate() {
             match self.raw_write(vaddr, paddr, width, &bytes) {
                 Ok((issued, padded)) => {
@@ -513,10 +610,14 @@ impl<'a> HartExtensionHost<'a> {
                     return Err(self.latch_unknown(msg));
                 }
                 Err(ExtensionExecError::Trap { cause, tval }) => {
+                    self.staged_memory_effects.truncate(effects_checkpoint);
                     self.rollback_committed()?;
                     return Err(ExtensionExecError::Trap { cause, tval });
                 }
-                Err(other) => return Err(other),
+                Err(other) => {
+                    self.staged_memory_effects.truncate(effects_checkpoint);
+                    return Err(other);
+                }
             }
         }
         self.wrote_ram = true;
@@ -624,6 +725,11 @@ impl ExtensionHost for HartExtensionHost<'_> {
         vaddr: u64,
     ) -> Result<(), ExtensionExecError> {
         self.check_can_issue_access()?;
+        if self.is_resumable_atomicity() {
+            return Err(self.latch_failure(
+                "execute_cache_block_op is not valid on resumable vector instructions".to_string(),
+            ));
+        }
         if self.core.debug_word.is_some() {
             let illegal_tval = if self.instruction_length == 2 {
                 u64::from(self.instruction)
@@ -704,6 +810,9 @@ impl ExtensionHost for HartExtensionHost<'_> {
         }
         let paddr = self.translate_data(vaddr, translation::AccessKind::Load)?;
         let reversible = self.is_reversible_target(paddr, width);
+        if self.is_resumable_atomicity() && !reversible {
+            self.require_reversible_target(vaddr, paddr, width, ExceptionCause::LoadAccessFault)?;
+        }
         // Non-reversible device reads (e.g., UART RBR) are inadmissible while ANY deferred
         // store is pending (including reversible RAM stores that could fail at retirement, or
         // MMIO stores at another register offset such as UART LCR -> RBR), and overlapping
@@ -778,6 +887,10 @@ impl ExtensionHost for HartExtensionHost<'_> {
         }
         let paddr = self.translate_data(vaddr, translation::AccessKind::Store)?;
         let _ = self.issued_address(paddr, width, ExceptionCause::StoreAccessFault, vaddr)?;
+        if self.is_resumable_atomicity() {
+            self.require_reversible_target(vaddr, paddr, width, ExceptionCause::StoreAccessFault)?;
+            self.require_no_ram_tohost_overlap(vaddr, paddr, width)?;
+        }
         let mut padded = [0u8; 8];
         padded[..n].copy_from_slice(&bytes[..n]);
         // Defer physical write until instruction retirement (or a reversible RAM
@@ -813,12 +926,21 @@ impl ExtensionHost for HartExtensionHost<'_> {
                 return Err(self.latch_trap(ExceptionCause::StoreAddressMisaligned, chunk.vaddr));
             }
             let paddr = self.translate_data(chunk.vaddr, translation::AccessKind::Store)?;
+            let _ = self.issued_address(
+                paddr,
+                chunk.width,
+                ExceptionCause::StoreAccessFault,
+                chunk.vaddr,
+            )?;
             self.require_reversible_target(
                 chunk.vaddr,
                 paddr,
                 chunk.width,
                 ExceptionCause::StoreAccessFault,
             )?;
+            if self.is_resumable_atomicity() {
+                self.require_no_ram_tohost_overlap(chunk.vaddr, paddr, chunk.width)?;
+            }
             translated.push((chunk, paddr));
         }
 
@@ -874,12 +996,105 @@ impl ExtensionHost for HartExtensionHost<'_> {
             }
         }
 
-        // Phase 4: buffer effects until whole-instruction retirement.
+        // Phase 4: buffer effects until element commit or whole-instruction retirement.
         self.wrote_ram = true;
         if self.core.memory_journal.is_some() {
             self.staged_memory_effects.extend(local_effects);
         }
         Ok(())
+    }
+
+    fn commit_resumable_element(&mut self) -> Result<(), ExtensionExecError> {
+        self.check_not_latched()?;
+        if !self.is_resumable_atomicity() || self.core.debug_word.is_some() {
+            return Err(self.latch_failure(
+                "commit_resumable_element is only valid for ElementResumable/FaultOnlyFirst in guest mode"
+                    .to_string(),
+            ));
+        }
+        if let Some((cause, tval)) = self.latched_trap {
+            return Err(ExtensionExecError::Trap {
+                cause,
+                tval: Some(tval),
+            });
+        }
+        if self.issued_non_reversible_read || self.executed_cbo || self.delegated_outcome.is_some()
+        {
+            return Err(self.latch_failure(
+                "commit_resumable_element called in invalid host state".to_string(),
+            ));
+        }
+        if !self.pending_stores.is_empty() {
+            let flush_res = if self.pending_stores.len() == 1 && self.committed_rollbacks.is_empty()
+            {
+                let (vaddr, paddr, width, bytes) = self.pending_stores.pop().unwrap();
+                match self.raw_write(vaddr, paddr, width, &bytes) {
+                    Ok((issued, padded)) => {
+                        self.wrote_ram = true;
+                        if self.core.memory_journal.is_some() {
+                            self.staged_memory_effects.push(MemoryEffect {
+                                guest_address: vaddr,
+                                issued_address: Some(issued),
+                                width,
+                                read: None,
+                                write: Some(padded),
+                                atomic: None,
+                                implicit: false,
+                            });
+                        }
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
+            } else {
+                self.flush_pending_stores_with_snapshots()
+            };
+            if let Err(err) = flush_res {
+                self.pending_stores.clear();
+                self.staged_memory_effects.clear();
+                return Err(err);
+            }
+        }
+        if let Some(journal) = &self.core.memory_journal {
+            journal
+                .borrow_mut()
+                .extend(self.staged_memory_effects.drain(..));
+        } else {
+            self.staged_memory_effects.clear();
+        }
+        self.committed_rollbacks.clear();
+        self.element_data_translations_used = 0;
+        self.element_data_transactions_used = 0;
+        Ok(())
+    }
+
+    fn take_latched_trap_for_fault_only_first(&mut self) -> Option<(ExceptionCause, u64)> {
+        if self.atomicity != ExecutionAtomicity::FaultOnlyFirst
+            || self.core.debug_word.is_some()
+            || self.latched_unknown_completion.is_some()
+            || self.latched_simulator_failure.is_some()
+        {
+            return None;
+        }
+        self.latched_trap?;
+        self.pending_stores.clear();
+        self.staged_memory_effects.clear();
+        if !self.committed_rollbacks.is_empty() && self.rollback_committed().is_err() {
+            return None;
+        }
+        self.element_data_translations_used = 0;
+        self.element_data_transactions_used = 0;
+        self.latched_trap.take()
+    }
+
+    fn remaining_turn_transactions(&self) -> Option<u64> {
+        let limit = self.bounded_turn_limit?;
+        let data_used = self
+            .data_translations_used
+            .saturating_mul(5)
+            .saturating_add(self.data_transactions_used);
+        let used = self.fetch_tx_worst_case.saturating_add(data_used);
+        Some(limit.saturating_sub(used))
     }
 }
 
@@ -919,10 +1134,12 @@ impl RiscvCore {
         }
 
         // Debug Mode program-buffer eligibility (ADR-0005 §2.2.6):
-        // Default excludes control transfers, PC-dependent, privilege-changing, and guest-only extensions.
+        // Default excludes control transfers, PC-dependent, privilege-changing, guest-only
+        // extensions, and ElementResumable/FaultOnlyFirst ops.
         if self.debug_word.is_some()
             && (!desc.program_buffer_eligible
-                || matched.claim.kind != InstructionKind::RegisterCsrData)
+                || matched.claim.kind != InstructionKind::RegisterCsrData
+                || matched.claim.atomicity != ExecutionAtomicity::AtomicInstruction)
         {
             return self.enter_trap(
                 Trap::Exception(ExceptionCause::IllegalInstruction),
@@ -932,9 +1149,13 @@ impl RiscvCore {
             );
         }
 
+        let is_resumable_claim = matches!(
+            matched.claim.atomicity,
+            ExecutionAtomicity::ElementResumable | ExecutionAtomicity::FaultOnlyFirst
+        );
         let declared_data_budget = desc.budget.data_side_transactions().unwrap_or(u64::MAX);
         let bounded_turn_limit = (registry.route() == CompositionRoute::Bounded)
-            .then(|| bounded_turn_transaction_limit(self.isa));
+            .then(|| bounded_turn_transaction_limit_with_resumable(self.isa, is_resumable_claim));
         let fetch_tx_worst_case = worst_case_fetch_transactions(self.isa);
 
         let mut staged = self.state.clone();
@@ -965,12 +1186,15 @@ impl RiscvCore {
                 core: self,
                 staged: &mut staged,
                 ext_index: matched.ext_index,
+                atomicity: matched.claim.atomicity,
                 pc_before,
                 instruction,
                 instruction_length,
                 declared_data_budget,
                 bounded_turn_limit,
                 fetch_tx_worst_case,
+                element_data_translations_used: 0,
+                element_data_transactions_used: 0,
                 data_translations_used: 0,
                 data_transactions_used: 0,
                 gpr_destinations: 0,
@@ -1034,7 +1258,8 @@ impl RiscvCore {
                             Err(ExtensionExecError::SimulatorFailure(msg)) => {
                                 let _ = host.latch_failure(msg.clone());
                             }
-                            Err(ExtensionExecError::Trap { .. }) => {
+                            Err(ExtensionExecError::Trap { .. })
+                            | Err(ExtensionExecError::ResumableTrap { .. }) => {
                                 let _ = host.latch_failure(
                                     "extension trapped after committed cache-block operation"
                                         .to_string(),
@@ -1064,9 +1289,37 @@ impl RiscvCore {
                     if host.latched_unknown_completion.is_none()
                         && host.latched_simulator_failure.is_none()
                     {
+                        if let Ok(ref outcome) = res {
+                            if outcome.in_progress {
+                                if !host.is_resumable_atomicity() || host.core.debug_word.is_some()
+                                {
+                                    let _ = host.latch_failure(
+                                        "InstructionInProgress is only valid for ElementResumable/FaultOnlyFirst in guest mode"
+                                            .to_string(),
+                                    );
+                                } else if host.staged.branch_taken || host.staged.pc != pc_before {
+                                    let _ = host.latch_failure(
+                                        "InstructionInProgress must leave PC unchanged".to_string(),
+                                    );
+                                }
+                            }
+                        } else if matches!(res, Err(ExtensionExecError::ResumableTrap { .. }))
+                            && (host.atomicity != ExecutionAtomicity::ElementResumable
+                                || host.core.debug_word.is_some())
+                        {
+                            let _ = host.latch_failure(
+                                "ResumableTrap is only valid for ElementResumable in guest mode"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    if host.latched_unknown_completion.is_none()
+                        && host.latched_simulator_failure.is_none()
+                    {
                         if host.latched_trap.is_none() && res.is_ok() {
                             if let Err(commit_err) = host.commit_pending_stores() {
                                 res = Err(commit_err);
+                                host.staged_memory_effects.clear();
                                 if !host.committed_rollbacks.is_empty()
                                     && host.latched_unknown_completion.is_none()
                                     && host.latched_simulator_failure.is_none()
@@ -1076,11 +1329,16 @@ impl RiscvCore {
                                     }
                                 }
                             }
-                        } else if !host.committed_rollbacks.is_empty() {
-                            // Handler failed or a host architectural fault was latched after an earlier
-                            // committed store: roll back the whole instruction before entering any guest trap.
-                            if let Err(rb_err) = host.rollback_committed() {
-                                res = Err(rb_err);
+                        } else {
+                            host.pending_stores.clear();
+                            host.staged_memory_effects.clear();
+                            if !host.committed_rollbacks.is_empty() {
+                                // Handler failed or a host architectural fault was latched after an
+                                // earlier committed store: roll back the uncommitted element before
+                                // entering any guest trap.
+                                if let Err(rb_err) = host.rollback_committed() {
+                                    res = Err(rb_err);
+                                }
                             }
                         }
                     }
@@ -1104,14 +1362,67 @@ impl RiscvCore {
         }
 
         if let Some(msg) = latched_unknown {
+            if wrote_ram {
+                self.invalidate_fast_cache();
+                self.invalidate_tlb();
+            }
             return self.unresolved_physical_failure(pc_before, msg);
         }
         if let Some((kind, msg)) = latched_failure {
+            if wrote_ram {
+                self.invalidate_fast_cache();
+                self.invalidate_tlb();
+            }
             return self.simulator_failure(pc_before, kind, msg);
+        }
+        if let Err(ExtensionExecError::ResumableTrap {
+            cause,
+            tval,
+            vs_dirty,
+        }) = exec_result
+        {
+            let (final_cause, final_tval) = if let Some((lc, lt)) = latched_trap {
+                (lc, lt)
+            } else {
+                let resolved_tval = match (cause, tval) {
+                    (ExceptionCause::IllegalInstruction, None) => {
+                        if instruction_length == 2 {
+                            u64::from(instruction)
+                        } else {
+                            self.illegal_word_tval(instruction)
+                        }
+                    }
+                    (_, Some(v)) => v,
+                    (_, None) => 0,
+                };
+                (cause, resolved_tval)
+            };
+            let surviving_ext_state = staged.csr.ext_state(matched.ext_index).clone_box();
+            self.state
+                .csr
+                .replace_ext_state(matched.ext_index, surviving_ext_state);
+            if desc.tracks_vs() && vs_dirty && self.state.csr.vector_state_enabled() {
+                self.state.csr.mark_vs_dirty();
+                self.state.csr.sync_xs_sd();
+            }
+            if wrote_ram {
+                self.invalidate_fast_cache();
+                self.invalidate_tlb();
+            }
+            return self.enter_trap(
+                Trap::Exception(final_cause),
+                pc_before,
+                final_tval,
+                Some(instruction),
+            );
         }
         if let Some((cause, tval)) = latched_trap {
             // Rollback has already succeeded; now enter the guest trap cleanly so
             // `self.state` is never mutated into a trap handler on rollback failure.
+            if wrote_ram {
+                self.invalidate_fast_cache();
+                self.invalidate_tlb();
+            }
             return self.enter_trap(Trap::Exception(cause), pc_before, tval, Some(instruction));
         }
 
@@ -1129,6 +1440,10 @@ impl RiscvCore {
                     (_, Some(v)) => v,
                     (_, None) => 0,
                 };
+                if wrote_ram {
+                    self.invalidate_fast_cache();
+                    self.invalidate_tlb();
+                }
                 return self.enter_trap(
                     Trap::Exception(cause),
                     pc_before,
@@ -1136,10 +1451,21 @@ impl RiscvCore {
                     Some(instruction),
                 );
             }
+            Err(ExtensionExecError::ResumableTrap { .. }) => {
+                unreachable!("ResumableTrap handled above")
+            }
             Err(ExtensionExecError::SimulatorFailure(msg)) => {
+                if wrote_ram {
+                    self.invalidate_fast_cache();
+                    self.invalidate_tlb();
+                }
                 return self.simulator_failure(pc_before, SimulatorFailureKind::Invariant, msg);
             }
             Err(ExtensionExecError::UnknownCompletion(msg)) => {
+                if wrote_ram {
+                    self.invalidate_fast_cache();
+                    self.invalidate_tlb();
+                }
                 return self.unresolved_physical_failure(pc_before, msg);
             }
         };
@@ -1154,10 +1480,35 @@ impl RiscvCore {
             desc.tracks_vs(),
         );
         staged.csr.sync_xs_sd();
+        staged.regs[0] = 0;
+
+        if exec_outcome.in_progress {
+            let minstret = staged.csr.minstret_value();
+            staged.csr.increment_mcycle();
+            let invalidate_fast = staged.csr.take_fast_cache_invalidation() || wrote_ram;
+            let privilege = self.state.privilege;
+            self.gpr_destinations = gpr_destinations;
+            self.state = staged;
+
+            if invalidate_fast {
+                self.invalidate_fast_cache();
+            }
+            if wrote_ram {
+                self.invalidate_tlb();
+            }
+
+            return StepOutcome::InstructionInProgress(InstructionInProgress {
+                pc: pc_before,
+                instruction,
+                instruction_length,
+                privilege,
+                minstret,
+            });
+        }
+
         if !staged.branch_taken {
             staged.pc = staged.pc.wrapping_add(u64::from(instruction_length));
         }
-        staged.regs[0] = 0;
 
         let debugging = self.debug_word.is_some();
         let minstret = if debugging {

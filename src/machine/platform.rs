@@ -65,7 +65,32 @@ pub(super) struct Platform {
     tick_period: crate::blocking::TickPeriod,
 }
 impl Platform {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn build(config: &MachineConfig, image: &LoadImage) -> Result<Self, MachineError> {
+        let route = if config.allow_unbounded_native_extensions
+            && matches!(config.transport, Transport::Native)
+        {
+            crate::ext::CompositionRoute::UnboundedNative
+        } else {
+            crate::ext::CompositionRoute::Bounded
+        };
+        let built_ext = if config.extensions.is_empty() {
+            None
+        } else {
+            Some(crate::ext::ExtensionRegistry::build(
+                config.isa,
+                route,
+                config.extensions.clone(),
+            )?)
+        };
+        Self::build_with_extensions(config, image, built_ext.as_ref())
+    }
+
+    pub(crate) fn build_with_extensions(
+        config: &MachineConfig,
+        image: &LoadImage,
+        extensions: Option<&crate::ext::ExtensionRegistry>,
+    ) -> Result<Self, MachineError> {
         let ram_size = match config.ram_size_override {
             Some(override_size) => {
                 if override_size < image.memory_size() {
@@ -227,7 +252,7 @@ impl Platform {
                     .map_err(|error| MachineError::Placement(error.to_string()))?;
                 RamSlot::native(Arc::new(Mutex::new(mem)), image.base_addr(), ram_size)
             }
-            Transport::Tlm(target) => RamSlot::tlm_for_isa(
+            Transport::Tlm(target) => RamSlot::tlm_for_composition(
                 target.clone(),
                 image.base_addr(),
                 ram_size,
@@ -237,6 +262,7 @@ impl Platform {
                 // offset is zero, whatever this turn has already charged.
                 config.quantum != 0,
                 config.isa,
+                extensions,
             )
             .map_err(|error| {
                 MachineError::Placement(format!(

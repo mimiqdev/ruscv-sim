@@ -175,6 +175,7 @@ impl IsaExtension for RefExtension {
                         xs_status_changed: true,
                         ..Default::default()
                     },
+                    ..Default::default()
                 })
             }
             // LOAD_ACC
@@ -196,6 +197,7 @@ impl IsaExtension for RefExtension {
                         xs_status_changed: true,
                         ..Default::default()
                     },
+                    ..Default::default()
                 })
             }
             // STORE_TWO (2-chunk atomic-rollback store)
@@ -228,6 +230,7 @@ impl IsaExtension for RefExtension {
                         xs_status_changed: true,
                         ..Default::default()
                     },
+                    ..Default::default()
                 })
             }
             // OVERSHOOT (attempts 2 loads)
@@ -4342,34 +4345,81 @@ fn e1_authoritative_misa_ownership_and_phase1_resumable_atomicity_rejection() {
         Err(ExtensionConfigError::DuplicateVectorVsExtension { .. })
     ));
 
-    // 5. Phase 1 rejects `ElementResumable` and `FaultOnlyFirst` on both Bounded & UnboundedNative.
+    // 5. Phase 3 admits `ElementResumable` and `FaultOnlyFirst` on both `UnboundedNative`
+    //    and `Bounded` when per-element `worst_case_fetch + data_side <= 54`, and rejects
+    //    over-budget `> 54` on `Bounded` with `TransactionBudgetExceeded`.
     for atomicity in [
         ExecutionAtomicity::ElementResumable,
         ExecutionAtomicity::FaultOnlyFirst,
     ] {
+        // Within 54-transaction bounded budget (fetch 12 + data 42 = 54 <= 54).
+        let fit_ext = Arc::new(DummyExt(ExtensionDescriptor {
+            id: ExtensionId::new("resumable-fit", "1.0"),
+            class: ExtensionClass::StandardOrDraft {
+                spec_name: "RVV".into(),
+                spec_version: "1.0".into(),
+                ratified: true,
+                misa_bit: Some(b'V' - b'A'),
+            },
+            encodings: vec![
+                EncodingClaim::new_32(0x0000_707F, 0x0000_0057).with_atomicity(atomicity)
+            ],
+            csrs: vec![],
+            has_state: false,
+            context_status: ContextStatusClass::VectorVs,
+            program_buffer_eligible: false,
+            budget: TransactionBudget {
+                max_data_translations: 2,
+                max_data_transactions: 32,
+            },
+        }));
         for route in [CompositionRoute::Bounded, CompositionRoute::UnboundedNative] {
-            let ext = Arc::new(DummyExt(ExtensionDescriptor {
-                id: ExtensionId::new("resumable-test", "1.0"),
-                class: ExtensionClass::StandardOrDraft {
-                    spec_name: "RVV".into(),
-                    spec_version: "1.0".into(),
-                    ratified: true,
-                    misa_bit: Some(b'V' - b'A'),
-                },
-                encodings: vec![
-                    EncodingClaim::new_32(0x0000_707F, 0x0000_0057).with_atomicity(atomicity)
-                ],
-                csrs: vec![],
-                has_state: false,
-                context_status: ContextStatusClass::VectorVs,
-                program_buffer_eligible: false,
-                budget: TransactionBudget::ZERO,
-            }));
-            assert!(matches!(
-                ExtensionRegistry::build(IsaProfile::Rv64imafdc, route, vec![ext]),
-                Err(ExtensionConfigError::UnsupportedExecutionAtomicity { .. })
-            ));
+            assert!(
+                ExtensionRegistry::build(IsaProfile::Rv64imafdc, route, vec![fit_ext.clone()])
+                    .is_ok(),
+                "54-tx resumable extension should be admitted on {route:?}"
+            );
         }
+
+        // Over 54-transaction bounded budget (fetch 12 + data 43 = 55 > 54).
+        let over_ext = Arc::new(DummyExt(ExtensionDescriptor {
+            id: ExtensionId::new("resumable-over", "1.0"),
+            class: ExtensionClass::StandardOrDraft {
+                spec_name: "RVV".into(),
+                spec_version: "1.0".into(),
+                ratified: true,
+                misa_bit: Some(b'V' - b'A'),
+            },
+            encodings: vec![
+                EncodingClaim::new_32(0x0000_707F, 0x0000_0057).with_atomicity(atomicity)
+            ],
+            csrs: vec![],
+            has_state: false,
+            context_status: ContextStatusClass::VectorVs,
+            program_buffer_eligible: false,
+            budget: TransactionBudget {
+                max_data_translations: 2,
+                max_data_transactions: 33,
+            },
+        }));
+        assert!(matches!(
+            ExtensionRegistry::build(
+                IsaProfile::Rv64imafdc,
+                CompositionRoute::Bounded,
+                vec![over_ext.clone()],
+            ),
+            Err(ExtensionConfigError::TransactionBudgetExceeded {
+                total: Some(55),
+                limit: 54,
+                ..
+            })
+        ));
+        assert!(ExtensionRegistry::build(
+            IsaProfile::Rv64imafdc,
+            CompositionRoute::UnboundedNative,
+            vec![over_ext],
+        )
+        .is_ok());
     }
 }
 
@@ -4493,6 +4543,7 @@ fn e2_hart_owned_writable_mstatus_vs_sstatus_vs_and_centralized_off_gate() {
                     vs_status_changed: true,
                     ..Default::default()
                 },
+                ..Default::default()
             })
         }
         fn read_csr(
@@ -4587,6 +4638,7 @@ fn e2_hart_owned_writable_mstatus_vs_sstatus_vs_and_centralized_off_gate() {
                     vs_status_changed: true,
                     ..Default::default()
                 },
+                ..Default::default()
             })
         }
         fn read_csr(

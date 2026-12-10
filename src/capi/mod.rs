@@ -519,7 +519,7 @@ pub unsafe extern "C" fn ruscv_machine_create(
             let table = unsafe { *target };
             let built = CBlockingTarget::new(table)
                 .map_err(|message| ApiError::new(Status::InvalidArgument, message))?;
-            host::validate_target(&built, period)?;
+            host::validate_target(&built, period, config.isa, None)?;
             // quantum D12: the quantum is part of the copied table, so it
             // persists across a reset, and a NULL table selects the native
             // route, which cannot select one.
@@ -534,7 +534,7 @@ pub unsafe extern "C" fn ruscv_machine_create(
         }
         // quantum D2: the Machine is built later, at load, so create applies
         // the same refusal rules here.
-        host::validate_quantum(config.quantum, tlm.as_deref(), period)?;
+        host::validate_quantum(config.quantum, tlm.as_deref(), period, config.isa, None)?;
         Ok(RuscvMachine {
             gate: CallGate {
                 creator: std::thread::current().id(),
