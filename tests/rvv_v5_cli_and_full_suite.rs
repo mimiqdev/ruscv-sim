@@ -37,53 +37,90 @@ impl Drop for TempDirGuard {
     }
 }
 
+/// Runs an external command. Returns `Ok(true)` on exit 0, `Ok(false)` ONLY when the executable
+/// is not found (`ErrorKind::NotFound`), and panics with captured stderr if an installed tool
+/// fails.
+fn run_tool_or_missing(cmd: &mut Command, label: &str) -> bool {
+    match cmd.output() {
+        Ok(out) => {
+            assert!(
+                out.status.success(),
+                "{label} failed with {:?}\nstdout: {}\nstderr: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => panic!("failed to spawn {label}: {e}"),
+    }
+}
+
 /// Assembles an RVV 1.0 assembly source into a minimal ELF64 guest with `.tohost` at
-/// `0x8000_1000` using `${RISCV_PREFIX}as` + `objcopy` or `llvm-mc` + `llvm-objcopy`.
+/// `0x8000_1000` using `${RISCV_PREFIX}as` + `ld` + `objcopy` or `llvm-mc` + `llvm-objcopy`.
+/// Disables compressed instructions (`-march=rv64imafdv` / `-c`) so guests run identically on
+/// `rv64ima` and `rv64imafdc`, and links GNU objects at `BASE` (`0x8000_0000`) to resolve
+/// PC-relative relocations before extracting `.text`.
 /// Returns `None` only outside `CI` when neither assembler toolchain is installed.
 fn assemble_rvv_elf(asm_src: &str) -> Option<Vec<u8>> {
     let tmp = TempDirGuard::new("ruscv_sim_rvv_v5");
     let src_path = tmp.path.join("guest.S");
     let obj_path = tmp.path.join("guest.o");
+    let linked_path = tmp.path.join("guest.linked.elf");
     let bin_path = tmp.path.join("guest.bin");
     std::fs::write(&src_path, asm_src).unwrap();
 
     let prefix = std::env::var("RISCV_PREFIX").unwrap_or_else(|_| "riscv64-unknown-elf-".into());
-    let gnu_ok = Command::new(format!("{prefix}as"))
-        .args(["-march=rv64gcv", "-mabi=lp64d"])
-        .arg(&src_path)
-        .arg("-o")
-        .arg(&obj_path)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-        && Command::new(format!("{prefix}objcopy"))
-            .args(["-O", "binary", "-j", ".text"])
-            .arg(&obj_path)
-            .arg(&bin_path)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+    let gnu_as = format!("{prefix}as");
+    let gnu_ld = format!("{prefix}ld");
+    let gnu_objcopy = format!("{prefix}objcopy");
 
-    let assembled = gnu_ok
-        || (Command::new("llvm-mc")
-            .args(["--triple=riscv64", "--mattr=+v,+m,+f,+d", "--filetype=obj"])
+    let gnu_ok = run_tool_or_missing(
+        Command::new(&gnu_as)
+            .args(["-march=rv64imafdv", "-mabi=lp64d", "-mno-relax"])
             .arg(&src_path)
             .arg("-o")
+            .arg(&obj_path),
+        &gnu_as,
+    ) && run_tool_or_missing(
+        Command::new(&gnu_ld)
+            .args(["-Ttext=0x80000000", "-e", "_start", "--no-relax"])
             .arg(&obj_path)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-            && Command::new("llvm-objcopy")
+            .arg("-o")
+            .arg(&linked_path),
+        &gnu_ld,
+    ) && run_tool_or_missing(
+        Command::new(&gnu_objcopy)
+            .args(["-O", "binary", "-j", ".text"])
+            .arg(&linked_path)
+            .arg(&bin_path),
+        &gnu_objcopy,
+    );
+
+    let assembled = gnu_ok
+        || (run_tool_or_missing(
+            Command::new("llvm-mc")
+                .args([
+                    "--triple=riscv64",
+                    "--mattr=+v,+m,+f,+d,-c",
+                    "--filetype=obj",
+                ])
+                .arg(&src_path)
+                .arg("-o")
+                .arg(&obj_path),
+            "llvm-mc",
+        ) && run_tool_or_missing(
+            Command::new("llvm-objcopy")
                 .args(["-O", "binary", "-j", ".text"])
                 .arg(&obj_path)
-                .arg(&bin_path)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false));
+                .arg(&bin_path),
+            "llvm-objcopy",
+        ));
 
     if !assembled {
         if std::env::var_os("CI").is_some() {
-            panic!("neither {prefix}as+objcopy nor llvm-mc+llvm-objcopy available in CI");
+            panic!("neither {prefix}as+ld+objcopy nor llvm-mc+llvm-objcopy available in CI");
         }
         return None;
     }
@@ -369,11 +406,12 @@ fn full_stack_rvv_elf_native_and_tlm_route_parity_and_vlen256() {
     };
     let full_image = Arc::new(LoadImage::parse(&full_elf).unwrap());
 
-    // 1. Native route with VLEN=128 via MachineConfig::with_rvv_128()
-    let native_cfg = MachineConfig::new(PlatformKind::Native).with_rvv_128();
-    let native_res = load_and_run_image_with_config_and_rx(
+    // 1. UnboundedNative route with VLEN=128 via MachineConfig::with_rvv_128()
+    let mut unbounded_cfg = MachineConfig::new(PlatformKind::Native).with_rvv_128();
+    unbounded_cfg.allow_unbounded_native_extensions = true;
+    let unbounded_res = load_and_run_image_with_config_and_rx(
         full_image.clone(),
-        native_cfg,
+        unbounded_cfg,
         Some(5_000),
         None,
         None,
@@ -383,11 +421,33 @@ fn full_stack_rvv_elf_native_and_tlm_route_parity_and_vlen256() {
     )
     .unwrap();
     assert!(
-        !native_res.timed_out && native_res.error.is_none() && native_res.exit_code == 0,
-        "Native RVV VLEN=128 run failed: {native_res:?}"
+        !unbounded_res.timed_out && unbounded_res.error.is_none() && unbounded_res.exit_code == 0,
+        "UnboundedNative RVV VLEN=128 run failed: {unbounded_res:?}"
     );
 
-    // 2. Bounded TLM route with VLEN=128 and exact cycle/PC parity
+    // 2. Bounded Native route with VLEN=128 (default CompositionRoute::Bounded)
+    let native_bounded_cfg = MachineConfig::new(PlatformKind::Native).with_rvv_128();
+    let native_bounded_res = load_and_run_image_with_config_and_rx(
+        full_image.clone(),
+        native_bounded_cfg,
+        Some(5_000),
+        None,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        !native_bounded_res.timed_out
+            && native_bounded_res.error.is_none()
+            && native_bounded_res.exit_code == 0,
+        "Bounded Native RVV VLEN=128 run failed: {native_bounded_res:?}"
+    );
+
+    // 3. Bounded TLM route with VLEN=128: exact cycle/PC parity with Bounded Native,
+    //    and architectural parity (exit_code + final_pc) with UnboundedNative (which completes
+    //    multi-element vector memory ops in fewer turns without `InstructionInProgress` slicing).
     let mut tlm_cfg = MachineConfig::new(PlatformKind::Native).with_rvv_128();
     tlm_cfg.transport = Transport::tlm(Arc::new(ZeroDelayRam::new()));
     let tlm_res = load_and_run_image_with_config_and_rx(
@@ -406,17 +466,28 @@ fn full_stack_rvv_elf_native_and_tlm_route_parity_and_vlen256() {
         "TLM RVV VLEN=128 run failed: {tlm_res:?}"
     );
     assert_eq!(
-        tlm_res.cycles, native_res.cycles,
-        "Native and Bounded TLM RVV runs must retire in identical cycle counts"
+        tlm_res.cycles, native_bounded_res.cycles,
+        "Bounded Native and Bounded TLM RVV runs must retire in identical turn counts"
+    );
+    assert!(
+        unbounded_res.cycles < tlm_res.cycles,
+        "UnboundedNative ({}) must execute multi-element vector mem ops in fewer turns than Bounded TLM ({})",
+        unbounded_res.cycles,
+        tlm_res.cycles
     );
     assert_eq!(
-        tlm_res.final_pc, native_res.final_pc,
-        "Native and Bounded TLM RVV runs must finish at identical PC"
+        tlm_res.final_pc, unbounded_res.final_pc,
+        "UnboundedNative and Bounded TLM RVV runs must finish at identical PC"
+    );
+    assert_eq!(
+        tlm_res.final_pc, native_bounded_res.final_pc,
+        "Bounded Native and Bounded TLM RVV runs must finish at identical PC"
     );
 
-    // 3. Rva23Scalar + RVV composition on both routes
+    // 3. Rva23Scalar + RVV composition on UnboundedNative route
     let mut rva23_native = MachineConfig::new(PlatformKind::Native).with_rvv_128();
     rva23_native.isa = IsaProfile::Rva23Scalar;
+    rva23_native.allow_unbounded_native_extensions = true;
     let rva23_res = load_and_run_image_with_config_and_rx(
         full_image.clone(),
         rva23_native,
@@ -578,52 +649,162 @@ fn cli_rvv_and_vlen_end_to_end_and_negative_validation() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+    // 5b. Dedicated vector-FP-on-rv64ima negative guest: executes `vsetivli` (succeeds under
+    // `--rvv --isa rv64ima`), then executes `vfadd.vv` (no prior scalar FP op!) and verifies
+    // `mcause == 2` (IllegalInstruction) and `mepc == fault_site`, returning distinctive tohost 0x56.
+    const IMA_VEC_FP_TRAP_ASM: &str = r#"
+.section .text
+.globl _start
+_start:
+    la t0, trap_handler
+    csrw mtvec, t0
+
+    # Enable mstatus.VS = Initial (0x600)
+    csrr t0, mstatus
+    li t1, 0x600
+    or t0, t0, t1
+    csrw mstatus, t0
+
+    # Legal RVV config instruction under `--rvv --isa rv64ima`
+    vsetivli t0, 4, e32, m1, ta, ma
+
+fault_site:
+    vfadd.vv v3, v1, v2
+
+    # Must not reach here
+    li t2, 0x80001000
+    li t3, 0xEF
+    sd t3, 0(t2)
+1:  j 1b
+
+trap_handler:
+    csrr t0, mcause
+    li t1, 2
+    bne t0, t1, bad_trap
+    csrr t0, mepc
+    la t1, fault_site
+    bne t0, t1, bad_trap
+    li t2, 0x80001000
+    li t3, 0xAD          # (0x56 << 1) | 1 -> exit code 0x56 (86)
+    sd t3, 0(t2)
+2:  j 2b
+
+bad_trap:
+    li t2, 0x80001000
+    li t3, 0xEF          # (0x77 << 1) | 1 -> exit code 0x77
+    sd t3, 0(t2)
+3:  j 3b
+"#;
+    let ima_fp_elf = assemble_rvv_elf(IMA_VEC_FP_TRAP_ASM).unwrap();
+    let ima_fp_path = tmp.path.join("ima_vec_fp_trap.elf");
+    std::fs::write(&ima_fp_path, &ima_fp_elf).unwrap();
     let out_ima_fp = Command::new(bin)
         .arg("run")
-        .arg(&full_path)
-        .args(["--rvv", "--isa", "rv64ima"])
+        .arg(&ima_fp_path)
+        .args(["--rvv", "--isa", "rv64ima", "--max-cycles", "200"])
         .output()
         .unwrap();
-    assert!(
-        !out_ima_fp.status.success(),
-        "expected vector FP guest with `--rvv --isa rv64ima` to trap/fail"
+    assert_eq!(
+        out_ima_fp.status.code(),
+        Some(0x56),
+        "expected `vfadd.vv` under `--rvv --isa rv64ima` to trap with mcause=2 at fault_site (code 0x56), got {:?}\nstdout: {}\nstderr: {}",
+        out_ima_fp.status,
+        String::from_utf8_lossy(&out_ima_fp.stdout),
+        String::from_utf8_lossy(&out_ima_fp.stderr),
     );
 
-    // 6. `ruscv-sim run <rvv.elf>` WITHOUT `--rvv` -> traps/fails (`misa.V == 0`)
+    // 6. Dedicated no-RVV negative guest: executes `vsetivli` WITHOUT `--rvv` and verifies
+    // `mcause == 2` (IllegalInstruction) and `mepc == fault_site`, returning distinctive tohost 0x55.
+    const NO_RVV_TRAP_ASM: &str = r#"
+.section .text
+.globl _start
+_start:
+    la t0, trap_handler
+    csrw mtvec, t0
+
+fault_site:
+    vsetivli t0, 4, e32, m1, ta, ma
+
+    # Must not reach here
+    li t2, 0x80001000
+    li t3, 0xEF
+    sd t3, 0(t2)
+1:  j 1b
+
+trap_handler:
+    csrr t0, mcause
+    li t1, 2
+    bne t0, t1, bad_trap
+    csrr t0, mepc
+    la t1, fault_site
+    bne t0, t1, bad_trap
+    li t2, 0x80001000
+    li t3, 0xAB          # (0x55 << 1) | 1 -> exit code 0x55 (85)
+    sd t3, 0(t2)
+2:  j 2b
+
+bad_trap:
+    li t2, 0x80001000
+    li t3, 0xEF
+    sd t3, 0(t2)
+3:  j 3b
+"#;
+    let no_rvv_elf = assemble_rvv_elf(NO_RVV_TRAP_ASM).unwrap();
+    let no_rvv_path = tmp.path.join("no_rvv_trap.elf");
+    std::fs::write(&no_rvv_path, &no_rvv_elf).unwrap();
     let out_no_rvv = Command::new(bin)
         .arg("run")
-        .arg(&full_path)
+        .arg(&no_rvv_path)
+        .args(["--max-cycles", "200"])
         .output()
         .unwrap();
-    assert!(
-        !out_no_rvv.status.success(),
-        "expected RVV guest WITHOUT `--rvv` to trap/fail (default scalar profile untouched)"
+    assert_eq!(
+        out_no_rvv.status.code(),
+        Some(0x55),
+        "expected `vsetivli` WITHOUT `--rvv` to trap with mcause=2 at fault_site (code 0x55), got {:?}\nstdout: {}\nstderr: {}",
+        out_no_rvv.status,
+        String::from_utf8_lossy(&out_no_rvv.stdout),
+        String::from_utf8_lossy(&out_no_rvv.stderr),
     );
+}
 
-    // 7. Negative CLI validation: `--vlen 128` without `--rvv`, and invalid VLENs (64, 192, 131072)
+#[test]
+fn cli_rvv_and_vlen_negative_validation_needs_no_assembler() {
+    let bin = env!("CARGO_BIN_EXE_ruscv-sim");
+    let dummy_elf = "nonexistent_guest.elf";
+
+    // `--vlen 128` without `--rvv` -> exit code 2
     let out_vlen_no_rvv = Command::new(bin)
         .arg("run")
-        .arg(&full_path)
+        .arg(dummy_elf)
         .args(["--vlen", "128"])
         .output()
         .unwrap();
-    assert!(!out_vlen_no_rvv.status.success());
+    assert_eq!(
+        out_vlen_no_rvv.status.code(),
+        Some(2),
+        "expected exit code 2 for `--vlen 128` without `--rvv`, got {:?}",
+        out_vlen_no_rvv.status
+    );
     let stderr_no_rvv = String::from_utf8_lossy(&out_vlen_no_rvv.stderr);
     assert!(
         stderr_no_rvv.contains("--vlen requires --rvv"),
         "expected `--vlen requires --rvv`, got: {stderr_no_rvv}"
     );
 
+    // Invalid VLENs (64, 192, 131072) -> exit code 2
     for bad_vlen in ["64", "192", "131072"] {
         let out_bad = Command::new(bin)
             .arg("run")
-            .arg(&full_path)
+            .arg(dummy_elf)
             .args(["--rvv", "--vlen", bad_vlen])
             .output()
             .unwrap();
-        assert!(
-            !out_bad.status.success(),
-            "expected `--rvv --vlen {bad_vlen}` to fail"
+        assert_eq!(
+            out_bad.status.code(),
+            Some(2),
+            "expected exit code 2 for `--rvv --vlen {bad_vlen}`, got {:?}",
+            out_bad.status
         );
         let stderr_bad = String::from_utf8_lossy(&out_bad.stderr);
         assert!(
