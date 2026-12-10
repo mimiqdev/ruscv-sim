@@ -601,7 +601,7 @@ fn native_debug_platform_exit_is_classified_at_its_boundary() {
     }
     let cycles = port.completed_turns();
     // HTIF device 0, command 0, payload 3 decodes to exit code 1.
-    write_reg(&port, 0x1005, crate::executor::SYSTEM_BUS_HTIF_BASE);
+    write_reg(&port, 0x1005, crate::platform::SYSTEM_BUS_HTIF_BASE);
     write_reg(&port, 0x1006, 3);
     port.dmi_write(0x20, elf::sd(6, 5, 0)).unwrap();
     port.dmi_write(0x21, elf::nop()).unwrap();
@@ -664,7 +664,7 @@ fn native_debug_abstract_platform_exit_is_classified_at_its_boundary() {
         thread::sleep(Duration::from_millis(1));
     }
     let cycles = port.completed_turns();
-    let htif = crate::executor::SYSTEM_BUS_HTIF_BASE;
+    let htif = crate::platform::SYSTEM_BUS_HTIF_BASE;
     port.dmi_write(DATA0, 3).unwrap();
     port.dmi_write(DATA0 + 1, 0).unwrap();
     port.dmi_write(DATA0 + 2, htif as u32).unwrap();

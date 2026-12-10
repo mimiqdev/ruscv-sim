@@ -1,4 +1,4 @@
-//! The native `SystemBus`: RAM, CLINT, PLIC, UART and HTIF windows.
+//! The native `SystemBus`: RAM, CLINT, PLIC, UART, VirtIO-MMIO, syscon and HTIF windows.
 
 use crate::blocking::{BlockingDeviceEvent, BlockingInitiator, DeviceOutcome, DevicePath};
 use crate::memory::{contains_range, MemoryError, MemoryInterface, SimpleMemory};
@@ -7,15 +7,16 @@ use crate::peripherals::{
 };
 use crate::physical::{
     AtomicAccessKind, AtomicBackend, AtomicBackendResult, AtomicRequest, AtomicResponse,
-    NativeAtomicTarget, NativePhysicalTarget, PhysicalAccessKind, PhysicalBackend,
-    PhysicalBackendError, PhysicalBackendResult, PhysicalRequest, PhysicalResponse,
-    PhysicalResponseBytes, PhysicalResponseCompletion, PhysicalTargetRejectionReason,
-    PhysicalWidth,
+    NativeAtomicTarget, NativePhysicalTarget, NativeSystemBusBackend, PhysicalAccessKind,
+    PhysicalBackend, PhysicalBackendError, PhysicalBackendResult, PhysicalRequest,
+    PhysicalResponse, PhysicalResponseBytes, PhysicalResponseCompletion,
+    PhysicalTargetRejectionReason, PhysicalWidth,
 };
 use crate::ram::RamSlot;
 use std::sync::{Arc, Mutex};
 
-use super::*;
+use super::ledger::QuantumLedger;
+use super::region::{AddressRegion, RegionKind, RegionMap};
 
 /// Fixed native UART base address.
 pub const SYSTEM_BUS_UART_BASE: u64 = 0x1000_0000;
@@ -61,6 +62,66 @@ pub const SYSCON_FINISHER_FAIL: u32 = 0x3333;
 pub const SYSCON_FINISHER_PASS: u32 = 0x5555;
 /// SiFive Test Finisher command: reboot/reset (`0x7777`).
 pub const SYSCON_FINISHER_RESET: u32 = 0x7777;
+
+/// Static physical address-map configuration for [`SystemBus`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemBusConfig {
+    pub ram_base: u64,
+    pub ram_size: usize,
+    pub uart_base: u64,
+    pub uart_size: usize,
+    pub htif_base: u64,
+    pub htif_size: usize,
+    pub clint_base: u64,
+    pub clint_size: usize,
+    pub plic_base: u64,
+    pub plic_size: usize,
+    pub gateway_base: u64,
+    pub syscon_base: u64,
+    pub syscon_size: usize,
+    pub virtio_blk_base: u64,
+    pub virtio_blk_size: usize,
+}
+
+impl SystemBusConfig {
+    /// Creates a standard `SystemBus` address map with the given guest-RAM window.
+    pub const fn new(ram_base: u64, ram_size: usize) -> Self {
+        Self {
+            ram_base,
+            ram_size,
+            uart_base: SYSTEM_BUS_UART_BASE,
+            uart_size: SYSTEM_BUS_UART_WINDOW,
+            htif_base: SYSTEM_BUS_HTIF_BASE,
+            htif_size: SYSTEM_BUS_HTIF_SIZE,
+            clint_base: SYSTEM_BUS_CLINT_BASE,
+            clint_size: SYSTEM_BUS_CLINT_SIZE,
+            plic_base: SYSTEM_BUS_PLIC_BASE,
+            plic_size: SYSTEM_BUS_PLIC_SIZE,
+            gateway_base: SYSTEM_BUS_PLIC_GATEWAY,
+            syscon_base: SYSTEM_BUS_SYSCON_BASE,
+            syscon_size: SYSTEM_BUS_SYSCON_SIZE,
+            virtio_blk_base: SYSTEM_BUS_VIRTIO_BLK_BASE,
+            virtio_blk_size: SYSTEM_BUS_VIRTIO_BLK_SIZE,
+        }
+    }
+
+    fn build_region_map(&self) -> RegionMap {
+        RegionMap::new(vec![
+            AddressRegion::new(self.ram_base, self.ram_size, RegionKind::Ram),
+            AddressRegion::new(self.clint_base, self.clint_size, RegionKind::Clint),
+            AddressRegion::new(self.plic_base, self.plic_size, RegionKind::Plic),
+            AddressRegion::new(self.gateway_base, 4, RegionKind::PlicGateway),
+            AddressRegion::new(self.syscon_base, self.syscon_size, RegionKind::TestSyscon),
+            AddressRegion::new(
+                self.virtio_blk_base,
+                self.virtio_blk_size,
+                RegionKind::VirtioBlk,
+            ),
+            AddressRegion::new(self.uart_base, self.uart_size, RegionKind::Uart),
+            AddressRegion::new(self.htif_base, self.htif_size, RegionKind::Htif),
+        ])
+    }
+}
 
 /// Decoded action emitted by a guest write to the SiFive Test Finisher window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,23 +176,24 @@ impl PresentedInterruptLines {
 pub struct SystemBus {
     ram: RamSlot,
     uart: Arc<Mutex<Uart16550>>,
+    regions: RegionMap,
     ram_base: u64,
     ram_size: usize,
     uart_base: u64,
     uart_size: usize,
     htif_base: u64,
-    htif_size: usize,
     /// Callback for HTIF write events (exit signal detection)
     htif_write_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     /// Callback for SiFive Test Finisher syscon poweroff/reset writes
     syscon_callback: Option<Arc<dyn Fn(SysconAction) + Send + Sync>>,
     /// Optional in-tree VirtIO-MMIO v2 block device mapped at `0x1000_1000`
     virtio_blk: Option<VirtioMmioBlk>,
+    virtio_blk_base: u64,
+    syscon_base: u64,
     /// device D4: the UART window's one publication sink, installed once by
-    /// [`crate::machine::Platform::build`].  A transmitted byte reaches the
-    /// window's `PlatformEvent` queue and the host output callback only
-    /// through this site, on the native route and through a device target
-    /// alike.
+    /// the Platform builder.  A transmitted byte reaches the window's
+    /// `PlatformEvent` queue and the host output callback only through this
+    /// site, on the native route and through a device target alike.
     uart_sink: Option<Arc<dyn Fn(u8) + Send + Sync>>,
     /// device D1/D3: the selected device targets, present only on the TLM
     /// route.  `None` keeps the native UART and HTIF branches exactly as they
@@ -142,7 +204,6 @@ pub struct SystemBus {
     clint_size: usize,
     plic: Plic,
     plic_base: u64,
-    plic_size: usize,
     gateway_base: u64,
     /// Host/gateway level bitmask for PLIC sources `1..32` (bit `id` = source
     /// `id`). Pending is set only while a source's effective level is high and
@@ -165,26 +226,8 @@ pub struct SystemBus {
     /// so the counter exists to keep the endpoint's commit bookkeeping exact
     /// and uniform with the RAM domain rather than to feed a live snapshot.
     htif_committed_writes: u64,
-    /// quantum D3: the Hart's local offset `O` in Platform ticks and the
-    /// cumulative boundary-sync count, beside the CLINT under the bus lock, so
-    /// a device access can flush the offset (quantum F1) and a fresh Platform
-    /// cannot inherit any of them.
-    local_offset: u64,
-    quantum_syncs: u64,
-    /// quantum D3: the anchor `E`, committed time at the last sync, idle jump,
-    /// `mtime` store or direct `Q` = 0 advance. A flush moves `C` without
-    /// moving it, so `L - E` is the whole accumulated offset (quantum D11).
-    anchor: u64,
-    /// quantum F1: a Hart device access flushed the offset during the current
-    /// turn, so that turn's boundary syncs even when the flush found `O` zero.
-    device_marked: bool,
-    /// quantum D3: a flush moved committed time during the current turn, so the
-    /// boundary counts its sync even when its own commit is a no-op.
-    flush_moved: bool,
-    /// quantum D3/D9: the value of the last guest or debug store to `mtime`.
-    /// A store re-anchors `E` and rebases the contract's in-crate ledger.
-    #[cfg(test)]
-    mtime_store: Option<u64>,
+    /// Quantum time-accounting state (`O`, `E`, `device_marked`, sync counter).
+    ledger: QuantumLedger,
     /// delay D5: the time facts around each device charge. A device target runs
     /// under the bus lock, so a test cannot read them from outside.
     #[cfg(test)]
@@ -210,11 +253,19 @@ impl SystemBus {
         ram_base: u64,
         ram_size: usize,
     ) -> Self {
-        Self::with_ram_slot(
-            RamSlot::native(ram, ram_base, ram_size),
+        Self::with_config(SystemBusConfig::new(ram_base, ram_size), ram, uart)
+    }
+
+    /// Creates a `SystemBus` from an explicit [`SystemBusConfig`].
+    pub fn with_config(
+        config: SystemBusConfig,
+        ram: Arc<Mutex<SimpleMemory>>,
+        uart: Arc<Mutex<Uart16550>>,
+    ) -> Self {
+        Self::with_config_and_slot(
+            config,
+            RamSlot::native(ram, config.ram_base, config.ram_size),
             uart,
-            ram_base,
-            ram_size,
             None,
         )
     }
@@ -230,45 +281,51 @@ impl SystemBus {
         ram_size: usize,
         devices: Option<DevicePath>,
     ) -> Self {
+        Self::with_config_and_slot(SystemBusConfig::new(ram_base, ram_size), ram, uart, devices)
+    }
+
+    pub(crate) fn with_config_and_slot(
+        config: SystemBusConfig,
+        ram: RamSlot,
+        uart: Arc<Mutex<Uart16550>>,
+        devices: Option<DevicePath>,
+    ) -> Self {
         Self {
             ram,
             uart,
-            ram_base,
-            ram_size,
-            uart_base: SYSTEM_BUS_UART_BASE,
-            uart_size: SYSTEM_BUS_UART_WINDOW,
-            htif_base: HTIF_BASE,
-            htif_size: HTIF_SIZE,
+            regions: config.build_region_map(),
+            ram_base: config.ram_base,
+            ram_size: config.ram_size,
+            uart_base: config.uart_base,
+            uart_size: config.uart_size,
+            htif_base: config.htif_base,
             htif_write_callback: None,
             syscon_callback: None,
             virtio_blk: None,
+            virtio_blk_base: config.virtio_blk_base,
+            syscon_base: config.syscon_base,
             uart_sink: None,
             devices,
             htif_committed_writes: 0,
-            // quantum D3/F9: a fresh Platform starts with no local offset, no
-            // counted syncs and `E` = `C` = 0, so no prior generation can
-            // inherit an offset or an anchor.
-            local_offset: 0,
-            quantum_syncs: 0,
-            anchor: 0,
-            device_marked: false,
-            flush_moved: false,
-            #[cfg(test)]
-            mtime_store: None,
+            ledger: QuantumLedger::new(),
             #[cfg(test)]
             device_times: Vec::new(),
             // clock_freq is the unused TLM crystal. The public clock is
             // advance_mtime, one tick per completed Hart turn.
-            clint: Clint::new(SYSTEM_BUS_CLINT_BASE, 1, 0),
-            clint_base: SYSTEM_BUS_CLINT_BASE,
-            clint_size: SYSTEM_BUS_CLINT_SIZE,
-            plic: Plic::with_default_config(SYSTEM_BUS_PLIC_BASE),
-            plic_base: SYSTEM_BUS_PLIC_BASE,
-            plic_size: SYSTEM_BUS_PLIC_SIZE,
-            gateway_base: SYSTEM_BUS_PLIC_GATEWAY,
+            clint: Clint::new(config.clint_base, 1, 0),
+            clint_base: config.clint_base,
+            clint_size: config.clint_size,
+            plic: Plic::with_default_config(config.plic_base),
+            plic_base: config.plic_base,
+            gateway_base: config.gateway_base,
             plic_source_levels: 0,
             virtual_time_bias: 0,
         }
+    }
+
+    /// Returns the declarative address-region map for this bus.
+    pub fn regions(&self) -> &RegionMap {
+        &self.regions
     }
 
     /// `mtime` in the native CLINT. Reset is 0 (ACLINT 1.0-rc4 line 198).
@@ -286,7 +343,7 @@ impl SystemBus {
     /// Monotonic local scheduling virtual time (`virtual_time + local_offset`).
     #[cfg(feature = "capi")]
     pub(crate) fn local_virtual_time(&self) -> u64 {
-        self.virtual_time().wrapping_add(self.local_offset)
+        self.virtual_time().wrapping_add(self.ledger.local_offset())
     }
 
     pub fn machine_interrupt_lines(&self) -> PresentedInterruptLines {
@@ -311,99 +368,59 @@ impl SystemBus {
         self.clint.advance_one_tick();
         // quantum D3: a direct advance of committed time re-anchors `E`. This
         // is the `Q` = 0 path, where `E` therefore always equals `C`.
-        self.anchor = self.clint.read_mtime();
+        self.ledger.reanchor(self.clint.read_mtime());
     }
 
     /// quantum D3: the Hart's local offset `O` in Platform ticks.
     pub(crate) fn local_offset(&self) -> u64 {
-        self.local_offset
-    }
-
-    /// quantum D3: the Hart's local time `L` = `C + O`, wrapping.
-    fn local_time(&self) -> u64 {
-        self.clint.read_mtime().wrapping_add(self.local_offset)
+        self.ledger.local_offset()
     }
 
     /// quantum D11: this turn's local time measured from the anchor `E`.
-    ///
-    /// `L - E` with wrapping subtraction.  A flush moves `C` and `O` without
-    /// moving `E`, so measuring from the anchor keeps the whole accumulated
-    /// offset after one; the RAM adapter adds this turn's already-charged
-    /// ticks to publish the transaction's local time.
     pub(crate) fn turn_local_base(&self) -> u64 {
-        self.local_time().wrapping_sub(self.anchor)
+        self.ledger.turn_local_base(self.clint.read_mtime())
     }
 
     /// quantum D3: the anchor `E` in Platform ticks, `C` at the last sync,
     /// idle jump, `mtime` store or direct `Q` = 0 advance.
     #[cfg(test)]
     pub(crate) fn anchor(&self) -> u64 {
-        self.anchor
+        self.ledger.anchor()
     }
 
     /// quantum F1: open a guest turn. A Hart device access by debug work marks
     /// with no turn in progress, so no mark and no flush crosses into the next
     /// guest turn.
     pub(crate) fn begin_transport_turn(&mut self) {
-        self.device_marked = false;
-        self.flush_moved = false;
+        self.ledger.begin_transport_turn();
     }
 
     /// quantum F1: whether this turn's Hart device access marked it for a
     /// boundary sync.
     pub(crate) fn device_marked(&self) -> bool {
-        self.device_marked
-    }
-
-    /// quantum F1: flush `O` into `C` under this same bus lock, before a Hart
-    /// device access sees it, and mark the turn.
-    ///
-    /// The current turn's delay is still pending, so the device observes the
-    /// parity `mtime`. A flush is not a boundary: it makes no target call,
-    /// charges no delay, changes no counter, republishes nothing, is not
-    /// counted and leaves `E` unchanged (quantum D3). It marks the turn even
-    /// when it found `O` zero, because that turn ends in a sync either way.
-    fn flush_local_time(&mut self) {
-        if self.local_offset != 0 {
-            let committed = self.clint.read_mtime().wrapping_add(self.local_offset);
-            self.clint.write_mtime(committed);
-            self.local_offset = 0;
-            self.flush_moved = true;
-        }
-        self.device_marked = true;
-    }
-
-    /// quantum D3/D9: one guest or debug store to `mtime` re-anchors `E` and
-    /// records the rebase the contract's ledger checks.
-    fn store_anchors_mtime(&mut self) {
-        let committed = self.clint.read_mtime();
-        self.anchor = committed;
-        #[cfg(test)]
-        {
-            self.mtime_store = Some(committed);
-        }
+        self.ledger.device_marked()
     }
 
     /// quantum D3/D9: the last guest or debug store to `mtime`, for the
     /// in-crate rebase of the conservation ledger.
     #[cfg(test)]
     pub(crate) fn take_mtime_store(&mut self) -> Option<u64> {
-        self.mtime_store.take()
+        self.ledger.take_mtime_store()
     }
 
-    /// Sead a local offset without moving committed time or the anchor. Only a
+    /// Seed a local offset without moving committed time or the anchor. Only a
     /// test seeds a boundary with `O` non-zero, because every production
     /// boundary syncs (quantum D6/F7).
     #[cfg(test)]
     pub(crate) fn seed_local_offset(&mut self, offset: u64) {
-        self.local_offset = offset;
+        self.ledger.seed_local_offset(offset);
     }
 
-    /// Sead an F1 turn mark with no device access behind it, so a test can
+    /// Seed an F1 turn mark with no device access behind it, so a test can
     /// check that a turn start clears it (quantum F1).
     #[cfg(test)]
     pub(crate) fn seed_turn_mark(&mut self) {
-        self.device_marked = true;
+        self.ledger.seed_turn_mark();
     }
 
     /// quantum F1: flush the pending offset exactly as a Hart device access
@@ -411,75 +428,35 @@ impl SystemBus {
     /// needs an unknown completion behind a translation walk.
     #[cfg(test)]
     pub(crate) fn flush_local_time_for_test(&mut self) {
-        self.flush_local_time();
+        self.ledger.flush_local_time(&mut self.clint);
     }
 
     /// quantum D3/D10: the cumulative count of counted boundary syncs in this
     /// Platform generation.
     pub(crate) fn quantum_syncs(&self) -> u64 {
-        self.quantum_syncs
+        self.ledger.quantum_syncs()
     }
 
     /// quantum D4: one turn's `advance` enters the local offset `O` in place of
-    /// committed time.  A turn with delay ticks checks that local time
-    /// `L = C + O + advance` stays representable and a refused advance enters
-    /// neither `C` nor `O`; a turn with no delay ticks wraps, like the native
-    /// one-tick path (quantum F10).
+    /// committed time.
     pub(crate) fn accumulate_local_offset(
         &mut self,
         advance: u64,
         checked: bool,
     ) -> Result<(), String> {
-        if checked {
-            let fits = self
-                .clint
-                .read_mtime()
-                .checked_add(self.local_offset)
-                .and_then(|local| local.checked_add(advance));
-            let vfits = self
-                .virtual_time()
-                .checked_add(self.local_offset)
-                .and_then(|local| local.checked_add(advance));
-            if (self.virtual_time_bias == 0 && fits.is_none()) || vfits.is_none() {
-                return Err(format!(
-                    "Platform local time overflow advancing by {advance} ticks"
-                ));
-            }
-        }
-        self.local_offset = self.local_offset.wrapping_add(advance);
-        Ok(())
+        let vtime = self.virtual_time();
+        self.ledger.accumulate_local_offset(
+            &self.clint,
+            vtime,
+            self.virtual_time_bias,
+            advance,
+            checked,
+        )
     }
 
-    /// quantum D3: one boundary sync.  Committed time takes the local offset
-    /// (wrapping, quantum F10) and the offset returns to zero.  Every sync
-    /// re-anchors `E` and clears the F1 turn mark.
-    ///
-    /// A boundary counts its sync once when it moved committed time or an F1
-    /// flush moved it during that turn, so `count` is true only for the
-    /// exchange's first moving sync; a second moving sync in the same boundary
-    /// commits time without counting again, and a boundary whose sync and flush
-    /// both found `O` zero is a no-op and is not counted.  It makes no target
-    /// call and charges no delay.
-    ///
-    /// The result is whether committed time moved during this boundary at all,
-    /// by this commit or by an earlier flush in the same turn, so a flush-only
-    /// failing turn still republishes `time` and the machine lines from the new
-    /// committed time (quantum D3, F1, F6).
+    /// quantum D3: one boundary sync.
     pub(crate) fn commit_local_time(&mut self, count: bool) -> bool {
-        let moved = self.local_offset != 0;
-        if moved {
-            let committed = self.clint.read_mtime().wrapping_add(self.local_offset);
-            self.clint.write_mtime(committed);
-            self.local_offset = 0;
-        }
-        self.anchor = self.clint.read_mtime();
-        let flushed = self.flush_moved;
-        if count && (moved || flushed) {
-            self.quantum_syncs += 1;
-        }
-        self.device_marked = false;
-        self.flush_moved = false;
-        moved || flushed
+        self.ledger.commit_local_time(&mut self.clint, count)
     }
 
     /// Hart 0 compare. Reset is all-ones.
@@ -493,7 +470,7 @@ impl SystemBus {
     /// so an idle jump and the in-crate `set_platform_mtime` keep `E` = `C`.
     pub fn set_mtime(&mut self, value: u64) {
         self.clint.write_mtime(value);
-        self.anchor = self.clint.read_mtime();
+        self.ledger.reanchor(self.clint.read_mtime());
     }
 
     /// Advance committed `mtime` by `ticks` (wrapping) for a native zero-delay
@@ -501,7 +478,7 @@ impl SystemBus {
     pub(crate) fn advance_mtime_by_wrapping(&mut self, ticks: u64) {
         let next = self.clint.read_mtime().wrapping_add(ticks);
         self.clint.write_mtime(next);
-        self.anchor = next;
+        self.ledger.reanchor(next);
     }
 
     /// Configured guest-RAM physical base address and byte size.
@@ -529,6 +506,7 @@ impl SystemBus {
     /// wired to PLIC source [`SYSTEM_BUS_PLIC_VIRTIO_BLK_SOURCE`].
     pub fn set_virtio_blk(&mut self, device: VirtioMmioBlk) {
         self.virtio_blk = Some(device);
+        self.regions.enable_virtio_blk();
         self.reconcile_plic_source(SYSTEM_BUS_PLIC_VIRTIO_BLK_SOURCE);
     }
 
@@ -536,9 +514,9 @@ impl SystemBus {
     ///
     /// Every path that transmits a byte calls it: the native branch's raw
     /// write, the in-tree device target's reported event and the typed byte
-    /// write.  [`crate::machine::Platform::build`] installs it once, so a
-    /// transmitted byte reaches the window's `PlatformEvent` queue and the
-    /// host output callback at one site and before the store retires.
+    /// write.  Installed once by the Platform builder, so a transmitted byte
+    /// reaches the window's `PlatformEvent` queue and the host output callback
+    /// at one site and before the store retires.
     pub(crate) fn set_uart_sink<F>(&mut self, sink: F)
     where
         F: Fn(u8) + Send + Sync + 'static,
@@ -600,7 +578,10 @@ impl SystemBus {
             Some(BlockingDeviceEvent::HtifWrite(value)) => self.publish_htif_write(value),
             None => {}
         }
-        if response.is_ok() && self.is_uart(address) && !self.uart_typed_access_refused() {
+        if response.is_ok()
+            && self.regions.contains_kind(RegionKind::Uart, address, 1)
+            && !self.uart_typed_access_refused()
+        {
             self.reconcile_in_tree_uart_irq();
         }
         response
@@ -610,7 +591,7 @@ impl SystemBus {
     fn record_device_times(&mut self) {
         self.device_times.push(DeviceTimes {
             committed: self.clint.read_mtime(),
-            local_offset: self.local_offset,
+            local_offset: self.ledger.local_offset(),
             pending_ticks: self.ram.pending_transport_ticks(),
         });
     }
@@ -631,27 +612,6 @@ impl SystemBus {
         self.htif_committed_writes
     }
 
-    /// Check if address is HTIF MMIO
-    fn is_htif(&self, addr: u64) -> bool {
-        contains_range(self.htif_base, self.htif_size, addr, 1)
-    }
-
-    fn is_ram(&self, addr: u64) -> bool {
-        contains_range(self.ram_base, self.ram_size, addr, 1)
-    }
-
-    fn is_uart(&self, addr: u64) -> bool {
-        contains_range(self.uart_base, self.uart_size, addr, 1)
-    }
-
-    fn in_uart(&self, addr: u64, width: usize) -> bool {
-        contains_range(self.uart_base, self.uart_size, addr, width)
-    }
-
-    fn in_htif(&self, addr: u64, width: usize) -> bool {
-        contains_range(self.htif_base, self.htif_size, addr, width)
-    }
-
     /// device D5: whether the typed `MemoryInterface` view must refuse the UART
     /// window because a host target serves it.
     ///
@@ -662,44 +622,6 @@ impl SystemBus {
         self.devices
             .as_ref()
             .is_some_and(DevicePath::uart_window_is_host_served)
-    }
-
-    /// quantum F1: whether a request is routed to a device window. An unmapped
-    /// address is not a device and does not flush.
-    fn in_device(&self, addr: u64, width: usize) -> bool {
-        self.in_clint(addr, width)
-            || self.in_plic(addr, width)
-            || self.in_gateway(addr, width)
-            || self.in_syscon(addr, width)
-            || self.in_virtio_blk(addr, width)
-            || self.in_uart(addr, width)
-            || self.in_htif(addr, width)
-    }
-
-    fn in_virtio_blk(&self, addr: u64, width: usize) -> bool {
-        self.virtio_blk.is_some()
-            && contains_range(
-                SYSTEM_BUS_VIRTIO_BLK_BASE,
-                SYSTEM_BUS_VIRTIO_BLK_SIZE,
-                addr,
-                width,
-            )
-    }
-
-    fn in_syscon(&self, addr: u64, width: usize) -> bool {
-        contains_range(SYSTEM_BUS_SYSCON_BASE, SYSTEM_BUS_SYSCON_SIZE, addr, width)
-    }
-
-    fn in_clint(&self, addr: u64, width: usize) -> bool {
-        contains_range(self.clint_base, self.clint_size, addr, width)
-    }
-
-    fn in_plic(&self, addr: u64, width: usize) -> bool {
-        contains_range(self.plic_base, self.plic_size, addr, width)
-    }
-
-    fn in_gateway(&self, addr: u64, width: usize) -> bool {
-        contains_range(self.gateway_base, 4, addr, width)
     }
 
     fn plic_source_in_service(&self, source_id: u32) -> bool {
@@ -857,8 +779,9 @@ impl SystemBus {
                 if offset == crate::peripherals::clint::reg_offset::MTIME
                     || offset == crate::peripherals::clint::reg_offset::MTIME + 4
                 {
-                    self.virtual_time_bias = old_vtime.wrapping_sub(self.clint.read_mtime());
-                    self.store_anchors_mtime();
+                    let committed = self.clint.read_mtime();
+                    self.virtual_time_bias = old_vtime.wrapping_sub(committed);
+                    self.ledger.store_anchors_mtime(committed);
                 }
                 Ok(PhysicalResponse::new(
                     descriptor,
@@ -990,7 +913,7 @@ impl SystemBus {
                 "syscon native accesses are 4-byte words",
             ));
         }
-        let offset = descriptor.paddr - SYSTEM_BUS_SYSCON_BASE;
+        let offset = descriptor.paddr - self.syscon_base;
         if !offset.is_multiple_of(4) {
             return Err(PhysicalBackendError::target(
                 PhysicalTargetRejectionReason::TargetError,
@@ -1139,7 +1062,7 @@ impl SystemBus {
                 "virtio-blk does not support instruction fetches",
             ));
         }
-        let offset = descriptor.paddr - SYSTEM_BUS_VIRTIO_BLK_BASE;
+        let offset = descriptor.paddr - self.virtio_blk_base;
         let width = descriptor.width.bytes();
         let config_base = crate::peripherals::virtio_blk::reg_offset::CONFIG_BASE;
         let config_end = crate::peripherals::virtio_blk::reg_offset::CONFIG_END;
@@ -1162,7 +1085,7 @@ impl SystemBus {
                     let dev = self
                         .virtio_blk
                         .as_ref()
-                        .expect("virtio-blk presence checked by in_virtio_blk");
+                        .expect("virtio-blk presence checked by RegionMap");
                     let bytes = dev.read_config(offset, width);
                     Ok(PhysicalResponse::new(
                         descriptor,
@@ -1208,7 +1131,7 @@ impl SystemBus {
                 let dev = self
                     .virtio_blk
                     .as_ref()
-                    .expect("virtio-blk presence checked by in_virtio_blk");
+                    .expect("virtio-blk presence checked by RegionMap");
                 let bytes = dev.read_control_u32(offset).to_le_bytes();
                 Ok(PhysicalResponse::new(
                     descriptor,
@@ -1232,7 +1155,7 @@ impl SystemBus {
                 let dev = self
                     .virtio_blk
                     .as_mut()
-                    .expect("virtio-blk presence checked by in_virtio_blk");
+                    .expect("virtio-blk presence checked by RegionMap");
                 dev.write_control_u32(offset, value, &dma)
                     .map_err(|err| match err {
                         MemoryError::Backend(ctx) => {
@@ -1253,6 +1176,149 @@ impl SystemBus {
                 ))
             }
             PhysicalAccessKind::Fetch => unreachable!(),
+        }
+    }
+
+    /// Native UART16550 window (`0x1000_0000`, 0x100-byte window, byte-only).
+    fn transact_uart(
+        &mut self,
+        request: &PhysicalRequest<'_>,
+        initiator: BlockingInitiator,
+    ) -> PhysicalBackendResult {
+        let descriptor = request.descriptor();
+        if descriptor.category == PhysicalAccessKind::Fetch {
+            return Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::UnsupportedCategory,
+                "UART does not support instruction fetches",
+            ));
+        }
+        if descriptor.width != PhysicalWidth::Byte {
+            return Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::UnsupportedWidth,
+                "UART native accesses are byte-only",
+            ));
+        }
+
+        if self.devices.is_some() {
+            let outcome = self
+                .devices
+                .as_ref()
+                .expect("checked above")
+                .uart()
+                .transact(request, initiator);
+            return self.finish_device(outcome, initiator, descriptor.paddr);
+        }
+
+        let offset = descriptor.paddr - self.uart_base;
+        let mut uart = self
+            .uart
+            .lock()
+            .map_err(|_| PhysicalBackendError::host("UART lock poisoned"))?;
+        match descriptor.category {
+            PhysicalAccessKind::DataRead => {
+                let byte = uart.read_reg(offset);
+                drop(uart);
+                self.reconcile_in_tree_uart_irq();
+                Ok(PhysicalResponse::new(
+                    descriptor,
+                    PhysicalResponseCompletion::Read(PhysicalResponseBytes::from_slice(&[byte])),
+                ))
+            }
+            PhysicalAccessKind::DataWrite => {
+                let payload = request.write_payload().ok_or_else(|| {
+                    PhysicalBackendError::protocol(
+                        "validated native UART write was missing its payload",
+                    )
+                })?;
+                // device D4: the register helper reports the transmitted
+                // byte, and the window's sink publishes it once.  The
+                // UART lock is not held across the host callback.
+                let transmitted = uart.write_reg_reporting(offset, payload[0]);
+                drop(uart);
+                self.reconcile_in_tree_uart_irq();
+                if let Some(byte) = transmitted {
+                    self.publish_uart(byte);
+                }
+                Ok(PhysicalResponse::new(
+                    descriptor,
+                    PhysicalResponseCompletion::WriteAcknowledgement,
+                ))
+            }
+            PhysicalAccessKind::Fetch => {
+                unreachable!("native UART fetch category was rejected before device access")
+            }
+        }
+    }
+
+    /// Native HTIF eight-byte endpoint (`0x4000_8000`).
+    fn transact_htif(
+        &mut self,
+        request: &PhysicalRequest<'_>,
+        initiator: BlockingInitiator,
+    ) -> PhysicalBackendResult {
+        let descriptor = request.descriptor();
+        if descriptor.category == PhysicalAccessKind::Fetch {
+            return Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::UnsupportedCategory,
+                "HTIF does not support instruction fetches",
+            ));
+        }
+        if descriptor.width != PhysicalWidth::Doubleword {
+            return Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::UnsupportedWidth,
+                "HTIF native endpoint requires one complete eight-byte transfer",
+            ));
+        }
+        if descriptor.paddr != self.htif_base {
+            return Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::Unmapped,
+                "HTIF request does not start at its complete endpoint",
+            ));
+        }
+
+        // device D1/D3, htif D3: on the TLM route the endpoint's plain dword
+        // read and write are one blocking transaction to the selected
+        // target, which is the in-tree endpoint unless the selection names a
+        // host one.  The atomic envelope below stays Platform-side and never
+        // reaches it.
+        if self.devices.is_some() {
+            let outcome = self
+                .devices
+                .as_ref()
+                .expect("checked above")
+                .htif()
+                .transact(request, initiator);
+            return self.finish_device(outcome, initiator, descriptor.paddr);
+        }
+
+        match descriptor.category {
+            PhysicalAccessKind::DataRead => Ok(PhysicalResponse::new(
+                descriptor,
+                PhysicalResponseCompletion::Read(PhysicalResponseBytes::from_slice(&[0; 8])),
+            )),
+            PhysicalAccessKind::DataWrite => {
+                let payload = request.write_payload().ok_or_else(|| {
+                    PhysicalBackendError::protocol(
+                        "validated native HTIF write was missing its payload",
+                    )
+                })?;
+                let value = match <[u8; 8]>::try_from(payload) {
+                    Ok(bytes) => u64::from_le_bytes(bytes),
+                    Err(_) => {
+                        return Err(PhysicalBackendError::protocol(
+                            "validated HTIF write payload was not eight bytes",
+                        ));
+                    }
+                };
+                self.publish_htif_write(value);
+                Ok(PhysicalResponse::new(
+                    descriptor,
+                    PhysicalResponseCompletion::WriteAcknowledgement,
+                ))
+            }
+            PhysicalAccessKind::Fetch => {
+                unreachable!("native HTIF fetch category was rejected before device access")
+            }
         }
     }
 
@@ -1306,16 +1372,25 @@ impl SystemBus {
             ));
         }
 
+        let Some(region_kind) = self
+            .regions
+            .lookup_kind(descriptor.paddr, descriptor.width.bytes())
+        else {
+            return Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::Unmapped,
+                format!(
+                    "no native target accepts the complete {:?} span at {:#018x} ({} bytes)",
+                    descriptor.category,
+                    descriptor.paddr,
+                    descriptor.width.bytes()
+                ),
+            ));
+        };
+
         // RAM retains first-match priority, but only when it accepts the whole
         // request span.  A request that crosses RAM's end is not stitched from
-        // RAM and another target.  The selected slot is either the native
-        // `SimpleMemory` or the caller's blocking RAM target.
-        if contains_range(
-            self.ram_base,
-            self.ram_size,
-            descriptor.paddr,
-            descriptor.width.bytes(),
-        ) {
+        // RAM and another target.
+        if region_kind == RegionKind::Ram {
             let offset = descriptor.paddr.checked_sub(self.ram_base).ok_or_else(|| {
                 PhysicalBackendError::target(
                     PhysicalTargetRejectionReason::Unmapped,
@@ -1338,192 +1413,20 @@ impl SystemBus {
         // delay is still pending. The turn is marked either way, so a marked
         // turn ends in a boundary sync. An unmapped address is not a device,
         // and a `DebugInbound` request is F4's.
-        if initiator == BlockingInitiator::Hart
-            && self.in_device(descriptor.paddr, descriptor.width.bytes())
-        {
-            self.flush_local_time();
+        if initiator == BlockingInitiator::Hart && region_kind.is_device() {
+            self.ledger.flush_local_time(&mut self.clint);
         }
 
-        if self.in_clint(descriptor.paddr, descriptor.width.bytes()) {
-            return self.transact_clint(request);
+        match region_kind {
+            RegionKind::Ram => unreachable!("RAM handled above"),
+            RegionKind::Clint => self.transact_clint(request),
+            RegionKind::Plic => self.transact_plic(request),
+            RegionKind::PlicGateway => self.transact_gateway(request),
+            RegionKind::TestSyscon => self.transact_syscon(request),
+            RegionKind::VirtioBlk => self.transact_virtio_blk(request),
+            RegionKind::Uart => self.transact_uart(request, initiator),
+            RegionKind::Htif => self.transact_htif(request, initiator),
         }
-
-        if self.in_plic(descriptor.paddr, descriptor.width.bytes()) {
-            return self.transact_plic(request);
-        }
-
-        if self.in_gateway(descriptor.paddr, descriptor.width.bytes()) {
-            return self.transact_gateway(request);
-        }
-
-        if self.in_syscon(descriptor.paddr, descriptor.width.bytes()) {
-            return self.transact_syscon(request);
-        }
-
-        if self.in_virtio_blk(descriptor.paddr, descriptor.width.bytes()) {
-            return self.transact_virtio_blk(request);
-        }
-
-        // The native UART keeps the historical 0x100-byte SystemBus window,
-        // but the raw target is byte-only and cannot be fetched as code.  On
-        // the TLM route these answers are still the Platform's pre-target
-        // policy, and the selected device target answers the access itself
-        // (device D1/D3).
-        if contains_range(
-            self.uart_base,
-            self.uart_size,
-            descriptor.paddr,
-            descriptor.width.bytes(),
-        ) {
-            if descriptor.category == PhysicalAccessKind::Fetch {
-                return Err(PhysicalBackendError::target(
-                    PhysicalTargetRejectionReason::UnsupportedCategory,
-                    "UART does not support instruction fetches",
-                ));
-            }
-            if descriptor.width != PhysicalWidth::Byte {
-                return Err(PhysicalBackendError::target(
-                    PhysicalTargetRejectionReason::UnsupportedWidth,
-                    "UART native accesses are byte-only",
-                ));
-            }
-
-            if self.devices.is_some() {
-                let outcome = self
-                    .devices
-                    .as_ref()
-                    .expect("checked above")
-                    .uart()
-                    .transact(request, initiator);
-                return self.finish_device(outcome, initiator, descriptor.paddr);
-            }
-
-            let offset = descriptor.paddr - self.uart_base;
-            let mut uart = self
-                .uart
-                .lock()
-                .map_err(|_| PhysicalBackendError::host("UART lock poisoned"))?;
-            return match descriptor.category {
-                PhysicalAccessKind::DataRead => {
-                    let byte = uart.read_reg(offset);
-                    drop(uart);
-                    self.reconcile_in_tree_uart_irq();
-                    Ok(PhysicalResponse::new(
-                        descriptor,
-                        PhysicalResponseCompletion::Read(PhysicalResponseBytes::from_slice(&[
-                            byte,
-                        ])),
-                    ))
-                }
-                PhysicalAccessKind::DataWrite => {
-                    let payload = request.write_payload().ok_or_else(|| {
-                        PhysicalBackendError::protocol(
-                            "validated native UART write was missing its payload",
-                        )
-                    })?;
-                    // device D4: the register helper reports the transmitted
-                    // byte, and the window's sink publishes it once.  The
-                    // UART lock is not held across the host callback.
-                    let transmitted = uart.write_reg_reporting(offset, payload[0]);
-                    drop(uart);
-                    self.reconcile_in_tree_uart_irq();
-                    if let Some(byte) = transmitted {
-                        self.publish_uart(byte);
-                    }
-                    Ok(PhysicalResponse::new(
-                        descriptor,
-                        PhysicalResponseCompletion::WriteAcknowledgement,
-                    ))
-                }
-                PhysicalAccessKind::Fetch => {
-                    unreachable!("native UART fetch category was rejected before device access")
-                }
-            };
-        }
-
-        // HTIF is an exact eight-byte endpoint for the raw port.  Its legacy
-        // typed SystemBus methods intentionally remain start-address-only
-        // below; this stricter check is not applied to that compatibility path.
-        if contains_range(
-            self.htif_base,
-            self.htif_size,
-            descriptor.paddr,
-            descriptor.width.bytes(),
-        ) {
-            if descriptor.category == PhysicalAccessKind::Fetch {
-                return Err(PhysicalBackendError::target(
-                    PhysicalTargetRejectionReason::UnsupportedCategory,
-                    "HTIF does not support instruction fetches",
-                ));
-            }
-            if descriptor.width != PhysicalWidth::Doubleword {
-                return Err(PhysicalBackendError::target(
-                    PhysicalTargetRejectionReason::UnsupportedWidth,
-                    "HTIF native endpoint requires one complete eight-byte transfer",
-                ));
-            }
-            if descriptor.paddr != self.htif_base {
-                return Err(PhysicalBackendError::target(
-                    PhysicalTargetRejectionReason::Unmapped,
-                    "HTIF request does not start at its complete endpoint",
-                ));
-            }
-
-            // device D1/D3, htif D3: on the TLM route the endpoint's plain dword
-            // read and write are one blocking transaction to the selected
-            // target, which is the in-tree endpoint unless the selection names a
-            // host one.  The atomic envelope below stays Platform-side and never
-            // reaches it.
-            if self.devices.is_some() {
-                let outcome = self
-                    .devices
-                    .as_ref()
-                    .expect("checked above")
-                    .htif()
-                    .transact(request, initiator);
-                return self.finish_device(outcome, initiator, descriptor.paddr);
-            }
-
-            return match descriptor.category {
-                PhysicalAccessKind::DataRead => Ok(PhysicalResponse::new(
-                    descriptor,
-                    PhysicalResponseCompletion::Read(PhysicalResponseBytes::from_slice(&[0; 8])),
-                )),
-                PhysicalAccessKind::DataWrite => {
-                    let payload = request.write_payload().ok_or_else(|| {
-                        PhysicalBackendError::protocol(
-                            "validated native HTIF write was missing its payload",
-                        )
-                    })?;
-                    let value = match <[u8; 8]>::try_from(payload) {
-                        Ok(bytes) => u64::from_le_bytes(bytes),
-                        Err(_) => {
-                            return Err(PhysicalBackendError::protocol(
-                                "validated HTIF write payload was not eight bytes",
-                            ));
-                        }
-                    };
-                    self.publish_htif_write(value);
-                    Ok(PhysicalResponse::new(
-                        descriptor,
-                        PhysicalResponseCompletion::WriteAcknowledgement,
-                    ))
-                }
-                PhysicalAccessKind::Fetch => {
-                    unreachable!("native HTIF fetch category was rejected before device access")
-                }
-            };
-        }
-
-        Err(PhysicalBackendError::target(
-            PhysicalTargetRejectionReason::Unmapped,
-            format!(
-                "no native target accepts the complete {:?} span at {:#018x} ({} bytes)",
-                descriptor.category,
-                descriptor.paddr,
-                descriptor.width.bytes()
-            ),
-        ))
     }
 
     /// Services one atomic operation envelope for the native map (dev-plan
@@ -1556,14 +1459,24 @@ impl SystemBus {
             ));
         }
 
+        let Some(region_kind) = self
+            .regions
+            .lookup_kind(descriptor.paddr, descriptor.width.bytes())
+        else {
+            return Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::Unmapped,
+                format!(
+                    "no native target accepts the complete {:?} atomic span at {:#018x} ({} bytes)",
+                    descriptor.kind,
+                    descriptor.paddr,
+                    descriptor.width.bytes()
+                ),
+            ));
+        };
+
         // RAM retains first-match priority for complete spans, exactly as the
         // ordinary raw path, and executes the shared critical section.
-        if contains_range(
-            self.ram_base,
-            self.ram_size,
-            descriptor.paddr,
-            descriptor.width.bytes(),
-        ) {
+        if region_kind == RegionKind::Ram {
             // quantum D11: every atomic envelope is Hart-origin, so it carries
             // the turn's local time from the anchor.
             return self.ram.atomic(request, self.turn_local_base());
@@ -1572,123 +1485,84 @@ impl SystemBus {
         // quantum F1: an atomic envelope routed to a device window flushes the
         // local offset under this same bus lock and marks the turn, exactly as
         // the plain path does. Every atomic envelope is Hart-origin.
-        if self.in_device(descriptor.paddr, descriptor.width.bytes()) {
-            self.flush_local_time();
+        if region_kind.is_device() {
+            self.ledger.flush_local_time(&mut self.clint);
         }
 
-        if self.in_clint(descriptor.paddr, descriptor.width.bytes()) {
-            return Err(PhysicalBackendError::target(
+        match region_kind {
+            RegionKind::Ram => unreachable!("RAM handled above"),
+            RegionKind::Clint => Err(PhysicalBackendError::target(
                 PhysicalTargetRejectionReason::UnsupportedCategory,
                 "CLINT window accepts plain loads and stores only",
-            ));
-        }
-
-        if self.in_plic(descriptor.paddr, descriptor.width.bytes())
-            || self.in_gateway(descriptor.paddr, descriptor.width.bytes())
-        {
-            return Err(PhysicalBackendError::target(
+            )),
+            RegionKind::Plic | RegionKind::PlicGateway => Err(PhysicalBackendError::target(
                 PhysicalTargetRejectionReason::UnsupportedCategory,
                 "PLIC window accepts plain loads and stores only",
-            ));
-        }
-
-        if self.in_syscon(descriptor.paddr, descriptor.width.bytes()) {
-            return Err(PhysicalBackendError::target(
+            )),
+            RegionKind::TestSyscon => Err(PhysicalBackendError::target(
                 PhysicalTargetRejectionReason::UnsupportedCategory,
                 "syscon window accepts plain loads and stores only",
-            ));
-        }
-
-        if self.in_virtio_blk(descriptor.paddr, descriptor.width.bytes()) {
-            return Err(PhysicalBackendError::target(
+            )),
+            RegionKind::VirtioBlk => Err(PhysicalBackendError::target(
                 PhysicalTargetRejectionReason::UnsupportedCategory,
                 "virtio-blk window accepts plain loads and stores only",
-            ));
-        }
-
-        // The UART window is byte-only: every atomic width (4 or 8 bytes) is
-        // a target rejection before any register, FIFO, or callback effect.
-        if contains_range(
-            self.uart_base,
-            self.uart_size,
-            descriptor.paddr,
-            descriptor.width.bytes(),
-        ) {
-            return Err(PhysicalBackendError::target(
+            )),
+            RegionKind::Uart => Err(PhysicalBackendError::target(
                 PhysicalTargetRejectionReason::UnsupportedWidth,
                 "UART native accesses are byte-only; no atomic width is supported",
-            ));
-        }
-
-        // The HTIF endpoint implements approved D-c: LR/SC reject before any
-        // callback or mutation; one dword RMW at the exact endpoint is a
-        // single indivisible envelope whose old value is the zero read and
-        // whose write side fires the callback exactly once.
-        if contains_range(
-            self.htif_base,
-            self.htif_size,
-            descriptor.paddr,
-            descriptor.width.bytes(),
-        ) {
-            if descriptor.width != PhysicalWidth::Doubleword {
-                return Err(PhysicalBackendError::target(
-                    PhysicalTargetRejectionReason::UnsupportedWidth,
-                    "HTIF native endpoint requires one complete eight-byte transfer",
-                ));
-            }
-            if descriptor.paddr != self.htif_base {
-                return Err(PhysicalBackendError::target(
-                    PhysicalTargetRejectionReason::Unmapped,
-                    "HTIF request does not start at its complete endpoint",
-                ));
-            }
-            return match descriptor.kind {
-                AtomicAccessKind::LoadReserved | AtomicAccessKind::StoreConditional => {
-                    Err(PhysicalBackendError::target(
-                        PhysicalTargetRejectionReason::UnsupportedCategory,
-                        "HTIF endpoint does not support load-reserved or store-conditional",
-                    ))
+            )),
+            RegionKind::Htif => {
+                if descriptor.width != PhysicalWidth::Doubleword {
+                    return Err(PhysicalBackendError::target(
+                        PhysicalTargetRejectionReason::UnsupportedWidth,
+                        "HTIF native endpoint requires one complete eight-byte transfer",
+                    ));
                 }
-                AtomicAccessKind::Rmw => {
-                    let transform = request.transform().ok_or_else(|| {
-                        PhysicalBackendError::protocol(
-                            "validated RMW envelope was missing its Hart transform",
-                        )
-                    })?;
-                    let operand = request.operand_bytes().ok_or_else(|| {
-                        PhysicalBackendError::protocol(
-                            "validated RMW envelope was missing its operand",
-                        )
-                    })?;
-                    // One critical section under the bus lock: the old value
-                    // is the endpoint's zero read, the transformed write
-                    // fires the callback exactly once, and the commit bumps
-                    // the endpoint bookkeeping.
-                    let old = [0u8; 8];
-                    let new = transform.apply(&old, operand);
-                    self.publish_htif_write(u64::from_le_bytes(new));
-                    Ok(AtomicResponse::rmw_for(request, &old))
+                if descriptor.paddr != self.htif_base {
+                    return Err(PhysicalBackendError::target(
+                        PhysicalTargetRejectionReason::Unmapped,
+                        "HTIF request does not start at its complete endpoint",
+                    ));
                 }
-            };
+                match descriptor.kind {
+                    AtomicAccessKind::LoadReserved | AtomicAccessKind::StoreConditional => {
+                        Err(PhysicalBackendError::target(
+                            PhysicalTargetRejectionReason::UnsupportedCategory,
+                            "HTIF endpoint does not support load-reserved or store-conditional",
+                        ))
+                    }
+                    AtomicAccessKind::Rmw => {
+                        let transform = request.transform().ok_or_else(|| {
+                            PhysicalBackendError::protocol(
+                                "validated RMW envelope was missing its Hart transform",
+                            )
+                        })?;
+                        let operand = request.operand_bytes().ok_or_else(|| {
+                            PhysicalBackendError::protocol(
+                                "validated RMW envelope was missing its operand",
+                            )
+                        })?;
+                        // One critical section under the bus lock: the old value
+                        // is the endpoint's zero read, the transformed write
+                        // fires the callback exactly once, and the commit bumps
+                        // the endpoint bookkeeping.
+                        let old = [0u8; 8];
+                        let new = transform.apply(&old, operand);
+                        self.publish_htif_write(u64::from_le_bytes(new));
+                        Ok(AtomicResponse::rmw_for(request, &old))
+                    }
+                }
+            }
         }
-
-        Err(PhysicalBackendError::target(
-            PhysicalTargetRejectionReason::Unmapped,
-            format!(
-                "no native target accepts the complete {:?} atomic span at {:#018x} ({} bytes)",
-                descriptor.kind,
-                descriptor.paddr,
-                descriptor.width.bytes()
-            ),
-        ))
     }
+
     /// Inner typed byte write (kept separate from PLIC reconciliation so
     /// stage6 mutation patches on the UART publication block stay intact).
     fn write_byte_inner(&mut self, addr: u64, value: u8) -> Result<(), MemoryError> {
-        if self.is_ram(addr) {
+        if self.regions.contains_kind(RegionKind::Ram, addr, 1) {
             return self.ram.write_byte(addr - self.ram_base, value);
         }
-        if self.is_uart(addr) {
+        if self.regions.contains_kind(RegionKind::Uart, addr, 1) {
             // device D5: a host-served window has no register state to mutate.
             if self.uart_typed_access_refused() {
                 return Err(MemoryError::InvalidAddress(addr));
@@ -1712,13 +1586,13 @@ impl SystemBus {
 
 impl MemoryInterface for SystemBus {
     fn read_dword(&self, addr: u64) -> Result<u64, MemoryError> {
-        if contains_range(self.ram_base, self.ram_size, addr, 8) {
+        if self.regions.contains_kind(RegionKind::Ram, addr, 8) {
             return self.ram.read_dword(addr - self.ram_base);
         }
-        if self.is_uart(addr) {
+        if self.regions.contains_kind(RegionKind::Uart, addr, 1) {
             return Err(MemoryError::InvalidAddress(addr));
         }
-        if self.is_htif(addr) {
+        if self.regions.contains_kind(RegionKind::Htif, addr, 1) {
             // HTIF tohost register reads return 0 (no signal pending)
             // This matches Spike behavior
             return Ok(0);
@@ -1727,33 +1601,35 @@ impl MemoryInterface for SystemBus {
     }
 
     fn read_word(&self, addr: u64) -> Result<u32, MemoryError> {
-        if contains_range(self.ram_base, self.ram_size, addr, 4) {
+        if self.regions.contains_kind(RegionKind::Ram, addr, 4) {
             return self.ram.read_word(addr - self.ram_base);
         }
-        if self.in_syscon(addr, 4) && (addr - SYSTEM_BUS_SYSCON_BASE).is_multiple_of(4) {
+        if self.regions.contains_kind(RegionKind::TestSyscon, addr, 4)
+            && (addr - self.syscon_base).is_multiple_of(4)
+        {
             return Ok(0);
         }
-        if self.is_uart(addr) {
+        if self.regions.contains_kind(RegionKind::Uart, addr, 1) {
             return Err(MemoryError::InvalidAddress(addr));
         }
         Err(MemoryError::InvalidAddress(addr))
     }
 
     fn read_half(&self, addr: u64) -> Result<u16, MemoryError> {
-        if contains_range(self.ram_base, self.ram_size, addr, 2) {
+        if self.regions.contains_kind(RegionKind::Ram, addr, 2) {
             return self.ram.read_half(addr - self.ram_base);
         }
-        if self.is_uart(addr) {
+        if self.regions.contains_kind(RegionKind::Uart, addr, 1) {
             return Err(MemoryError::InvalidAddress(addr));
         }
         Err(MemoryError::InvalidAddress(addr))
     }
 
     fn read_byte(&self, addr: u64) -> Result<u8, MemoryError> {
-        if self.is_ram(addr) {
+        if self.regions.contains_kind(RegionKind::Ram, addr, 1) {
             return self.ram.read_byte(addr - self.ram_base);
         }
-        if self.is_uart(addr) {
+        if self.regions.contains_kind(RegionKind::Uart, addr, 1) {
             // device D5: a host-served window has no register state to read.
             if self.uart_typed_access_refused() {
                 return Err(MemoryError::InvalidAddress(addr));
@@ -1796,13 +1672,13 @@ impl MemoryInterface for SystemBus {
     }
 
     fn write_dword(&mut self, addr: u64, value: u64) -> Result<(), MemoryError> {
-        if contains_range(self.ram_base, self.ram_size, addr, 8) {
+        if self.regions.contains_kind(RegionKind::Ram, addr, 8) {
             return self.ram.write_dword(addr - self.ram_base, value);
         }
-        if self.is_uart(addr) {
+        if self.regions.contains_kind(RegionKind::Uart, addr, 1) {
             return Err(MemoryError::InvalidAddress(addr));
         }
-        if self.is_htif(addr) {
+        if self.regions.contains_kind(RegionKind::Htif, addr, 1) {
             // HTIF tohost write: one accepted write reaches the endpoint's
             // single sink and bumps its committed-write bookkeeping.
             self.publish_htif_write(value);
@@ -1812,26 +1688,28 @@ impl MemoryInterface for SystemBus {
     }
 
     fn write_word(&mut self, addr: u64, value: u32) -> Result<(), MemoryError> {
-        if contains_range(self.ram_base, self.ram_size, addr, 4) {
+        if self.regions.contains_kind(RegionKind::Ram, addr, 4) {
             return self.ram.write_word(addr - self.ram_base, value);
         }
-        if self.in_syscon(addr, 4) && (addr - SYSTEM_BUS_SYSCON_BASE).is_multiple_of(4) {
-            if addr == SYSTEM_BUS_SYSCON_BASE {
+        if self.regions.contains_kind(RegionKind::TestSyscon, addr, 4)
+            && (addr - self.syscon_base).is_multiple_of(4)
+        {
+            if addr == self.syscon_base {
                 self.handle_syscon_write(value);
             }
             return Ok(());
         }
-        if self.is_uart(addr) {
+        if self.regions.contains_kind(RegionKind::Uart, addr, 1) {
             return Err(MemoryError::InvalidAddress(addr));
         }
         Err(MemoryError::InvalidAddress(addr))
     }
 
     fn write_half(&mut self, addr: u64, value: u16) -> Result<(), MemoryError> {
-        if contains_range(self.ram_base, self.ram_size, addr, 2) {
+        if self.regions.contains_kind(RegionKind::Ram, addr, 2) {
             return self.ram.write_half(addr - self.ram_base, value);
         }
-        if self.is_uart(addr) {
+        if self.regions.contains_kind(RegionKind::Uart, addr, 1) {
             return Err(MemoryError::InvalidAddress(addr));
         }
         Err(MemoryError::InvalidAddress(addr))
@@ -1839,7 +1717,10 @@ impl MemoryInterface for SystemBus {
 
     fn write_byte(&mut self, addr: u64, value: u8) -> Result<(), MemoryError> {
         let result = self.write_byte_inner(addr, value);
-        if result.is_ok() && self.is_uart(addr) && !self.uart_typed_access_refused() {
+        if result.is_ok()
+            && self.regions.contains_kind(RegionKind::Uart, addr, 1)
+            && !self.uart_typed_access_refused()
+        {
             self.reconcile_in_tree_uart_irq();
         }
         result

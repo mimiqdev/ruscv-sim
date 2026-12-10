@@ -12,7 +12,6 @@ use crate::core::{RiscvCore, SharedPhysicalAccess};
 use crate::dm::{DebugModule, SbaAccessSize, SbaFault, SbaRequest};
 use crate::elf::LoadImage;
 use crate::executor::observation_fixture as elf;
-use crate::executor::{SystemBus, SYSTEM_BUS_CLINT_BASE, SYSTEM_BUS_UART_BASE};
 use crate::machine::platform::Platform;
 use crate::machine::{MachineConfig, OwnedMachine, PlatformEvent, PlatformKind};
 use crate::memory::{MemoryInterface, SimpleMemory};
@@ -23,6 +22,7 @@ use crate::physical::{
     PhysicalAccessResult, PhysicalBackend, PhysicalBackendError, PhysicalBackendResult,
     PhysicalDataAccess, PhysicalRequest, PhysicalResponse, PhysicalWidth, ValidatedPhysicalAccess,
 };
+use crate::platform::{SystemBus, SYSTEM_BUS_CLINT_BASE, SYSTEM_BUS_UART_BASE};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::Duration;
 

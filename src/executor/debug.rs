@@ -2,6 +2,7 @@
 
 use crate::jtag::{BitbangSession, DmiBus, DmiFault, RemoteBitbangConfig};
 use crate::machine::{DebugBoundary, OwnedMachine, PlatformEvent};
+use crate::platform::try_extract_exit_code;
 
 use super::*;
 

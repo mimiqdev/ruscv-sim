@@ -1,7 +1,7 @@
-diff --git a/src/executor/bus.rs b/src/executor/bus.rs
---- a/src/executor/bus.rs
-+++ b/src/executor/bus.rs
-@@ -1327,14 +1327,10 @@
+diff --git a/src/platform/bus.rs b/src/platform/bus.rs
+--- a/src/platform/bus.rs
++++ b/src/platform/bus.rs
+@@ -1570,14 +1570,10 @@
              let offset = addr - self.uart_base;
              // device D4: the typed byte write publishes through the UART sink,
              // exactly as the raw and device paths do.

@@ -1,11 +1,12 @@
-diff --git a/src/executor/bus.rs b/src/executor/bus.rs
---- a/src/executor/bus.rs
-+++ b/src/executor/bus.rs
-@@ -272,7 +272,7 @@
+diff --git a/src/platform/ledger.rs b/src/platform/ledger.rs
+--- a/src/platform/ledger.rs
++++ b/src/platform/ledger.rs
+@@ -70,7 +70,8 @@
      /// offset after one; the RAM adapter adds this turn's already-charged
      /// ticks to publish the transaction's local time.
-     pub(crate) fn turn_local_base(&self) -> u64 {
--        self.local_time().wrapping_sub(self.anchor)
+     pub fn turn_local_base(&self, committed_mtime: u64) -> u64 {
+-        self.local_time(committed_mtime).wrapping_sub(self.anchor)
++        let _ = committed_mtime;
 +        self.local_offset
      }
  

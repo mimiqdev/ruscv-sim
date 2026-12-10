@@ -1,12 +1,12 @@
-diff --git a/src/executor/bus.rs b/src/executor/bus.rs
---- a/src/executor/bus.rs
-+++ b/src/executor/bus.rs
-@@ -232,7 +232,7 @@
+diff --git a/src/platform/bus.rs b/src/platform/bus.rs
+--- a/src/platform/bus.rs
++++ b/src/platform/bus.rs
+@@ -348,7 +348,7 @@
  
      pub fn machine_interrupt_lines(&self) -> PresentedInterruptLines {
          let msip = self.clint.read_msip(0).is_some_and(|value| value & 1 != 0);
 -        let mtime = self.clint.read_mtime();
-+        let mtime = self.clint.read_mtime().wrapping_add(self.local_offset);
++        let mtime = self.ledger.local_time(self.clint.read_mtime());
          let mtip = self
              .clint
              .read_mtimecmp(0)

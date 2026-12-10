@@ -1167,3 +1167,190 @@ fn inline_test_modules_stay_within_budget() {
         oversized.join("\n")
     );
 }
+
+fn find_forbidden_crate_refs(text: &str, forbidden_roots: &[&str]) -> Vec<(usize, String)> {
+    let stripped = strip_rust_non_code(text);
+    let tokens = rust_tokens(&stripped);
+    let mut hits = Vec::new();
+    let mut i = 0usize;
+    let mut has_cfg_test = false;
+
+    while i < tokens.len() {
+        // Outer attribute `#[ ... ]`: propagate `#[cfg(test)]` across stacked attributes.
+        if tokens[i].0 == RustToken::Punct('#')
+            && matches!(tokens.get(i + 1), Some((RustToken::Punct('['), _)))
+        {
+            let attr_start = i + 2;
+            let j = skip_balanced(&tokens, i + 1, '[', ']');
+            if j > attr_start && attr_enables_cfg_test(&tokens[attr_start..j - 1]) {
+                has_cfg_test = true;
+            }
+            i = j;
+            continue;
+        }
+
+        if has_cfg_test {
+            // Skip one complete `#[cfg(test)]`-gated item or statement.
+            let mut paren = 0usize;
+            let mut bracket = 0usize;
+            let mut brace = 0usize;
+            let mut is_use_item = false;
+            let mut j = i;
+            while j < tokens.len() {
+                match tokens[j].0 {
+                    RustToken::Ident("use") if paren == 0 && bracket == 0 && brace == 0 => {
+                        is_use_item = true;
+                    }
+                    RustToken::Punct('(') => paren += 1,
+                    RustToken::Punct(')') => paren = paren.saturating_sub(1),
+                    RustToken::Punct('[') => bracket += 1,
+                    RustToken::Punct(']') => bracket = bracket.saturating_sub(1),
+                    RustToken::Punct('{') if paren == 0 && bracket == 0 && brace == 0 => {
+                        if is_use_item {
+                            brace += 1;
+                        } else {
+                            j = skip_balanced(&tokens, j, '{', '}');
+                            if matches!(tokens.get(j), Some((RustToken::Punct(';'), _))) {
+                                j += 1;
+                            }
+                            break;
+                        }
+                    }
+                    RustToken::Punct('{') => brace += 1,
+                    RustToken::Punct('}') => brace = brace.saturating_sub(1),
+                    RustToken::Punct(';') if paren == 0 && bracket == 0 && brace == 0 => {
+                        j += 1;
+                        break;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            has_cfg_test = false;
+            i = j;
+            continue;
+        }
+
+        if tokens[i].0 == RustToken::Ident("crate")
+            && matches!(tokens.get(i + 1), Some((RustToken::Punct(':'), _)))
+            && matches!(tokens.get(i + 2), Some((RustToken::Punct(':'), _)))
+        {
+            match tokens.get(i + 3) {
+                Some((RustToken::Ident(raw), line)) => {
+                    let target = raw.strip_prefix("r#").unwrap_or(raw);
+                    if forbidden_roots.contains(&target) {
+                        hits.push((*line, format!("crate::{target}")));
+                    }
+                }
+                Some((RustToken::Punct('{'), _)) => {
+                    let end = skip_balanced(&tokens, i + 3, '{', '}');
+                    let mut depth = 1usize;
+                    let mut expect_root = true;
+                    let mut k = i + 4;
+                    while k < end.saturating_sub(1) {
+                        match tokens[k].0 {
+                            RustToken::Punct('{') => {
+                                depth += 1;
+                                expect_root = false;
+                            }
+                            RustToken::Punct('}') => {
+                                depth = depth.saturating_sub(1);
+                                expect_root = false;
+                            }
+                            RustToken::Punct(',') if depth == 1 => {
+                                expect_root = true;
+                            }
+                            RustToken::Ident(raw) if depth == 1 && expect_root => {
+                                let target = raw.strip_prefix("r#").unwrap_or(raw);
+                                if forbidden_roots.contains(&target) {
+                                    hits.push((tokens[k].1, format!("crate::{target}")));
+                                }
+                                expect_root = false;
+                            }
+                            _ => {
+                                if depth == 1 {
+                                    expect_root = false;
+                                }
+                            }
+                        }
+                        k += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        i += 1;
+    }
+
+    hits
+}
+
+#[test]
+fn adr_0003_dependency_scanner_handles_cfg_test_and_braced_imports() {
+    let sample = r#"
+// crate::executor::ignored_comment
+/* crate::machine::ignored_block */
+const DOC: &str = "crate::executor::ignored_string";
+
+#[cfg(test)]
+use crate::executor::allowed_in_test_use;
+
+#[cfg(test)]
+use crate::{executor::allowed_braced, machine::allowed_braced_too};
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn test_helper() {
+    let _ = crate::executor::allowed_in_test_fn();
+}
+
+#[cfg(test)]
+mod inline_tests {
+    use crate::machine::allowed_in_test_mod;
+}
+
+use crate::executor::forbidden_direct;
+use crate::{platform::ok, machine::forbidden_braced};
+fn bad() {
+    crate::executor::forbidden_inline();
+}
+"#;
+    assert_eq!(
+        find_forbidden_crate_refs(sample, &["executor", "machine"]),
+        vec![
+            (23, "crate::executor".to_string()),
+            (24, "crate::machine".to_string()),
+            (26, "crate::executor".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn adr_0003_module_dependency_direction() {
+    let mut violations = Vec::new();
+    for path in files() {
+        let name = rel(&path);
+        if !name.starts_with("src/") || !name.ends_with(".rs") || is_dedicated_test_file(&name) {
+            continue;
+        }
+        let forbidden: &[&str] = if name == "src/platform.rs" || name.starts_with("src/platform/") {
+            &["executor", "machine"]
+        } else if name == "src/machine.rs" || name.starts_with("src/machine/") {
+            &["executor"]
+        } else if name == "src/physical.rs" || name.starts_with("src/physical/") {
+            &["executor", "machine"]
+        } else {
+            continue;
+        };
+        let text = read(&path);
+        for (line, target) in find_forbidden_crate_refs(&text, forbidden) {
+            violations.push(format!("{name}:{line}: forbidden reference to `{target}`"));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "ADR-0003 layer dependency violations in non-test `src/`:\n{}",
+        violations.join("\n")
+    );
+}

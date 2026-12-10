@@ -30,8 +30,9 @@ use crate::blocking::{Femtoseconds, TickPeriod, TurnCompletionBound};
 use crate::core::commits::CommitLogger;
 use crate::core::{SimulatorFailure, StepOutcome};
 use crate::elf::LoadImage;
-use crate::executor::{is_host_view_failure, try_extract_exit_code, RunControl};
+use crate::executor::{is_host_view_failure, RunControl};
 use crate::machine::{Lifecycle, MachineConfig, MachineError, MachineTurn, PlatformEvent};
+use crate::platform::{try_extract_exit_code, SYSTEM_BUS_PLIC_NUM_SOURCES};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -745,12 +746,12 @@ impl Session {
     /// Asserts or deasserts one PLIC external interrupt source level between
     /// grants (`1..SYSTEM_BUS_PLIC_NUM_SOURCES`).
     pub(crate) fn set_external_irq(&mut self, source_id: u32, level: bool) -> Result<(), ApiError> {
-        if source_id == 0 || source_id >= crate::executor::SYSTEM_BUS_PLIC_NUM_SOURCES {
+        if source_id == 0 || source_id >= SYSTEM_BUS_PLIC_NUM_SOURCES {
             return Err(ApiError::new(
                 Status::InvalidArgument,
                 format!(
                     "invalid PLIC external interrupt source {source_id}; valid sources are 1..{}",
-                    crate::executor::SYSTEM_BUS_PLIC_NUM_SOURCES
+                    SYSTEM_BUS_PLIC_NUM_SOURCES
                 ),
             ));
         }

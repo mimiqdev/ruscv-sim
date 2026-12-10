@@ -7,14 +7,14 @@ use crate::blocking::{
 };
 use crate::core::{SharedDataAccess, SharedPhysicalAccess};
 use crate::elf::LoadImage;
-use crate::executor::{
-    InboundSystemBusBackend, PresentedInterruptLines, SysconAction, SystemBus,
-    SYSTEM_BUS_HTIF_BASE, SYSTEM_BUS_UART_BASE,
-};
 use crate::image::{AddressForm, ImagePlacement};
 use crate::memory::{MemoryInterface, SimpleMemory};
 use crate::peripherals::uart16550::{Uart16550, UartInspection};
 use crate::physical::{NativeRamBackend, ValidatedPhysicalAccess};
+use crate::platform::{
+    InboundSystemBusBackend, PresentedInterruptLines, SysconAction, SystemBus,
+    SYSTEM_BUS_HTIF_BASE, SYSTEM_BUS_UART_BASE,
+};
 use crate::ram::RamSlot;
 use std::sync::{Arc, Mutex};
 
@@ -530,7 +530,7 @@ impl Platform {
     }
 
     /// Direct handle to the native `SystemBus`, when on the native platform.
-    pub(super) fn native_bus(&self) -> Option<&Arc<Mutex<crate::executor::SystemBus>>> {
+    pub(super) fn native_bus(&self) -> Option<&Arc<Mutex<crate::platform::SystemBus>>> {
         self.bus.as_ref()
     }
 
@@ -621,7 +621,7 @@ impl Platform {
     #[cfg(test)]
     pub(super) fn take_device_times(
         &self,
-    ) -> Result<Vec<crate::executor::DeviceTimes>, MachineError> {
+    ) -> Result<Vec<crate::platform::DeviceTimes>, MachineError> {
         match &self.bus {
             Some(bus) => Ok(bus
                 .lock()

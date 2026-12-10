@@ -9,7 +9,6 @@
 //! `src/machine/tests.rs`; the in-tree targets' own rows live in
 //! `src/blocking/device_tests.rs`.
 
-use super::{SystemBus, SYSTEM_BUS_HTIF_BASE, SYSTEM_BUS_UART_BASE};
 use crate::blocking::test_support::HostUart;
 use crate::blocking::{DevicePath, InTreeHtif, InTreeUart};
 use crate::hart_amods::{self, AmoOperation};
@@ -20,6 +19,7 @@ use crate::physical::{
     NativeSystemBusBackend, PhysicalBackend, PhysicalBackendResult, PhysicalRequest, PhysicalWidth,
     ValidatedAtomicAccess,
 };
+use crate::platform::{SystemBus, SYSTEM_BUS_HTIF_BASE, SYSTEM_BUS_UART_BASE};
 use crate::ram::RamSlot;
 use std::sync::{Arc, Mutex};
 

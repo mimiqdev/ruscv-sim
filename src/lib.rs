@@ -23,6 +23,7 @@ pub mod memory;
 pub mod mmu;
 pub mod peripherals;
 pub mod physical;
+pub mod platform;
 mod ram;
 pub mod tlm;
 
@@ -51,13 +52,7 @@ pub use executor::{
     load_and_run_file_with_config_and_rx, load_and_run_file_with_debug,
     load_and_run_file_with_debug_isa, load_and_run_file_with_isa,
     load_and_run_image_with_config_and_rx, load_and_run_with_debug, load_and_run_with_debug_isa,
-    load_and_run_with_isa, ExecutionResult, ExecutorError, PresentedInterruptLines, RiscVSimulator,
-    SysconAction, SYSCON_FINISHER_FAIL, SYSCON_FINISHER_PASS, SYSCON_FINISHER_RESET,
-    SYSTEM_BUS_CLINT_BASE, SYSTEM_BUS_CLINT_SIZE, SYSTEM_BUS_HTIF_BASE, SYSTEM_BUS_HTIF_SIZE,
-    SYSTEM_BUS_PLIC_BASE, SYSTEM_BUS_PLIC_GATEWAY, SYSTEM_BUS_PLIC_NUM_SOURCES,
-    SYSTEM_BUS_PLIC_SIZE, SYSTEM_BUS_PLIC_UART_SOURCE, SYSTEM_BUS_PLIC_VIRTIO_BLK_SOURCE,
-    SYSTEM_BUS_SYSCON_BASE, SYSTEM_BUS_SYSCON_SIZE, SYSTEM_BUS_UART_BASE, SYSTEM_BUS_UART_WINDOW,
-    SYSTEM_BUS_VIRTIO_BLK_BASE, SYSTEM_BUS_VIRTIO_BLK_SIZE,
+    load_and_run_with_isa, ExecutionResult, ExecutorError, RiscVSimulator,
 };
 pub use ext::{
     CompositionRoute, CsrAccessContext, CsrRange, CsrSideEffects, CsrWriteOutcome,
@@ -89,6 +84,15 @@ pub use physical::{
     PhysicalTargetRejectionReason, PhysicalUnknownCompletion, PhysicalWidth, PureAmoTransform,
     RawPhysicalBytes, SharedNativeBackend, SystemBusPhysicalBackend, ValidatedAtomicAccess,
     ValidatedPhysicalAccess, MAX_COMMITTED_WRITE_SNAPSHOT_BYTES, MAX_PHYSICAL_ACCESS_BYTES,
+};
+pub use platform::{
+    AddressRegion, PresentedInterruptLines, QuantumLedger, RegionKind, RegionRange, SysconAction,
+    SystemBus, SystemBusConfig, SYSCON_FINISHER_FAIL, SYSCON_FINISHER_PASS, SYSCON_FINISHER_RESET,
+    SYSTEM_BUS_CLINT_BASE, SYSTEM_BUS_CLINT_SIZE, SYSTEM_BUS_HTIF_BASE, SYSTEM_BUS_HTIF_SIZE,
+    SYSTEM_BUS_PLIC_BASE, SYSTEM_BUS_PLIC_GATEWAY, SYSTEM_BUS_PLIC_NUM_SOURCES,
+    SYSTEM_BUS_PLIC_SIZE, SYSTEM_BUS_PLIC_UART_SOURCE, SYSTEM_BUS_PLIC_VIRTIO_BLK_SOURCE,
+    SYSTEM_BUS_SYSCON_BASE, SYSTEM_BUS_SYSCON_SIZE, SYSTEM_BUS_UART_BASE, SYSTEM_BUS_UART_WINDOW,
+    SYSTEM_BUS_VIRTIO_BLK_BASE, SYSTEM_BUS_VIRTIO_BLK_SIZE,
 };
 
 // TLM2.0 导出

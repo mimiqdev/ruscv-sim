@@ -3566,9 +3566,9 @@ fn quantum_tohost_sync_ends_its_grant() {
 // ---- TLM-Modeled Devices U3: the C ABI device table and attach ----
 
 /// The UART window the C device table names (device D8).
-const DEVICE_WINDOW_BASE: u64 = crate::executor::SYSTEM_BUS_UART_BASE;
+const DEVICE_WINDOW_BASE: u64 = crate::platform::SYSTEM_BUS_UART_BASE;
 /// The UART window's published size, in bytes.
-const DEVICE_WINDOW_SIZE: u64 = crate::executor::SYSTEM_BUS_UART_WINDOW as u64;
+const DEVICE_WINDOW_SIZE: u64 = crate::platform::SYSTEM_BUS_UART_WINDOW as u64;
 /// The window's line-status register offset.
 const DEVICE_LSR: u64 = crate::peripherals::uart16550::reg_offset::LSR;
 /// The window's receive/transmit holding register offset.
@@ -3577,9 +3577,9 @@ const DEVICE_RBR_THR: u64 = crate::peripherals::uart16550::reg_offset::RBR_THR;
 const DEVICE_LSR_TRANSMIT_EMPTY: u8 = 0x20;
 
 /// The HTIF window the C device table names (htif D7).
-const HTIF_WINDOW_BASE: u64 = crate::executor::SYSTEM_BUS_HTIF_BASE;
+const HTIF_WINDOW_BASE: u64 = crate::platform::SYSTEM_BUS_HTIF_BASE;
 /// The HTIF window's published size, in bytes.
-const HTIF_WINDOW_SIZE: u64 = crate::executor::SYSTEM_BUS_HTIF_SIZE as u64;
+const HTIF_WINDOW_SIZE: u64 = crate::platform::SYSTEM_BUS_HTIF_SIZE as u64;
 
 /// One device transaction as the C payload published it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5364,8 +5364,8 @@ fn host_interrupts_uart_rx_and_fromhost_capi_end_to_end_and_refusals() {
     // Guest: enable UART MCR.OUT2 + IER.ERBFI, enable PLIC source 10 on ctx 0, enable MEIE
     // (mstatus.MIE = 0 so WFI wakes inline), wait in WFI, claim+complete PLIC, read UART RBR,
     // read RAM `fromhost`, clear `fromhost`, exit via TOHOST with (irq_id + rbr + fromhost_low).
-    const PLIC: u64 = crate::executor::SYSTEM_BUS_PLIC_BASE;
-    const UART: u64 = crate::executor::SYSTEM_BUS_UART_BASE;
+    const PLIC: u64 = crate::platform::SYSTEM_BUS_PLIC_BASE;
+    const UART: u64 = crate::platform::SYSTEM_BUS_UART_BASE;
     const FROMHOST: u64 = elf::TOHOST + 8;
     let mut code = Vec::new();
     load32(&mut code, 18, UART);
@@ -5666,8 +5666,8 @@ fn host_interrupts_uart_rx_and_fromhost_capi_end_to_end_and_refusals() {
         reentry_fh: AtomicI32::new(0),
     });
     let dev = CDevice {
-        window_base: crate::executor::SYSTEM_BUS_UART_BASE,
-        window_size: crate::executor::SYSTEM_BUS_UART_WINDOW as u64,
+        window_base: crate::platform::SYSTEM_BUS_UART_BASE,
+        window_size: crate::platform::SYSTEM_BUS_UART_WINDOW as u64,
         user: (&*uart_state as *const ReentryUart).cast_mut().cast(),
         b_transport: Some(uart_b_transport),
         receive: Some(uart_receive_cb),

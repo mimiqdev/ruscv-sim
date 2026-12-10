@@ -6,7 +6,7 @@
 
 ## 1. Platform Device Trees
 
-Three warning-free Device Tree Sources matching [`src/executor/bus.rs`](../../src/executor/bus.rs) and `TickPeriod::DEFAULT` (`1 ns` per Platform tick = `1 GHz` `timebase-frequency`) live under `docs/platforms/`:
+Three warning-free Device Tree Sources matching [`src/platform/bus.rs`](../../src/platform/bus.rs) and `TickPeriod::DEFAULT` (`1 ns` per Platform tick = `1 GHz` `timebase-frequency`) live under `docs/platforms/`:
 
 - [`docs/platforms/ruscv-virt.dts`](../platforms/ruscv-virt.dts) — default RV64GC (`--isa rv64imafdc`) + `Sstc` platform (`128 MiB` RAM at `0x8000_0000`, CLINT `0x0200_0000` at `1 GHz`, PLIC 1.0.0 `0x0C00_0000` with 31 external sources and M/S contexts, NS16550A UART `0x1000_0000` on PLIC 10, VirtIO-MMIO v2 block device `0x1000_1000` on PLIC 8, and SiFive Test Finisher syscon `0x0010_0000` for `poweroff`/`reboot`).
 - [`docs/platforms/ruscv-virt-rva23.dts`](../platforms/ruscv-virt-rva23.dts) — opt-in `--isa rva23-scalar` variant advertising the 16 named RVA23 non-vector scalar ISA extensions (`Zba`, `Zbb`, `Zbs`, `Zicond`, `Zcb`, `Zfa`, `Zfhmin`, `Zicbom`, `Zicboz`, `Zicbop`, `Zimop`, `Zcmop`, `Zawrs`, `Zihintpause`, `Zihintntl`, `Zicclsm`) in `riscv,isa`/`riscv,isa-extensions` and expressing `Zic64b` via the 64-byte `riscv,cbom-block-size`, `riscv,cboz-block-size`, and `riscv,cbop-block-size` properties.

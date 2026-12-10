@@ -1,9 +1,9 @@
-diff --git a/src/executor/bus.rs b/src/executor/bus.rs
---- a/src/executor/bus.rs
-+++ b/src/executor/bus.rs
-@@ -309,6 +309,7 @@
-             let committed = self.clint.read_mtime().wrapping_add(self.local_offset);
-             self.clint.write_mtime(committed);
+diff --git a/src/platform/ledger.rs b/src/platform/ledger.rs
+--- a/src/platform/ledger.rs
++++ b/src/platform/ledger.rs
+@@ -112,6 +112,7 @@
+             let committed = clint.read_mtime().wrapping_add(self.local_offset);
+             clint.write_mtime(committed);
              self.local_offset = 0;
 +            self.quantum_syncs += 1;
              self.flush_moved = true;

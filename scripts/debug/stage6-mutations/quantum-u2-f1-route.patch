@@ -1,11 +1,11 @@
-diff --git a/src/executor/bus.rs b/src/executor/bus.rs
---- a/src/executor/bus.rs
-+++ b/src/executor/bus.rs
-@@ -879,7 +879,6 @@
-         if initiator == BlockingInitiator::Hart
-             && self.in_device(descriptor.paddr, descriptor.width.bytes())
-         {
--            self.flush_local_time();
+diff --git a/src/platform/bus.rs b/src/platform/bus.rs
+--- a/src/platform/bus.rs
++++ b/src/platform/bus.rs
+@@ -1414,7 +1414,6 @@
+         // turn ends in a boundary sync. An unmapped address is not a device,
+         // and a `DebugInbound` request is F4's.
+         if initiator == BlockingInitiator::Hart && region_kind.is_device() {
+-            self.ledger.flush_local_time(&mut self.clint);
          }
  
-         if self.in_clint(descriptor.paddr, descriptor.width.bytes()) {
+         match region_kind {

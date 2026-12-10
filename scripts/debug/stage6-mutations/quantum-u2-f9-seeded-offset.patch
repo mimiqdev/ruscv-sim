@@ -1,7 +1,7 @@
-diff --git a/src/executor/bus.rs b/src/executor/bus.rs
---- a/src/executor/bus.rs
-+++ b/src/executor/bus.rs
-@@ -203,7 +203,7 @@
+diff --git a/src/platform/ledger.rs b/src/platform/ledger.rs
+--- a/src/platform/ledger.rs
++++ b/src/platform/ledger.rs
+@@ -43,7 +43,7 @@
              // quantum D3/F9: a fresh Platform starts with no local offset, no
              // counted syncs and `E` = `C` = 0, so no prior generation can
              // inherit an offset or an anchor.

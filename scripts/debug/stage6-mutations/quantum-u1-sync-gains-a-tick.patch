@@ -1,16 +1,15 @@
-diff --git a/src/executor/bus.rs b/src/executor/bus.rs
---- a/src/executor/bus.rs
-+++ b/src/executor/bus.rs
-@@ -405,7 +405,11 @@
-     pub(crate) fn commit_local_time(&mut self, count: bool) -> bool {
+diff --git a/src/platform/ledger.rs b/src/platform/ledger.rs
+--- a/src/platform/ledger.rs
++++ b/src/platform/ledger.rs
+@@ -204,7 +204,10 @@
+     pub(crate) fn commit_local_time(&mut self, clint: &mut Clint, count: bool) -> bool {
          let moved = self.local_offset != 0;
          if moved {
--            let committed = self.clint.read_mtime().wrapping_add(self.local_offset);
-+            let committed = self
-+                .clint
+-            let committed = clint.read_mtime().wrapping_add(self.local_offset);
++            let committed = clint
 +                .read_mtime()
 +                .wrapping_add(self.local_offset)
 +                .wrapping_add(1);
-             self.clint.write_mtime(committed);
+             clint.write_mtime(committed);
              self.local_offset = 0;
          }
