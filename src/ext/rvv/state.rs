@@ -149,6 +149,12 @@ impl RvvState {
         self.vtype = vtype;
     }
 
+    /// Updates `vl` alone (used by fault-only-first loads when shortening `vl`).
+    #[inline]
+    pub(crate) fn set_vl(&mut self, vl: u64) {
+        self.vl = vl;
+    }
+
     /// Returns `true` when `vtype.vill` (bit 63) is set.
     #[inline]
     pub const fn vill(&self) -> bool {
@@ -315,6 +321,41 @@ impl RvvState {
     pub fn write_elem_u64(&mut self, base_reg: u8, elem: usize, val: u64) {
         let offset = self.elem_byte_offset(base_reg, elem, 8);
         self.vregs[offset..offset + 8].copy_from_slice(&val.to_le_bytes());
+    }
+
+    /// Reads `width_bytes` (`1`, `2`, `4`, or `8`) from element `elem` in register group `base_reg`.
+    #[inline]
+    pub(crate) fn read_elem_bytes(
+        &self,
+        base_reg: u8,
+        elem: usize,
+        width_bytes: usize,
+        out: &mut [u8],
+    ) {
+        let offset = self.elem_byte_offset(base_reg, elem, width_bytes);
+        out[..width_bytes].copy_from_slice(&self.vregs[offset..offset + width_bytes]);
+    }
+
+    /// Writes `width_bytes` (`1`, `2`, `4`, or `8`) into element `elem` in register group `base_reg`.
+    #[inline]
+    pub(crate) fn write_elem_bytes(
+        &mut self,
+        base_reg: u8,
+        elem: usize,
+        width_bytes: usize,
+        data: &[u8],
+    ) {
+        let offset = self.elem_byte_offset(base_reg, elem, width_bytes);
+        self.vregs[offset..offset + width_bytes].copy_from_slice(&data[..width_bytes]);
+    }
+
+    /// Reads an unsigned `index_bytes` (`1`, `2`, `4`, or `8`) element from `vs2` and zero-extends to `u64`.
+    #[inline]
+    pub(crate) fn read_index_u64(&self, vs2: u8, elem: usize, index_bytes: usize) -> u64 {
+        let offset = self.elem_byte_offset(vs2, elem, index_bytes);
+        let mut padded = [0u8; 8];
+        padded[..index_bytes].copy_from_slice(&self.vregs[offset..offset + index_bytes]);
+        u64::from_le_bytes(padded)
     }
 
     #[inline]

@@ -1,8 +1,10 @@
 //! Built-in ratified RVV 1.0 (`V`) extension module (ADR-0005 Phase 3).
 //!
-//! V1 implements [`RvvState`], the 7 routed RVV CSRs (`vstart`, `vxsat`, `vxrm`, `vcsr`,
-//! `vl`, `vtype`, `vlenb`), and configuration instructions (`vsetvli`, `vsetivli`, `vsetvl`).
+//! Implements [`RvvState`], the 7 routed RVV CSRs (`vstart`, `vxsat`, `vxrm`, `vcsr`,
+//! `vl`, `vtype`, `vlenb`), configuration instructions (`vsetvli`, `vsetivli`, `vsetvl`),
+//! and §7 vector loads and stores (`LOAD-FP` / `STORE-FP`).
 
+mod mem;
 pub mod state;
 mod vsetvl;
 
@@ -54,6 +56,8 @@ impl RvvExtension {
                 vlen,
             });
         }
+        let mut encodings = vsetvl::encoding_claims();
+        encodings.extend(mem::encoding_claims());
         Ok(Self {
             vlen,
             descriptor: ExtensionDescriptor {
@@ -64,7 +68,7 @@ impl RvvExtension {
                     ratified: true,
                     misa_bit: Some(RVV_MISA_V_BIT),
                 },
-                encodings: vsetvl::encoding_claims(),
+                encodings,
                 csrs: vec![
                     CsrRange::single(CSR_VSTART),
                     CsrRange::single(CSR_VXSAT),
@@ -77,7 +81,13 @@ impl RvvExtension {
                 has_state: true,
                 context_status: ContextStatusClass::VectorVs,
                 program_buffer_eligible: false,
-                budget: TransactionBudget::ZERO,
+                // Worst-case per-element bounded footprint (ADR-0004 2026-12-10 amendment):
+                // 2 Sv39 walks (10) + 11 snapshots + 11 writes + 10 rollbacks (32) = 42,
+                // plus 12 worst-case fetch = 54 <= RVV_BOUNDED_MAX_GUEST_TRANSACTIONS_PER_TURN.
+                budget: TransactionBudget {
+                    max_data_translations: 2,
+                    max_data_transactions: 32,
+                },
             },
         })
     }
@@ -109,7 +119,11 @@ impl IsaExtension for RvvExtension {
         instr: ExtensionInstruction,
         host: &mut dyn ExtensionHost,
     ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
-        vsetvl::execute_vset(instr.raw, host)
+        match instr.raw & 0x7F {
+            0x57 => vsetvl::execute_vset(instr.raw, host),
+            0x07 | 0x27 => mem::execute_mem(instr.raw, host),
+            _ => Err(ExtensionExecError::illegal_instruction()),
+        }
     }
 
     fn inspect_csr(
