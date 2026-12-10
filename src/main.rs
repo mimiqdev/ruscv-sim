@@ -110,15 +110,6 @@ enum Commands {
         #[arg(long, value_name = "PROFILE", default_value = "rv64imafdc")]
         isa: IsaProfileArg,
 
-        /// Enable the ratified RISC-V Vector 1.0 (`V`) extension (default `VLEN = 128`).
-        #[arg(long)]
-        rvv: bool,
-
-        /// Set RVV `VLEN` in bits (power of two in `128..=65536`, default `128`).
-        /// Requires `--rvv`.
-        #[arg(long, value_name = "BITS")]
-        vlen: Option<u32>,
-
         /// Guest-RAM transport: `native` (default) or `tlm`. `tlm` uses the
         /// in-tree zero-delay Rust RAM target and requires the native Platform.
         #[arg(long, value_name = "TRANSPORT", default_value = "native")]
@@ -189,6 +180,15 @@ enum Commands {
         /// Mount `--disk` read-only (`VIRTIO_BLK_F_RO`). Requires `--disk`.
         #[arg(long)]
         disk_ro: bool,
+
+        /// Enable the ratified RISC-V Vector 1.0 (`V`) extension (default `VLEN = 128`).
+        #[arg(long)]
+        rvv: bool,
+
+        /// Set RVV `VLEN` in bits (power of two in `128..=65536`, default `128`).
+        /// Requires `--rvv`.
+        #[arg(long, value_name = "BITS")]
+        vlen: Option<u32>,
     },
 }
 
@@ -278,6 +278,19 @@ fn main() {
                 eprintln!("error: --load-addr requires --raw");
                 std::process::exit(2);
             }
+            if vlen.is_some() && !rvv {
+                eprintln!("error: --vlen requires --rvv");
+                std::process::exit(2);
+            }
+            if let Some(bits) = vlen {
+                if !is_valid_vlen(bits) {
+                    eprintln!(
+                        "error: invalid RVV VLEN '{bits}': expected a power of two in 128..=65536"
+                    );
+                    std::process::exit(2);
+                }
+            }
+            let effective_vlen = vlen.unwrap_or(RVV_DEFAULT_VLEN);
             if halted && rbb_port.is_none() {
                 eprintln!("error: --halted requires --rbb-port");
                 std::process::exit(2);
@@ -293,19 +306,6 @@ fn main() {
                 eprintln!("error: --quantum requires --transport tlm");
                 std::process::exit(2);
             }
-            if vlen.is_some() && !rvv {
-                eprintln!("error: --vlen requires --rvv");
-                std::process::exit(2);
-            }
-            if let Some(bits) = vlen {
-                if !is_valid_vlen(bits) {
-                    eprintln!(
-                        "error: invalid RVV VLEN '{bits}': expected a power of two in 128..=65536"
-                    );
-                    std::process::exit(2);
-                }
-            }
-            let effective_vlen = vlen.unwrap_or(RVV_DEFAULT_VLEN);
 
             if verbose {
                 eprintln!("Loading ELF file: {:?}", elf);
