@@ -2777,17 +2777,34 @@ fn fast_path_exhaustive_rv64im_edge_case_differential_parity() {
         63,
     ];
 
-    // Build a shared instruction template using x1 = a, x2 = b as read-only inputs
-    // and writing results into x3..x30 and x0 (testing rd == x0 immutability).
+    // Build a shared instruction template using x1 = a, x2 = b as read-only inputs,
+    // x30 as a scratch-RAM base pointer (so every value-producing op is stored to its
+    // own 8-byte RAM slot and compared bit-for-bit at end_pc without clobbering),
+    // and x0 companion encodings (testing rd == x0 immutability).
+    let enc_sd = |imm: i32, rs2: u32, rs1: u32| -> u32 {
+        let u = (imm as u32) & 0xFFF;
+        let imm_11_5 = (u >> 5) & 0x7F;
+        let imm_4_0 = u & 0x1F;
+        (imm_11_5 << 25) | (rs2 << 20) | (rs1 << 15) | (0b011 << 12) | (imm_4_0 << 7) | 0x23
+    };
     let mut template = Vec::new();
     let mut dst = 3u32;
     let mut next_rd = || {
         let r = dst;
-        dst = if dst == 30 { 3 } else { dst + 1 };
+        dst = if dst == 29 { 3 } else { dst + 1 };
         r
     };
+    let mut slot_offset = 0i32;
+    let mut emit_store_slot = |tmpl: &mut Vec<u32>, rd: u32| {
+        assert!(
+            slot_offset <= 2040,
+            "scratch slot offset exceeds 12-bit imm"
+        );
+        tmpl.push(enc_sd(slot_offset, rd, 30));
+        slot_offset += 8;
+    };
 
-    // All 28 RV64I + RV64M R-type ops (both normal rd and rd = x0):
+    // All 28 RV64I + RV64M R-type ops (both normal rd + RAM slot and rd = x0):
     const ALL_R_OPS: &[(u32, u32, u32)] = &[
         (0x33, 0b000, 0x00),
         (0x33, 0b000, 0x20),
@@ -2821,6 +2838,7 @@ fn fast_path_exhaustive_rv64im_edge_case_differential_parity() {
     for &(opcode, f3, f7) in ALL_R_OPS {
         let rd = next_rd();
         template.push(enc_r(f7, 2, 1, f3, rd, opcode));
+        emit_store_slot(&mut template, rd);
         template.push(enc_r(f7, 2, 1, f3, 0, opcode)); // rd = x0
     }
 
@@ -2829,10 +2847,12 @@ fn fast_path_exhaustive_rv64im_edge_case_differential_parity() {
         for &f3 in &[0b000u32, 0b010, 0b011, 0b100, 0b110, 0b111] {
             let rd = next_rd();
             template.push(enc_i(imm, 1, f3, rd, 0x13));
+            emit_store_slot(&mut template, rd);
             template.push(enc_i(imm, 1, f3, 0, 0x13)); // rd = x0
         }
         let rd = next_rd();
         template.push(enc_i(imm, 1, 0b000, rd, 0x1b)); // ADDIW
+        emit_store_slot(&mut template, rd);
         template.push(enc_i(imm, 1, 0b000, 0, 0x1b));
     }
     for &shamt in SHIFT_AMTS_64 {
@@ -2840,33 +2860,47 @@ fn fast_path_exhaustive_rv64im_edge_case_differential_parity() {
             if f7_hi == 0x00 {
                 let rd = next_rd();
                 template.push(enc_shift_imm64(0x00, shamt, 1, 0b001, rd)); // SLLI
+                emit_store_slot(&mut template, rd);
                 template.push(enc_shift_imm64(0x00, shamt, 1, 0b001, 0));
             }
             let rd = next_rd();
             template.push(enc_shift_imm64(f7_hi, shamt, 1, 0b101, rd)); // SRLI / SRAI
+            emit_store_slot(&mut template, rd);
             template.push(enc_shift_imm64(f7_hi, shamt, 1, 0b101, 0));
         }
     }
     for &shamt in SHIFT_AMTS_32 {
         let rd = next_rd();
         template.push(enc_shift_imm32(0x00, shamt, 1, 0b001, rd)); // SLLIW
+        emit_store_slot(&mut template, rd);
+        template.push(enc_shift_imm32(0x00, shamt, 1, 0b001, 0));
         let rd = next_rd();
         template.push(enc_shift_imm32(0x00, shamt, 1, 0b101, rd)); // SRLIW
+        emit_store_slot(&mut template, rd);
+        template.push(enc_shift_imm32(0x00, shamt, 1, 0b101, 0));
         let rd = next_rd();
         template.push(enc_shift_imm32(0x20, shamt, 1, 0b101, rd)); // SRAIW
+        emit_store_slot(&mut template, rd);
+        template.push(enc_shift_imm32(0x20, shamt, 1, 0b101, 0));
     }
     for &imm20 in &[0u32, 1, 0x7_FFFF, 0x8_0000, 0xF_FFFF] {
         let rd = next_rd();
         template.push(enc_u(imm20, rd, 0x37)); // LUI
+        emit_store_slot(&mut template, rd);
         template.push(enc_u(imm20, 0, 0x37));
         let rd = next_rd();
         template.push(enc_u(imm20, rd, 0x17)); // AUIPC
+        emit_store_slot(&mut template, rd);
         template.push(enc_u(imm20, 0, 0x17));
     }
-    // All 6 branch conditions comparing x1 vs x2 (taken skips +8 over a distinct marker):
-    for &f3 in &[0b000u32, 0b001, 0b100, 0b101, 0b110, 0b111] {
+    // All 6 branch conditions comparing x1 vs x2 (taken skips +8 over a distinct
+    // power-of-two bit marker so each branch outcome is uniquely observable in x31):
+    for (idx, &f3) in [0b000u32, 0b001, 0b100, 0b101, 0b110, 0b111]
+        .iter()
+        .enumerate()
+    {
         template.push(enc_b(8, 2, 1, f3));
-        template.push(enc_i(1, 31, 0, 31, 0x13)); // executed only when branch NOT taken
+        template.push(enc_i(1i32 << idx, 31, 0, 31, 0x13)); // executed only when NOT taken
     }
 
     let program_bytes = ExtensionParityCase::encode_words(&template);
@@ -2876,6 +2910,7 @@ fn fast_path_exhaustive_rv64im_edge_case_differential_parity() {
             let mut initial_regs = [0u64; 32];
             initial_regs[1] = a;
             initial_regs[2] = b;
+            initial_regs[30] = ruscv_sim::ext::testing::DEFAULT_PARITY_RAM_BASE + 0x2000;
             let summary = assert_fast_vs_single_step_parity(&ExtensionParityCase {
                 isa: IsaProfile::Rv64imafdc,
                 initial_regs,
