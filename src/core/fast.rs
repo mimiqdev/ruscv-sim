@@ -22,6 +22,15 @@ use crate::decode::{
 use crate::ext::MatchedExtension;
 use crate::fpu::Fpr;
 use crate::isa::rv64c::{CompressedDecoder, ZcaProfile};
+use crate::isa::rv64i::{
+    eval_add, eval_addw, eval_and, eval_auipc, eval_branch_cond, eval_lui, eval_or, eval_sll,
+    eval_sllw, eval_slt, eval_sltu, eval_sra, eval_sraw, eval_srl, eval_srlw, eval_sub, eval_subw,
+    eval_xor,
+};
+use crate::isa::rv64m::{
+    eval_div, eval_divu, eval_divuw, eval_divw, eval_mul, eval_mulh, eval_mulhsu, eval_mulhu,
+    eval_mulw, eval_rem, eval_remu, eval_remuw, eval_remw,
+};
 use crate::isa::IsaProfile;
 
 /// Number of slots in the direct-mapped physical-address basic-block cache
@@ -1752,112 +1761,52 @@ impl RiscvCore {
                 let r1 = regs[(op.rs1 & 31) as usize];
                 let r2 = regs[(op.rs2 & 31) as usize];
                 match op.kind {
-                    FastOpKind::Addi => set_rd!(r1.wrapping_add(op.imm as i64 as u64)),
-                    FastOpKind::Add => set_rd!(r1.wrapping_add(r2)),
-                    FastOpKind::Sub => set_rd!(r1.wrapping_sub(r2)),
-                    FastOpKind::Sll => set_rd!(r1.wrapping_shl((r2 & 0x3f) as u32)),
-                    FastOpKind::Slt => set_rd!(u64::from((r1 as i64) < (r2 as i64))),
-                    FastOpKind::Sltu => set_rd!(u64::from(r1 < r2)),
-                    FastOpKind::Xor => set_rd!(r1 ^ r2),
-                    FastOpKind::Srl => set_rd!(r1.wrapping_shr((r2 & 0x3f) as u32)),
-                    FastOpKind::Sra => {
-                        set_rd!(((r1 as i64).wrapping_shr((r2 & 0x3f) as u32)) as u64)
-                    }
-                    FastOpKind::Or => set_rd!(r1 | r2),
-                    FastOpKind::And => set_rd!(r1 & r2),
-                    FastOpKind::Addw => {
-                        set_rd!((r1 as u32).wrapping_add(r2 as u32) as i32 as i64 as u64)
-                    }
-                    FastOpKind::Subw => {
-                        set_rd!((r1 as u32).wrapping_sub(r2 as u32) as i32 as i64 as u64)
-                    }
-                    FastOpKind::Sllw => {
-                        set_rd!((r1 as u32).wrapping_shl((r2 & 0x1f) as u32) as i32 as i64 as u64)
-                    }
-                    FastOpKind::Srlw => {
-                        set_rd!((r1 as u32).wrapping_shr((r2 & 0x1f) as u32) as i32 as i64 as u64)
-                    }
-                    FastOpKind::Sraw => {
-                        set_rd!((r1 as i32).wrapping_shr((r2 & 0x1f) as u32) as i64 as u64)
-                    }
-                    FastOpKind::Slti => set_rd!(u64::from((r1 as i64) < (op.imm as i64))),
-                    FastOpKind::Sltiu => set_rd!(u64::from(r1 < (op.imm as i64 as u64))),
-                    FastOpKind::Xori => set_rd!(r1 ^ (op.imm as i64 as u64)),
-                    FastOpKind::Ori => set_rd!(r1 | (op.imm as i64 as u64)),
-                    FastOpKind::Andi => set_rd!(r1 & (op.imm as i64 as u64)),
-                    FastOpKind::Slli => set_rd!(r1.wrapping_shl(op.imm as u32)),
-                    FastOpKind::Srli => set_rd!(r1.wrapping_shr(op.imm as u32)),
-                    FastOpKind::Srai => set_rd!(((r1 as i64).wrapping_shr(op.imm as u32)) as u64),
-                    FastOpKind::Addiw => {
-                        set_rd!((r1 as u32).wrapping_add(op.imm as u32) as i32 as i64 as u64)
-                    }
-                    FastOpKind::Slliw => {
-                        set_rd!((r1 as u32).wrapping_shl(op.imm as u32) as i32 as i64 as u64)
-                    }
-                    FastOpKind::Srliw => {
-                        set_rd!((r1 as u32).wrapping_shr(op.imm as u32) as i32 as i64 as u64)
-                    }
-                    FastOpKind::Sraiw => {
-                        set_rd!((r1 as i32).wrapping_shr(op.imm as u32) as i64 as u64)
-                    }
-                    FastOpKind::Lui => set_rd!(op.imm as i64 as u64),
+                    FastOpKind::Addi => set_rd!(eval_add(r1, op.imm as i64 as u64)),
+                    FastOpKind::Add => set_rd!(eval_add(r1, r2)),
+                    FastOpKind::Sub => set_rd!(eval_sub(r1, r2)),
+                    FastOpKind::Sll => set_rd!(eval_sll(r1, r2 as u32)),
+                    FastOpKind::Slt => set_rd!(eval_slt(r1, r2)),
+                    FastOpKind::Sltu => set_rd!(eval_sltu(r1, r2)),
+                    FastOpKind::Xor => set_rd!(eval_xor(r1, r2)),
+                    FastOpKind::Srl => set_rd!(eval_srl(r1, r2 as u32)),
+                    FastOpKind::Sra => set_rd!(eval_sra(r1, r2 as u32)),
+                    FastOpKind::Or => set_rd!(eval_or(r1, r2)),
+                    FastOpKind::And => set_rd!(eval_and(r1, r2)),
+                    FastOpKind::Addw => set_rd!(eval_addw(r1, r2)),
+                    FastOpKind::Subw => set_rd!(eval_subw(r1, r2)),
+                    FastOpKind::Sllw => set_rd!(eval_sllw(r1, r2 as u32)),
+                    FastOpKind::Srlw => set_rd!(eval_srlw(r1, r2 as u32)),
+                    FastOpKind::Sraw => set_rd!(eval_sraw(r1, r2 as u32)),
+                    FastOpKind::Slti => set_rd!(eval_slt(r1, op.imm as i64 as u64)),
+                    FastOpKind::Sltiu => set_rd!(eval_sltu(r1, op.imm as i64 as u64)),
+                    FastOpKind::Xori => set_rd!(eval_xor(r1, op.imm as i64 as u64)),
+                    FastOpKind::Ori => set_rd!(eval_or(r1, op.imm as i64 as u64)),
+                    FastOpKind::Andi => set_rd!(eval_and(r1, op.imm as i64 as u64)),
+                    FastOpKind::Slli => set_rd!(eval_sll(r1, op.imm as u32)),
+                    FastOpKind::Srli => set_rd!(eval_srl(r1, op.imm as u32)),
+                    FastOpKind::Srai => set_rd!(eval_sra(r1, op.imm as u32)),
+                    FastOpKind::Addiw => set_rd!(eval_addw(r1, op.imm as i64 as u64)),
+                    FastOpKind::Slliw => set_rd!(eval_sllw(r1, op.imm as u32)),
+                    FastOpKind::Srliw => set_rd!(eval_srlw(r1, op.imm as u32)),
+                    FastOpKind::Sraiw => set_rd!(eval_sraw(r1, op.imm as u32)),
+                    FastOpKind::Lui => set_rd!(eval_lui(op.imm)),
                     FastOpKind::Auipc => {
                         let cur_pc = block_pc.wrapping_add(op.pc_offset as u64);
-                        set_rd!(cur_pc.wrapping_add(op.imm as i64 as u64));
+                        set_rd!(eval_auipc(cur_pc, op.imm));
                     }
-                    FastOpKind::Mul => set_rd!(r1.wrapping_mul(r2)),
-                    FastOpKind::Mulh => {
-                        set_rd!(((r1 as i64 as i128 * r2 as i64 as i128) >> 64) as u64)
-                    }
-                    FastOpKind::Mulhsu => {
-                        set_rd!(((r1 as i64 as i128 * r2 as u128 as i128) >> 64) as u64)
-                    }
-                    FastOpKind::Mulhu => set_rd!(((r1 as u128 * r2 as u128) >> 64) as u64),
-                    FastOpKind::Div => {
-                        let (a, b) = (r1 as i64, r2 as i64);
-                        set_rd!(if b == 0 {
-                            u64::MAX
-                        } else {
-                            a.wrapping_div(b) as u64
-                        });
-                    }
-                    FastOpKind::Divu => set_rd!(r1.checked_div(r2).unwrap_or(u64::MAX)),
-                    FastOpKind::Rem => {
-                        let (a, b) = (r1 as i64, r2 as i64);
-                        set_rd!(if b == 0 {
-                            a as u64
-                        } else {
-                            a.wrapping_rem(b) as u64
-                        });
-                    }
-                    FastOpKind::Remu => set_rd!(r1.checked_rem(r2).unwrap_or(r1)),
-                    FastOpKind::Mulw => {
-                        set_rd!((r1 as u32).wrapping_mul(r2 as u32) as i32 as i64 as u64)
-                    }
-                    FastOpKind::Divw => {
-                        let (a, b) = (r1 as i32, r2 as i32);
-                        set_rd!(if b == 0 {
-                            u64::MAX
-                        } else {
-                            a.wrapping_div(b) as i64 as u64
-                        });
-                    }
-                    FastOpKind::Divuw => set_rd!((r1 as u32)
-                        .checked_div(r2 as u32)
-                        .unwrap_or(u32::MAX) as i32
-                        as i64 as u64),
-                    FastOpKind::Remw => {
-                        let (a, b) = (r1 as i32, r2 as i32);
-                        set_rd!(if b == 0 {
-                            a as i64 as u64
-                        } else {
-                            a.wrapping_rem(b) as i64 as u64
-                        });
-                    }
-                    FastOpKind::Remuw => set_rd!((r1 as u32)
-                        .checked_rem(r2 as u32)
-                        .unwrap_or(r1 as u32)
-                        as i32 as i64 as u64),
+                    FastOpKind::Mul => set_rd!(eval_mul(r1, r2)),
+                    FastOpKind::Mulh => set_rd!(eval_mulh(r1, r2)),
+                    FastOpKind::Mulhsu => set_rd!(eval_mulhsu(r1, r2)),
+                    FastOpKind::Mulhu => set_rd!(eval_mulhu(r1, r2)),
+                    FastOpKind::Div => set_rd!(eval_div(r1, r2)),
+                    FastOpKind::Divu => set_rd!(eval_divu(r1, r2)),
+                    FastOpKind::Rem => set_rd!(eval_rem(r1, r2)),
+                    FastOpKind::Remu => set_rd!(eval_remu(r1, r2)),
+                    FastOpKind::Mulw => set_rd!(eval_mulw(r1, r2)),
+                    FastOpKind::Divw => set_rd!(eval_divw(r1, r2)),
+                    FastOpKind::Divuw => set_rd!(eval_divuw(r1, r2)),
+                    FastOpKind::Remw => set_rd!(eval_remw(r1, r2)),
+                    FastOpKind::Remuw => set_rd!(eval_remuw(r1, r2)),
                     FastOpKind::Ld => {
                         let o = load_ram_off!(i, op, 7, ram_max_8) as usize;
                         set_rd!(u64::from_le_bytes(ram[o..o + 8].try_into().unwrap()));
@@ -1970,12 +1919,12 @@ impl RiscvCore {
                     | FastOpKind::Bltu
                     | FastOpKind::Bgeu => {
                         let taken = match op.kind {
-                            FastOpKind::Beq => r1 == r2,
-                            FastOpKind::Bne => r1 != r2,
-                            FastOpKind::Blt => (r1 as i64) < (r2 as i64),
-                            FastOpKind::Bge => (r1 as i64) >= (r2 as i64),
-                            FastOpKind::Bltu => r1 < r2,
-                            FastOpKind::Bgeu => r1 >= r2,
+                            FastOpKind::Beq => eval_branch_cond(0b000, r1, r2),
+                            FastOpKind::Bne => eval_branch_cond(0b001, r1, r2),
+                            FastOpKind::Blt => eval_branch_cond(0b100, r1, r2),
+                            FastOpKind::Bge => eval_branch_cond(0b101, r1, r2),
+                            FastOpKind::Bltu => eval_branch_cond(0b110, r1, r2),
+                            FastOpKind::Bgeu => eval_branch_cond(0b111, r1, r2),
                             _ => unreachable!(),
                         };
                         let cur_pc = block_pc.wrapping_add(op.pc_offset as u64);

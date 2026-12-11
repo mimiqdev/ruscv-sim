@@ -4,6 +4,20 @@ use crate::core::CoreState;
 use crate::decode::DecodedInstruction;
 use crate::execute::ExecuteError;
 
+/// Evaluate RV64I B-type branch condition for raw `funct3`.
+#[inline(always)]
+pub fn eval_branch_cond(funct3: u8, a: u64, b: u64) -> bool {
+    match funct3 {
+        0b000 => a == b,
+        0b001 => a != b,
+        0b100 => (a as i64) < (b as i64),
+        0b101 => (a as i64) >= (b as i64),
+        0b110 => a < b,
+        0b111 => a >= b,
+        _ => false,
+    }
+}
+
 /// Execute RV64I B-type branch instructions.
 #[inline]
 pub fn exec_branch(
@@ -19,15 +33,7 @@ pub fn exec_branch(
 
     let a = state.regs[rs1 as usize];
     let b = state.regs[rs2 as usize];
-    let take_branch = match funct3 as u8 {
-        0b000 => a == b,
-        0b001 => a != b,
-        0b100 => (a as i64) < (b as i64),
-        0b101 => (a as i64) >= (b as i64),
-        0b110 => a < b,
-        0b111 => a >= b,
-        _ => false,
-    };
+    let take_branch = eval_branch_cond(funct3 as u8, a, b);
 
     if take_branch {
         // 13-bit signed B-type offset.

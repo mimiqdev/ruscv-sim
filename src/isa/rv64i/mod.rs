@@ -78,20 +78,22 @@ pub mod store;
 pub mod system;
 
 // Re-export ALU functions
-pub use alu::{exec_op, exec_op_imm};
+pub use alu::{
+    eval_add, eval_and, eval_or, eval_slt, eval_sltu, eval_sub, eval_xor, exec_op, exec_op_imm,
+};
 
 // Re-export shift functions
-pub use shift::{exec_shift, exec_shift_imm};
+pub use shift::{eval_sll, eval_sra, eval_srl, exec_shift, exec_shift_imm};
 
 // Re-export 32-bit operation functions
-pub use op32::{exec_op_32, exec_op_imm_32};
+pub use op32::{eval_addw, eval_sllw, eval_sraw, eval_srlw, eval_subw, exec_op_32, exec_op_imm_32};
 
 // Re-export load/store functions
 pub use load::exec_load;
 pub use store::exec_store;
 
 // Re-export branch functions
-pub use branch::exec_branch;
+pub use branch::{eval_branch_cond, exec_branch};
 
 // Re-export FENCE (MISC-MEM) functions
 pub use fence::{exec_fence, exec_fence_i};
@@ -100,7 +102,7 @@ pub use fence::{exec_fence, exec_fence_i};
 pub use jump::{exec_jal, exec_jalr};
 
 // Re-export LUI/AUIPC functions
-pub use lui_auipc::{exec_auipc, exec_lui};
+pub use lui_auipc::{eval_auipc, eval_lui, exec_auipc, exec_lui};
 
 // Re-export system functions
 pub use system::{exec_mret, exec_sret, exec_system, exec_system_with_csr_access, exec_uret};

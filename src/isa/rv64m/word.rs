@@ -13,20 +13,60 @@ use crate::decode::DecodedInstruction;
 use crate::execute::ExecuteError;
 use crate::memory::MemoryInterface;
 
-/// Read the low 32 bits of rs1 and rs2, apply `op`, and write the
-/// sign-extended 32-bit result to rd.
+/// Evaluate RV64M `MULW` (32-bit multiply, sign-extended to 64 bits).
+#[inline(always)]
+pub fn eval_mulw(a: u64, b: u64) -> u64 {
+    (a as u32).wrapping_mul(b as u32) as i32 as i64 as u64
+}
+
+/// Evaluate RV64M `DIVW` (`/ 0` -> `-1`, `i32::MIN / -1` -> `i32::MIN`, sign-extended to 64 bits).
+#[inline(always)]
+pub fn eval_divw(a: u64, b: u64) -> u64 {
+    let (a, b) = (a as i32, b as i32);
+    if b == 0 {
+        u64::MAX
+    } else {
+        a.wrapping_div(b) as i64 as u64
+    }
+}
+
+/// Evaluate RV64M `DIVUW` (`/ 0` -> `u32::MAX`, sign-extended to 64 bits).
+#[inline(always)]
+pub fn eval_divuw(a: u64, b: u64) -> u64 {
+    (a as u32).checked_div(b as u32).unwrap_or(u32::MAX) as i32 as i64 as u64
+}
+
+/// Evaluate RV64M `REMW` (`% 0` -> dividend, `i32::MIN % -1` -> `0`, sign-extended to 64 bits).
+#[inline(always)]
+pub fn eval_remw(a: u64, b: u64) -> u64 {
+    let (a, b) = (a as i32, b as i32);
+    if b == 0 {
+        a as i64 as u64
+    } else {
+        a.wrapping_rem(b) as i64 as u64
+    }
+}
+
+/// Evaluate RV64M `REMUW` (`% 0` -> dividend, sign-extended to 64 bits).
+#[inline(always)]
+pub fn eval_remuw(a: u64, b: u64) -> u64 {
+    (a as u32).checked_rem(b as u32).unwrap_or(a as u32) as i32 as i64 as u64
+}
+
+/// Read rs1 and rs2, apply `op`, and write the sign-extended 64-bit result to rd.
+#[inline(always)]
 fn exec_word(
     instr: &DecodedInstruction,
     state: &mut CoreState,
-    op: fn(u32, u32) -> u32,
+    op: impl FnOnce(u64, u64) -> u64,
 ) -> Result<(), ExecuteError> {
     let rs1 = instr.rs1.ok_or(ExecuteError::InvalidOperation)? as usize;
     let rs2 = instr.rs2.ok_or(ExecuteError::InvalidOperation)? as usize;
     let rd = instr.rd.ok_or(ExecuteError::InvalidOperation)? as usize;
 
-    let result = op(state.regs[rs1] as u32, state.regs[rs2] as u32);
+    let result = op(state.regs[rs1], state.regs[rs2]);
     if rd != 0 {
-        state.regs[rd] = result as i32 as i64 as u64;
+        state.regs[rd] = result;
     }
     Ok(())
 }
@@ -38,7 +78,7 @@ pub fn exec_mulw(
     state: &mut CoreState,
     _mem: &mut dyn MemoryInterface,
 ) -> Result<(), ExecuteError> {
-    exec_word(instr, state, u32::wrapping_mul)
+    exec_word(instr, state, eval_mulw)
 }
 
 /// DIVW - Divide word signed (RV64M)
@@ -50,14 +90,7 @@ pub fn exec_divw(
     state: &mut CoreState,
     _mem: &mut dyn MemoryInterface,
 ) -> Result<(), ExecuteError> {
-    exec_word(instr, state, |a, b| {
-        let (a, b) = (a as i32, b as i32);
-        if b == 0 {
-            u32::MAX
-        } else {
-            a.wrapping_div(b) as u32
-        }
-    })
+    exec_word(instr, state, eval_divw)
 }
 
 /// DIVUW - Divide word unsigned (RV64M)
@@ -69,7 +102,7 @@ pub fn exec_divuw(
     state: &mut CoreState,
     _mem: &mut dyn MemoryInterface,
 ) -> Result<(), ExecuteError> {
-    exec_word(instr, state, |a, b| a.checked_div(b).unwrap_or(u32::MAX))
+    exec_word(instr, state, eval_divuw)
 }
 
 /// REMW - Remainder word signed (RV64M)
@@ -81,14 +114,7 @@ pub fn exec_remw(
     state: &mut CoreState,
     _mem: &mut dyn MemoryInterface,
 ) -> Result<(), ExecuteError> {
-    exec_word(instr, state, |a, b| {
-        let (a, b) = (a as i32, b as i32);
-        if b == 0 {
-            a as u32
-        } else {
-            a.wrapping_rem(b) as u32
-        }
-    })
+    exec_word(instr, state, eval_remw)
 }
 
 /// REMUW - Remainder word unsigned (RV64M)
@@ -100,7 +126,7 @@ pub fn exec_remuw(
     state: &mut CoreState,
     _mem: &mut dyn MemoryInterface,
 ) -> Result<(), ExecuteError> {
-    exec_word(instr, state, |a, b| a.checked_rem(b).unwrap_or(a))
+    exec_word(instr, state, eval_remuw)
 }
 
 #[cfg(test)]

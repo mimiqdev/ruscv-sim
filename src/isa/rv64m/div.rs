@@ -6,6 +6,40 @@ use crate::decode::DecodedInstruction;
 use crate::execute::ExecuteError;
 use crate::memory::MemoryInterface;
 
+/// Evaluate RV64M `DIV` (`/ 0` -> `-1`, `i64::MIN / -1` -> `i64::MIN`).
+#[inline(always)]
+pub fn eval_div(a: u64, b: u64) -> u64 {
+    let (a, b) = (a as i64, b as i64);
+    if b == 0 {
+        u64::MAX
+    } else {
+        a.wrapping_div(b) as u64
+    }
+}
+
+/// Evaluate RV64M `DIVU` (`/ 0` -> `u64::MAX`).
+#[inline(always)]
+pub fn eval_divu(a: u64, b: u64) -> u64 {
+    a.checked_div(b).unwrap_or(u64::MAX)
+}
+
+/// Evaluate RV64M `REM` (`% 0` -> dividend, `i64::MIN % -1` -> `0`).
+#[inline(always)]
+pub fn eval_rem(a: u64, b: u64) -> u64 {
+    let (a, b) = (a as i64, b as i64);
+    if b == 0 {
+        a as u64
+    } else {
+        a.wrapping_rem(b) as u64
+    }
+}
+
+/// Evaluate RV64M `REMU` (`% 0` -> dividend).
+#[inline(always)]
+pub fn eval_remu(a: u64, b: u64) -> u64 {
+    a.checked_rem(b).unwrap_or(a)
+}
+
 /// DIV - Divide signed (RV64M): `/ 0` -> `-1`, `i64::MIN / -1` -> `i64::MIN`.
 #[inline]
 pub fn exec_div(
@@ -13,14 +47,7 @@ pub fn exec_div(
     state: &mut CoreState,
     _mem: &mut dyn MemoryInterface,
 ) -> Result<(), ExecuteError> {
-    exec_rr(instr, state, |a, b| {
-        let (a, b) = (a as i64, b as i64);
-        if b == 0 {
-            u64::MAX
-        } else {
-            a.wrapping_div(b) as u64
-        }
-    })
+    exec_rr(instr, state, eval_div)
 }
 
 /// DIVU - Divide unsigned (RV64M): `/ 0` -> `u64::MAX`.
@@ -30,7 +57,7 @@ pub fn exec_divu(
     state: &mut CoreState,
     _mem: &mut dyn MemoryInterface,
 ) -> Result<(), ExecuteError> {
-    exec_rr(instr, state, |a, b| a.checked_div(b).unwrap_or(u64::MAX))
+    exec_rr(instr, state, eval_divu)
 }
 
 /// REM - Remainder signed (RV64M): `% 0` -> dividend, `i64::MIN % -1` -> `0`.
@@ -40,14 +67,7 @@ pub fn exec_rem(
     state: &mut CoreState,
     _mem: &mut dyn MemoryInterface,
 ) -> Result<(), ExecuteError> {
-    exec_rr(instr, state, |a, b| {
-        let (a, b) = (a as i64, b as i64);
-        if b == 0 {
-            a as u64
-        } else {
-            a.wrapping_rem(b) as u64
-        }
-    })
+    exec_rr(instr, state, eval_rem)
 }
 
 /// REMU - Remainder unsigned (RV64M): `% 0` -> dividend.
@@ -57,7 +77,7 @@ pub fn exec_remu(
     state: &mut CoreState,
     _mem: &mut dyn MemoryInterface,
 ) -> Result<(), ExecuteError> {
-    exec_rr(instr, state, |a, b| a.checked_rem(b).unwrap_or(a))
+    exec_rr(instr, state, eval_remu)
 }
 
 #[cfg(test)]
