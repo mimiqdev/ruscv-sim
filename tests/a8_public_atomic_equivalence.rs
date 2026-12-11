@@ -415,14 +415,18 @@ fn standard_facades_route_admitted_atomics_only_through_one_validated_envelope()
             executor.push_str(&std::fs::read_to_string(path).unwrap());
         }
     }
-    let amo_start = core
-        .find("let execution_result = if let (Opcode::Amo, Some(access))")
+    let dispatch_fn = core
+        .split("fn dispatch_execute_with_memory(")
+        .nth(1)
+        .expect("Hart memory dispatch helper");
+    let amo_start = dispatch_fn
+        .find("if let (Opcode::Amo, Some(access))")
         .expect("AMO route in Hart step");
-    let amo_end = core[amo_start..]
-        .find("\n        } else {\n            match (Self::uses_non_atomic_access")
+    let amo_end = dispatch_fn[amo_start..]
+        .find("if !Self::uses_non_atomic_access(decoded)")
         .map(|offset| amo_start + offset)
-        .expect("typed fallback after the AMO port branch");
-    let amo_route = &core[amo_start..amo_end];
+        .expect("non-atomic / typed fallback after the AMO port branch");
+    let amo_route = &dispatch_fn[amo_start..amo_end];
     assert!(amo_route.contains("execute_amo_port"));
     assert!(!amo_route.contains("LegacyTypedMemoryAdapter"));
     assert!(!amo_route.contains("read_dword") && !amo_route.contains("write_dword"));
