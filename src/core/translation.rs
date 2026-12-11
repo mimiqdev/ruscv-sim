@@ -167,12 +167,40 @@ pub struct PhysicalPermissionFault {
 /// Returning `Err` maps directly to the architectural `AccessFault` for the
 /// originating access kind without issuing a backend transaction.
 pub trait PhysicalPermissionChecker: Send + Sync + std::fmt::Debug {
+    /// Checks physical access permissions over the contiguous byte span
+    /// `[paddr, paddr + len)`. On denial, `PhysicalPermissionFault::paddr`
+    /// should identify the first offending physical byte within the span.
     fn check_physical(
         &self,
         paddr: u64,
+        len: usize,
         access: PhysicalAccessKind,
         privilege: PrivilegeMode,
     ) -> Result<(), PhysicalPermissionFault>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PhysicalCheckMode {
+    /// Check the single physical access kind corresponding to `AccessKind`.
+    Standard,
+    /// Require both `DataRead` and `DataWrite` (read-modify-write AMOs).
+    ReadAndWrite,
+    /// Permit if either `DataRead` or `DataWrite` holds (`cbo.{clean,flush,inval}`).
+    ReadOrWrite,
+}
+
+#[inline]
+fn physical_fault_tval(
+    span_va: u64,
+    span_pa: u64,
+    len: usize,
+    fault: PhysicalPermissionFault,
+) -> u64 {
+    if fault.paddr >= span_pa && fault.paddr < span_pa.saturating_add(len as u64) {
+        span_va.wrapping_add(fault.paddr - span_pa)
+    } else {
+        span_va
+    }
 }
 
 /// Number of sets in the 2-way 4 KiB software TLB table (power of two).
@@ -952,12 +980,41 @@ impl RiscvCore {
     fn check_physical_access(
         &self,
         paddr: u64,
+        len: usize,
         access: PhysicalAccessKind,
         privilege: PrivilegeMode,
     ) -> Result<(), PhysicalPermissionFault> {
         match &self.physical_permission_checker {
             None => Ok(()),
-            Some(checker) => checker.check_physical(paddr, access, privilege),
+            Some(checker) => checker.check_physical(paddr, len, access, privilege),
+        }
+    }
+
+    #[inline(always)]
+    fn check_physical_with_mode(
+        &self,
+        paddr: u64,
+        len: usize,
+        access: AccessKind,
+        privilege: PrivilegeMode,
+        check_mode: PhysicalCheckMode,
+    ) -> Result<(), PhysicalPermissionFault> {
+        let Some(checker) = &self.physical_permission_checker else {
+            return Ok(());
+        };
+        match check_mode {
+            PhysicalCheckMode::Standard => {
+                checker.check_physical(paddr, len, access.physical_kind(), privilege)
+            }
+            PhysicalCheckMode::ReadAndWrite => {
+                checker.check_physical(paddr, len, PhysicalAccessKind::DataRead, privilege)?;
+                checker.check_physical(paddr, len, PhysicalAccessKind::DataWrite, privilege)
+            }
+            PhysicalCheckMode::ReadOrWrite => checker
+                .check_physical(paddr, len, PhysicalAccessKind::DataRead, privilege)
+                .or_else(|_| {
+                    checker.check_physical(paddr, len, PhysicalAccessKind::DataWrite, privilege)
+                }),
         }
     }
 
@@ -1154,15 +1211,17 @@ impl RiscvCore {
     /// Populates the fetch software TLB entry for `vaddr` without mutating
     /// architectural counters or entering a trap on fault.
     pub(crate) fn warm_fetch_tlb(&mut self, vaddr: u64) {
-        let _ = self.translate_address_deferred(vaddr, AccessKind::Fetch);
+        let _ = self.translate_address_deferred(vaddr, 2, AccessKind::Fetch);
     }
 
     fn translate_paged(
         &mut self,
         mode: PagingMode,
         address: u64,
+        len: usize,
         access: AccessKind,
         privilege: PrivilegeMode,
+        check_mode: PhysicalCheckMode,
     ) -> Result<u64, DeferredTranslationError> {
         let use_tlb = self.software_tlb_enabled();
         let walk_start_ram_gen = if use_tlb {
@@ -1172,13 +1231,12 @@ impl RiscvCore {
                 .map_or(0, |binding| binding.write_gen.load(Ordering::Acquire));
             self.sync_software_tlb_with_ram_gen(ram_gen);
             if let Some(hit) = self.lookup_software_tlb_synced_at(address, access, privilege) {
-                if self
-                    .check_physical_access(hit.paddr, access.physical_kind(), privilege)
-                    .is_err()
+                if let Err(fault) =
+                    self.check_physical_with_mode(hit.paddr, len, access, privilege, check_mode)
                 {
                     return Err(DeferredTranslationError::Trap(
                         access.access_fault(),
-                        address,
+                        physical_fault_tval(address, hit.paddr, len, fault),
                     ));
                 }
                 return Ok(hit.paddr);
@@ -1189,13 +1247,12 @@ impl RiscvCore {
         };
         match self.walk(mode, address, access, privilege) {
             Walk::Translated(result) => {
-                if self
-                    .check_physical_access(result.paddr, access.physical_kind(), privilege)
-                    .is_err()
+                if let Err(fault) =
+                    self.check_physical_with_mode(result.paddr, len, access, privilege, check_mode)
                 {
                     return Err(DeferredTranslationError::Trap(
                         access.access_fault(),
-                        address,
+                        physical_fault_tval(address, result.paddr, len, fault),
                     ));
                 }
                 if use_tlb && result.ad_already_satisfied {
@@ -1252,23 +1309,33 @@ impl RiscvCore {
     pub(super) fn translate_address_deferred(
         &mut self,
         address: u64,
+        len: usize,
         access: AccessKind,
+    ) -> Result<u64, DeferredTranslationError> {
+        self.translate_address_deferred_with_mode(address, len, access, PhysicalCheckMode::Standard)
+    }
+
+    fn translate_address_deferred_with_mode(
+        &mut self,
+        address: u64,
+        len: usize,
+        access: AccessKind,
+        check_mode: PhysicalCheckMode,
     ) -> Result<u64, DeferredTranslationError> {
         let privilege = self.translation_privilege(access);
         let mode = self.paging_mode(privilege);
         if !mode.is_paged() {
-            if self
-                .check_physical_access(address, access.physical_kind(), privilege)
-                .is_err()
+            if let Err(fault) =
+                self.check_physical_with_mode(address, len, access, privilege, check_mode)
             {
                 return Err(DeferredTranslationError::Trap(
                     access.access_fault(),
-                    address,
+                    physical_fault_tval(address, address, len, fault),
                 ));
             }
             return Ok(address);
         }
-        self.translate_paged(mode, address, access, privilege)
+        self.translate_paged(mode, address, len, access, privilege, check_mode)
     }
 
     /// Translates one virtual address, or completes the architectural failure
@@ -1277,11 +1344,31 @@ impl RiscvCore {
     pub(super) fn translate_address(
         &mut self,
         address: u64,
+        len: usize,
         access: AccessKind,
         faulting_pc: u64,
         instruction: Option<u32>,
     ) -> Result<u64, StepOutcome> {
-        self.translate_address_deferred(address, access)
+        self.translate_address_with_mode(
+            address,
+            len,
+            access,
+            PhysicalCheckMode::Standard,
+            faulting_pc,
+            instruction,
+        )
+    }
+
+    pub(super) fn translate_address_with_mode(
+        &mut self,
+        address: u64,
+        len: usize,
+        access: AccessKind,
+        check_mode: PhysicalCheckMode,
+        faulting_pc: u64,
+        instruction: Option<u32>,
+    ) -> Result<u64, StepOutcome> {
+        self.translate_address_deferred_with_mode(address, len, access, check_mode)
             .map_err(|err| match err {
                 DeferredTranslationError::Trap(cause, tval) => {
                     self.enter_trap(Trap::Exception(cause), faulting_pc, tval, instruction)
@@ -1306,16 +1393,17 @@ impl RiscvCore {
         faulting_pc: u64,
         instruction: Option<u32>,
     ) -> Result<u64, StepOutcome> {
-        let access = if require_write {
-            AccessKind::Store
+        const CBO_BLOCK_LEN: usize = 64;
+        let (access, check_mode) = if require_write {
+            (AccessKind::Store, PhysicalCheckMode::Standard)
         } else {
-            AccessKind::Load
+            (AccessKind::Load, PhysicalCheckMode::ReadOrWrite)
         };
         let privilege = self.translation_privilege(access);
         let mode = self.paging_mode(privilege);
         if !mode.is_paged() {
             if self
-                .check_physical_access(block_va, access.physical_kind(), privilege)
+                .check_physical_with_mode(block_va, CBO_BLOCK_LEN, access, privilege, check_mode)
                 .is_err()
             {
                 return Err(self.enter_trap(
@@ -1327,7 +1415,7 @@ impl RiscvCore {
             }
             return Ok(block_va);
         }
-        match self.translate_paged(mode, block_va, access, privilege) {
+        match self.translate_paged(mode, block_va, CBO_BLOCK_LEN, access, privilege, check_mode) {
             Ok(paddr) => Ok(paddr),
             Err(DeferredTranslationError::Trap(cause, _)) => {
                 let cbo_cause = match cause {
@@ -1481,6 +1569,7 @@ impl RiscvCore {
         if self
             .check_physical_access(
                 pte_addr,
+                8,
                 PhysicalAccessKind::DataRead,
                 PrivilegeMode::Supervisor,
             )
@@ -1502,6 +1591,7 @@ impl RiscvCore {
         if self
             .check_physical_access(
                 pte_addr,
+                8,
                 PhysicalAccessKind::DataWrite,
                 PrivilegeMode::Supervisor,
             )

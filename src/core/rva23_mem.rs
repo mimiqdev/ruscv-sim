@@ -374,12 +374,12 @@ impl RiscvCore {
         let second_len = width - first_len;
         let va1 = va.wrapping_add(first_len as u64);
 
-        let pa0 = match self.translate_address(va, kind, pc_before, Some(instruction)) {
+        let pa0 = match self.translate_address(va, first_len, kind, pc_before, Some(instruction)) {
             Ok(pa) => pa,
             Err(outcome) => return outcome,
         };
         let pa1 = if second_len > 0 {
-            match self.translate_address(va1, kind, pc_before, Some(instruction)) {
+            match self.translate_address(va1, second_len, kind, pc_before, Some(instruction)) {
                 Ok(pa) => Some(pa),
                 Err(outcome) => return outcome,
             }

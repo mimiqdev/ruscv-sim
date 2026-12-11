@@ -1498,8 +1498,13 @@ impl RiscvCore {
         } else {
             PhysicalWidth::Word
         };
-        let first =
-            self.translate_address(pc_before, translation::AccessKind::Fetch, pc_before, None)?;
+        let first = self.translate_address(
+            pc_before,
+            width.bytes(),
+            translation::AccessKind::Fetch,
+            pc_before,
+            None,
+        )?;
         let first_bits = match self.fetch_parcel(pc_before, first, width) {
             Ok(bits) => bits,
             Err(error) => return Err(self.fetch_fault(pc_before, pc_before, error)),
@@ -1511,8 +1516,13 @@ impl RiscvCore {
             return Ok((first_bits as u32, width.bytes() as u8));
         }
         let second_va = pc_before.wrapping_add(2);
-        let second =
-            self.translate_address(second_va, translation::AccessKind::Fetch, pc_before, None)?;
+        let second = self.translate_address(
+            second_va,
+            2,
+            translation::AccessKind::Fetch,
+            pc_before,
+            None,
+        )?;
         let second_bits = match self.fetch_parcel(second_va, second, PhysicalWidth::Halfword) {
             Ok(bits) => bits,
             // A second-parcel fault reports `tval` as that parcel's
@@ -1770,13 +1780,28 @@ impl RiscvCore {
         // rs2 == rs1.
         let mut translation_delta: Option<u64> = None;
         let mut translated_data_pa: Option<u64> = None;
-        if let Some((is_store, address, _)) = data_access {
+        if let Some((is_store, address, width)) = data_access {
             let kind = if is_store {
                 translation::AccessKind::Store
             } else {
                 translation::AccessKind::Load
             };
-            match self.translate_address(address, kind, pc_before, Some(instruction)) {
+            let is_rmw_amo = decoded.opcode == Opcode::Amo
+                && !Self::is_load_reserved(&decoded)
+                && ((decoded.raw >> 27) & 0x1f) != 0b00011;
+            let check_mode = if is_rmw_amo {
+                translation::PhysicalCheckMode::ReadAndWrite
+            } else {
+                translation::PhysicalCheckMode::Standard
+            };
+            match self.translate_address_with_mode(
+                address,
+                width as usize,
+                kind,
+                check_mode,
+                pc_before,
+                Some(instruction),
+            ) {
                 Err(outcome) => return outcome,
                 Ok(paddr) => {
                     // A data access exists only for a decoded instruction

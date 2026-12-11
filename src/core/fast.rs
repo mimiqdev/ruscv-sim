@@ -1235,6 +1235,9 @@ impl RiscvCore {
         max_steps: u64,
         record_write: F,
     ) -> FastBatchOutcome {
+        if self.physical_permission_checker.is_some() {
+            return FastBatchOutcome::ZERO;
+        }
         // Sync CSR privilege mirror once at batch entry.
         if self.state.csr.get_privilege() != self.state.privilege {
             self.state.csr.set_privilege(self.state.privilege);

@@ -1823,18 +1823,28 @@ impl PhysicalPermissionChecker for MockPermissionChecker {
     fn check_physical(
         &self,
         paddr: u64,
+        len: usize,
         access: PhysicalAccessKind,
         privilege: PrivilegeMode,
     ) -> Result<(), PhysicalPermissionFault> {
         self.calls.lock().unwrap().push((paddr, access, privilege));
+        let access_end = paddr.saturating_add(len.max(1) as u64);
+        let mut earliest_offending: Option<u64> = None;
         for &(start, end_excl, kind) in self.deny.lock().unwrap().iter() {
-            if paddr >= start && paddr < end_excl && kind.is_none_or(|k| k == access) {
-                return Err(PhysicalPermissionFault {
-                    paddr,
-                    access,
-                    privilege,
+            if kind.is_none_or(|k| k == access) && paddr < end_excl && access_end > start {
+                let first_byte = paddr.max(start);
+                earliest_offending = Some(match earliest_offending {
+                    Some(prev) => prev.min(first_byte),
+                    None => first_byte,
                 });
             }
+        }
+        if let Some(offending_paddr) = earliest_offending {
+            return Err(PhysicalPermissionFault {
+                paddr: offending_paddr,
+                access,
+                privilege,
+            });
         }
         Ok(())
     }
@@ -2360,4 +2370,188 @@ fn physical_permission_checker_disables_fast_batch_and_restores_when_cleared() {
         core.can_run_fast_batch(),
         "clearing PhysicalPermissionChecker must restore fast batch eligibility"
     );
+}
+
+#[test]
+fn check_physical_enforces_full_byte_span_for_aligned_misaligned_cbo_and_rmw_amo() {
+    const BASE: u64 = 0x8000_0000;
+    const TARGET_BLOCK: u64 = BASE + 0x2000;
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x8000)));
+    let log = Arc::new(Mutex::new(PortLog::default()));
+    let typed: Arc<Mutex<dyn MemoryInterface + Send + Sync>> = ram.clone();
+    let fetch = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(CountingBackend {
+        inner: NativeRamBackend::new(ram.clone(), BASE, 0x8000),
+        log: log.clone(),
+        on_mmio_write: Arc::new(Mutex::new(None)),
+        on_sc: Arc::new(Mutex::new(None)),
+    })));
+    let data = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(CountingBackend {
+        inner: NativeRamBackend::new(ram.clone(), BASE, 0x8000),
+        log: log.clone(),
+        on_mmio_write: Arc::new(Mutex::new(None)),
+        on_sc: Arc::new(Mutex::new(None)),
+    })));
+    let mut core = RiscvCore::new_with_physical_ports(typed.clone(), typed, fetch, data);
+    core.set_isa_profile(crate::IsaProfile::Rva23Scalar)
+        .unwrap();
+    core.set_ram_window(BASE, 0x8000);
+    core.set_physical_storage_alignment(BASE, 0x8000);
+    core.reset(BASE, 0);
+
+    // Enable CBZE/CBCFE/CBIE in menvcfg so cbo.* executes cleanly.
+    core.state_mut()
+        .csr
+        .write(crate::csr::machine::MENVCFG, 0xF0)
+        .unwrap();
+
+    // Instructions at BASE:
+    // +0x00: ld x5, 0(x10)           (aligned 8B load crossing 4B boundary)
+    // +0x04: sd x6, 0(x10)           (misaligned 8B Zicclsm store crossing denied range)
+    // +0x08: cbo.zero 0(x10)         (64B block with denied tail [block+32..block+64))
+    // +0x0C: cbo.clean 0(x10)        (64B block: Read denied, Write allowed -> OK; both denied -> fault)
+    // +0x10: amoadd.d x7, x6, (x10)  (RMW AMO: Read denied, Write allowed -> StoreAccessFault)
+    let ld_x5_x10: u32 = (10u32 << 15) | (0b011 << 12) | (5 << 7) | 0x03;
+    let sd_x6_x10: u32 = (6u32 << 20) | (10 << 15) | (0b011 << 12) | 0x23;
+    let cbo_zero_x10: u32 = (0x004u32 << 20) | (10 << 15) | (0b010 << 12) | 0x0F;
+    let cbo_clean_x10: u32 = (0x001u32 << 20) | (10 << 15) | (0b010 << 12) | 0x0F;
+    let amoadd_d_x7_x6_x10: u32 = (6u32 << 20) | (10 << 15) | (0b011 << 12) | (7 << 7) | 0x2F;
+    {
+        let mut mem = ram.lock().unwrap();
+        mem.write_word(0x00, ld_x5_x10).unwrap();
+        mem.write_word(0x04, sd_x6_x10).unwrap();
+        mem.write_word(0x08, cbo_zero_x10).unwrap();
+        mem.write_word(0x0C, cbo_clean_x10).unwrap();
+        mem.write_word(0x10, amoadd_d_x7_x6_x10).unwrap();
+        for off in (0x2000..0x2040).step_by(8) {
+            mem.write_dword(off, 0xAAAA_AAAA_AAAA_AAAA).unwrap();
+        }
+    }
+
+    let checker = Arc::new(MockPermissionChecker::new());
+    core.set_physical_permission_checker(Some(checker.clone()));
+
+    // 1. Aligned 8B load at TARGET_BLOCK crossing 4B denied granule [TARGET_BLOCK+4..TARGET_BLOCK+8).
+    checker.deny_range(
+        TARGET_BLOCK + 4,
+        TARGET_BLOCK + 8,
+        Some(PhysicalAccessKind::DataRead),
+    );
+    core.state_mut().pc = BASE;
+    core.state_mut().regs[10] = TARGET_BLOCK;
+    log.lock().unwrap().data_reads.clear();
+    match core.step_outcome() {
+        StepOutcome::TrapEntered(trap) => {
+            assert_eq!(trap.cause, Trap::Exception(ExceptionCause::LoadAccessFault));
+            assert_eq!(trap.mtval, TARGET_BLOCK + 4);
+        }
+        other => panic!("expected LoadAccessFault at second 4B granule, got {other:?}"),
+    }
+    assert!(log.lock().unwrap().data_reads.is_empty());
+
+    // 2. Misaligned 8B Zicclsm store at TARGET_BLOCK - 2 crossing denied [TARGET_BLOCK..TARGET_BLOCK+64).
+    checker.clear_rules();
+    checker.deny_range(
+        TARGET_BLOCK,
+        TARGET_BLOCK + 64,
+        Some(PhysicalAccessKind::DataWrite),
+    );
+    core.state_mut().pc = BASE + 0x04;
+    core.state_mut().regs[10] = TARGET_BLOCK - 2;
+    core.state_mut().regs[6] = 0x1122_3344_5566_7788;
+    log.lock().unwrap().data_writes.clear();
+    match core.step_outcome() {
+        StepOutcome::TrapEntered(trap) => {
+            assert_eq!(
+                trap.cause,
+                Trap::Exception(ExceptionCause::StoreAccessFault)
+            );
+            assert_eq!(trap.mtval, TARGET_BLOCK);
+        }
+        other => panic!("expected StoreAccessFault on misaligned tail, got {other:?}"),
+    }
+    assert!(log.lock().unwrap().data_writes.is_empty());
+
+    // 3. cbo.zero at TARGET_BLOCK + 8 with denied tail [TARGET_BLOCK+32..TARGET_BLOCK+64).
+    //    Must trap StoreAccessFault with mtval = original rs1 (TARGET_BLOCK + 8) and zero writes.
+    checker.clear_rules();
+    checker.deny_range(
+        TARGET_BLOCK + 32,
+        TARGET_BLOCK + 64,
+        Some(PhysicalAccessKind::DataWrite),
+    );
+    core.state_mut().pc = BASE + 0x08;
+    core.state_mut().regs[10] = TARGET_BLOCK + 8;
+    log.lock().unwrap().data_writes.clear();
+    match core.step_outcome() {
+        StepOutcome::TrapEntered(trap) => {
+            assert_eq!(
+                trap.cause,
+                Trap::Exception(ExceptionCause::StoreAccessFault)
+            );
+            assert_eq!(trap.mtval, TARGET_BLOCK + 8);
+        }
+        other => panic!("expected StoreAccessFault on cbo.zero denied tail, got {other:?}"),
+    }
+    assert!(log.lock().unwrap().data_writes.is_empty());
+    assert_eq!(
+        ram.lock().unwrap().read_dword(0x2000).unwrap(),
+        0xAAAA_AAAA_AAAA_AAAA
+    );
+
+    // 4a. cbo.clean with DataRead denied but DataWrite allowed across block -> must retire!
+    checker.clear_rules();
+    checker.deny_range(
+        TARGET_BLOCK,
+        TARGET_BLOCK + 64,
+        Some(PhysicalAccessKind::DataRead),
+    );
+    core.state_mut().pc = BASE + 0x0C;
+    core.state_mut().regs[10] = TARGET_BLOCK + 12;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+
+    // 4b. cbo.clean with both DataRead and DataWrite denied on tail -> StoreAccessFault(mtval = rs1).
+    checker.deny_range(
+        TARGET_BLOCK + 48,
+        TARGET_BLOCK + 64,
+        Some(PhysicalAccessKind::DataWrite),
+    );
+    core.state_mut().pc = BASE + 0x0C;
+    core.state_mut().regs[10] = TARGET_BLOCK + 12;
+    match core.step_outcome() {
+        StepOutcome::TrapEntered(trap) => {
+            assert_eq!(
+                trap.cause,
+                Trap::Exception(ExceptionCause::StoreAccessFault)
+            );
+            assert_eq!(trap.mtval, TARGET_BLOCK + 12);
+        }
+        other => {
+            panic!("expected StoreAccessFault when cbo.clean has neither R nor W, got {other:?}")
+        }
+    }
+
+    // 5. Read-modify-write amoadd.d when DataRead is denied (DataWrite allowed) -> StoreAccessFault, zero atomics.
+    checker.clear_rules();
+    checker.deny_range(
+        TARGET_BLOCK,
+        TARGET_BLOCK + 8,
+        Some(PhysicalAccessKind::DataRead),
+    );
+    core.state_mut().pc = BASE + 0x10;
+    core.state_mut().regs[10] = TARGET_BLOCK;
+    log.lock().unwrap().atomics = 0;
+    match core.step_outcome() {
+        StepOutcome::TrapEntered(trap) => {
+            assert_eq!(
+                trap.cause,
+                Trap::Exception(ExceptionCause::StoreAccessFault)
+            );
+            assert_eq!(trap.mtval, TARGET_BLOCK);
+        }
+        other => panic!("expected StoreAccessFault on RMW AMO with DataRead denied, got {other:?}"),
+    }
+    assert_eq!(log.lock().unwrap().atomics, 0);
 }

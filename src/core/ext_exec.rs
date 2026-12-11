@@ -346,10 +346,11 @@ impl<'a> HartExtensionHost<'a> {
     fn translate_data(
         &mut self,
         vaddr: u64,
+        len: usize,
         kind: translation::AccessKind,
     ) -> Result<u64, ExtensionExecError> {
         self.charge_translation()?;
-        match self.core.translate_address_deferred(vaddr, kind) {
+        match self.core.translate_address_deferred(vaddr, len, kind) {
             Ok(paddr) => Ok(paddr),
             Err(translation::DeferredTranslationError::Trap(cause, tval)) => {
                 Err(self.latch_trap(cause, tval))
@@ -629,9 +630,9 @@ impl<'a> HartExtensionHost<'a> {
         let n1 = len - n0;
         let va1 = vaddr.wrapping_add(n0 as u64);
 
-        let pa0 = self.translate_data(vaddr, kind)?;
+        let pa0 = self.translate_data(vaddr, n0, kind)?;
         let pa1 = if n1 > 0 {
-            Some(self.translate_data(va1, kind)?)
+            Some(self.translate_data(va1, n1, kind)?)
         } else {
             None
         };
@@ -1186,7 +1187,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
         if !vaddr.is_multiple_of(width.bytes() as u64) {
             return Err(self.latch_trap(ExceptionCause::LoadAddressMisaligned, vaddr));
         }
-        let paddr = self.translate_data(vaddr, translation::AccessKind::Load)?;
+        let paddr = self.translate_data(vaddr, width.bytes(), translation::AccessKind::Load)?;
         let reversible = self.is_reversible_target(paddr, width);
         if self.is_resumable_atomicity() && !reversible {
             self.require_reversible_target(vaddr, paddr, width, ExceptionCause::LoadAccessFault)?;
@@ -1214,8 +1215,8 @@ impl ExtensionHost for HartExtensionHost<'_> {
         self.deny_memory_if_blocked()?;
         self.check_can_issue_access()?;
         let va1 = vaddr.wrapping_add(1);
-        let pa0 = self.translate_data(vaddr, translation::AccessKind::Load)?;
-        let pa1 = self.translate_data(va1, translation::AccessKind::Load)?;
+        let pa0 = self.translate_data(vaddr, 1, translation::AccessKind::Load)?;
+        let pa1 = self.translate_data(va1, 1, translation::AccessKind::Load)?;
         // Zicclsm misaligned scalar loads are defined only over regular reversible RAM
         // (never MMIO devices); validate both bytes before issuing either physical read.
         self.require_reversible_target(
@@ -1289,7 +1290,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
         if !vaddr.is_multiple_of(n as u64) {
             return Err(self.latch_trap(ExceptionCause::StoreAddressMisaligned, vaddr));
         }
-        let paddr = self.translate_data(vaddr, translation::AccessKind::Store)?;
+        let paddr = self.translate_data(vaddr, width.bytes(), translation::AccessKind::Store)?;
         let _ = self.issued_address(paddr, width, ExceptionCause::StoreAccessFault, vaddr)?;
         if self.is_resumable_atomicity() {
             self.require_reversible_target(vaddr, paddr, width, ExceptionCause::StoreAccessFault)?;
@@ -1350,7 +1351,11 @@ impl ExtensionHost for HartExtensionHost<'_> {
             if !chunk.vaddr.is_multiple_of(chunk.width.bytes() as u64) {
                 return Err(self.latch_trap(ExceptionCause::StoreAddressMisaligned, chunk.vaddr));
             }
-            let paddr = self.translate_data(chunk.vaddr, translation::AccessKind::Store)?;
+            let paddr = self.translate_data(
+                chunk.vaddr,
+                chunk.width.bytes(),
+                translation::AccessKind::Store,
+            )?;
             let _ = self.issued_address(
                 paddr,
                 chunk.width,
