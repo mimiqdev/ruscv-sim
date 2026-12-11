@@ -1186,6 +1186,7 @@ impl RiscvCore {
     #[inline]
     pub(crate) fn can_run_fast_batch(&self) -> bool {
         self.unresolved_physical_access.is_none()
+            && self.physical_permission_checker.is_none()
             && !self.observation_demand
             && !self.debug.halted
             && !self.debug.haltreq
@@ -1234,6 +1235,9 @@ impl RiscvCore {
         max_steps: u64,
         record_write: F,
     ) -> FastBatchOutcome {
+        if self.physical_permission_checker.is_some() {
+            return FastBatchOutcome::ZERO;
+        }
         // Sync CSR privilege mirror once at batch entry.
         if self.state.csr.get_privilege() != self.state.privilege {
             self.state.csr.set_privilege(self.state.privilege);

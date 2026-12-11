@@ -30,10 +30,9 @@ use super::{
 use crate::core::observation::{AtomicEffect, MemoryEffect};
 use crate::csr::{mstatus, supervisor, SATP_MODE_SV39};
 use crate::mmu::pte::{flags, PagePermissions, PageTableEntry};
-use crate::mmu::sv39::{Sv39, VirtualAddress};
 use crate::physical::{
     AtomicAccessError, AtomicOrdering, AtomicRequest, AtomicReservationContext, ConditionalStatus,
-    PhysicalAccessError, PhysicalDataAccess, PhysicalRequest, PhysicalWidth,
+    PhysicalAccessError, PhysicalAccessKind, PhysicalDataAccess, PhysicalRequest, PhysicalWidth,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -58,7 +57,151 @@ impl NativeRamTlbBinding {
     }
 }
 
-const LEVELS: usize = 3;
+/// Virtual-memory paging geometry supported by the Hart's page-table walker.
+///
+/// Only `Bare` (`satp.MODE = 0`) and `Sv39` (`satp.MODE = 8`) are enabled in
+/// `CsrFile` today; `PagingMode` parameterizes the walker geometry so future
+/// `Sv48` (4 levels) and `Sv57` (5 levels) can be added without rewriting the
+/// walk loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PagingMode {
+    Bare,
+    Sv39,
+}
+
+impl PagingMode {
+    /// Maximum number of page-table levels supported across Sv39/Sv48/Sv57.
+    pub(crate) const MAX_LEVELS: usize = 5;
+
+    /// Decodes `satp.MODE` according to the current `CsrFile` WARL contract.
+    #[inline]
+    pub(crate) const fn from_satp(satp: u64) -> Self {
+        match satp >> 60 {
+            SATP_MODE_SV39 => Self::Sv39,
+            _ => Self::Bare,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_paged(self) -> bool {
+        !matches!(self, Self::Bare)
+    }
+
+    #[inline]
+    pub(crate) const fn levels(self) -> usize {
+        match self {
+            Self::Bare => 0,
+            Self::Sv39 => 3,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn va_bits(self) -> u32 {
+        match self {
+            Self::Bare => 64,
+            _ => 12 + (self.levels() as u32) * 9,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn level_shift(self, level: usize) -> u32 {
+        assert!(level < self.levels(), "invalid page table level");
+        12 + (level as u32) * 9
+    }
+
+    #[inline]
+    pub(crate) const fn page_size(self, level: usize) -> u64 {
+        1u64 << self.level_shift(level)
+    }
+
+    #[inline]
+    pub(crate) const fn is_canonical(self, vaddr: u64) -> bool {
+        match self {
+            Self::Bare => true,
+            _ => {
+                let shift = 64 - self.va_bits();
+                (((vaddr as i64) << shift) >> shift) as u64 == vaddr
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn vpn(self, vaddr: u64, level: usize) -> u64 {
+        (vaddr >> self.level_shift(level)) & 0x1FF
+    }
+
+    #[inline]
+    pub(crate) const fn max_walk_reads(self) -> usize {
+        self.levels()
+    }
+
+    #[inline]
+    pub(crate) const fn pte_address(table_ppn: u64, vpn: u64) -> u64 {
+        (table_ppn << 12) + (vpn * 8)
+    }
+
+    #[inline]
+    pub(crate) fn build_physical_address(
+        self,
+        pte: &PageTableEntry,
+        vaddr: u64,
+        level: usize,
+    ) -> u64 {
+        let offset_mask = self.page_size(level) - 1;
+        ((pte.ppn() << 12) & !offset_mask) | (vaddr & offset_mask)
+    }
+}
+
+/// Fault raised when a [`PhysicalPermissionChecker`] denies a physical access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicalPermissionFault {
+    pub paddr: u64,
+    pub access: PhysicalAccessKind,
+    pub privilege: PrivilegeMode,
+}
+
+/// Authoritative physical-permission check hook (e.g., future PMP).
+///
+/// Invoked at the authoritative physical-access boundary for both explicit
+/// accesses (bare and translated) and implicit page-table PTE reads/writes.
+/// Returning `Err` maps directly to the architectural `AccessFault` for the
+/// originating access kind without issuing a backend transaction.
+pub trait PhysicalPermissionChecker: Send + Sync + std::fmt::Debug {
+    /// Checks physical access permissions over the contiguous byte span
+    /// `[paddr, paddr + len)`. On denial, `PhysicalPermissionFault::paddr`
+    /// should identify the first offending physical byte within the span.
+    fn check_physical(
+        &self,
+        paddr: u64,
+        len: usize,
+        access: PhysicalAccessKind,
+        privilege: PrivilegeMode,
+    ) -> Result<(), PhysicalPermissionFault>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PhysicalCheckMode {
+    /// Check the single physical access kind corresponding to `AccessKind`.
+    Standard,
+    /// Require both `DataRead` and `DataWrite` (read-modify-write AMOs).
+    ReadAndWrite,
+    /// Permit if either `DataRead` or `DataWrite` holds (`cbo.{clean,flush,inval}`).
+    ReadOrWrite,
+}
+
+#[inline]
+fn physical_fault_tval(
+    span_va: u64,
+    span_pa: u64,
+    len: usize,
+    fault: PhysicalPermissionFault,
+) -> u64 {
+    if fault.paddr >= span_pa && fault.paddr < span_pa.saturating_add(len as u64) {
+        span_va.wrapping_add(fault.paddr - span_pa)
+    } else {
+        span_va
+    }
+}
 
 /// Number of sets in the 2-way 4 KiB software TLB table (power of two).
 const TLB_4K_SETS: usize = 256;
@@ -83,6 +226,14 @@ pub(crate) enum AccessKind {
 }
 
 impl AccessKind {
+    const fn physical_kind(self) -> PhysicalAccessKind {
+        match self {
+            Self::Fetch => PhysicalAccessKind::Fetch,
+            Self::Load => PhysicalAccessKind::DataRead,
+            Self::Store => PhysicalAccessKind::DataWrite,
+        }
+    }
+
     fn page_fault(self) -> ExceptionCause {
         match self {
             Self::Fetch => ExceptionCause::InstructionPageFault,
@@ -747,8 +898,8 @@ struct WalkTranslation {
     /// True when the leaf PTE already had its architectural A/D bits set
     /// before step 9 (no atomic A/D update was performed).
     ad_already_satisfied: bool,
-    /// Guest-physical 8-byte PTE addresses visited during this walk (L2..leaf).
-    pte_addrs: [u64; LEVELS],
+    /// Guest-physical 8-byte PTE addresses visited during this walk (root..leaf).
+    pte_addrs: [u64; PagingMode::MAX_LEVELS],
     pte_count: usize,
 }
 
@@ -806,11 +957,84 @@ impl RiscvCore {
         }
     }
 
-    /// True when Sv39 translation applies at the effective privilege. Bare
+    /// Installs (or clears when `None`) a Hart-level physical permission
+    /// checker for bare, translated, and implicit page-table physical accesses.
+    ///
+    /// Invalidates the software TLB and fast-path block cache so no cached
+    /// translation or fast-batch block bypasses the updated policy.
+    pub fn set_physical_permission_checker(
+        &mut self,
+        checker: Option<Arc<dyn PhysicalPermissionChecker>>,
+    ) {
+        self.physical_permission_checker = checker;
+        self.invalidate_tlb();
+        self.invalidate_fast_cache();
+    }
+
+    /// Returns the installed physical permission checker, if any.
+    pub fn physical_permission_checker(&self) -> Option<&Arc<dyn PhysicalPermissionChecker>> {
+        self.physical_permission_checker.as_ref()
+    }
+
+    #[inline(always)]
+    fn check_physical_access(
+        &self,
+        paddr: u64,
+        len: usize,
+        access: PhysicalAccessKind,
+        privilege: PrivilegeMode,
+    ) -> Result<(), PhysicalPermissionFault> {
+        match &self.physical_permission_checker {
+            None => Ok(()),
+            Some(checker) => checker.check_physical(paddr, len, access, privilege),
+        }
+    }
+
+    #[inline(always)]
+    fn check_physical_with_mode(
+        &self,
+        paddr: u64,
+        len: usize,
+        access: AccessKind,
+        privilege: PrivilegeMode,
+        check_mode: PhysicalCheckMode,
+    ) -> Result<(), PhysicalPermissionFault> {
+        let Some(checker) = &self.physical_permission_checker else {
+            return Ok(());
+        };
+        match check_mode {
+            PhysicalCheckMode::Standard => {
+                checker.check_physical(paddr, len, access.physical_kind(), privilege)
+            }
+            PhysicalCheckMode::ReadAndWrite => {
+                checker.check_physical(paddr, len, PhysicalAccessKind::DataRead, privilege)?;
+                checker.check_physical(paddr, len, PhysicalAccessKind::DataWrite, privilege)
+            }
+            PhysicalCheckMode::ReadOrWrite => checker
+                .check_physical(paddr, len, PhysicalAccessKind::DataRead, privilege)
+                .or_else(|_| {
+                    checker.check_physical(paddr, len, PhysicalAccessKind::DataWrite, privilege)
+                }),
+        }
+    }
+
+    /// Active paging geometry for `privilege`. M-mode effective privilege and
+    /// `satp.MODE = Bare` stay untranslated; unsupported `satp.MODE` values
+    /// remain `Bare` per the current `CsrFile` WARL contract.
+    #[inline]
+    pub(crate) fn paging_mode(&self, privilege: PrivilegeMode) -> PagingMode {
+        if privilege == PrivilegeMode::Machine {
+            PagingMode::Bare
+        } else {
+            PagingMode::from_satp(self.state.csr.satp())
+        }
+    }
+
+    /// True when paged translation applies at the effective privilege. Bare
     /// mode (`satp` MODE 0) and M-mode effective privilege keep the
     /// untranslated guest address (D2, D9).
     pub(crate) fn translation_active(&self, privilege: PrivilegeMode) -> bool {
-        privilege != PrivilegeMode::Machine && self.state.csr.satp() >> 60 == SATP_MODE_SV39
+        self.paging_mode(privilege).is_paged()
     }
 
     /// True when the Hart may consult and populate its software TLB:
@@ -987,21 +1211,18 @@ impl RiscvCore {
     /// Populates the fetch software TLB entry for `vaddr` without mutating
     /// architectural counters or entering a trap on fault.
     pub(crate) fn warm_fetch_tlb(&mut self, vaddr: u64) {
-        let _ = self.translate_address_deferred(vaddr, AccessKind::Fetch);
+        let _ = self.translate_address_deferred(vaddr, 2, AccessKind::Fetch);
     }
 
-    /// Translates one virtual address without entering a guest trap or simulator
-    /// failure on error, so callers that must complete rollback first can defer
-    /// architectural trap entry until rollback succeeds.
-    pub(super) fn translate_address_deferred(
+    fn translate_paged(
         &mut self,
+        mode: PagingMode,
         address: u64,
+        len: usize,
         access: AccessKind,
+        privilege: PrivilegeMode,
+        check_mode: PhysicalCheckMode,
     ) -> Result<u64, DeferredTranslationError> {
-        let privilege = self.translation_privilege(access);
-        if !self.translation_active(privilege) {
-            return Ok(address);
-        }
         let use_tlb = self.software_tlb_enabled();
         let walk_start_ram_gen = if use_tlb {
             let ram_gen = self
@@ -1010,14 +1231,30 @@ impl RiscvCore {
                 .map_or(0, |binding| binding.write_gen.load(Ordering::Acquire));
             self.sync_software_tlb_with_ram_gen(ram_gen);
             if let Some(hit) = self.lookup_software_tlb_synced_at(address, access, privilege) {
+                if let Err(fault) =
+                    self.check_physical_with_mode(hit.paddr, len, access, privilege, check_mode)
+                {
+                    return Err(DeferredTranslationError::Trap(
+                        access.access_fault(),
+                        physical_fault_tval(address, hit.paddr, len, fault),
+                    ));
+                }
                 return Ok(hit.paddr);
             }
             ram_gen
         } else {
             0
         };
-        match self.walk(address, access, privilege) {
+        match self.walk(mode, address, access, privilege) {
             Walk::Translated(result) => {
+                if let Err(fault) =
+                    self.check_physical_with_mode(result.paddr, len, access, privilege, check_mode)
+                {
+                    return Err(DeferredTranslationError::Trap(
+                        access.access_fault(),
+                        physical_fault_tval(address, result.paddr, len, fault),
+                    ));
+                }
                 if use_tlb && result.ad_already_satisfied {
                     let can_admit = self.native_ram_tlb.as_ref().is_some_and(|binding| {
                         binding.write_gen.load(Ordering::Acquire) == walk_start_ram_gen
@@ -1031,8 +1268,8 @@ impl RiscvCore {
                         let status = self.state.csr.mstatus();
                         let sum = status & mstatus::SUM != 0;
                         let mxr = status & mstatus::MXR != 0;
-                        let page_shift = 12 + (result.level as u8) * 9;
-                        let mut pt_pages = [0u64; LEVELS];
+                        let page_shift = mode.level_shift(result.level) as u8;
+                        let mut pt_pages = [0u64; PagingMode::MAX_LEVELS];
                         for (slot, &pte_addr) in pt_pages
                             .iter_mut()
                             .zip(&result.pte_addrs[..result.pte_count])
@@ -1066,17 +1303,72 @@ impl RiscvCore {
         }
     }
 
+    /// Translates one virtual address without entering a guest trap or simulator
+    /// failure on error, so callers that must complete rollback first can defer
+    /// architectural trap entry until rollback succeeds.
+    pub(super) fn translate_address_deferred(
+        &mut self,
+        address: u64,
+        len: usize,
+        access: AccessKind,
+    ) -> Result<u64, DeferredTranslationError> {
+        self.translate_address_deferred_with_mode(address, len, access, PhysicalCheckMode::Standard)
+    }
+
+    fn translate_address_deferred_with_mode(
+        &mut self,
+        address: u64,
+        len: usize,
+        access: AccessKind,
+        check_mode: PhysicalCheckMode,
+    ) -> Result<u64, DeferredTranslationError> {
+        let privilege = self.translation_privilege(access);
+        let mode = self.paging_mode(privilege);
+        if !mode.is_paged() {
+            if let Err(fault) =
+                self.check_physical_with_mode(address, len, access, privilege, check_mode)
+            {
+                return Err(DeferredTranslationError::Trap(
+                    access.access_fault(),
+                    physical_fault_tval(address, address, len, fault),
+                ));
+            }
+            return Ok(address);
+        }
+        self.translate_paged(mode, address, len, access, privilege, check_mode)
+    }
+
     /// Translates one virtual address, or completes the architectural failure
     /// path. `faulting_pc` and `instruction` feed trap entry exactly as the
     /// surrounding execution step would.
     pub(super) fn translate_address(
         &mut self,
         address: u64,
+        len: usize,
         access: AccessKind,
         faulting_pc: u64,
         instruction: Option<u32>,
     ) -> Result<u64, StepOutcome> {
-        self.translate_address_deferred(address, access)
+        self.translate_address_with_mode(
+            address,
+            len,
+            access,
+            PhysicalCheckMode::Standard,
+            faulting_pc,
+            instruction,
+        )
+    }
+
+    pub(super) fn translate_address_with_mode(
+        &mut self,
+        address: u64,
+        len: usize,
+        access: AccessKind,
+        check_mode: PhysicalCheckMode,
+        faulting_pc: u64,
+        instruction: Option<u32>,
+    ) -> Result<u64, StepOutcome> {
+        self.translate_address_deferred_with_mode(address, len, access, check_mode)
             .map_err(|err| match err {
                 DeferredTranslationError::Trap(cause, tval) => {
                     self.enter_trap(Trap::Exception(cause), faulting_pc, tval, instruction)
@@ -1101,95 +1393,67 @@ impl RiscvCore {
         faulting_pc: u64,
         instruction: Option<u32>,
     ) -> Result<u64, StepOutcome> {
-        let access = if require_write {
-            AccessKind::Store
+        const CBO_BLOCK_LEN: usize = 64;
+        let (access, check_mode) = if require_write {
+            (AccessKind::Store, PhysicalCheckMode::Standard)
         } else {
-            AccessKind::Load
+            (AccessKind::Load, PhysicalCheckMode::ReadOrWrite)
         };
         let privilege = self.translation_privilege(access);
-        if !self.translation_active(privilege) {
+        let mode = self.paging_mode(privilege);
+        if !mode.is_paged() {
+            if self
+                .check_physical_with_mode(block_va, CBO_BLOCK_LEN, access, privilege, check_mode)
+                .is_err()
+            {
+                return Err(self.enter_trap(
+                    Trap::Exception(ExceptionCause::StoreAccessFault),
+                    faulting_pc,
+                    va,
+                    instruction,
+                ));
+            }
             return Ok(block_va);
         }
-        let use_tlb = self.software_tlb_enabled();
-        let walk_start_ram_gen = if use_tlb {
-            let ram_gen = self
-                .native_ram_tlb
-                .as_ref()
-                .map_or(0, |binding| binding.write_gen.load(Ordering::Acquire));
-            self.sync_software_tlb_with_ram_gen(ram_gen);
-            if let Some(hit) = self.lookup_software_tlb_synced_at(block_va, access, privilege) {
-                return Ok(hit.paddr);
-            }
-            ram_gen
-        } else {
-            0
-        };
-        match self.walk(block_va, access, privilege) {
-            Walk::Translated(result) => {
-                if use_tlb && result.ad_already_satisfied {
-                    let can_admit = self.native_ram_tlb.as_ref().is_some_and(|binding| {
-                        binding.write_gen.load(Ordering::Acquire) == walk_start_ram_gen
-                            && result.pte_addrs[..result.pte_count]
-                                .iter()
-                                .all(|&pte_addr| binding.contains_span(pte_addr, 8))
-                    });
-                    if can_admit {
-                        let satp = self.state.csr.satp();
-                        let asid = ((satp >> 44) & 0xFFFF) as u16;
-                        let status = self.state.csr.mstatus();
-                        let sum = status & mstatus::SUM != 0;
-                        let mxr = status & mstatus::MXR != 0;
-                        let page_shift = 12 + (result.level as u8) * 9;
-                        let mut pt_pages = [0u64; LEVELS];
-                        for (slot, &pte_addr) in pt_pages
-                            .iter_mut()
-                            .zip(&result.pte_addrs[..result.pte_count])
-                        {
-                            *slot = pte_addr >> 12;
-                        }
-                        if let Some(tlb) = self.software_tlb.as_deref_mut() {
-                            tlb.admit(
-                                block_va,
-                                asid,
-                                privilege,
-                                sum,
-                                mxr,
-                                access,
-                                result.pte,
-                                page_shift,
-                                &pt_pages[..result.pte_count],
-                            );
-                        }
+        match self.translate_paged(mode, block_va, CBO_BLOCK_LEN, access, privilege, check_mode) {
+            Ok(paddr) => Ok(paddr),
+            Err(DeferredTranslationError::Trap(cause, _)) => {
+                let cbo_cause = match cause {
+                    ExceptionCause::LoadPageFault | ExceptionCause::StorePageFault => {
+                        ExceptionCause::StorePageFault
                     }
-                }
-                Ok(result.paddr)
+                    _ => ExceptionCause::StoreAccessFault,
+                };
+                Err(self.enter_trap(Trap::Exception(cbo_cause), faulting_pc, va, instruction))
             }
-            Walk::PageFault => Err(self.enter_trap(
-                Trap::Exception(ExceptionCause::StorePageFault),
-                faulting_pc,
-                va,
-                instruction,
-            )),
-            Walk::AccessFault => Err(self.enter_trap(
-                Trap::Exception(ExceptionCause::StoreAccessFault),
-                faulting_pc,
-                va,
-                instruction,
-            )),
-            Walk::Failure(kind, message) => Err(self.simulator_failure(faulting_pc, kind, message)),
-            Walk::Unresolved(message) => {
+            Err(DeferredTranslationError::Failure(kind, message)) => {
+                Err(self.simulator_failure(faulting_pc, kind, message))
+            }
+            Err(DeferredTranslationError::Unresolved(message)) => {
                 Err(self.unresolved_physical_failure(faulting_pc, message))
             }
         }
     }
 
-    fn walk(&mut self, address: u64, access: AccessKind, privilege: PrivilegeMode) -> Walk {
+    fn walk(
+        &mut self,
+        mode: PagingMode,
+        address: u64,
+        access: AccessKind,
+        privilege: PrivilegeMode,
+    ) -> Walk {
         // Step 1: canonicity is a property of the virtual address and is
         // checked before any walk read (D3).
-        let va = match VirtualAddress::new(address) {
-            Ok(va) => va,
-            Err(_) => return Walk::PageFault,
-        };
+        if !mode.is_canonical(address) {
+            return Walk::PageFault;
+        }
+        let levels = mode.levels();
+        if levels == 0 || levels > PagingMode::MAX_LEVELS {
+            return Walk::Failure(
+                SimulatorFailureKind::Invariant,
+                format!("unsupported paging walk depth {levels}"),
+            );
+        }
         let Some(port) = self.data_access.clone() else {
             return Walk::Failure(
                 SimulatorFailureKind::HostBackend,
@@ -1207,15 +1471,14 @@ impl RiscvCore {
         };
         let status = self.state.csr.mstatus();
         let satp = self.state.csr.architectural_value(supervisor::SATP);
-        let vpns = va.vpns();
         let mut table_ppn = satp & ((1 << 44) - 1);
-        let mut level = LEVELS - 1;
-        let mut pte_addrs = [0u64; LEVELS];
+        let mut level = levels - 1;
+        let mut pte_addrs = [0u64; PagingMode::MAX_LEVELS];
         let mut pte_count = 0usize;
-        let first_pte_addr = Sv39::pte_address(table_ppn, vpns[level]);
+        let first_pte_addr = PagingMode::pte_address(table_ppn, mode.vpn(address, level));
         pte_addrs[pte_count] = first_pte_addr;
         pte_count += 1;
-        let mut pte_value = match self.walk_read(&mut *port, first_pte_addr) {
+        let mut pte_value = match self.walk_read_checked(&mut *port, first_pte_addr) {
             Ok(value) => value,
             Err(walk) => return walk,
         };
@@ -1232,12 +1495,12 @@ impl RiscvCore {
                 }
                 table_ppn = pte.ppn();
                 level -= 1;
-                let next_pte_addr = Sv39::pte_address(table_ppn, vpns[level]);
-                if pte_count < LEVELS {
+                let next_pte_addr = PagingMode::pte_address(table_ppn, mode.vpn(address, level));
+                if pte_count < mode.max_walk_reads() {
                     pte_addrs[pte_count] = next_pte_addr;
                     pte_count += 1;
                 }
-                pte_value = match self.walk_read(&mut *port, next_pte_addr) {
+                pte_value = match self.walk_read_checked(&mut *port, next_pte_addr) {
                     Ok(value) => value,
                     Err(walk) => return walk,
                 };
@@ -1257,7 +1520,7 @@ impl RiscvCore {
                 };
             if updated == pte_value {
                 return Walk::Translated(WalkTranslation {
-                    paddr: Sv39::build_physical_address(&pte, va, level),
+                    paddr: mode.build_physical_address(&pte, address, level),
                     pte,
                     level,
                     ad_already_satisfied: true,
@@ -1265,11 +1528,11 @@ impl RiscvCore {
                     pte_count,
                 });
             }
-            let pte_addr = Sv39::pte_address(table_ppn, vpns[level]);
-            match self.update_leaf_ad(&mut *port, pte_addr, pte_value, updated) {
+            let pte_addr = PagingMode::pte_address(table_ppn, mode.vpn(address, level));
+            match self.update_leaf_ad_checked(&mut *port, pte_addr, pte_value, updated) {
                 AdUpdate::Committed => {
                     return Walk::Translated(WalkTranslation {
-                        paddr: Sv39::build_physical_address(&pte, va, level),
+                        paddr: mode.build_physical_address(&pte, address, level),
                         pte: PageTableEntry::from_raw(updated),
                         level,
                         ad_already_satisfied: false,
@@ -1283,7 +1546,7 @@ impl RiscvCore {
                         None => {
                             // A failed store-conditional wrote nothing; the
                             // PTE may have changed. Re-read step 2.
-                            match self.walk_read(&mut *port, pte_addr) {
+                            match self.walk_read_checked(&mut *port, pte_addr) {
                                 Ok(value) => value,
                                 Err(walk) => return walk,
                             }
@@ -1293,6 +1556,50 @@ impl RiscvCore {
                 AdUpdate::Fault(walk) => return walk,
             }
         }
+    }
+
+    /// Physical-permission guard for an implicit page-table read. Per RISC-V
+    /// Privileged Spec §3.7.1, implicit PTE accesses check physical
+    /// permissions with Supervisor effective privilege.
+    fn walk_read_checked(
+        &self,
+        port: &mut (dyn PhysicalDataAccess + Send),
+        pte_addr: u64,
+    ) -> Result<u64, Walk> {
+        if self
+            .check_physical_access(
+                pte_addr,
+                8,
+                PhysicalAccessKind::DataRead,
+                PrivilegeMode::Supervisor,
+            )
+            .is_err()
+        {
+            return Err(Walk::AccessFault);
+        }
+        self.walk_read(port, pte_addr)
+    }
+
+    /// Physical-permission guard for an implicit page-table A/D update.
+    fn update_leaf_ad_checked(
+        &self,
+        port: &mut (dyn PhysicalDataAccess + Send),
+        pte_addr: u64,
+        checked: u64,
+        updated: u64,
+    ) -> AdUpdate {
+        if self
+            .check_physical_access(
+                pte_addr,
+                8,
+                PhysicalAccessKind::DataWrite,
+                PrivilegeMode::Supervisor,
+            )
+            .is_err()
+        {
+            return AdUpdate::Fault(Walk::AccessFault);
+        }
+        self.update_leaf_ad(port, pte_addr, checked, updated)
     }
 
     /// One step-2 walk read at a guest-physical PTE address (D3). The
