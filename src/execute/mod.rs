@@ -282,7 +282,7 @@ impl Default for Executor {
 #[inline(never)]
 fn try_exec_rva23_builtin_plugin(raw: u32, state: &mut CoreState) -> Option<Option<u8>> {
     use crate::ext::{CompositionRoute, ExtensionRegistry};
-    use crate::machine::IsaProfile;
+    use crate::isa::IsaProfile;
     use std::sync::OnceLock;
 
     static RVA23_BUILTINS: OnceLock<ExtensionRegistry> = OnceLock::new();

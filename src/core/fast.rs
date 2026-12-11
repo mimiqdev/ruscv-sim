@@ -22,7 +22,7 @@ use crate::decode::{
 use crate::ext::MatchedExtension;
 use crate::fpu::Fpr;
 use crate::isa::rv64c::{CompressedDecoder, ZcaProfile};
-use crate::machine::IsaProfile;
+use crate::isa::IsaProfile;
 
 /// Number of slots in the direct-mapped physical-address basic-block cache
 /// (4096 slots, power of two).

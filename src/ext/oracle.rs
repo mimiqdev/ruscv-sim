@@ -9,7 +9,7 @@ use crate::blocking::{
     MAX_GUEST_TRANSACTIONS_PER_TURN, RVA23_SCALAR_MAX_GUEST_TRANSACTIONS_PER_TURN,
     RVV_BOUNDED_MAX_GUEST_TRANSACTIONS_PER_TURN,
 };
-use crate::machine::IsaProfile;
+use crate::isa::IsaProfile;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 

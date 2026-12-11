@@ -479,7 +479,7 @@
   },
   {
     "unit": "zca-default-misa-c",
-    "source": "src/machine/mod.rs",
+    "source": "src/isa/profile.rs",
     "patch": "zca-default-misa-c.patch",
     "tests": [
       {
@@ -788,7 +788,7 @@
   },
   {
     "unit": "gc-default-stays-ima",
-    "source": "src/machine/mod.rs",
+    "source": "src/isa/profile.rs",
     "patch": "gc-default-stays-ima.patch",
     "tests": [
       {
@@ -825,7 +825,7 @@
   {
     "unit": "fd-default-misa-f",
     "patch": "fd-default-misa-f.patch",
-    "source": "src/machine/mod.rs",
+    "source": "src/isa/profile.rs",
     "tests": [
       {
         "target": [

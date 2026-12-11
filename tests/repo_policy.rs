@@ -1652,11 +1652,14 @@ fn adr_0003_module_dependency_direction() {
         if !name.starts_with("src/") || !name.ends_with(".rs") || is_dedicated_test_file(&name) {
             continue;
         }
-        let forbidden: &[&str] = if name == "src/platform.rs" || name.starts_with("src/platform/") {
-            &["executor", "machine"]
-        } else if name == "src/machine.rs" || name.starts_with("src/machine/") {
+        let forbidden: &[&str] = if name == "src/machine.rs" || name.starts_with("src/machine/") {
             &["executor"]
-        } else if name == "src/physical.rs" || name.starts_with("src/physical/") {
+        } else if [
+            "platform", "physical", "isa", "decode", "csr", "ext", "execute", "core",
+        ]
+        .iter()
+        .any(|dir| name == format!("src/{dir}.rs") || name.starts_with(&format!("src/{dir}/")))
+        {
             &["executor", "machine"]
         } else {
             continue;

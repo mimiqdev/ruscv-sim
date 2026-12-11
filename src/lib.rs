@@ -63,8 +63,9 @@ pub use ext::{
 };
 pub use fpu::{Fcsr, Fpr, FpuRegisterFile};
 pub use hart_amods::{AmoArithmeticError, AmoOperation};
+pub use isa::IsaProfile;
 pub use jtag::{BitbangReply, DmiBus, DmiFault, JtagDtm, RemoteBitbangConfig, TapState};
-pub use machine::{BootBlob, BootRegs, DebugPort, IsaProfile, VirtioBlkBackend, VirtioBlkConfig};
+pub use machine::{BootBlob, BootRegs, DebugPort, VirtioBlkBackend, VirtioBlkConfig};
 pub use memory::{MemoryError, MemoryInterface, SimpleMemory};
 pub use mmu::{
     AccessType, Mmu, MmuConfig, MmuError, Satp, Tlb, TlbEntry, TlbStats, TranslationMode,

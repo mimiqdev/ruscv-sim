@@ -1,7 +1,7 @@
-diff --git i/src/machine/mod.rs w/src/machine/mod.rs
---- i/src/machine/mod.rs
-+++ w/src/machine/mod.rs
-@@ -56,7 +56,7 @@
+diff --git a/src/isa/profile.rs b/src/isa/profile.rs
+--- a/src/isa/profile.rs
++++ b/src/isa/profile.rs
+@@ -57,7 +57,7 @@ impl IsaProfile {
      /// Read-only `misa` for this profile (contract D3).
      pub fn misa_value(self) -> u64 {
          match self {

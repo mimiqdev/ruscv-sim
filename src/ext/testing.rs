@@ -8,7 +8,7 @@ use crate::core::{PrivilegeMode, RiscvCore, StepOutcome};
 use crate::csr::{machine, supervisor};
 use crate::ext::{CompositionRoute, ExtensionState, IsaExtension};
 use crate::fpu::Fpr;
-use crate::machine::IsaProfile;
+use crate::isa::IsaProfile;
 use crate::memory::{MemoryInterface, SimpleMemory};
 use crate::physical::{NativeRamBackend, ValidatedPhysicalAccess};
 

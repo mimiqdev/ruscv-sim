@@ -640,7 +640,7 @@ impl CsrFile {
     pub(crate) fn ensure_extensions_synced(
         &mut self,
         expected: &Option<std::sync::Arc<crate::ext::ExtensionRegistry>>,
-        isa: crate::machine::IsaProfile,
+        isa: crate::isa::IsaProfile,
     ) {
         let in_sync = match (&self.extensions, expected) {
             (None, None) => self.ext_states.is_empty(),
@@ -698,7 +698,7 @@ impl CsrFile {
     /// FP profiles add `misa.F`/`misa.D` and make `mstatus.FS`/`SD` live
     /// (contract D3/D6). `misa` remains read-only; the profile never changes at
     /// run time.
-    pub(crate) fn set_isa(&mut self, isa: crate::machine::IsaProfile) {
+    pub(crate) fn set_isa(&mut self, isa: crate::isa::IsaProfile) {
         self.epc_ialign32 = !isa.allows_compressed();
         self.fp_enabled = isa.has_fp();
         self.rva23_scalar = isa.has_rva23_scalar();
