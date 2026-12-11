@@ -2532,3 +2532,400 @@ fn fast_path_sv39_fp_loop_tohost_and_alias_smc_parity() {
 
     assert_parity(&img.build_elf(), IsaProfile::Rv64imafdc, 10_000, Some(62));
 }
+
+// ---------------------------------------------------------------------------
+// P1-1: Deterministic randomized + edge-case A/B differential parity tests
+// (single-step vs `RiscvCore::run_fast_batch_on_ram`)
+// ---------------------------------------------------------------------------
+
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn choose(&mut self, len: usize) -> usize {
+        (self.next_u64() as usize) % len
+    }
+}
+
+const EDGE_OPERAND_POOL: &[u64] = &[
+    0,
+    1,
+    2,
+    31,
+    32,
+    63,
+    64,
+    u64::MAX,                 // -1
+    i64::MIN as u64,          // 0x8000_0000_0000_0000
+    i64::MAX as u64,          // 0x7FFF_FFFF_FFFF_FFFF
+    (i32::MIN as i64) as u64, // 0xFFFF_FFFF_8000_0000 (sign-ext i32::MIN)
+    (i32::MIN as u32) as u64, // 0x0000_0000_8000_0000 (zero-ext i32::MIN)
+    i32::MAX as u64,          // 0x0000_0000_7FFF_FFFF
+    0xFFFF_FFFF_7FFF_FFFFu64, // sign-ext upper + i32::MAX lower
+    0xFFFF_FFFFu64,           // u32::MAX
+    0xFFFF_FFFF_FFFF_FFFEu64, // -2
+    0x8000_0000_0000_0001u64, // i64::MIN + 1
+    0xDEAD_BEEF_0000_001Fu64, // upper garbage + low shamt 31
+    0xCAFE_BABE_0000_0020u64, // upper garbage + low shamt 32
+    0x1234_5678_0000_003Fu64, // upper garbage + low shamt 63
+];
+
+const SHIFT_AMTS_64: &[u32] = &[0, 1, 31, 32, 63];
+const SHIFT_AMTS_32: &[u32] = &[0, 1, 15, 31];
+
+fn enc_shift_imm64(funct7_hi: u32, shamt: u32, rs1: u32, funct3: u32, rd: u32) -> u32 {
+    (funct7_hi << 25) | ((shamt & 0x3f) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | 0x13
+}
+
+fn enc_shift_imm32(funct7: u32, shamt: u32, rs1: u32, funct3: u32, rd: u32) -> u32 {
+    (funct7 << 25) | ((shamt & 0x1f) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | 0x1b
+}
+
+#[test]
+fn fast_path_randomized_rv64im_differential_parity() {
+    use ruscv_sim::ext::testing::{assert_fast_vs_single_step_parity, ExtensionParityCase};
+
+    let mut rng = SplitMix64(0x5EED_C0DE_641D_1A2B);
+
+    // Every base RV64I ALU/shift/OP-32/OP-IMM-32/upper-imm/branch and RV64M opcode.
+    // (opcode, funct3, funct7) for R-type ops in Op (0x33) and Op32 (0x3b).
+    const R_OPS: &[(u32, u32, u32)] = &[
+        // RV64I Op
+        (0x33, 0b000, 0x00), // ADD
+        (0x33, 0b000, 0x20), // SUB
+        (0x33, 0b001, 0x00), // SLL
+        (0x33, 0b010, 0x00), // SLT
+        (0x33, 0b011, 0x00), // SLTU
+        (0x33, 0b100, 0x00), // XOR
+        (0x33, 0b101, 0x00), // SRL
+        (0x33, 0b101, 0x20), // SRA
+        (0x33, 0b110, 0x00), // OR
+        (0x33, 0b111, 0x00), // AND
+        // RV64I Op32
+        (0x3b, 0b000, 0x00), // ADDW
+        (0x3b, 0b000, 0x20), // SUBW
+        (0x3b, 0b001, 0x00), // SLLW
+        (0x3b, 0b101, 0x00), // SRLW
+        (0x3b, 0b101, 0x20), // SRAW
+        // RV64M Op
+        (0x33, 0b000, 0x01), // MUL
+        (0x33, 0b001, 0x01), // MULH
+        (0x33, 0b010, 0x01), // MULHSU
+        (0x33, 0b011, 0x01), // MULHU
+        (0x33, 0b100, 0x01), // DIV
+        (0x33, 0b101, 0x01), // DIVU
+        (0x33, 0b110, 0x01), // REM
+        (0x33, 0b111, 0x01), // REMU
+        // RV64M Op32
+        (0x3b, 0b000, 0x01), // MULW
+        (0x3b, 0b100, 0x01), // DIVW
+        (0x3b, 0b101, 0x01), // DIVUW
+        (0x3b, 0b110, 0x01), // REMW
+        (0x3b, 0b111, 0x01), // REMUW
+    ];
+    const IMM_ALU_F3: &[u32] = &[0b000, 0b010, 0b011, 0b100, 0b110, 0b111];
+    const BRANCH_F3: &[u32] = &[0b000, 0b001, 0b100, 0b101, 0b110, 0b111];
+    const IMM12_EDGE: &[i32] = &[0, 1, -1, 127, -128, 2047, -2048];
+    const IMM20_EDGE: &[u32] = &[0, 1, 0x7_FFFF, 0x8_0000, 0xF_FFFF, 0x1_2345];
+
+    for trial in 0..32usize {
+        let mut initial_regs = [0u64; 32];
+        for reg in initial_regs.iter_mut().skip(1) {
+            *reg = if rng.next_u64() & 1 == 0 {
+                EDGE_OPERAND_POOL[rng.choose(EDGE_OPERAND_POOL.len())]
+            } else {
+                rng.next_u64()
+            };
+        }
+
+        let mut words = Vec::with_capacity(260);
+        let target_len = 240usize;
+        while words.len() < target_len {
+            let rd = if rng.next_u64().is_multiple_of(10) {
+                0
+            } else {
+                (rng.next_u64() as u32 % 31) + 1
+            };
+            let rs1 = rng.next_u64() as u32 % 32;
+            let rs2 = rng.next_u64() as u32 % 32;
+            let kind = rng.choose(100);
+
+            if kind < 52 {
+                let (opcode, f3, f7) = R_OPS[rng.choose(R_OPS.len())];
+                words.push(enc_r(f7, rs2, rs1, f3, rd, opcode));
+            } else if kind < 70 {
+                let f3 = IMM_ALU_F3[rng.choose(IMM_ALU_F3.len())];
+                let imm = if rng.next_u64() & 1 == 0 {
+                    IMM12_EDGE[rng.choose(IMM12_EDGE.len())]
+                } else {
+                    ((rng.next_u64() as i32) << 20) >> 20
+                };
+                words.push(enc_i(imm, rs1, f3, rd, 0x13));
+            } else if kind < 78 {
+                let shamt = SHIFT_AMTS_64[rng.choose(SHIFT_AMTS_64.len())];
+                let insn = match rng.choose(3) {
+                    0 => enc_shift_imm64(0x00, shamt, rs1, 0b001, rd), // SLLI
+                    1 => enc_shift_imm64(0x00, shamt, rs1, 0b101, rd), // SRLI
+                    _ => enc_shift_imm64(0x20, shamt, rs1, 0b101, rd), // SRAI
+                };
+                words.push(insn);
+            } else if kind < 86 {
+                let shamt = SHIFT_AMTS_32[rng.choose(SHIFT_AMTS_32.len())];
+                let imm12 = if rng.next_u64() & 1 == 0 {
+                    IMM12_EDGE[rng.choose(IMM12_EDGE.len())]
+                } else {
+                    ((rng.next_u64() as i32) << 20) >> 20
+                };
+                let insn = match rng.choose(4) {
+                    0 => enc_i(imm12, rs1, 0b000, rd, 0x1b),           // ADDIW
+                    1 => enc_shift_imm32(0x00, shamt, rs1, 0b001, rd), // SLLIW
+                    2 => enc_shift_imm32(0x00, shamt, rs1, 0b101, rd), // SRLIW
+                    _ => enc_shift_imm32(0x20, shamt, rs1, 0b101, rd), // SRAIW
+                };
+                words.push(insn);
+            } else if kind < 92 {
+                let imm20 = if rng.next_u64() & 1 == 0 {
+                    IMM20_EDGE[rng.choose(IMM20_EDGE.len())]
+                } else {
+                    (rng.next_u64() as u32) & 0xF_FFFF
+                };
+                let opcode = if rng.next_u64() & 1 == 0 { 0x37 } else { 0x17 }; // LUI / AUIPC
+                words.push(enc_u(imm20, rd, opcode));
+            } else if words.len() + 4 < target_len {
+                // Forward branch skipping 2 or 3 instructions so both taken & not-taken
+                // produce distinct architectural state without creating loops.
+                let f3 = BRANCH_F3[rng.choose(BRANCH_F3.len())];
+                let skip = (rng.choose(2) + 2) as i32; // +8 or +12 bytes
+                let b_rs2 = if rng.next_u64().is_multiple_of(3) {
+                    rs1
+                } else {
+                    rs2
+                };
+                words.push(enc_b(skip * 4, b_rs2, rs1, f3));
+            } else {
+                words.push(enc_i(1, rs1, 0, rd, 0x13));
+            }
+        }
+
+        // Append a small counted backward-branch loop so negative branch offsets
+        // and multi-block backward control flow are also differentially verified.
+        words.push(enc_i(5, 0, 0, 31, 0x13)); // addi x31, x0, 5
+        words.push(enc_r(0x00, 31, 1, 0b000, 1, 0x33)); // add x1, x1, x31
+        words.push(enc_i(-1, 31, 0b000, 31, 0x13)); // addi x31, x31, -1
+        words.push(enc_b(-8, 0, 31, 0b001)); // bne x31, x0, -8
+
+        let isa = if trial % 2 == 0 {
+            IsaProfile::Rv64imafdc
+        } else {
+            IsaProfile::Rva23Scalar
+        };
+        let test_sv39 = trial < 4;
+
+        let summary = assert_fast_vs_single_step_parity(&ExtensionParityCase {
+            isa,
+            initial_regs,
+            program_bytes: ExtensionParityCase::encode_words(&words),
+            expect_fast_batch_exec: true,
+            test_sv39,
+            ..Default::default()
+        });
+
+        assert!(
+            summary.bare_fast_batch_executed > 0,
+            "trial {trial}: expected run_fast_batch_on_ram to execute instructions"
+        );
+        if test_sv39 {
+            assert!(
+                summary.sv39_fast_batch_executed > 0,
+                "trial {trial}: expected Sv39 run_fast_batch_on_ram to execute instructions"
+            );
+        }
+        assert_eq!(
+            summary.regs[0], 0,
+            "trial {trial}: x0 immutability violated"
+        );
+        assert_ne!(summary.minstret, 0);
+        assert_ne!(summary.mcycle, 0);
+    }
+}
+
+#[test]
+fn fast_path_exhaustive_rv64im_edge_case_differential_parity() {
+    use ruscv_sim::ext::testing::{assert_fast_vs_single_step_parity, ExtensionParityCase};
+
+    // Focused edge pool covering 0, 1, -1, i64::{MIN,MAX}, i32::{MIN,MAX},
+    // u32::MAX, u64::MAX, and shift boundary amounts 0/1/31/32/63.
+    const EDGE_PAIR_POOL: &[u64] = &[
+        0,
+        1,
+        u64::MAX,                 // -1
+        i64::MIN as u64,          // 0x8000_0000_0000_0000
+        i64::MAX as u64,          // 0x7FFF_FFFF_FFFF_FFFF
+        (i32::MIN as i64) as u64, // 0xFFFF_FFFF_8000_0000
+        (i32::MIN as u32) as u64, // 0x0000_0000_8000_0000
+        i32::MAX as u64,          // 0x0000_0000_7FFF_FFFF
+        0xFFFF_FFFFu64,           // u32::MAX
+        31,
+        32,
+        63,
+    ];
+
+    // Build a shared instruction template using x1 = a, x2 = b as read-only inputs,
+    // x30 as a scratch-RAM base pointer (so every value-producing op is stored to its
+    // own 8-byte RAM slot and compared bit-for-bit at end_pc without clobbering),
+    // and x0 companion encodings (testing rd == x0 immutability).
+    let enc_sd = |imm: i32, rs2: u32, rs1: u32| -> u32 {
+        let u = (imm as u32) & 0xFFF;
+        let imm_11_5 = (u >> 5) & 0x7F;
+        let imm_4_0 = u & 0x1F;
+        (imm_11_5 << 25) | (rs2 << 20) | (rs1 << 15) | (0b011 << 12) | (imm_4_0 << 7) | 0x23
+    };
+    let mut template = Vec::new();
+    let mut dst = 3u32;
+    let mut next_rd = || {
+        let r = dst;
+        dst = if dst == 29 { 3 } else { dst + 1 };
+        r
+    };
+    let mut slot_offset = 0i32;
+    let mut emit_store_slot = |tmpl: &mut Vec<u32>, rd: u32| {
+        assert!(
+            slot_offset <= 2040,
+            "scratch slot offset exceeds 12-bit imm"
+        );
+        tmpl.push(enc_sd(slot_offset, rd, 30));
+        slot_offset += 8;
+    };
+
+    // All 28 RV64I + RV64M R-type ops (both normal rd + RAM slot and rd = x0):
+    const ALL_R_OPS: &[(u32, u32, u32)] = &[
+        (0x33, 0b000, 0x00),
+        (0x33, 0b000, 0x20),
+        (0x33, 0b001, 0x00),
+        (0x33, 0b010, 0x00),
+        (0x33, 0b011, 0x00),
+        (0x33, 0b100, 0x00),
+        (0x33, 0b101, 0x00),
+        (0x33, 0b101, 0x20),
+        (0x33, 0b110, 0x00),
+        (0x33, 0b111, 0x00),
+        (0x3b, 0b000, 0x00),
+        (0x3b, 0b000, 0x20),
+        (0x3b, 0b001, 0x00),
+        (0x3b, 0b101, 0x00),
+        (0x3b, 0b101, 0x20),
+        (0x33, 0b000, 0x01),
+        (0x33, 0b001, 0x01),
+        (0x33, 0b010, 0x01),
+        (0x33, 0b011, 0x01),
+        (0x33, 0b100, 0x01),
+        (0x33, 0b101, 0x01),
+        (0x33, 0b110, 0x01),
+        (0x33, 0b111, 0x01),
+        (0x3b, 0b000, 0x01),
+        (0x3b, 0b100, 0x01),
+        (0x3b, 0b101, 0x01),
+        (0x3b, 0b110, 0x01),
+        (0x3b, 0b111, 0x01),
+    ];
+    for &(opcode, f3, f7) in ALL_R_OPS {
+        let rd = next_rd();
+        template.push(enc_r(f7, 2, 1, f3, rd, opcode));
+        emit_store_slot(&mut template, rd);
+        template.push(enc_r(f7, 2, 1, f3, 0, opcode)); // rd = x0
+    }
+
+    // All I-type ALU ops & shift edge amounts (0, 1, 31, 32, 63) + OP-IMM-32 (0, 1, 15, 31):
+    for &imm in &[-2048i32, -1, 0, 1, 2047] {
+        for &f3 in &[0b000u32, 0b010, 0b011, 0b100, 0b110, 0b111] {
+            let rd = next_rd();
+            template.push(enc_i(imm, 1, f3, rd, 0x13));
+            emit_store_slot(&mut template, rd);
+            template.push(enc_i(imm, 1, f3, 0, 0x13)); // rd = x0
+        }
+        let rd = next_rd();
+        template.push(enc_i(imm, 1, 0b000, rd, 0x1b)); // ADDIW
+        emit_store_slot(&mut template, rd);
+        template.push(enc_i(imm, 1, 0b000, 0, 0x1b));
+    }
+    for &shamt in SHIFT_AMTS_64 {
+        for f7_hi in [0x00u32, 0x20] {
+            if f7_hi == 0x00 {
+                let rd = next_rd();
+                template.push(enc_shift_imm64(0x00, shamt, 1, 0b001, rd)); // SLLI
+                emit_store_slot(&mut template, rd);
+                template.push(enc_shift_imm64(0x00, shamt, 1, 0b001, 0));
+            }
+            let rd = next_rd();
+            template.push(enc_shift_imm64(f7_hi, shamt, 1, 0b101, rd)); // SRLI / SRAI
+            emit_store_slot(&mut template, rd);
+            template.push(enc_shift_imm64(f7_hi, shamt, 1, 0b101, 0));
+        }
+    }
+    for &shamt in SHIFT_AMTS_32 {
+        let rd = next_rd();
+        template.push(enc_shift_imm32(0x00, shamt, 1, 0b001, rd)); // SLLIW
+        emit_store_slot(&mut template, rd);
+        template.push(enc_shift_imm32(0x00, shamt, 1, 0b001, 0));
+        let rd = next_rd();
+        template.push(enc_shift_imm32(0x00, shamt, 1, 0b101, rd)); // SRLIW
+        emit_store_slot(&mut template, rd);
+        template.push(enc_shift_imm32(0x00, shamt, 1, 0b101, 0));
+        let rd = next_rd();
+        template.push(enc_shift_imm32(0x20, shamt, 1, 0b101, rd)); // SRAIW
+        emit_store_slot(&mut template, rd);
+        template.push(enc_shift_imm32(0x20, shamt, 1, 0b101, 0));
+    }
+    for &imm20 in &[0u32, 1, 0x7_FFFF, 0x8_0000, 0xF_FFFF] {
+        let rd = next_rd();
+        template.push(enc_u(imm20, rd, 0x37)); // LUI
+        emit_store_slot(&mut template, rd);
+        template.push(enc_u(imm20, 0, 0x37));
+        let rd = next_rd();
+        template.push(enc_u(imm20, rd, 0x17)); // AUIPC
+        emit_store_slot(&mut template, rd);
+        template.push(enc_u(imm20, 0, 0x17));
+    }
+    // All 6 branch conditions comparing x1 vs x2 (taken skips +8 over a distinct
+    // power-of-two bit marker so each branch outcome is uniquely observable in x31):
+    for (idx, &f3) in [0b000u32, 0b001, 0b100, 0b101, 0b110, 0b111]
+        .iter()
+        .enumerate()
+    {
+        template.push(enc_b(8, 2, 1, f3));
+        template.push(enc_i(1i32 << idx, 31, 0, 31, 0x13)); // executed only when NOT taken
+    }
+
+    let program_bytes = ExtensionParityCase::encode_words(&template);
+    let mut pairs_checked = 0usize;
+    for &a in EDGE_PAIR_POOL {
+        for &b in EDGE_PAIR_POOL {
+            let mut initial_regs = [0u64; 32];
+            initial_regs[1] = a;
+            initial_regs[2] = b;
+            initial_regs[30] = ruscv_sim::ext::testing::DEFAULT_PARITY_RAM_BASE + 0x2000;
+            let summary = assert_fast_vs_single_step_parity(&ExtensionParityCase {
+                isa: IsaProfile::Rv64imafdc,
+                initial_regs,
+                program_bytes: program_bytes.clone(),
+                expect_fast_batch_exec: true,
+                test_sv39: false,
+                ..Default::default()
+            });
+            assert!(
+                summary.bare_fast_batch_executed > 0,
+                "pair ({a:#x}, {b:#x}): expected fast batch execution"
+            );
+            assert_eq!(summary.regs[0], 0);
+            pairs_checked += 1;
+        }
+    }
+    assert_eq!(pairs_checked, EDGE_PAIR_POOL.len() * EDGE_PAIR_POOL.len());
+}

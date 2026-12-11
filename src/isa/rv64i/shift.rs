@@ -4,6 +4,24 @@ use crate::core::CoreState;
 use crate::decode::{DecodedInstruction, Funct3};
 use crate::execute::ExecuteError;
 
+/// Evaluate RV64I 64-bit shift left logical (`SLL` / `SLLI`).
+#[inline(always)]
+pub fn eval_sll(a: u64, shamt: u32) -> u64 {
+    a.wrapping_shl(shamt & 0x3F)
+}
+
+/// Evaluate RV64I 64-bit shift right logical (`SRL` / `SRLI`).
+#[inline(always)]
+pub fn eval_srl(a: u64, shamt: u32) -> u64 {
+    a.wrapping_shr(shamt & 0x3F)
+}
+
+/// Evaluate RV64I 64-bit shift right arithmetic (`SRA` / `SRAI`).
+#[inline(always)]
+pub fn eval_sra(a: u64, shamt: u32) -> u64 {
+    (a as i64).wrapping_shr(shamt & 0x3F) as u64
+}
+
 /// Execute RV64I R-type shift operations (`SLL`, `SRL`, `SRA`).
 #[inline]
 pub fn exec_shift(
@@ -18,11 +36,11 @@ pub fn exec_shift(
     };
 
     let a = state.regs[rs1 as usize];
-    let shamt = (state.regs[rs2 as usize] & 0x3F) as u32;
+    let shamt = state.regs[rs2 as usize] as u32;
     let result = match (funct3, funct7) {
-        (Funct3::Sll, 0) => a.wrapping_shl(shamt),
-        (Funct3::SrlSra, 0) => a.wrapping_shr(shamt),
-        (Funct3::SrlSra, 0x20) => (a as i64).wrapping_shr(shamt) as u64,
+        (Funct3::Sll, 0) => eval_sll(a, shamt),
+        (Funct3::SrlSra, 0) => eval_srl(a, shamt),
+        (Funct3::SrlSra, 0x20) => eval_sra(a, shamt),
         (Funct3::Sll | Funct3::SrlSra, _) => return Err(ExecuteError::IllegalInstruction),
         _ => return Err(ExecuteError::InvalidOperation),
     };
@@ -47,15 +65,14 @@ pub fn exec_shift_imm(
     };
 
     let a = state.regs[rs1 as usize];
-    let shamt = imm & 0x3F;
     let result = match funct3 {
         Funct3::Sll => match instr.funct7 {
             Some(f7) if (f7 & 0x7E) != 0 => return Err(ExecuteError::IllegalInstruction),
-            _ => a.wrapping_shl(shamt),
+            _ => eval_sll(a, imm),
         },
         Funct3::SrlSra => match instr.funct7 {
-            Some(f7) if (f7 & 0x7E) == 0 => a.wrapping_shr(shamt),
-            Some(f7) if (f7 & 0x7E) == 0x20 => (a as i64).wrapping_shr(shamt) as u64,
+            Some(f7) if (f7 & 0x7E) == 0 => eval_srl(a, imm),
+            Some(f7) if (f7 & 0x7E) == 0x20 => eval_sra(a, imm),
             Some(_) => return Err(ExecuteError::IllegalInstruction),
             None => return Err(ExecuteError::InvalidOperation),
         },

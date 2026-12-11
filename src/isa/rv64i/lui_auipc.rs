@@ -4,6 +4,18 @@ use crate::core::CoreState;
 use crate::decode::DecodedInstruction;
 use crate::execute::ExecuteError;
 
+/// Evaluate `LUI` (sign-extended 32-bit upper immediate).
+#[inline(always)]
+pub fn eval_lui(imm: i32) -> u64 {
+    imm as i64 as u64
+}
+
+/// Evaluate `AUIPC` (`pc + sign-extended 32-bit upper immediate`).
+#[inline(always)]
+pub fn eval_auipc(pc: u64, imm: i32) -> u64 {
+    pc.wrapping_add(imm as i64 as u64)
+}
+
 /// Execute `LUI` (sign-extended 32-bit upper immediate into `rd`).
 #[inline]
 pub fn exec_lui(
@@ -15,7 +27,7 @@ pub fn exec_lui(
         return Err(ExecuteError::InvalidOperation);
     };
     if rd != 0 {
-        state.regs[rd as usize] = (imm as i32) as i64 as u64;
+        state.regs[rd as usize] = eval_lui(imm as i32);
     }
     Ok(())
 }
@@ -31,7 +43,7 @@ pub fn exec_auipc(
         return Err(ExecuteError::InvalidOperation);
     };
     if rd != 0 {
-        state.regs[rd as usize] = state.pc.wrapping_add((imm as i32) as i64 as u64);
+        state.regs[rd as usize] = eval_auipc(state.pc, imm as i32);
     }
     Ok(())
 }

@@ -4,6 +4,48 @@ use crate::core::CoreState;
 use crate::decode::{DecodedInstruction, Funct3};
 use crate::execute::ExecuteError;
 
+/// Evaluate RV64I `ADD` / `ADDI`.
+#[inline(always)]
+pub fn eval_add(a: u64, b: u64) -> u64 {
+    a.wrapping_add(b)
+}
+
+/// Evaluate RV64I `SUB`.
+#[inline(always)]
+pub fn eval_sub(a: u64, b: u64) -> u64 {
+    a.wrapping_sub(b)
+}
+
+/// Evaluate RV64I `SLT` / `SLTI` (signed less-than).
+#[inline(always)]
+pub fn eval_slt(a: u64, b: u64) -> u64 {
+    u64::from((a as i64) < (b as i64))
+}
+
+/// Evaluate RV64I `SLTU` / `SLTIU` (unsigned less-than).
+#[inline(always)]
+pub fn eval_sltu(a: u64, b: u64) -> u64 {
+    u64::from(a < b)
+}
+
+/// Evaluate RV64I `XOR` / `XORI`.
+#[inline(always)]
+pub fn eval_xor(a: u64, b: u64) -> u64 {
+    a ^ b
+}
+
+/// Evaluate RV64I `OR` / `ORI`.
+#[inline(always)]
+pub fn eval_or(a: u64, b: u64) -> u64 {
+    a | b
+}
+
+/// Evaluate RV64I `AND` / `ANDI`.
+#[inline(always)]
+pub fn eval_and(a: u64, b: u64) -> u64 {
+    a & b
+}
+
 /// Execute RV64I R-type ALU operations (`ADD`/`SUB`/`SLT`/`SLTU`/`XOR`/`OR`/`AND`).
 #[inline]
 pub fn exec_op(
@@ -20,13 +62,13 @@ pub fn exec_op(
     let a = state.regs[rs1 as usize];
     let b = state.regs[rs2 as usize];
     let result = match funct3 {
-        Funct3::AddSub if funct7 == 0 => a.wrapping_add(b),
-        Funct3::AddSub if funct7 == 0x20 => a.wrapping_sub(b),
-        Funct3::Slt if funct7 == 0 => u64::from((a as i64) < (b as i64)),
-        Funct3::Sltu if funct7 == 0 => u64::from(a < b),
-        Funct3::Xor if funct7 == 0 => a ^ b,
-        Funct3::Or if funct7 == 0 => a | b,
-        Funct3::And if funct7 == 0 => a & b,
+        Funct3::AddSub if funct7 == 0 => eval_add(a, b),
+        Funct3::AddSub if funct7 == 0x20 => eval_sub(a, b),
+        Funct3::Slt if funct7 == 0 => eval_slt(a, b),
+        Funct3::Sltu if funct7 == 0 => eval_sltu(a, b),
+        Funct3::Xor if funct7 == 0 => eval_xor(a, b),
+        Funct3::Or if funct7 == 0 => eval_or(a, b),
+        Funct3::And if funct7 == 0 => eval_and(a, b),
         _ => return Err(ExecuteError::IllegalInstruction),
     };
 
@@ -52,12 +94,12 @@ pub fn exec_op_imm(
     let imm_i = ((imm as i32) << 20 >> 20) as i64;
     let imm_u = imm_i as u64;
     let result = match funct3 {
-        Funct3::AddSub => state.regs[rs1 as usize].wrapping_add(imm_u),
-        Funct3::Slt => u64::from((state.regs[rs1 as usize] as i64) < imm_i),
-        Funct3::Sltu => u64::from(state.regs[rs1 as usize] < imm_u),
-        Funct3::Xor => state.regs[rs1 as usize] ^ imm_u,
-        Funct3::Or => state.regs[rs1 as usize] | imm_u,
-        Funct3::And => state.regs[rs1 as usize] & imm_u,
+        Funct3::AddSub => eval_add(state.regs[rs1 as usize], imm_u),
+        Funct3::Slt => eval_slt(state.regs[rs1 as usize], imm_u),
+        Funct3::Sltu => eval_sltu(state.regs[rs1 as usize], imm_u),
+        Funct3::Xor => eval_xor(state.regs[rs1 as usize], imm_u),
+        Funct3::Or => eval_or(state.regs[rs1 as usize], imm_u),
+        Funct3::And => eval_and(state.regs[rs1 as usize], imm_u),
         _ => return Err(ExecuteError::InvalidOperation),
     };
 

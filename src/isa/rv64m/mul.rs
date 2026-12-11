@@ -6,6 +6,30 @@ use crate::decode::DecodedInstruction;
 use crate::execute::ExecuteError;
 use crate::memory::MemoryInterface;
 
+/// Evaluate RV64M `MUL` (lower 64 bits).
+#[inline(always)]
+pub fn eval_mul(a: u64, b: u64) -> u64 {
+    a.wrapping_mul(b)
+}
+
+/// Evaluate RV64M `MULH` (signed × signed, upper 64 bits).
+#[inline(always)]
+pub fn eval_mulh(a: u64, b: u64) -> u64 {
+    (((a as i64 as i128) * (b as i64 as i128)) >> 64) as u64
+}
+
+/// Evaluate RV64M `MULHU` (unsigned × unsigned, upper 64 bits).
+#[inline(always)]
+pub fn eval_mulhu(a: u64, b: u64) -> u64 {
+    (((a as u128) * (b as u128)) >> 64) as u64
+}
+
+/// Evaluate RV64M `MULHSU` (signed × unsigned, upper 64 bits).
+#[inline(always)]
+pub fn eval_mulhsu(a: u64, b: u64) -> u64 {
+    (((a as i64 as i128) * (b as u128 as i128)) >> 64) as u64
+}
+
 /// MUL - Multiply lower 64 bits (RV64M).
 #[inline]
 pub fn exec_mul(
@@ -13,7 +37,7 @@ pub fn exec_mul(
     state: &mut CoreState,
     _mem: &mut dyn MemoryInterface,
 ) -> Result<(), ExecuteError> {
-    exec_rr(instr, state, u64::wrapping_mul)
+    exec_rr(instr, state, eval_mul)
 }
 
 /// MULH - Multiply signed × signed, upper 64 bits (RV64M).
@@ -23,9 +47,7 @@ pub fn exec_mulh(
     state: &mut CoreState,
     _mem: &mut dyn MemoryInterface,
 ) -> Result<(), ExecuteError> {
-    exec_rr(instr, state, |a, b| {
-        (((a as i64 as i128) * (b as i64 as i128)) >> 64) as u64
-    })
+    exec_rr(instr, state, eval_mulh)
 }
 
 /// MULHU - Multiply unsigned × unsigned, upper 64 bits (RV64M).
@@ -35,9 +57,7 @@ pub fn exec_mulhu(
     state: &mut CoreState,
     _mem: &mut dyn MemoryInterface,
 ) -> Result<(), ExecuteError> {
-    exec_rr(instr, state, |a, b| {
-        (((a as u128) * (b as u128)) >> 64) as u64
-    })
+    exec_rr(instr, state, eval_mulhu)
 }
 
 /// MULHSU - Multiply signed × unsigned, upper 64 bits (RV64M).
@@ -47,9 +67,7 @@ pub fn exec_mulhsu(
     state: &mut CoreState,
     _mem: &mut dyn MemoryInterface,
 ) -> Result<(), ExecuteError> {
-    exec_rr(instr, state, |a, b| {
-        (((a as i64 as i128) * (b as u128 as i128)) >> 64) as u64
-    })
+    exec_rr(instr, state, eval_mulhsu)
 }
 
 #[cfg(test)]

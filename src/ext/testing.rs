@@ -129,6 +129,23 @@ impl ExtensionParityCase {
     }
 }
 
+/// Summary of a fast-batch vs. single-step A/B differential run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FastParitySummary {
+    /// Total instructions retired inside `run_fast_batch_on_ram` in bare mode.
+    pub bare_fast_batch_executed: u64,
+    /// Total instructions retired inside `run_fast_batch_on_ram` in Sv39 mode (0 if `test_sv39 == false`).
+    pub sv39_fast_batch_executed: u64,
+    /// Final architectural `pc` (verified equal across both runners).
+    pub pc: u64,
+    /// Final `x0..x31` register file (verified equal across both runners).
+    pub regs: [u64; 32],
+    /// Final `minstret` CSR (verified equal across both runners).
+    pub minstret: u64,
+    /// Final `mcycle` CSR (verified equal across both runners).
+    pub mcycle: u64,
+}
+
 /// Runs `case` through both authoritative single-step (`RiscvCore::step_transition(false)`) and
 /// `RiscvCore::run_fast_batch_on_ram` on bare native RAM (and optionally identity-mapped Sv39
 /// paged RAM when `case.test_sv39` is `true`), asserting exact bit-for-bit architectural parity.
@@ -139,9 +156,37 @@ pub fn assert_extension_fast_vs_single_step_parity(case: &ExtensionParityCase) {
     );
     let aligned_ram_size = case.ram_size.max(case.program_bytes.len()).div_ceil(4096) * 4096;
 
-    run_parity_mode(case, aligned_ram_size, false);
+    run_parity_mode(case, aligned_ram_size, false, true);
     if case.test_sv39 {
-        run_parity_mode(case, aligned_ram_size, true);
+        run_parity_mode(case, aligned_ram_size, true, true);
+    }
+}
+
+/// Runs `case` through both authoritative single-step (`RiscvCore::step_transition(false)`) and
+/// `RiscvCore::run_fast_batch_on_ram` on bare native RAM (and optionally identity-mapped Sv39
+/// paged RAM when `case.test_sv39` is `true`), asserting exact bit-for-bit architectural parity
+/// (`regs`, `pc`, `minstret`, `mcycle`, CSRs, and RAM) for base ISA / mixed programs without
+/// requiring target extension instruction claims.
+pub fn assert_fast_vs_single_step_parity(case: &ExtensionParityCase) -> FastParitySummary {
+    assert!(
+        !case.program_bytes.is_empty(),
+        "ExtensionParityCase::program_bytes must not be empty"
+    );
+    let aligned_ram_size = case.ram_size.max(case.program_bytes.len()).div_ceil(4096) * 4096;
+
+    let bare = run_parity_mode(case, aligned_ram_size, false, false);
+    let sv39_fast_batch_executed = if case.test_sv39 {
+        run_parity_mode(case, aligned_ram_size, true, false).0
+    } else {
+        0
+    };
+    FastParitySummary {
+        bare_fast_batch_executed: bare.0,
+        sv39_fast_batch_executed,
+        pc: bare.1,
+        regs: bare.2,
+        minstret: bare.3,
+        mcycle: bare.4,
     }
 }
 
@@ -311,7 +356,12 @@ fn is_target_extension_instruction(
     }
 }
 
-fn run_parity_mode(case: &ExtensionParityCase, aligned_ram_size: usize, sv39: bool) {
+fn run_parity_mode(
+    case: &ExtensionParityCase,
+    aligned_ram_size: usize,
+    sv39: bool,
+    require_target_ext: bool,
+) -> (u64, u64, [u64; 32], u64, u64) {
     let mode_label = if sv39 { "sv39" } else { "bare" };
     let pt_bytes = sv39.then(|| {
         build_sv39_identity_tables(
@@ -334,6 +384,7 @@ fn run_parity_mode(case: &ExtensionParityCase, aligned_ram_size: usize, sv39: bo
 
     // 1. Fast-batch runner (with authoritative single-step fallback on bail-out).
     let mut fast_fallback_target_ext_retired = 0u64;
+    let mut fast_batch_executed = 0u64;
     let mut fast_turns = 0u64;
     let mut fast_trapped = false;
     while fast_core.state().pc != end_pc {
@@ -383,6 +434,7 @@ fn run_parity_mode(case: &ExtensionParityCase, aligned_ram_size: usize, sv39: bo
             fast_core.tlb_advance_ram_write_gen(pre_gen, pre_gen.wrapping_add(1));
         }
         if outcome.executed > 0 {
+            fast_batch_executed += outcome.executed;
             fast_turns += outcome.executed;
             continue;
         }
@@ -471,19 +523,31 @@ fn run_parity_mode(case: &ExtensionParityCase, aligned_ram_size: usize, sv39: bo
 
     let fast_batch_target_ext_executed =
         step_target_ext_retired.saturating_sub(fast_fallback_target_ext_retired);
-    if case.expect_fast_batch_exec {
+    if require_target_ext {
+        if case.expect_fast_batch_exec {
+            assert!(
+                step_target_ext_retired > 0,
+                "[{mode_label}] expect_fast_batch_exec=true requires at least one target extension instruction to retire"
+            );
+            assert!(
+                fast_batch_target_ext_executed > 0,
+                "[{mode_label}] expected run_fast_batch_on_ram to retire > 0 target extension instructions in-batch (step retired {step_target_ext_retired}, fast fallback retired {fast_fallback_target_ext_retired})"
+            );
+        } else {
+            assert_eq!(
+                fast_batch_target_ext_executed, 0,
+                "[{mode_label}] expected target extension instructions to bail out of run_fast_batch_on_ram (in-batch target ext executed == 0), got {fast_batch_target_ext_executed}"
+            );
+        }
+    } else if case.expect_fast_batch_exec {
         assert!(
-            step_target_ext_retired > 0,
-            "[{mode_label}] expect_fast_batch_exec=true requires at least one target extension instruction to retire"
-        );
-        assert!(
-            fast_batch_target_ext_executed > 0,
-            "[{mode_label}] expected run_fast_batch_on_ram to retire > 0 target extension instructions in-batch (step retired {step_target_ext_retired}, fast fallback retired {fast_fallback_target_ext_retired})"
+            fast_batch_executed > 0,
+            "[{mode_label}] expected run_fast_batch_on_ram to retire > 0 instructions in-batch"
         );
     } else {
         assert_eq!(
-            fast_batch_target_ext_executed, 0,
-            "[{mode_label}] expected target extension instructions to bail out of run_fast_batch_on_ram (in-batch target ext executed == 0), got {fast_batch_target_ext_executed}"
+            fast_batch_executed, 0,
+            "[{mode_label}] expected instructions to bail out of run_fast_batch_on_ram (executed == 0), got {fast_batch_executed}"
         );
     }
 
@@ -496,6 +560,24 @@ fn run_parity_mode(case: &ExtensionParityCase, aligned_ram_size: usize, sv39: bo
         &step_ram,
         total_ram_size,
     );
+
+    let minstret = fast_core
+        .state()
+        .csr
+        .read_as_machine(machine::MINSTRET)
+        .unwrap();
+    let mcycle = fast_core
+        .state()
+        .csr
+        .read_as_machine(machine::MCYCLE)
+        .unwrap();
+    (
+        fast_batch_executed,
+        fast_core.state().pc,
+        fast_core.state().regs,
+        minstret,
+        mcycle,
+    )
 }
 
 fn assert_architectural_parity(
