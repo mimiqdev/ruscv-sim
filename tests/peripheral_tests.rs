@@ -3,7 +3,6 @@
 //! 测试 CLINT、PLIC、UART 等外设功能
 
 use ruscv_sim::peripherals::*;
-use ruscv_sim::tlm::*;
 
 // ============================================================================
 // CLINT 测试 (8 tests)
@@ -98,54 +97,8 @@ fn test_clint_software_interrupt_generation() {
     assert_eq!(clint.read_msip(0), Some(0));
 }
 
-#[test]
-fn test_clint_time_update() {
-    let mut clint = Clint::new(0x0200_0000, 1, 1_000_000); // 1MHz
-
-    // Set initial time
-    clint.last_update_time = ScTime::zero();
-
-    // Update 1ms
-    let current_time = ScTime::from_milliseconds(1);
-    clint.update_mtime(current_time);
-
-    // 1MHz clock, 1ms = 1000 ticks
-    assert_eq!(clint.read_mtime(), 1000);
-}
-
-#[test]
-fn test_clint_tlm_interface() {
-    let mut clint = Clint::new(0x0200_0000, 2, 10_000_000);
-
-    // Test write via TLM
-    let write_data = vec![0x78, 0x56, 0x34, 0x12];
-    let mut write_trans = TlmGenericPayload::with_data(
-        TlmCommand::Write,
-        0x0200_0000 + clint::reg_offset::MTIME,
-        write_data,
-    );
-    let mut delay = ScTime::zero();
-
-    assert!(clint.b_transport(&mut write_trans, &mut delay).is_ok());
-
-    // Test read via TLM
-    let mut read_trans =
-        TlmGenericPayload::new(TlmCommand::Read, 0x0200_0000 + clint::reg_offset::MTIME, 4);
-    delay = ScTime::zero();
-
-    assert!(clint.b_transport(&mut read_trans, &mut delay).is_ok());
-
-    let value = u32::from_le_bytes([
-        read_trans.data()[0],
-        read_trans.data()[1],
-        read_trans.data()[2],
-        read_trans.data()[3],
-    ]);
-    assert_eq!(value, 0x12345678);
-}
-
 // ============================================================================
-// PLIC 测试 (7 tests)
+// PLIC 测试 (6 tests)
 // ============================================================================
 
 #[test]
@@ -262,32 +215,8 @@ fn test_plic_priority_arbitration() {
     assert_eq!(claimed, 2);
 }
 
-#[test]
-fn test_plic_tlm_interface() {
-    let mut plic = Plic::new(0x0C00_0000, 32, 2);
-
-    // Write priority
-    let write_data = vec![0x05, 0x00, 0x00, 0x00];
-    let mut write_trans = TlmGenericPayload::with_data(
-        TlmCommand::Write,
-        0x0C00_0000 + 4, // Source 1 priority
-        write_data,
-    );
-    let mut delay = ScTime::zero();
-
-    assert!(plic.b_transport(&mut write_trans, &mut delay).is_ok());
-    assert_eq!(plic.read_priority(1), 5);
-
-    // Read priority
-    let mut read_trans = TlmGenericPayload::new(TlmCommand::Read, 0x0C00_0000 + 4, 4);
-    delay = ScTime::zero();
-
-    assert!(plic.b_transport(&mut read_trans, &mut delay).is_ok());
-    assert_eq!(read_trans.data()[0], 5);
-}
-
 // ============================================================================
-// UART 16550 测试 (8 tests)
+// UART 16550 测试 (7 tests)
 // ============================================================================
 
 #[test]
@@ -401,31 +330,8 @@ fn test_uart_interrupt_handling() {
     );
 }
 
-#[test]
-fn test_uart_tlm_interface() {
-    let mut uart = Uart16550::new(0x1000_0000);
-
-    // Receive data
-    uart.receive_byte(0x42);
-
-    // Read via TLM
-    let mut read_trans = TlmGenericPayload::new(TlmCommand::Read, 0x1000_0000, 1);
-    let mut delay = ScTime::zero();
-
-    assert!(uart.b_transport(&mut read_trans, &mut delay).is_ok());
-    assert_eq!(read_trans.data()[0], 0x42);
-
-    // Write via TLM
-    let write_data = vec![0x55];
-    let mut write_trans = TlmGenericPayload::with_data(TlmCommand::Write, 0x1000_0000, write_data);
-    delay = ScTime::zero();
-
-    assert!(uart.b_transport(&mut write_trans, &mut delay).is_ok());
-    assert_eq!(uart.tx_fifo_data(), &[0x55]);
-}
-
 // ============================================================================
-// 综合外设测试 (补充到 20+ 个测试)
+// 综合外设测试
 // ============================================================================
 
 #[test]

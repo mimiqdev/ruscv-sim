@@ -10,9 +10,7 @@
 //! `mtime` 使用 `AtomicU64` 实现，支持多线程安全访问。其他寄存器在单线程模拟环境下
 //! 通过 `&mut self` 保证独占访问。如需跨线程共享 CLINT，请使用 `Arc<Mutex<Clint>>`。
 
-use crate::tlm::{
-    AddressRange, ScTime, TlmCommand, TlmError, TlmGenericPayload, TlmResponseStatus, TlmTarget,
-};
+use crate::peripherals::PeripheralError;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// CLINT 寄存器偏移
@@ -66,8 +64,6 @@ pub struct Clint {
     software_interrupt_cb: Option<SoftwareInterruptCallback>,
     /// 时钟频率（Hz）
     clock_freq: u64,
-    /// 上次更新的模拟时间
-    pub last_update_time: ScTime,
 }
 
 impl std::fmt::Debug for Clint {
@@ -89,7 +85,6 @@ impl std::fmt::Debug for Clint {
                 &self.software_interrupt_cb.is_some(),
             )
             .field("clock_freq", &self.clock_freq)
-            .field("last_update_time", &self.last_update_time)
             .finish()
     }
 }
@@ -120,7 +115,6 @@ impl Clint {
             timer_interrupt_cb: None,
             software_interrupt_cb: None,
             clock_freq,
-            last_update_time: ScTime::zero(),
         }
     }
 
@@ -262,23 +256,6 @@ impl Clint {
         }
     }
 
-    /// 更新 mtime（基于时间差，原子操作）
-    ///
-    /// 使用 `fetch_add` 原子操作增加 mtime 值。
-    /// 此方法线程安全，可在多线程环境中调用。
-    pub fn update_mtime(&mut self, current_time: ScTime) {
-        let delta_ns = current_time.to_nanoseconds() - self.last_update_time.to_nanoseconds();
-        let ticks = (delta_ns * self.clock_freq) / 1_000_000_000;
-
-        if ticks > 0 {
-            // 使用 fetch_add 原子操作，Relaxed 序在单线程模拟中足够
-            self.mtime.fetch_add(ticks, Ordering::Relaxed);
-            self.update_timer_interrupts();
-        }
-
-        self.last_update_time = current_time;
-    }
-
     /// 更新所有 Hart 的定时器中断状态
     fn update_timer_interrupts(&mut self) {
         for hart_id in 0..self.num_harts {
@@ -321,7 +298,7 @@ impl Clint {
         }
     }
 
-    pub(crate) fn read_mapped(&self, offset: u64, size: usize) -> Result<u64, TlmError> {
+    pub(crate) fn read_mapped(&self, offset: u64, size: usize) -> Result<u64, PeripheralError> {
         self.read_reg(offset, size)
     }
 
@@ -330,7 +307,7 @@ impl Clint {
         offset: u64,
         value: u64,
         size: usize,
-    ) -> Result<(), TlmError> {
+    ) -> Result<(), PeripheralError> {
         self.write_reg(offset, value, size)
     }
 
@@ -349,16 +326,18 @@ impl Clint {
     }
 
     /// 读取寄存器（内部实现）
-    fn read_reg(&self, offset: u64, size: usize) -> Result<u64, TlmError> {
+    fn read_reg(&self, offset: u64, size: usize) -> Result<u64, PeripheralError> {
         match size {
             4 => self.read_reg32(offset).map(|v| v as u64),
             8 => self.read_reg64(offset),
-            _ => Err(TlmError::InvalidLength(size)),
+            _ => Err(PeripheralError::InvalidParameter(format!(
+                "invalid CLINT access width: {size}"
+            ))),
         }
     }
 
     /// 读取 32 位寄存器
-    fn read_reg32(&self, offset: u64) -> Result<u32, TlmError> {
+    fn read_reg32(&self, offset: u64) -> Result<u32, PeripheralError> {
         // MSIP 寄存器 (每个 Hart 4 字节)
         if offset < reg_offset::MSIP_BASE + (self.num_harts as u64 * 4) {
             let hart_id = (offset / 4) as u32;
@@ -390,7 +369,7 @@ impl Clint {
     }
 
     /// 读取 64 位寄存器
-    fn read_reg64(&self, offset: u64) -> Result<u64, TlmError> {
+    fn read_reg64(&self, offset: u64) -> Result<u64, PeripheralError> {
         // MTIMECMP 寄存器 (每个 Hart 8 字节)
         if offset >= reg_offset::MTIMECMP_BASE
             && offset < reg_offset::MTIMECMP_BASE + (self.num_harts as u64 * 8)
@@ -411,16 +390,18 @@ impl Clint {
     }
 
     /// 写入寄存器（内部实现）
-    fn write_reg(&mut self, offset: u64, value: u64, size: usize) -> Result<(), TlmError> {
+    fn write_reg(&mut self, offset: u64, value: u64, size: usize) -> Result<(), PeripheralError> {
         match size {
             4 => self.write_reg32(offset, value as u32),
             8 => self.write_reg64(offset, value),
-            _ => Err(TlmError::InvalidLength(size)),
+            _ => Err(PeripheralError::InvalidParameter(format!(
+                "invalid CLINT access width: {size}"
+            ))),
         }
     }
 
     /// 写入 32 位寄存器
-    fn write_reg32(&mut self, offset: u64, value: u32) -> Result<(), TlmError> {
+    fn write_reg32(&mut self, offset: u64, value: u32) -> Result<(), PeripheralError> {
         // MSIP 寄存器
         if offset < reg_offset::MSIP_BASE + (self.num_harts as u64 * 4) {
             let hart_id = (offset / 4) as u32;
@@ -458,7 +439,7 @@ impl Clint {
     }
 
     /// 写入 64 位寄存器
-    fn write_reg64(&mut self, offset: u64, value: u64) -> Result<(), TlmError> {
+    fn write_reg64(&mut self, offset: u64, value: u64) -> Result<(), PeripheralError> {
         // MTIMECMP 寄存器
         if offset >= reg_offset::MTIMECMP_BASE
             && offset < reg_offset::MTIMECMP_BASE + (self.num_harts as u64 * 8)
@@ -477,59 +458,6 @@ impl Clint {
         // 其他情况，分成两个 32 位写入
         self.write_reg32(offset, value as u32)?;
         self.write_reg32(offset + 4, (value >> 32) as u32)
-    }
-}
-
-impl TlmTarget for Clint {
-    fn b_transport(
-        &mut self,
-        trans: &mut TlmGenericPayload,
-        _delay: &mut ScTime,
-    ) -> Result<(), TlmError> {
-        let addr = trans.address();
-
-        // 检查地址范围
-        if addr < self.base_addr || addr >= self.base_addr + CLINT_SIZE as u64 {
-            trans.set_response_status(TlmResponseStatus::InvalidAddress);
-            return Err(TlmError::InvalidAddress64(addr));
-        }
-
-        let offset = addr - self.base_addr;
-
-        match trans.command() {
-            TlmCommand::Read => {
-                let size = trans.data_length();
-                let value = self.read_reg(offset, size)?;
-
-                // 将值写入数据缓冲区
-                for i in 0..size.min(8) {
-                    trans.data_mut()[i] = ((value >> (i * 8)) & 0xFF) as u8;
-                }
-
-                trans.set_response_status(TlmResponseStatus::Ok);
-            }
-            TlmCommand::Write => {
-                let size = trans.data_length();
-                let mut value: u64 = 0;
-
-                // 从数据缓冲区读取值
-                for i in 0..size.min(8) {
-                    value |= (trans.data()[i] as u64) << (i * 8);
-                }
-
-                self.write_reg(offset, value, size)?;
-                trans.set_response_status(TlmResponseStatus::Ok);
-            }
-        }
-
-        Ok(())
-    }
-
-    fn get_address_ranges(&self) -> Vec<AddressRange> {
-        vec![AddressRange::new(
-            self.base_addr,
-            self.base_addr + CLINT_SIZE as u64 - 1,
-        )]
     }
 }
 

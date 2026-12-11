@@ -7,10 +7,6 @@
 //! - 中断阈值
 //! - 中断完成通知
 
-use crate::tlm::{
-    AddressRange, ScTime, TlmCommand, TlmError, TlmGenericPayload, TlmResponseStatus, TlmTarget,
-};
-
 /// PLIC 寄存器偏移
 pub mod reg_offset {
     /// 中断优先级基址（每个中断源 4 字节）
@@ -427,7 +423,7 @@ impl Plic {
             }
             return 0;
         }
-        self.read_reg(offset, 4).unwrap_or(0) as u32
+        self.read_reg(offset)
     }
 
     /// Four-byte native write. Returns whether this address completed a context,
@@ -437,7 +433,7 @@ impl Plic {
             self.calculate_reg_addr(offset),
             RegAddr::ClaimComplete(context_id) if context_id < self.num_contexts
         );
-        let _ = self.write_reg(offset, value);
+        self.write_reg(offset, value);
         complete
     }
 
@@ -480,51 +476,40 @@ impl Plic {
     }
 
     /// 读取寄存器
-    fn read_reg(&self, offset: u64, size: usize) -> Result<u64, TlmError> {
-        if size == 4 {
-            match self.calculate_reg_addr(offset) {
-                RegAddr::Priority(irq_id) => Ok(self.read_priority(irq_id) as u64),
-                RegAddr::Pending(word_idx) => Ok(self.read_pending_reg(word_idx) as u64),
-                RegAddr::Enable(context_id, word_idx) => {
-                    Ok(self.read_enable(context_id, word_idx) as u64)
-                }
-                RegAddr::Threshold(context_id) => Ok(self.read_threshold(context_id) as u64),
-                RegAddr::ClaimComplete(_context_id) => {
-                    // Claim 是可变操作，这里只返回 0
-                    Ok(0)
-                }
-                RegAddr::Invalid => Ok(0),
+    fn read_reg(&self, offset: u64) -> u32 {
+        match self.calculate_reg_addr(offset) {
+            RegAddr::Priority(irq_id) => self.read_priority(irq_id),
+            RegAddr::Pending(word_idx) => self.read_pending_reg(word_idx),
+            RegAddr::Enable(context_id, word_idx) => self.read_enable(context_id, word_idx),
+            RegAddr::Threshold(context_id) => self.read_threshold(context_id),
+            RegAddr::ClaimComplete(_context_id) => {
+                // Claim 是可变操作，这里只返回 0
+                0
             }
-        } else {
-            Err(TlmError::InvalidLength(size))
+            RegAddr::Invalid => 0,
         }
     }
 
     /// 写入寄存器
-    fn write_reg(&mut self, offset: u64, value: u32) -> Result<(), TlmError> {
+    fn write_reg(&mut self, offset: u64, value: u32) {
         match self.calculate_reg_addr(offset) {
             RegAddr::Priority(irq_id) => {
                 self.write_priority(irq_id, value);
-                Ok(())
             }
             RegAddr::Pending(_) => {
                 // 挂起位是只读的，忽略写操作
-                Ok(())
             }
             RegAddr::Enable(context_id, word_idx) => {
                 self.write_enable(context_id, word_idx, value);
-                Ok(())
             }
             RegAddr::Threshold(context_id) => {
                 self.write_threshold(context_id, value);
-                Ok(())
             }
             RegAddr::ClaimComplete(context_id) => {
                 // 完成中断
                 self.complete_interrupt(context_id, value);
-                Ok(())
             }
-            RegAddr::Invalid => Ok(()),
+            RegAddr::Invalid => {}
         }
     }
 }
@@ -538,70 +523,6 @@ enum RegAddr {
     Threshold(u32),
     ClaimComplete(u32),
     Invalid,
-}
-
-impl TlmTarget for Plic {
-    fn b_transport(
-        &mut self,
-        trans: &mut TlmGenericPayload,
-        _delay: &mut ScTime,
-    ) -> Result<(), TlmError> {
-        let addr = trans.address();
-
-        // 检查地址范围
-        if addr < self.base_addr || addr >= self.base_addr + PLIC_SIZE as u64 {
-            trans.set_response_status(TlmResponseStatus::InvalidAddress);
-            return Err(TlmError::InvalidAddress64(addr));
-        }
-
-        let offset = addr - self.base_addr;
-
-        match trans.command() {
-            TlmCommand::Read => {
-                // Claim 操作需要在可变上下文中执行
-                let is_claim = matches!(
-                    self.calculate_reg_addr(offset),
-                    RegAddr::ClaimComplete(context_id) if context_id < self.num_contexts
-                );
-
-                if is_claim {
-                    // 处理 Claim
-                    let context_id =
-                        ((offset - reg_offset::THRESHOLD_BASE) / reg_offset::CONTEXT_STRIDE) as u32;
-                    let irq_id = self.claim_interrupt(context_id);
-
-                    for i in 0..trans.data_length().min(4) {
-                        trans.data_mut()[i] = ((irq_id >> (i * 8)) & 0xFF) as u8;
-                    }
-                } else {
-                    let value = self.read_reg(offset, trans.data_length())?;
-                    for i in 0..trans.data_length().min(8) {
-                        trans.data_mut()[i] = ((value >> (i * 8)) & 0xFF) as u8;
-                    }
-                }
-
-                trans.set_response_status(TlmResponseStatus::Ok);
-            }
-            TlmCommand::Write => {
-                let mut value: u32 = 0;
-                for i in 0..trans.data_length().min(4) {
-                    value |= (trans.data()[i] as u32) << (i * 8);
-                }
-
-                self.write_reg(offset, value)?;
-                trans.set_response_status(TlmResponseStatus::Ok);
-            }
-        }
-
-        Ok(())
-    }
-
-    fn get_address_ranges(&self) -> Vec<AddressRange> {
-        vec![AddressRange::new(
-            self.base_addr,
-            self.base_addr + PLIC_SIZE as u64 - 1,
-        )]
-    }
 }
 
 #[cfg(test)]

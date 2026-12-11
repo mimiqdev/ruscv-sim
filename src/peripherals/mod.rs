@@ -10,19 +10,14 @@
 //!
 //! ```
 //! use ruscv_sim::peripherals::{Clint, Plic, Uart16550};
-//! use ruscv_sim::tlm::{TlmBus, ArbitrationPolicy, AddressRange};
-//! use std::sync::{Arc, Mutex};
 //!
 //! // 创建外设
-//! let clint = Arc::new(Mutex::new(Clint::new(0x0200_0000, 4, 10_000_000)));
-//! let plic = Arc::new(Mutex::new(Plic::new(0x0C00_0000, 32, 8)));
-//! let uart = Arc::new(Mutex::new(Uart16550::new(0x1000_0000)));
-//!
-//! // 添加到总线
-//! let mut bus = TlmBus::new(ArbitrationPolicy::FixedPriority);
-//! bus.add_route(AddressRange::new(0x0200_0000, 0x0200_BFFF), clint, 0, "clint");
-//! bus.add_route(AddressRange::new(0x0C00_0000, 0x0C3F_FFFF), plic, 0, "plic");
-//! bus.add_route(AddressRange::new(0x1000_0000, 0x1000_0007), uart, 0, "uart");
+//! let clint = Clint::new(0x0200_0000, 4, 10_000_000);
+//! let plic = Plic::new(0x0C00_0000, 32, 8);
+//! let uart = Uart16550::new(0x1000_0000);
+//! assert_eq!(clint.base_addr(), 0x0200_0000);
+//! assert_eq!(plic.base_addr(), 0x0C00_0000);
+//! assert_eq!(uart.base_addr(), 0x1000_0000);
 //! ```
 
 // 子模块声明
@@ -155,10 +150,6 @@ impl Default for PlatformConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tlm::{
-        AddressRange, ArbitrationPolicy, ScTime, TlmBus, TlmCommand, TlmGenericPayload,
-        TlmInitiator,
-    };
     use std::sync::{Arc, Mutex};
 
     /// 测试平台配置
@@ -179,66 +170,25 @@ mod tests {
     fn test_peripheral_integration() {
         let config = PlatformConfig::default_single_hart();
 
-        // 创建外设
-        let clint = Arc::new(Mutex::new(Clint::new(
-            config.clint_base,
-            config.num_harts,
-            10_000_000,
-        )));
-        let plic = Arc::new(Mutex::new(Plic::new(
+        let mut clint = Clint::new(config.clint_base, config.num_harts, 10_000_000);
+        let mut plic = Plic::new(
             config.plic_base,
             config.plic_sources,
             config.num_harts * 2, // M-mode + S-mode
-        )));
-        let uart = Arc::new(Mutex::new(Uart16550::new(config.uart_base)));
-
-        // 创建总线并添加路由
-        let mut bus = TlmBus::new(ArbitrationPolicy::FixedPriority);
-        bus.add_route(
-            AddressRange::new(config.clint_base, config.clint_base + CLINT_SIZE as u64 - 1),
-            clint.clone(),
-            0,
-            "clint",
         );
-        bus.add_route(
-            AddressRange::new(config.plic_base, config.plic_base + PLIC_SIZE as u64 - 1),
-            plic.clone(),
-            0,
-            "plic",
-        );
-        bus.add_route(
-            AddressRange::new(config.uart_base, config.uart_base + UART_SIZE as u64 - 1),
-            uart.clone(),
-            0,
-            "uart",
-        );
+        let mut uart = Uart16550::new(config.uart_base);
 
         // 测试 CLINT 访问
-        let mut write_trans = TlmGenericPayload::with_data(
-            TlmCommand::Write,
-            config.clint_base + 0x4000, // mtimecmp
-            vec![0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-        );
-        let mut delay = ScTime::zero();
-        assert!(bus.b_transport(&mut write_trans, &mut delay).is_ok());
+        assert!(clint.write_mapped(0x4000, 0x0100, 8).is_ok());
+        assert_eq!(clint.read_mtimecmp(0), Some(0x0100));
 
         // 测试 PLIC 访问
-        let mut write_trans = TlmGenericPayload::with_data(
-            TlmCommand::Write,
-            config.plic_base + 4, // 中断源 1 优先级
-            vec![0x05, 0x00, 0x00, 0x00],
-        );
-        delay = ScTime::zero();
-        assert!(bus.b_transport(&mut write_trans, &mut delay).is_ok());
+        assert!(!plic.write_guest_word(4, 0x05));
+        assert_eq!(plic.read_guest_word(4), 0x05);
 
         // 测试 UART 访问
-        let mut write_trans = TlmGenericPayload::with_data(
-            TlmCommand::Write,
-            config.uart_base + 1, // IER
-            vec![0x01],
-        );
-        delay = ScTime::zero();
-        assert!(bus.b_transport(&mut write_trans, &mut delay).is_ok());
+        uart.write_reg(1, 0x01);
+        assert_eq!(uart.read_reg(1), 0x01);
     }
 
     /// 测试 CLINT 和 PLIC 中断交互
@@ -249,69 +199,27 @@ mod tests {
 
         let config = PlatformConfig::default_single_hart();
 
-        let clint = Arc::new(Mutex::new(Clint::new(
-            config.clint_base,
-            config.num_harts,
-            10_000_000,
-        )));
-        let plic = Arc::new(Mutex::new(Plic::new(config.plic_base, 32, 2)));
-
-        let mut bus = TlmBus::new(ArbitrationPolicy::FixedPriority);
-        bus.add_route(
-            AddressRange::new(config.clint_base, config.clint_base + CLINT_SIZE as u64 - 1),
-            clint.clone(),
-            0,
-            "clint",
-        );
-        bus.add_route(
-            AddressRange::new(config.plic_base, config.plic_base + PLIC_SIZE as u64 - 1),
-            plic.clone(),
-            0,
-            "plic",
-        );
+        let mut clint = Clint::new(config.clint_base, config.num_harts, 10_000_000);
+        let mut plic = Plic::new(config.plic_base, 32, 2);
 
         // 配置 CLINT 定时器中断
-        let mut write_trans = TlmGenericPayload::with_data(
-            TlmCommand::Write,
-            config.clint_base + clint_offset::MTIMECMP_BASE,
-            vec![0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // mtimecmp = 100
-        );
-        let mut delay = ScTime::zero();
-        bus.b_transport(&mut write_trans, &mut delay).unwrap();
+        clint
+            .write_mapped(clint_offset::MTIMECMP_BASE, 100, 8)
+            .unwrap();
 
         // 设置 mtime 触发中断
-        let mut write_trans = TlmGenericPayload::with_data(
-            TlmCommand::Write,
-            config.clint_base + clint_offset::MTIME,
-            vec![0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // mtime = 100
-        );
-        delay = ScTime::zero();
-        bus.b_transport(&mut write_trans, &mut delay).unwrap();
+        clint.write_mapped(clint_offset::MTIME, 100, 8).unwrap();
 
         // 验证 CLINT 中断
-        {
-            let clint_guard = clint.lock().unwrap();
-            assert!(clint_guard.is_timer_interrupt_pending(0));
-        }
+        assert!(clint.is_timer_interrupt_pending(0));
 
         // 配置 PLIC 中断
-        {
-            let mut plic_guard = plic.lock().unwrap();
-            plic_guard.write_priority(10, 5);
-            plic_guard.write_enable(0, 0, 1 << 10);
-            plic_guard.trigger_interrupt(10);
-        }
+        plic.write_priority(10, 5);
+        plic.write_enable(0, 0, 1 << 10);
+        plic.trigger_interrupt(10);
 
         // 声明 PLIC 中断（读取上下文 0 的 claim/complete 寄存器）
-        let mut read_trans = TlmGenericPayload::new(
-            TlmCommand::Read,
-            config.plic_base + plic_offset::CLAIM_COMPLETE_BASE,
-            4,
-        );
-        delay = ScTime::zero();
-        bus.b_transport(&mut read_trans, &mut delay).unwrap();
-
-        let irq_id = read_trans.data()[0] as u32;
+        let irq_id = plic.read_guest_word(plic_offset::CLAIM_COMPLETE_BASE);
         assert_eq!(irq_id, 10);
     }
 

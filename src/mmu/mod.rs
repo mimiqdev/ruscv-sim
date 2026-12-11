@@ -1,92 +1,16 @@
-//! RISC-V Memory Management Unit (MMU)
+//! RISC-V Memory Management Unit (MMU) vocabulary and Sv39 helpers.
 //!
-//! Implements the RISC-V memory management subsystem including:
-//! - Sv39/Sv48 page table translation
-//! - TLB (Translation Lookaside Buffer) with LRU replacement
-//! - PMP (Physical Memory Protection)
-//! - MMIO (Memory-Mapped I/O) support
-//!
-//! # Architecture Overview
-//!
-//! ```text
-//! Virtual Address                    Physical Address
-//!       │                                    ▲
-//!       ▼                                    │
-//! ┌─────────────┐      ┌──────────┐     ┌──────────┐
-//! │   ITLB      │      │          │     │  PMP     │
-//! │  (64 ent)   │──────►   PTW    ├─────►  Check   ├────► Physical Memory
-//! └─────────────┘      │ (Sv39)   │     └──────────┘
-//! ┌─────────────┐      │          │
-//! │   DTLB      │      └──────────┘
-//! │  (64 ent)   │
-//! └─────────────┘
-//! ```
-//!
-//! # Example Usage
-//!
-//! ```rust
-//! use ruscv_sim::mmu::{Mmu, MmuConfig, TranslationRequest, AccessType, PhysicalMemory};
-//! use ruscv_sim::core::PrivilegeMode;
-//!
-//! // Create MMU with default configuration
-//! let mut mmu = Mmu::new(MmuConfig::default());
-//!
-//! // Create physical memory
-//! let mut memory = PhysicalMemory::new(0x8000_0000, 0x10000);
-//!
-//! // Perform address translation
-//! let request = TranslationRequest {
-//!     vaddr: 0x1000,
-//!     access_type: AccessType::Read,
-//!     privilege: PrivilegeMode::Supervisor,
-//!     satp: 0, // Bare mode - no translation
-//!     mstatus: 0,
-//! };
-//!
-//! match mmu.translate(request, &mut memory) {
-//!     Ok(paddr) => println!("Translated to: 0x{:x}", paddr),
-//!     Err(e) => println!("Translation failed: {:?}", e),
-//! }
-//! ```
+//! Provides shared Sv39 page-table entry types ([`pte`]), virtual-address and
+//! page-size geometry helpers ([`sv39`]), and SATP/access/fault vocabulary used
+//! by Hart translation in [`crate::core`].
 
-use crate::core::PrivilegeMode;
 use thiserror::Error;
 
-pub mod physical;
 pub mod pte;
 pub mod sv39;
-pub mod tlb;
-pub mod translator;
 
-pub use physical::{MemoryAttributes, MemoryRegion, MemoryRegionType, PhysicalMemory};
 pub use pte::{PagePermissions, PageTableEntry};
-pub use sv39::Sv39;
-pub use tlb::{Tlb, TlbEntry, TlbStats};
-pub use translator::{AddressTranslator, TranslationRequest, TranslationResult};
-
-/// MMU configuration
-#[derive(Debug, Clone, Copy)]
-pub struct MmuConfig {
-    /// TLB size (entries per TLB)
-    pub tlb_size: usize,
-    /// TLB associativity
-    pub tlb_ways: usize,
-    /// Enable Sv48 support
-    pub enable_sv48: bool,
-    /// Number of PMP entries
-    pub pmp_entries: usize,
-}
-
-impl Default for MmuConfig {
-    fn default() -> Self {
-        Self {
-            tlb_size: 64,
-            tlb_ways: 4,
-            enable_sv48: true,
-            pmp_entries: 16,
-        }
-    }
-}
+pub use sv39::{Sv39, VirtualAddress};
 
 /// Memory access type
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,116 +191,9 @@ pub enum MmuError {
     InvalidSatpMode(u64),
 }
 
-/// Main MMU structure
-pub struct Mmu {
-    _config: MmuConfig,
-    /// Instruction TLB
-    itlb: Tlb,
-    /// Data TLB
-    dtlb: Tlb,
-    /// Address translator
-    translator: AddressTranslator,
-}
-
-impl Mmu {
-    /// Create a new MMU with the given configuration
-    pub fn new(config: MmuConfig) -> Self {
-        let itlb = Tlb::new(config.tlb_size, config.tlb_ways);
-        let dtlb = Tlb::new(config.tlb_size, config.tlb_ways);
-        let translator = AddressTranslator::new(config);
-
-        Self {
-            _config: config,
-            itlb,
-            dtlb,
-            translator,
-        }
-    }
-
-    /// Translate a virtual address to physical address
-    ///
-    /// This is the main translation entry point that performs:
-    /// 1. SATP mode check (Bare vs Sv39/Sv48)
-    /// 2. TLB lookup
-    /// 3. Page table walk on TLB miss (updates A/D bits)
-    /// 4. Returns physical address
-    ///
-    /// # Arguments
-    /// * `request` - Translation request with vaddr, access type, privilege, etc.
-    /// * `memory` - Physical memory interface for page table walks
-    ///
-    /// # Returns
-    /// * `Ok(paddr)` - Translated physical address
-    /// * `Err(MmuError)` - Translation error (page fault, access fault, etc.)
-    pub fn translate<M: physical::PhysicalMemoryInterface + ?Sized>(
-        &mut self,
-        request: TranslationRequest,
-        memory: &mut M,
-    ) -> Result<u64, MmuError> {
-        let satp = Satp(request.satp);
-
-        // Bare mode: no translation
-        if !satp.paging_enabled() {
-            return Ok(request.vaddr);
-        }
-
-        // Select appropriate TLB and perform translation
-        match request.access_type {
-            AccessType::InstructionFetch => {
-                self.translator
-                    .translate_with_tlb(request, &mut self.itlb, memory)
-            }
-            _ => self
-                .translator
-                .translate_with_tlb(request, &mut self.dtlb, memory),
-        }
-    }
-
-    /// Flush TLB entries (SFENCE.VMA implementation)
-    pub fn flush_tlb(&mut self, vaddr: Option<u64>, asid: Option<u16>) {
-        match (vaddr, asid) {
-            (Some(va), Some(a)) => {
-                // Flush specific address and ASID
-                self.itlb.flush_asid_va(a, va);
-                self.dtlb.flush_asid_va(a, va);
-            }
-            (Some(va), None) => {
-                // Flush specific address (all ASIDs)
-                self.itlb.flush_va(va);
-                self.dtlb.flush_va(va);
-            }
-            (None, Some(a)) => {
-                // Flush all entries for ASID
-                self.itlb.flush_asid(a);
-                self.dtlb.flush_asid(a);
-            }
-            (None, None) => {
-                // Flush all entries
-                self.itlb.flush_all();
-                self.dtlb.flush_all();
-            }
-        }
-    }
-
-    /// Get TLB statistics
-    pub fn tlb_stats(&self) -> (TlbStats, TlbStats) {
-        (self.itlb.stats(), self.dtlb.stats())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_mmu_creation() {
-        let config = MmuConfig::default();
-        let mmu = Mmu::new(config);
-
-        let (itlb_stats, dtlb_stats) = mmu.tlb_stats();
-        assert_eq!(itlb_stats.accesses, 0);
-        assert_eq!(dtlb_stats.accesses, 0);
-    }
 
     #[test]
     fn test_translation_mode_parsing() {

@@ -159,61 +159,6 @@ fn test_uart_fifo_reset() {
 }
 
 #[test]
-fn test_uart_tlm_read_write() {
-    let mut uart = Uart16550::new(0x1000_0000);
-
-    // 写入 IER
-    let write_data = vec![ier_bits::ERBFI];
-    let mut write_trans = TlmGenericPayload::with_data(
-        TlmCommand::Write,
-        0x1000_0001, // IER 偏移
-        write_data,
-    );
-    let mut delay = ScTime::zero();
-
-    assert!(uart.b_transport(&mut write_trans, &mut delay).is_ok());
-
-    // 读取 IER
-    let mut read_trans = TlmGenericPayload::new(TlmCommand::Read, 0x1000_0001, 1);
-    delay = ScTime::zero();
-
-    assert!(uart.b_transport(&mut read_trans, &mut delay).is_ok());
-    assert_eq!(read_trans.data()[0], ier_bits::ERBFI);
-}
-
-#[test]
-fn test_uart_tlm_receive() {
-    let mut uart = Uart16550::new(0x1000_0000);
-
-    // 接收数据
-    uart.receive_byte(0x42);
-
-    // 读取 RBR
-    let mut read_trans = TlmGenericPayload::new(TlmCommand::Read, 0x1000_0000, 1);
-    let mut delay = ScTime::zero();
-
-    assert!(uart.b_transport(&mut read_trans, &mut delay).is_ok());
-    assert_eq!(read_trans.data()[0], 0x42);
-}
-
-#[test]
-fn test_uart_tlm_transmit() {
-    let mut uart = Uart16550::new(0x1000_0000);
-
-    // 写入 THR
-    let write_data = vec![0x55];
-    let mut write_trans = TlmGenericPayload::with_data(
-        TlmCommand::Write,
-        0x1000_0000, // THR 偏移
-        write_data,
-    );
-    let mut delay = ScTime::zero();
-
-    assert!(uart.b_transport(&mut write_trans, &mut delay).is_ok());
-    assert_eq!(uart.tx_fifo_data(), &[0x55]);
-}
-
-#[test]
 fn test_uart_lsr_read_clears_errors() {
     let mut uart = Uart16550::new(0x1000_0000);
 
@@ -225,27 +170,6 @@ fn test_uart_lsr_read_clears_errors() {
 
     // 错误位被清除
     assert!((uart.lsr & (lsr_bits::OE | lsr_bits::PE)) == 0);
-}
-
-#[test]
-fn test_uart_address_range() {
-    let uart = Uart16550::new(0x1000_0000);
-    let ranges = uart.get_address_ranges();
-
-    assert_eq!(ranges.len(), 1);
-    assert_eq!(ranges[0].start, 0x1000_0000);
-    assert_eq!(ranges[0].end, 0x1000_0007);
-}
-
-#[test]
-fn test_uart_invalid_address() {
-    let mut uart = Uart16550::new(0x1000_0000);
-
-    // 访问无效地址
-    let mut trans = TlmGenericPayload::new(TlmCommand::Read, 0x2000_0000, 1);
-    let mut delay = ScTime::zero();
-
-    assert!(uart.b_transport(&mut trans, &mut delay).is_err());
 }
 
 #[test]
@@ -589,21 +513,6 @@ fn test_uart_all_interrupt_types() {
     assert!(uart.interrupt_pending());
     let iir = uart.interrupt_id();
     assert_eq!(iir & iir_bits::ID_MASK, iir_bits::LINE_STATUS);
-}
-
-#[test]
-fn test_uart_address_out_of_bounds() {
-    let mut uart = Uart16550::new(0x1000_0000);
-
-    // 地址刚好超出边界应该失败
-    let mut trans = TlmGenericPayload::new(TlmCommand::Read, 0x1000_0000 + UART_SIZE as u64, 1);
-    let mut delay = ScTime::zero();
-    assert!(uart.b_transport(&mut trans, &mut delay).is_err());
-
-    // 地址远远超出边界应该失败
-    let mut trans = TlmGenericPayload::new(TlmCommand::Read, 0xFFFF_0000, 1);
-    delay = ScTime::zero();
-    assert!(uart.b_transport(&mut trans, &mut delay).is_err());
 }
 
 #[test]

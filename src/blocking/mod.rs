@@ -1,10 +1,8 @@
 //! Blocking-transport adapter vocabulary (dev-plan D3/D4).
 //!
-//! This module is separate from [`crate::tlm`].  The existing `src/tlm`
-//! components model a TLM-2.0-style payload but cannot express the standard
-//! seven-status set, the ruscv-sim request extensions, debug transport or
-//! femtosecond delays, so the Blocking TLM and SystemC Transport contract adds
-//! this adapter vocabulary and leaves `src/tlm` unchanged.
+//! Models a TLM-2.0-style blocking transport adapter carrying the standard
+//! seven-status set, ruscv-sim request extensions, debug transport, and
+//! femtosecond delays.
 //!
 //! One [`crate::physical::PhysicalRequest`] becomes at most one blocking
 //! `b_transport`-style [`BlockingTransaction`]: an explicit physical address,

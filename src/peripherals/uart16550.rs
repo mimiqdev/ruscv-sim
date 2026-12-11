@@ -6,10 +6,6 @@
 //! - 中断支持
 //! - 流控支持（RTS/CTS）
 
-use crate::tlm::{
-    AddressRange, ScTime, TlmCommand, TlmError, TlmGenericPayload, TlmResponseStatus, TlmTarget,
-};
-
 /// UART 寄存器偏移
 pub mod reg_offset {
     /// 接收缓冲寄存器（读）/ 发送保持寄存器（写）
@@ -665,46 +661,6 @@ impl Uart16550 {
                 .then_some(value);
         self.write_reg(offset, value);
         transmitted
-    }
-}
-
-impl TlmTarget for Uart16550 {
-    fn b_transport(
-        &mut self,
-        trans: &mut TlmGenericPayload,
-        _delay: &mut ScTime,
-    ) -> Result<(), TlmError> {
-        let addr = trans.address();
-
-        // 检查地址范围
-        if addr < self.base_addr || addr >= self.base_addr + UART_SIZE as u64 {
-            trans.set_response_status(TlmResponseStatus::InvalidAddress);
-            return Err(TlmError::InvalidAddress64(addr));
-        }
-
-        let offset = addr - self.base_addr;
-
-        match trans.command() {
-            TlmCommand::Read => {
-                let value = self.read_reg(offset);
-                trans.data_mut()[0] = value;
-                trans.set_response_status(TlmResponseStatus::Ok);
-            }
-            TlmCommand::Write => {
-                let value = trans.data().first().copied().unwrap_or(0);
-                self.write_reg(offset, value);
-                trans.set_response_status(TlmResponseStatus::Ok);
-            }
-        }
-
-        Ok(())
-    }
-
-    fn get_address_ranges(&self) -> Vec<AddressRange> {
-        vec![AddressRange::new(
-            self.base_addr,
-            self.base_addr + UART_SIZE as u64 - 1,
-        )]
     }
 }
 

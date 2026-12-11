@@ -83,86 +83,28 @@ fn test_clint_software_interrupt() {
 }
 
 #[test]
-fn test_clint_tlm_read_write() {
+fn test_clint_mapped_read_write() {
     let mut clint = Clint::new(0x0200_0000, 2, 10_000_000);
 
     // 测试写入 mtime
-    let write_data = vec![0x78, 0x56, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00]; // 0x12345678
-    let mut write_trans = TlmGenericPayload::with_data(
-        TlmCommand::Write,
-        0x0200_0000 + reg_offset::MTIME,
-        write_data,
-    );
-    let mut delay = ScTime::zero();
+    assert!(clint
+        .write_mapped(reg_offset::MTIME, 0x1234_5678, 8)
+        .is_ok());
 
-    assert!(clint.b_transport(&mut write_trans, &mut delay).is_ok());
-
-    // 测试读取 mtime
-    let mut read_trans =
-        TlmGenericPayload::new(TlmCommand::Read, 0x0200_0000 + reg_offset::MTIME, 4);
-    delay = ScTime::zero();
-
-    assert!(clint.b_transport(&mut read_trans, &mut delay).is_ok());
-
-    let read_value = read_trans.data()[0] as u32
-        | ((read_trans.data()[1] as u32) << 8)
-        | ((read_trans.data()[2] as u32) << 16)
-        | ((read_trans.data()[3] as u32) << 24);
-    assert_eq!(read_value, 0x12345678);
+    // 测试读取 mtime 低 32 位
+    let read_value = clint.read_mapped(reg_offset::MTIME, 4).unwrap();
+    assert_eq!(read_value, 0x1234_5678);
 }
 
 #[test]
-fn test_clint_tlm_mtimecmp() {
+fn test_clint_mapped_mtimecmp() {
     let mut clint = Clint::new(0x0200_0000, 2, 10_000_000);
 
     // 测试写入 mtimecmp (Hart 1)
-    let write_data = vec![0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]; // 0x100
-    let mut write_trans = TlmGenericPayload::with_data(
-        TlmCommand::Write,
-        0x0200_0000 + reg_offset::MTIMECMP_BASE + 8, // Hart 1
-        write_data,
-    );
-    let mut delay = ScTime::zero();
-
-    assert!(clint.b_transport(&mut write_trans, &mut delay).is_ok());
+    assert!(clint
+        .write_mapped(reg_offset::MTIMECMP_BASE + 8, 0x100, 8)
+        .is_ok());
     assert_eq!(clint.read_mtimecmp(1), Some(0x100));
-}
-
-#[test]
-fn test_clint_address_range() {
-    let clint = Clint::new(0x0200_0000, 4, 10_000_000);
-    let ranges = clint.get_address_ranges();
-
-    assert_eq!(ranges.len(), 1);
-    assert_eq!(ranges[0].start, 0x0200_0000);
-    assert_eq!(ranges[0].end, 0x0200_0000 + CLINT_SIZE as u64 - 1);
-}
-
-#[test]
-fn test_clint_invalid_address() {
-    let mut clint = Clint::new(0x0200_0000, 1, 10_000_000);
-
-    // 访问无效地址
-    let mut trans = TlmGenericPayload::new(TlmCommand::Read, 0x0300_0000, 4);
-    let mut delay = ScTime::zero();
-
-    assert!(clint.b_transport(&mut trans, &mut delay).is_err());
-}
-
-#[test]
-fn test_clint_update_mtime() {
-    let mut clint = Clint::new(0x0200_0000, 1, 1_000_000); // 1MHz
-
-    // 初始时间
-    let start_time = ScTime::from_microseconds(100);
-    clint.last_update_time = start_time;
-
-    // 更新 1 毫秒
-    let current_time = ScTime::from_milliseconds(1);
-    clint.update_mtime(current_time);
-
-    // 1MHz 时钟，实际时间差 = 1ms - 100us = 900us = 900 ticks
-    assert_eq!(clint.read_mtime(), 900);
 }
 
 // ==================== 边界测试 ====================
@@ -182,31 +124,6 @@ fn test_clint_invalid_hart_id() {
     // 状态不应该改变
     assert_eq!(clint.read_mtimecmp(0), Some(u64::MAX));
     assert_eq!(clint.read_mtimecmp(1), Some(u64::MAX));
-}
-
-#[test]
-fn test_clint_address_out_of_bounds() {
-    let mut clint = Clint::new(0x0200_0000, 1, 10_000_000);
-
-    // 地址刚好在边界内应该成功（CLINT_SIZE = 0xC000）
-    let mut trans = TlmGenericPayload::new(
-        TlmCommand::Read,
-        0x0200_0000 + CLINT_SIZE as u64 - 8, // 读取8字节需要地址在 0xBFF8-0xBFFF
-        8,
-    );
-    let mut delay = ScTime::zero();
-    // 读取 mtime 寄存器（边界内）
-    assert!(clint.b_transport(&mut trans, &mut delay).is_ok());
-
-    // 地址刚好超出边界应该失败
-    let mut trans = TlmGenericPayload::new(TlmCommand::Read, 0x0200_0000 + CLINT_SIZE as u64, 1);
-    delay = ScTime::zero();
-    assert!(clint.b_transport(&mut trans, &mut delay).is_err());
-
-    // 地址远远超出边界应该失败
-    let mut trans = TlmGenericPayload::new(TlmCommand::Read, 0xFFFF_0000, 4);
-    delay = ScTime::zero();
-    assert!(clint.b_transport(&mut trans, &mut delay).is_err());
 }
 
 #[test]
@@ -238,21 +155,14 @@ fn test_clint_mtime_rollover() {
     let mut clint = Clint::new(0x0200_0000, 1, 10_000_000);
 
     // 设置 mtime 接近最大值
-    clint.write_mtime(u64::MAX - 100);
+    clint.write_mtime(u64::MAX);
     clint.write_mtimecmp(0, u64::MAX);
+    assert!(clint.is_timer_interrupt_pending(0));
 
-    // 此时 mtime < mtimecmp，无中断
+    // 回绕到 0 后 mtime < mtimecmp
+    clint.advance_one_tick();
+    assert_eq!(clint.read_mtime(), 0);
     assert!(!clint.is_timer_interrupt_pending(0));
-
-    // 测试 update_mtime 的 wrapping_add 行为
-    clint.last_update_time = ScTime::zero();
-    // 模拟大量时间经过，触发 wrapping_add
-    let future_time = ScTime::from_seconds(1); // 1秒 = 10,000,000 ticks at 10MHz
-    clint.update_mtime(future_time);
-
-    // mtime 应该回绕 (MAX - 100 + 10_000_000) mod 2^64
-    let expected = (u64::MAX - 100).wrapping_add(10_000_000);
-    assert_eq!(clint.read_mtime(), expected);
 }
 
 #[test]
@@ -260,14 +170,8 @@ fn test_clint_invalid_data_length() {
     let mut clint = Clint::new(0x0200_0000, 1, 10_000_000);
 
     // 无效的数据长度应该返回错误
-    let mut trans = TlmGenericPayload::new(
-        TlmCommand::Read,
-        0x0200_0000 + reg_offset::MTIME,
-        3, // 既不是 4 也不是 8
-    );
-    let mut delay = ScTime::zero();
-
-    assert!(clint.b_transport(&mut trans, &mut delay).is_err());
+    assert!(clint.read_mapped(reg_offset::MTIME, 3).is_err());
+    assert!(clint.write_mapped(reg_offset::MTIME, 0, 3).is_err());
 }
 
 #[test]
@@ -313,58 +217,22 @@ fn test_clint_partial_mtime_write() {
     clint.write_mtime(0x1234_5678_9ABC_DEF0);
 
     // 写入低 32 位
-    let write_data = vec![0x00, 0x11, 0x22, 0x33];
-    let mut write_trans = TlmGenericPayload::with_data(
-        TlmCommand::Write,
-        0x0200_0000 + reg_offset::MTIME,
-        write_data,
-    );
-    let mut delay = ScTime::zero();
-    assert!(clint.b_transport(&mut write_trans, &mut delay).is_ok());
+    assert!(clint
+        .write_mapped(reg_offset::MTIME, 0x3322_1100, 4)
+        .is_ok());
 
     // 验证只有低 32 位被改变
     let expected = 0x1234_5678_9ABC_DEF0 & !0xFFFF_FFFF | 0x3322_1100;
     assert_eq!(clint.read_mtime(), expected);
 
     // 写入高 32 位
-    let write_data = vec![0x00, 0xAA, 0xBB, 0xCC];
-    let mut write_trans = TlmGenericPayload::with_data(
-        TlmCommand::Write,
-        0x0200_0000 + reg_offset::MTIME + 4,
-        write_data,
-    );
-    delay = ScTime::zero();
-    assert!(clint.b_transport(&mut write_trans, &mut delay).is_ok());
+    assert!(clint
+        .write_mapped(reg_offset::MTIME + 4, 0xCCBB_AA00, 4)
+        .is_ok());
 
     // 验证高 32 位被改变
     let expected = (0xCCBB_AA00u64 << 32) | (expected & 0xFFFF_FFFF);
     assert_eq!(clint.read_mtime(), expected);
-}
-
-#[test]
-fn test_clint_unaligned_address_access() {
-    let mut clint = Clint::new(0x0200_0000, 2, 10_000_000);
-
-    // 未对齐的 MTIMECMP 访问（每个 Hart 8 字节，应该对齐到 8 字节边界）
-    // 但我们允许读取任意偏移
-    let write_data = vec![0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-    let mut write_trans = TlmGenericPayload::with_data(
-        TlmCommand::Write,
-        0x0200_0000 + reg_offset::MTIMECMP_BASE + 4, // 从第4字节开始
-        write_data,
-    );
-    let mut delay = ScTime::zero();
-    assert!(clint.b_transport(&mut write_trans, &mut delay).is_ok());
-
-    // 读取 Hart 0 的 mtimecmp（应该从0开始读8字节）
-    let mut read_trans =
-        TlmGenericPayload::new(TlmCommand::Read, 0x0200_0000 + reg_offset::MTIMECMP_BASE, 8);
-    delay = ScTime::zero();
-    assert!(clint.b_transport(&mut read_trans, &mut delay).is_ok());
-
-    // 验证数据（低4字节应该是0，因为我们从偏移4写入了0x100）
-    // 实际上这会作为 Hart 0 的高4字节写入
-    assert_eq!(clint.read_mtimecmp(0), Some(0x100));
 }
 
 #[test]

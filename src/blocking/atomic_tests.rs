@@ -2,17 +2,14 @@
 
 use super::*;
 use crate::core::{ExceptionCause, RiscvCore, StepOutcome, Trap};
-use crate::csr::machine;
+use crate::csr::{machine, mstatus, supervisor};
 use crate::hart_amods;
-use crate::memory::{MemoryError, MemoryInterface, SimpleMemory};
-use crate::mmu::physical::PhysicalMemoryInterface;
+use crate::memory::{MemoryInterface, SimpleMemory};
 use crate::mmu::pte::{PagePermissions, PageTableEntry};
-use crate::mmu::translator::AddressTranslator;
-use crate::mmu::{AccessType, MmuConfig};
 use crate::physical::{
-    AmoWidth, AtomicAccessError, AtomicAccessResult, AtomicOrdering, AtomicRequest,
-    AtomicReservationContext, CommittedWriteSnapshot, ConditionalStatus, NativeRamBackend,
-    PhysicalRequest, PhysicalSpan, PhysicalWidth, ValidatedAtomicAccess, ValidatedPhysicalAccess,
+    AmoWidth, AtomicAccessError, AtomicOrdering, AtomicRequest, AtomicReservationContext,
+    CommittedWriteSnapshot, ConditionalStatus, NativeRamBackend, PhysicalRequest, PhysicalSpan,
+    PhysicalWidth, ValidatedAtomicAccess, ValidatedPhysicalAccess,
 };
 use crate::ram::RamSlot;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -710,6 +707,33 @@ fn word_amo_old_value_sign_extends_through_the_tlm_route() {
     }
 }
 
+fn sd(rs2: u8, rs1: u8, imm: i16) -> u32 {
+    let imm = imm as u32 & 0xfff;
+    let imm_hi = (imm >> 5) & 0x7f;
+    let imm_lo = imm & 0x1f;
+    (imm_hi << 25)
+        | ((rs2 as u32) << 20)
+        | ((rs1 as u32) << 15)
+        | (0b011 << 12)
+        | (imm_lo << 7)
+        | 0x23
+}
+
+fn sv39_sd_core(slot: RamSlot, root_ppn: u64, vaddr: u64, value: u64) -> RiscvCore {
+    let mut core = core_with_slot(slot, sd(2, 1, 0));
+    core.state_mut()
+        .csr
+        .write(supervisor::SATP, (8 << 60) | root_ppn)
+        .unwrap();
+    core.state_mut()
+        .csr
+        .write(machine::MSTATUS, mstatus::MPRV | (1 << mstatus::MPP_SHIFT))
+        .unwrap();
+    core.state_mut().regs[1] = vaddr;
+    core.state_mut().regs[2] = value;
+    core
+}
+
 #[test]
 fn sv39_ad_update_uses_one_lr_and_one_sc_transaction() {
     const ROOT_PPN: u64 = 0x80000;
@@ -725,19 +749,12 @@ fn sv39_ad_update_uses_one_lr_and_one_sc_transaction() {
     slot.program(LEAF_OFFSET, &leaf.bits().to_le_bytes())
         .unwrap();
 
-    let mut memory = SlotMemory { slot: slot.clone() };
-    let satp = (8 << 60) | ROOT_PPN;
-    let translated = AddressTranslator::new(MmuConfig::default())
-        .translate_sv39_walk(
-            VA,
-            satp,
-            AccessType::Write,
-            crate::core::PrivilegeMode::Supervisor,
-            0,
-            &mut memory,
-        )
-        .unwrap();
-    assert_eq!(translated, (DATA_PPN << 12) | (VA & 0xfff));
+    let mut core = sv39_sd_core(slot.clone(), ROOT_PPN, VA, 0x55);
+    let outcome = core.step_outcome();
+    assert!(
+        matches!(outcome, StepOutcome::InstructionRetired(_)),
+        "Sv39 store did not retire: {outcome:?}"
+    );
     assert_eq!(
         target.atomics(),
         2,
@@ -745,59 +762,14 @@ fn sv39_ad_update_uses_one_lr_and_one_sc_transaction() {
     );
     assert_eq!(
         target.transactions(),
-        5,
-        "A/D walk issued an extra transaction"
+        6,
+        "A/D walk + store issued an unexpected transaction count"
     );
-    let updated = PageTableEntry::from_raw(memory.read_dword(LEAF_OFFSET + BASE).unwrap());
+    let updated = PageTableEntry::from_raw(u64::from_le_bytes(
+        slot.host_read(LEAF_OFFSET, 8).unwrap().try_into().unwrap(),
+    ));
     assert!(updated.is_accessed(), "A was not set through the TLM route");
     assert!(updated.is_dirty(), "D was not set through the TLM route");
-}
-
-struct SlotMemory {
-    slot: RamSlot,
-}
-
-impl PhysicalMemoryInterface for SlotMemory {
-    fn read_byte(&self, paddr: u64) -> Result<u8, MemoryError> {
-        let request = PhysicalRequest::data_read(paddr, PhysicalWidth::Byte).unwrap();
-        let response = ValidatedPhysicalAccess::new(self.slot.clone())
-            .access(request)
-            .map_err(|error| MemoryError::Backend(error.to_string()))?;
-        Ok(response.read_bytes().unwrap()[0])
-    }
-
-    fn write_byte(&mut self, paddr: u64, value: u8) -> Result<(), MemoryError> {
-        let bytes = [value];
-        let request = PhysicalRequest::data_write(paddr, PhysicalWidth::Byte, &bytes).unwrap();
-        ValidatedPhysicalAccess::new(self.slot.clone())
-            .access(request)
-            .map_err(|error| MemoryError::Backend(error.to_string()))?;
-        Ok(())
-    }
-
-    fn read_dword(&self, paddr: u64) -> Result<u64, MemoryError> {
-        let request = PhysicalRequest::data_read(paddr, PhysicalWidth::Doubleword).unwrap();
-        let response = ValidatedPhysicalAccess::new(self.slot.clone())
-            .access(request)
-            .map_err(|error| MemoryError::Backend(error.to_string()))?;
-        Ok(u64::from_le_bytes(
-            response.read_bytes().unwrap().try_into().unwrap(),
-        ))
-    }
-
-    fn write_dword(&mut self, paddr: u64, value: u64) -> Result<(), MemoryError> {
-        let bytes = value.to_le_bytes();
-        let request =
-            PhysicalRequest::data_write(paddr, PhysicalWidth::Doubleword, &bytes).unwrap();
-        ValidatedPhysicalAccess::new(self.slot.clone())
-            .access(request)
-            .map_err(|error| MemoryError::Backend(error.to_string()))?;
-        Ok(())
-    }
-
-    fn access_atomic(&mut self, request: AtomicRequest<'_>) -> AtomicAccessResult {
-        ValidatedAtomicAccess::new(self.slot.clone()).access_atomic(request)
-    }
 }
 
 fn core_with_slot(slot: RamSlot, instruction: u32) -> RiscvCore {
@@ -869,23 +841,14 @@ fn an_mmu_ad_update_neither_opens_nor_closes_the_write_suspension_gate() {
     physical.access(request).unwrap();
     assert_eq!(slot.cached_direct_mem_regions(), 1);
 
-    let walk = |slot: &RamSlot| {
-        AddressTranslator::new(MmuConfig::default())
-            .translate_sv39_walk(
-                VA,
-                (8 << 60) | ROOT_PPN,
-                AccessType::Write,
-                crate::core::PrivilegeMode::Supervisor,
-                0,
-                &mut SlotMemory { slot: slot.clone() },
-            )
-            .unwrap()
-    };
-
     // The walk sets A and D through one LR and one SC; neither opens the gate,
     // so a store over the covered grant is still direct.
     let atomics = target.atomics();
-    assert_eq!(walk(&slot), data | (VA & 0xfff));
+    let mut core = sv39_sd_core(slot.clone(), ROOT_PPN, VA, 0x11);
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
     assert_eq!(
         target.atomics(),
         atomics + 2,
@@ -919,7 +882,11 @@ fn an_mmu_ad_update_neither_opens_nor_closes_the_write_suspension_gate() {
     slot.program(LEAF_OFFSET, &accessed.bits().to_le_bytes())
         .unwrap();
     let atomics = target.atomics();
-    assert_eq!(walk(&slot), data | (VA & 0xfff));
+    let mut core = sv39_sd_core(slot.clone(), ROOT_PPN, VA, 0x22);
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
     assert_eq!(
         target.atomics(),
         atomics + 2,
