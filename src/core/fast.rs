@@ -1186,6 +1186,7 @@ impl RiscvCore {
     #[inline]
     pub(crate) fn can_run_fast_batch(&self) -> bool {
         self.unresolved_physical_access.is_none()
+            && self.physical_permission_checker.is_none()
             && !self.observation_demand
             && !self.debug.halted
             && !self.debug.haltreq

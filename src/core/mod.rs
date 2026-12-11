@@ -12,6 +12,7 @@ mod observed_memory;
 mod translation;
 #[cfg(test)]
 pub(crate) use translation::SoftwareTlbStats;
+pub use translation::{PhysicalPermissionChecker, PhysicalPermissionFault};
 pub mod trap;
 use crate::csr::{machine, mstatus, CsrFile};
 use crate::decode::{DecodeError, DecodedInstruction, InstructionDecoder, Opcode};
@@ -475,6 +476,9 @@ pub struct RiscvCore {
     native_ram_handle: Option<Arc<Mutex<crate::memory::SimpleMemory>>>,
     /// Hart-owned software TLB for unobserved native RAM execution (dev-plan D2).
     software_tlb: Option<Box<translation::SoftwareTlb>>,
+    /// Optional physical-permission checker (e.g., future PMP). `None` means
+    /// allow-all with zero runtime overhead on the hot path.
+    physical_permission_checker: Option<Arc<dyn translation::PhysicalPermissionChecker>>,
     /// Immutable validated pluggable ISA/CSR extension registry (ADR-0005).
     extensions: Option<Arc<crate::ext::ExtensionRegistry>>,
 }
@@ -528,6 +532,7 @@ impl RiscvCore {
             native_ram_tlb: None,
             native_ram_handle: None,
             software_tlb: None,
+            physical_permission_checker: None,
             extensions: None,
         };
         let _ = core.set_isa_profile(crate::machine::IsaProfile::Rv64ima);

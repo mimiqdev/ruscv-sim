@@ -83,6 +83,7 @@ fn sc_d(rd: u8, rs2: u8, rs1: u8) -> u32 {
 
 #[derive(Debug, Default, Clone)]
 struct PortLog {
+    fetches: Vec<u64>,
     data_reads: Vec<u64>,
     data_writes: Vec<u64>,
     atomics: usize,
@@ -120,7 +121,9 @@ impl PhysicalBackend for CountingBackend {
                     ));
                 }
             }
-            PhysicalAccessKind::Fetch => {}
+            PhysicalAccessKind::Fetch => {
+                self.log.lock().unwrap().fetches.push(desc.paddr);
+            }
         }
         self.inner.transact(request)
     }
@@ -154,9 +157,12 @@ impl Harness {
         let on_mmio_write: CompetingHook = Arc::new(Mutex::new(None));
         let on_sc: CompetingHook = Arc::new(Mutex::new(None));
         let typed: Arc<Mutex<dyn MemoryInterface + Send + Sync>> = ram.clone();
-        let fetch = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
-            NativeRamBackend::new(ram.clone(), 0, RAM_SIZE),
-        )));
+        let fetch = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(CountingBackend {
+            inner: NativeRamBackend::new(ram.clone(), 0, RAM_SIZE),
+            log: log.clone(),
+            on_mmio_write: Arc::new(Mutex::new(None)),
+            on_sc: Arc::new(Mutex::new(None)),
+        })));
         let data = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(CountingBackend {
             inner: NativeRamBackend::new(ram.clone(), 0, RAM_SIZE),
             log: log.clone(),
@@ -1780,5 +1786,578 @@ fn software_tlb_clean_store_subrange_clips_around_pt_pages() {
     assert_eq!(
         tlb.clean_store_subrange(pa_lo, pa_hi_incl, pa_lo + 0x14_0000),
         None
+    );
+}
+
+type DenyRule = (u64, u64, Option<PhysicalAccessKind>);
+type PermissionCall = (u64, PhysicalAccessKind, PrivilegeMode);
+
+#[derive(Debug)]
+struct MockPermissionChecker {
+    deny: Arc<Mutex<Vec<DenyRule>>>,
+    calls: Arc<Mutex<Vec<PermissionCall>>>,
+}
+
+impl MockPermissionChecker {
+    fn new() -> Self {
+        Self {
+            deny: Arc::new(Mutex::new(Vec::new())),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn deny_range(&self, start: u64, end_excl: u64, access: Option<PhysicalAccessKind>) {
+        self.deny.lock().unwrap().push((start, end_excl, access));
+    }
+
+    fn clear_rules(&self) {
+        self.deny.lock().unwrap().clear();
+    }
+
+    fn take_calls(&self) -> Vec<(u64, PhysicalAccessKind, PrivilegeMode)> {
+        std::mem::take(&mut *self.calls.lock().unwrap())
+    }
+}
+
+impl PhysicalPermissionChecker for MockPermissionChecker {
+    fn check_physical(
+        &self,
+        paddr: u64,
+        access: PhysicalAccessKind,
+        privilege: PrivilegeMode,
+    ) -> Result<(), PhysicalPermissionFault> {
+        self.calls.lock().unwrap().push((paddr, access, privilege));
+        for &(start, end_excl, kind) in self.deny.lock().unwrap().iter() {
+            if paddr >= start && paddr < end_excl && kind.is_none_or(|k| k == access) {
+                return Err(PhysicalPermissionFault {
+                    paddr,
+                    access,
+                    privilege,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn paging_mode_sv39_geometry_and_satp_warl_invariants() {
+    assert_eq!(PagingMode::MAX_LEVELS, 5);
+    assert_eq!(PagingMode::Bare.levels(), 0);
+    assert!(!PagingMode::Bare.is_paged());
+    assert_eq!(PagingMode::Bare.va_bits(), 64);
+    assert_eq!(PagingMode::Bare.max_walk_reads(), 0);
+    assert!(PagingMode::Bare.is_canonical(0x0000_0040_0000_0000));
+    assert!(PagingMode::Bare.is_canonical(u64::MAX));
+
+    let sv39 = PagingMode::Sv39;
+    assert!(sv39.is_paged());
+    assert_eq!(sv39.levels(), 3);
+    assert_eq!(sv39.va_bits(), 39);
+    assert_eq!(sv39.max_walk_reads(), 3);
+    assert_eq!(sv39.level_shift(0), 12);
+    assert_eq!(sv39.level_shift(1), 21);
+    assert_eq!(sv39.level_shift(2), 30);
+    assert_eq!(sv39.page_size(0), 4096);
+    assert_eq!(sv39.page_size(1), 2 * 1024 * 1024);
+    assert_eq!(sv39.page_size(2), 1024 * 1024 * 1024);
+
+    assert!(sv39.is_canonical(0x0000_003F_FFFF_FFFF));
+    assert!(sv39.is_canonical(0xFFFF_FFC0_0000_0000));
+    assert!(!sv39.is_canonical(0x0000_0040_0000_0000));
+    assert!(!sv39.is_canonical(0xFFFF_FFBF_FFFF_FFFF));
+
+    let test_va = 0xFFFF_FFC0_4020_3456u64;
+    assert_eq!(sv39.vpn(test_va, 2), 0x101);
+    assert_eq!(sv39.vpn(test_va, 1), 0x001);
+    assert_eq!(sv39.vpn(test_va, 0), 0x003);
+
+    // 4 KiB leaf
+    let pte_4k = pte_leaf(0x80011, flags::R);
+    assert_eq!(
+        sv39.build_physical_address(&pte_4k, test_va, 0),
+        0x8001_1456
+    );
+    // 2 MiB megapage leaf (PPN[0] == 0)
+    let pte_2m = pte_leaf(0x80200, flags::R);
+    assert_eq!(
+        sv39.build_physical_address(&pte_2m, test_va, 1),
+        0x8020_3456
+    );
+    // 1 GiB gigapage leaf (PPN[1:0] == 0)
+    let pte_1g = pte_leaf(0x80000, flags::R);
+    assert_eq!(
+        sv39.build_physical_address(&pte_1g, 0x0000_0000_8020_3456, 2),
+        0x8020_3456
+    );
+
+    // satp.MODE decoding keeps Bare=0, Sv39=8, and ignores Sv48/Sv57 per CsrFile WARL contract.
+    assert_eq!(PagingMode::from_satp(0), PagingMode::Bare);
+    assert_eq!(
+        PagingMode::from_satp(SATP_MODE_SV39 << 60),
+        PagingMode::Sv39
+    );
+    assert_eq!(PagingMode::from_satp(9 << 60), PagingMode::Bare);
+    assert_eq!(PagingMode::from_satp(10 << 60), PagingMode::Bare);
+
+    let mut h = Harness::new(false);
+    h.core
+        .state_mut()
+        .csr
+        .set_privilege(PrivilegeMode::Supervisor);
+    h.core
+        .state_mut()
+        .csr
+        .write(supervisor::SATP, (9 << 60) | ROOT_PPN)
+        .unwrap();
+    assert_eq!(h.core.state().csr.satp(), 0);
+    h.core
+        .state_mut()
+        .csr
+        .write(supervisor::SATP, (10 << 60) | ROOT_PPN)
+        .unwrap();
+    assert_eq!(h.core.state().csr.satp(), 0);
+}
+
+#[test]
+fn check_physical_denies_bare_fetch_load_store_with_zero_backend_access() {
+    let mut h = Harness::new(false);
+    let checker = Arc::new(MockPermissionChecker::new());
+    h.core
+        .set_physical_permission_checker(Some(checker.clone()));
+
+    h.store_code(PROG_PA, &[ld(5, 1, 0), sd(6, 2, 0)]);
+    h.gp_write(DATA_PA, 0xDEAD_BEEF);
+    h.gp_write(DATA2_PA, 0x1111_2222);
+
+    // 1. Bare fetch denial in Supervisor mode -> InstructionAccessFault, zero fetch issued.
+    h.core.state_mut().privilege = PrivilegeMode::Supervisor;
+    h.core
+        .state_mut()
+        .csr
+        .set_privilege(PrivilegeMode::Supervisor);
+    h.core.state_mut().pc = PROG_PA;
+    h.core.state_mut().regs[1] = DATA_PA;
+    h.core.state_mut().regs[2] = DATA2_PA;
+    h.core.state_mut().regs[6] = 0xCAFE_BABE;
+
+    checker.deny_range(PROG_PA, PROG_PA + PAGE, Some(PhysicalAccessKind::Fetch));
+    h.clear_log();
+    match h.core.step_outcome() {
+        StepOutcome::TrapEntered(trap) => {
+            assert_eq!(
+                trap.cause,
+                Trap::Exception(ExceptionCause::InstructionAccessFault)
+            );
+            assert_eq!(trap.mtval, PROG_PA);
+        }
+        other => panic!("expected InstructionAccessFault, got {other:?}"),
+    }
+    assert!(
+        h.log.lock().unwrap().fetches.is_empty(),
+        "denied Bare fetch must issue zero backend fetches"
+    );
+
+    // 2. Allow fetch, deny Bare Load -> LoadAccessFault, zero data_reads issued.
+    checker.clear_rules();
+    checker.deny_range(DATA_PA, DATA_PA + PAGE, Some(PhysicalAccessKind::DataRead));
+    h.core.state_mut().privilege = PrivilegeMode::Supervisor;
+    h.core
+        .state_mut()
+        .csr
+        .set_privilege(PrivilegeMode::Supervisor);
+    h.core.state_mut().pc = PROG_PA;
+    h.clear_log();
+    match h.core.step_outcome() {
+        StepOutcome::TrapEntered(trap) => {
+            assert_eq!(trap.cause, Trap::Exception(ExceptionCause::LoadAccessFault));
+            assert_eq!(trap.mtval, DATA_PA);
+        }
+        other => panic!("expected LoadAccessFault, got {other:?}"),
+    }
+    assert!(
+        h.log.lock().unwrap().data_reads.is_empty(),
+        "denied Bare load must issue zero backend reads"
+    );
+    assert_eq!(h.core.state().regs[5], 0);
+
+    // 3. Deny Bare Store -> StoreAccessFault, zero data_writes issued.
+    checker.clear_rules();
+    checker.deny_range(
+        DATA2_PA,
+        DATA2_PA + PAGE,
+        Some(PhysicalAccessKind::DataWrite),
+    );
+    h.core.state_mut().privilege = PrivilegeMode::Supervisor;
+    h.core
+        .state_mut()
+        .csr
+        .set_privilege(PrivilegeMode::Supervisor);
+    h.core.state_mut().pc = PROG_PA + 4;
+    h.clear_log();
+    match h.core.step_outcome() {
+        StepOutcome::TrapEntered(trap) => {
+            assert_eq!(
+                trap.cause,
+                Trap::Exception(ExceptionCause::StoreAccessFault)
+            );
+            assert_eq!(trap.mtval, DATA2_PA);
+        }
+        other => panic!("expected StoreAccessFault, got {other:?}"),
+    }
+    assert!(
+        h.log.lock().unwrap().data_writes.is_empty(),
+        "denied Bare store must issue zero backend writes"
+    );
+    assert_eq!(h.gp_read(DATA2_PA), 0x1111_2222);
+
+    // 4. M-mode MPRV=1, MPP=User: fetch checks Machine, load checks User.
+    checker.clear_rules();
+    let _ = checker.take_calls();
+    h.core.state_mut().privilege = PrivilegeMode::Machine;
+    h.core.state_mut().csr.set_privilege(PrivilegeMode::Machine);
+    h.core
+        .state_mut()
+        .csr
+        .write(machine::MSTATUS, mstatus::MPRV)
+        .unwrap(); // MPP = 0 (User)
+    h.core.state_mut().pc = PROG_PA;
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    let calls = checker.take_calls();
+    assert_eq!(
+        calls,
+        vec![
+            (PROG_PA, PhysicalAccessKind::Fetch, PrivilegeMode::Machine),
+            (DATA_PA, PhysicalAccessKind::DataRead, PrivilegeMode::User),
+        ]
+    );
+}
+
+#[test]
+fn check_physical_denies_sv39_translated_final_pa_with_zero_backend_access() {
+    for enable_tlb in [false, true] {
+        let mut h = Harness::new(enable_tlb);
+        h.install_4k(PROG_VA, PROG_PA, flags::R | flags::X | flags::A);
+        h.install_4k(DATA_VA, DATA_PA, flags::R | flags::W | flags::A | flags::D);
+        h.install_4k(
+            DATA2_VA,
+            DATA2_PA,
+            flags::R | flags::W | flags::A | flags::D,
+        );
+        h.gp_write(DATA_PA, 0xABCD_1234);
+        h.gp_write(DATA2_PA, 0x5555_6666);
+        h.store_code(PROG_PA, &[ld(5, 1, 0), sd(6, 2, 0)]);
+
+        h.core.state_mut().regs[1] = DATA_VA;
+        h.core.state_mut().regs[2] = DATA2_VA;
+        h.core.state_mut().regs[6] = 0x7777_8888;
+        h.enter_sv39(PrivilegeMode::Supervisor, PROG_VA);
+
+        // Warm the TLB when enabled, then install checker (must invalidate TLB).
+        if enable_tlb {
+            assert!(matches!(
+                h.core.step_outcome(),
+                StepOutcome::InstructionRetired(_)
+            ));
+            assert_eq!(h.core.state().regs[5], 0xABCD_1234);
+            h.core.state_mut().regs[5] = 0;
+        }
+
+        let checker = Arc::new(MockPermissionChecker::new());
+        h.core
+            .set_physical_permission_checker(Some(checker.clone()));
+
+        // Deny translated DATA_PA load -> LoadAccessFault, mtval == DATA_VA, zero read of DATA_PA.
+        checker.deny_range(DATA_PA, DATA_PA + PAGE, Some(PhysicalAccessKind::DataRead));
+        h.core.state_mut().pc = PROG_VA;
+        h.clear_log();
+        match h.core.step_outcome() {
+            StepOutcome::TrapEntered(trap) => {
+                assert_eq!(trap.cause, Trap::Exception(ExceptionCause::LoadAccessFault));
+                assert_eq!(trap.mtval, DATA_VA);
+            }
+            other => panic!("expected LoadAccessFault (tlb={enable_tlb}), got {other:?}"),
+        }
+        assert!(
+            !h.log.lock().unwrap().data_reads.contains(&(DATA_PA - BASE)),
+            "denied Sv39 load must not read DATA_PA from backend"
+        );
+        assert_eq!(h.core.state().regs[5], 0);
+
+        // Deny translated DATA2_PA store -> StoreAccessFault, mtval == DATA2_VA, zero writes.
+        checker.clear_rules();
+        checker.deny_range(
+            DATA2_PA,
+            DATA2_PA + PAGE,
+            Some(PhysicalAccessKind::DataWrite),
+        );
+        h.enter_sv39(PrivilegeMode::Supervisor, PROG_VA + 4);
+        h.clear_log();
+        match h.core.step_outcome() {
+            StepOutcome::TrapEntered(trap) => {
+                assert_eq!(
+                    trap.cause,
+                    Trap::Exception(ExceptionCause::StoreAccessFault)
+                );
+                assert_eq!(trap.mtval, DATA2_VA);
+            }
+            other => panic!("expected StoreAccessFault (tlb={enable_tlb}), got {other:?}"),
+        }
+        assert!(
+            h.log.lock().unwrap().data_writes.is_empty(),
+            "denied Sv39 store must not write DATA2_PA to backend"
+        );
+        assert_eq!(h.gp_read(DATA2_PA), 0x5555_6666);
+
+        // Deny translated PROG_PA fetch -> InstructionAccessFault, mtval == PROG_VA, zero fetches.
+        checker.clear_rules();
+        checker.deny_range(PROG_PA, PROG_PA + PAGE, Some(PhysicalAccessKind::Fetch));
+        h.enter_sv39(PrivilegeMode::Supervisor, PROG_VA);
+        h.clear_log();
+        match h.core.step_outcome() {
+            StepOutcome::TrapEntered(trap) => {
+                assert_eq!(
+                    trap.cause,
+                    Trap::Exception(ExceptionCause::InstructionAccessFault)
+                );
+                assert_eq!(trap.mtval, PROG_VA);
+            }
+            other => panic!("expected InstructionAccessFault (tlb={enable_tlb}), got {other:?}"),
+        }
+        assert!(
+            h.log.lock().unwrap().fetches.is_empty(),
+            "denied Sv39 fetch must not fetch PROG_PA from backend"
+        );
+
+        // Even when TLB is already warm with the checker installed, flipping the
+        // checker's policy dynamically still denies the TLB-hit physical address.
+        if enable_tlb {
+            checker.clear_rules();
+            h.enter_sv39(PrivilegeMode::Supervisor, PROG_VA);
+            assert!(matches!(
+                h.core.step_outcome(),
+                StepOutcome::InstructionRetired(_)
+            ));
+            assert_eq!(h.core.state().regs[5], 0xABCD_1234);
+
+            checker.deny_range(DATA_PA, DATA_PA + PAGE, Some(PhysicalAccessKind::DataRead));
+            h.core.state_mut().pc = PROG_VA;
+            h.core.state_mut().regs[5] = 0;
+            h.clear_log();
+            match h.core.step_outcome() {
+                StepOutcome::TrapEntered(trap) => {
+                    assert_eq!(trap.cause, Trap::Exception(ExceptionCause::LoadAccessFault));
+                    assert_eq!(trap.mtval, DATA_VA);
+                }
+                other => panic!("expected LoadAccessFault on TLB hit, got {other:?}"),
+            }
+            assert!(h.log.lock().unwrap().data_reads.is_empty());
+            assert_eq!(h.core.state().regs[5], 0);
+        }
+    }
+
+    // U-mode translated Load checks PTE reads as Supervisor and final PA as User.
+    let mut h = Harness::new(false);
+    h.install_4k(PROG_VA, PROG_PA, flags::R | flags::X | flags::U | flags::A);
+    h.install_4k(DATA_VA, DATA_PA, flags::R | flags::U | flags::A);
+    h.gp_write(DATA_PA, 0x42);
+    h.store_code(PROG_PA, &[ld(5, 1, 0)]);
+    h.core.state_mut().regs[1] = DATA_VA;
+    h.enter_sv39(PrivilegeMode::User, PROG_VA);
+
+    let checker = Arc::new(MockPermissionChecker::new());
+    h.core
+        .set_physical_permission_checker(Some(checker.clone()));
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    let calls = checker.take_calls();
+    assert_eq!(calls.len(), 8); // 3 PTE reads + 1 PA for fetch, 3 PTE reads + 1 PA for load
+    for &(pa, kind, priv_mode) in &calls[0..3] {
+        assert!(pa < PROG_PA);
+        assert_eq!(kind, PhysicalAccessKind::DataRead);
+        assert_eq!(priv_mode, PrivilegeMode::Supervisor);
+    }
+    assert_eq!(
+        calls[3],
+        (PROG_PA, PhysicalAccessKind::Fetch, PrivilegeMode::User)
+    );
+    for &(pa, kind, priv_mode) in &calls[4..7] {
+        assert!(pa < PROG_PA);
+        assert_eq!(kind, PhysicalAccessKind::DataRead);
+        assert_eq!(priv_mode, PrivilegeMode::Supervisor);
+    }
+    assert_eq!(
+        calls[7],
+        (DATA_PA, PhysicalAccessKind::DataRead, PrivilegeMode::User)
+    );
+}
+
+#[test]
+fn check_physical_denies_sv39_implicit_pte_read_and_ad_write_with_zero_pte_backend_access() {
+    // 1. Deny root PTE read during U-mode fetch -> InstructionAccessFault, zero PTE reads.
+    let mut h = Harness::new(false);
+    h.install_4k(PROG_VA, PROG_PA, flags::R | flags::X | flags::U | flags::A);
+    h.store_code(PROG_PA, &[ld(5, 1, 0)]);
+    let checker = Arc::new(MockPermissionChecker::new());
+    let root_pte_pa = ROOT_PPN * PAGE + ((PROG_VA >> 30) & 0x1ff) * 8;
+    checker.deny_range(
+        root_pte_pa,
+        root_pte_pa + 8,
+        Some(PhysicalAccessKind::DataRead),
+    );
+    h.core
+        .set_physical_permission_checker(Some(checker.clone()));
+    h.enter_sv39(PrivilegeMode::User, PROG_VA);
+    h.clear_log();
+
+    match h.core.step_outcome() {
+        StepOutcome::TrapEntered(trap) => {
+            assert_eq!(
+                trap.cause,
+                Trap::Exception(ExceptionCause::InstructionAccessFault)
+            );
+            assert_eq!(trap.mtval, PROG_VA);
+        }
+        other => panic!("expected InstructionAccessFault on root PTE denial, got {other:?}"),
+    }
+    assert!(
+        h.log.lock().unwrap().data_reads.is_empty(),
+        "denied root PTE read must issue zero backend reads"
+    );
+    assert!(h.log.lock().unwrap().fetches.is_empty());
+    assert_eq!(
+        checker.take_calls(),
+        vec![(
+            root_pte_pa,
+            PhysicalAccessKind::DataRead,
+            PrivilegeMode::Supervisor
+        )]
+    );
+
+    // 2. Allow root/mid PTEs, deny leaf PTE read during load -> LoadAccessFault (not PageFault).
+    let mut h = Harness::new(false);
+    h.install_4k(PROG_VA, PROG_PA, flags::R | flags::X | flags::A);
+    let data_leaf_pte_pa =
+        h.install_4k(DATA_VA, DATA_PA, flags::R | flags::W | flags::A | flags::D);
+    h.store_code(PROG_PA, &[ld(5, 1, 0)]);
+    h.core.state_mut().regs[1] = DATA_VA;
+
+    let checker = Arc::new(MockPermissionChecker::new());
+    checker.deny_range(
+        data_leaf_pte_pa,
+        data_leaf_pte_pa + 8,
+        Some(PhysicalAccessKind::DataRead),
+    );
+    h.core
+        .set_physical_permission_checker(Some(checker.clone()));
+    h.enter_sv39(PrivilegeMode::Supervisor, PROG_VA);
+    h.clear_log();
+
+    match h.core.step_outcome() {
+        StepOutcome::TrapEntered(trap) => {
+            assert_eq!(trap.cause, Trap::Exception(ExceptionCause::LoadAccessFault));
+            assert_eq!(trap.mtval, DATA_VA);
+        }
+        other => panic!("expected LoadAccessFault on leaf PTE denial, got {other:?}"),
+    }
+    assert!(
+        !h.log
+            .lock()
+            .unwrap()
+            .data_reads
+            .contains(&(data_leaf_pte_pa - BASE)),
+        "denied leaf PTE read must not be issued to backend"
+    );
+
+    // 3. PTE has A=0, D=0: allow DataRead of PTE, deny DataWrite (implicit A/D update).
+    let mut h = Harness::new(false);
+    h.install_4k(PROG_VA, PROG_PA, flags::R | flags::X | flags::A);
+    let ad_leaf_pte_pa = h.install_4k(DATA_VA, DATA_PA, flags::R | flags::W); // A=0, D=0
+    let initial_pte = h.gp_read(ad_leaf_pte_pa);
+    h.gp_write(DATA_PA, 0x9999);
+    h.store_code(PROG_PA, &[ld(5, 1, 0), sd(6, 1, 0)]);
+    h.core.state_mut().regs[1] = DATA_VA;
+    h.core.state_mut().regs[6] = 0x1234;
+
+    let checker = Arc::new(MockPermissionChecker::new());
+    checker.deny_range(
+        ad_leaf_pte_pa,
+        ad_leaf_pte_pa + 8,
+        Some(PhysicalAccessKind::DataWrite),
+    );
+    h.core
+        .set_physical_permission_checker(Some(checker.clone()));
+
+    // 3a. Load requires A=1 -> implicit A/D write denied -> LoadAccessFault, zero atomics.
+    h.enter_sv39(PrivilegeMode::Supervisor, PROG_VA);
+    h.clear_log();
+    match h.core.step_outcome() {
+        StepOutcome::TrapEntered(trap) => {
+            assert_eq!(trap.cause, Trap::Exception(ExceptionCause::LoadAccessFault));
+            assert_eq!(trap.mtval, DATA_VA);
+        }
+        other => panic!("expected LoadAccessFault on A/D write denial, got {other:?}"),
+    }
+    assert_eq!(
+        h.log.lock().unwrap().atomics,
+        0,
+        "denied A/D update must issue zero LR/SC atomics"
+    );
+    assert_eq!(h.gp_read(ad_leaf_pte_pa), initial_pte);
+
+    // 3b. Store requires A=1 && D=1 -> implicit A/D write denied -> StoreAccessFault, zero atomics.
+    h.enter_sv39(PrivilegeMode::Supervisor, PROG_VA + 4);
+    h.clear_log();
+    match h.core.step_outcome() {
+        StepOutcome::TrapEntered(trap) => {
+            assert_eq!(
+                trap.cause,
+                Trap::Exception(ExceptionCause::StoreAccessFault)
+            );
+            assert_eq!(trap.mtval, DATA_VA);
+        }
+        other => panic!("expected StoreAccessFault on A/D write denial, got {other:?}"),
+    }
+    assert_eq!(h.log.lock().unwrap().atomics, 0);
+    assert_eq!(h.gp_read(ad_leaf_pte_pa), initial_pte);
+    assert_eq!(h.gp_read(DATA_PA), 0x9999);
+}
+
+#[test]
+fn physical_permission_checker_disables_fast_batch_and_restores_when_cleared() {
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(RAM_SIZE)));
+    let typed: Arc<Mutex<dyn MemoryInterface + Send + Sync>> = ram.clone();
+    let fetch = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
+        NativeRamBackend::new(ram.clone(), 0, RAM_SIZE),
+    )));
+    let data = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
+        NativeRamBackend::new(ram.clone(), 0, RAM_SIZE),
+    )));
+    let mut core = RiscvCore::new_with_physical_ports(typed.clone(), typed, fetch, data);
+    core.reset(0, 0);
+    let gen = ram.lock().unwrap().write_generation_counter();
+    core.enable_native_ram_tlb(gen, 0, RAM_SIZE);
+
+    assert!(
+        core.can_run_fast_batch(),
+        "fast batch should be eligible by default when no checker is installed"
+    );
+
+    let checker = Arc::new(MockPermissionChecker::new());
+    core.set_physical_permission_checker(Some(checker));
+    assert!(
+        !core.can_run_fast_batch(),
+        "installing a PhysicalPermissionChecker must disable run_fast_batch"
+    );
+
+    core.set_physical_permission_checker(None);
+    assert!(
+        core.can_run_fast_batch(),
+        "clearing PhysicalPermissionChecker must restore fast batch eligibility"
     );
 }
