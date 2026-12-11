@@ -1550,6 +1550,397 @@ impl RiscvCore {
         }
     }
 
+    fn decode_instruction_or_extension(
+        &mut self,
+        pc_before: u64,
+        instruction: u32,
+        instruction_length: u8,
+    ) -> Result<DecodedInstruction, StepOutcome> {
+        if instruction_length == 2 {
+            // Contract D8: only the profile that also implements Zcd expands
+            // the four FP-compressed parcels. Every other compressed profile
+            // keeps them FP-illegal, so they trap with the parcel in `tval`.
+            let compressed = if self.isa.has_zcd() {
+                crate::isa::rv64c::CompressedDecoder::with_profile(
+                    crate::isa::rv64c::ZcaProfile::Zcd,
+                )
+            } else {
+                crate::isa::rv64c::CompressedDecoder::new()
+            };
+            return match compressed.decode_16bit(instruction as u16) {
+                Ok(decoded) => Ok(decoded),
+                Err(_) => {
+                    if let Some(matched) = self
+                        .extensions
+                        .as_ref()
+                        .and_then(|reg| reg.lookup_instruction(instruction, 2))
+                    {
+                        return Err(self.execute_extension_instruction(
+                            matched,
+                            pc_before,
+                            instruction,
+                            2,
+                        ));
+                    }
+                    Err(self.enter_trap(
+                        Trap::Exception(ExceptionCause::IllegalInstruction),
+                        pc_before,
+                        u64::from(instruction),
+                        Some(instruction),
+                    ))
+                }
+            };
+        }
+
+        match self
+            .decoder
+            .decode_with_rva23(instruction, self.isa.has_rva23_scalar())
+        {
+            Ok(decoded) => Ok(decoded),
+            Err(error) => Err(match error {
+                DecodeError::InvalidInstruction(_) | DecodeError::ReservedInstruction => {
+                    if let Some(matched) = self
+                        .extensions
+                        .as_ref()
+                        .and_then(|reg| reg.lookup_instruction(instruction, 4))
+                    {
+                        return Err(self.execute_extension_instruction(
+                            matched,
+                            pc_before,
+                            instruction,
+                            4,
+                        ));
+                    }
+                    self.enter_trap(
+                        Trap::Exception(ExceptionCause::IllegalInstruction),
+                        pc_before,
+                        self.illegal_word_tval(instruction),
+                        Some(instruction),
+                    )
+                }
+                DecodeError::UnimplementedInstruction => self.simulator_failure(
+                    pc_before,
+                    SimulatorFailureKind::UnsupportedLegalInstruction,
+                    "decoded legal instruction is not implemented",
+                ),
+            }),
+        }
+    }
+
+    /// Data translation (D2, D3, D6, D9). The Sv39 walk runs on the data
+    /// port for every load, store, and AMO effective address before the
+    /// executor issues its own access, returning `(translation_delta, translated_pa)`.
+    fn translate_data_access(
+        &mut self,
+        decoded: &DecodedInstruction,
+        data_access: Option<(bool, u64, u64)>,
+        pc_before: u64,
+        instruction: u32,
+    ) -> Result<(Option<u64>, Option<u64>), StepOutcome> {
+        let Some((is_store, address, width)) = data_access else {
+            return Ok((None, None));
+        };
+        let kind = if is_store {
+            translation::AccessKind::Store
+        } else {
+            translation::AccessKind::Load
+        };
+        let is_rmw_amo = decoded.opcode == Opcode::Amo
+            && !Self::is_load_reserved(decoded)
+            && ((decoded.raw >> 27) & 0x1f) != 0b00011;
+        let check_mode = if is_rmw_amo {
+            translation::PhysicalCheckMode::ReadAndWrite
+        } else {
+            translation::PhysicalCheckMode::Standard
+        };
+        let paddr = self.translate_address_with_mode(
+            address,
+            width as usize,
+            kind,
+            check_mode,
+            pc_before,
+            Some(instruction),
+        )?;
+        Ok((Some(paddr.wrapping_sub(address)), Some(paddr)))
+    }
+
+    /// True when `decoded` cannot mutate `CoreState` before returning an error,
+    /// allowing unobserved non-debug execution directly on `self.state`.
+    fn can_execute_in_place(decoded: &DecodedInstruction) -> bool {
+        matches!(
+            decoded.opcode,
+            Opcode::Lui
+                | Opcode::Auipc
+                | Opcode::Jal
+                | Opcode::Jalr
+                | Opcode::Branch
+                | Opcode::Load
+                | Opcode::Store
+                | Opcode::OpImm
+                | Opcode::Op
+                | Opcode::OpImm32
+                | Opcode::Op32
+                | Opcode::MiscMem
+        )
+    }
+
+    fn execute_with_optional_journal(
+        executor: &mut Executor,
+        config: &DispatchMemoryConfig<'_>,
+        decoded: &DecodedInstruction,
+        target_state: &mut CoreState,
+        view: &mut dyn MemoryInterface,
+        translation_delta: u64,
+    ) -> Result<(Option<crate::csr::CsrAccess>, Option<u8>), DispatchExecError> {
+        let result = if config.memory_journal.is_some() {
+            let mut memory = ObservedMemory::new(
+                view,
+                config.memory_journal,
+                config.base_addr,
+                translation_delta,
+            );
+            executor.execute_transition(decoded, target_state, &mut memory)
+        } else {
+            executor.execute_transition(decoded, target_state, view)
+        };
+        result.map_err(DispatchExecError::Execute)
+    }
+
+    fn dispatch_execute_with_memory(
+        executor: &mut Executor,
+        config: &DispatchMemoryConfig<'_>,
+        target_state: &mut CoreState,
+        decoded: &DecodedInstruction,
+    ) -> Result<ExecutedTransition, DispatchExecError> {
+        if let (Opcode::Amo, Some(access)) = (decoded.opcode, config.data_access_port) {
+            // The standard A8 route (dev-plan §7.1/§7.2): one admitted AMO/
+            // LR/SC issues exactly one atomic envelope through the same
+            // validated data port the ordinary accesses use. The port mutex
+            // is the outer lock for the complete Hart step, so the backend's
+            // conditional section is covered by exactly one lock domain and
+            // no Hart state is touched inside it.
+            let mut port = access.lock().map_err(|_| {
+                DispatchExecError::HostBackend("failed to lock physical data access")
+            })?;
+            let mut atomic_view = Self::build_physical_atomic_adapter(
+                &mut *port,
+                config.base_addr,
+                config.physical_storage_alignment,
+                config.translation_delta,
+                config.memory_journal,
+            );
+            let committed =
+                crate::isa::rv64a::execute_amo_port(decoded, target_state, &mut atomic_view)
+                    .map_err(DispatchExecError::Execute)?;
+            return Ok(ExecutedTransition {
+                csr_access: None,
+                destination: decoded.rd,
+                committed_port_store: committed,
+            });
+        }
+
+        if !Self::uses_non_atomic_access(decoded) && decoded.opcode != Opcode::Amo {
+            let mut no_mem = NoMemory;
+            let (csr_access, destination) = executor
+                .execute_transition(decoded, target_state, &mut no_mem)
+                .map_err(DispatchExecError::Execute)?;
+            return Ok(ExecutedTransition {
+                csr_access,
+                destination,
+                committed_port_store: false,
+            });
+        }
+
+        if let (true, Some(access)) = (
+            Self::uses_non_atomic_access(decoded),
+            config.data_access_port,
+        ) {
+            let mut port = access.lock().map_err(|_| {
+                DispatchExecError::HostBackend("failed to lock physical data access")
+            })?;
+            let mut physical_view = Self::build_physical_adapter(
+                &mut *port,
+                config.base_addr,
+                config.physical_storage_alignment,
+                config.translation_delta,
+            );
+            let (csr_access, destination) = Self::execute_with_optional_journal(
+                executor,
+                config,
+                decoded,
+                target_state,
+                &mut physical_view,
+                config.translation_delta.unwrap_or(0),
+            )?;
+            return Ok(ExecutedTransition {
+                csr_access,
+                destination,
+                committed_port_store: matches!(config.data_access, Some((true, _, _))),
+            });
+        }
+
+        // Legacy typed view for cores created without physical ports, or legacy
+        // AMO when no physical data port is attached. Hold the outer
+        // data-memory lock for the complete Executor/helper call.
+        let mut mem = config
+            .data_mem
+            .lock()
+            .map_err(|_| DispatchExecError::HostBackend("failed to lock data memory"))?;
+        let mut legacy_view = LegacyTypedMemoryAdapter::new(&mut *mem, config.base_addr);
+        let (csr_access, destination) = Self::execute_with_optional_journal(
+            executor,
+            config,
+            decoded,
+            target_state,
+            &mut legacy_view,
+            0,
+        )?;
+        Ok(ExecutedTransition {
+            csr_access,
+            destination,
+            committed_port_store: false,
+        })
+    }
+
+    fn settle_execute_error(
+        &mut self,
+        error: DispatchExecError,
+        instruction: &DecodedInstruction,
+        pc_before: u64,
+        raw: u32,
+    ) -> StepOutcome {
+        match error {
+            DispatchExecError::Execute(err) => {
+                self.classify_execute_error(err, instruction, pc_before, raw)
+            }
+            DispatchExecError::HostBackend(msg) => {
+                self.simulator_failure(pc_before, SimulatorFailureKind::HostBackend, msg)
+            }
+        }
+    }
+
+    fn commit_retire(
+        &mut self,
+        ctx: RetireContext<'_>,
+        transition: ExecutedTransition,
+        mut staged: Option<CoreState>,
+    ) -> StepOutcome {
+        self.finish_hart_store_tlb_tracking(
+            ctx.pre_store_gen,
+            ctx.translated_data_pa,
+            ctx.data_access,
+            transition.committed_port_store,
+        );
+
+        if ctx.decoded.opcode == Opcode::Amo && self.data_access.is_none() {
+            if let Some(journal) = &self.memory_journal {
+                observation::typed_atomic(ctx.decoded, &self.state, journal);
+            }
+        }
+
+        let privilege = self.state.privilege;
+        let debugging = self.debug_word.is_some();
+        let explicit_minstret_write = transition
+            .csr_access
+            .as_ref()
+            .is_some_and(|access| access.addr == machine::MINSTRET && access.wrote);
+        let explicit_mcycle_write = transition
+            .csr_access
+            .as_ref()
+            .is_some_and(|access| access.addr == machine::MCYCLE && access.wrote);
+
+        let (next_pc, next_privilege, minstret, invalidate_fast_from_csr) = {
+            let target_state = staged.as_mut().unwrap_or(&mut self.state);
+            // Executor-owned taken branches/jumps/returns leave PC in place;
+            // ordinary instructions receive their `pc + length` fall-through
+            // (contract D5).
+            if !target_state.branch_taken {
+                target_state.pc = target_state
+                    .pc
+                    .wrapping_add(u64::from(ctx.instruction_length));
+            }
+            target_state.regs[0] = 0;
+
+            let minstret = if explicit_minstret_write || debugging {
+                target_state.csr.minstret_value()
+            } else {
+                target_state.csr.increment_minstret()
+            };
+            if !explicit_mcycle_write && !debugging {
+                target_state.csr.increment_mcycle();
+            }
+            let invalidate_fast_from_csr = target_state.csr.take_fast_cache_invalidation();
+            (
+                target_state.pc,
+                target_state.privilege,
+                minstret,
+                invalidate_fast_from_csr,
+            )
+        };
+
+        self.gpr_destinations = transition
+            .destination
+            .filter(|&d| d != 0)
+            .map_or(0, |d| 1u32 << d);
+
+        if let Some(staged) = staged {
+            if self.state.reservation.is_some()
+                && (Self::is_load_reserved(ctx.decoded) || staged.reservation.is_none())
+            {
+                if let Some(discarded) = self.state.reservation.take() {
+                    self.release_ram_reservation(&discarded);
+                }
+            }
+            self.state = staged;
+        }
+
+        let is_fence_i = ctx.decoded.opcode == Opcode::MiscMem
+            && ctx.decoded.funct3 == Some(crate::decode::Funct3::Sll);
+        if invalidate_fast_from_csr || is_fence_i {
+            self.invalidate_fast_cache();
+        }
+
+        if Self::is_sfence_vma(ctx.instruction) {
+            let rs1 = ((ctx.instruction >> 15) & 0x1F) as usize;
+            let rs2 = ((ctx.instruction >> 20) & 0x1F) as usize;
+            let vaddr = self.state.regs[rs1];
+            let asid = (self.state.regs[rs2] & crate::csr::SATP_ASID_IMPLEMENTED_MASK) as u16;
+            match (rs1 != 0, rs2 != 0) {
+                (false, false) => self.invalidate_tlb(),
+                (false, true) => self.invalidate_tlb_asid(asid),
+                (true, false) => self.invalidate_tlb_va(vaddr),
+                (true, true) => self.invalidate_tlb_va_asid(vaddr, asid),
+            }
+        }
+
+        if self.verbose {
+            eprintln!(
+                "[STEP] PC: {:#010x} -> {:#010x}, branch_taken={}, instr={:#010x}",
+                ctx.pc_before, next_pc, self.state.branch_taken, ctx.instruction
+            );
+            eprintln!(
+                "[REGS] a0(x10)={:#x}, t0(x5)={:#x}, t1(x6)={:#x}, t2(x7)={:#x}",
+                self.state.regs[10], self.state.regs[5], self.state.regs[6], self.state.regs[7]
+            );
+        }
+
+        if ctx.instruction == 0x1050_0073 && !debugging {
+            let wake = self.state.csr.mip() & self.state.csr.mie() != 0;
+            self.wfi_wait = !wake;
+        }
+
+        StepOutcome::InstructionRetired(InstructionRetired {
+            pc: ctx.pc_before,
+            next_pc,
+            instruction: ctx.instruction,
+            instruction_length: ctx.instruction_length,
+            privilege,
+            next_privilege,
+            minstret,
+            explicit_minstret_write,
+        })
+    }
+
     fn execute_instruction(&mut self) -> StepOutcome {
         let pc_before = self.state.pc;
         self.state.branch_taken = false;
@@ -1597,76 +1988,13 @@ impl RiscvCore {
         };
         self.current_instruction_length = instruction_length;
 
-        let decoded = if instruction_length == 2 {
-            // Contract D8: only the profile that also implements Zcd expands
-            // the four FP-compressed parcels. Every other compressed profile
-            // keeps them FP-illegal, so they trap with the parcel in `tval`.
-            let compressed = if self.isa.has_zcd() {
-                crate::isa::rv64c::CompressedDecoder::with_profile(
-                    crate::isa::rv64c::ZcaProfile::Zcd,
-                )
-            } else {
-                crate::isa::rv64c::CompressedDecoder::new()
-            };
-            match compressed.decode_16bit(instruction as u16) {
-                Ok(decoded) => decoded,
-                Err(_) => {
-                    if let Some(matched) = self
-                        .extensions
-                        .as_ref()
-                        .and_then(|reg| reg.lookup_instruction(instruction, 2))
-                    {
-                        return self.execute_extension_instruction(
-                            matched,
-                            pc_before,
-                            instruction,
-                            2,
-                        );
-                    }
-                    return self.enter_trap(
-                        Trap::Exception(ExceptionCause::IllegalInstruction),
-                        pc_before,
-                        u64::from(instruction),
-                        Some(instruction),
-                    );
-                }
-            }
-        } else {
-            match self
-                .decoder
-                .decode_with_rva23(instruction, self.isa.has_rva23_scalar())
-            {
-                Ok(decoded) => decoded,
-                Err(error) => {
-                    return match error {
-                        DecodeError::InvalidInstruction(_) | DecodeError::ReservedInstruction => {
-                            if let Some(matched) = self
-                                .extensions
-                                .as_ref()
-                                .and_then(|reg| reg.lookup_instruction(instruction, 4))
-                            {
-                                return self.execute_extension_instruction(
-                                    matched,
-                                    pc_before,
-                                    instruction,
-                                    4,
-                                );
-                            }
-                            self.enter_trap(
-                                Trap::Exception(ExceptionCause::IllegalInstruction),
-                                pc_before,
-                                self.illegal_word_tval(instruction),
-                                Some(instruction),
-                            )
-                        }
-                        DecodeError::UnimplementedInstruction => self.simulator_failure(
-                            pc_before,
-                            SimulatorFailureKind::UnsupportedLegalInstruction,
-                            "decoded legal instruction is not implemented",
-                        ),
-                    }
-                }
-            }
+        let decoded = match self.decode_instruction_or_extension(
+            pc_before,
+            instruction,
+            instruction_length,
+        ) {
+            Ok(decoded) => decoded,
+            Err(outcome) => return outcome,
         };
 
         if self.is_illegal_encoding(&decoded) {
@@ -1747,49 +2075,11 @@ impl RiscvCore {
             }
         }
 
-        // Data translation (D2, D3, D6, D9). The Sv39 walk runs on the data
-        // port for every load, store, and AMO effective address before the
-        // executor issues its own access. A translated access keeps the
-        // same page offset (the alignment check above keeps the access
-        // within one page), so shifting the guest-to-issued base conversion
-        // by the page delta between virtual and guest-physical base makes
-        // every executor helper issue at the translated address while the
-        // register file stays purely architectural: rs1 keeps the virtual
-        // base, and rs2 keeps the architectural store/AMO operand even when
-        // rs2 == rs1.
-        let mut translation_delta: Option<u64> = None;
-        let mut translated_data_pa: Option<u64> = None;
-        if let Some((is_store, address, width)) = data_access {
-            let kind = if is_store {
-                translation::AccessKind::Store
-            } else {
-                translation::AccessKind::Load
-            };
-            let is_rmw_amo = decoded.opcode == Opcode::Amo
-                && !Self::is_load_reserved(&decoded)
-                && ((decoded.raw >> 27) & 0x1f) != 0b00011;
-            let check_mode = if is_rmw_amo {
-                translation::PhysicalCheckMode::ReadAndWrite
-            } else {
-                translation::PhysicalCheckMode::Standard
-            };
-            match self.translate_address_with_mode(
-                address,
-                width as usize,
-                kind,
-                check_mode,
-                pc_before,
-                Some(instruction),
-            ) {
+        let (translation_delta, translated_data_pa) =
+            match self.translate_data_access(&decoded, data_access, pc_before, instruction) {
+                Ok(translated) => translated,
                 Err(outcome) => return outcome,
-                Ok(paddr) => {
-                    // A data access exists only for a decoded instruction
-                    // with an rs1 field; `Self::data_access` already read it.
-                    translated_data_pa = Some(paddr);
-                    translation_delta = Some(paddr.wrapping_sub(address));
-                }
-            }
-        }
+            };
 
         // Taken control-flow targets are checked before the executor can
         // write a link register or mutate PC. JALR clears only bit 0; the
@@ -1806,326 +2096,69 @@ impl RiscvCore {
             }
         }
 
-        // Fast in-place execution for integer/branch/jump/load/store/fence
-        // instructions when observation is off: none of these opcodes can
-        // mutate `CoreState` before returning an error, so cloning `CoreState`
-        // is unnecessary.
+        // Execute in-place when observation is off and the opcode cannot
+        // mutate `CoreState` before failing; otherwise clone into `staged` so
+        // traps discard partial state. The memory backend is never cloned:
+        // successful MMIO is a committed physical transaction, while faulting
+        // data operations return before any architectural effect.
         let in_place_safe = !self.observation_demand
             && self.debug_word.is_none()
-            && matches!(
-                decoded.opcode,
-                Opcode::Lui
-                    | Opcode::Auipc
-                    | Opcode::Jal
-                    | Opcode::Jalr
-                    | Opcode::Branch
-                    | Opcode::Load
-                    | Opcode::Store
-                    | Opcode::OpImm
-                    | Opcode::Op
-                    | Opcode::OpImm32
-                    | Opcode::Op32
-                    | Opcode::MiscMem
-            );
-
-        if in_place_safe {
-            let pre_store_gen = self.begin_hart_store_tlb_tracking(data_access);
-            let prev_len = self.state.instruction_length;
-            self.state.instruction_length = instruction_length;
-            let execution_result = if Self::uses_non_atomic_access(&decoded) {
-                if let Some(access) = self.data_access.clone() {
-                    let mut port = match access.lock() {
-                        Ok(port) => port,
-                        Err(_) => {
-                            self.state.instruction_length = prev_len;
-                            return self.simulator_failure(
-                                pc_before,
-                                SimulatorFailureKind::HostBackend,
-                                "failed to lock physical data access",
-                            );
-                        }
-                    };
-                    let mut physical_view = self.physical_adapter(&mut *port, translation_delta);
-                    self.executor
-                        .execute_transition(&decoded, &mut self.state, &mut physical_view)
-                } else {
-                    let mut mem = match self.data_mem.lock() {
-                        Ok(mem) => mem,
-                        Err(_) => {
-                            self.state.instruction_length = prev_len;
-                            return self.simulator_failure(
-                                pc_before,
-                                SimulatorFailureKind::HostBackend,
-                                "failed to lock data memory",
-                            );
-                        }
-                    };
-                    let mut legacy_view = LegacyTypedMemoryAdapter::new(&mut *mem, self.base_addr);
-                    self.executor
-                        .execute_transition(&decoded, &mut self.state, &mut legacy_view)
-                }
-            } else {
-                let mut no_mem = NoMemory;
-                self.executor
-                    .execute_transition(&decoded, &mut self.state, &mut no_mem)
-            };
-
-            let (_, destination) = match execution_result {
-                Ok(access) => access,
-                Err(error) => {
-                    self.state.instruction_length = prev_len;
-                    return self.classify_execute_error(error, &decoded, pc_before, instruction);
-                }
-            };
-            let committed_port_store =
-                self.data_access.is_some() && matches!(data_access, Some((true, _, _)));
-            self.finish_hart_store_tlb_tracking(
-                pre_store_gen,
-                translated_data_pa,
-                data_access,
-                committed_port_store,
-            );
-
-            if decoded.opcode == Opcode::MiscMem
-                && decoded.funct3 == Some(crate::decode::Funct3::Sll)
-            {
-                self.invalidate_fast_cache();
-            }
-
-            if !self.state.branch_taken {
-                self.state.pc = self.state.pc.wrapping_add(u64::from(instruction_length));
-            }
-            self.state.regs[0] = 0;
-
-            let minstret = self.state.csr.increment_minstret();
-            self.state.csr.increment_mcycle();
-            self.gpr_destinations = destination.filter(|&d| d != 0).map_or(0, |d| 1u32 << d);
-            let privilege = self.state.privilege;
-            let next_pc = self.state.pc;
-
-            if self.verbose {
-                eprintln!(
-                    "[STEP] PC: {:#010x} -> {:#010x}, branch_taken={}, instr={:#010x}",
-                    pc_before, next_pc, self.state.branch_taken, instruction
-                );
-                eprintln!(
-                    "[REGS] a0(x10)={:#x}, t0(x5)={:#x}, t1(x6)={:#x}, t2(x7)={:#x}",
-                    self.state.regs[10], self.state.regs[5], self.state.regs[6], self.state.regs[7]
-                );
-            }
-
-            return StepOutcome::InstructionRetired(InstructionRetired {
-                pc: pc_before,
-                next_pc,
-                instruction,
-                instruction_length,
-                privilege,
-                next_privilege: privilege,
-                minstret,
-                explicit_minstret_write: false,
-            });
-        }
-
-        // Execute against a staged architectural state.  The memory backend is
-        // deliberately not cloned: successful MMIO is a committed physical
-        // transaction, while all current faulting data operations return before
-        // any architectural destination/store effect.  This prevents partial
-        // GPR/CSR/PC/privilege effects without pretending that external MMIO is
-        // rollback-able.
+            && Self::can_execute_in_place(&decoded);
         let pre_store_gen = self.begin_hart_store_tlb_tracking(data_access);
-        let mut staged = self.state.clone();
-        staged.instruction_length = instruction_length;
-        if self.observation_demand {
-            staged.csr.begin_observation(true);
-            staged.csr.begin_fp_csr_observation(true);
-            staged.fpr.begin_observation(true);
-        }
-        let physical_access = self.data_access.clone();
-        let mut committed_port_store = false;
-        let execution_result = if let (Opcode::Amo, Some(access)) =
-            (decoded.opcode, &physical_access)
-        {
-            // The standard A8 route (dev-plan §7.1/§7.2): one admitted AMO/
-            // LR/SC issues exactly one atomic envelope through the same
-            // validated data port the ordinary accesses use.  The port mutex
-            // is the outer lock for the complete Hart step, so the backend's
-            // conditional section is covered by exactly one lock domain and
-            // no Hart state is touched inside it.
-            let mut port = match access.lock() {
-                Ok(port) => port,
-                Err(_) => {
-                    return self.simulator_failure(
-                        pc_before,
-                        SimulatorFailureKind::HostBackend,
-                        "failed to lock physical data access",
-                    )
-                }
-            };
-            let mut atomic_view = self.physical_atomic_adapter(&mut *port, translation_delta);
-            crate::isa::rv64a::execute_amo_port(&decoded, &mut staged, &mut atomic_view).map(
-                |committed| {
-                    committed_port_store = committed;
-                    (None, decoded.rd)
-                },
-            )
-        } else if !Self::uses_non_atomic_access(&decoded) && decoded.opcode != Opcode::Amo {
-            let mut no_mem = NoMemory;
-            self.executor
-                .execute_transition(&decoded, &mut staged, &mut no_mem)
+        let prev_len = self.state.instruction_length;
+        let mut staged = if in_place_safe {
+            self.state.instruction_length = instruction_length;
+            None
         } else {
-            match (Self::uses_non_atomic_access(&decoded), physical_access) {
-                (true, Some(access)) => {
-                    let mut port = match access.lock() {
-                        Ok(port) => port,
-                        Err(_) => {
-                            return self.simulator_failure(
-                                pc_before,
-                                SimulatorFailureKind::HostBackend,
-                                "failed to lock physical data access",
-                            )
-                        }
-                    };
-                    let mut physical_view = self.physical_adapter(&mut *port, translation_delta);
-                    let mut memory = ObservedMemory::new(
-                        &mut physical_view,
-                        self.memory_journal.as_ref(),
-                        self.base_addr,
-                        translation_delta.unwrap_or(0),
-                    );
-                    committed_port_store = matches!(data_access, Some((true, _, _)));
-                    self.executor
-                        .execute_transition(&decoded, &mut staged, &mut memory)
-                }
-                _ => {
-                    // Legacy typed view for cores created without physical
-                    // ports: hold the outer data-memory lock for the complete
-                    // Executor/helper call. This is the labeled non-conforming
-                    // compatibility adapter, not a standard-facade route.
-                    // Translation never activates here (the Sv39 walk requires
-                    // the data port), so no translation delta applies.
-                    let mut mem = match self.data_mem.lock() {
-                        Ok(mem) => mem,
-                        Err(_) => {
-                            return self.simulator_failure(
-                                pc_before,
-                                SimulatorFailureKind::HostBackend,
-                                "failed to lock data memory",
-                            )
-                        }
-                    };
-                    let mut legacy_view = LegacyTypedMemoryAdapter::new(&mut *mem, self.base_addr);
-                    let mut memory = ObservedMemory::new(
-                        &mut legacy_view,
-                        self.memory_journal.as_ref(),
-                        self.base_addr,
-                        0,
-                    );
-                    self.executor
-                        .execute_transition(&decoded, &mut staged, &mut memory)
-                }
+            let mut s = self.state.clone();
+            s.instruction_length = instruction_length;
+            if self.observation_demand {
+                s.csr.begin_observation(true);
+                s.csr.begin_fp_csr_observation(true);
+                s.fpr.begin_observation(true);
             }
+            Some(s)
         };
-        let (csr_access, destination) = match execution_result {
-            Ok(access) => access,
+
+        let result = {
+            let target_state = staged.as_mut().unwrap_or(&mut self.state);
+            let dispatch_cfg = DispatchMemoryConfig {
+                data_access_port: self.data_access.as_ref(),
+                data_mem: &self.data_mem,
+                base_addr: self.base_addr,
+                physical_storage_alignment: self.physical_storage_alignment,
+                memory_journal: self.memory_journal.as_ref(),
+                data_access,
+                translation_delta,
+            };
+            Self::dispatch_execute_with_memory(
+                &mut self.executor,
+                &dispatch_cfg,
+                target_state,
+                &decoded,
+            )
+        };
+
+        let transition = match result {
+            Ok(transition) => transition,
             Err(error) => {
-                // The staged state is discarded on a failed execution; the
-                // trap is classified from the untranslated architectural
-                // state and mtval already holds the virtual address.
-                return self.classify_execute_error(error, &decoded, pc_before, instruction);
+                if staged.is_none() {
+                    self.state.instruction_length = prev_len;
+                }
+                return self.settle_execute_error(error, &decoded, pc_before, instruction);
             }
         };
-        self.finish_hart_store_tlb_tracking(
+
+        let retire_ctx = RetireContext {
+            decoded: &decoded,
+            pc_before,
+            instruction,
+            instruction_length,
             pre_store_gen,
             translated_data_pa,
             data_access,
-            committed_port_store,
-        );
-
-        if decoded.opcode == Opcode::Amo && self.data_access.is_none() {
-            if let Some(journal) = &self.memory_journal {
-                observation::typed_atomic(&decoded, &self.state, journal);
-            }
-        }
-
-        // Executor-owned taken branches/jumps/returns leave PC in place;
-        // ordinary instructions receive their `pc + length` fall-through
-        // (contract D5).
-        if !staged.branch_taken {
-            staged.pc = staged.pc.wrapping_add(u64::from(instruction_length));
-        }
-        staged.regs[0] = 0;
-
-        let explicit_minstret_write = csr_access
-            .as_ref()
-            .is_some_and(|access| access.addr == machine::MINSTRET && access.wrote);
-        let explicit_mcycle_write = csr_access
-            .as_ref()
-            .is_some_and(|access| access.addr == machine::MCYCLE && access.wrote);
-        let debugging = self.debug_word.is_some();
-        let minstret = if explicit_minstret_write || debugging {
-            staged.csr.minstret_value()
-        } else {
-            staged.csr.increment_minstret()
         };
-        if !explicit_mcycle_write && !debugging {
-            staged.csr.increment_mcycle();
-        }
-        self.gpr_destinations = destination.filter(|&d| d != 0).map_or(0, |d| 1u32 << d);
-        let privilege = self.state.privilege;
-        let next_privilege = staged.privilege;
-        let next_pc = staged.pc;
-        if self.state.reservation.is_some()
-            && (Self::is_load_reserved(&decoded) || staged.reservation.is_none())
-        {
-            if let Some(discarded) = self.state.reservation.take() {
-                self.release_ram_reservation(&discarded);
-            }
-        }
-        let invalidate_fast_from_csr = staged.csr.take_fast_cache_invalidation();
-        self.state = staged;
-        if invalidate_fast_from_csr {
-            self.invalidate_fast_cache();
-        }
-
-        if Self::is_sfence_vma(instruction) {
-            let rs1 = ((instruction >> 15) & 0x1F) as usize;
-            let rs2 = ((instruction >> 20) & 0x1F) as usize;
-            let vaddr = self.state.regs[rs1];
-            let asid = (self.state.regs[rs2] & crate::csr::SATP_ASID_IMPLEMENTED_MASK) as u16;
-            match (rs1 != 0, rs2 != 0) {
-                (false, false) => self.invalidate_tlb(),
-                (false, true) => self.invalidate_tlb_asid(asid),
-                (true, false) => self.invalidate_tlb_va(vaddr),
-                (true, true) => self.invalidate_tlb_va_asid(vaddr, asid),
-            }
-        }
-
-        if self.verbose {
-            eprintln!(
-                "[STEP] PC: {:#010x} -> {:#010x}, branch_taken={}, instr={:#010x}",
-                pc_before, next_pc, self.state.branch_taken, instruction
-            );
-            eprintln!(
-                "[REGS] a0(x10)={:#x}, t0(x5)={:#x}, t1(x6)={:#x}, t2(x7)={:#x}",
-                self.state.regs[10], self.state.regs[5], self.state.regs[6], self.state.regs[7]
-            );
-        }
-
-        if instruction == 0x1050_0073 && !debugging {
-            let wake = self.state.csr.mip() & self.state.csr.mie() != 0;
-            self.wfi_wait = !wake;
-        }
-
-        StepOutcome::InstructionRetired(InstructionRetired {
-            pc: pc_before,
-            next_pc,
-            instruction,
-            instruction_length,
-            privilege,
-            next_privilege,
-            minstret,
-            explicit_minstret_write,
-        })
+        self.commit_retire(retire_ctx, transition, staged)
     }
 
     /// Compatibility wrapper retained for existing callers.  Trap entry is a
@@ -2351,20 +2384,31 @@ impl RiscvCore {
         port: &'a mut dyn PhysicalAccess,
         translation_delta: Option<u64>,
     ) -> PhysicalMemoryAdapter<'a> {
-        match (self.physical_storage_alignment, translation_delta) {
-            (Some((base, size)), Some(delta)) => PhysicalMemoryAdapter::new_translated(
-                port,
-                self.base_addr,
-                Some((base, size)),
-                delta,
-            ),
+        Self::build_physical_adapter(
+            port,
+            self.base_addr,
+            self.physical_storage_alignment,
+            translation_delta,
+        )
+    }
+
+    fn build_physical_adapter<'a>(
+        port: &'a mut dyn PhysicalAccess,
+        base_addr: u64,
+        physical_storage_alignment: Option<(u64, usize)>,
+        translation_delta: Option<u64>,
+    ) -> PhysicalMemoryAdapter<'a> {
+        match (physical_storage_alignment, translation_delta) {
+            (Some((base, size)), Some(delta)) => {
+                PhysicalMemoryAdapter::new_translated(port, base_addr, Some((base, size)), delta)
+            }
             (Some((base, size)), None) => {
-                PhysicalMemoryAdapter::new_with_storage_alignment(port, self.base_addr, base, size)
+                PhysicalMemoryAdapter::new_with_storage_alignment(port, base_addr, base, size)
             }
             (None, Some(delta)) => {
-                PhysicalMemoryAdapter::new_translated(port, self.base_addr, None, delta)
+                PhysicalMemoryAdapter::new_translated(port, base_addr, None, delta)
             }
-            (None, None) => PhysicalMemoryAdapter::new(port, self.base_addr),
+            (None, None) => PhysicalMemoryAdapter::new(port, base_addr),
         }
     }
 
@@ -2374,23 +2418,23 @@ impl RiscvCore {
     /// and translation delta as [`Self::physical_adapter`]; it exists only
     /// inside the data port's mutex lifetime, so the complete AMO/LR/SC
     /// operation runs inside the backend's single critical section.
-    fn physical_atomic_adapter<'a>(
-        &'a self,
+    fn build_physical_atomic_adapter<'a>(
         port: &'a mut (dyn PhysicalDataAccess + Send),
+        base_addr: u64,
+        physical_storage_alignment: Option<(u64, usize)>,
         translation_delta: Option<u64>,
+        memory_journal: Option<&'a MemoryJournal>,
     ) -> PhysicalAtomicAdapter<'a> {
         let mut adapter = match translation_delta {
             Some(delta) => PhysicalAtomicAdapter::new_translated(
                 port,
-                self.base_addr,
-                self.physical_storage_alignment,
+                base_addr,
+                physical_storage_alignment,
                 delta,
             ),
-            None => {
-                PhysicalAtomicAdapter::new(port, self.base_addr, self.physical_storage_alignment)
-            }
+            None => PhysicalAtomicAdapter::new(port, base_addr, physical_storage_alignment),
         };
-        adapter.journal = self.memory_journal.as_ref();
+        adapter.journal = memory_journal;
         adapter
     }
 
@@ -2806,6 +2850,37 @@ impl RiscvCore {
 mod fast_fp;
 mod rva23_mem;
 
+struct ExecutedTransition {
+    csr_access: Option<crate::csr::CsrAccess>,
+    destination: Option<u8>,
+    committed_port_store: bool,
+}
+
+enum DispatchExecError {
+    Execute(ExecuteError),
+    HostBackend(&'static str),
+}
+
+struct DispatchMemoryConfig<'a> {
+    data_access_port: Option<&'a SharedDataAccess>,
+    data_mem: &'a Arc<Mutex<dyn MemoryInterface + Send + Sync>>,
+    base_addr: u64,
+    physical_storage_alignment: Option<(u64, usize)>,
+    memory_journal: Option<&'a MemoryJournal>,
+    data_access: Option<(bool, u64, u64)>,
+    translation_delta: Option<u64>,
+}
+
+struct RetireContext<'a> {
+    decoded: &'a DecodedInstruction,
+    pc_before: u64,
+    instruction: u32,
+    instruction_length: u8,
+    pre_store_gen: Option<u64>,
+    translated_data_pa: Option<u64>,
+    data_access: Option<(bool, u64, u64)>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2920,5 +2995,173 @@ mod tests {
             "haltreq must not abandon the interrupted addi"
         );
         assert_eq!(core.state().csr.minstret_value(), 1);
+    }
+
+    #[test]
+    fn observed_and_unobserved_single_step_produce_identical_architectural_state() {
+        use crate::peripherals::Uart16550;
+        use crate::physical::ValidatedPhysicalAccess;
+        use crate::platform::SystemBus;
+
+        const PROGRAM: &[u32] = &[
+            0x00a0_0093, // addi x1, x0, 10
+            0x0140_0113, // addi x2, x0, 20
+            0x0020_8033, // add x0, x1, x2 (x0 stays 0)
+            0x0220_81b3, // mul x3, x1, x2 (x3 = 200)
+            0x0020_8463, // beq x1, x2, +8 (untaken)
+            0x0010_8463, // beq x1, x1, +8 (taken)
+            0x0000_0013, // nop (skipped)
+            0x0000_1237, // lui x4, 1 (x4 = 0x1000)
+            0x0032_3023, // sd x3, 0(x4)
+            0x0002_3283, // ld x5, 0(x4)
+            0x0002_3087, // fld f1, 0(x4)
+            0x0210_8153, // fadd.d f2, f1, f1
+            0x0022_3427, // fsd f2, 8(x4)
+            0x3403_d373, // csrrwi x6, mscratch, 7
+            0xb020_23f3, // csrrs x7, minstret, x0
+            0x0000_100f, // fence.i
+            0x0080_046f, // jal x8, +8
+            0x0000_0013, // nop (skipped)
+            0x0000_0073, // ecall (traps to mtvec=0x800, then mret returns to +4)
+            0x0012_2483, // lw x9, 1(x4) (misaligned load trap)
+            0xffff_ffff, // illegal instruction trap
+        ];
+
+        fn init_memory(mem: &mut SimpleMemory) {
+            for (idx, &word) in PROGRAM.iter().enumerate() {
+                mem.write_word((idx * 4) as u64, word).unwrap();
+            }
+            // Trap handler at 0x800: advance mepc by 4 using x31 and mret.
+            mem.write_word(0x800, 0x3410_2ff3).unwrap();
+            mem.write_word(0x804, 0x004f_8f93).unwrap();
+            mem.write_word(0x808, 0x341f_9073).unwrap();
+            mem.write_word(0x80c, 0x3020_0073).unwrap();
+        }
+
+        fn init_core(core: &mut RiscvCore) {
+            core.set_isa_profile(crate::isa::IsaProfile::Rv64imafdc)
+                .unwrap();
+            core.reset(0, 0);
+            let mstatus = core.state().csr.mstatus() | crate::csr::mstatus::FS_INITIAL;
+            core.state_mut().csr.set_mstatus(mstatus);
+            core.state_mut()
+                .csr
+                .write(crate::csr::machine::MTVEC, 0x800)
+                .unwrap();
+        }
+
+        fn make_port_core() -> (RiscvCore, Arc<Mutex<SimpleMemory>>) {
+            let ram = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+            init_memory(&mut ram.lock().unwrap());
+            let uart = Arc::new(Mutex::new(Uart16550::new(0x1000_0000)));
+            let bus = Arc::new(Mutex::new(SystemBus::new(ram.clone(), uart, 0, 0x4000)));
+            let port = || {
+                Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
+                    SystemBus::physical_backend(bus.clone()),
+                )))
+            };
+            let mut core =
+                RiscvCore::new_with_physical_ports(bus.clone(), bus.clone(), port(), port());
+            init_core(&mut core);
+            (core, ram)
+        }
+
+        fn make_legacy_core() -> (RiscvCore, Arc<Mutex<SimpleMemory>>) {
+            let ram = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+            init_memory(&mut ram.lock().unwrap());
+            let mut core = RiscvCore::new(ram.clone(), ram.clone());
+            init_core(&mut core);
+            (core, ram)
+        }
+
+        fn assert_step_parity(
+            mut observed: RiscvCore,
+            obs_ram: Arc<Mutex<SimpleMemory>>,
+            mut plain: RiscvCore,
+            plain_ram: Arc<Mutex<SimpleMemory>>,
+        ) {
+            for step in 0..32 {
+                let obs_turn = observed.step_transition(true);
+                let plain_turn = plain.step_transition(false);
+                assert!(
+                    obs_turn.observation.is_some(),
+                    "step {step}: expected Some(Observation)"
+                );
+                assert!(
+                    plain_turn.observation.is_none(),
+                    "step {step}: expected None observation"
+                );
+                assert_eq!(obs_turn.outcome, plain_turn.outcome, "step {step} outcome");
+                assert_eq!(obs_turn.control, plain_turn.control, "step {step} control");
+                assert_eq!(observed.state().pc, plain.state().pc, "step {step} pc");
+                assert_eq!(
+                    observed.state().regs,
+                    plain.state().regs,
+                    "step {step} regs"
+                );
+                assert_eq!(
+                    observed.state().privilege,
+                    plain.state().privilege,
+                    "step {step} privilege"
+                );
+                assert_eq!(
+                    observed.state().fcsr.read(),
+                    plain.state().fcsr.read(),
+                    "step {step} fcsr"
+                );
+                for f in 0..32 {
+                    assert_eq!(
+                        observed.state().fpr.read(f).bits(),
+                        plain.state().fpr.read(f).bits(),
+                        "step {step} f{f}"
+                    );
+                }
+                for addr in [
+                    crate::csr::machine::MSTATUS,
+                    crate::csr::machine::MSCRATCH,
+                    crate::csr::machine::MEPC,
+                    crate::csr::machine::MCAUSE,
+                    crate::csr::machine::MTVAL,
+                    crate::csr::machine::MINSTRET,
+                    crate::csr::machine::MCYCLE,
+                ] {
+                    assert_eq!(
+                        observed.state().csr.read(addr),
+                        plain.state().csr.read(addr),
+                        "step {step} csr {addr:#x}"
+                    );
+                }
+                assert_eq!(
+                    obs_ram.lock().unwrap().read_dword(0x1008).unwrap(),
+                    plain_ram.lock().unwrap().read_dword(0x1008).unwrap(),
+                    "step {step} ram[0x1008]"
+                );
+            }
+            assert_eq!(observed.state().regs[3], 200);
+            assert_eq!(observed.state().regs[5], 200);
+            assert_eq!(observed.state().regs[6], 0);
+            assert_eq!(
+                observed
+                    .state()
+                    .csr
+                    .read(crate::csr::machine::MSCRATCH)
+                    .unwrap(),
+                7
+            );
+            assert_eq!(observed.state().regs[0], 0);
+            assert_eq!(
+                obs_ram.lock().unwrap().read_dword(0x1008).unwrap(),
+                400,
+                "fadd.d of subnormal bit patterns 200 + 200 yields 400"
+            );
+        }
+
+        let (obs_port, obs_port_ram) = make_port_core();
+        let (plain_port, plain_port_ram) = make_port_core();
+        assert_step_parity(obs_port, obs_port_ram, plain_port, plain_port_ram);
+
+        let (obs_leg, obs_leg_ram) = make_legacy_core();
+        let (plain_leg, plain_leg_ram) = make_legacy_core();
+        assert_step_parity(obs_leg, obs_leg_ram, plain_leg, plain_leg_ram);
     }
 }
