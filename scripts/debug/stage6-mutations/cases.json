@@ -1489,7 +1489,7 @@
   },
   {
     "unit": "direct-mem-u2-mmu-ate-sc-closes-gate",
-    "source": "src/mmu/sv39.rs",
+    "source": "src/core/translation.rs",
     "patch": "direct-mem-u2-mmu-ate-sc-closes-gate.patch",
     "tests": [
       {

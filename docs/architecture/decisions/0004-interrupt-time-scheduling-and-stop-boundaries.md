@@ -1515,35 +1515,23 @@ The current repository evidence that motivates this contract includes:
 - Physical/MMU access paths and translation-stage effects:
   [`src/memory/mod.rs`](../../../src/memory/mod.rs),
   [`src/mmu/mod.rs`](../../../src/mmu/mod.rs),
-  [`src/mmu/physical.rs`](../../../src/mmu/physical.rs),
-  [`src/mmu/translator.rs`](../../../src/mmu/translator.rs),
-  [`src/mmu/sv39.rs`](../../../src/mmu/sv39.rs), and
-  [`src/mmu/tlb.rs`](../../../src/mmu/tlb.rs).
-- Existing Platform/peripheral and TLM timing vocabulary:
+  [`src/mmu/pte.rs`](../../../src/mmu/pte.rs), and
+  [`src/mmu/sv39.rs`](../../../src/mmu/sv39.rs) (standalone legacy translator/tlb/physical submodules existed when accepted and were removed in P1-4).
+- Existing Platform/peripheral vocabulary:
   [`src/peripherals/clint.rs`](../../../src/peripherals/clint.rs),
-  [`src/peripherals/plic.rs`](../../../src/peripherals/plic.rs),
-  [`src/peripherals/uart16550.rs`](../../../src/peripherals/uart16550.rs),
-  [`src/tlm/time.rs`](../../../src/tlm/time.rs),
-  [`src/tlm/bus.rs`](../../../src/tlm/bus.rs),
-  [`src/tlm/payload.rs`](../../../src/tlm/payload.rs),
-  [`src/tlm/status.rs`](../../../src/tlm/status.rs), and
-  [`src/tlm/traits.rs`](../../../src/tlm/traits.rs).
+  [`src/peripherals/plic.rs`](../../../src/peripherals/plic.rs), and
+  [`src/peripherals/uart16550.rs`](../../../src/peripherals/uart16550.rs) (legacy standalone TLM time/bus/payload/status/traits modules existed when accepted and were removed in P1-4).
 - The debugger and breakpoint/watchpoint boundaries under src/debug that existed
   when this ADR was accepted (removed with the unused GDB RSP debugger in Stage 6 U6).
 - Focused component/integration evidence for executor behavior, traps, privilege,
-  CSR state, peripherals, TLM, translation, and MMU effects:
+  CSR state, and peripherals:
   [`tests/executor.rs`](../../../tests/executor.rs),
   [`tests/trap_test.rs`](../../../tests/trap_test.rs),
   [`tests/privilege_transition_test.rs`](../../../tests/privilege_transition_test.rs),
   [`tests/csr_basic_test.rs`](../../../tests/csr_basic_test.rs),
   [`tests/csr_access_test.rs`](../../../tests/csr_access_test.rs),
-  [`tests/peripheral_tests.rs`](../../../tests/peripheral_tests.rs),
-  [`tests/peripheral_proptest.rs`](../../../tests/peripheral_proptest.rs),
-  [`tests/tlm_tests.rs`](../../../tests/tlm_tests.rs),
-  [`tests/translation_test.rs`](../../../tests/translation_test.rs),
-  [`tests/sv39_test.rs`](../../../tests/sv39_test.rs),
-  [`tests/ad_bits_test.rs`](../../../tests/ad_bits_test.rs), and
-  [`tests/tlb_test.rs`](../../../tests/tlb_test.rs).
+  [`tests/peripheral_tests.rs`](../../../tests/peripheral_tests.rs), and
+  [`tests/peripheral_proptest.rs`](../../../tests/peripheral_proptest.rs) (legacy standalone TLM/MMU test suites existed when accepted and were removed in P1-4).
 
 These sources and tests show the current component vocabulary and gaps; they are
 not evidence that interrupt/time/stop integration already exists. Future

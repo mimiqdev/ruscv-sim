@@ -310,7 +310,7 @@ Under the 2026-12-10 [ADR-0004](0004-interrupt-time-scheduling-and-stop-boundari
 - Trap causes, context, delegation, and handler: [`src/core/trap.rs`](../../../src/core/trap.rs)
 - Public Runner, `ExecutionResult`, `SystemBus`, HTIF, snapshots, and re-fetch: [`src/executor.rs`](../../../src/executor.rs)
 - Current execution and memory error categories: [`src/execute/mod.rs`](../../../src/execute/mod.rs), [`src/memory/mod.rs`](../../../src/memory/mod.rs)
-- MMU translation and A/D component behavior: [`src/mmu/sv39.rs`](../../../src/mmu/sv39.rs), [`tests/ad_bits_test.rs`](../../../tests/ad_bits_test.rs)
+- MMU translation and A/D behavior: [`src/mmu/sv39.rs`](../../../src/mmu/sv39.rs), [`tests/s4_sv39_translation.rs`](../../../tests/s4_sv39_translation.rs)
 - Commit logger tests: [`tests/commits_test.rs`](../../../tests/commits_test.rs)
 - Trap component tests: [`tests/trap_test.rs`](../../../tests/trap_test.rs)
 - Runner and SystemBus tests: [`tests/executor.rs`](../../../tests/executor.rs)

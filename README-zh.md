@@ -125,9 +125,8 @@ ruscv-sim/
 │   ├── fpu/             # 位精确 IEEE-754 单/双精度算术、binary16 转换（Zfhmin）、NaN boxing 与 FCSR
 │   ├── dm/ & jtag/      # RISC-V Debug Module 1.0、Program Buffer、SBA 与 remote_bitbang
 │   ├── memory/ & ram.rs # 平坦内存与 Native/TLM RAM 抽象
-│   ├── mmu/             # 独立 Sv39 / TLB 组件
+│   ├── mmu/             # Sv39 页表项、SATP 与虚拟地址类型
 │   ├── physical/        # 统一物理访问与原子 envelope 协议
-│   ├── tlm/             # TLM 风格总线抽象
 │   ├── blocking/        # blocking TLM 适配器、DMI、quantum 与设备目标
 │   ├── capi/            # C ABI facade（`capi` feature）
 │   └── peripherals/     # CLINT、PLIC、UART 16550A、SiFive Syscon、VirtIO-MMIO blk

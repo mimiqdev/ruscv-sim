@@ -360,13 +360,6 @@ impl TrapHandler {
                 let mtvec = state.csr.read(machine::MTVEC)?;
                 let target_pc = self.vector_trap(mtvec, cause_value);
                 state.pc = target_pc;
-
-                // Keep the legacy public fields as a compatibility mirror;
-                // CsrFile remains the authoritative architectural storage.
-                state.mepc = state.csr.read(machine::MEPC)?;
-                state.mcause = state.csr.read(machine::MCAUSE)?;
-                state.mtval = state.csr.read(machine::MTVAL)?;
-                state.mstatus = state.csr.read(machine::MSTATUS)?;
                 Ok(target_pc)
             }
             PrivilegeMode::Supervisor => {

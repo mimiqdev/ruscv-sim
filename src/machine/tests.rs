@@ -5002,68 +5002,6 @@ fn unknown_completion_then_reset_reinstalls_an_intact_image() {
     );
 }
 
-#[derive(Default)]
-struct CountingTlmInterface {
-    reads: AtomicUsize,
-    writes: AtomicUsize,
-}
-
-impl crate::tlm::TlmInterface for CountingTlmInterface {
-    fn read(&self, _: u64, _: usize) -> Result<Vec<u8>, crate::tlm::TlmError> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        Err(crate::tlm::TlmError::NotImplemented)
-    }
-
-    fn write(&mut self, _: u64, _: &[u8]) -> Result<(), crate::tlm::TlmError> {
-        self.writes.fetch_add(1, Ordering::SeqCst);
-        Err(crate::tlm::TlmError::NotImplemented)
-    }
-
-    fn get_delay(&self) -> crate::tlm::ScTime {
-        crate::tlm::ScTime::zero()
-    }
-
-    fn set_delay(&mut self, _: crate::tlm::ScTime) {}
-}
-
-#[test]
-fn the_legacy_tlm_interface_routes_no_access() {
-    let target = Arc::new(ScriptTarget::new(elf::BASE, 0x1_0000));
-    let mut config = MachineConfig::new(PlatformKind::Native);
-    config.transport = Transport::tlm(target.clone());
-    let owner = Machine::new(config);
-    owner.install(image(elf::sd(2, 1, 0))).unwrap();
-    let interface = Arc::new(Mutex::new(CountingTlmInterface::default()));
-    {
-        let mut domain = owner.inner.installed.lock().unwrap();
-        let installed = domain.as_mut().unwrap();
-        installed.core.set_tlm_interface(interface.clone());
-        installed.core.state_mut().regs[1] = elf::BASE + 0x200;
-        installed.core.state_mut().regs[2] = 0x55;
-    }
-    owner.resume().unwrap();
-    let turn = owner.step(false).unwrap();
-    assert!(matches!(
-        turn.hart().outcome,
-        StepOutcome::InstructionRetired(_)
-    ));
-    assert_eq!(
-        interface.lock().unwrap().reads.load(Ordering::SeqCst),
-        0,
-        "the legacy tlm_interface routed a read"
-    );
-    assert_eq!(
-        interface.lock().unwrap().writes.load(Ordering::SeqCst),
-        0,
-        "the legacy tlm_interface routed a write"
-    );
-    assert!(
-        target.transactions.load(Ordering::SeqCst) > 0,
-        "the store bypassed the selected TLM RAM route"
-    );
-    assert_eq!(target.bytes_at(elf::BASE + 0x200, 8)[0], 0x55);
-}
-
 // ---- Blocking TLM U3: transport delay and time ----
 
 fn delay_target(declared_max: u64, delay: u64) -> Arc<ScriptTarget> {

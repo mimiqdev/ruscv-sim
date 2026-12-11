@@ -5,7 +5,6 @@
 
 use proptest::prelude::*;
 use ruscv_sim::peripherals::{Clint, Plic, Uart16550};
-use ruscv_sim::tlm::{AddressRange, TlmCommand, TlmGenericPayload};
 
 // ============================================================================
 // CLINT 属性测试
@@ -287,93 +286,5 @@ proptest! {
             // 可能有中断挂起（取决于 IER 配置）
             let _ = interrupt_pending;
         }
-    }
-}
-
-// ============================================================================
-// TLM 属性测试
-// ============================================================================
-
-proptest! {
-    /// TLM 地址范围测试
-    #[test]
-    fn prop_tlm_address_range(
-        base in 0u64..0xFFFF_FFF0u64,
-        size in 1usize..=0x100usize
-    ) {
-        // AddressRange::new(start, end) 创建 [start, end] 的范围
-        // size = end - start + 1，所以 end = start + size - 1
-        let end = base + size as u64 - 1;
-        let range = AddressRange::new(base, end);
-
-        prop_assert_eq!(range.size(), size as u64);
-
-        // 包含测试
-        let valid_offset = size as u64 / 2;
-        prop_assert!(range.contains(base + valid_offset));
-
-        // 排除测试
-        prop_assert!(!range.contains(base + size as u64)); // 地址 end + 1 不在范围内
-
-        // 测试基地址之前的地址（如果没有溢出）
-        if base > 0 {
-            prop_assert!(!range.contains(base - 1));
-        }
-    }
-
-    /// TLM 地址范围重叠测试
-    #[test]
-    fn prop_tlm_address_range_overlap(
-        base1 in 0u64..0xFFFF_FFFFu64,
-        size1 in 1usize..=0x10000usize,
-        base2 in 0u64..0xFFFF_FFFFu64,
-        size2 in 1usize..=0x10000usize
-    ) {
-        // AddressRange::new(start, end) 使用的是包含性的 [start, end] 范围，
-        // 因此 end = base + size - 1
-        let end1 = base1 + size1 as u64 - 1;
-        let end2 = base2 + size2 as u64 - 1;
-        let range1 = AddressRange::new(base1, end1);
-        let range2 = AddressRange::new(base2, end2);
-
-        // 重叠逻辑应该对称
-        prop_assert_eq!(range1.overlaps(&range2), range2.overlaps(&range1));
-
-        // 如果一个范围完全在另一个范围内，它们应该重叠
-        let fully_contained = (base1 >= base2 && end1 <= end2) || (base2 >= base1 && end2 <= end1);
-        if fully_contained {
-            prop_assert!(range1.overlaps(&range2));
-        }
-    }
-
-    /// TLM 负载数据大小边界测试
-    #[test]
-    fn prop_tlm_payload_data_size(
-        data_size in 0usize..=256usize
-    ) {
-        let payload = TlmGenericPayload::new(TlmCommand::Read, 0x1000_0000, data_size);
-
-        prop_assert_eq!(payload.get_data_length(), data_size);
-    }
-
-    /// TLM 命令转换测试
-    #[test]
-    fn prop_tlm_command_transitions(
-        cmd in 0u8..2u8
-    ) {
-        let command = match cmd {
-            0 => TlmCommand::Read,
-            1 => TlmCommand::Write,
-            _ => TlmCommand::Read,
-        };
-
-        let opposite = command.opposite();
-
-        // Read 和 Write 应该互相转换
-        prop_assert_ne!(command, opposite);
-        prop_assert!(matches!(opposite, TlmCommand::Read | TlmCommand::Write));
-
-        // 双重转换应该回到原值
-        prop_assert_eq!(opposite.opposite(), command);
     }
 }

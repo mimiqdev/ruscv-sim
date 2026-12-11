@@ -131,9 +131,8 @@ ruscv-sim/
 │   ├── fpu/             # Bit-exact IEEE-754 single/double math, binary16 conversions, NaN-boxing
 │   ├── dm/ & jtag/      # RISC-V Debug Module 1.0, program buffer, SBA, remote_bitbang
 │   ├── memory/ & ram.rs # Flat memory and Native/TLM RAM abstraction
-│   ├── mmu/             # Standalone Sv39 / TLB component
+│   ├── mmu/             # Sv39 PTE, SATP, and virtual-address types
 │   ├── physical/        # Unified physical-access & atomic envelope protocol
-│   ├── tlm/             # TLM-style bus abstractions
 │   ├── blocking/        # Blocking TLM adapter, DMI, quantum, and device targets
 │   ├── capi/            # C ABI facade (`capi` feature)
 │   └── peripherals/     # CLINT, PLIC, UART 16550A, SiFive syscon, VirtIO-MMIO blk

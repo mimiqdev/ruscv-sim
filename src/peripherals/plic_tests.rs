@@ -156,33 +156,19 @@ fn test_plic_interrupt_request_ordering() {
 }
 
 #[test]
-fn test_plic_tlm_read_write() {
+fn test_plic_guest_word_read_write() {
     let mut plic = Plic::new(0x0C00_0000, 32, 2);
 
     // 写入优先级
-    let write_data = vec![0x05, 0x00, 0x00, 0x00]; // 优先级 5
-    let mut write_trans = TlmGenericPayload::with_data(
-        TlmCommand::Write,
-        0x0C00_0000 + 4, // 中断源 1 的优先级
-        write_data,
-    );
-    let mut delay = ScTime::zero();
-
-    assert!(plic.b_transport(&mut write_trans, &mut delay).is_ok());
+    assert!(!plic.write_guest_word(4, 5));
     assert_eq!(plic.read_priority(1), 5);
 
     // 读取优先级
-    let mut read_trans = TlmGenericPayload::new(TlmCommand::Read, 0x0C00_0000 + 4, 4);
-    delay = ScTime::zero();
-
-    assert!(plic.b_transport(&mut read_trans, &mut delay).is_ok());
-
-    let value = read_trans.data()[0] as u32;
-    assert_eq!(value, 5);
+    assert_eq!(plic.read_guest_word(4), 5);
 }
 
 #[test]
-fn test_plic_tlm_claim() {
+fn test_plic_guest_word_claim() {
     let mut plic = Plic::new(0x0C00_0000, 32, 2);
 
     // 配置中断
@@ -191,21 +177,12 @@ fn test_plic_tlm_claim() {
     plic.trigger_interrupt(5);
 
     // Claim 中断
-    let mut claim_trans = TlmGenericPayload::new(
-        TlmCommand::Read,
-        0x0C00_0000 + reg_offset::THRESHOLD_BASE + 4, // Context 0 Claim
-        4,
-    );
-    let mut delay = ScTime::zero();
-
-    assert!(plic.b_transport(&mut claim_trans, &mut delay).is_ok());
-
-    let irq_id = claim_trans.data()[0] as u32;
+    let irq_id = plic.read_guest_word(reg_offset::THRESHOLD_BASE + 4);
     assert_eq!(irq_id, 5);
 }
 
 #[test]
-fn test_plic_tlm_complete() {
+fn test_plic_guest_word_complete() {
     let mut plic = Plic::new(0x0C00_0000, 32, 2);
 
     // 模拟已声明的中断
@@ -215,26 +192,8 @@ fn test_plic_tlm_complete() {
     plic.claim_interrupt(0);
 
     // Complete 中断
-    let complete_data = vec![0x03, 0x00, 0x00, 0x00]; // 完成中断 3
-    let mut complete_trans = TlmGenericPayload::with_data(
-        TlmCommand::Write,
-        0x0C00_0000 + reg_offset::THRESHOLD_BASE + 4, // Context 0 Complete
-        complete_data,
-    );
-    let mut delay = ScTime::zero();
-
-    assert!(plic.b_transport(&mut complete_trans, &mut delay).is_ok());
+    assert!(plic.write_guest_word(reg_offset::THRESHOLD_BASE + 4, 3));
     assert_eq!(plic.get_claimed(0), None);
-}
-
-#[test]
-fn test_plic_address_range() {
-    let plic = Plic::new(0x0C00_0000, 32, 2);
-    let ranges = plic.get_address_ranges();
-
-    assert_eq!(ranges.len(), 1);
-    assert_eq!(ranges[0].start, 0x0C00_0000);
-    assert_eq!(ranges[0].end, 0x0C00_0000 + PLIC_SIZE as u64 - 1);
 }
 
 // ==================== 边界测试 ====================
@@ -273,21 +232,6 @@ fn test_plic_max_interrupt_sources() {
     // 触发边界中断
     plic.trigger_interrupt(1023);
     assert!(plic.is_pending(1023));
-}
-
-#[test]
-fn test_plic_address_out_of_bounds() {
-    let mut plic = Plic::new(0x0C00_0000, 32, 2);
-
-    // 地址刚好超出边界应该失败
-    let mut trans = TlmGenericPayload::new(TlmCommand::Read, 0x0C00_0000 + PLIC_SIZE as u64, 4);
-    let mut delay = ScTime::zero();
-    assert!(plic.b_transport(&mut trans, &mut delay).is_err());
-
-    // 地址远远超出边界应该失败
-    let mut trans = TlmGenericPayload::new(TlmCommand::Read, 0xFFFF_0000, 4);
-    delay = ScTime::zero();
-    assert!(plic.b_transport(&mut trans, &mut delay).is_err());
 }
 
 #[test]
@@ -409,29 +353,6 @@ fn test_plic_claim_clears_pending() {
     // 再次声明应该返回 0
     let claimed = plic.claim_interrupt(0);
     assert_eq!(claimed, 0);
-}
-
-#[test]
-fn test_plic_invalid_data_length() {
-    let mut plic = Plic::new(0x0C00_0000, 32, 2);
-
-    // PLIC 只支持 4 字节访问，其他长度应该失败
-    let mut trans = TlmGenericPayload::new(
-        TlmCommand::Read,
-        0x0C00_0000 + reg_offset::PRIORITY_BASE + 4,
-        1,
-    );
-    let mut delay = ScTime::zero();
-    assert!(plic.b_transport(&mut trans, &mut delay).is_err());
-
-    // 8 字节长度也应该失败
-    let mut trans = TlmGenericPayload::new(
-        TlmCommand::Read,
-        0x0C00_0000 + reg_offset::PRIORITY_BASE + 4,
-        8,
-    );
-    delay = ScTime::zero();
-    assert!(plic.b_transport(&mut trans, &mut delay).is_err());
 }
 
 #[test]

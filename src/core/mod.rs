@@ -21,7 +21,6 @@ use crate::fpu::{Fcsr, Fpr, FpuRegisterFile};
 use crate::isa::rv64a::ReservationSet;
 use crate::memory::{MemoryError, MemoryInterface, SimpleMemory};
 use crate::physical::{PhysicalAccess, PhysicalAccessKind, PhysicalDataAccess, PhysicalWidth};
-use crate::tlm::TlmInterface;
 use adapters::{hart_issued_paddr, NoMemory};
 pub use adapters::{
     LegacyTypedMemoryAdapter, MemoryAdapter, PhysicalAtomicAdapter, PhysicalMemoryAdapter,
@@ -221,14 +220,6 @@ pub struct CoreState {
     pub fpr: FpuRegisterFile,
     /// FCSR (Floating-Point Control and Status Register)
     pub fcsr: Fcsr,
-    /// 机器状态寄存器 (简化版) - deprecated, use csr field
-    pub mstatus: u64,
-    /// 异常程序计数器 - deprecated, use csr field
-    pub mepc: u64,
-    /// 异常原因 - deprecated, use csr field
-    pub mcause: u64,
-    /// 异常值 - deprecated, use csr field
-    pub mtval: u64,
     /// Track if last instruction was a taken branch (used to skip pc += 4)
     pub branch_taken: bool,
     /// Length in bytes of the instruction the Hart is executing (2 or 4).
@@ -253,10 +244,6 @@ impl Default for CoreState {
             csr: CsrFile::default(),
             fpr: FpuRegisterFile::new(),
             fcsr: Fcsr::new(),
-            mstatus: 0,
-            mepc: 0,
-            mcause: 0,
-            mtval: 0,
             branch_taken: false,
             instruction_length: 4,
             reservation: None,
@@ -438,8 +425,6 @@ pub struct RiscvCore {
     gpr_destinations: u32,
     /// Machine-mode synchronous trap handler.
     trap_handler: TrapHandler,
-    /// TLM interface（可选）
-    tlm_interface: Option<Arc<Mutex<dyn TlmInterface>>>,
     /// Base address for virtual address translation (loaded ELF base address)
     base_addr: u64,
     /// Verbose output flag
@@ -516,7 +501,6 @@ impl RiscvCore {
             memory_journal: None,
             gpr_destinations: 0,
             trap_handler: TrapHandler::new(),
-            tlm_interface: None,
             base_addr: 0,
             verbose: false,
             wfi_wait: false,
@@ -800,11 +784,6 @@ impl RiscvCore {
     /// Set verbosity
     pub fn set_verbose(&mut self, verbose: bool) {
         self.verbose = verbose;
-    }
-
-    /// Set TLM interface
-    pub fn set_tlm_interface(&mut self, tlm: Arc<Mutex<dyn TlmInterface>>) {
-        self.tlm_interface = Some(tlm);
     }
 
     pub(crate) fn is_wfi_waiting(&self) -> bool {

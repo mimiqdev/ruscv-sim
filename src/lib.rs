@@ -25,7 +25,6 @@ pub mod peripherals;
 pub mod physical;
 pub mod platform;
 mod ram;
-pub mod tlm;
 
 pub use blocking::{
     BlockingAtomicExtension, BlockingAtomicOperation, BlockingAtomicOutcome, BlockingCommand,
@@ -67,9 +66,7 @@ pub use isa::IsaProfile;
 pub use jtag::{BitbangReply, DmiBus, DmiFault, JtagDtm, RemoteBitbangConfig, TapState};
 pub use machine::{BootBlob, BootRegs, DebugPort, VirtioBlkBackend, VirtioBlkConfig};
 pub use memory::{MemoryError, MemoryInterface, SimpleMemory};
-pub use mmu::{
-    AccessType, Mmu, MmuConfig, MmuError, Satp, Tlb, TlbEntry, TlbStats, TranslationMode,
-};
+pub use mmu::{AccessType, MmuError, Satp, TranslationMode};
 pub use physical::{
     AccessCategory, AccessWidth, AmoKind, AmoTransform, AmoWidth, AtomicAccess, AtomicAccessError,
     AtomicAccessKind, AtomicAccessResult, AtomicBackend, AtomicBackendFailure, AtomicBackendResult,
@@ -94,40 +91,6 @@ pub use platform::{
     SYSTEM_BUS_PLIC_SIZE, SYSTEM_BUS_PLIC_UART_SOURCE, SYSTEM_BUS_PLIC_VIRTIO_BLK_SOURCE,
     SYSTEM_BUS_SYSCON_BASE, SYSTEM_BUS_SYSCON_SIZE, SYSTEM_BUS_UART_BASE, SYSTEM_BUS_UART_WINDOW,
     SYSTEM_BUS_VIRTIO_BLK_BASE, SYSTEM_BUS_VIRTIO_BLK_SIZE,
-};
-
-// TLM2.0 导出
-pub use tlm::{
-    // 地址和 DMI
-    AddressRange,
-    ArbitrationPolicy,
-    BusRoute,
-    DataExtensionMode,
-    DmiAccessRights,
-    DmiData,
-    // 时间管理
-    ScTime,
-    ScTimeUnit,
-    // 总线和路由
-    TlmBus,
-    TlmBusBridge,
-    // 基础类型
-    TlmCommand,
-    // 错误和同步
-    TlmError,
-    // 核心结构
-    TlmGenericPayload,
-    // 接口 trait
-    TlmInitiator,
-    TlmInterface,
-    TlmPayloadBuilder,
-    TlmPhase,
-    TlmResponseStatus,
-    // 简单内存
-    TlmSimpleMemory,
-    TlmSyncEnum,
-    TlmTarget,
-    TlmTime,
 };
 
 // 外设导出
