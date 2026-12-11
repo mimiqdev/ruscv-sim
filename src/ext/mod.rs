@@ -36,7 +36,7 @@ pub use zimop::{zimop_extension, ZimopExtension};
 use crate::core::trap::ExceptionCause;
 use crate::core::PrivilegeMode;
 use crate::csr::CsrError;
-use crate::machine::IsaProfile;
+use crate::isa::IsaProfile;
 use crate::physical::PhysicalWidth;
 use std::any::Any;
 use std::fmt;

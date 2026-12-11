@@ -458,7 +458,7 @@ pub struct RiscvCore {
     inject_haltreq_after_fetch: bool,
     /// Machine-selected ISA profile, fixed for this Hart's lifetime
     /// (contract D3, §3). It selects IALIGN, `misa`, and compressed decode.
-    isa: crate::machine::IsaProfile,
+    isa: crate::isa::IsaProfile,
     /// Length of the instruction executing this step, in bytes: 2 for a
     /// compressed instruction, otherwise 4. Links and fall-through add it.
     current_instruction_length: u8,
@@ -522,7 +522,7 @@ impl RiscvCore {
             inject_haltreq_after_fetch: false,
             // The compatibility default before set_isa_profile below runs;
             // the explicit assignment is what makes the selection explicit.
-            isa: crate::machine::IsaProfile::Rv64ima,
+            isa: crate::isa::IsaProfile::Rv64ima,
             current_instruction_length: 4,
             fast_cache: None,
             native_ram_tlb: None,
@@ -530,7 +530,7 @@ impl RiscvCore {
             software_tlb: None,
             extensions: None,
         };
-        let _ = core.set_isa_profile(crate::machine::IsaProfile::Rv64ima);
+        let _ = core.set_isa_profile(crate::isa::IsaProfile::Rv64ima);
         core
     }
 
@@ -612,8 +612,8 @@ impl RiscvCore {
         self.software_tlb.as_deref().map(|tlb| tlb.stats())
     }
 
-    /// Active [`crate::machine::IsaProfile`] of this Hart.
-    pub const fn isa_profile(&self) -> crate::machine::IsaProfile {
+    /// Active [`crate::isa::IsaProfile`] of this Hart.
+    pub const fn isa_profile(&self) -> crate::isa::IsaProfile {
         self.isa
     }
 
@@ -629,7 +629,7 @@ impl RiscvCore {
     /// An empty `caller_extensions` list retains all built-in recipe modules for `isa`.
     pub fn compose_isa(
         &mut self,
-        isa: crate::machine::IsaProfile,
+        isa: crate::isa::IsaProfile,
         caller_extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
         route: crate::ext::CompositionRoute,
     ) -> Result<(), crate::ext::ExtensionConfigError> {
@@ -646,7 +646,7 @@ impl RiscvCore {
     /// Installs a pre-validated extension registry for `isa`.
     pub(crate) fn install_composed_registry(
         &mut self,
-        isa: crate::machine::IsaProfile,
+        isa: crate::isa::IsaProfile,
         installed: Option<Arc<crate::ext::ExtensionRegistry>>,
     ) {
         self.isa = isa;
@@ -662,7 +662,7 @@ impl RiscvCore {
     /// previous profile, registry, extension state, `misa`, and caches completely intact.
     pub fn set_isa_profile(
         &mut self,
-        isa: crate::machine::IsaProfile,
+        isa: crate::isa::IsaProfile,
     ) -> Result<(), crate::ext::ExtensionConfigError> {
         let (caller_exts, route) = match &self.extensions {
             Some(reg) => {
@@ -682,7 +682,7 @@ impl RiscvCore {
 
     /// Composes and installs pluggable ISA/CSR extensions on this Hart (ADR-0005 §2.1).
     ///
-    /// Delegates to [`Self::compose_isa`] with the active [`crate::machine::IsaProfile`];
+    /// Delegates to [`Self::compose_isa`] with the active [`crate::isa::IsaProfile`];
     /// an empty list retains built-in recipe modules, and validation failure leaves the
     /// previous composition intact.
     pub fn set_extensions(

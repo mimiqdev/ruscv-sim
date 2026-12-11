@@ -21,7 +21,7 @@ use crate::ext::{
     CompositionRoute, ExecutionAtomicity, ExtensionExecError, ExtensionExecOutcome, ExtensionHost,
     ExtensionInstruction, ExtensionState, ExtensionStoreChunk, InstructionKind, MatchedExtension,
 };
-use crate::machine::IsaProfile;
+use crate::isa::IsaProfile;
 use crate::memory::MemoryError;
 use crate::physical::{PhysicalAccessError, PhysicalRequest, PhysicalWidth};
 
