@@ -22,6 +22,8 @@
 
 **2026-12-10 amendment:** The [bounded resumable vector turns amendment](#2026-12-10-amendment-bounded-resumable-vector-turns) extends this target for the owner-approved RVV 1.0 milestone contract, admitting element-resumable and fault-only-first vector memory instructions on both native and bounded/TLM routes under a single composition-derived turn bound.
 
+**2026-12-12 amendment:** The [bounded single-attempt A/D update amendment](#2026-12-12-amendment-bounded-single-attempt-ad-update) caps step-9 leaf PTE A/D updates to at most one walk-private LR/SC attempt (0 retries), preserving the `18` / `33` / `54` worst-case turn-completion bounds.
+
 ## 1. Context and scope
 
 The first three accepted decisions establish the boundaries needed to evolve a
@@ -1499,6 +1501,14 @@ The RVV 1.0 milestone contract was approved by the owner on 2026-12-10. It exten
    - **Interrupt sampling & `dcsr.step` priority (§6.2):** Between slices in normal execution, the Machine admits due Platform inputs and the Hart samples interrupts normally before resumed fetch (an accepted interrupt has `mepc`/`sepc = PC`, `vstart = k`, `instruction_attempted = false`, and no fetched instruction identity). Under Debug Mode hardware single-step (`dcsr.step == 1`), `dcsr.stepie = 0` is fixed so architectural interrupts stay masked across all slices; a sampled `haltreq` takes priority between slices and halts cleanly at `PC` with `vstart = k`; otherwise `InstructionInProgress` does not enter Debug Mode, and only the terminal `InstructionRetired` or synchronous `TrapEntered` completes the step and enters Debug Mode at the resulting `PC`. `InstructionInProgress` is forbidden in Debug Mode program-buffer execution (`cmderr = 3`).
    - **`FaultOnlyFirst` (`vle*ff`, RVV 1.0 §7.7):** For suppressible element memory exceptions (`PageFault`, `AccessFault`, `TargetRejected`, alignment faults), only absolute element index `0` (`i == 0`) raises a synchronous trap; any suppressible memory exception at active element `i > 0` (including when element `0` is masked off or in a resumed slice with `vstart > 0`) preserves `[0 .. i)`, shortens `vl = i`, clears `vstart = 0`, sets `mstatus.VS = Dirty`, and retires cleanly once (`InstructionRetired`). Instruction illegality, interrupts, and debug triggers are never suppressed. `UnknownCompletion` at element `0` or `i > 0` always stops further requests and quarantines the Machine.
    - **Quantum, `NoProgress`, and `DrainComplete`:** `InstructionInProgress` follows the existing quantum offset, forced-sync, and `Q + t` rules with `t = 54 × per_transaction_ticks`. A Hart returning `InstructionInProgress` remains `Runnable` (never `NoProgress`). Under `QuiesceRequested`, no new slice turn is admitted; the already-started slice finishes at a coherent outcome, and `DrainComplete` is acknowledged only by the ordinary Machine drain check after boundary receipt delivery, live host leases, and callbacks all finish (preserving `UnknownCompletion` quarantine).
+
+## 2026-12-12 amendment: bounded single-attempt A/D update
+
+The Architectural Hardening Wave 2 contract (`W2-2`) was approved by the owner on 2026-12-12. It supersedes the unbounded A/D-retry note in the 2026-11-08 device-delay amendment (`src/core/translation.rs`) so the composition-derived worst-case per-turn transaction bounds hold unconditionally against misbehaving or concurrently mutating external targets:
+
+1. **Single-attempt cap (`0` retries):** Each page-table walk performs at most **one** walk-private load-reserved / store-conditional (`LR`/`SC`) attempt for step-9 leaf PTE `A`/`D` updates (`0` retries). A walk never loops back to step 2 or re-issues `LR`/`SC`.
+2. **Immediate `HostBackend` termination on contention or SC failure:** If an external physical target returns `ConditionalStatus::Failure` on the `SC`, or if the `LR` observes that the PTE value changed between the walk read and the `LR` (after releasing the walk-private reservation), the walk terminates immediately with `SimulatorFailureKind::HostBackend` (`SimulatorFailure` at the Hart boundary per §5.3) rather than retrying unboundedly.
+3. **Preserved `18` / `33` / `54` transaction bounds (§7.2):** Because a leaf PTE step-9 update consumes at most 2 physical transactions (`LR` + `SC`) alongside at most 3 Sv39 walk reads (`5` transactions total per walk), the exact composition-derived `TurnCompletionBound` values (`18` baseline, `33` `rva23-scalar`, `54` bounded RVV 1.0) remain strict upper bounds on every started turn without needing a competing-writer retry budget.
 
 ## 18. Source and test map
 

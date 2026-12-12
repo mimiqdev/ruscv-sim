@@ -157,9 +157,11 @@ instruction implementations of RVV 1.0, P-extension, or `PMP`/`Sv48`/`Sv57`/`H`.
 5. **Per-Turn Physical-Transaction Budgeting & Resumable Route Admission (ADR-0004).**
    - Worst-case per-turn total: `worst_case_fetch + max_data_translations * 5 + max_data_transactions`
      (counting repeated data translations to the same page).
-   - **Phase 1 resumable gate:** `ElementResumable` and `FaultOnlyFirst`
-     encoding claims MUST be **deterministically rejected at composition time**
-     until the Phase 3 RVV milestone implements their runtime semantics.
+   - **Phase 1 resumable gate (superseded by the 2026-12-10 bounded resumable vector amendment below):**
+     Phase 1 deterministically rejected `ElementResumable` and `FaultOnlyFirst`
+     encoding claims at composition time until the Phase 3 RVV milestone
+     implemented their runtime semantics and the 2026-12-10 ADR-0004 amendment
+     admitted bounded RVV 1.0 claims under the `54`-transaction bound.
    - **Bounded / TLM routes:**
      - Scalar (`AtomicInstruction`) extensions MUST fit within the active
        profile's per-turn limit (`18` legacy / `33` `rva23-scalar`).
@@ -448,7 +450,7 @@ instruction implementations of RVV 1.0, P-extension, or `PMP`/`Sv48`/`Sv57`/`H`.
 | --- | --- |
 | **Phase 1 (Unified Foundation — E1–E5)** | Transactional `(recipe + caller + route)` composition (atomic rollback on error, empty caller list preserves recipe), authoritative `misa` letter validation, exact-encoding oracle + automated decoder cross-check, per-encoding `ExecutionAtomicity` (rejecting `ElementResumable`/`FaultOnlyFirst` until Phase 3), Hart-owned writable `mstatus.VS`/`sstatus.VS` + read-only `XS` + `SD`, 12-bit CSR routing, hardened `ext_exec.rs` (deferred trap entry, sticky latches, fail-closed reversible RAM/MMIO rules, terminal destructive-read guard), Debug Mode `cmderr = 3`, `ruscv-macros` retirement, Linux 6.12 parity. |
 | **Phase 2 (Same-Module Fast-Path Lowering + Proof Migration)** | Add the optional fast-path lowering hook to ratified `IsaExtension` modules (builder admission, composition-bound cache, execution guards, exactly-once fallback) and migrate one side-effect-bounded scalar extension group (e.g., `Zicond` or `Zba`/`Zbb`/`Zbs`) from the primary decoder + oracle into a built-in `IsaExtension` module with zero RVA23-scalar Linux 6.12 regression. |
-| **Phase 3 (Concrete Extensions)** | Implement P-extension draft (retaining module ownership through ratification) and RVV 1.0 (enabling `ElementResumable` `vstart` + `FaultOnlyFirst` `vl` shortening + `ContextStatusClass::VectorVs`, plus an explicit ADR-0004 amendment before enabling bounded/TLM RVV). |
+| **Phase 3 (Concrete Extensions)** | Implement P-extension draft (retaining module ownership through ratification) and RVV 1.0 (enabling `ElementResumable` `vstart` + `FaultOnlyFirst` `vl` shortening + `ContextStatusClass::VectorVs`, with bounded/TLM RVV admitted by the 2026-12-10 ADR-0004 amendment). |
 
 ---
 
@@ -459,7 +461,7 @@ instruction implementations of RVV 1.0, P-extension, or `PMP`/`Sv48`/`Sv57`/`H`.
 | [ADR-0001](0001-hart-execution-outcome-and-observation.md) | Atomic Hart step boundary, complete `CommitRecord`/`TrapRecord`/`CsrAccess` (`old_value: Option<u64>`), implicit PTE A/D persistence, Phase 3 profile-mandated `vstart` partial-prefix trap facts (zero retirements), and 2026-10-28 Debug Mode program-buffer rules. |
 | [ADR-0002](0002-physical-access-transaction-and-fault.md) | Standard Sv39 translation, `PhysicalDataAccess`/`PhysicalAtomic`, shared `hart_issued_paddr` storage alignment, fail-closed reversible RAM vs non-reversible MMIO/UART safety, and `UnknownCompletion` quarantine. |
 | [ADR-0003](0003-runner-machine-and-platform-ownership.md) | Transactional composition at Machine/Hart build time, Runners/Platforms decoupled from ISA internals, and Hart interrupt state kept distinct from platform interrupt-controller devices. |
-| [ADR-0004](0004-interrupt-time-scheduling-and-stop-boundaries.md) | Scalar `18`/`33` bounded per-turn limits enforced at composition and runtime; all `ElementResumable`/`FaultOnlyFirst` claims rejected on bounded routes until an explicit ADR-0004 vector `TurnCompletionBound` amendment lands. |
+| [ADR-0004](0004-interrupt-time-scheduling-and-stop-boundaries.md) | Composition-derived `TurnCompletionBound` (`18` baseline scalar / `33` `rva23-scalar` / `54` bounded RVV 1.0) enforced at composition and runtime; Phase 1 originally rejected all `ElementResumable`/`FaultOnlyFirst` claims on bounded routes until the 2026-12-10 ADR-0004 bounded resumable vector turns amendment admitted bounded RVV 1.0 modules under the `54`-transaction per-element bound. |
 
 ---
 
@@ -492,7 +494,7 @@ Machine, public ELF, and real OS boot levels:
      `IALIGN = 32` 16-bit claims, mixed-length masks, base-oracle conflicts,
      pairwise overlaps, unauthorized/inactive nucleus `misa` letter claims
      (e.g., `F` on `rv64ima`), draft `misa` bits, over-budget bounded claims,
-     and Phase 1 `ElementResumable`/`FaultOnlyFirst` claims.
+     and (in Phase 1, prior to the Phase 3 RVV 2026-12-10 amendment) `ElementResumable`/`FaultOnlyFirst` claims.
    - Transactional failure atomicity: failed `set_isa_profile` or
      `set_extensions` leaves prior profile, registry, state, and `misa` intact;
      empty caller list (`&[]`) retains recipe built-in modules.
@@ -548,5 +550,7 @@ Machine, public ELF, and real OS boot levels:
   completion), `FaultOnlyFirst` (known rejection at active element `0` traps,
   same rejection at active element `i > 0` shortens `vl = i` and retires once,
   `UnknownCompletion` at either position quarantines with zero retirements),
-  MMIO & `UnknownCompletion` quarantine, and bounded-route rejection until
-  ADR-0004 is amended.
+  MMIO & `UnknownCompletion` quarantine, and bounded-route admission under
+  the 2026-12-10 ADR-0004 `54`-transaction `TurnCompletionBound` amendment
+  (Phase 1 rejected `ElementResumable`/`FaultOnlyFirst` claims prior to that
+  amendment, and over-budget `> 54` claims remain rejected at composition time).
