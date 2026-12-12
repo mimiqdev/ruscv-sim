@@ -1,10 +1,13 @@
 """Offline unit tests for scripts/act4 declarative harness."""
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
 import struct
+import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -31,7 +34,7 @@ from config_gen import (  # noqa: E402
     strip_jsonc_comments,
     validate_selection,
 )
-from provision import load_pins  # noqa: E402
+from provision import ensure_tarball_tool, load_pins, sha256_file, verify_upstream  # noqa: E402
 
 
 def _cli_stdout(
@@ -353,6 +356,77 @@ class ConfigGenerationTests(unittest.TestCase):
         )
         self.assertFalse(rep2["success"])
         self.assertTrue(any("outside declared test_dirs" in e for e in rep2["errors"]), rep2["errors"])
+
+
+class ProvisionSafetyTests(unittest.TestCase):
+    def _init_upstream_repo(self, upstream: Path) -> dict:
+        upstream.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", str(upstream)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(upstream), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(upstream), "config", "user.email", "test@example.com"], check=True)
+        (upstream / ".gitignore").write_text(".venv\n__pycache__\n", encoding="utf-8")
+        dep = upstream / "pyproject.toml"
+        dep.write_text("name = 'act'\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(upstream), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(upstream), "commit", "-m", "init"], check=True, capture_output=True)
+        head = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip()
+        return {
+            "act4": {
+                "repository": "https://example.invalid/act4.git",
+                "commit": head,
+                "dependency_files_sha256": {"pyproject.toml": sha256_file(dep)},
+            }
+        }
+
+    def test_verify_upstream_rejects_untracked_and_modified_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            upstream = Path(tmp) / "upstream"
+            pins = self._init_upstream_repo(upstream)
+
+            # Gitignored virtualenv / cache dirs are allowed.
+            (upstream / ".venv").mkdir()
+            (upstream / ".venv" / "marker").write_text("ok", encoding="utf-8")
+            verify_upstream(upstream, pins, allow_clone=False)
+
+            # Untracked .S file must be rejected.
+            rogue = upstream / "tests" / "rv64i" / "I" / "rogue.S"
+            rogue.parent.mkdir(parents=True)
+            rogue.write_text(".globl _start\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "dirty"):
+                verify_upstream(upstream, pins, allow_clone=False)
+            rogue.unlink()
+
+            # Modified tracked file must also be rejected.
+            (upstream / ".gitignore").write_text(".venv\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "dirty"):
+                verify_upstream(upstream, pins, allow_clone=False)
+
+    def test_ensure_tarball_tool_reextracts_when_pin_marker_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive_dir = root / "tools"
+            dest_dir = archive_dir / "sail"
+            archive_dir.mkdir(parents=True)
+            archive_path = archive_dir / "tool.tar.gz"
+
+            payload = b"#!/bin/sh\necho fresh\n"
+            with tarfile.open(archive_path, "w:gz") as tf:
+                info = tarfile.TarInfo("pkg/bin/tool_exe")
+                info.size = len(payload)
+                info.mode = 0o755
+                tf.addfile(info, io.BytesIO(payload))
+            expected_sha = sha256_file(archive_path)
+            tool_spec = {"url": "https://example.invalid/tool.tar.gz", "sha256": expected_sha}
+
+            # Existing binary without `.act4-pin-sha256` marker must trigger clean re-extraction.
+            (dest_dir / "bin").mkdir(parents=True)
+            (dest_dir / "bin" / "tool_exe").write_bytes(b"stale")
+            (dest_dir / "stale.txt").write_text("stale", encoding="utf-8")
+
+            ensure_tarball_tool(tool_spec, dest_dir, archive_dir, "bin/tool_exe", allow_download=False)
+            self.assertFalse((dest_dir / "stale.txt").exists())
+            self.assertEqual((dest_dir / "bin" / "tool_exe").read_bytes(), payload)
+            self.assertEqual((dest_dir / ".act4-pin-sha256").read_text(encoding="utf-8").strip(), expected_sha)
 
 
 if __name__ == "__main__":
