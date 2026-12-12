@@ -654,7 +654,7 @@ fn assert_architectural_parity(
     }
 
     if let Some(check) = &case.custom_state_check {
-        check(fast.state().csr.ext_states(), step.state().csr.ext_states());
+        check(fast.ext_states(), step.ext_states());
     }
 }
 

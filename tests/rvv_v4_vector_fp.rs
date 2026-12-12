@@ -183,15 +183,15 @@ fn set_mstatus_fs_vs(core: &mut RiscvCore, fs: u64, vs: u64) {
 }
 
 fn read_vstart(core: &RiscvCore) -> u64 {
-    core.state().csr.read_as_machine(CSR_VSTART).unwrap()
+    core.read_csr_as_machine(CSR_VSTART).unwrap()
 }
 
 fn write_vstart(core: &mut RiscvCore, val: u64) {
-    core.state_mut().csr.write(CSR_VSTART, val).unwrap();
+    core.write_csr(CSR_VSTART, val).unwrap();
 }
 
 fn read_vl(core: &RiscvCore) -> u64 {
-    core.state().csr.read_as_machine(CSR_VL).unwrap()
+    core.read_csr_as_machine(CSR_VL).unwrap()
 }
 
 #[test]
@@ -1843,7 +1843,7 @@ fn multi_eew_source_overlaps_trap_and_masked_compare_into_v0_succeeds() {
         };
 
     // Case 1: vfwadd.wv v8, v4, v5 (vs2=v4..v5 @ 64-bit overlaps vs1=v5 @ 32-bit)
-    core.state_mut().csr.write(CSR_VSTART, 2).unwrap();
+    core.write_csr(CSR_VSTART, 2).unwrap();
     core.state_mut().fcsr.clear_flags();
     expect_illegal(
         &mut core,
@@ -1852,7 +1852,7 @@ fn multi_eew_source_overlaps_trap_and_masked_compare_into_v0_succeeds() {
         "vfwadd.wv v8, v4, v5",
     );
     assert_eq!(
-        core.state().csr.read_as_machine(CSR_VSTART).unwrap(),
+        core.read_csr_as_machine(CSR_VSTART).unwrap(),
         2,
         "vfwadd.wv trap must preserve vstart"
     );
@@ -1870,7 +1870,7 @@ fn multi_eew_source_overlaps_trap_and_masked_compare_into_v0_succeeds() {
         "vfadd.vv v4, v0, v2, v0.t",
     );
     assert_eq!(
-        core.state().csr.read_as_machine(CSR_VSTART).unwrap(),
+        core.read_csr_as_machine(CSR_VSTART).unwrap(),
         2,
         "vfadd.vv trap must preserve vstart"
     );
@@ -1881,7 +1881,7 @@ fn multi_eew_source_overlaps_trap_and_masked_compare_into_v0_succeeds() {
     );
 
     // Verify v8 and v4 still hold sentinel values, then run positive control `vmfeq.vv v0, v2, v6, v0.t`.
-    core.state_mut().csr.write(CSR_VSTART, 0).unwrap();
+    core.write_csr(CSR_VSTART, 0).unwrap();
     let tail = [
         enc_vse(8, 15, WIDTH_32),
         enc_vse(4, 16, WIDTH_32),

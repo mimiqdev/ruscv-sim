@@ -103,6 +103,25 @@ impl OwnedMachine {
     pub(crate) fn state(&self) -> &CoreState {
         self.domain().core.state()
     }
+    pub(crate) fn read_csr(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
+        self.domain().core.read_csr(addr)
+    }
+    pub(crate) fn read_csr_as_machine(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
+        self.domain().core.read_csr_as_machine(addr)
+    }
+    pub(crate) fn write_csr(&mut self, addr: u16, value: u64) -> Result<(), crate::csr::CsrError> {
+        self.quiesce()
+            .expect("cannot edit failed/undrained Machine state");
+        let res = self.domain_mut().core.write_csr(addr, value);
+        let _ = self.admit();
+        res
+    }
+    pub(crate) fn ext_states(&self) -> &[Box<dyn crate::ext::ExtensionState>] {
+        self.domain().core.ext_states()
+    }
+    pub(crate) fn ext_state(&self, index: usize) -> &dyn crate::ext::ExtensionState {
+        self.domain().core.ext_state(index)
+    }
     pub(crate) fn memory(&self) -> &SharedMemory {
         &self.memory
     }

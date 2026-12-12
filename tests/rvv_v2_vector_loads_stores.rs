@@ -236,15 +236,15 @@ fn set_mstatus_vs(core: &mut RiscvCore, vs: u64) {
 }
 
 fn read_vstart(core: &RiscvCore) -> u64 {
-    core.state().csr.read_as_machine(CSR_VSTART).unwrap()
+    core.read_csr_as_machine(CSR_VSTART).unwrap()
 }
 
 fn write_vstart(core: &mut RiscvCore, val: u64) {
-    core.state_mut().csr.write(CSR_VSTART, val).unwrap();
+    core.write_csr(CSR_VSTART, val).unwrap();
 }
 
 fn read_vl(core: &RiscvCore) -> u64 {
-    core.state().csr.read_as_machine(CSR_VL).unwrap()
+    core.read_csr_as_machine(CSR_VL).unwrap()
 }
 
 fn step_until_pc(core: &mut RiscvCore, target_pc: u64, observe: bool) -> (usize, Vec<Observation>) {
@@ -891,10 +891,10 @@ fn segment_loads_stores_and_field_f_gt_0_fault_rollback_with_tlm() {
         0xDEAD_BEEF_CAFE_BABE,
         "element 1 field 0 must be rolled back to sentinel"
     );
-    let hart = machine.inspect().unwrap().hart;
-    assert_eq!(hart.csr.read_as_machine(CSR_VSTART).unwrap(), 1);
+    let inspected = machine.inspect().unwrap();
+    assert_eq!(inspected.read_csr_as_machine(CSR_VSTART).unwrap(), 1);
     assert_eq!(
-        hart.csr.read(machine::MSTATUS).unwrap() & mstatus::VS,
+        inspected.read_csr(machine::MSTATUS).unwrap() & mstatus::VS,
         mstatus::VS_DIRTY
     );
 }
@@ -1067,9 +1067,7 @@ fn mask_and_whole_register_loads_stores_ignore_vill_and_respect_vstart() {
     );
     assert_eq!(
         core2
-            .state()
-            .csr
-            .read_as_machine(ruscv_sim::ext::rvv::CSR_VTYPE)
+            .read_csr_as_machine(ruscv_sim::ext::rvv::CSR_VTYPE)
             .unwrap(),
         VTYPE_VILL
     );

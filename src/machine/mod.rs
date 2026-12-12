@@ -469,10 +469,48 @@ pub struct MachineInspection {
     pub generation: u64,
     pub image: Arc<LoadImage>,
     pub hart: CoreState,
+    extensions: Option<Arc<crate::ext::ExtensionRegistry>>,
+    ext_states: Vec<Box<dyn crate::ext::ExtensionState>>,
     pub uart: Option<UartInspection>,
     pub tohost: TohostSample,
     pub events: Vec<PlatformEvent>,
     pub signature: Option<Result<Vec<u8>, String>>,
+}
+
+impl MachineInspection {
+    /// Reads any architectural or extension CSR from this coherent snapshot
+    /// with current-privilege checks.
+    pub fn read_csr(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
+        RiscvCore::read_csr_parts(
+            &self.hart,
+            self.extensions.as_ref(),
+            &self.ext_states,
+            addr,
+            false,
+        )
+    }
+
+    /// Reads any architectural or extension CSR from this coherent snapshot
+    /// as an M-mode abstract access.
+    pub fn read_csr_as_machine(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
+        RiscvCore::read_csr_parts(
+            &self.hart,
+            self.extensions.as_ref(),
+            &self.ext_states,
+            addr,
+            true,
+        )
+    }
+
+    /// Installed extension registry at the time of inspection, if any.
+    pub fn extensions(&self) -> Option<&Arc<crate::ext::ExtensionRegistry>> {
+        self.extensions.as_ref()
+    }
+
+    /// Snapshotted per-Hart extension states in registry index order.
+    pub fn ext_states(&self) -> &[Box<dyn crate::ext::ExtensionState>] {
+        &self.ext_states
+    }
 }
 /// Acknowledgment and causal Platform facts at proven synchronous drain.
 #[derive(Debug)]
@@ -1634,12 +1672,95 @@ impl Machine {
             generation: admission.generation,
             image: installed.image.clone(),
             hart: installed.core.state().clone(),
+            extensions: installed.core.extensions().cloned(),
+            ext_states: installed
+                .core
+                .ext_states()
+                .iter()
+                .map(|s| s.clone_box())
+                .collect(),
             uart: installed.platform.uart_inspection()?,
             tohost: installed.sample(),
             events: installed.platform.queued_events()?,
             signature,
         })
     }
+
+    /// Reads any architectural or extension CSR under admission exclusion.
+    pub fn read_csr(&self, addr: u16) -> Result<Result<u64, crate::csr::CsrError>, MachineError> {
+        let admission = lock(&self.inner.gate)?;
+        if admission.uncertain {
+            return Err(MachineError::UnknownCompletion);
+        }
+        if !admission.work.is_empty() {
+            return Err(MachineError::Busy);
+        }
+        let domain = self
+            .inner
+            .installed
+            .lock()
+            .map_err(|_| MachineError::Poisoned)?;
+        let installed = domain.as_ref().ok_or(MachineError::NoImage)?;
+        Ok(installed.core.read_csr(addr))
+    }
+
+    /// Reads any architectural or extension CSR as an M-mode abstract access
+    /// under admission exclusion.
+    pub fn read_csr_as_machine(
+        &self,
+        addr: u16,
+    ) -> Result<Result<u64, crate::csr::CsrError>, MachineError> {
+        let admission = lock(&self.inner.gate)?;
+        if admission.uncertain {
+            return Err(MachineError::UnknownCompletion);
+        }
+        if !admission.work.is_empty() {
+            return Err(MachineError::Busy);
+        }
+        let domain = self
+            .inner
+            .installed
+            .lock()
+            .map_err(|_| MachineError::Poisoned)?;
+        let installed = domain.as_ref().ok_or(MachineError::NoImage)?;
+        Ok(installed.core.read_csr_as_machine(addr))
+    }
+
+    /// Writes any architectural or extension CSR under drained control exclusion.
+    pub fn write_csr(
+        &self,
+        addr: u16,
+        value: u64,
+    ) -> Result<Result<(), crate::csr::CsrError>, MachineError> {
+        let admission = lock(&self.inner.gate)?;
+        admission.mutation_allowed()?;
+        let mut domain = self
+            .inner
+            .installed
+            .lock()
+            .map_err(|_| MachineError::Poisoned)?;
+        let core = &mut domain.as_mut().ok_or(MachineError::NoImage)?.core;
+        Ok(core.write_csr(addr, value))
+    }
+
+    /// Writes any architectural or extension CSR as an M-mode abstract access
+    /// under drained control exclusion.
+    pub fn write_csr_as_machine(
+        &self,
+        addr: u16,
+        value: u64,
+    ) -> Result<Result<(), crate::csr::CsrError>, MachineError> {
+        let admission = lock(&self.inner.gate)?;
+        admission.mutation_allowed()?;
+        let mut domain = self
+            .inner
+            .installed
+            .lock()
+            .map_err(|_| MachineError::Poisoned)?;
+        let core = &mut domain.as_mut().ok_or(MachineError::NoImage)?.core;
+        Ok(core.write_csr_as_machine(addr, value))
+    }
+
     /// Explicit drained control mutation from an owned inspection/edit value.
     /// Control edits invalidate reservations: opaque snapshots from another RAM
     /// generation cannot be imported. No mutable core reference escapes.
@@ -1655,6 +1776,7 @@ impl Machine {
         let core = &mut domain.as_mut().ok_or(MachineError::NoImage)?.core;
         core.clear_reservation();
         *core.state_mut() = state;
+        core.sync_csr_extension_metadata();
         core.invalidate_tlb();
         Ok(())
     }

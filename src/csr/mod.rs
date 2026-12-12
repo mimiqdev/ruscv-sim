@@ -414,8 +414,21 @@ impl CsrStorage {
     }
 }
 
+/// Structured side-effect flags returned by a routed CSR bank write or extension instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CsrSideEffects {
+    /// Bumps the Hart's translation epoch, invalidating cached software-TLB entries.
+    pub translation_epoch_changed: bool,
+    /// Invalidates the Hart's fast basic-block cache.
+    pub invalidate_fast_cache: bool,
+    /// Signals that extension `XS` status may have changed (re-synthesizes `mstatus`/`sstatus` `XS` and `SD`).
+    pub xs_status_changed: bool,
+    /// Signals that vector architectural state was mutated (marks Hart-owned `mstatus.VS`/`sstatus.VS` `Dirty` and updates `SD`).
+    pub vs_status_changed: bool,
+}
+
 /// Control and Status Register File
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CsrFile {
     /// CSR storage (64-bit for RV64)
     csrs: CsrStorage,
@@ -448,38 +461,17 @@ pub struct CsrFile {
     /// `MPP`), and on routed CSR writes that signal `translation_epoch_changed`.
     /// Consumed by the Hart's software TLB for deterministic invalidation.
     translation_epoch: u64,
-    /// Optional validated extension registry (ADR-0005). `None` on standard profiles
-    /// with no extensions registered (zero overhead on standard hot paths).
-    extensions: Option<std::sync::Arc<crate::ext::ExtensionRegistry>>,
-    /// Per-Hart extension state owned atomically alongside standard CSRs so
-    /// `Clone` snapshots/rolls back and `reset_extensions` resets atomically.
-    ext_states: Vec<Box<dyn crate::ext::ExtensionState>>,
+    /// Composed `misa` value supplied by the Hart's extension registry, if any.
+    composed_misa: Option<u64>,
+    /// True when a ratified `VectorVs` extension is installed on the Hart.
+    has_vector_vs: bool,
+    /// Cached 2-bit `mstatus.XS` aggregate (`0=Off`, `1=Initial`, `2=Clean`, `3=Dirty`),
+    /// kept synchronized by the Hart from `RiscvCore::ext_states`.
+    xs_bits: u8,
+    /// Installed ISA profile mirrored from the Hart for O(1) control-plane sync checks.
+    installed_isa: Option<crate::isa::IsaProfile>,
     /// Latched when a routed CSR bank write signals `invalidate_fast_cache`.
     pending_fast_cache_invalidation: bool,
-    /// True while executing a Debug Mode program-buffer instruction (`debug_execute`).
-    in_debug_program_buffer: bool,
-}
-
-impl Clone for CsrFile {
-    fn clone(&self) -> Self {
-        Self {
-            csrs: self.csrs,
-            observed_writes: self.observed_writes.clone(),
-            observed_fp_csr_writes: self.observed_fp_csr_writes.clone(),
-            privilege: self.privilege,
-            hart_id: self.hart_id,
-            time: self.time,
-            seip_external: self.seip_external,
-            epc_ialign32: self.epc_ialign32,
-            fp_enabled: self.fp_enabled,
-            rva23_scalar: self.rva23_scalar,
-            translation_epoch: self.translation_epoch,
-            extensions: self.extensions.clone(),
-            ext_states: self.ext_states.iter().map(|s| s.clone_box()).collect(),
-            pending_fast_cache_invalidation: self.pending_fast_cache_invalidation,
-            in_debug_program_buffer: self.in_debug_program_buffer,
-        }
-    }
 }
 
 impl CsrFile {
@@ -527,69 +519,73 @@ impl CsrFile {
             fp_enabled: false,
             rva23_scalar: false,
             translation_epoch: 0,
-            extensions: None,
-            ext_states: Vec::new(),
+            composed_misa: None,
+            has_vector_vs: false,
+            xs_bits: 0,
+            installed_isa: None,
             pending_fast_cache_invalidation: false,
-            in_debug_program_buffer: false,
         }
     }
 
-    /// Installs a validated extension registry (ADR-0005), initializes per-Hart
-    /// extension state, synthesizes `misa`, and updates `mstatus.XS`/`SD`.
-    pub fn set_extensions(
+    /// Installs extension CSR metadata (`composed_misa`, `has_vector_vs`, and cached
+    /// 2-bit `xs_bits`) from the Hart without holding any extension registry or state.
+    pub(crate) fn set_extension_layout(
         &mut self,
-        registry: Option<std::sync::Arc<crate::ext::ExtensionRegistry>>,
+        composed_misa: Option<u64>,
+        has_vector_vs: bool,
+        xs_bits: u8,
     ) {
-        match registry {
-            Some(reg) => {
-                self.csrs.misa = reg.composed_misa();
-                self.ext_states = reg.init_states();
-                self.extensions = Some(reg);
-            }
-            None => {
-                self.extensions = None;
-                self.ext_states.clear();
-            }
+        self.composed_misa = composed_misa;
+        self.has_vector_vs = has_vector_vs;
+        self.xs_bits = xs_bits & 0b11;
+        if let Some(misa) = composed_misa {
+            self.csrs.misa = misa;
         }
         self.pending_fast_cache_invalidation = false;
         self.sync_xs_sd();
     }
 
-    /// Synthesizes `mstatus.XS` across all stateful user-context extensions per
-    /// RISC-V Privileged Spec §3.1.6.6 (`Dirty > Clean > Initial > Off`).
-    pub fn synthesized_xs(&self) -> crate::ext::ExtensionStatus {
-        let Some(reg) = &self.extensions else {
-            return crate::ext::ExtensionStatus::Off;
-        };
-        if !reg.has_xs_extensions() {
-            return crate::ext::ExtensionStatus::Off;
-        }
-        let mut agg = crate::ext::ExtensionStatus::Off;
-        for (ext, state) in reg.extensions().iter().zip(self.ext_states.iter()) {
-            if ext.descriptor().tracks_xs() {
-                agg = agg.aggregate(state.xs_status());
-            }
-        }
-        agg
+    /// True when the cached extension CSR metadata matches the Hart's current registry.
+    #[inline]
+    pub(crate) fn extension_layout_matches(
+        &self,
+        composed_misa: Option<u64>,
+        has_vector_vs: bool,
+        isa: crate::isa::IsaProfile,
+    ) -> bool {
+        self.installed_isa == Some(isa)
+            && self.composed_misa == composed_misa
+            && self.has_vector_vs == has_vector_vs
+    }
+
+    /// Cached 2-bit `mstatus.XS` status (`0=Off`, `1=Initial`, `2=Clean`, `3=Dirty`).
+    #[inline]
+    pub(crate) fn xs_bits(&self) -> u8 {
+        self.xs_bits
+    }
+
+    /// Updates the cached 2-bit `mstatus.XS` field and re-synthesizes `mstatus.XS`/`SD`.
+    #[inline]
+    pub(crate) fn set_xs_bits(&mut self, bits: u8) {
+        self.xs_bits = bits & 0b11;
+        self.sync_xs_sd();
     }
 
     /// True if a ratified `ContextStatusClass::VectorVs` module is installed.
     #[inline]
     pub(crate) fn has_vector_vs(&self) -> bool {
-        self.extensions
-            .as_ref()
-            .is_some_and(|reg| reg.has_vector_vs())
+        self.has_vector_vs
     }
 
     /// True when a `VectorVs` module is installed and Hart-owned `mstatus.VS != Off`.
     #[inline]
     pub(crate) fn vector_state_enabled(&self) -> bool {
-        self.has_vector_vs() && (self.csrs.mstatus & mstatus::VS) != mstatus::VS_OFF
+        self.has_vector_vs && (self.csrs.mstatus & mstatus::VS) != mstatus::VS_OFF
     }
 
     /// Transitions Hart-owned `mstatus.VS` to `Dirty` and updates `SD` (ADR-0005 §2.2.5).
     pub(crate) fn mark_vs_dirty(&mut self) {
-        if self.has_vector_vs() {
+        if self.has_vector_vs {
             let status = (self.csrs.mstatus & !mstatus::VS) | mstatus::VS_DIRTY;
             self.csrs.mstatus = self.legal_mstatus(self.csrs.mstatus, status);
         }
@@ -607,7 +603,7 @@ impl CsrFile {
     /// to `Dirty` (ADR-0005 §2.2.5).
     pub(crate) fn apply_side_effects_for(
         &mut self,
-        effects: crate::ext::CsrSideEffects,
+        effects: CsrSideEffects,
         owner_tracks_xs: bool,
         owner_tracks_vs: bool,
     ) {
@@ -630,67 +626,24 @@ impl CsrFile {
         std::mem::replace(&mut self.pending_fast_cache_invalidation, false)
     }
 
-    /// Marks whether CSR execution is currently inside a Debug Mode program buffer.
-    pub(crate) fn set_debug_program_buffer(&mut self, active: bool) {
-        self.in_debug_program_buffer = active;
+    #[inline]
+    pub(crate) fn menvcfg(&self) -> u64 {
+        self.csrs.menvcfg
     }
 
-    /// Ensures `CsrFile`'s installed extension registry and per-Hart state vector stay
-    /// synchronized with the Hart's registry after control-plane state replacement (`state_mut`).
-    pub(crate) fn ensure_extensions_synced(
-        &mut self,
-        expected: &Option<std::sync::Arc<crate::ext::ExtensionRegistry>>,
-        isa: crate::isa::IsaProfile,
-    ) {
-        let in_sync = match (&self.extensions, expected) {
-            (None, None) => self.ext_states.is_empty(),
-            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b) && self.ext_states.len() == b.len(),
-            _ => false,
-        };
-        if !in_sync {
-            self.set_extensions(expected.clone());
-            self.set_isa(isa);
-        }
+    #[inline]
+    pub(crate) fn senvcfg(&self) -> u64 {
+        self.csrs.senvcfg
     }
 
-    /// Borrows all registered extensions' per-Hart states in registry index order.
-    pub(crate) fn ext_states(&self) -> &[Box<dyn crate::ext::ExtensionState>] {
-        &self.ext_states
+    #[inline]
+    pub(crate) fn mcounteren(&self) -> u64 {
+        self.csrs.mcounteren
     }
 
-    /// Borrows a registered extension's per-Hart state by index.
-    pub(crate) fn ext_state(&self, index: usize) -> &dyn crate::ext::ExtensionState {
-        self.ext_states[index].as_ref()
-    }
-
-    /// Mutably borrows a registered extension's per-Hart state by index.
-    pub(crate) fn ext_state_mut(&mut self, index: usize) -> &mut dyn crate::ext::ExtensionState {
-        self.ext_states[index].as_mut()
-    }
-
-    /// Replaces a registered extension's per-Hart state by index (used when committing
-    /// surviving `ElementResumable` state on a precise element trap).
-    pub(crate) fn replace_ext_state(
-        &mut self,
-        index: usize,
-        state: Box<dyn crate::ext::ExtensionState>,
-    ) {
-        self.ext_states[index] = state;
-    }
-
-    fn access_context(&self, is_debug_abstract: bool) -> crate::ext::CsrAccessContext {
-        crate::ext::CsrAccessContext {
-            privilege: if is_debug_abstract {
-                PrivilegeMode::Machine
-            } else {
-                self.privilege
-            },
-            is_debug_abstract,
-            menvcfg: self.csrs.menvcfg,
-            senvcfg: self.csrs.senvcfg,
-            mcounteren: self.csrs.mcounteren,
-            scounteren: self.csrs.scounteren,
-        }
+    #[inline]
+    pub(crate) fn scounteren(&self) -> u64 {
+        self.csrs.scounteren
     }
 
     /// Install the Machine-selected ISA profile. `rv64imac` sets `misa.C`
@@ -699,13 +652,11 @@ impl CsrFile {
     /// (contract D3/D6). `misa` remains read-only; the profile never changes at
     /// run time.
     pub(crate) fn set_isa(&mut self, isa: crate::isa::IsaProfile) {
+        self.installed_isa = Some(isa);
         self.epc_ialign32 = !isa.allows_compressed();
         self.fp_enabled = isa.has_fp();
         self.rva23_scalar = isa.has_rva23_scalar();
-        self.csrs.misa = self
-            .extensions
-            .as_ref()
-            .map_or_else(|| isa.misa_value(), |reg| reg.composed_misa());
+        self.csrs.misa = self.composed_misa.unwrap_or_else(|| isa.misa_value());
         // A profile installed on live state (a fresh Hart, or a test helper
         // that rebuilds the profile) must not keep `FS`/`SD` bits the new
         // profile does not implement (contract D6).
@@ -919,23 +870,17 @@ impl CsrFile {
         if (value & mstatus::MPP) >> mstatus::MPP_SHIFT == 2 {
             next = (next & !mstatus::MPP) | (old & mstatus::MPP);
         }
-        let xs = self.synthesized_xs();
-        let xs_bits = (xs as u64) << mstatus::XS_SHIFT;
+        let xs_bits = u64::from(self.xs_bits & 0b11) << mstatus::XS_SHIFT;
         next | mstatus::XLEN_FIELDS
             | xs_bits
-            | Self::sd_field(self.fp_enabled, self.has_vector_vs(), next, xs)
+            | Self::sd_field(self.fp_enabled, self.has_vector_vs(), next, self.xs_bits)
     }
 
     /// The read-only `SD` bit implied by `FS`, Hart-owned `VS`, and synthesized `XS`.
-    fn sd_field(
-        fp_enabled: bool,
-        vs_enabled: bool,
-        value: u64,
-        xs: crate::ext::ExtensionStatus,
-    ) -> u64 {
+    fn sd_field(fp_enabled: bool, vs_enabled: bool, value: u64, xs_bits: u8) -> u64 {
         let fs_dirty = fp_enabled && value & mstatus::FS == mstatus::FS_DIRTY;
         let vs_dirty = vs_enabled && value & mstatus::VS == mstatus::VS_DIRTY;
-        let xs_dirty = xs == crate::ext::ExtensionStatus::Dirty;
+        let xs_dirty = (xs_bits & 0b11) == 0b11;
         if fs_dirty || vs_dirty || xs_dirty {
             mstatus::SD
         } else {
@@ -963,14 +908,18 @@ impl CsrFile {
         }
     }
 
-    /// Check if current privilege can access CSR (centralized architectural gate, ADR-0005 §2.3.2).
-    fn check_privilege(&self, addr: u16) -> Result<(), CsrError> {
+    /// Check if `privilege` can access CSR (centralized architectural gate, ADR-0005 §2.3.2).
+    pub(crate) fn check_privilege_at(
+        &self,
+        privilege: PrivilegeMode,
+        addr: u16,
+    ) -> Result<(), CsrError> {
         // Hypervisor/VS CSR space (addr[9:8] == 0b10) is unavailable until H-mode is implemented.
         if ((addr >> 8) & 0b11) == 0b10 {
             return Err(CsrError::InvalidAddress(addr));
         }
         let required = Self::get_required_privilege(addr);
-        if (self.privilege as u8) < (required as u8) {
+        if (privilege as u8) < (required as u8) {
             return Err(CsrError::PrivilegeViolation(addr));
         }
         // Zicntr counter gating (Privileged §3.1.11, §4.1.7):
@@ -981,7 +930,7 @@ impl CsrFile {
             unprivileged::CYCLE | unprivileged::TIME | unprivileged::INSTRET
         ) {
             let bit = 1u64 << (addr - unprivileged::CYCLE);
-            let allowed = match self.privilege {
+            let allowed = match privilege {
                 PrivilegeMode::Machine => true,
                 PrivilegeMode::Supervisor => (self.csrs.mcounteren & bit) != 0,
                 PrivilegeMode::User => (self.csrs.mcounteren & self.csrs.scounteren & bit) != 0,
@@ -992,7 +941,7 @@ impl CsrFile {
         }
         // Sstc §2.1: S-mode access to `stimecmp` requires both
         // `menvcfg.STCE == 1` and `mcounteren.TM == 1`. M-mode is always allowed.
-        if addr == supervisor::STIMECMP && self.privilege == PrivilegeMode::Supervisor {
+        if addr == supervisor::STIMECMP && privilege == PrivilegeMode::Supervisor {
             const TM_BIT: u64 = 1 << 1;
             if !self.sstc_enabled() || (self.csrs.mcounteren & TM_BIT) == 0 {
                 return Err(CsrError::PrivilegeViolation(addr));
@@ -1000,12 +949,17 @@ impl CsrFile {
         }
         // TVM = 1 makes an S-mode access to satp illegal.
         if addr == supervisor::SATP
-            && self.privilege == PrivilegeMode::Supervisor
+            && privilege == PrivilegeMode::Supervisor
             && self.mstatus() & mstatus::TVM != 0
         {
             return Err(CsrError::PrivilegeViolation(addr));
         }
         Ok(())
+    }
+
+    /// Check if current privilege can access CSR (centralized architectural gate, ADR-0005 §2.3.2).
+    pub(crate) fn check_privilege(&self, addr: u16) -> Result<(), CsrError> {
+        self.check_privilege_at(self.privilege, addr)
     }
 
     /// The whole `mstatus` register, independent of the current privilege.
@@ -1159,72 +1113,25 @@ impl CsrFile {
         self.csrs.mstatus = value;
     }
 
-    /// Read CSR value (non-mutating inspection for standard CSRs and routed banks).
+    /// Read base architectural CSR value (non-mutating inspection for standard CSRs).
     pub fn read(&self, addr: u16) -> Result<u64, CsrError> {
         self.check_privilege(addr)?;
-        if let Some(val) = self.view(addr) {
-            return Ok(val);
-        }
-        if let Some(reg) = &self.extensions {
-            if let Some(owner) = reg.lookup_csr_owner(addr) {
-                let ctx = self.access_context(false);
-                return reg.extensions()[owner].inspect_csr(
-                    self.ext_states[owner].as_ref(),
-                    addr,
-                    ctx,
-                );
-            }
-        }
-        Err(CsrError::InvalidAddress(addr))
+        self.view(addr).ok_or(CsrError::InvalidAddress(addr))
     }
 
-    /// Read a CSR as an M-mode abstract access.
+    /// Read a base CSR as an M-mode abstract access.
     ///
     /// Debug Spec 1.0 §3.7.1.1: the transfer has the side effects of an
     /// M-mode CSR read. The halted hart's privilege is not consulted, and
     /// this path does not trap.
     pub fn read_as_machine(&self, addr: u16) -> Result<u64, CsrError> {
-        if let Some(val) = self.view(addr) {
-            return Ok(val);
-        }
-        if let Some(reg) = &self.extensions {
-            if let Some(owner) = reg.lookup_csr_owner(addr) {
-                let ctx = self.access_context(true);
-                return reg.extensions()[owner].inspect_csr(
-                    self.ext_states[owner].as_ref(),
-                    addr,
-                    ctx,
-                );
-            }
-        }
-        Err(CsrError::InvalidAddress(addr))
+        self.view(addr).ok_or(CsrError::InvalidAddress(addr))
     }
 
-    /// Architectural CSR read with mutable bank dispatch (for Zicsr instructions).
+    /// Architectural CSR read for base CSRs (for Zicsr instructions).
     fn read_arch(&mut self, addr: u16) -> Result<u64, CsrError> {
         self.check_privilege(addr)?;
-        if let Some(val) = self.view(addr) {
-            return Ok(val);
-        }
-        let owner = self
-            .extensions
-            .as_ref()
-            .and_then(|reg| reg.lookup_csr_owner(addr))
-            .ok_or(CsrError::InvalidAddress(addr))?;
-        let reg = self.extensions.as_ref().unwrap().clone();
-        let owner_desc = reg.extensions()[owner].descriptor();
-        if self.in_debug_program_buffer && !owner_desc.program_buffer_eligible {
-            return Err(CsrError::InvalidAddress(addr));
-        }
-        if owner_desc.tracks_vs() && !self.vector_state_enabled() {
-            return Err(CsrError::InvalidAddress(addr));
-        }
-        let ctx = self.access_context(false);
-        let val = reg.extensions()[owner].read_csr(self.ext_states[owner].as_mut(), addr, ctx)?;
-        if owner_desc.tracks_xs() {
-            self.sync_xs_sd();
-        }
-        Ok(val)
+        self.view(addr).ok_or(CsrError::InvalidAddress(addr))
     }
 
     /// Write CSR value
@@ -1239,7 +1146,7 @@ impl CsrFile {
     /// read-only and unimplemented-address failures, and legalizes a write
     /// that M-mode could retire. Does not trap and does not change privilege.
     pub fn write_as_machine(&mut self, addr: u16, value: u64) -> Result<(), CsrError> {
-        self.write_inner(addr, value, true, true).map(|_| ())
+        self.write_inner(addr, value, true).map(|_| ())
     }
 
     /// Internal write path returning the WARL-legalized `new_value` directly without a post-write
@@ -1247,81 +1154,43 @@ impl CsrFile {
     ///
     /// When `record_old` is `true`, `old_value` is captured for observation; when `false`
     /// (`CSRRW[I] rd == x0`), zero reads are performed and `old_value` is recorded as `None`.
-    fn write_inner(
-        &mut self,
-        addr: u16,
-        value: u64,
-        is_debug_abstract: bool,
-        record_old: bool,
-    ) -> Result<u64, CsrError> {
-        // Check if CSR is read-only before looking up its storage or dispatching to any bank.
+    fn write_inner(&mut self, addr: u16, value: u64, record_old: bool) -> Result<u64, CsrError> {
+        // Check if CSR is read-only before looking up its storage.
         if CsrPermission::from_address(addr) == CsrPermission::ReadOnly {
             return Err(CsrError::ReadOnly(addr));
         }
 
-        // Standard CSR core path.
-        if let Some(old_val) = self.view(addr) {
-            if !Self::is_read_only_zero(addr) {
-                let (target, legal) = self.legalize(addr, value);
-                if target == supervisor::SATP
-                    || (target == machine::MSTATUS
-                        && (self.csrs.mstatus ^ legal) & mstatus::TRANSLATION_CONTROL_MASK != 0)
-                {
-                    self.translation_epoch = self.translation_epoch.wrapping_add(1);
-                }
-                self.csrs.set(target, legal);
+        let old_val = self.view(addr).ok_or(CsrError::InvalidAddress(addr))?;
+        if !Self::is_read_only_zero(addr) {
+            let (target, legal) = self.legalize(addr, value);
+            if target == supervisor::SATP
+                || (target == machine::MSTATUS
+                    && (self.csrs.mstatus ^ legal) & mstatus::TRANSLATION_CONTROL_MASK != 0)
+            {
+                self.translation_epoch = self.translation_epoch.wrapping_add(1);
             }
-            let new_value = self.view(addr).unwrap_or(0);
-            if let Some(writes) = &mut self.observed_writes {
-                writes.push(CsrAccess {
-                    addr,
-                    old_value: record_old.then_some(old_val),
-                    new_value,
-                    wrote: true,
-                });
-            }
-            return Ok(new_value);
+            self.csrs.set(target, legal);
         }
-
-        // Routed CSR bank path (ADR-0005 §2.3).
-        let owner = self
-            .extensions
-            .as_ref()
-            .and_then(|reg| reg.lookup_csr_owner(addr))
-            .ok_or(CsrError::InvalidAddress(addr))?;
-        let reg = self.extensions.as_ref().unwrap().clone();
-        let owner_desc = reg.extensions()[owner].descriptor();
-        if self.in_debug_program_buffer && !is_debug_abstract && !owner_desc.program_buffer_eligible
-        {
-            return Err(CsrError::InvalidAddress(addr));
-        }
-        if !is_debug_abstract && owner_desc.tracks_vs() && !self.vector_state_enabled() {
-            return Err(CsrError::InvalidAddress(addr));
-        }
-        let ctx = self.access_context(is_debug_abstract);
-        let outcome =
-            reg.extensions()[owner].write_csr(self.ext_states[owner].as_mut(), addr, value, ctx)?;
-        if owner_desc.tracks_vs() && !is_debug_abstract {
-            self.mark_vs_dirty();
-        }
-        self.apply_side_effects_for(
-            outcome.side_effects,
-            owner_desc.tracks_xs(),
-            owner_desc.tracks_vs(),
-        );
+        let new_value = self.view(addr).unwrap_or(0);
         if let Some(writes) = &mut self.observed_writes {
             writes.push(CsrAccess {
                 addr,
-                old_value: None,
-                new_value: outcome.new_value,
+                old_value: record_old.then_some(old_val),
+                new_value,
                 wrote: true,
             });
         }
-        Ok(outcome.new_value)
+        Ok(new_value)
     }
 
     pub(crate) fn begin_observation(&mut self, enabled: bool) {
         self.observed_writes = enabled.then(Vec::new);
+    }
+
+    pub(crate) fn record_observed_write(&mut self, access: CsrAccess) {
+        if let Some(writes) = &mut self.observed_writes {
+            writes.push(access);
+        }
     }
 
     pub(crate) fn take_observed_writes(&mut self) -> Vec<CsrAccess> {
@@ -1415,7 +1284,7 @@ impl CsrFile {
     /// `CsrAccess { addr, old_value: None, new_value, wrote: true }`.
     pub fn write_without_read(&mut self, addr: u16, value: u64) -> Result<CsrAccess, CsrError> {
         self.check_privilege(addr)?;
-        let new_value = self.write_inner(addr, value, false, false)?;
+        let new_value = self.write_inner(addr, value, false)?;
         Ok(CsrAccess {
             addr,
             old_value: None,
@@ -1447,62 +1316,27 @@ impl CsrFile {
     /// already read, recording `old_value: Some(old_value)` in `observed_writes` without
     /// issuing any extra read.
     fn write_after_read(&mut self, addr: u16, value: u64, old_value: u64) -> Result<u64, CsrError> {
-        if let Some(_standard) = self.view(addr) {
-            if !Self::is_read_only_zero(addr) {
-                let (target, legal) = self.legalize(addr, value);
-                if target == supervisor::SATP
-                    || (target == machine::MSTATUS
-                        && (self.csrs.mstatus ^ legal) & mstatus::TRANSLATION_CONTROL_MASK != 0)
-                {
-                    self.translation_epoch = self.translation_epoch.wrapping_add(1);
-                }
-                self.csrs.set(target, legal);
+        let _standard = self.view(addr).ok_or(CsrError::InvalidAddress(addr))?;
+        if !Self::is_read_only_zero(addr) {
+            let (target, legal) = self.legalize(addr, value);
+            if target == supervisor::SATP
+                || (target == machine::MSTATUS
+                    && (self.csrs.mstatus ^ legal) & mstatus::TRANSLATION_CONTROL_MASK != 0)
+            {
+                self.translation_epoch = self.translation_epoch.wrapping_add(1);
             }
-            let new_value = self.view(addr).unwrap_or(0);
-            if let Some(writes) = &mut self.observed_writes {
-                writes.push(CsrAccess {
-                    addr,
-                    old_value: Some(old_value),
-                    new_value,
-                    wrote: true,
-                });
-            }
-            return Ok(new_value);
+            self.csrs.set(target, legal);
         }
-
-        let owner = self
-            .extensions
-            .as_ref()
-            .and_then(|reg| reg.lookup_csr_owner(addr))
-            .ok_or(CsrError::InvalidAddress(addr))?;
-        let reg = self.extensions.as_ref().unwrap().clone();
-        let owner_desc = reg.extensions()[owner].descriptor();
-        if self.in_debug_program_buffer && !owner_desc.program_buffer_eligible {
-            return Err(CsrError::InvalidAddress(addr));
-        }
-        if owner_desc.tracks_vs() && !self.vector_state_enabled() {
-            return Err(CsrError::InvalidAddress(addr));
-        }
-        let ctx = self.access_context(false);
-        let outcome =
-            reg.extensions()[owner].write_csr(self.ext_states[owner].as_mut(), addr, value, ctx)?;
-        if owner_desc.tracks_vs() {
-            self.mark_vs_dirty();
-        }
-        self.apply_side_effects_for(
-            outcome.side_effects,
-            owner_desc.tracks_xs(),
-            owner_desc.tracks_vs(),
-        );
+        let new_value = self.view(addr).unwrap_or(0);
         if let Some(writes) = &mut self.observed_writes {
             writes.push(CsrAccess {
                 addr,
                 old_value: Some(old_value),
-                new_value: outcome.new_value,
+                new_value,
                 wrote: true,
             });
         }
-        Ok(outcome.new_value)
+        Ok(new_value)
     }
 
     /// CSR read and set bits with an explicit write classification.

@@ -203,13 +203,13 @@ fn misa_v_composition_and_vs_off_gating_on_profiles() {
         // Zero side effects from trapped operations.
         assert_eq!(core.state().regs[10], 0xAA);
         assert_eq!(core.state().regs[11], 0xBB);
-        assert_eq!(core.state().csr.read(CSR_VSTART).unwrap(), 0);
-        assert_eq!(core.state().csr.read(CSR_VXSAT).unwrap(), 0);
-        assert_eq!(core.state().csr.read(CSR_VXRM).unwrap(), 0);
-        assert_eq!(core.state().csr.read(CSR_VCSR).unwrap(), 0);
-        assert_eq!(core.state().csr.read(CSR_VL).unwrap(), 0);
-        assert_eq!(core.state().csr.read(CSR_VTYPE).unwrap(), VTYPE_VILL);
-        assert_eq!(core.state().csr.read(CSR_VLENB).unwrap(), 16);
+        assert_eq!(core.read_csr(CSR_VSTART).unwrap(), 0);
+        assert_eq!(core.read_csr(CSR_VXSAT).unwrap(), 0);
+        assert_eq!(core.read_csr(CSR_VXRM).unwrap(), 0);
+        assert_eq!(core.read_csr(CSR_VCSR).unwrap(), 0);
+        assert_eq!(core.read_csr(CSR_VL).unwrap(), 0);
+        assert_eq!(core.read_csr(CSR_VTYPE).unwrap(), VTYPE_VILL);
+        assert_eq!(core.read_csr(CSR_VLENB).unwrap(), 16);
     }
 }
 
@@ -267,7 +267,7 @@ fn vs_initial_clean_dirty_transitions_and_debug_program_buffer_exclusion() {
 
     let s3 = core.step_transition(true);
     assert!(matches!(s3.outcome, StepOutcome::InstructionRetired(_)));
-    assert_eq!(core.state().csr.read(CSR_VSTART).unwrap(), 3);
+    assert_eq!(core.read_csr(CSR_VSTART).unwrap(), 3);
     assert_eq!(
         core.state().csr.read(machine::MSTATUS).unwrap() & (mstatus::VS | mstatus::SD),
         mstatus::VS_DIRTY | mstatus::SD
@@ -376,7 +376,7 @@ fn csr_ro_protection_warl_masking_vcsr_aliasing_and_vlenb() {
         assert_eq!(core.state().regs[12], 0);
         assert_eq!(core.state().regs[13], 3);
         assert_eq!(core.state().regs[14], u64::from(vlen / 8));
-        assert_eq!(core.state().csr.read(CSR_VCSR).unwrap(), 0b110);
+        assert_eq!(core.read_csr(CSR_VCSR).unwrap(), 0b110);
 
         for (offset, &word) in ro_writes.iter().enumerate() {
             core.state_mut().privilege = PrivilegeMode::User;
@@ -390,13 +390,10 @@ fn csr_ro_protection_warl_masking_vcsr_aliasing_and_vlenb() {
                 Trap::Exception(ExceptionCause::IllegalInstruction)
             );
         }
-        // Direct CsrFile write / debug_write_csr also reject RO CSRs with CsrError::ReadOnly.
+        // Direct Hart CSR write / debug_write_csr also reject RO CSRs with CsrError::ReadOnly.
+        assert_eq!(core.write_csr(CSR_VL, 1), Err(CsrError::ReadOnly(CSR_VL)));
         assert_eq!(
-            core.state_mut().csr.write(CSR_VL, 1),
-            Err(CsrError::ReadOnly(CSR_VL))
-        );
-        assert_eq!(
-            core.state_mut().csr.write(CSR_VTYPE, 0),
+            core.write_csr(CSR_VTYPE, 0),
             Err(CsrError::ReadOnly(CSR_VTYPE))
         );
         assert_eq!(
@@ -460,8 +457,8 @@ fn vsetvl_family_matrix_vlmax_keep_vl_vill_and_vstart_clearing() {
     // 0: x0, x0 from reset vill=1 -> stays vill=1, vl=0
     let t0 = core.step_transition(true);
     assert!(matches!(t0.outcome, StepOutcome::InstructionRetired(_)));
-    assert_eq!(core.state().csr.read(CSR_VTYPE).unwrap(), VTYPE_VILL);
-    assert_eq!(core.state().csr.read(CSR_VL).unwrap(), 0);
+    assert_eq!(core.read_csr(CSR_VTYPE).unwrap(), VTYPE_VILL);
+    assert_eq!(core.read_csr(CSR_VL).unwrap(), 0);
     if let Some(Observation::Commit(rec)) = t0.observation {
         assert!(rec.effects.gpr.is_empty(), "x0 write must not be recorded");
     }
@@ -471,15 +468,15 @@ fn vsetvl_family_matrix_vlmax_keep_vl_vill_and_vstart_clearing() {
         core.step_transition(true).outcome,
         StepOutcome::InstructionRetired(_)
     ));
-    assert_eq!(core.state().csr.read(CSR_VSTART).unwrap(), 7);
+    assert_eq!(core.read_csr(CSR_VSTART).unwrap(), 7);
     assert!(matches!(
         core.step_transition(true).outcome,
         StepOutcome::InstructionRetired(_)
     ));
     assert_eq!(core.state().regs[10], 5);
-    assert_eq!(core.state().csr.read(CSR_VL).unwrap(), 5);
-    assert_eq!(core.state().csr.read(CSR_VTYPE).unwrap(), u64::from(e8_m1));
-    assert_eq!(core.state().csr.read(CSR_VSTART).unwrap(), 0);
+    assert_eq!(core.read_csr(CSR_VL).unwrap(), 5);
+    assert_eq!(core.read_csr(CSR_VTYPE).unwrap(), u64::from(e8_m1));
+    assert_eq!(core.read_csr(CSR_VSTART).unwrap(), 0);
 
     // 3: x0, x0 keep-vl with matching VLMAX=16
     assert!(matches!(
@@ -487,19 +484,16 @@ fn vsetvl_family_matrix_vlmax_keep_vl_vill_and_vstart_clearing() {
         StepOutcome::InstructionRetired(_)
     ));
     assert_eq!(core.state().regs[0], 0);
-    assert_eq!(core.state().csr.read(CSR_VL).unwrap(), 5);
-    assert_eq!(
-        core.state().csr.read(CSR_VTYPE).unwrap(),
-        u64::from(e16_m2_ta_ma)
-    );
+    assert_eq!(core.read_csr(CSR_VL).unwrap(), 5);
+    assert_eq!(core.read_csr(CSR_VTYPE).unwrap(), u64::from(e16_m2_ta_ma));
 
     // 4: x0, x0 with mismatched VLMAX -> vill=1, vl=0
     assert!(matches!(
         core.step_transition(true).outcome,
         StepOutcome::InstructionRetired(_)
     ));
-    assert_eq!(core.state().csr.read(CSR_VL).unwrap(), 0);
-    assert_eq!(core.state().csr.read(CSR_VTYPE).unwrap(), VTYPE_VILL);
+    assert_eq!(core.read_csr(CSR_VL).unwrap(), 0);
+    assert_eq!(core.read_csr(CSR_VTYPE).unwrap(), VTYPE_VILL);
 
     // 5: avl > VLMAX -> VLMAX=16
     assert!(matches!(
@@ -535,7 +529,7 @@ fn vsetvl_family_matrix_vlmax_keep_vl_vill_and_vstart_clearing() {
         StepOutcome::InstructionRetired(_)
     ));
     assert_eq!(core.state().regs[0], 0);
-    assert_eq!(core.state().csr.read(CSR_VL).unwrap(), 0);
+    assert_eq!(core.read_csr(CSR_VL).unwrap(), 0);
 
     // 10: vsetvl x15, x3, x4 -> 9
     assert!(matches!(
@@ -549,11 +543,8 @@ fn vsetvl_family_matrix_vlmax_keep_vl_vill_and_vstart_clearing() {
         core.step_transition(true).outcome,
         StepOutcome::InstructionRetired(_)
     ));
-    assert_eq!(core.state().csr.read(CSR_VL).unwrap(), 9);
-    assert_eq!(
-        core.state().csr.read(CSR_VTYPE).unwrap(),
-        u64::from(e16_m2_ta_ma)
-    );
+    assert_eq!(core.read_csr(CSR_VL).unwrap(), 9);
+    assert_eq!(core.read_csr(CSR_VTYPE).unwrap(), u64::from(e16_m2_ta_ma));
 
     // 12: vsetvl x16, x0, x6 -> VLMAX=8
     assert!(matches!(
@@ -567,8 +558,8 @@ fn vsetvl_family_matrix_vlmax_keep_vl_vill_and_vstart_clearing() {
         core.step_transition(true).outcome,
         StepOutcome::InstructionRetired(_)
     ));
-    assert_eq!(core.state().csr.read(CSR_VL).unwrap(), 0);
-    assert_eq!(core.state().csr.read(CSR_VTYPE).unwrap(), VTYPE_VILL);
+    assert_eq!(core.read_csr(CSR_VL).unwrap(), 0);
+    assert_eq!(core.read_csr(CSR_VTYPE).unwrap(), VTYPE_VILL);
 }
 
 #[test]
@@ -613,25 +604,25 @@ fn vtype_legality_fractional_lmul_reserved_and_upper_bits_matrix() {
     for (idx, &(vtype_val, legal)) in expected_legal.iter().enumerate() {
         core.state_mut().regs[10] = 0x99;
         // Pre-populate vstart to ensure even illegal vtype clears vstart = 0.
-        core.state_mut().csr.write(CSR_VSTART, 5).unwrap();
+        core.write_csr(CSR_VSTART, 5).unwrap();
         let step = core.step_transition(true);
         assert!(
             matches!(step.outcome, StepOutcome::InstructionRetired(_)),
             "case {idx} (vtype={vtype_val:#x}) must retire"
         );
-        assert_eq!(core.state().csr.read(CSR_VSTART).unwrap(), 0);
+        assert_eq!(core.read_csr(CSR_VSTART).unwrap(), 0);
         if legal {
             assert_eq!(core.state().regs[10], 1);
-            assert_eq!(core.state().csr.read(CSR_VL).unwrap(), 1);
-            assert_eq!(core.state().csr.read(CSR_VTYPE).unwrap(), vtype_val);
+            assert_eq!(core.read_csr(CSR_VL).unwrap(), 1);
+            assert_eq!(core.read_csr(CSR_VTYPE).unwrap(), vtype_val);
         } else {
             assert_eq!(
                 core.state().regs[10],
                 0,
                 "illegal vtype {vtype_val:#x} must write rd = 0"
             );
-            assert_eq!(core.state().csr.read(CSR_VL).unwrap(), 0);
-            assert_eq!(core.state().csr.read(CSR_VTYPE).unwrap(), VTYPE_VILL);
+            assert_eq!(core.read_csr(CSR_VL).unwrap(), 0);
+            assert_eq!(core.read_csr(CSR_VTYPE).unwrap(), VTYPE_VILL);
         }
     }
 
@@ -668,20 +659,20 @@ fn atomic_reset_across_core_machine_and_ndmreset() {
             StepOutcome::InstructionRetired(_)
         ));
     }
-    assert_eq!(core.state().csr.read(CSR_VL).unwrap(), 6);
-    assert_eq!(core.state().csr.read(CSR_VTYPE).unwrap(), u64::from(e8_m1));
-    assert_eq!(core.state().csr.read(CSR_VCSR).unwrap(), 5);
-    assert_eq!(core.state().csr.read(CSR_VSTART).unwrap(), 3);
-    assert_eq!(core.state().csr.read(CSR_VLENB).unwrap(), 32);
+    assert_eq!(core.read_csr(CSR_VL).unwrap(), 6);
+    assert_eq!(core.read_csr(CSR_VTYPE).unwrap(), u64::from(e8_m1));
+    assert_eq!(core.read_csr(CSR_VCSR).unwrap(), 5);
+    assert_eq!(core.read_csr(CSR_VSTART).unwrap(), 3);
+    assert_eq!(core.read_csr(CSR_VLENB).unwrap(), 32);
 
     core.reset(0, 0);
-    assert_eq!(core.state().csr.read(CSR_VTYPE).unwrap(), VTYPE_VILL);
-    assert_eq!(core.state().csr.read(CSR_VL).unwrap(), 0);
-    assert_eq!(core.state().csr.read(CSR_VSTART).unwrap(), 0);
-    assert_eq!(core.state().csr.read(CSR_VCSR).unwrap(), 0);
-    assert_eq!(core.state().csr.read(CSR_VLENB).unwrap(), 32);
+    assert_eq!(core.read_csr(CSR_VTYPE).unwrap(), VTYPE_VILL);
+    assert_eq!(core.read_csr(CSR_VL).unwrap(), 0);
+    assert_eq!(core.read_csr(CSR_VSTART).unwrap(), 0);
+    assert_eq!(core.read_csr(CSR_VCSR).unwrap(), 0);
+    assert_eq!(core.read_csr(CSR_VLENB).unwrap(), 32);
     assert_eq!(
-        core.state().csr.read(machine::MSTATUS).unwrap() & mstatus::VS,
+        core.read_csr(machine::MSTATUS).unwrap() & mstatus::VS,
         mstatus::VS_OFF
     );
 
@@ -711,12 +702,12 @@ fn atomic_reset_across_core_machine_and_ndmreset() {
     }
     {
         let view = machine.inspect().unwrap();
-        assert_eq!(view.hart.csr.read(CSR_VL).unwrap(), 7);
-        assert_eq!(view.hart.csr.read(CSR_VTYPE).unwrap(), u64::from(e8_m1));
-        assert_eq!(view.hart.csr.read(CSR_VCSR).unwrap(), 6);
-        assert_eq!(view.hart.csr.read(CSR_VSTART).unwrap(), 2);
+        assert_eq!(view.read_csr(CSR_VL).unwrap(), 7);
+        assert_eq!(view.read_csr(CSR_VTYPE).unwrap(), u64::from(e8_m1));
+        assert_eq!(view.read_csr(CSR_VCSR).unwrap(), 6);
+        assert_eq!(view.read_csr(CSR_VSTART).unwrap(), 2);
         assert_eq!(
-            view.hart.csr.read(machine::MSTATUS).unwrap() & mstatus::VS,
+            view.read_csr(machine::MSTATUS).unwrap() & mstatus::VS,
             mstatus::VS_DIRTY
         );
     }
@@ -726,13 +717,13 @@ fn atomic_reset_across_core_machine_and_ndmreset() {
     machine.fresh_reset().unwrap();
     {
         let view = machine.inspect().unwrap();
-        assert_eq!(view.hart.csr.read(CSR_VTYPE).unwrap(), VTYPE_VILL);
-        assert_eq!(view.hart.csr.read(CSR_VL).unwrap(), 0);
-        assert_eq!(view.hart.csr.read(CSR_VSTART).unwrap(), 0);
-        assert_eq!(view.hart.csr.read(CSR_VCSR).unwrap(), 0);
-        assert_eq!(view.hart.csr.read(CSR_VLENB).unwrap(), 32);
+        assert_eq!(view.read_csr(CSR_VTYPE).unwrap(), VTYPE_VILL);
+        assert_eq!(view.read_csr(CSR_VL).unwrap(), 0);
+        assert_eq!(view.read_csr(CSR_VSTART).unwrap(), 0);
+        assert_eq!(view.read_csr(CSR_VCSR).unwrap(), 0);
+        assert_eq!(view.read_csr(CSR_VLENB).unwrap(), 32);
         assert_eq!(
-            view.hart.csr.read(machine::MSTATUS).unwrap() & mstatus::VS,
+            view.read_csr(machine::MSTATUS).unwrap() & mstatus::VS,
             mstatus::VS_OFF
         );
     }
@@ -749,20 +740,20 @@ fn atomic_reset_across_core_machine_and_ndmreset() {
     for _ in 0..5 {
         sim.step().unwrap();
     }
-    assert_eq!(sim.state().csr.read(CSR_VL).unwrap(), 7);
-    assert_eq!(sim.state().csr.read(CSR_VCSR).unwrap(), 6);
-    assert_eq!(sim.state().csr.read(CSR_VSTART).unwrap(), 2);
+    assert_eq!(sim.read_csr(CSR_VL).unwrap(), 7);
+    assert_eq!(sim.read_csr(CSR_VCSR).unwrap(), 6);
+    assert_eq!(sim.read_csr(CSR_VSTART).unwrap(), 2);
 
     // dmactive=1 | ndmreset=1 -> rising edge resets hart/platform state.
     sim.dmi_write(0x10, 0x3).unwrap();
     sim.dmi_write(0x10, 0x1).unwrap();
-    assert_eq!(sim.state().csr.read(CSR_VTYPE).unwrap(), VTYPE_VILL);
-    assert_eq!(sim.state().csr.read(CSR_VL).unwrap(), 0);
-    assert_eq!(sim.state().csr.read(CSR_VSTART).unwrap(), 0);
-    assert_eq!(sim.state().csr.read(CSR_VCSR).unwrap(), 0);
-    assert_eq!(sim.state().csr.read(CSR_VLENB).unwrap(), 32);
+    assert_eq!(sim.read_csr(CSR_VTYPE).unwrap(), VTYPE_VILL);
+    assert_eq!(sim.read_csr(CSR_VL).unwrap(), 0);
+    assert_eq!(sim.read_csr(CSR_VSTART).unwrap(), 0);
+    assert_eq!(sim.read_csr(CSR_VCSR).unwrap(), 0);
+    assert_eq!(sim.read_csr(CSR_VLENB).unwrap(), 32);
     assert_eq!(
-        sim.state().csr.read(machine::MSTATUS).unwrap() & mstatus::VS,
+        sim.read_csr(machine::MSTATUS).unwrap() & mstatus::VS,
         mstatus::VS_OFF
     );
 }

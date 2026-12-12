@@ -258,15 +258,15 @@ fn setup_core(
 }
 
 fn read_vstart(core: &RiscvCore) -> u64 {
-    core.state().csr.read_as_machine(CSR_VSTART).unwrap()
+    core.read_csr_as_machine(CSR_VSTART).unwrap()
 }
 
 fn write_vstart(core: &mut RiscvCore, val: u64) {
-    core.state_mut().csr.write(CSR_VSTART, val).unwrap();
+    core.write_csr(CSR_VSTART, val).unwrap();
 }
 
 fn read_vl(core: &RiscvCore) -> u64 {
-    core.state().csr.read_as_machine(CSR_VL).unwrap()
+    core.read_csr_as_machine(CSR_VL).unwrap()
 }
 
 fn set_mstatus_vs(core: &mut RiscvCore, vs: u64) {
@@ -808,9 +808,7 @@ fn scalar_vector_and_whole_register_moves() {
     core.state_mut().regs[19] = 0xFF; // reserved SEW/LMUL -> vill=1, vl=0
     run_single_instr(&mut core, enc_vsetvli(0, 0, 0x38), &ram);
     assert_eq!(
-        core.state()
-            .csr
-            .read_as_machine(ruscv_sim::ext::rvv::CSR_VTYPE)
+        core.read_csr_as_machine(ruscv_sim::ext::rvv::CSR_VTYPE)
             .unwrap(),
         VTYPE_VILL
     );

@@ -637,7 +637,7 @@ fn e2_zicsr_read_write_counts_and_old_value_with_observation_on_and_off() {
         core.step_transition(observe);
         check_counts(1, 1, "CSRRCI uimm!=0");
         assert_eq!(core.state().regs[13], 15);
-        assert_eq!(core.state().csr.read(CSR_ACC).unwrap(), 14);
+        assert_eq!(core.read_csr(CSR_ACC).unwrap(), 14);
 
         // 15..=16: CSRRC / CSRRCI RO rejections at PCs 60, 64
         for (idx, pc) in [(15, 60u64), (16, 64u64)] {
@@ -659,7 +659,7 @@ fn e2_zicsr_read_write_counts_and_old_value_with_observation_on_and_off() {
         assert!(matches!(t17.outcome, StepOutcome::InstructionRetired(_)));
         check_counts(1, 1, "CSRRWI rd!=x0");
         assert_eq!(core.state().regs[15], 14);
-        assert_eq!(core.state().csr.read(CSR_ACC).unwrap(), 5);
+        assert_eq!(core.read_csr(CSR_ACC).unwrap(), 5);
         if observe {
             let Observation::Commit(rec) = t17.observation.unwrap() else {
                 panic!("expected commit");
@@ -793,7 +793,7 @@ fn e2_two_stateful_banks_aggregate_xs_and_fs_dirty_preserves_sd_and_misa_warl() 
     assert_eq!(sstat & mstatus::SD, 0);
 
     // Bank 2 becomes Dirty -> XS = Dirty, SD = 1 in both mstatus and sstatus.
-    core.state_mut().csr.write(0x810, 3).unwrap();
+    core.write_csr(0x810, 3).unwrap();
     let mstat = core.state().csr.read(machine::MSTATUS).unwrap();
     let sstat = core.state().csr.read(supervisor::SSTATUS).unwrap();
     assert_eq!(mstat & mstatus::XS, mstatus::XS_DIRTY);
@@ -807,7 +807,7 @@ fn e2_two_stateful_banks_aggregate_xs_and_fs_dirty_preserves_sd_and_misa_warl() 
         .csr
         .write(machine::MSTATUS, cur | mstatus::FS_DIRTY)
         .unwrap();
-    core.state_mut().csr.write(0x810, 2).unwrap();
+    core.write_csr(0x810, 2).unwrap();
     let mstat = core.state().csr.read(machine::MSTATUS).unwrap();
     let sstat = core.state().csr.read(supervisor::SSTATUS).unwrap();
     assert_eq!(mstat & mstatus::XS, mstatus::XS_CLEAN);
@@ -854,7 +854,7 @@ fn e3_x0_immutability_atomic_rollback_on_trap_and_reset_across_core_machine_ndmr
     let t0 = core.step_transition(true);
     assert!(matches!(t0.outcome, StepOutcome::InstructionRetired(_)));
     assert_eq!(core.state().regs[0], 0);
-    assert_eq!(core.state().csr.read(CSR_ACC).unwrap(), 15);
+    assert_eq!(core.read_csr(CSR_ACC).unwrap(), 15);
     let Observation::Commit(rec) = t0.observation.unwrap() else {
         panic!("expected commit");
     };
@@ -876,14 +876,14 @@ fn e3_x0_immutability_atomic_rollback_on_trap_and_reset_across_core_machine_ndmr
     assert_eq!(trap.instruction, Some(mutate_trap));
     assert_eq!(trap.instruction_length, Some(4));
     assert_eq!(
-        core.state().csr.read(CSR_ACC).unwrap(),
+        core.read_csr(CSR_ACC).unwrap(),
         15,
         "staged trap rollback must leave zero partial extension state mutation"
     );
 
     // 3. RiscvCore::reset atomically resets extension state.
     core.reset(0, 0);
-    assert_eq!(core.state().csr.read(CSR_ACC).unwrap(), 0);
+    assert_eq!(core.read_csr(CSR_ACC).unwrap(), 0);
 
     // 4. Machine::fresh_reset and ndmreset atomically reset extension state.
     let mut cfg = MachineConfig::new(PlatformKind::Native);
@@ -897,19 +897,13 @@ fn e3_x0_immutability_atomic_rollback_on_trap_and_reset_across_core_machine_ndmr
     machine.install(image).unwrap();
     machine.resume().unwrap();
     let _ = machine.step(false).unwrap();
-    assert_eq!(
-        machine.inspect().unwrap().hart.csr.read(CSR_ACC).unwrap(),
-        9
-    );
+    assert_eq!(machine.inspect().unwrap().read_csr(CSR_ACC).unwrap(), 9);
 
     // Machine::fresh_reset resets CSR_ACC to 0.
     machine.request_quiesce().unwrap();
     machine.try_drain().unwrap();
     machine.fresh_reset().unwrap();
-    assert_eq!(
-        machine.inspect().unwrap().hart.csr.read(CSR_ACC).unwrap(),
-        0
-    );
+    assert_eq!(machine.inspect().unwrap().read_csr(CSR_ACC).unwrap(), 0);
 
     // 5. DM ndmreset rising edge atomically resets extension state via RiscVSimulator.
     let (ext_dm, _, _) = RefExtension::new(TransactionBudget::ZERO);
@@ -928,13 +922,13 @@ fn e3_x0_immutability_atomic_rollback_on_trap_and_reset_across_core_machine_ndmr
     );
     sim.load_elf(&elf_bytes).unwrap();
     sim.step().unwrap();
-    assert_eq!(sim.state().csr.read(CSR_ACC).unwrap(), 9);
+    assert_eq!(sim.read_csr(CSR_ACC).unwrap(), 9);
     // dmactive=1 | ndmreset=1 (bit 1) -> triggers fresh_reset on rising edge
     sim.dmi_write(0x10, 0x3).unwrap();
     // release ndmreset (dmactive=1)
     sim.dmi_write(0x10, 0x1).unwrap();
     assert_eq!(
-        sim.state().csr.read(CSR_ACC).unwrap(),
+        sim.read_csr(CSR_ACC).unwrap(),
         0,
         "ndmreset must atomically reset per-Hart extension state"
     );
@@ -1009,7 +1003,7 @@ fn e3_debug_mode_program_buffer_completion_and_rejection() {
     // 1. Eligible custom instruction completes in program buffer without auto-incrementing counters.
     assert_eq!(core.debug_execute(mac), DebugExecOutcome::Completed);
     assert_eq!(core.state().regs[3], 42);
-    assert_eq!(core.state().csr.read(CSR_ACC).unwrap(), 42);
+    assert_eq!(core.read_csr(CSR_ACC).unwrap(), 42);
     assert_eq!(
         core.state().csr.read(machine::MCYCLE).unwrap(),
         mcycle_before
@@ -1134,7 +1128,7 @@ fn e3_multi_chunk_rollback_failure_and_first_write_unknown_completion() {
         port.lock().unwrap().ram.read_dword(0x1000).unwrap(),
         0xAAAA_AAAA_AAAA_AAAA
     );
-    assert_eq!(core.state().csr.read(CSR_ACC).unwrap(), 0);
+    assert_eq!(core.read_csr(CSR_ACC).unwrap(), 0);
     let Observation::Trap(trap_rec) = tr.observation.unwrap() else {
         panic!("expected TrapRecord");
     };
@@ -1292,7 +1286,7 @@ fn e3_sv39_late_data_fault_preserves_pte_ad_update_while_rolling_back_ext_state(
 
     // 1. Explicit extension state MUST be rolled back (CSR_ACC still 0).
     assert_eq!(
-        core.state().csr.read_as_machine(CSR_ACC).unwrap(),
+        core.read_csr_as_machine(CSR_ACC).unwrap(),
         0,
         "explicit extension state must be untouched on late data fault"
     );

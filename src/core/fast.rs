@@ -1342,6 +1342,7 @@ impl RiscvCore {
         if self.state.csr.get_privilege() != self.state.privilege {
             self.state.csr.set_privilege(self.state.privilege);
         }
+        self.sync_csr_extension_metadata();
 
         let fetch_priv = self.translation_privilege(AccessKind::Fetch);
         let data_priv = self.translation_privilege(AccessKind::Load);

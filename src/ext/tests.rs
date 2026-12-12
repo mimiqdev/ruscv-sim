@@ -917,8 +917,6 @@ fn hart_extension_in_place_undo_rolls_back_rvv_and_custom_fallback_on_failure_an
     );
     assert_eq!(
         core1
-            .state()
-            .csr
             .ext_state(0)
             .as_any()
             .downcast_ref::<CustomState>()
@@ -1036,8 +1034,6 @@ fn hart_extension_in_place_undo_rolls_back_rvv_and_custom_fallback_on_failure_an
         StepOutcome::SimulatorFailure(_)
     ));
     let rvv = core2
-        .state()
-        .csr
         .ext_state(0)
         .as_any()
         .downcast_ref::<RvvState>()
@@ -1149,9 +1145,7 @@ fn in_place_undo_rolls_back_state_when_descriptor_claims_has_state_false() {
         mstatus::FS_INITIAL
     );
     assert_eq!(
-        core.state()
-            .csr
-            .ext_state(0)
+        core.ext_state(0)
             .as_any()
             .downcast_ref::<CustomState>()
             .unwrap()
@@ -1356,8 +1350,6 @@ fn cbo_delegated_trap_preserves_registers_mstatus_state_and_observation() {
     );
     assert_eq!(
         core_b
-            .state()
-            .csr
             .ext_state(0)
             .as_any()
             .downcast_ref::<CustomState>()

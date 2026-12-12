@@ -1088,9 +1088,7 @@ fn element_resumable_multi_slice_disjoint_observations_and_native_vs_bounded_equ
         machine_b
             .inspect()
             .unwrap()
-            .hart
-            .csr
-            .read_as_machine(CSR_VSTART)
+            .read_csr_as_machine(CSR_VSTART)
             .unwrap(),
         2
     );
@@ -1323,18 +1321,22 @@ fn element_resumable_trap_preserves_completed_elements_rolls_back_faulting_segme
         {
             machine.request_quiesce().unwrap();
             machine.try_drain().unwrap();
-            let mut s = machine.inspect().unwrap().hart;
-            s.csr.write(CSR_VREG_BASE, 0xAA00_0000_0000_0001).unwrap();
-            s.csr
-                .write(CSR_VREG_BASE + 1, 0xBB00_0000_0000_0002)
+            machine
+                .write_csr(CSR_VREG_BASE, 0xAA00_0000_0000_0001)
+                .unwrap()
                 .unwrap();
-            s.csr
-                .write(CSR_VREG_BASE + 2, 0xCC00_0000_0000_0003)
+            machine
+                .write_csr(CSR_VREG_BASE + 1, 0xBB00_0000_0000_0002)
+                .unwrap()
                 .unwrap();
-            s.csr
-                .write(CSR_VREG_BASE + 3, 0xDD00_0000_0000_0004)
+            machine
+                .write_csr(CSR_VREG_BASE + 2, 0xCC00_0000_0000_0003)
+                .unwrap()
                 .unwrap();
-            machine.set_hart_state(s).unwrap();
+            machine
+                .write_csr(CSR_VREG_BASE + 3, 0xDD00_0000_0000_0004)
+                .unwrap()
+                .unwrap();
             machine.resume().unwrap();
         }
 
@@ -1385,13 +1387,13 @@ fn element_resumable_trap_preserves_completed_elements_rolls_back_faulting_segme
             0xDEAD_BEEF
         );
 
-        let inspected = machine.inspect().unwrap().hart;
+        let inspected = machine.inspect().unwrap();
         assert_eq!(
-            inspected.csr.read_as_machine(CSR_VSTART).unwrap(),
+            inspected.read_csr_as_machine(CSR_VSTART).unwrap(),
             2,
             "vstart must equal faulting element index 2"
         );
-        let mstatus_after = inspected.csr.read(machine::MSTATUS).unwrap();
+        let mstatus_after = inspected.read_csr(machine::MSTATUS).unwrap();
         assert_eq!(mstatus_after & mstatus::VS, mstatus::VS_DIRTY);
         assert_ne!(mstatus_after & (1 << 63), 0, "mstatus.SD must be 1");
     }
@@ -1443,7 +1445,7 @@ fn element_resumable_trap_preserves_completed_elements_rolls_back_faulting_segme
     core.state_mut().regs[11] = 1; // store_multi_chunk
     core.state_mut().regs[12] = 1;
     core.state_mut().regs[13] = tohost_paddr;
-    core.state_mut().csr.write(CSR_SET_VL, 1).unwrap();
+    core.write_csr(CSR_SET_VL, 1).unwrap();
 
     let StepOutcome::TrapEntered(trap_tohost) = core.step_outcome() else {
         panic!("tohost overlap must trap");
@@ -1555,12 +1557,18 @@ fn fault_only_first_traps_at_zero_shortens_vl_at_nonzero_across_slices_and_quara
         ));
         drop(s2);
 
-        let hart = machine.inspect().unwrap().hart;
-        assert_eq!(hart.csr.read_as_machine(CSR_VL).unwrap(), 2);
-        assert_eq!(hart.csr.read_as_machine(CSR_VSTART).unwrap(), 0);
-        assert_eq!(hart.csr.read_as_machine(CSR_VREG_BASE).unwrap(), 0x5000);
-        assert_eq!(hart.csr.read_as_machine(CSR_VREG_BASE + 1).unwrap(), 0x5001);
-        assert_eq!(hart.csr.read_as_machine(CSR_VREG_BASE + 2).unwrap(), 0);
+        let inspected = machine.inspect().unwrap();
+        assert_eq!(inspected.read_csr_as_machine(CSR_VL).unwrap(), 2);
+        assert_eq!(inspected.read_csr_as_machine(CSR_VSTART).unwrap(), 0);
+        assert_eq!(
+            inspected.read_csr_as_machine(CSR_VREG_BASE).unwrap(),
+            0x5000
+        );
+        assert_eq!(
+            inspected.read_csr_as_machine(CSR_VREG_BASE + 1).unwrap(),
+            0x5001
+        );
+        assert_eq!(inspected.read_csr_as_machine(CSR_VREG_BASE + 2).unwrap(), 0);
     }
 
     // Case B: UnknownCompletion at element 2 (i > 0) quarantines!
@@ -1711,7 +1719,7 @@ fn sv39_ad_bit_update_is_disjoint_across_progress_slices_and_persists_on_late_fa
         .csr
         .set_privilege(PrivilegeMode::Supervisor);
     core.state_mut().regs[10] = 0x1_0FF0; // element 0 @ 0x1_0FF0, element 1 @ 0x1_0FF8, element 2 @ 0x1_1000 (unmapped)
-    core.state_mut().csr.write(CSR_SET_VL, 3).unwrap();
+    core.write_csr(CSR_SET_VL, 3).unwrap();
     // Reset mstatus.VS back to Initial in Machine mode before entering Supervisor mode.
     core.state_mut().csr.set_privilege(PrivilegeMode::Machine);
     core.state_mut()
@@ -1774,7 +1782,7 @@ fn sv39_ad_bit_update_is_disjoint_across_progress_slices_and_persists_on_late_fa
         !trap_rec.effects.csr.iter().any(|c| c.addr == CSR_VSTART),
         "slice 2 TrapRecord must not re-emit unchanged vstart"
     );
-    assert_eq!(core.state().csr.read_as_machine(CSR_VSTART).unwrap(), 2);
+    assert_eq!(core.read_csr_as_machine(CSR_VSTART).unwrap(), 2);
     assert_eq!(
         core.state().csr.read_as_machine(machine::MSTATUS).unwrap() & mstatus::VS,
         mstatus::VS_DIRTY
@@ -1822,7 +1830,7 @@ fn dcsr_step_and_haltreq_and_program_buffer_and_atomic_guards() {
     );
     assert!(!core.in_debug_mode());
     assert!(matches!(t1.observation, Some(Observation::Progress(_))));
-    assert_eq!(core.state().csr.read_as_machine(CSR_VSTART).unwrap(), 2);
+    assert_eq!(core.read_csr_as_machine(CSR_VSTART).unwrap(), 2);
 
     // 2. Second step with dcsr.step = 1 -> slice 2 completes terminal retirement and enters Debug Mode!
     let t2 = core.step_transition(true);
@@ -1851,7 +1859,7 @@ fn dcsr_step_and_haltreq_and_program_buffer_and_atomic_guards() {
     core.write_dcsr(0);
     assert!(core.debug_resume());
     core.state_mut().pc = RAM_BASE;
-    core.state_mut().csr.write(CSR_VSTART, 0).unwrap();
+    core.write_csr(CSR_VSTART, 0).unwrap();
     assert!(matches!(
         core.step_outcome(),
         StepOutcome::InstructionInProgress(_)
@@ -1866,7 +1874,7 @@ fn dcsr_step_and_haltreq_and_program_buffer_and_atomic_guards() {
         }
     ));
     assert_eq!(core.dpc(), RAM_BASE);
-    assert_eq!(core.state().csr.read_as_machine(CSR_VSTART).unwrap(), 2);
+    assert_eq!(core.read_csr_as_machine(CSR_VSTART).unwrap(), 2);
 
     // 5. Clear haltreq, resume, complete slice 2, then verify RiscvCore::run & RiscVSimulator treat
     //    InstructionInProgress as forward progress, and AtomicInstruction rejects resumable ops.
@@ -2116,11 +2124,7 @@ fn coalesced_64b_straddling_page_load_and_store_within_54_tx_budget_and_out_of_r
     // Verify loaded VRF contents match pattern
     let mut loaded_bytes = [0u8; 64];
     for i in 0..8usize {
-        let v = core
-            .state()
-            .csr
-            .read_as_machine(CSR_VREG_BASE + i as u16)
-            .unwrap();
+        let v = core.read_csr_as_machine(CSR_VREG_BASE + i as u16).unwrap();
         loaded_bytes[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
     }
     assert_eq!(loaded_bytes, pattern);
@@ -2554,7 +2558,7 @@ fn empty_in_progress_slice_and_unbounded_native_yield_latch_simulator_failure() 
         .write_word(0, ENC_EMPTY_OR_FORCE_YIELD)
         .unwrap();
     core_b.state_mut().regs[11] = 0; // yield with 0 committed elements
-    let before_vstart = core_b.state().csr.read_as_machine(CSR_VSTART).unwrap();
+    let before_vstart = core_b.read_csr_as_machine(CSR_VSTART).unwrap();
     let before_mstatus = core_b.state().csr.read(machine::MSTATUS).unwrap();
     let t_empty = core_b.step_transition(true);
     assert!(
@@ -2569,7 +2573,7 @@ fn empty_in_progress_slice_and_unbounded_native_yield_latch_simulator_failure() 
         "PC must stay at pre-step address"
     );
     assert_eq!(
-        core_b.state().csr.read_as_machine(CSR_VSTART).unwrap(),
+        core_b.read_csr_as_machine(CSR_VSTART).unwrap(),
         before_vstart,
         "vstart must stay at pre-step value"
     );
@@ -2830,7 +2834,7 @@ fn rvv_extension_in_place_undo_preserves_trap_rollback_and_resumable_progress() 
         assert_eq!(trap_rec.effects.vrf[0].after, expected_after);
         drop(step_vle);
 
-        let hart = machine.inspect().unwrap().hart;
-        assert_eq!(hart.csr.read_as_machine(CSR_VSTART).unwrap(), 2);
+        let inspected = machine.inspect().unwrap();
+        assert_eq!(inspected.read_csr_as_machine(CSR_VSTART).unwrap(), 2);
     }
 }

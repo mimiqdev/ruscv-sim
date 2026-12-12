@@ -118,9 +118,7 @@ fn build_machine(
 }
 
 fn rvv_state(m: &OwnedMachine) -> &RvvState {
-    m.state()
-        .csr
-        .ext_states()
+    m.ext_states()
         .iter()
         .find_map(|st| st.as_any().downcast_ref::<RvvState>())
         .expect("RvvState")
@@ -953,9 +951,7 @@ fn ext_call_host_memory_denied_rolls_back_all_state_without_bus_deadlock() {
             "claim {claim_idx}: mstatus.FS rolled back"
         );
         assert_eq!(
-            m.state()
-                .csr
-                .ext_state(m.state().csr.ext_states().len() - 1)
+            m.ext_state(m.ext_states().len() - 1)
                 .as_any()
                 .downcast_ref::<UndoTrackState>()
                 .unwrap()
@@ -979,9 +975,7 @@ fn ext_call_host_memory_denied_rolls_back_all_state_without_bus_deadlock() {
         assert_eq!(m.state().pc, BASE + 12);
         let expected_counter = if claim_idx == 6 { 0 } else { 99 };
         assert_eq!(
-            m.state()
-                .csr
-                .ext_state(m.state().csr.ext_states().len() - 1)
+            m.ext_state(m.ext_states().len() - 1)
                 .as_any()
                 .downcast_ref::<UndoTrackState>()
                 .unwrap()

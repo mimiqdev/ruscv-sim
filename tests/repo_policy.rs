@@ -1663,6 +1663,23 @@ fn dispatch(x: E) {
         adr_0003_forbidden_roots("src/machine/mod.rs"),
         Some(&["executor"][..])
     );
+    assert_eq!(
+        adr_0003_forbidden_roots("src/csr/mod.rs"),
+        Some(&["executor", "machine", "ext"][..])
+    );
+    let csr_ext_regression = r#"
+use crate::ext::ExtensionState;
+pub fn bad(s: &dyn ExtensionState) {
+    let _ = s;
+}
+"#;
+    assert_eq!(
+        find_forbidden_crate_refs(
+            csr_ext_regression,
+            adr_0003_forbidden_roots("src/csr/mod.rs").unwrap()
+        ),
+        vec![(2, "crate::ext".to_string())]
+    );
     let blocking_regression = r#"
 pub fn new_for_isa(isa: crate::machine::IsaProfile) {
     let _ = isa;
@@ -1686,8 +1703,10 @@ fn adr_0003_forbidden_roots(rel_path: &str) -> Option<&'static [&'static str]> {
     }
     if rel_path == "src/machine.rs" || rel_path.starts_with("src/machine/") {
         Some(&["executor"])
+    } else if rel_path == "src/csr.rs" || rel_path.starts_with("src/csr/") {
+        Some(&["executor", "machine", "ext"])
     } else if [
-        "blocking", "platform", "physical", "isa", "decode", "csr", "ext", "execute", "core",
+        "blocking", "platform", "physical", "isa", "decode", "ext", "execute", "core",
     ]
     .iter()
     .any(|dir| rel_path == format!("src/{dir}.rs") || rel_path.starts_with(&format!("src/{dir}/")))
