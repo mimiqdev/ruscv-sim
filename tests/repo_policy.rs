@@ -1642,6 +1642,60 @@ fn dispatch(x: E) {
         find_forbidden_crate_refs(match_arm, &["executor"]),
         vec![(6, "crate::executor".to_string())]
     );
+
+    // Layering scope & regression: `src/blocking/` production files forbid
+    // `crate::executor` and `crate::machine` (including `crate::machine::IsaProfile`),
+    // while dedicated blocking test files remain exempt.
+    assert_eq!(
+        adr_0003_forbidden_roots("src/blocking/mod.rs"),
+        Some(&["executor", "machine"][..])
+    );
+    assert_eq!(
+        adr_0003_forbidden_roots("src/blocking/adapter.rs"),
+        Some(&["executor", "machine"][..])
+    );
+    assert_eq!(adr_0003_forbidden_roots("src/blocking/tests.rs"), None);
+    assert_eq!(
+        adr_0003_forbidden_roots("src/blocking/atomic_tests.rs"),
+        None
+    );
+    assert_eq!(
+        adr_0003_forbidden_roots("src/machine/mod.rs"),
+        Some(&["executor"][..])
+    );
+    let blocking_regression = r#"
+pub fn new_for_isa(isa: crate::machine::IsaProfile) {
+    let _ = isa;
+}
+"#;
+    assert_eq!(
+        find_forbidden_crate_refs(
+            blocking_regression,
+            adr_0003_forbidden_roots("src/blocking/mod.rs").unwrap()
+        ),
+        vec![(2, "crate::machine".to_string())]
+    );
+}
+
+fn adr_0003_forbidden_roots(rel_path: &str) -> Option<&'static [&'static str]> {
+    if !rel_path.starts_with("src/")
+        || !rel_path.ends_with(".rs")
+        || is_dedicated_test_file(rel_path)
+    {
+        return None;
+    }
+    if rel_path == "src/machine.rs" || rel_path.starts_with("src/machine/") {
+        Some(&["executor"])
+    } else if [
+        "blocking", "platform", "physical", "isa", "decode", "csr", "ext", "execute", "core",
+    ]
+    .iter()
+    .any(|dir| rel_path == format!("src/{dir}.rs") || rel_path.starts_with(&format!("src/{dir}/")))
+    {
+        Some(&["executor", "machine"])
+    } else {
+        None
+    }
 }
 
 #[test]
@@ -1649,19 +1703,7 @@ fn adr_0003_module_dependency_direction() {
     let mut violations = Vec::new();
     for path in files() {
         let name = rel(&path);
-        if !name.starts_with("src/") || !name.ends_with(".rs") || is_dedicated_test_file(&name) {
-            continue;
-        }
-        let forbidden: &[&str] = if name == "src/machine.rs" || name.starts_with("src/machine/") {
-            &["executor"]
-        } else if [
-            "platform", "physical", "isa", "decode", "csr", "ext", "execute", "core",
-        ]
-        .iter()
-        .any(|dir| name == format!("src/{dir}.rs") || name.starts_with(&format!("src/{dir}/")))
-        {
-            &["executor", "machine"]
-        } else {
+        let Some(forbidden) = adr_0003_forbidden_roots(&name) else {
             continue;
         };
         let text = read(&path);

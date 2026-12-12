@@ -179,7 +179,7 @@ impl TlmRamAdapter {
         period: TickPeriod,
         direct_mem: bool,
         quantum: bool,
-        isa: crate::machine::IsaProfile,
+        isa: crate::isa::IsaProfile,
     ) -> Result<Self, DelayConversionError> {
         Self::with_tick_period_and_composition(target, period, direct_mem, quantum, isa, None)
     }
@@ -190,7 +190,7 @@ impl TlmRamAdapter {
         period: TickPeriod,
         direct_mem: bool,
         quantum: bool,
-        isa: crate::machine::IsaProfile,
+        isa: crate::isa::IsaProfile,
         extensions: Option<&crate::ext::ExtensionRegistry>,
     ) -> Result<Self, DelayConversionError> {
         let bound = TurnCompletionBound::new_for_composition(

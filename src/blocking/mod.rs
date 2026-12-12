@@ -413,7 +413,7 @@ impl TurnCompletionBound {
     pub fn new_for_isa(
         max_delay: Femtoseconds,
         period: TickPeriod,
-        isa: crate::machine::IsaProfile,
+        isa: crate::isa::IsaProfile,
     ) -> Result<Self, DelayConversionError> {
         Self::new_for_composition(max_delay, period, isa, None)
     }
@@ -424,7 +424,7 @@ impl TurnCompletionBound {
     pub fn new_for_composition(
         max_delay: Femtoseconds,
         period: TickPeriod,
-        isa: crate::machine::IsaProfile,
+        isa: crate::isa::IsaProfile,
         extensions: Option<&crate::ext::ExtensionRegistry>,
     ) -> Result<Self, DelayConversionError> {
         let transactions =
