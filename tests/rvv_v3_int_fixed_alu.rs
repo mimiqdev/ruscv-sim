@@ -181,26 +181,23 @@ fn read_ram_bytes(ram: &Arc<Mutex<SimpleMemory>>, offset: u64, len: usize) -> Ve
 }
 
 fn read_vstart(core: &RiscvCore) -> u64 {
-    core.state().csr.read_as_machine(CSR_VSTART).unwrap()
+    core.read_csr_as_machine(CSR_VSTART).unwrap()
 }
 
 fn write_vstart(core: &mut RiscvCore, val: u64) {
-    core.state_mut().csr.write(CSR_VSTART, val).unwrap();
+    core.write_csr(CSR_VSTART, val).unwrap();
 }
 
 fn read_vxsat(core: &RiscvCore) -> bool {
-    core.state().csr.read_as_machine(CSR_VXSAT).unwrap() != 0
+    core.read_csr_as_machine(CSR_VXSAT).unwrap() != 0
 }
 
 fn write_vxsat(core: &mut RiscvCore, val: bool) {
-    core.state_mut()
-        .csr
-        .write(CSR_VXSAT, u64::from(val))
-        .unwrap();
+    core.write_csr(CSR_VXSAT, u64::from(val)).unwrap();
 }
 
 fn write_vxrm(core: &mut RiscvCore, val: u64) {
-    core.state_mut().csr.write(CSR_VXRM, val).unwrap();
+    core.write_csr(CSR_VXRM, val).unwrap();
 }
 
 /// Runs one instruction with `v0` (16 bytes), `vs2` (at `0x1000`), `vs1` (at `0x1100`),

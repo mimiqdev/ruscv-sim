@@ -641,6 +641,35 @@ impl RiscVSimulator {
         self.machine.state()
     }
 
+    /// Reads any architectural or extension CSR with current-privilege checks.
+    pub fn read_csr(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
+        let _ = self.machine.admit();
+        self.machine.read_csr(addr)
+    }
+
+    /// Reads any architectural or extension CSR as an M-mode abstract access.
+    pub fn read_csr_as_machine(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
+        let _ = self.machine.admit();
+        self.machine.read_csr_as_machine(addr)
+    }
+
+    /// Writes any architectural or extension CSR with current-privilege checks.
+    pub fn write_csr(&mut self, addr: u16, value: u64) -> Result<(), crate::csr::CsrError> {
+        self.machine.write_csr(addr, value)
+    }
+
+    /// Borrows all registered extensions' per-Hart states in registry index order.
+    pub fn ext_states(&self) -> &[Box<dyn crate::ext::ExtensionState>] {
+        let _ = self.machine.admit();
+        self.machine.ext_states()
+    }
+
+    /// Borrows a registered extension's per-Hart state by index.
+    pub fn ext_state(&self, index: usize) -> &dyn crate::ext::ExtensionState {
+        let _ = self.machine.admit();
+        self.machine.ext_state(index)
+    }
+
     /// Borrow actual Hart state after fencing and draining admitted host writes.
     /// New host writes remain refused until the next facade access/run operation
     /// ends this exclusive edit phase. Introducing a different reservation token

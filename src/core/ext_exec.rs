@@ -1058,23 +1058,15 @@ impl<'a> HartExtensionHost<'a> {
 
     fn rollback_ext_state(&mut self) {
         if let Some(snap) = self.fallback_ext_snapshot.take() {
-            self.core.state.csr.replace_ext_state(self.ext_index, snap);
+            self.core.ext_states[self.ext_index] = snap;
         } else if self.ext_state_in_place_undo {
-            self.core
-                .state
-                .csr
-                .ext_state_mut(self.ext_index)
-                .rollback_undo();
+            self.core.ext_states[self.ext_index].rollback_undo();
         }
     }
 
     fn commit_ext_state(&mut self) {
         if self.ext_state_in_place_undo {
-            self.core
-                .state
-                .csr
-                .ext_state_mut(self.ext_index)
-                .commit_undo();
+            self.core.ext_states[self.ext_index].commit_undo();
         }
         self.fallback_ext_snapshot = None;
     }
@@ -1269,7 +1261,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
     }
 
     fn state(&self) -> &dyn ExtensionState {
-        self.core.state.csr.ext_state(self.ext_index)
+        self.core.ext_states[self.ext_index].as_ref()
     }
 
     fn state_mut(&mut self) -> &mut dyn ExtensionState {
@@ -1277,10 +1269,9 @@ impl ExtensionHost for HartExtensionHost<'_> {
         if (!self.ext_state_in_place_undo || self.delegated_outcome.is_some())
             && self.fallback_ext_snapshot.is_none()
         {
-            self.fallback_ext_snapshot =
-                Some(self.core.state.csr.ext_state(self.ext_index).clone_box());
+            self.fallback_ext_snapshot = Some(self.core.ext_states[self.ext_index].clone_box());
         }
-        self.core.state.csr.ext_state_mut(self.ext_index)
+        self.core.ext_states[self.ext_index].as_mut()
     }
 
     fn load(&mut self, vaddr: u64, width: PhysicalWidth) -> Result<[u8; 8], ExtensionExecError> {
@@ -1698,22 +1689,22 @@ impl RiscvCore {
         let old_instruction_length = self.state.instruction_length;
         let old_mstatus = self.state.csr.mstatus();
         let old_fcsr = self.state.fcsr.read();
-        let ext_state_in_place_undo = self
-            .state
-            .csr
-            .ext_state(matched.ext_index)
-            .supports_in_place_undo();
+        let ext_state_in_place_undo = self.ext_states[matched.ext_index].supports_in_place_undo();
 
         self.state.pc = pc_before;
         self.state.branch_taken = false;
         self.state.instruction_length = instruction_length;
         if self.observation_demand {
+            self.observed_before_ext = Some((
+                matched.ext_index,
+                self.ext_states[matched.ext_index].clone_box(),
+            ));
             self.state.csr.begin_observation(true);
             self.state.csr.begin_fp_csr_observation(true);
             self.state.fpr.begin_observation(true);
         }
         if ext_state_in_place_undo {
-            self.state.csr.ext_state_mut(matched.ext_index).begin_undo();
+            self.ext_states[matched.ext_index].begin_undo();
         }
 
         let ext_instr = ExtensionInstruction {
@@ -1787,6 +1778,7 @@ impl RiscvCore {
                 host.staged_memory_effects.clear();
                 host.rollback_non_ext_state();
                 host.rollback_ext_state();
+                host.core.observed_before_ext = None;
                 (
                     res,
                     0,
@@ -2101,7 +2093,9 @@ impl RiscvCore {
             desc.tracks_xs(),
             desc.tracks_vs(),
         );
-        self.state.csr.sync_xs_sd();
+        if desc.tracks_xs() {
+            self.sync_extension_xs();
+        }
         self.state.regs[0] = 0;
 
         if exec_outcome.in_progress {

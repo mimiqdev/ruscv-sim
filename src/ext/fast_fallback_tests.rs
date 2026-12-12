@@ -392,8 +392,8 @@ fn e3_run_fast_batch_vs_single_step_ab_parity() {
             CSR_FAST_CTRL,
         ] {
             assert_eq!(
-                fast.state().csr.read_as_machine(csr).unwrap(),
-                step.state().csr.read_as_machine(csr).unwrap()
+                fast.read_csr_as_machine(csr).unwrap(),
+                step.read_csr_as_machine(csr).unwrap()
             );
         }
     }

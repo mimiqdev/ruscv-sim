@@ -187,6 +187,8 @@ pub(crate) type MemoryJournal = RefCell<Vec<MemoryEffect>>;
 pub(crate) fn build(
     before: &CoreState,
     after: &mut CoreState,
+    before_ext: Option<(usize, &dyn crate::ext::ExtensionState)>,
+    after_ext_states: &[Box<dyn crate::ext::ExtensionState>],
     outcome: &StepOutcome,
     gpr_destinations: u32,
     memory: Vec<MemoryEffect>,
@@ -241,14 +243,9 @@ pub(crate) fn build(
         });
     }
     let mut vrf = Vec::new();
-    if before.csr.ext_states().len() == after.csr.ext_states().len() {
-        for (before_ext, after_ext) in before
-            .csr
-            .ext_states()
-            .iter()
-            .zip(after.csr.ext_states().iter())
-        {
-            after_ext.observe_delta(before_ext.as_ref(), &mut csr, &mut vrf);
+    if let Some((ext_index, before_state)) = before_ext {
+        if let Some(after_state) = after_ext_states.get(ext_index) {
+            after_state.observe_delta(before_state, &mut csr, &mut vrf);
         }
     }
     let effects = ArchitecturalEffects {

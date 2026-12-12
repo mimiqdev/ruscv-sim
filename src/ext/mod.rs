@@ -320,18 +320,7 @@ impl ExtensionStatus {
     }
 }
 
-/// Structured side-effect flags returned by a routed CSR bank write or extension instruction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct CsrSideEffects {
-    /// Bumps the Hart's translation epoch, invalidating cached software-TLB entries.
-    pub translation_epoch_changed: bool,
-    /// Invalidates the Hart's fast basic-block cache.
-    pub invalidate_fast_cache: bool,
-    /// Signals that extension `XS` status may have changed (re-synthesizes `mstatus`/`sstatus` `XS` and `SD`).
-    pub xs_status_changed: bool,
-    /// Signals that vector architectural state was mutated (marks Hart-owned `mstatus.VS`/`sstatus.VS` `Dirty` and updates `SD`).
-    pub vs_status_changed: bool,
-}
+pub use crate::csr::CsrSideEffects;
 
 /// Result of a routed CSR bank write (ADR-0005 §2.3.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

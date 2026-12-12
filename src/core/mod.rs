@@ -340,41 +340,6 @@ impl CoreState {
         true
     }
 
-    /// Abstract-register read of a CSR for the Debug Module (contract D10,
-    /// Debug Spec 1.0 §3.7.1.1).
-    ///
-    /// `fflags`, `frm` and `fcsr` exist under an FP profile regardless of
-    /// `mstatus.FS`, and this path leaves FS unchanged.  Every other address
-    /// has the ordinary M-mode abstract CSR semantics.
-    pub(crate) fn debug_read_csr(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
-        use crate::csr::CsrError;
-        if self.fp_state_enabled() && crate::csr::is_fp_csr(addr) {
-            return self
-                .fp_csr_value(addr)
-                .ok_or(CsrError::InvalidAddress(addr));
-        }
-        self.csr.read_as_machine(addr)
-    }
-
-    /// Abstract-register write of a CSR for the Debug Module (contract D10,
-    /// Debug Spec 1.0 §3.7.1.1).
-    ///
-    /// A write to `fflags`, `frm` or `fcsr` takes effect under an FP profile
-    /// regardless of `mstatus.FS` and, following pinned Spike, leaves FS
-    /// unchanged: it does not run the D6 FS-Dirty transition that the same
-    /// write as a guest CSR instruction performs.
-    pub(crate) fn debug_write_csr(
-        &mut self,
-        addr: u16,
-        value: u64,
-    ) -> Result<(), crate::csr::CsrError> {
-        if self.fp_state_enabled() && crate::csr::is_fp_csr(addr) {
-            self.set_fp_csr_value(addr, value);
-            return Ok(());
-        }
-        self.csr.write_as_machine(addr, value)
-    }
-
     /// Set `mstatus.FS` to Dirty as a Hart-owned transition (contract D6).
     pub(crate) fn mark_fs_dirty(&mut self) {
         let mstatus = self.csr.mstatus();
@@ -464,6 +429,12 @@ pub struct RiscvCore {
     /// Optional physical-permission checker (e.g., future PMP). `None` means
     /// allow-all with zero runtime overhead on the hot path.
     physical_permission_checker: Option<Arc<dyn translation::PhysicalPermissionChecker>>,
+    /// Per-Hart extension state owned by the Hart (not `CsrFile`) so base CSR,
+    /// AMO, FP, and trap `CoreState::clone()` calls never copy extension state.
+    ext_states: Vec<Box<dyn crate::ext::ExtensionState>>,
+    /// Pre-step snapshot of the single touched extension state during an observed
+    /// turn (`step_transition(true)`), `None` on all unobserved or base turns.
+    observed_before_ext: Option<(usize, Box<dyn crate::ext::ExtensionState>)>,
     /// Immutable validated pluggable ISA/CSR extension registry (ADR-0005).
     extensions: Option<Arc<crate::ext::ExtensionRegistry>>,
 }
@@ -517,6 +488,8 @@ impl RiscvCore {
             native_ram_handle: None,
             software_tlb: None,
             physical_permission_checker: None,
+            ext_states: Vec::new(),
+            observed_before_ext: None,
             extensions: None,
         };
         let _ = core.set_isa_profile(crate::isa::IsaProfile::Rv64ima);
@@ -648,9 +621,261 @@ impl RiscvCore {
         self.isa = isa;
         self.debug.compressed = isa.allows_compressed();
         self.extensions = installed.clone();
-        self.state.csr.set_extensions(installed);
+        self.ext_states = installed
+            .as_ref()
+            .map_or_else(Vec::new, |reg| reg.init_states());
+        let (composed_misa, has_vector_vs, xs_bits) = match &self.extensions {
+            Some(reg) => (
+                Some(reg.composed_misa()),
+                reg.has_vector_vs(),
+                self.compute_xs_bits(),
+            ),
+            None => (None, false, 0),
+        };
+        self.state
+            .csr
+            .set_extension_layout(composed_misa, has_vector_vs, xs_bits);
         self.state.csr.set_isa(isa);
         self.invalidate_fast_cache();
+    }
+
+    /// Borrows all registered extensions' per-Hart states in registry index order.
+    pub fn ext_states(&self) -> &[Box<dyn crate::ext::ExtensionState>] {
+        &self.ext_states
+    }
+
+    /// Borrows a registered extension's per-Hart state by index.
+    pub fn ext_state(&self, index: usize) -> &dyn crate::ext::ExtensionState {
+        self.ext_states[index].as_ref()
+    }
+
+    /// Synthesizes `mstatus.XS` across all stateful user-context extensions per
+    /// RISC-V Privileged Spec §3.1.6.6 (`Dirty > Clean > Initial > Off`).
+    pub fn synthesized_xs(&self) -> crate::ext::ExtensionStatus {
+        crate::ext::ExtensionStatus::from_bits(u64::from(self.compute_xs_bits()))
+    }
+
+    pub(crate) fn compute_xs_bits(&self) -> u8 {
+        let Some(reg) = &self.extensions else {
+            return 0;
+        };
+        if !reg.has_xs_extensions() {
+            return 0;
+        }
+        let mut agg = crate::ext::ExtensionStatus::Off;
+        for (ext, state) in reg.extensions().iter().zip(self.ext_states.iter()) {
+            if ext.descriptor().tracks_xs() {
+                agg = agg.aggregate(state.xs_status());
+            }
+        }
+        agg as u8
+    }
+
+    pub(crate) fn sync_extension_xs(&mut self) {
+        let xs_bits = self.compute_xs_bits();
+        self.state.csr.set_xs_bits(xs_bits);
+    }
+
+    pub(crate) fn sync_csr_extension_metadata(&mut self) {
+        let expected_misa = self.extensions.as_ref().map(|reg| reg.composed_misa());
+        let expected_vs = self
+            .extensions
+            .as_ref()
+            .is_some_and(|reg| reg.has_vector_vs());
+        if !self
+            .state
+            .csr
+            .extension_layout_matches(expected_misa, expected_vs, self.isa)
+        {
+            let xs_bits = self.compute_xs_bits();
+            self.state
+                .csr
+                .set_extension_layout(expected_misa, expected_vs, xs_bits);
+            self.state.csr.set_isa(self.isa);
+        }
+    }
+
+    pub(crate) fn csr_access_context(
+        &self,
+        is_debug_abstract: bool,
+    ) -> crate::ext::CsrAccessContext {
+        crate::ext::CsrAccessContext {
+            privilege: if is_debug_abstract {
+                PrivilegeMode::Machine
+            } else {
+                self.state.csr.get_privilege()
+            },
+            is_debug_abstract,
+            menvcfg: self.state.csr.menvcfg(),
+            senvcfg: self.state.csr.senvcfg(),
+            mcounteren: self.state.csr.mcounteren(),
+            scounteren: self.state.csr.scounteren(),
+        }
+    }
+
+    pub(crate) fn read_csr_parts(
+        csr: &CsrFile,
+        extensions: Option<&Arc<crate::ext::ExtensionRegistry>>,
+        ext_states: &[Box<dyn crate::ext::ExtensionState>],
+        addr: u16,
+        is_debug_abstract: bool,
+    ) -> Result<u64, crate::csr::CsrError> {
+        let res = if is_debug_abstract {
+            csr.read_as_machine(addr)
+        } else {
+            csr.read(addr)
+        };
+        match res {
+            Ok(val) => Ok(val),
+            Err(crate::csr::CsrError::InvalidAddress(_)) => {
+                if !is_debug_abstract {
+                    csr.check_privilege(addr)?;
+                }
+                if let Some(reg) = extensions {
+                    if let Some(owner) = reg.lookup_csr_owner(addr) {
+                        let ctx = crate::ext::CsrAccessContext {
+                            privilege: if is_debug_abstract {
+                                PrivilegeMode::Machine
+                            } else {
+                                csr.get_privilege()
+                            },
+                            is_debug_abstract,
+                            menvcfg: csr.menvcfg(),
+                            senvcfg: csr.senvcfg(),
+                            mcounteren: csr.mcounteren(),
+                            scounteren: csr.scounteren(),
+                        };
+                        return reg.extensions()[owner].inspect_csr(
+                            ext_states[owner].as_ref(),
+                            addr,
+                            ctx,
+                        );
+                    }
+                }
+                Err(crate::csr::CsrError::InvalidAddress(addr))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Reads any architectural or extension CSR with current-privilege checks.
+    pub fn read_csr(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
+        Self::read_csr_parts(
+            &self.state.csr,
+            self.extensions.as_ref(),
+            &self.ext_states,
+            addr,
+            false,
+        )
+    }
+
+    /// Reads any architectural or extension CSR as an M-mode abstract access.
+    pub fn read_csr_as_machine(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
+        Self::read_csr_parts(
+            &self.state.csr,
+            self.extensions.as_ref(),
+            &self.ext_states,
+            addr,
+            true,
+        )
+    }
+
+    /// Writes any architectural or extension CSR with current-privilege checks.
+    pub fn write_csr(&mut self, addr: u16, value: u64) -> Result<(), crate::csr::CsrError> {
+        self.sync_csr_extension_metadata();
+        self.state.csr.check_privilege(addr)?;
+        self.write_csr_as_machine(addr, value)
+    }
+
+    fn begin_ext_state_tx(
+        &mut self,
+        owner: usize,
+    ) -> (bool, Option<Box<dyn crate::ext::ExtensionState>>) {
+        let in_place_undo = self.ext_states[owner].supports_in_place_undo();
+        let snap = if in_place_undo {
+            self.ext_states[owner].begin_undo();
+            None
+        } else {
+            Some(self.ext_states[owner].clone_box())
+        };
+        (in_place_undo, snap)
+    }
+
+    fn finish_ext_state_tx(
+        &mut self,
+        owner: usize,
+        in_place_undo: bool,
+        snap: Option<Box<dyn crate::ext::ExtensionState>>,
+        commit: bool,
+    ) {
+        if commit {
+            if in_place_undo {
+                self.ext_states[owner].commit_undo();
+            }
+        } else if let Some(prev) = snap {
+            self.ext_states[owner] = prev;
+        } else if in_place_undo {
+            self.ext_states[owner].rollback_undo();
+        }
+    }
+
+    /// Writes any architectural or extension CSR as an M-mode abstract access.
+    pub fn write_csr_as_machine(
+        &mut self,
+        addr: u16,
+        value: u64,
+    ) -> Result<(), crate::csr::CsrError> {
+        self.sync_csr_extension_metadata();
+        if crate::csr::CsrPermission::from_address(addr) == crate::csr::CsrPermission::ReadOnly {
+            return Err(crate::csr::CsrError::ReadOnly(addr));
+        }
+        match self.state.csr.write_as_machine(addr, value) {
+            Ok(()) => {
+                if self.state.csr.take_fast_cache_invalidation() {
+                    self.invalidate_fast_cache();
+                }
+                Ok(())
+            }
+            Err(crate::csr::CsrError::InvalidAddress(_)) => {
+                let Some(reg) = self.extensions.as_ref().cloned() else {
+                    return Err(crate::csr::CsrError::InvalidAddress(addr));
+                };
+                let Some(owner) = reg.lookup_csr_owner(addr) else {
+                    return Err(crate::csr::CsrError::InvalidAddress(addr));
+                };
+                let owner_desc = reg.extensions()[owner].descriptor();
+                let ctx = self.csr_access_context(true);
+                let (in_place_undo, snap) = self.begin_ext_state_tx(owner);
+                let outcome = match reg.extensions()[owner].write_csr(
+                    self.ext_states[owner].as_mut(),
+                    addr,
+                    value,
+                    ctx,
+                ) {
+                    Ok(outcome) => {
+                        self.finish_ext_state_tx(owner, in_place_undo, snap, true);
+                        outcome
+                    }
+                    Err(err) => {
+                        self.finish_ext_state_tx(owner, in_place_undo, snap, false);
+                        return Err(err);
+                    }
+                };
+                self.state.csr.apply_side_effects_for(
+                    outcome.side_effects,
+                    owner_desc.tracks_xs(),
+                    owner_desc.tracks_vs(),
+                );
+                if owner_desc.tracks_xs() {
+                    self.sync_extension_xs();
+                }
+                if self.state.csr.take_fast_cache_invalidation() {
+                    self.invalidate_fast_cache();
+                }
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Atomically switches the Hart's ISA profile while re-validating any installed caller
@@ -945,7 +1170,13 @@ impl RiscvCore {
     /// `mstatus.FS` is Off or not. Every other address keeps the ordinary
     /// M-mode abstract CSR semantics.
     pub fn debug_read_csr(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
-        self.state.debug_read_csr(addr)
+        if self.state.fp_state_enabled() && crate::csr::is_fp_csr(addr) {
+            return self
+                .state
+                .fp_csr_value(addr)
+                .ok_or(crate::csr::CsrError::InvalidAddress(addr));
+        }
+        self.read_csr_as_machine(addr)
     }
 
     /// Debugger abstract write of a CSR (contract D10).
@@ -953,11 +1184,11 @@ impl RiscvCore {
     /// A write to `fflags`, `frm` or `fcsr` takes effect under an FP profile
     /// regardless of `mstatus.FS` and leaves FS unchanged.
     pub fn debug_write_csr(&mut self, addr: u16, value: u64) -> Result<(), crate::csr::CsrError> {
-        let res = self.state.debug_write_csr(addr, value);
-        if self.state.csr.take_fast_cache_invalidation() {
-            self.invalidate_fast_cache();
+        if self.state.fp_state_enabled() && crate::csr::is_fp_csr(addr) {
+            self.state.set_fp_csr_value(addr, value);
+            return Ok(());
         }
-        res
+        self.write_csr_as_machine(addr, value)
     }
 
     /// Physical load for Abstract Access Memory.
@@ -1098,18 +1329,14 @@ impl RiscvCore {
         let saved_privilege = self.state.privilege;
         let saved_wfi = self.wfi_wait;
         let saved_observation = self.observation_demand;
-        self.state
-            .csr
-            .ensure_extensions_synced(&self.extensions, self.isa);
+        self.sync_csr_extension_metadata();
         self.observation_demand = false;
         self.memory_journal = None;
         self.state.privilege = PrivilegeMode::Machine;
         self.state.csr.set_privilege(PrivilegeMode::Machine);
-        self.state.csr.set_debug_program_buffer(true);
         self.debug_word = Some(word);
         let outcome = self.execute_instruction();
         self.debug_word = None;
-        self.state.csr.set_debug_program_buffer(false);
         self.state.pc = saved_pc;
         self.state.privilege = saved_privilege;
         self.state.csr.set_privilege(saved_privilege);
@@ -1210,6 +1437,7 @@ impl RiscvCore {
         let before_privilege = self.state.privilege;
         let minstret_before = self.state.csr.minstret_value();
         self.observation_demand = observe;
+        self.observed_before_ext = None;
         self.memory_journal = observe.then(|| RefCell::new(Vec::new()));
         self.gpr_destinations = 0;
         let (outcome, instruction_attempted, stepped) = self.execute_turn();
@@ -1228,10 +1456,13 @@ impl RiscvCore {
             minstret_after: self.state.csr.minstret_value(),
         };
         let memory = self.memory_journal.take().map(RefCell::into_inner);
+        let before_ext = self.observed_before_ext.take();
         let observation = before.and_then(|before| {
             observation::build(
                 &before,
                 &mut self.state,
+                before_ext.as_ref().map(|(idx, st)| (*idx, st.as_ref())),
+                &self.ext_states,
                 fact,
                 self.gpr_destinations,
                 memory.unwrap_or_default(),
@@ -1262,9 +1493,7 @@ impl RiscvCore {
         if self.state.csr.get_privilege() != self.state.privilege {
             self.state.csr.set_privilege(self.state.privilege);
         }
-        self.state
-            .csr
-            .ensure_extensions_synced(&self.extensions, self.isa);
+        self.sync_csr_extension_metadata();
 
         // Debug Mode does not retire. A repeated call keeps the recorded cause.
         if self.debug.halted {
@@ -2149,6 +2378,29 @@ impl RiscvCore {
             }
         }
 
+        if decoded.opcode == Opcode::System {
+            let funct3 = ((decoded.raw >> 12) & 0b111) as u8;
+            if matches!(funct3, 0b001..=0b011 | 0b101..=0b111) {
+                if let Some(imm) = decoded.imm {
+                    let csr_addr = (imm & 0xFFF) as u16;
+                    if !(self.state.csr.has_fp() && crate::csr::is_fp_csr(csr_addr))
+                        && self
+                            .extensions
+                            .as_ref()
+                            .and_then(|reg| reg.lookup_csr_owner(csr_addr))
+                            .is_some()
+                    {
+                        return self.execute_extension_csr_instruction(
+                            &decoded,
+                            pc_before,
+                            instruction,
+                            instruction_length,
+                        );
+                    }
+                }
+            }
+        }
+
         // Execute in-place when observation is off and the opcode cannot
         // mutate `CoreState` before failing; otherwise clone into `staged` so
         // traps discard partial state. The memory backend is never cloned:
@@ -2212,6 +2464,207 @@ impl RiscvCore {
             data_access,
         };
         self.commit_retire(retire_ctx, transition, staged)
+    }
+
+    fn execute_extension_csr_instruction(
+        &mut self,
+        decoded: &DecodedInstruction,
+        pc_before: u64,
+        instruction: u32,
+        instruction_length: u8,
+    ) -> StepOutcome {
+        let Some(imm) = decoded.imm else {
+            return self.simulator_failure(
+                pc_before,
+                SimulatorFailureKind::Invariant,
+                "CSR instruction missing immediate",
+            );
+        };
+        let (Some(rs1_raw), Some(rd_raw)) = (decoded.rs1, decoded.rd) else {
+            return self.simulator_failure(
+                pc_before,
+                SimulatorFailureKind::Invariant,
+                "CSR instruction missing rs1 or rd",
+            );
+        };
+        let funct3 = ((decoded.raw >> 12) & 0b111) as u8;
+        let csr_addr = (imm & 0xFFF) as u16;
+        let rs1 = rs1_raw as usize;
+        let rd = rd_raw as usize;
+        let source = if funct3 >= 0b101 {
+            rs1 as u64
+        } else {
+            self.state.regs[rs1]
+        };
+        let (perform_read, perform_write) = match funct3 {
+            0b001 | 0b101 => (rd != 0, true),
+            0b010 | 0b110 | 0b011 | 0b111 => (true, rs1 != 0),
+            _ => {
+                return self.simulator_failure(
+                    pc_before,
+                    SimulatorFailureKind::Invariant,
+                    "non-CSR funct3 routed to extension CSR handler",
+                );
+            }
+        };
+
+        if self.state.csr.check_privilege(csr_addr).is_err() {
+            return self.enter_trap(
+                Trap::Exception(ExceptionCause::IllegalInstruction),
+                pc_before,
+                u64::from(instruction),
+                Some(instruction),
+            );
+        }
+        if perform_write
+            && crate::csr::CsrPermission::from_address(csr_addr)
+                == crate::csr::CsrPermission::ReadOnly
+        {
+            return self.enter_trap(
+                Trap::Exception(ExceptionCause::IllegalInstruction),
+                pc_before,
+                u64::from(instruction),
+                Some(instruction),
+            );
+        }
+
+        let Some(registry) = self.extensions.as_ref().cloned() else {
+            return self.enter_trap(
+                Trap::Exception(ExceptionCause::IllegalInstruction),
+                pc_before,
+                u64::from(instruction),
+                Some(instruction),
+            );
+        };
+        let Some(owner) = registry.lookup_csr_owner(csr_addr) else {
+            return self.enter_trap(
+                Trap::Exception(ExceptionCause::IllegalInstruction),
+                pc_before,
+                u64::from(instruction),
+                Some(instruction),
+            );
+        };
+        let owner_desc = registry.extensions()[owner].descriptor();
+        if (self.debug_word.is_some() && !owner_desc.program_buffer_eligible)
+            || (owner_desc.tracks_vs() && !self.state.csr.vector_state_enabled())
+        {
+            return self.enter_trap(
+                Trap::Exception(ExceptionCause::IllegalInstruction),
+                pc_before,
+                u64::from(instruction),
+                Some(instruction),
+            );
+        }
+
+        let ctx = self.csr_access_context(false);
+        if self.observation_demand {
+            self.observed_before_ext = Some((owner, self.ext_states[owner].clone_box()));
+        }
+        let (in_place_undo, snap) = self.begin_ext_state_tx(owner);
+
+        let old_val = if perform_read {
+            match registry.extensions()[owner].read_csr(
+                self.ext_states[owner].as_mut(),
+                csr_addr,
+                ctx,
+            ) {
+                Ok(val) => Some(val),
+                Err(_) => {
+                    self.finish_ext_state_tx(owner, in_place_undo, snap, false);
+                    self.observed_before_ext = None;
+                    return self.enter_trap(
+                        Trap::Exception(ExceptionCause::IllegalInstruction),
+                        pc_before,
+                        u64::from(instruction),
+                        Some(instruction),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+
+        let outcome = if perform_write {
+            let candidate = match funct3 {
+                0b001 | 0b101 => source,
+                0b010 | 0b110 => old_val.unwrap() | source,
+                0b011 | 0b111 => old_val.unwrap() & !source,
+                _ => unreachable!(),
+            };
+            match registry.extensions()[owner].write_csr(
+                self.ext_states[owner].as_mut(),
+                csr_addr,
+                candidate,
+                ctx,
+            ) {
+                Ok(outcome) => Some(outcome),
+                Err(_) => {
+                    self.finish_ext_state_tx(owner, in_place_undo, snap, false);
+                    self.observed_before_ext = None;
+                    return self.enter_trap(
+                        Trap::Exception(ExceptionCause::IllegalInstruction),
+                        pc_before,
+                        u64::from(instruction),
+                        Some(instruction),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+
+        self.finish_ext_state_tx(owner, in_place_undo, snap, true);
+
+        if self.observation_demand {
+            self.state.csr.begin_observation(true);
+            self.state.csr.begin_fp_csr_observation(true);
+            self.state.fpr.begin_observation(true);
+        }
+
+        if let Some(old) = old_val {
+            if rd != 0 {
+                self.state.regs[rd] = old;
+            }
+        }
+        if let Some(outcome) = outcome {
+            if owner_desc.tracks_vs() {
+                self.state.csr.mark_vs_dirty();
+            }
+            self.state.csr.apply_side_effects_for(
+                outcome.side_effects,
+                owner_desc.tracks_xs(),
+                owner_desc.tracks_vs(),
+            );
+            if self.observation_demand {
+                self.state.csr.record_observed_write(crate::csr::CsrAccess {
+                    addr: csr_addr,
+                    old_value: old_val,
+                    new_value: outcome.new_value,
+                    wrote: true,
+                });
+            }
+        }
+        if owner_desc.tracks_xs() {
+            self.sync_extension_xs();
+        }
+
+        self.finalize_single_step_retirement(SingleStepRetirePlan {
+            pc_before,
+            instruction,
+            instruction_length,
+            gpr_destinations: if perform_read {
+                Self::gpr_destination_mask(Some(rd as u8))
+            } else {
+                0
+            },
+            explicit_minstret_write: false,
+            explicit_mcycle_write: false,
+            invalidate_fast_cache: false,
+            tlb_invalidation: SingleStepTlbInvalidation::None,
+            is_lr: false,
+            allow_wfi_wait: false,
+            staged: None,
+        })
     }
 
     /// Compatibility wrapper retained for existing callers.  Trap entry is a
@@ -2758,10 +3211,23 @@ impl RiscvCore {
         // The selected ISA profile and composed extensions are fixed for the
         // Hart's lifetime, so a fresh architectural state reinstates `misa`,
         // IALIGN, and fresh per-Hart extension state atomically (ADR-0005 §2.2.3).
+        self.ext_states = self
+            .extensions
+            .as_ref()
+            .map_or_else(Vec::new, |reg| reg.init_states());
+        let (composed_misa, has_vector_vs, xs_bits) = match &self.extensions {
+            Some(reg) => (
+                Some(reg.composed_misa()),
+                reg.has_vector_vs(),
+                self.compute_xs_bits(),
+            ),
+            None => (None, false, 0),
+        };
+        self.state
+            .csr
+            .set_extension_layout(composed_misa, has_vector_vs, xs_bits);
         self.state.csr.set_isa(self.isa);
-        if self.extensions.is_some() {
-            self.state.csr.set_extensions(self.extensions.clone());
-        }
+        self.observed_before_ext = None;
         self.base_addr = base_addr;
         self.wfi_wait = false;
         self.debug = debug_mode::HartDebug {
@@ -3026,6 +3492,10 @@ thread_local! {
 #[cfg(test)]
 #[path = "retire_tests.rs"]
 mod retire_tests;
+
+#[cfg(test)]
+#[path = "ext_decouple_tests.rs"]
+mod ext_decouple_tests;
 
 pub(super) enum ExtStoreTracking {
     /// All spans lay inside native RAM and were precisely tracked against TLB and block cache.
