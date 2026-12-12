@@ -762,6 +762,35 @@ impl SoftwareTlb {
         self.ram_write_gen = post_gen;
     }
 
+    /// Accounts for a batch of Hart-originated committed RAM stores whose
+    /// `(paddr, len)` spans issued `spans.len() as u64` physical writes bumping
+    /// `SimpleMemory::write_generation` from `pre_gen` to `post_gen`.
+    pub(crate) fn note_hart_ram_write_spans(
+        &mut self,
+        spans: &[(u64, usize)],
+        pre_gen: u64,
+        post_gen: u64,
+    ) {
+        if post_gen == pre_gen {
+            return;
+        }
+        let writes = spans.len() as u64;
+        let expected = pre_gen == self.ram_write_gen && post_gen == pre_gen.wrapping_add(writes);
+        let touches_pt = expected
+            && spans.iter().any(|&(paddr, len)| {
+                if len == 0 {
+                    return false;
+                }
+                let first_page = paddr >> 12;
+                let last_page = paddr.wrapping_add(len as u64 - 1) >> 12;
+                (first_page..=last_page).any(|page| self.is_page_table_page(page))
+            });
+        if !expected || touches_pt {
+            self.invalidate_all();
+        }
+        self.ram_write_gen = post_gen;
+    }
+
     /// Checked RAM write-generation transition for U3 batched fast paths that
     /// have already verified no store in the batch touched a tracked page-table
     /// page. Advances `ram_write_gen` from `expected_prev_gen` to `new_gen`

@@ -297,6 +297,12 @@ impl FastBlockCache {
         block.epoch == self.epoch && block.tag_pa == pa
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn has_cached_block(&self, pa: u64) -> bool {
+        self.slot_matches(Self::slot_index(pa), pa)
+    }
+
     #[inline]
     pub(crate) fn invalidate(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
@@ -327,10 +333,56 @@ impl FastBlockCache {
         (first_page..=last_page).any(|page| self.page_is_cached(page))
     }
 
+    /// Invalidates cached blocks on the storage 4 KiB page(s) overlapped by
+    /// `paddr..paddr + width` without flushing unrelated cached code pages.
+    fn invalidate_overlapping_cached_pages(&mut self, paddr: u64, width: u64) {
+        if width == 0 {
+            return;
+        }
+        let Some(first_off) = paddr.checked_sub(self.ram_base) else {
+            return;
+        };
+        let Some(last_off) = first_off.checked_add(width - 1) else {
+            self.invalidate();
+            return;
+        };
+        let first_page = (first_off >> 12) as usize;
+        let last_page = (last_off >> 12) as usize;
+        if last_page.saturating_sub(first_page) >= 4 || (self.ram_base & 1) != 0 {
+            self.invalidate();
+            return;
+        }
+        for page_idx in first_page..=last_page {
+            if !self.page_is_cached(page_idx) {
+                continue;
+            }
+            let word = page_idx >> 6;
+            if let Some(slot) = self.cached_pages.get_mut(word) {
+                *slot &= !(1u64 << (page_idx & 63));
+            }
+            let Some(page_start) = self.ram_base.checked_add((page_idx as u64) << 12) else {
+                self.invalidate();
+                return;
+            };
+            let page_end = page_start.saturating_add(4096);
+            for off in (0..4096u64).step_by(2) {
+                let pa = page_start + off;
+                let idx = Self::slot_index(pa);
+                let block = &mut self.blocks[idx];
+                if block.epoch == self.epoch
+                    && block.tag_pa >= page_start
+                    && block.tag_pa < page_end
+                {
+                    block.epoch = 0;
+                }
+            }
+        }
+    }
+
     /// Accounts for one Hart-originated slow-path RAM store (e.g. AMO, SC, or
     /// TLB-miss store) that bumped `SimpleMemory::write_generation` from
-    /// `pre_gen` to `post_gen`. Invalidates only if the store overlapped a
-    /// cached code page or if `post_gen` jumped unexpectedly (concurrent
+    /// `pre_gen` to `post_gen`. Invalidates only overlapping cached code pages
+    /// (or all blocks if `post_gen` jumped unexpectedly due to a concurrent
     /// external writer); otherwise advances `ram_write_gen` so the next fast
     /// batch preserves all cached basic blocks.
     pub(crate) fn note_hart_ram_write(
@@ -344,8 +396,10 @@ impl FastBlockCache {
             return;
         }
         let expected = pre_gen == self.ram_write_gen && post_gen == pre_gen.wrapping_add(1);
-        if !expected || self.span_overlaps_cached_page(paddr, width) {
+        if !expected {
             self.invalidate();
+        } else if self.span_overlaps_cached_page(paddr, width) {
+            self.invalidate_overlapping_cached_pages(paddr, width);
         }
         self.ram_write_gen = post_gen;
     }
@@ -367,10 +421,43 @@ impl FastBlockCache {
             return;
         }
         let expected = pre_gen == self.ram_write_gen && post_gen == pre_gen.wrapping_add(writes);
-        let smc = self.span_overlaps_cached_page(first_pa, first_len as u64)
-            || second_span.is_some_and(|(pa, len)| self.span_overlaps_cached_page(pa, len as u64));
-        if !expected || smc {
+        if !expected {
             self.invalidate();
+        } else {
+            if self.span_overlaps_cached_page(first_pa, first_len as u64) {
+                self.invalidate_overlapping_cached_pages(first_pa, first_len as u64);
+            }
+            if let Some((pa, len)) = second_span {
+                if self.span_overlaps_cached_page(pa, len as u64) {
+                    self.invalidate_overlapping_cached_pages(pa, len as u64);
+                }
+            }
+        }
+        self.ram_write_gen = post_gen;
+    }
+
+    /// Accounts for a batch of Hart-originated committed RAM stores whose
+    /// `(paddr, len)` spans issued `spans.len() as u64` physical writes bumping
+    /// `SimpleMemory::write_generation` from `pre_gen` to `post_gen`.
+    pub(crate) fn note_hart_ram_write_spans(
+        &mut self,
+        spans: &[(u64, usize)],
+        pre_gen: u64,
+        post_gen: u64,
+    ) {
+        if post_gen == pre_gen {
+            return;
+        }
+        let writes = spans.len() as u64;
+        let expected = pre_gen == self.ram_write_gen && post_gen == pre_gen.wrapping_add(writes);
+        if !expected {
+            self.invalidate();
+        } else {
+            for &(paddr, len) in spans {
+                if self.span_overlaps_cached_page(paddr, len as u64) {
+                    self.invalidate_overlapping_cached_pages(paddr, len as u64);
+                }
+            }
         }
         self.ram_write_gen = post_gen;
     }
