@@ -431,10 +431,13 @@ fn walk_reads(va: u64) -> [PortEvent; 3] {
 ///    completion is a `SimulatorFailure`; an invalid PTE, a reserved PTE, a
 ///    misaligned superpage, and a non-canonical VA are page faults, and the
 ///    non-canonical VA is rejected before any walk read.
-/// 3. The A/D race through the Hart's data port: a leaf that changes
-///    between the walk read and the conditional write gets no write and is
-///    re-read (step 2), and a host write between the load-reserved and the
-///    store-conditional is never overwritten with stale bytes.
+/// 3. The A/D race through the Hart's data port under the ADR-0004
+///    bounded-turn single-attempt contract: a leaf that changes between the
+///    walk read and the load-reserved aborts immediately with
+///    `SimulatorFailureKind::HostBackend` without issuing `SC` or retrying,
+///    and a host write between the load-reserved and the store-conditional
+///    fails `SC` without overwriting the host's PTE bytes and aborts with
+///    `SimulatorFailureKind::HostBackend` without re-reading or retrying.
 #[test]
 fn sv39_walk_reads_d3_outcomes_and_ad_race_on_the_hart_ports() {
     let data_leaf = (ROOT_PPN + 2) * PAGE + ((VA_DATA >> 12) & 0x1ff) * 8;
@@ -588,12 +591,12 @@ fn sv39_walk_reads_d3_outcomes_and_ad_race_on_the_hart_ports() {
         events
     };
     let leaf_at = issued(data_leaf);
-    use ruscv_sim::physical::ConditionalStatus::{Failure, Success};
+    use ruscv_sim::physical::ConditionalStatus::Failure;
 
     // 3a. The leaf changes between the walk read and the load-reserved. The
     // load-reserved observes the new value, which differs from the checked
-    // one, so no store-conditional is issued (no write). The walk resumes
-    // at step 2 with that value and updates the new PTE.
+    // one, so no store-conditional is issued (no write) and the walk aborts
+    // immediately with SimulatorFailureKind::HostBackend (0 retries).
     let race: RaceHook = Box::new(move |stage, ram| {
         if stage == RaceStage::BeforeLr(1) {
             gp_write(ram, data_leaf, remapped);
@@ -601,26 +604,22 @@ fn sv39_walk_reads_d3_outcomes_and_ad_race_on_the_hart_ports() {
     });
     let mut d = Driver::mapped(None, race, ld(5, 1, 0), VA_DATA);
     gp_write(&d.ram, data_leaf, fresh);
-    let outcome = d.core.step_outcome();
-    assert!(
-        matches!(outcome, StepOutcome::InstructionRetired(_)),
-        "{outcome:?}"
-    );
-    assert_eq!(d.core.state().regs[5], 0x22, "the load used the new PTE");
-    assert_eq!(gp_read(&d.ram, data_leaf), remapped | 0x40);
+    let StepOutcome::SimulatorFailure(failure) = d.core.step_outcome() else {
+        panic!("BeforeLr PTE mutation must fail with SimulatorFailure")
+    };
     assert_eq!(
-        d.data_events(),
-        load_walk(&[
-            PortEvent::Lr(leaf_at),
-            PortEvent::Lr(leaf_at),
-            PortEvent::Sc(leaf_at, Some(Success)),
-            PortEvent::DataRead(issued(DATA2_PA)),
-        ])
+        failure.kind,
+        ruscv_sim::core::SimulatorFailureKind::HostBackend
     );
+    assert_eq!(machine_csr(&d.core, machine::MCAUSE), 0);
+    assert_eq!(d.core.state().regs[5], 0, "the load must not retire");
+    assert_eq!(gp_read(&d.ram, data_leaf), remapped);
+    assert_eq!(d.data_events(), load_walk(&[PortEvent::Lr(leaf_at)]));
 
     // 3b. A host write lands between the load-reserved and the
     // store-conditional. The store-conditional fails and writes nothing;
-    // the walk re-reads the PTE (a step-2 DataRead) and updates the new one.
+    // under the bounded single-attempt contract the walk aborts immediately
+    // with SimulatorFailureKind::HostBackend without re-reading or retrying.
     let race: RaceHook = Box::new(move |stage, ram| {
         if stage == RaceStage::AfterLr(1) {
             gp_write(ram, data_leaf, remapped);
@@ -628,37 +627,34 @@ fn sv39_walk_reads_d3_outcomes_and_ad_race_on_the_hart_ports() {
     });
     let mut d = Driver::mapped(None, race, ld(5, 1, 0), VA_DATA);
     gp_write(&d.ram, data_leaf, fresh);
-    let outcome = d.core.step_outcome();
-    assert!(
-        matches!(outcome, StepOutcome::InstructionRetired(_)),
-        "{outcome:?}"
+    let StepOutcome::SimulatorFailure(failure) = d.core.step_outcome() else {
+        panic!("AfterLr SC failure must fail with SimulatorFailure")
+    };
+    assert_eq!(
+        failure.kind,
+        ruscv_sim::core::SimulatorFailureKind::HostBackend
     );
-    assert_eq!(d.core.state().regs[5], 0x22);
+    assert_eq!(machine_csr(&d.core, machine::MCAUSE), 0);
+    assert_eq!(d.core.state().regs[5], 0, "the load must not retire");
     assert_eq!(
         gp_read(&d.ram, data_leaf),
-        remapped | 0x40,
-        "A set on the host's PTE"
+        remapped,
+        "stale A/D bits must not overwrite the host's PTE"
     );
     assert_eq!(
         d.data_events(),
         load_walk(&[
             PortEvent::Lr(leaf_at),
-            PortEvent::Sc(leaf_at, Some(Failure)),
-            PortEvent::DataRead(leaf_at),
-            PortEvent::Lr(leaf_at),
-            PortEvent::Sc(leaf_at, Some(Success)),
-            PortEvent::DataRead(issued(DATA2_PA)),
+            PortEvent::Sc(leaf_at, Some(Failure))
         ])
     );
 
     // 3c. The host invalidates the leaf between the load-reserved and the
     // store-conditional. The stale A (and, for the store, D) update is
-    // never written over it: the PTE keeps the host's bytes and the access
-    // takes a page fault of its own kind after the step-2 re-read.
-    for (insn, cause) in [
-        (ld(5, 1, 0), ExceptionCause::LoadPageFault),
-        (sd(2, 1, 0), ExceptionCause::StorePageFault),
-    ] {
+    // never written over it: the PTE keeps the host's bytes and the walk
+    // aborts with SimulatorFailureKind::HostBackend without re-reading or
+    // mutating architectural state.
+    for insn in [ld(5, 1, 0), sd(2, 1, 0)] {
         let invalid = fresh & !1;
         let race: RaceHook = Box::new(move |stage, ram| {
             if stage == RaceStage::AfterLr(1) {
@@ -667,59 +663,60 @@ fn sv39_walk_reads_d3_outcomes_and_ad_race_on_the_hart_ports() {
         });
         let mut d = Driver::mapped(None, race, insn, VA_DATA);
         gp_write(&d.ram, data_leaf, fresh);
-        let trap = trap_of(&d.core.step_outcome());
-        assert_eq!(trap.cause, Trap::Exception(cause));
-        assert_eq!(trap.mtval, VA_DATA);
+        let StepOutcome::SimulatorFailure(failure) = d.core.step_outcome() else {
+            panic!("AfterLr invalidation SC failure must fail with SimulatorFailure")
+        };
+        assert_eq!(
+            failure.kind,
+            ruscv_sim::core::SimulatorFailureKind::HostBackend
+        );
+        assert_eq!(machine_csr(&d.core, machine::MCAUSE), 0);
         assert_eq!(
             gp_read(&d.ram, data_leaf),
             invalid,
-            "{cause:?}: stale PTE bytes replaced the host write"
+            "stale PTE bytes replaced the host write"
         );
-        assert_eq!(gp_read(&d.ram, DATA_PA), 0x11, "{cause:?} wrote no data");
+        assert_eq!(gp_read(&d.ram, DATA_PA), 0x11, "aborted insn wrote no data");
         assert_eq!(
             d.data_events(),
             load_walk(&[
                 PortEvent::Lr(leaf_at),
-                PortEvent::Sc(leaf_at, Some(Failure)),
-                PortEvent::DataRead(leaf_at),
-            ]),
-            "{cause:?}"
+                PortEvent::Sc(leaf_at, Some(Failure))
+            ])
         );
     }
 }
 
 #[test]
-fn ad_race_past_the_old_retry_budget_still_retires() {
-    // A walk that loses the A/D race restarts at step 2. The specification
-    // gives that restart no budget, so a race that settles after the old
-    // 64-attempt cap still retires and sets A.
-    const LOSSES: usize = 65;
+fn ad_race_aborts_on_first_failure_without_retry() {
+    // Under the ADR-0004 bounded-turn contract, step-9 A/D updates are capped
+    // at a single LR/SC attempt (zero retries), so a lost A/D race aborts
+    // immediately with SimulatorFailureKind::HostBackend on the first failure.
     let data_leaf = (ROOT_PPN + 2) * PAGE + ((VA_DATA >> 12) & 0x1ff) * 8;
     let fresh = (0x80004u64 << 10) | 0x06 | 0x1;
     let race: RaceHook = Box::new(move |stage, ram| {
-        if let RaceStage::AfterLr(n) = stage {
-            if n <= LOSSES {
-                let value = gp_read(ram, data_leaf) ^ (1 << 8);
-                gp_write(ram, data_leaf, value);
-            }
+        if let RaceStage::AfterLr(_) = stage {
+            let value = gp_read(ram, data_leaf) ^ (1 << 8);
+            gp_write(ram, data_leaf, value);
         }
     });
     let mut d = Driver::mapped(None, race, ld(5, 1, 0), VA_DATA);
     gp_write(&d.ram, data_leaf, fresh);
-    let outcome = d.core.step_outcome();
-    assert!(
-        matches!(outcome, StepOutcome::InstructionRetired(_)),
-        "{outcome:?}"
+    let StepOutcome::SimulatorFailure(failure) = d.core.step_outcome() else {
+        panic!("lost A/D race must fail with SimulatorFailure")
+    };
+    assert_eq!(
+        failure.kind,
+        ruscv_sim::core::SimulatorFailureKind::HostBackend
     );
-    assert_eq!(d.core.state().regs[5], 0x11);
-    assert_eq!(gp_read(&d.ram, data_leaf) & 0x40, 0x40, "A is set");
+    assert_eq!(gp_read(&d.ram, data_leaf) & 0x40, 0, "A remains clear");
     let events = d.data_events();
     assert_eq!(
         events
             .iter()
             .filter(|event| matches!(event, PortEvent::Lr(_)))
             .count(),
-        LOSSES + 1
+        1
     );
     assert_eq!(
         events
@@ -731,7 +728,7 @@ fn ad_race_past_the_old_retry_budget_still_retires() {
                 )
             })
             .count(),
-        LOSSES
+        1
     );
 }
 
