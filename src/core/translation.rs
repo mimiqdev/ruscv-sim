@@ -721,20 +721,31 @@ impl SoftwareTlb {
             return;
         }
         let expected_single_write =
-            pre_gen == self.ram_write_gen && post_gen == pre_gen.wrapping_add(1);
+            width > 0 && pre_gen == self.ram_write_gen && post_gen == pre_gen.wrapping_add(1);
         if !expected_single_write {
             self.invalidate_all();
             self.ram_write_gen = post_gen;
             return;
         }
-        let first_page = paddr >> 12;
-        let last_page = paddr.wrapping_add(width.saturating_sub(1)) >> 12;
-        if self.is_page_table_page(first_page)
-            || (last_page != first_page && self.is_page_table_page(last_page))
-        {
+        if self.span_touches_page_table(paddr, width) {
             self.invalidate_all();
         }
         self.ram_write_gen = post_gen;
+    }
+
+    fn span_touches_page_table(&self, paddr: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(last_byte) = paddr.checked_add(len - 1) else {
+            return true;
+        };
+        let first_page = paddr >> 12;
+        let last_page = last_byte >> 12;
+        if last_page - first_page >= 64 {
+            return true;
+        }
+        (first_page..=last_page).any(|page| self.is_page_table_page(page))
     }
 
     /// Accounts for one Hart-originated multi-transaction RAM write (such as
@@ -775,16 +786,13 @@ impl SoftwareTlb {
             return;
         }
         let writes = spans.len() as u64;
-        let expected = pre_gen == self.ram_write_gen && post_gen == pre_gen.wrapping_add(writes);
+        let expected = pre_gen == self.ram_write_gen
+            && post_gen == pre_gen.wrapping_add(writes)
+            && spans.iter().all(|&(_, len)| len > 0);
         let touches_pt = expected
-            && spans.iter().any(|&(paddr, len)| {
-                if len == 0 {
-                    return false;
-                }
-                let first_page = paddr >> 12;
-                let last_page = paddr.wrapping_add(len as u64 - 1) >> 12;
-                (first_page..=last_page).any(|page| self.is_page_table_page(page))
-            });
+            && spans
+                .iter()
+                .any(|&(paddr, len)| self.span_touches_page_table(paddr, len as u64));
         if !expected || touches_pt {
             self.invalidate_all();
         }

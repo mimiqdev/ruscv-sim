@@ -364,14 +364,16 @@ impl FastBlockCache {
                 self.invalidate();
                 return;
             };
-            let page_end = page_start.saturating_add(4096);
+            let page_last = page_start.saturating_add(4095);
             for off in (0..4096u64).step_by(2) {
-                let pa = page_start + off;
+                let Some(pa) = page_start.checked_add(off) else {
+                    break;
+                };
                 let idx = Self::slot_index(pa);
                 let block = &mut self.blocks[idx];
                 if block.epoch == self.epoch
                     && block.tag_pa >= page_start
-                    && block.tag_pa < page_end
+                    && block.tag_pa <= page_last
                 {
                     block.epoch = 0;
                 }
@@ -449,7 +451,9 @@ impl FastBlockCache {
             return;
         }
         let writes = spans.len() as u64;
-        let expected = pre_gen == self.ram_write_gen && post_gen == pre_gen.wrapping_add(writes);
+        let expected = pre_gen == self.ram_write_gen
+            && post_gen == pre_gen.wrapping_add(writes)
+            && spans.iter().all(|&(_, len)| len > 0);
         if !expected {
             self.invalidate();
         } else {
@@ -2528,5 +2532,31 @@ mod tests {
             false,
             0x8000_0000
         ));
+    }
+
+    #[test]
+    fn invalidate_overlapping_cached_pages_handles_high_ram_base_without_overflow() {
+        let ram_base = 0xFFFF_FFFF_FFFF_F800u64;
+        let mut cache = FastBlockCache::new(IsaProfile::Rva23Scalar, ram_base, 0x1000, 1);
+
+        let block_pa = ram_base + 0x100;
+        let idx = FastBlockCache::slot_index(block_pa);
+        cache.blocks[idx].epoch = cache.epoch;
+        cache.blocks[idx].tag_pa = block_pa;
+        cache.mark_page_cached(0);
+
+        // Must not overflow `page_start + off` at off == 0x800 and must invalidate the block.
+        cache.note_hart_ram_write_spans(&[(block_pa, 4)], 1, 2);
+        assert_ne!(cache.blocks[idx].epoch, cache.epoch);
+        assert_eq!(cache.ram_write_gen, 2);
+
+        // Zero-length span in `note_hart_ram_write_spans` must not satisfy `expected`.
+        cache.blocks[idx].epoch = cache.epoch;
+        cache.blocks[idx].tag_pa = block_pa;
+        cache.mark_page_cached(0);
+        let epoch_before = cache.epoch;
+        cache.note_hart_ram_write_spans(&[(block_pa, 0)], 2, 3);
+        assert_ne!(cache.epoch, epoch_before);
+        assert_eq!(cache.ram_write_gen, 3);
     }
 }
