@@ -20,8 +20,11 @@
 //! Fault classification follows ADR-0001 and ADR-0002. Page faults keep the
 //! original virtual address in `mtval`; a target-rejected walk read or A/D
 //! write-back is an access fault of the original access kind; host, protocol,
-//! and unknown completions are `SimulatorFailure`, never guest traps. A lost
-//! A/D race restarts the walk. The specification gives that restart no budget.
+//! and unknown completions are `SimulatorFailure`, never guest traps. Under the
+//! ADR-0004 bounded-turn transaction contract, step-9 leaf A/D updates perform
+//! at most one walk-private LR/SC attempt (zero retries): a concurrent PTE
+//! change observed on `LR` or a failed `SC` aborts the walk with
+//! `SimulatorFailureKind::HostBackend` without issuing extra walk reads.
 
 use super::{
     hart_issued_paddr, ExceptionCause, PrivilegeMode, RiscvCore, SimulatorFailureKind, StepOutcome,
@@ -918,12 +921,6 @@ enum Walk {
 /// The step-9 atomic conditional update of one leaf PTE.
 enum AdUpdate {
     Committed,
-    /// Nothing was written; the walk resumes at step 2 for the same table
-    /// and level. `pte` carries the re-read value when the walk-private LR
-    /// already observed the newer PTE.
-    Retry {
-        pte: Option<u64>,
-    },
     Fault(Walk),
 }
 
@@ -1529,32 +1526,17 @@ impl RiscvCore {
                 });
             }
             let pte_addr = PagingMode::pte_address(table_ppn, mode.vpn(address, level));
-            match self.update_leaf_ad_checked(&mut *port, pte_addr, pte_value, updated) {
-                AdUpdate::Committed => {
-                    return Walk::Translated(WalkTranslation {
-                        paddr: mode.build_physical_address(&pte, address, level),
-                        pte: PageTableEntry::from_raw(updated),
-                        level,
-                        ad_already_satisfied: false,
-                        pte_addrs,
-                        pte_count,
-                    });
-                }
-                AdUpdate::Retry { pte } => {
-                    pte_value = match pte {
-                        Some(value) => value,
-                        None => {
-                            // A failed store-conditional wrote nothing; the
-                            // PTE may have changed. Re-read step 2.
-                            match self.walk_read_checked(&mut *port, pte_addr) {
-                                Ok(value) => value,
-                                Err(walk) => return walk,
-                            }
-                        }
-                    };
-                }
-                AdUpdate::Fault(walk) => return walk,
-            }
+            return match self.update_leaf_ad_checked(&mut *port, pte_addr, pte_value, updated) {
+                AdUpdate::Committed => Walk::Translated(WalkTranslation {
+                    paddr: mode.build_physical_address(&pte, address, level),
+                    pte: PageTableEntry::from_raw(updated),
+                    level,
+                    ad_already_satisfied: false,
+                    pte_addrs,
+                    pte_count,
+                }),
+                AdUpdate::Fault(walk) => walk,
+            };
         }
     }
 
@@ -1706,7 +1688,12 @@ impl RiscvCore {
         let current = u64::from_le_bytes(bytes);
         if current != checked {
             self.release_ram_reservation_span(reserved, &snapshot);
-            return AdUpdate::Retry { pte: Some(current) };
+            return AdUpdate::Fault(Walk::Failure(
+                SimulatorFailureKind::HostBackend,
+                format!(
+                    "Sv39 A/D update aborted: PTE at {pte_addr:#x} changed concurrently before load-reserved (expected {checked:#018x}, observed {current:#018x})"
+                ),
+            ));
         }
         let payload = updated.to_le_bytes();
         let sc = match AtomicRequest::store_conditional(
@@ -1740,7 +1727,12 @@ impl RiscvCore {
             }
             Some(ConditionalStatus::Failure) => {
                 self.release_ram_reservation_span(reserved, &snapshot);
-                AdUpdate::Retry { pte: None }
+                AdUpdate::Fault(Walk::Failure(
+                    SimulatorFailureKind::HostBackend,
+                    format!(
+                        "Sv39 A/D update aborted: store-conditional failed at PTE {pte_addr:#x} under bounded single-attempt cap"
+                    ),
+                ))
             }
             None => {
                 self.release_ram_reservation_span(reserved, &snapshot);

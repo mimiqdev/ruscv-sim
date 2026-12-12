@@ -2555,3 +2555,330 @@ fn check_physical_enforces_full_byte_span_for_aligned_misaligned_cbo_and_rmw_amo
     }
     assert_eq!(log.lock().unwrap().atomics, 0);
 }
+
+#[derive(Clone, Copy)]
+enum ExternalAdMode {
+    Normal,
+    ScAlwaysFails,
+    LrReturnsMutated(u64),
+}
+
+#[derive(Default)]
+struct ExternalAdLog {
+    data_reads: Vec<u64>,
+    data_writes: Vec<u64>,
+    lr_addrs: Vec<u64>,
+    sc_addrs: Vec<u64>,
+}
+
+impl ExternalAdLog {
+    fn total_transactions(&self) -> usize {
+        self.data_reads.len() + self.data_writes.len() + self.lr_addrs.len() + self.sc_addrs.len()
+    }
+}
+
+struct ExternalAdTargetBackend {
+    inner: NativeRamBackend,
+    mode: ExternalAdMode,
+    log: Arc<Mutex<ExternalAdLog>>,
+}
+
+impl PhysicalBackend for ExternalAdTargetBackend {
+    fn transact(&mut self, request: &PhysicalRequest<'_>) -> PhysicalBackendResult {
+        let desc = request.descriptor();
+        match desc.category {
+            PhysicalAccessKind::DataRead => self.log.lock().unwrap().data_reads.push(desc.paddr),
+            PhysicalAccessKind::DataWrite => self.log.lock().unwrap().data_writes.push(desc.paddr),
+            PhysicalAccessKind::Fetch => {}
+        }
+        self.inner.transact(request)
+    }
+}
+
+impl AtomicBackend for ExternalAdTargetBackend {
+    fn transact_atomic(&mut self, request: &AtomicRequest<'_>) -> AtomicBackendResult {
+        let paddr = request.paddr();
+        match request.kind() {
+            crate::physical::AtomicAccessKind::LoadReserved => {
+                self.log.lock().unwrap().lr_addrs.push(paddr);
+                let result = self.inner.transact_atomic(request)?;
+                if let ExternalAdMode::LrReturnsMutated(mutated) = self.mode {
+                    let snapshot = result
+                        .snapshot()
+                        .expect("NativeRamBackend LR provides snapshot");
+                    return Ok(crate::physical::AtomicResponse::load_reserved_for(
+                        request,
+                        &mutated.to_le_bytes(),
+                        snapshot,
+                    ));
+                }
+                Ok(result)
+            }
+            crate::physical::AtomicAccessKind::StoreConditional => {
+                self.log.lock().unwrap().sc_addrs.push(paddr);
+                if matches!(self.mode, ExternalAdMode::ScAlwaysFails) {
+                    return Ok(crate::physical::AtomicResponse::store_conditional_for(
+                        request,
+                        ConditionalStatus::Failure,
+                    ));
+                }
+                self.inner.transact_atomic(request)
+            }
+            crate::physical::AtomicAccessKind::Rmw => self.inner.transact_atomic(request),
+        }
+    }
+}
+
+fn setup_external_ad_core(
+    mode: ExternalAdMode,
+) -> (
+    RiscvCore,
+    Arc<Mutex<SimpleMemory>>,
+    Arc<Mutex<ExternalAdLog>>,
+    u64,
+) {
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(RAM_SIZE)));
+    let log = Arc::new(Mutex::new(ExternalAdLog::default()));
+    let typed: Arc<Mutex<dyn MemoryInterface + Send + Sync>> = ram.clone();
+    let fetch = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
+        NativeRamBackend::new(ram.clone(), 0, RAM_SIZE),
+    )));
+    let data = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
+        ExternalAdTargetBackend {
+            inner: NativeRamBackend::new(ram.clone(), 0, RAM_SIZE),
+            mode,
+            log: log.clone(),
+        },
+    )));
+    let mut core = RiscvCore::new_with_physical_ports(typed.clone(), typed, fetch, data);
+    core.reset(0, BASE);
+    core.state_mut().csr.write(machine::MTVEC, MTVEC).unwrap();
+
+    // Install Sv39 mappings for PROG_VA (A=1) and DATA_VA (A=0, D=0).
+    let vpn_prog = [
+        (PROG_VA >> 12) & 0x1ff,
+        (PROG_VA >> 21) & 0x1ff,
+        (PROG_VA >> 30) & 0x1ff,
+    ];
+    let vpn_data = [
+        (DATA_VA >> 12) & 0x1ff,
+        (DATA_VA >> 21) & 0x1ff,
+        (DATA_VA >> 30) & 0x1ff,
+    ];
+    {
+        let mut mem = ram.lock().unwrap();
+        mem.write_dword(
+            (ROOT_PPN * PAGE + vpn_prog[2] * 8) - BASE,
+            (MID_PPN << 10) | flags::V,
+        )
+        .unwrap();
+        mem.write_dword(
+            (MID_PPN * PAGE + vpn_prog[1] * 8) - BASE,
+            (LEAF_PPN << 10) | flags::V,
+        )
+        .unwrap();
+        mem.write_dword(
+            (LEAF_PPN * PAGE + vpn_prog[0] * 8) - BASE,
+            ((PROG_PA >> 12) << 10) | flags::R | flags::W | flags::X | flags::A | flags::V,
+        )
+        .unwrap();
+        mem.write_dword(
+            (ROOT_PPN * PAGE + vpn_data[2] * 8) - BASE,
+            (MID_PPN << 10) | flags::V,
+        )
+        .unwrap();
+        mem.write_dword(
+            (MID_PPN * PAGE + vpn_data[1] * 8) - BASE,
+            (LEAF_PPN << 10) | flags::V,
+        )
+        .unwrap();
+        let data_leaf = LEAF_PPN * PAGE + vpn_data[0] * 8;
+        mem.write_dword(
+            data_leaf - BASE,
+            ((DATA_PA >> 12) << 10) | flags::R | flags::W | flags::V,
+        )
+        .unwrap();
+        mem.write_dword(DATA_PA - BASE, 0x1122_3344_5566_7788)
+            .unwrap();
+        // Store `ld x5, 0(x1)` and `sd x6, 8(x1)` at both PROG_PA (S-mode) and BARE_PA (MPRV).
+        for base in [PROG_PA, BARE_PA] {
+            mem.write_word(base - BASE, ld(5, 1, 0)).unwrap();
+            mem.write_word(base + 4 - BASE, sd(6, 1, 8)).unwrap();
+        }
+    }
+    let data_leaf = LEAF_PPN * PAGE + vpn_data[0] * 8;
+    (core, ram, log, data_leaf)
+}
+
+#[test]
+fn step9_ad_sc_failure_terminates_single_attempt_and_rolls_back() {
+    // (a) External target returning ConditionalStatus::Failure on step-9 SC
+    // must terminate in 1 attempt with SimulatorFailureKind::HostBackend,
+    // issuing <= 5 data-walk transactions (3 PTE reads + 1 LR + 1 SC, no extra
+    // walk read) and rolling back architectural state cleanly.
+    let (mut core, ram, log, data_leaf) = setup_external_ad_core(ExternalAdMode::ScAlwaysFails);
+    core.state_mut().csr.set_privilege(PrivilegeMode::Machine);
+    core.state_mut()
+        .csr
+        .write(supervisor::SATP, satp_sv39(ROOT_PPN))
+        .unwrap();
+    // Use MPRV=1, MPP=S so fetch is bare and the data walk is the sole walk
+    // on the data port (exact 5 transactions total).
+    core.state_mut()
+        .csr
+        .write(
+            machine::MSTATUS,
+            mstatus::MPRV | (1u64 << mstatus::MPP_SHIFT),
+        )
+        .unwrap();
+    core.state_mut().csr.write(machine::MINSTRET, 7).unwrap();
+    core.state_mut().pc = BARE_PA;
+    core.state_mut().regs[1] = DATA_VA;
+    core.state_mut().regs[5] = 0xDEAD_BEEF_CAFE_BABE;
+    let saved_res = crate::isa::rv64a::lr_sc::ReservationSet::new(
+        DATA_PA - BASE,
+        PhysicalWidth::Doubleword,
+        None,
+    );
+    core.state_mut().reservation = Some(saved_res.clone());
+
+    let StepOutcome::SimulatorFailure(failure) = core.step_outcome() else {
+        panic!("step-9 SC failure must return SimulatorFailure");
+    };
+    assert_eq!(failure.kind, SimulatorFailureKind::HostBackend);
+    assert_eq!(failure.pc, BARE_PA);
+
+    let recorded = log.lock().unwrap();
+    assert_eq!(recorded.data_reads.len(), 3, "exact 3 PTE walk reads");
+    assert_eq!(recorded.lr_addrs, vec![data_leaf - BASE]);
+    assert_eq!(recorded.sc_addrs, vec![data_leaf - BASE]);
+    assert!(recorded.data_writes.is_empty());
+    assert!(
+        recorded.total_transactions() <= 5,
+        "walk must stay within 5 transactions, got {}",
+        recorded.total_transactions()
+    );
+    drop(recorded);
+
+    // Architectural state rolled back cleanly.
+    assert_eq!(core.state().pc, BARE_PA);
+    assert_eq!(core.state().privilege, PrivilegeMode::Machine);
+    assert_eq!(core.state().regs[5], 0xDEAD_BEEF_CAFE_BABE);
+    assert_eq!(core.state().reservation, Some(saved_res));
+    assert_eq!(core.state().csr.minstret_value(), 7);
+    assert_eq!(core.state().csr.read(machine::MCAUSE).unwrap(), 0);
+    assert_eq!(core.state().csr.read(machine::MEPC).unwrap(), 0);
+    assert_eq!(core.state().csr.read(machine::MTVAL).unwrap(), 0);
+    assert_eq!(
+        ram.lock().unwrap().read_dword(data_leaf - BASE).unwrap() & (flags::A | flags::D),
+        0,
+        "failed SC must leave A/D bits clear"
+    );
+}
+
+#[test]
+fn step9_ad_lr_mutated_pte_aborts_immediately_without_sc_or_retry() {
+    // (b) External target whose LR observes a mutated PTE (current != checked)
+    // must terminate immediately with SimulatorFailureKind::HostBackend
+    // without issuing SC or retrying.
+    let mutated_pte = ((DATA2_PA >> 12) << 10) | flags::R | flags::W | flags::V;
+    let (mut core, ram, log, data_leaf) =
+        setup_external_ad_core(ExternalAdMode::LrReturnsMutated(mutated_pte));
+    core.state_mut().csr.set_privilege(PrivilegeMode::Machine);
+    core.state_mut()
+        .csr
+        .write(supervisor::SATP, satp_sv39(ROOT_PPN))
+        .unwrap();
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut()
+        .csr
+        .set_privilege(PrivilegeMode::Supervisor);
+    core.state_mut().pc = PROG_VA;
+    core.state_mut().regs[1] = DATA_VA;
+    core.state_mut().regs[5] = 0x1234_5678_9ABC_DEF0;
+
+    let StepOutcome::SimulatorFailure(failure) = core.step_outcome() else {
+        panic!("mutated PTE on LR must return SimulatorFailure");
+    };
+    assert_eq!(failure.kind, SimulatorFailureKind::HostBackend);
+    assert_eq!(failure.pc, PROG_VA);
+
+    let recorded = log.lock().unwrap();
+    assert_eq!(
+        recorded.data_reads.len(),
+        6,
+        "3 fetch walk reads + 3 data walk reads, no extra retry read"
+    );
+    assert_eq!(recorded.lr_addrs, vec![data_leaf - BASE]);
+    assert!(
+        recorded.sc_addrs.is_empty(),
+        "mutated LR must abort without issuing SC"
+    );
+    assert!(recorded.data_writes.is_empty());
+    drop(recorded);
+
+    // Architectural state rolled back cleanly.
+    assert_eq!(core.state().pc, PROG_VA);
+    assert_eq!(core.state().privilege, PrivilegeMode::Supervisor);
+    assert_eq!(core.state().regs[5], 0x1234_5678_9ABC_DEF0);
+    core.state_mut().csr.set_privilege(PrivilegeMode::Machine);
+    assert_eq!(core.state().csr.read(machine::MCAUSE).unwrap(), 0);
+    assert_eq!(core.state().csr.read(machine::MEPC).unwrap(), 0);
+    assert_eq!(
+        ram.lock().unwrap().read_dword(data_leaf - BASE).unwrap() & (flags::A | flags::D),
+        0
+    );
+}
+
+#[test]
+fn step9_ad_normal_sc_success_commits_and_translates() {
+    // (c) Normal Sv39 A/D update (SC returns Success) commits A/D bits and
+    // translates load and store identically.
+    let (mut core, ram, log, data_leaf) = setup_external_ad_core(ExternalAdMode::Normal);
+    core.state_mut().csr.set_privilege(PrivilegeMode::Machine);
+    core.state_mut()
+        .csr
+        .write(supervisor::SATP, satp_sv39(ROOT_PPN))
+        .unwrap();
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut()
+        .csr
+        .set_privilege(PrivilegeMode::Supervisor);
+    core.state_mut().pc = PROG_VA;
+    core.state_mut().regs[1] = DATA_VA;
+    core.state_mut().regs[6] = 0xCAFE_BABE_1234_5678;
+
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.state().regs[5], 0x1122_3344_5566_7788);
+    assert_eq!(core.state().pc, PROG_VA + 4);
+    assert_eq!(
+        ram.lock().unwrap().read_dword(data_leaf - BASE).unwrap() & (flags::A | flags::D),
+        flags::A
+    );
+    {
+        let recorded = log.lock().unwrap();
+        assert_eq!(recorded.lr_addrs, vec![data_leaf - BASE]);
+        assert_eq!(recorded.sc_addrs, vec![data_leaf - BASE]);
+    }
+
+    // Next instruction (`sd x6, 8(x1)`) sets D via one more LR/SC attempt.
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.state().pc, PROG_VA + 8);
+    assert_eq!(
+        ram.lock().unwrap().read_dword(DATA_PA + 8 - BASE).unwrap(),
+        0xCAFE_BABE_1234_5678
+    );
+    assert_eq!(
+        ram.lock().unwrap().read_dword(data_leaf - BASE).unwrap() & (flags::A | flags::D),
+        flags::A | flags::D
+    );
+    let recorded = log.lock().unwrap();
+    assert_eq!(recorded.lr_addrs.len(), 2);
+    assert_eq!(recorded.sc_addrs.len(), 2);
+}
