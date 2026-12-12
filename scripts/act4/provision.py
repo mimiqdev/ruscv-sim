@@ -52,6 +52,9 @@ def verify_upstream(upstream_dir: Path, pins: dict, *, allow_clone: bool = True)
     head = subprocess.check_output(["git", "-C", str(upstream_dir), "rev-parse", "HEAD"], text=True).strip()
     if head != commit:
         raise ValueError(f"ACT4 commit mismatch: expected {commit}, got {head}")
+    diff_rc = subprocess.run(["git", "-C", str(upstream_dir), "diff", "--quiet", "HEAD"]).returncode
+    if diff_rc != 0:
+        raise ValueError(f"ACT4 upstream checkout has modified tracked files at {upstream_dir}")
 
     for rel_path, expected_sha in act4["dependency_files_sha256"].items():
         target = upstream_dir / rel_path
@@ -94,7 +97,7 @@ def ensure_tarball_tool(
 
     sentinel = dest_dir / sentinel_rel
     marker = dest_dir / ".act4-pin-sha256"
-    marker_ok = not marker.exists() or marker.read_text(encoding="utf-8").strip() == expected_sha
+    marker_ok = marker.is_file() and marker.read_text(encoding="utf-8").strip() == expected_sha
     if not (sentinel.is_file() and marker_ok):
         if dest_dir.exists():
             shutil.rmtree(dest_dir)
@@ -102,8 +105,6 @@ def ensure_tarball_tool(
         subprocess.run(["tar", "xf", str(archive), "--strip-components=1", "-C", str(dest_dir)], check=True)
         if not sentinel.is_file():
             raise FileNotFoundError(f"Extracted tool missing expected binary: {sentinel}")
-        marker.write_text(expected_sha + "\n", encoding="utf-8")
-    elif not marker.exists():
         marker.write_text(expected_sha + "\n", encoding="utf-8")
 
     return dest_dir

@@ -82,8 +82,8 @@ def validate_selection(entry: dict) -> None:
         "description",
         "isa_profile",
         "act_extensions",
+        "expected_tests",
         "test_dirs",
-        "march",
         "include_priv_tests",
         "exclude",
         "max_cycles",
@@ -99,6 +99,10 @@ def validate_selection(entry: dict) -> None:
         raise ValueError(f"Selection {entry['name']!r} has invalid isa_profile {entry['isa_profile']!r}")
     if not isinstance(entry["act_extensions"], list) or not entry["act_extensions"]:
         raise ValueError(f"Selection {entry['name']!r} must have non-empty act_extensions")
+    if isinstance(entry["expected_tests"], bool) or not isinstance(entry["expected_tests"], int) or entry["expected_tests"] <= 0:
+        raise ValueError(f"Selection {entry['name']!r} expected_tests must be positive int")
+    if not isinstance(entry["test_dirs"], list) or not entry["test_dirs"]:
+        raise ValueError(f"Selection {entry['name']!r} must have non-empty test_dirs")
     if not isinstance(entry["include_priv_tests"], bool):
         raise ValueError(f"Selection {entry['name']!r} include_priv_tests must be bool")
     if not isinstance(entry["max_cycles"], int) or entry["max_cycles"] <= 0:

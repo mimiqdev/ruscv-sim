@@ -149,7 +149,7 @@ class CliClassificationTests(unittest.TestCase):
 
 class AccountingFailClosedTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.selection = load_selections()["rv64i"]
+        self.selection = {**load_selections()["rv64i"], "expected_tests": 2}
 
     def _base_kwargs(self) -> dict:
         return {
@@ -158,10 +158,10 @@ class AccountingFailClosedTests(unittest.TestCase):
             "sail_version": "0.17.1",
             "act_returncode": 0,
             "discovered": 2,
-            "generated_elfs": ["a.elf", "b.elf"],
+            "generated_elfs": ["rv64i/I/a.elf", "rv64i/I/b.elf"],
             "results": [
-                {"elf": "a.elf", "classification": "guest-pass", "reason": None},
-                {"elf": "b.elf", "classification": "guest-pass", "reason": None},
+                {"elf": "rv64i/I/a.elf", "classification": "guest-pass", "reason": None},
+                {"elf": "rv64i/I/b.elf", "classification": "guest-pass", "reason": None},
             ],
             "corrupt_control": {"classification": "guest-fail", "reason": None},
             "elapsed_s": 1.25,
@@ -311,6 +311,48 @@ class ConfigGenerationTests(unittest.TestCase):
             udb = build_udb_config(selections["rv64i"])
             self.assertEqual(udb["name"], "rv64i")
             self.assertEqual(udb["params"]["MXLEN"], 64)
+
+    def test_evaluate_report_fails_closed_on_expected_tests_and_test_dirs_mismatch(self) -> None:
+        sel = {
+            "name": "rva23-fp",
+            "isa_profile": "rva23-scalar",
+            "expected_tests": 40,
+            "test_dirs": ["tests/rv64i/Zfa", "tests/rv64i/Zfhmin"],
+        }
+        good_res = {"elf": "rv64i/Zfa/Zfa-fleq.s-00.elf", "classification": "guest-pass", "reason": "ok"}
+        corrupt = {"classification": "guest-fail", "reason": "exit 1"}
+
+        # Count mismatch (discovered 1 != expected 40) must fail closed.
+        rep = evaluate_report(
+            selection=sel,
+            act4_commit="0c9b3c90f4b0e0bd4c9c86bfb86422cdb3779fa2",
+            sail_version="0.17.1",
+            act_returncode=0,
+            discovered=1,
+            generated_elfs=["rv64i/Zfa/Zfa-fleq.s-00.elf"],
+            results=[good_res],
+            corrupt_control=corrupt,
+            elapsed_s=0.1,
+        )
+        self.assertFalse(rep["success"])
+        self.assertTrue(any("expected=40, discovered=1" in e for e in rep["errors"]), rep["errors"])
+
+        # Out-of-scope ELF outside declared test_dirs must fail closed.
+        sel_one = {**sel, "expected_tests": 1}
+        bad_elf = "rv64i/I/I-add-00.elf"
+        rep2 = evaluate_report(
+            selection=sel_one,
+            act4_commit="0c9b3c90f4b0e0bd4c9c86bfb86422cdb3779fa2",
+            sail_version="0.17.1",
+            act_returncode=0,
+            discovered=1,
+            generated_elfs=[bad_elf],
+            results=[{"elf": bad_elf, "classification": "guest-pass", "reason": "ok"}],
+            corrupt_control=corrupt,
+            elapsed_s=0.1,
+        )
+        self.assertFalse(rep2["success"])
+        self.assertTrue(any("outside declared test_dirs" in e for e in rep2["errors"]), rep2["errors"])
 
 
 if __name__ == "__main__":

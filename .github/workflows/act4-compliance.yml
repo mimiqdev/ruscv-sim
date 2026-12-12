@@ -33,7 +33,7 @@ jobs:
   compliance:
     name: ACT4 ${{ inputs.selection || 'rv64i' }}
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.selection == 'rv64fd' && 90 || 45 }}
+    timeout-minutes: ${{ inputs.selection == 'rv64fd' && 90 || (inputs.selection == 'rv64priv' || inputs.selection == 'rva23-fp' || inputs.selection == 'rva23-priv') && 60 || 45 }}
     env:
       CARGO_TERM_COLOR: always
       ACT4_WORKDIR: ${{ github.workspace }}/target/act4

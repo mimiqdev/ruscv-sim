@@ -252,10 +252,25 @@ def evaluate_report(
     errors = list(extra_errors or [])
     if act_returncode != 0:
         errors.append(f"act invocation failed with exit code {act_returncode}")
+    expected_tests = selection.get("expected_tests")
     if discovered <= 0:
         errors.append(f"no tests discovered for selection {selection['name']!r}")
+    if isinstance(expected_tests, int) and not isinstance(expected_tests, bool) and discovered != expected_tests:
+        errors.append(
+            f"discovered test count mismatch for {selection['name']!r}: "
+            f"expected={expected_tests}, discovered={discovered}"
+        )
     if len(generated_elfs) != discovered:
         errors.append(f"generated ELF count mismatch: discovered={discovered}, generated={len(generated_elfs)}")
+
+    test_dirs = selection.get("test_dirs") or []
+    if test_dirs:
+        allowed_prefixes = tuple(f"{d.removeprefix('tests/').rstrip('/')}/" for d in test_dirs)
+        out_of_scope = [elf for elf in generated_elfs if not elf.startswith(allowed_prefixes)]
+        if out_of_scope:
+            errors.append(
+                f"generated ELF(s) outside declared test_dirs {test_dirs!r}: {out_of_scope[:5]}"
+            )
 
     executed_elfs = [r.get("elf") for r in results]
     if len(results) != len(generated_elfs) or set(executed_elfs) != set(generated_elfs):
