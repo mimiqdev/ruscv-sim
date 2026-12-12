@@ -224,41 +224,88 @@ fn single_step_retirement_unified_across_base_rva23_and_extensions() {
     core.state_mut().regs[6] = 100;
     core.state_mut().regs[11] = RAM_BASE + 0x2000;
 
-    let cases: [(&str, u32, u64, u64, Option<u64>); 5] = [
-        ("base addi", base_insn, RAM_BASE, 42, None),
-        (
-            "rva23 misaligned ld",
-            rva23_insn,
-            RAM_BASE + 4,
-            0x0102_0304_0506_0708,
-            None,
-        ),
-        ("ext zba sh1add", zba_insn, RAM_BASE + 8, 120, None),
-        (
-            "ext zicboz cbo.zero",
-            cbo_insn,
-            RAM_BASE + 12,
-            120,
-            Some(RAM_BASE + 0x2040),
-        ),
-        ("ext custom flush", custom_insn, RAM_BASE + 16, 0xBEEF, None),
+    struct RetireCase {
+        label: &'static str,
+        insn: u32,
+        pc: u64,
+        expected_a0: u64,
+        cbo_addr: Option<u64>,
+        preset_csr_flush: bool,
+        expect_gpr_write: bool,
+    }
+
+    let cases = [
+        RetireCase {
+            label: "base addi",
+            insn: base_insn,
+            pc: RAM_BASE,
+            expected_a0: 42,
+            cbo_addr: None,
+            preset_csr_flush: true,
+            expect_gpr_write: true,
+        },
+        RetireCase {
+            label: "rva23 misaligned ld",
+            insn: rva23_insn,
+            pc: RAM_BASE + 4,
+            expected_a0: 0x0102_0304_0506_0708,
+            cbo_addr: None,
+            preset_csr_flush: true,
+            expect_gpr_write: true,
+        },
+        RetireCase {
+            label: "ext zba sh1add",
+            insn: zba_insn,
+            pc: RAM_BASE + 8,
+            expected_a0: 120,
+            cbo_addr: None,
+            preset_csr_flush: true,
+            expect_gpr_write: true,
+        },
+        RetireCase {
+            label: "ext zicboz cbo.zero",
+            insn: cbo_insn,
+            pc: RAM_BASE + 12,
+            expected_a0: 120,
+            cbo_addr: Some(RAM_BASE + 0x2040),
+            preset_csr_flush: true,
+            expect_gpr_write: false,
+        },
+        RetireCase {
+            label: "ext custom flush",
+            insn: custom_insn,
+            pc: RAM_BASE + 16,
+            expected_a0: 0xBEEF,
+            cbo_addr: None,
+            preset_csr_flush: false,
+            expect_gpr_write: true,
+        },
     ];
 
-    for (idx, &(label, expected_insn, expected_pc, expected_a0, cbo_addr)) in
-        cases.iter().enumerate()
-    {
+    for (idx, case) in cases.iter().enumerate() {
+        let RetireCase {
+            label,
+            insn: expected_insn,
+            pc: expected_pc,
+            expected_a0,
+            cbo_addr,
+            preset_csr_flush,
+            expect_gpr_write,
+        } = *case;
         if let Some(addr) = cbo_addr {
             core.state_mut().regs[11] = addr;
         }
         warm_fast_cache_block(&mut core, &ram);
-        core.state_mut().csr.apply_side_effects_for(
-            CsrSideEffects {
-                invalidate_fast_cache: true,
-                ..CsrSideEffects::default()
-            },
-            false,
-            false,
-        );
+        if preset_csr_flush {
+            core.state_mut().csr.apply_side_effects_for(
+                CsrSideEffects {
+                    invalidate_fast_cache: true,
+                    ..CsrSideEffects::default()
+                },
+                false,
+                false,
+            );
+        }
 
         let minstret_before = core.state().csr.minstret_value();
         let mcycle_before = core.state().csr.read(machine::MCYCLE).unwrap();
@@ -319,7 +366,7 @@ fn single_step_retirement_unified_across_base_rva23_and_extensions() {
             "{label}: CommitRecord retired payload"
         );
         assert_eq!(commit.instruction_length, 4);
-        if label != "ext zicboz cbo.zero" {
+        if expect_gpr_write {
             assert_eq!(
                 commit.effects.gpr.len(),
                 1,
@@ -327,6 +374,11 @@ fn single_step_retirement_unified_across_base_rva23_and_extensions() {
             );
             assert_eq!(commit.effects.gpr[0].index, 10);
             assert_eq!(commit.effects.gpr[0].after, expected_a0);
+        } else {
+            assert!(
+                commit.effects.gpr.is_empty(),
+                "{label}: CommitRecord should record no GPR writes"
+            );
         }
 
         let lines = capture.take_lines();
