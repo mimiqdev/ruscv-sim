@@ -11,8 +11,8 @@
 use super::observation::MemoryEffect;
 use super::trap::{ExceptionCause, Trap};
 use super::{
-    translation, InstructionInProgress, InstructionRetired, PrivilegeMode, RiscvCore,
-    SimulatorFailureKind, StepOutcome,
+    translation, InstructionInProgress, PrivilegeMode, RiscvCore, SimulatorFailureKind,
+    SingleStepRetirePlan, SingleStepTlbInvalidation, StepOutcome,
 };
 use crate::ext::oracle::{
     bounded_turn_transaction_limit_for_composition, worst_case_fetch_transactions,
@@ -2116,15 +2116,17 @@ impl RiscvCore {
             });
         }
 
-        if !self.state.branch_taken {
-            self.state.pc = self.state.pc.wrapping_add(u64::from(instruction_length));
-        }
+        let next_pc = if self.state.branch_taken {
+            self.state.pc
+        } else {
+            self.state.pc.wrapping_add(u64::from(instruction_length))
+        };
 
         let invalidate_fast_cache =
             self.state.csr.take_fast_cache_invalidation() || needs_full_flush;
         let invalidate_tlb = needs_full_flush;
         ExtAttempt::Retired {
-            next_pc: self.state.pc,
+            next_pc,
             branch_taken: self.state.branch_taken,
             instruction_length,
             wrote_ram,
@@ -2157,36 +2159,27 @@ impl RiscvCore {
                 gpr_destinations,
                 ..
             } => {
-                let debugging = self.debug_word.is_some();
-                let minstret = if debugging {
-                    self.state.csr.minstret_value()
-                } else {
-                    self.state.csr.increment_minstret()
-                };
-                if !debugging {
-                    self.state.csr.increment_mcycle();
-                }
-                let privilege = self.state.privilege;
-                let next_privilege = self.state.privilege;
-                self.gpr_destinations = gpr_destinations;
-
-                if invalidate_fast_cache {
-                    self.invalidate_fast_cache();
-                }
-                if invalidate_tlb {
-                    self.invalidate_tlb();
-                }
-
-                StepOutcome::InstructionRetired(InstructionRetired {
-                    pc: pc_before,
-                    next_pc,
+                let outcome = self.finalize_single_step_retirement(SingleStepRetirePlan {
+                    pc_before,
                     instruction,
                     instruction_length,
-                    privilege,
-                    next_privilege,
-                    minstret,
+                    gpr_destinations,
                     explicit_minstret_write: false,
-                })
+                    explicit_mcycle_write: false,
+                    invalidate_fast_cache,
+                    tlb_invalidation: if invalidate_tlb {
+                        SingleStepTlbInvalidation::All
+                    } else {
+                        SingleStepTlbInvalidation::None
+                    },
+                    is_lr: false,
+                    allow_wfi_wait: false,
+                    staged: None,
+                });
+                if let StepOutcome::InstructionRetired(ref retired) = outcome {
+                    debug_assert_eq!(retired.next_pc, next_pc);
+                }
+                outcome
             }
             ExtAttempt::NotRetired(reason) => match reason {
                 ExtNotRetiredReason::DelegatedOutcome(outcome) => outcome,

@@ -1826,11 +1826,129 @@ impl RiscvCore {
         }
     }
 
+    pub(super) fn finalize_single_step_retirement(
+        &mut self,
+        mut plan: SingleStepRetirePlan,
+    ) -> StepOutcome {
+        let privilege = self.state.privilege;
+        let debugging = self.debug_word.is_some();
+
+        let (next_pc, next_privilege, minstret, invalidate_fast_from_csr) = {
+            let target_state = plan.staged.as_mut().unwrap_or(&mut self.state);
+            target_state.instruction_length = plan.instruction_length;
+            // Executor-owned taken branches/jumps/returns leave PC in place;
+            // ordinary instructions receive their `pc + length` fall-through
+            // (contract D5).
+            if !target_state.branch_taken {
+                target_state.pc = target_state
+                    .pc
+                    .wrapping_add(u64::from(plan.instruction_length));
+            }
+            target_state.regs[0] = 0;
+
+            let minstret = if plan.explicit_minstret_write || debugging {
+                target_state.csr.minstret_value()
+            } else {
+                target_state.csr.increment_minstret()
+            };
+            if !plan.explicit_mcycle_write && !debugging {
+                target_state.csr.increment_mcycle();
+            }
+            let invalidate_fast_from_csr = target_state.csr.take_fast_cache_invalidation();
+            (
+                target_state.pc,
+                target_state.privilege,
+                minstret,
+                invalidate_fast_from_csr,
+            )
+        };
+
+        self.gpr_destinations = plan.gpr_destinations & !1u32;
+
+        if let Some(staged) = plan.staged {
+            if self.state.reservation.is_some() && (plan.is_lr || staged.reservation.is_none()) {
+                if let Some(discarded) = self.state.reservation.take() {
+                    self.release_ram_reservation(&discarded);
+                }
+            }
+            self.state = staged;
+        }
+
+        if invalidate_fast_from_csr || plan.invalidate_fast_cache {
+            self.invalidate_fast_cache();
+        }
+
+        match plan.tlb_invalidation {
+            SingleStepTlbInvalidation::None => {}
+            SingleStepTlbInvalidation::All => self.invalidate_tlb(),
+            SingleStepTlbInvalidation::SfenceVma => {
+                if Self::is_sfence_vma(plan.instruction) {
+                    let rs1 = ((plan.instruction >> 15) & 0x1F) as usize;
+                    let rs2 = ((plan.instruction >> 20) & 0x1F) as usize;
+                    let vaddr = self.state.regs[rs1];
+                    let asid =
+                        (self.state.regs[rs2] & crate::csr::SATP_ASID_IMPLEMENTED_MASK) as u16;
+                    match (rs1 != 0, rs2 != 0) {
+                        (false, false) => self.invalidate_tlb(),
+                        (false, true) => self.invalidate_tlb_asid(asid),
+                        (true, false) => self.invalidate_tlb_va(vaddr),
+                        (true, true) => self.invalidate_tlb_va_asid(vaddr, asid),
+                    }
+                }
+            }
+        }
+
+        self.emit_verbose_step_log(plan.pc_before, next_pc, plan.instruction);
+
+        if plan.allow_wfi_wait && plan.instruction == 0x1050_0073 && !debugging {
+            let wake = self.state.csr.mip() & self.state.csr.mie() != 0;
+            self.wfi_wait = !wake;
+        }
+
+        StepOutcome::InstructionRetired(InstructionRetired {
+            pc: plan.pc_before,
+            next_pc,
+            instruction: plan.instruction,
+            instruction_length: plan.instruction_length,
+            privilege,
+            next_privilege,
+            minstret,
+            explicit_minstret_write: plan.explicit_minstret_write,
+        })
+    }
+
+    fn emit_verbose_step_log(&self, pc_before: u64, next_pc: u64, instruction: u32) {
+        if !self.verbose {
+            return;
+        }
+        eprintln!(
+            "[STEP] PC: {:#010x} -> {:#010x}, branch_taken={}, instr={:#010x}",
+            pc_before, next_pc, self.state.branch_taken, instruction
+        );
+        eprintln!(
+            "[REGS] a0(x10)={:#x}, t0(x5)={:#x}, t1(x6)={:#x}, t2(x7)={:#x}",
+            self.state.regs[10], self.state.regs[5], self.state.regs[6], self.state.regs[7]
+        );
+        #[cfg(test)]
+        VERBOSE_STEP_LOG_CAPTURE.with(|capture| {
+            if let Some(lines) = capture.borrow_mut().as_mut() {
+                lines.push(format!(
+                    "[STEP] PC: {:#010x} -> {:#010x}, branch_taken={}, instr={:#010x}",
+                    pc_before, next_pc, self.state.branch_taken, instruction
+                ));
+                lines.push(format!(
+                    "[REGS] a0(x10)={:#x}, t0(x5)={:#x}, t1(x6)={:#x}, t2(x7)={:#x}",
+                    self.state.regs[10], self.state.regs[5], self.state.regs[6], self.state.regs[7]
+                ));
+            }
+        });
+    }
+
     fn commit_retire(
         &mut self,
         ctx: RetireContext<'_>,
         transition: ExecutedTransition,
-        mut staged: Option<CoreState>,
+        staged: Option<CoreState>,
     ) -> StepOutcome {
         self.finish_hart_store_tlb_tracking(
             ctx.pre_store_gen,
@@ -1845,8 +1963,6 @@ impl RiscvCore {
             }
         }
 
-        let privilege = self.state.privilege;
-        let debugging = self.debug_word.is_some();
         let explicit_minstret_write = transition
             .csr_access
             .as_ref()
@@ -1855,97 +1971,27 @@ impl RiscvCore {
             .csr_access
             .as_ref()
             .is_some_and(|access| access.addr == machine::MCYCLE && access.wrote);
-
-        let (next_pc, next_privilege, minstret, invalidate_fast_from_csr) = {
-            let target_state = staged.as_mut().unwrap_or(&mut self.state);
-            // Executor-owned taken branches/jumps/returns leave PC in place;
-            // ordinary instructions receive their `pc + length` fall-through
-            // (contract D5).
-            if !target_state.branch_taken {
-                target_state.pc = target_state
-                    .pc
-                    .wrapping_add(u64::from(ctx.instruction_length));
-            }
-            target_state.regs[0] = 0;
-
-            let minstret = if explicit_minstret_write || debugging {
-                target_state.csr.minstret_value()
-            } else {
-                target_state.csr.increment_minstret()
-            };
-            if !explicit_mcycle_write && !debugging {
-                target_state.csr.increment_mcycle();
-            }
-            let invalidate_fast_from_csr = target_state.csr.take_fast_cache_invalidation();
-            (
-                target_state.pc,
-                target_state.privilege,
-                minstret,
-                invalidate_fast_from_csr,
-            )
-        };
-
-        self.gpr_destinations = transition
-            .destination
-            .filter(|&d| d != 0)
-            .map_or(0, |d| 1u32 << d);
-
-        if let Some(staged) = staged {
-            if self.state.reservation.is_some()
-                && (Self::is_load_reserved(ctx.decoded) || staged.reservation.is_none())
-            {
-                if let Some(discarded) = self.state.reservation.take() {
-                    self.release_ram_reservation(&discarded);
-                }
-            }
-            self.state = staged;
-        }
-
         let is_fence_i = ctx.decoded.opcode == Opcode::MiscMem
             && ctx.decoded.funct3 == Some(crate::decode::Funct3::Sll);
-        if invalidate_fast_from_csr || is_fence_i {
-            self.invalidate_fast_cache();
-        }
 
-        if Self::is_sfence_vma(ctx.instruction) {
-            let rs1 = ((ctx.instruction >> 15) & 0x1F) as usize;
-            let rs2 = ((ctx.instruction >> 20) & 0x1F) as usize;
-            let vaddr = self.state.regs[rs1];
-            let asid = (self.state.regs[rs2] & crate::csr::SATP_ASID_IMPLEMENTED_MASK) as u16;
-            match (rs1 != 0, rs2 != 0) {
-                (false, false) => self.invalidate_tlb(),
-                (false, true) => self.invalidate_tlb_asid(asid),
-                (true, false) => self.invalidate_tlb_va(vaddr),
-                (true, true) => self.invalidate_tlb_va_asid(vaddr, asid),
-            }
-        }
-
-        if self.verbose {
-            eprintln!(
-                "[STEP] PC: {:#010x} -> {:#010x}, branch_taken={}, instr={:#010x}",
-                ctx.pc_before, next_pc, self.state.branch_taken, ctx.instruction
-            );
-            eprintln!(
-                "[REGS] a0(x10)={:#x}, t0(x5)={:#x}, t1(x6)={:#x}, t2(x7)={:#x}",
-                self.state.regs[10], self.state.regs[5], self.state.regs[6], self.state.regs[7]
-            );
-        }
-
-        if ctx.instruction == 0x1050_0073 && !debugging {
-            let wake = self.state.csr.mip() & self.state.csr.mie() != 0;
-            self.wfi_wait = !wake;
-        }
-
-        StepOutcome::InstructionRetired(InstructionRetired {
-            pc: ctx.pc_before,
-            next_pc,
+        self.finalize_single_step_retirement(SingleStepRetirePlan {
+            pc_before: ctx.pc_before,
             instruction: ctx.instruction,
             instruction_length: ctx.instruction_length,
-            privilege,
-            next_privilege,
-            minstret,
+            gpr_destinations: Self::gpr_destination_mask(transition.destination),
             explicit_minstret_write,
+            explicit_mcycle_write,
+            invalidate_fast_cache: is_fence_i,
+            tlb_invalidation: SingleStepTlbInvalidation::SfenceVma,
+            is_lr: Self::is_load_reserved(ctx.decoded),
+            allow_wfi_wait: true,
+            staged,
         })
+    }
+
+    #[inline]
+    pub(super) fn gpr_destination_mask(destination: Option<u8>) -> u32 {
+        destination.filter(|&d| d != 0).map_or(0, |d| 1u32 << d)
     }
 
     fn execute_instruction(&mut self) -> StepOutcome {
@@ -2951,6 +2997,35 @@ struct RetireContext<'a> {
     translated_data_pa: Option<u64>,
     data_access: Option<(bool, u64, u64)>,
 }
+
+pub(super) enum SingleStepTlbInvalidation {
+    None,
+    All,
+    SfenceVma,
+}
+
+pub(super) struct SingleStepRetirePlan {
+    pub(super) pc_before: u64,
+    pub(super) instruction: u32,
+    pub(super) instruction_length: u8,
+    pub(super) gpr_destinations: u32,
+    pub(super) explicit_minstret_write: bool,
+    pub(super) explicit_mcycle_write: bool,
+    pub(super) invalidate_fast_cache: bool,
+    pub(super) tlb_invalidation: SingleStepTlbInvalidation,
+    pub(super) is_lr: bool,
+    pub(super) allow_wfi_wait: bool,
+    pub(super) staged: Option<CoreState>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static VERBOSE_STEP_LOG_CAPTURE: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[path = "retire_tests.rs"]
+mod retire_tests;
 
 pub(super) enum ExtStoreTracking {
     /// All spans lay inside native RAM and were precisely tracked against TLB and block cache.
