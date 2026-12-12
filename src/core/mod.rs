@@ -601,6 +601,13 @@ impl RiscvCore {
         self.software_tlb.as_deref().map(|tlb| tlb.stats())
     }
 
+    #[cfg(test)]
+    pub(crate) fn fast_cache_has_block(&self, pa: u64) -> bool {
+        self.fast_cache
+            .as_deref()
+            .is_some_and(|cache| cache.has_cached_block(pa))
+    }
+
     /// Active [`crate::isa::IsaProfile`] of this Hart.
     pub const fn isa_profile(&self) -> crate::isa::IsaProfile {
         self.isa
@@ -2819,6 +2826,70 @@ impl RiscvCore {
         }
     }
 
+    /// Snapshots `SimpleMemory::write_generation` after synchronizing the
+    /// software TLB on the unobserved native RAM route before committing
+    /// extension RAM writes.
+    #[inline]
+    pub(super) fn begin_hart_ext_store_tracking(&mut self) -> Option<u64> {
+        if !self.software_tlb_enabled() {
+            return None;
+        }
+        let ram_gen = self
+            .native_ram_tlb
+            .as_ref()?
+            .write_gen
+            .load(std::sync::atomic::Ordering::Acquire);
+        self.sync_software_tlb_with_ram_gen(ram_gen);
+        Some(ram_gen)
+    }
+
+    /// Completes precise TLB and `FastBlockCache` tracking for a committed
+    /// extension write batch `(paddr, len)` spans.
+    #[inline]
+    pub(super) fn finish_hart_ext_store_tracking(
+        &mut self,
+        pre_gen: Option<u64>,
+        spans: &[(u64, usize)],
+    ) -> ExtStoreTracking {
+        let Some(binding) = self.native_ram_tlb.as_ref() else {
+            return ExtStoreTracking::Untracked;
+        };
+        if spans.is_empty()
+            || !spans
+                .iter()
+                .all(|&(paddr, len)| binding.contains_span(paddr, len))
+        {
+            if spans
+                .iter()
+                .any(|&(paddr, len)| binding.contains_span(paddr, len))
+            {
+                return ExtStoreTracking::Untracked;
+            }
+            return ExtStoreTracking::NonRam;
+        }
+        let Some(pre_gen) = pre_gen else {
+            return ExtStoreTracking::Untracked;
+        };
+        let post_gen = binding.write_gen.load(std::sync::atomic::Ordering::Acquire);
+        if let Some(tlb) = self.software_tlb.as_deref_mut() {
+            if spans.len() == 1 {
+                let (paddr, len) = spans[0];
+                tlb.note_hart_ram_write(paddr, len as u64, pre_gen, post_gen);
+            } else {
+                tlb.note_hart_ram_write_spans(spans, pre_gen, post_gen);
+            }
+        }
+        if let Some(cache) = self.fast_cache.as_deref_mut() {
+            if spans.len() == 1 {
+                let (paddr, len) = spans[0];
+                cache.note_hart_ram_write(paddr, len as u64, pre_gen, post_gen);
+            } else {
+                cache.note_hart_ram_write_spans(spans, pre_gen, post_gen);
+            }
+        }
+        ExtStoreTracking::TrackedNativeRam
+    }
+
     /// Run until the core budget is exhausted.  This compatibility method
     /// counts completed Hart turns; the public executor applies platform stop
     /// and host-slot policy around [`Self::step_outcome`].
@@ -2879,6 +2950,15 @@ struct RetireContext<'a> {
     pre_store_gen: Option<u64>,
     translated_data_pa: Option<u64>,
     data_access: Option<(bool, u64, u64)>,
+}
+
+pub(super) enum ExtStoreTracking {
+    /// All spans lay inside native RAM and were precisely tracked against TLB and block cache.
+    TrackedNativeRam,
+    /// Span(s) lay outside native RAM (MMIO/device); no RAM write occurred.
+    NonRam,
+    /// Native RAM tracking is inactive (observed turn, debug mode, or non-native port).
+    Untracked,
 }
 
 #[cfg(test)]

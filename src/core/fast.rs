@@ -297,6 +297,12 @@ impl FastBlockCache {
         block.epoch == self.epoch && block.tag_pa == pa
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn has_cached_block(&self, pa: u64) -> bool {
+        self.slot_matches(Self::slot_index(pa), pa)
+    }
+
     #[inline]
     pub(crate) fn invalidate(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
@@ -327,10 +333,58 @@ impl FastBlockCache {
         (first_page..=last_page).any(|page| self.page_is_cached(page))
     }
 
+    /// Invalidates cached blocks on the storage 4 KiB page(s) overlapped by
+    /// `paddr..paddr + width` without flushing unrelated cached code pages.
+    fn invalidate_overlapping_cached_pages(&mut self, paddr: u64, width: u64) {
+        if width == 0 {
+            return;
+        }
+        let Some(first_off) = paddr.checked_sub(self.ram_base) else {
+            return;
+        };
+        let Some(last_off) = first_off.checked_add(width - 1) else {
+            self.invalidate();
+            return;
+        };
+        let first_page = (first_off >> 12) as usize;
+        let last_page = (last_off >> 12) as usize;
+        if last_page.saturating_sub(first_page) >= 4 || (self.ram_base & 1) != 0 {
+            self.invalidate();
+            return;
+        }
+        for page_idx in first_page..=last_page {
+            if !self.page_is_cached(page_idx) {
+                continue;
+            }
+            let word = page_idx >> 6;
+            if let Some(slot) = self.cached_pages.get_mut(word) {
+                *slot &= !(1u64 << (page_idx & 63));
+            }
+            let Some(page_start) = self.ram_base.checked_add((page_idx as u64) << 12) else {
+                self.invalidate();
+                return;
+            };
+            let page_last = page_start.saturating_add(4095);
+            for off in (0..4096u64).step_by(2) {
+                let Some(pa) = page_start.checked_add(off) else {
+                    break;
+                };
+                let idx = Self::slot_index(pa);
+                let block = &mut self.blocks[idx];
+                if block.epoch == self.epoch
+                    && block.tag_pa >= page_start
+                    && block.tag_pa <= page_last
+                {
+                    block.epoch = 0;
+                }
+            }
+        }
+    }
+
     /// Accounts for one Hart-originated slow-path RAM store (e.g. AMO, SC, or
     /// TLB-miss store) that bumped `SimpleMemory::write_generation` from
-    /// `pre_gen` to `post_gen`. Invalidates only if the store overlapped a
-    /// cached code page or if `post_gen` jumped unexpectedly (concurrent
+    /// `pre_gen` to `post_gen`. Invalidates only overlapping cached code pages
+    /// (or all blocks if `post_gen` jumped unexpectedly due to a concurrent
     /// external writer); otherwise advances `ram_write_gen` so the next fast
     /// batch preserves all cached basic blocks.
     pub(crate) fn note_hart_ram_write(
@@ -344,8 +398,10 @@ impl FastBlockCache {
             return;
         }
         let expected = pre_gen == self.ram_write_gen && post_gen == pre_gen.wrapping_add(1);
-        if !expected || self.span_overlaps_cached_page(paddr, width) {
+        if !expected {
             self.invalidate();
+        } else if self.span_overlaps_cached_page(paddr, width) {
+            self.invalidate_overlapping_cached_pages(paddr, width);
         }
         self.ram_write_gen = post_gen;
     }
@@ -367,10 +423,45 @@ impl FastBlockCache {
             return;
         }
         let expected = pre_gen == self.ram_write_gen && post_gen == pre_gen.wrapping_add(writes);
-        let smc = self.span_overlaps_cached_page(first_pa, first_len as u64)
-            || second_span.is_some_and(|(pa, len)| self.span_overlaps_cached_page(pa, len as u64));
-        if !expected || smc {
+        if !expected {
             self.invalidate();
+        } else {
+            if self.span_overlaps_cached_page(first_pa, first_len as u64) {
+                self.invalidate_overlapping_cached_pages(first_pa, first_len as u64);
+            }
+            if let Some((pa, len)) = second_span {
+                if self.span_overlaps_cached_page(pa, len as u64) {
+                    self.invalidate_overlapping_cached_pages(pa, len as u64);
+                }
+            }
+        }
+        self.ram_write_gen = post_gen;
+    }
+
+    /// Accounts for a batch of Hart-originated committed RAM stores whose
+    /// `(paddr, len)` spans issued `spans.len() as u64` physical writes bumping
+    /// `SimpleMemory::write_generation` from `pre_gen` to `post_gen`.
+    pub(crate) fn note_hart_ram_write_spans(
+        &mut self,
+        spans: &[(u64, usize)],
+        pre_gen: u64,
+        post_gen: u64,
+    ) {
+        if post_gen == pre_gen {
+            return;
+        }
+        let writes = spans.len() as u64;
+        let expected = pre_gen == self.ram_write_gen
+            && post_gen == pre_gen.wrapping_add(writes)
+            && spans.iter().all(|&(_, len)| len > 0);
+        if !expected {
+            self.invalidate();
+        } else {
+            for &(paddr, len) in spans {
+                if self.span_overlaps_cached_page(paddr, len as u64) {
+                    self.invalidate_overlapping_cached_pages(paddr, len as u64);
+                }
+            }
         }
         self.ram_write_gen = post_gen;
     }
@@ -2441,5 +2532,31 @@ mod tests {
             false,
             0x8000_0000
         ));
+    }
+
+    #[test]
+    fn invalidate_overlapping_cached_pages_handles_high_ram_base_without_overflow() {
+        let ram_base = 0xFFFF_FFFF_FFFF_F800u64;
+        let mut cache = FastBlockCache::new(IsaProfile::Rva23Scalar, ram_base, 0x1000, 1);
+
+        let block_pa = ram_base + 0x100;
+        let idx = FastBlockCache::slot_index(block_pa);
+        cache.blocks[idx].epoch = cache.epoch;
+        cache.blocks[idx].tag_pa = block_pa;
+        cache.mark_page_cached(0);
+
+        // Must not overflow `page_start + off` at off == 0x800 and must invalidate the block.
+        cache.note_hart_ram_write_spans(&[(block_pa, 4)], 1, 2);
+        assert_ne!(cache.blocks[idx].epoch, cache.epoch);
+        assert_eq!(cache.ram_write_gen, 2);
+
+        // Zero-length span in `note_hart_ram_write_spans` must not satisfy `expected`.
+        cache.blocks[idx].epoch = cache.epoch;
+        cache.blocks[idx].tag_pa = block_pa;
+        cache.mark_page_cached(0);
+        let epoch_before = cache.epoch;
+        cache.note_hart_ram_write_spans(&[(block_pa, 0)], 2, 3);
+        assert_ne!(cache.epoch, epoch_before);
+        assert_eq!(cache.ram_write_gen, 3);
     }
 }

@@ -73,6 +73,42 @@ impl<const N: usize> UndoRegStack<N> {
     }
 }
 
+/// Inline stack tracker for committed physical RAM write spans inside one
+/// extension store commit batch (zero heap allocation on the hot path).
+struct CommittedWriteTracker<const N: usize> {
+    pre_gen: Option<u64>,
+    spans: [(u64, usize); N],
+    len: usize,
+    overflowed: bool,
+}
+
+impl<const N: usize> CommittedWriteTracker<N> {
+    #[inline]
+    fn begin(core: &mut RiscvCore) -> Self {
+        Self {
+            pre_gen: core.begin_hart_ext_store_tracking(),
+            spans: [(0, 0); N],
+            len: 0,
+            overflowed: false,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, paddr: u64, width: PhysicalWidth) {
+        if self.len < N {
+            self.spans[self.len] = (paddr, width.bytes());
+            self.len += 1;
+        } else {
+            self.overflowed = true;
+        }
+    }
+
+    #[inline]
+    fn finish(self, host: &mut HartExtensionHost<'_>) {
+        host.record_committed_ram_writes(self.pre_gen, &self.spans[..self.len], self.overflowed);
+    }
+}
+
 /// Memory access policy for [`HartExtensionHost`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HostMemory {
@@ -89,24 +125,27 @@ pub(crate) enum ExtNotRetiredReason {
     DelegatedOutcome(StepOutcome),
     InProgress {
         instruction_length: u8,
-        wrote_ram: bool,
         invalidate_fast_cache: bool,
+        invalidate_tlb: bool,
         gpr_destinations: u32,
     },
     Trap {
         cause: ExceptionCause,
         tval: u64,
         wrote_ram: bool,
+        needs_full_flush: bool,
         vs_dirty: bool,
     },
     SimulatorFailure {
         kind: SimulatorFailureKind,
         msg: String,
         wrote_ram: bool,
+        needs_full_flush: bool,
     },
     UnknownCompletion {
         msg: String,
         wrote_ram: bool,
+        needs_full_flush: bool,
     },
     MemoryDenied,
 }
@@ -120,6 +159,7 @@ pub(crate) enum ExtAttempt {
         instruction_length: u8,
         wrote_ram: bool,
         invalidate_fast_cache: bool,
+        invalidate_tlb: bool,
         translation_epoch_changed: bool,
         gpr_destinations: u32,
     },
@@ -155,6 +195,10 @@ struct HartExtensionHost<'a> {
     data_transactions_used: u64,
     gpr_destinations: u32,
     wrote_ram: bool,
+    /// True when conservative full `fast_cache` + TLB flush is required on exit
+    /// (e.g., untracked/non-native route, inline range buffer overflow, rollback,
+    /// or write-path failure).
+    needs_full_flush: bool,
     /// True once a `HostMemory::Denied` call attempted any memory or cache-block access.
     latched_memory_denied: bool,
     /// True once a non-reversible (MMIO/device) load has been issued; any subsequent fallible
@@ -837,10 +881,75 @@ impl<'a> HartExtensionHost<'a> {
         Ok((issued, padded))
     }
 
+    fn record_committed_ram_writes(
+        &mut self,
+        pre_gen: Option<u64>,
+        spans: &[(u64, usize)],
+        overflowed: bool,
+    ) {
+        if overflowed {
+            self.wrote_ram = true;
+            self.needs_full_flush = true;
+            self.core.invalidate_fast_cache();
+            self.core.invalidate_tlb();
+            if self.core.software_tlb_enabled() {
+                self.core.sync_software_tlb();
+            }
+            return;
+        }
+        match self.core.finish_hart_ext_store_tracking(pre_gen, spans) {
+            super::ExtStoreTracking::TrackedNativeRam => {
+                self.wrote_ram = true;
+            }
+            super::ExtStoreTracking::NonRam => {}
+            super::ExtStoreTracking::Untracked => {
+                self.wrote_ram = true;
+                self.needs_full_flush = true;
+            }
+        }
+    }
+
+    fn commit_single_pending_store(&mut self) -> Result<(), ExtensionExecError> {
+        let (vaddr, paddr, width, bytes) = self.pending_stores.pop().unwrap();
+        let mut tracker = CommittedWriteTracker::<16>::begin(self.core);
+        match self.raw_write(vaddr, paddr, width, &bytes) {
+            Ok((issued, padded)) => {
+                tracker.push(paddr, width);
+                tracker.finish(self);
+                if self.core.memory_journal.is_some() {
+                    self.staged_memory_effects.push(MemoryEffect {
+                        guest_address: vaddr,
+                        issued_address: Some(issued),
+                        width,
+                        read: None,
+                        write: Some(padded),
+                        atomic: None,
+                        implicit: false,
+                    });
+                }
+                Ok(())
+            }
+            Err(err) => {
+                if matches!(
+                    err,
+                    ExtensionExecError::UnknownCompletion(_)
+                        | ExtensionExecError::SimulatorFailure(_)
+                ) {
+                    self.needs_full_flush = true;
+                }
+                Err(err)
+            }
+        }
+    }
+
     /// Restores all already-committed chunks in reverse order. Returns `Err` (and latches
     /// `SimulatorFailure` / `UnknownCompletion`) if any restoration write fails.
     fn rollback_committed(&mut self) -> Result<(), ExtensionExecError> {
         let rollbacks = std::mem::take(&mut self.committed_rollbacks);
+        if !rollbacks.is_empty() {
+            self.wrote_ram = true;
+            self.needs_full_flush = true;
+        }
         for (j, (vaddr, paddr, width, orig)) in rollbacks.into_iter().enumerate().rev() {
             match self.raw_write(vaddr, paddr, width, &orig) {
                 Ok(_) => {}
@@ -884,9 +993,12 @@ impl<'a> HartExtensionHost<'a> {
         }
 
         let effects_checkpoint = self.staged_memory_effects.len();
+        let mut tracker = CommittedWriteTracker::<16>::begin(self.core);
         for (i, &(vaddr, paddr, width, bytes)) in stores.iter().enumerate() {
             match self.raw_write(vaddr, paddr, width, &bytes) {
                 Ok((issued, padded)) => {
+                    self.wrote_ram = true;
+                    tracker.push(paddr, width);
                     self.committed_rollbacks
                         .push((vaddr, paddr, width, snapshots[i]));
                     if self.core.memory_journal.is_some() {
@@ -902,20 +1014,24 @@ impl<'a> HartExtensionHost<'a> {
                     }
                 }
                 Err(ExtensionExecError::UnknownCompletion(msg)) => {
+                    self.wrote_ram = true;
+                    self.needs_full_flush = true;
                     return Err(self.latch_unknown(msg));
                 }
                 Err(ExtensionExecError::Trap { cause, tval }) => {
+                    self.needs_full_flush = true;
                     self.staged_memory_effects.truncate(effects_checkpoint);
                     self.rollback_committed()?;
                     return Err(ExtensionExecError::Trap { cause, tval });
                 }
                 Err(other) => {
+                    self.needs_full_flush = true;
                     self.staged_memory_effects.truncate(effects_checkpoint);
                     return Err(other);
                 }
             }
         }
-        self.wrote_ram = true;
+        tracker.finish(self);
         Ok(())
     }
 
@@ -971,21 +1087,7 @@ impl<'a> HartExtensionHost<'a> {
     ///   snapshot original backing bytes first and roll back in reverse order on any fault.
     fn commit_pending_stores(&mut self) -> Result<(), ExtensionExecError> {
         if self.pending_stores.len() == 1 && self.committed_rollbacks.is_empty() {
-            let (vaddr, paddr, width, bytes) = self.pending_stores.pop().unwrap();
-            let (issued, padded) = self.raw_write(vaddr, paddr, width, &bytes)?;
-            self.wrote_ram = true;
-            if self.core.memory_journal.is_some() {
-                self.staged_memory_effects.push(MemoryEffect {
-                    guest_address: vaddr,
-                    issued_address: Some(issued),
-                    width,
-                    read: None,
-                    write: Some(padded),
-                    atomic: None,
-                    implicit: false,
-                });
-            }
-            return Ok(());
+            return self.commit_single_pending_store();
         }
         self.flush_pending_stores_with_snapshots()
     }
@@ -1400,9 +1502,12 @@ impl ExtensionHost for HartExtensionHost<'_> {
 
         // Phase 3: write chunks with atomic rollback on late TargetRejected.
         let mut local_effects = Vec::with_capacity(chunks.len());
+        let mut tracker = CommittedWriteTracker::<16>::begin(self.core);
         for (i, &(chunk, paddr)) in translated.iter().enumerate() {
             match self.raw_write(chunk.vaddr, paddr, chunk.width, &chunk.bytes) {
                 Ok((issued, padded)) => {
+                    self.wrote_ram = true;
+                    tracker.push(paddr, chunk.width);
                     self.committed_rollbacks
                         .push((chunk.vaddr, paddr, chunk.width, snapshots[i]));
                     local_effects.push(MemoryEffect {
@@ -1416,18 +1521,24 @@ impl ExtensionHost for HartExtensionHost<'_> {
                     });
                 }
                 Err(ExtensionExecError::UnknownCompletion(msg)) => {
+                    self.wrote_ram = true;
+                    self.needs_full_flush = true;
                     return Err(self.latch_unknown(msg));
                 }
                 Err(ExtensionExecError::Trap { cause, tval }) => {
+                    self.needs_full_flush = true;
                     self.rollback_committed()?;
                     return Err(ExtensionExecError::Trap { cause, tval });
                 }
-                Err(other) => return Err(other),
+                Err(other) => {
+                    self.needs_full_flush = true;
+                    return Err(other);
+                }
             }
         }
 
         // Phase 4: buffer effects until element commit or whole-instruction retirement.
-        self.wrote_ram = true;
+        tracker.finish(self);
         if self.core.memory_journal.is_some() {
             self.staged_memory_effects.extend(local_effects);
         }
@@ -1458,25 +1569,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
         if !self.pending_stores.is_empty() {
             let flush_res = if self.pending_stores.len() == 1 && self.committed_rollbacks.is_empty()
             {
-                let (vaddr, paddr, width, bytes) = self.pending_stores.pop().unwrap();
-                match self.raw_write(vaddr, paddr, width, &bytes) {
-                    Ok((issued, padded)) => {
-                        self.wrote_ram = true;
-                        if self.core.memory_journal.is_some() {
-                            self.staged_memory_effects.push(MemoryEffect {
-                                guest_address: vaddr,
-                                issued_address: Some(issued),
-                                width,
-                                read: None,
-                                write: Some(padded),
-                                atomic: None,
-                                implicit: false,
-                            });
-                        }
-                        Ok(())
-                    }
-                    Err(err) => Err(err),
-                }
+                self.commit_single_pending_store()
             } else {
                 self.flush_pending_stores_with_snapshots()
             };
@@ -1545,6 +1638,7 @@ impl RiscvCore {
                 cause: ExceptionCause::IllegalInstruction,
                 tval: self.illegal_word_tval(instruction),
                 wrote_ram: false,
+                needs_full_flush: false,
                 vs_dirty: false,
             });
         };
@@ -1553,6 +1647,7 @@ impl RiscvCore {
                 cause: ExceptionCause::IllegalInstruction,
                 tval: self.illegal_word_tval(instruction),
                 wrote_ram: false,
+                needs_full_flush: false,
                 vs_dirty: false,
             });
         };
@@ -1570,6 +1665,7 @@ impl RiscvCore {
                 cause: ExceptionCause::IllegalInstruction,
                 tval: illegal_tval,
                 wrote_ram: false,
+                needs_full_flush: false,
                 vs_dirty: false,
             });
         }
@@ -1586,6 +1682,7 @@ impl RiscvCore {
                 cause: ExceptionCause::IllegalInstruction,
                 tval: self.illegal_word_tval(instruction),
                 wrote_ram: false,
+                needs_full_flush: false,
                 vs_dirty: false,
             });
         }
@@ -1629,6 +1726,7 @@ impl RiscvCore {
             exec_result,
             gpr_destinations,
             wrote_ram,
+            needs_full_flush,
             memory_denied,
             latched_unknown,
             latched_failure,
@@ -1665,6 +1763,7 @@ impl RiscvCore {
                 data_transactions_used: 0,
                 gpr_destinations: 0,
                 wrote_ram: false,
+                needs_full_flush: false,
                 latched_memory_denied: false,
                 issued_non_reversible_read: false,
                 pending_stores: Vec::new(),
@@ -1688,7 +1787,18 @@ impl RiscvCore {
                 host.staged_memory_effects.clear();
                 host.rollback_non_ext_state();
                 host.rollback_ext_state();
-                (res, 0, false, true, None, None, None, Vec::new(), None)
+                (
+                    res,
+                    0,
+                    false,
+                    false,
+                    true,
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                    None,
+                )
             } else if let Some(delegated) = host.delegated_outcome.take() {
                 // CBO already trapped or failed; preserve latched/handler-returned
                 // UnknownCompletion / SimulatorFailure precedence over the delegated trap.
@@ -1709,6 +1819,7 @@ impl RiscvCore {
                 let final_delegated = if host.latched_unknown_completion.is_some()
                     || host.latched_simulator_failure.is_some()
                 {
+                    host.needs_full_flush = true;
                     host.rollback_non_ext_state();
                     None
                 } else {
@@ -1721,6 +1832,7 @@ impl RiscvCore {
                     res,
                     0,
                     false,
+                    host.needs_full_flush,
                     false,
                     host.latched_unknown_completion.take(),
                     host.latched_simulator_failure.take(),
@@ -1843,6 +1955,9 @@ impl RiscvCore {
                 if host.latched_unknown_completion.is_some()
                     || host.latched_simulator_failure.is_some()
                 {
+                    if host.executed_cbo {
+                        host.needs_full_flush = true;
+                    }
                     host.rollback_non_ext_state();
                     host.rollback_ext_state();
                 } else if matches!(res, Err(ExtensionExecError::ResumableTrap { .. })) {
@@ -1859,6 +1974,7 @@ impl RiscvCore {
                     res,
                     host.gpr_destinations,
                     host.wrote_ram,
+                    host.needs_full_flush,
                     false,
                     host.latched_unknown_completion,
                     host.latched_simulator_failure,
@@ -1881,6 +1997,7 @@ impl RiscvCore {
             return ExtAttempt::NotRetired(ExtNotRetiredReason::UnknownCompletion {
                 msg,
                 wrote_ram,
+                needs_full_flush,
             });
         }
         if let Some((kind, msg)) = latched_failure {
@@ -1888,6 +2005,7 @@ impl RiscvCore {
                 kind,
                 msg,
                 wrote_ram,
+                needs_full_flush,
             });
         }
         if let Err(ExtensionExecError::ResumableTrap {
@@ -1916,6 +2034,7 @@ impl RiscvCore {
                 cause: final_cause,
                 tval: final_tval,
                 wrote_ram,
+                needs_full_flush,
                 vs_dirty: desc.tracks_vs() && vs_dirty,
             });
         }
@@ -1926,6 +2045,7 @@ impl RiscvCore {
                 cause,
                 tval,
                 wrote_ram,
+                needs_full_flush,
                 vs_dirty: false,
             });
         }
@@ -1948,6 +2068,7 @@ impl RiscvCore {
                     cause,
                     tval: resolved_tval,
                     wrote_ram,
+                    needs_full_flush,
                     vs_dirty: false,
                 });
             }
@@ -1959,12 +2080,14 @@ impl RiscvCore {
                     kind: SimulatorFailureKind::Invariant,
                     msg,
                     wrote_ram,
+                    needs_full_flush,
                 });
             }
             Err(ExtensionExecError::UnknownCompletion(msg)) => {
                 return ExtAttempt::NotRetired(ExtNotRetiredReason::UnknownCompletion {
                     msg,
                     wrote_ram,
+                    needs_full_flush,
                 });
             }
         };
@@ -1982,11 +2105,13 @@ impl RiscvCore {
         self.state.regs[0] = 0;
 
         if exec_outcome.in_progress {
-            let invalidate_fast_cache = self.state.csr.take_fast_cache_invalidation() || wrote_ram;
+            let invalidate_fast_cache =
+                self.state.csr.take_fast_cache_invalidation() || needs_full_flush;
+            let invalidate_tlb = needs_full_flush;
             return ExtAttempt::NotRetired(ExtNotRetiredReason::InProgress {
                 instruction_length,
-                wrote_ram,
                 invalidate_fast_cache,
+                invalidate_tlb,
                 gpr_destinations,
             });
         }
@@ -1995,13 +2120,16 @@ impl RiscvCore {
             self.state.pc = self.state.pc.wrapping_add(u64::from(instruction_length));
         }
 
-        let invalidate_fast_cache = self.state.csr.take_fast_cache_invalidation() || wrote_ram;
+        let invalidate_fast_cache =
+            self.state.csr.take_fast_cache_invalidation() || needs_full_flush;
+        let invalidate_tlb = needs_full_flush;
         ExtAttempt::Retired {
             next_pc: self.state.pc,
             branch_taken: self.state.branch_taken,
             instruction_length,
             wrote_ram,
             invalidate_fast_cache,
+            invalidate_tlb,
             translation_epoch_changed: exec_outcome.side_effects.translation_epoch_changed,
             gpr_destinations,
         }
@@ -2024,8 +2152,8 @@ impl RiscvCore {
             ExtAttempt::Retired {
                 next_pc,
                 instruction_length,
-                wrote_ram,
                 invalidate_fast_cache,
+                invalidate_tlb,
                 gpr_destinations,
                 ..
             } => {
@@ -2045,7 +2173,7 @@ impl RiscvCore {
                 if invalidate_fast_cache {
                     self.invalidate_fast_cache();
                 }
-                if wrote_ram {
+                if invalidate_tlb {
                     self.invalidate_tlb();
                 }
 
@@ -2064,8 +2192,8 @@ impl RiscvCore {
                 ExtNotRetiredReason::DelegatedOutcome(outcome) => outcome,
                 ExtNotRetiredReason::InProgress {
                     instruction_length,
-                    wrote_ram,
                     invalidate_fast_cache,
+                    invalidate_tlb,
                     gpr_destinations,
                 } => {
                     let minstret = self.state.csr.minstret_value();
@@ -2076,7 +2204,7 @@ impl RiscvCore {
                     if invalidate_fast_cache {
                         self.invalidate_fast_cache();
                     }
-                    if wrote_ram {
+                    if invalidate_tlb {
                         self.invalidate_tlb();
                     }
 
@@ -2092,13 +2220,14 @@ impl RiscvCore {
                     cause,
                     tval,
                     wrote_ram,
+                    needs_full_flush,
                     vs_dirty,
                 } => {
                     if vs_dirty && self.state.csr.vector_state_enabled() {
                         self.state.csr.mark_vs_dirty();
                         self.state.csr.sync_xs_sd();
                     }
-                    if wrote_ram {
+                    if wrote_ram || needs_full_flush {
                         self.invalidate_fast_cache();
                         self.invalidate_tlb();
                     }
@@ -2108,15 +2237,20 @@ impl RiscvCore {
                     kind,
                     msg,
                     wrote_ram,
+                    needs_full_flush,
                 } => {
-                    if wrote_ram {
+                    if wrote_ram || needs_full_flush {
                         self.invalidate_fast_cache();
                         self.invalidate_tlb();
                     }
                     self.simulator_failure(pc_before, kind, msg)
                 }
-                ExtNotRetiredReason::UnknownCompletion { msg, wrote_ram } => {
-                    if wrote_ram {
+                ExtNotRetiredReason::UnknownCompletion {
+                    msg,
+                    wrote_ram,
+                    needs_full_flush,
+                } => {
+                    if wrote_ram || needs_full_flush {
                         self.invalidate_fast_cache();
                         self.invalidate_tlb();
                     }
@@ -2129,3 +2263,7 @@ impl RiscvCore {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "ext_exec_tests.rs"]
+mod tests;
