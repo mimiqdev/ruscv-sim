@@ -677,21 +677,26 @@ impl RiscvCore {
     }
 
     pub(crate) fn sync_csr_extension_metadata(&mut self) {
+        if self.state.csr.get_privilege() != self.state.privilege {
+            self.state.csr.set_privilege(self.state.privilege);
+        }
         let expected_misa = self.extensions.as_ref().map(|reg| reg.composed_misa());
         let expected_vs = self
             .extensions
             .as_ref()
             .is_some_and(|reg| reg.has_vector_vs());
+        let expected_xs = self.compute_xs_bits();
         if !self
             .state
             .csr
             .extension_layout_matches(expected_misa, expected_vs, self.isa)
         {
-            let xs_bits = self.compute_xs_bits();
             self.state
                 .csr
-                .set_extension_layout(expected_misa, expected_vs, xs_bits);
+                .set_extension_layout(expected_misa, expected_vs, expected_xs);
             self.state.csr.set_isa(self.isa);
+        } else if self.state.csr.xs_bits() != expected_xs {
+            self.state.csr.set_xs_bits(expected_xs);
         }
     }
 
@@ -703,7 +708,7 @@ impl RiscvCore {
             privilege: if is_debug_abstract {
                 PrivilegeMode::Machine
             } else {
-                self.state.csr.get_privilege()
+                self.state.privilege
             },
             is_debug_abstract,
             menvcfg: self.state.csr.menvcfg(),
@@ -714,30 +719,31 @@ impl RiscvCore {
     }
 
     pub(crate) fn read_csr_parts(
-        csr: &CsrFile,
+        state: &CoreState,
         extensions: Option<&Arc<crate::ext::ExtensionRegistry>>,
         ext_states: &[Box<dyn crate::ext::ExtensionState>],
         addr: u16,
         is_debug_abstract: bool,
     ) -> Result<u64, crate::csr::CsrError> {
-        let res = if is_debug_abstract {
-            csr.read_as_machine(addr)
-        } else {
-            csr.read(addr)
-        };
-        match res {
+        let csr = &state.csr;
+        if !is_debug_abstract {
+            csr.check_privilege_at(state.privilege, addr)?;
+        }
+        if state.fp_state_enabled() && crate::csr::is_fp_csr(addr) {
+            return state
+                .fp_csr_value(addr)
+                .ok_or(crate::csr::CsrError::InvalidAddress(addr));
+        }
+        match csr.read_as_machine(addr) {
             Ok(val) => Ok(val),
             Err(crate::csr::CsrError::InvalidAddress(_)) => {
-                if !is_debug_abstract {
-                    csr.check_privilege(addr)?;
-                }
                 if let Some(reg) = extensions {
                     if let Some(owner) = reg.lookup_csr_owner(addr) {
                         let ctx = crate::ext::CsrAccessContext {
                             privilege: if is_debug_abstract {
                                 PrivilegeMode::Machine
                             } else {
-                                csr.get_privilege()
+                                state.privilege
                             },
                             is_debug_abstract,
                             menvcfg: csr.menvcfg(),
@@ -761,7 +767,7 @@ impl RiscvCore {
     /// Reads any architectural or extension CSR with current-privilege checks.
     pub fn read_csr(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
         Self::read_csr_parts(
-            &self.state.csr,
+            &self.state,
             self.extensions.as_ref(),
             &self.ext_states,
             addr,
@@ -772,7 +778,7 @@ impl RiscvCore {
     /// Reads any architectural or extension CSR as an M-mode abstract access.
     pub fn read_csr_as_machine(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
         Self::read_csr_parts(
-            &self.state.csr,
+            &self.state,
             self.extensions.as_ref(),
             &self.ext_states,
             addr,
@@ -782,9 +788,7 @@ impl RiscvCore {
 
     /// Writes any architectural or extension CSR with current-privilege checks.
     pub fn write_csr(&mut self, addr: u16, value: u64) -> Result<(), crate::csr::CsrError> {
-        self.sync_csr_extension_metadata();
-        self.state.csr.check_privilege(addr)?;
-        self.write_csr_as_machine(addr, value)
+        self.write_csr_inner(addr, value, false)
     }
 
     fn begin_ext_state_tx(
@@ -825,9 +829,27 @@ impl RiscvCore {
         addr: u16,
         value: u64,
     ) -> Result<(), crate::csr::CsrError> {
+        self.write_csr_inner(addr, value, true)
+    }
+
+    fn write_csr_inner(
+        &mut self,
+        addr: u16,
+        value: u64,
+        is_debug_abstract: bool,
+    ) -> Result<(), crate::csr::CsrError> {
         self.sync_csr_extension_metadata();
+        if !is_debug_abstract {
+            self.state
+                .csr
+                .check_privilege_at(self.state.privilege, addr)?;
+        }
         if crate::csr::CsrPermission::from_address(addr) == crate::csr::CsrPermission::ReadOnly {
             return Err(crate::csr::CsrError::ReadOnly(addr));
+        }
+        if self.state.fp_state_enabled() && crate::csr::is_fp_csr(addr) {
+            self.state.set_fp_csr_value(addr, value);
+            return Ok(());
         }
         match self.state.csr.write_as_machine(addr, value) {
             Ok(()) => {
@@ -844,7 +866,7 @@ impl RiscvCore {
                     return Err(crate::csr::CsrError::InvalidAddress(addr));
                 };
                 let owner_desc = reg.extensions()[owner].descriptor();
-                let ctx = self.csr_access_context(true);
+                let ctx = self.csr_access_context(is_debug_abstract);
                 let (in_place_undo, snap) = self.begin_ext_state_tx(owner);
                 let outcome = match reg.extensions()[owner].write_csr(
                     self.ext_states[owner].as_mut(),
@@ -1170,12 +1192,6 @@ impl RiscvCore {
     /// `mstatus.FS` is Off or not. Every other address keeps the ordinary
     /// M-mode abstract CSR semantics.
     pub fn debug_read_csr(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
-        if self.state.fp_state_enabled() && crate::csr::is_fp_csr(addr) {
-            return self
-                .state
-                .fp_csr_value(addr)
-                .ok_or(crate::csr::CsrError::InvalidAddress(addr));
-        }
         self.read_csr_as_machine(addr)
     }
 
@@ -1184,10 +1200,6 @@ impl RiscvCore {
     /// A write to `fflags`, `frm` or `fcsr` takes effect under an FP profile
     /// regardless of `mstatus.FS` and leaves FS unchanged.
     pub fn debug_write_csr(&mut self, addr: u16, value: u64) -> Result<(), crate::csr::CsrError> {
-        if self.state.fp_state_enabled() && crate::csr::is_fp_csr(addr) {
-            self.state.set_fp_csr_value(addr, value);
-            return Ok(());
-        }
         self.write_csr_as_machine(addr, value)
     }
 

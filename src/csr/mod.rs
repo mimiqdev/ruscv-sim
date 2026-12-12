@@ -560,13 +560,13 @@ impl CsrFile {
 
     /// Cached 2-bit `mstatus.XS` status (`0=Off`, `1=Initial`, `2=Clean`, `3=Dirty`).
     #[inline]
-    pub fn xs_bits(&self) -> u8 {
+    pub(crate) fn xs_bits(&self) -> u8 {
         self.xs_bits
     }
 
     /// Updates the cached 2-bit `mstatus.XS` field and re-synthesizes `mstatus.XS`/`SD`.
     #[inline]
-    pub fn set_xs_bits(&mut self, bits: u8) {
+    pub(crate) fn set_xs_bits(&mut self, bits: u8) {
         self.xs_bits = bits & 0b11;
         self.sync_xs_sd();
     }
@@ -908,14 +908,18 @@ impl CsrFile {
         }
     }
 
-    /// Check if current privilege can access CSR (centralized architectural gate, ADR-0005 §2.3.2).
-    pub(crate) fn check_privilege(&self, addr: u16) -> Result<(), CsrError> {
+    /// Check if `privilege` can access CSR (centralized architectural gate, ADR-0005 §2.3.2).
+    pub(crate) fn check_privilege_at(
+        &self,
+        privilege: PrivilegeMode,
+        addr: u16,
+    ) -> Result<(), CsrError> {
         // Hypervisor/VS CSR space (addr[9:8] == 0b10) is unavailable until H-mode is implemented.
         if ((addr >> 8) & 0b11) == 0b10 {
             return Err(CsrError::InvalidAddress(addr));
         }
         let required = Self::get_required_privilege(addr);
-        if (self.privilege as u8) < (required as u8) {
+        if (privilege as u8) < (required as u8) {
             return Err(CsrError::PrivilegeViolation(addr));
         }
         // Zicntr counter gating (Privileged §3.1.11, §4.1.7):
@@ -926,7 +930,7 @@ impl CsrFile {
             unprivileged::CYCLE | unprivileged::TIME | unprivileged::INSTRET
         ) {
             let bit = 1u64 << (addr - unprivileged::CYCLE);
-            let allowed = match self.privilege {
+            let allowed = match privilege {
                 PrivilegeMode::Machine => true,
                 PrivilegeMode::Supervisor => (self.csrs.mcounteren & bit) != 0,
                 PrivilegeMode::User => (self.csrs.mcounteren & self.csrs.scounteren & bit) != 0,
@@ -937,7 +941,7 @@ impl CsrFile {
         }
         // Sstc §2.1: S-mode access to `stimecmp` requires both
         // `menvcfg.STCE == 1` and `mcounteren.TM == 1`. M-mode is always allowed.
-        if addr == supervisor::STIMECMP && self.privilege == PrivilegeMode::Supervisor {
+        if addr == supervisor::STIMECMP && privilege == PrivilegeMode::Supervisor {
             const TM_BIT: u64 = 1 << 1;
             if !self.sstc_enabled() || (self.csrs.mcounteren & TM_BIT) == 0 {
                 return Err(CsrError::PrivilegeViolation(addr));
@@ -945,12 +949,17 @@ impl CsrFile {
         }
         // TVM = 1 makes an S-mode access to satp illegal.
         if addr == supervisor::SATP
-            && self.privilege == PrivilegeMode::Supervisor
+            && privilege == PrivilegeMode::Supervisor
             && self.mstatus() & mstatus::TVM != 0
         {
             return Err(CsrError::PrivilegeViolation(addr));
         }
         Ok(())
+    }
+
+    /// Check if current privilege can access CSR (centralized architectural gate, ADR-0005 §2.3.2).
+    pub(crate) fn check_privilege(&self, addr: u16) -> Result<(), CsrError> {
+        self.check_privilege_at(self.privilege, addr)
     }
 
     /// The whole `mstatus` register, independent of the current privilege.

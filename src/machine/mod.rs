@@ -482,7 +482,7 @@ impl MachineInspection {
     /// with current-privilege checks.
     pub fn read_csr(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
         RiscvCore::read_csr_parts(
-            &self.hart.csr,
+            &self.hart,
             self.extensions.as_ref(),
             &self.ext_states,
             addr,
@@ -494,7 +494,7 @@ impl MachineInspection {
     /// as an M-mode abstract access.
     pub fn read_csr_as_machine(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
         RiscvCore::read_csr_parts(
-            &self.hart.csr,
+            &self.hart,
             self.extensions.as_ref(),
             &self.ext_states,
             addr,

@@ -35,6 +35,7 @@ struct CountingExtState {
     ctrl: u64,
     read_side_effects: u64,
     xs: ExtensionStatus,
+    last_write_ctx: Option<(PrivilegeMode, bool)>,
 }
 
 impl ExtensionState for CountingExtState {
@@ -95,6 +96,7 @@ impl IsaExtension for CountingExt {
             ctrl: 11,
             read_side_effects: 0,
             xs: ExtensionStatus::Initial,
+            last_write_ctx: None,
         })
     }
 
@@ -139,12 +141,13 @@ impl IsaExtension for CountingExt {
         state: &mut dyn ExtensionState,
         addr: u16,
         value: u64,
-        _ctx: CsrAccessContext,
+        ctx: CsrAccessContext,
     ) -> Result<CsrWriteOutcome, CsrError> {
         let st = state
             .as_any_mut()
             .downcast_mut::<CountingExtState>()
             .unwrap();
+        st.last_write_ctx = Some((ctx.privilege, ctx.is_debug_abstract));
         match addr {
             CSR_CTRL => {
                 // Mutate first, then fail on sentinel to prove Hart atomic rollback.
@@ -420,5 +423,78 @@ fn extension_csr_rw_xs_synthesis_trap_rollback_and_reset() {
     assert_eq!(
         core.read_csr(machine::MSTATUS).unwrap() & (mstatus::VS | mstatus::XS | mstatus::SD),
         mstatus::XS_INITIAL
+    );
+}
+
+#[test]
+fn csr_helpers_use_live_privilege_non_debug_ctx_resync_xs_and_support_fp_csrs() {
+    let clones = Arc::new(AtomicUsize::new(0));
+    let mem = Arc::new(Mutex::new(SimpleMemory::new(0x1000)));
+    // 0: csrr x10, mstatus
+    mem.lock()
+        .unwrap()
+        .write_word(0, enc_csr(0b010, 10, machine::MSTATUS, 0))
+        .unwrap();
+    let mut core = RiscvCore::new(mem.clone(), mem);
+    core.set_isa_profile(IsaProfile::Rv64imafd).unwrap();
+    core.set_extensions(vec![CountingExt::new(clones)], CompositionRoute::Bounded)
+        .expect("install custom XS extension");
+    core.reset(0, 0);
+
+    // P2-1: Architectural FP CSRs (`fflags`, `frm`, `fcsr`) work via `read_csr*`/`write_csr*`.
+    core.write_csr(0x002, 0b011).unwrap();
+    assert_eq!(core.read_csr(0x002).unwrap(), 0b011);
+    assert_eq!(core.read_csr_as_machine(0x003).unwrap(), 0b011 << 5);
+    core.write_csr_as_machine(0x001, 0b1_0101).unwrap();
+    assert_eq!(core.read_csr(0x001).unwrap(), 0b1_0101);
+
+    // P1-1: Mutating `CoreState::privilege` without stepping must immediately enforce
+    // U-mode privilege checks in `read_csr`/`write_csr` AND pass `is_debug_abstract == false`
+    // with `PrivilegeMode::User` to extension `write_csr`.
+    core.state_mut().privilege = PrivilegeMode::User;
+    assert_eq!(
+        core.read_csr(machine::MSTATUS),
+        Err(CsrError::PrivilegeViolation(machine::MSTATUS))
+    );
+    assert_eq!(
+        core.write_csr(machine::MSCRATCH, 1),
+        Err(CsrError::PrivilegeViolation(machine::MSCRATCH))
+    );
+    core.write_csr(CSR_CTRL, 2).unwrap();
+    let st = core
+        .ext_state(0)
+        .as_any()
+        .downcast_ref::<CountingExtState>()
+        .unwrap();
+    assert_eq!(st.last_write_ctx, Some((PrivilegeMode::User, false)));
+    core.write_csr_as_machine(CSR_CTRL, 1).unwrap();
+    let st = core
+        .ext_state(0)
+        .as_any()
+        .downcast_ref::<CountingExtState>()
+        .unwrap();
+    assert_eq!(st.last_write_ctx, Some((PrivilegeMode::Machine, true)));
+
+    // P1-2: Restoring an earlier `CoreState` snapshot (`XS = Initial`) while extension state
+    // has since transitioned to `Dirty` must resync `mstatus.XS`/`SD` before executing a turn.
+    core.state_mut().privilege = PrivilegeMode::Machine;
+    let snap = core.state().clone();
+    assert_eq!(
+        snap.csr.read_as_machine(machine::MSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
+        mstatus::XS_INITIAL
+    );
+    core.write_csr(CSR_CTRL, 3).unwrap();
+    assert_eq!(
+        core.read_csr(machine::MSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
+        mstatus::XS_DIRTY | mstatus::SD
+    );
+    *core.state_mut() = snap;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(
+        core.state().regs[10] & (mstatus::XS | mstatus::SD),
+        mstatus::XS_DIRTY | mstatus::SD
     );
 }
