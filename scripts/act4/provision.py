@@ -52,9 +52,12 @@ def verify_upstream(upstream_dir: Path, pins: dict, *, allow_clone: bool = True)
     head = subprocess.check_output(["git", "-C", str(upstream_dir), "rev-parse", "HEAD"], text=True).strip()
     if head != commit:
         raise ValueError(f"ACT4 commit mismatch: expected {commit}, got {head}")
-    diff_rc = subprocess.run(["git", "-C", str(upstream_dir), "diff", "--quiet", "HEAD"]).returncode
-    if diff_rc != 0:
-        raise ValueError(f"ACT4 upstream checkout has modified tracked files at {upstream_dir}")
+    status_out = subprocess.check_output(
+        ["git", "-C", str(upstream_dir), "status", "--porcelain", "--untracked-files=all"],
+        text=True,
+    )
+    if status_out.strip():
+        raise ValueError(f"ACT4 upstream checkout is dirty at {upstream_dir}: {status_out.strip()}")
 
     for rel_path, expected_sha in act4["dependency_files_sha256"].items():
         target = upstream_dir / rel_path
