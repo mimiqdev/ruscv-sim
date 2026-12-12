@@ -2,7 +2,10 @@
 
 use super::observation::MemoryEffect;
 use super::trap::{ExceptionCause, Trap};
-use super::{translation, InstructionRetired, RiscvCore, SimulatorFailureKind, StepOutcome};
+use super::{
+    translation, RiscvCore, SimulatorFailureKind, SingleStepRetirePlan, SingleStepTlbInvalidation,
+    StepOutcome,
+};
 use crate::decode::{DecodedInstruction, Opcode};
 use crate::fpu::Fpr;
 use crate::isa::rva23::CboOp;
@@ -106,29 +109,18 @@ impl RiscvCore {
         instruction_length: u8,
         gpr_destination: Option<u8>,
     ) -> StepOutcome {
-        let debugging = self.debug_word.is_some();
-        self.state.instruction_length = instruction_length;
-        self.state.pc = self.state.pc.wrapping_add(u64::from(instruction_length));
-        self.state.regs[0] = 0;
-        let minstret = if debugging {
-            self.state.csr.minstret_value()
-        } else {
-            self.state.csr.increment_minstret()
-        };
-        if !debugging {
-            self.state.csr.increment_mcycle();
-        }
-        self.gpr_destinations = gpr_destination.filter(|&d| d != 0).map_or(0, |d| 1u32 << d);
-        let privilege = self.state.privilege;
-        StepOutcome::InstructionRetired(InstructionRetired {
-            pc: pc_before,
-            next_pc: self.state.pc,
+        self.finalize_single_step_retirement(SingleStepRetirePlan {
+            pc_before,
             instruction,
             instruction_length,
-            privilege,
-            next_privilege: privilege,
-            minstret,
+            gpr_destinations: Self::gpr_destination_mask(gpr_destination),
             explicit_minstret_write: false,
+            explicit_mcycle_write: false,
+            invalidate_fast_cache: false,
+            tlb_invalidation: SingleStepTlbInvalidation::None,
+            is_lr: false,
+            allow_wfi_wait: false,
+            staged: None,
         })
     }
 
