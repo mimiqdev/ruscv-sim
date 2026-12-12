@@ -1777,7 +1777,6 @@ impl Machine {
         core.clear_reservation();
         *core.state_mut() = state;
         core.sync_csr_extension_metadata();
-        core.sync_extension_xs();
         core.invalidate_tlb();
         Ok(())
     }

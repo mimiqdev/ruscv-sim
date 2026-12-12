@@ -2214,6 +2214,7 @@ impl RiscvCore {
                         self.state.csr.mark_vs_dirty();
                         self.state.csr.sync_xs_sd();
                     }
+                    self.sync_extension_xs();
                     if wrote_ram || needs_full_flush {
                         self.invalidate_fast_cache();
                         self.invalidate_tlb();

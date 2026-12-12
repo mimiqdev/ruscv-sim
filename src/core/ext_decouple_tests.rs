@@ -489,6 +489,15 @@ fn csr_helpers_use_live_privilege_non_debug_ctx_resync_xs_and_support_fp_csrs() 
         mstatus::XS_DIRTY | mstatus::SD
     );
     *core.state_mut() = snap;
+    // P2-3: Even before stepping a turn, `read_csr(MSTATUS/SSTATUS)` overlays live XS/SD.
+    assert_eq!(
+        core.read_csr(machine::MSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
+        mstatus::XS_DIRTY | mstatus::SD
+    );
+    assert_eq!(
+        core.read_csr(supervisor::SSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
+        mstatus::XS_DIRTY | mstatus::SD
+    );
     assert!(matches!(
         core.step_outcome(),
         StepOutcome::InstructionRetired(_)

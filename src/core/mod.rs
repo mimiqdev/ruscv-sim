@@ -655,20 +655,27 @@ impl RiscvCore {
         crate::ext::ExtensionStatus::from_bits(u64::from(self.compute_xs_bits()))
     }
 
-    pub(crate) fn compute_xs_bits(&self) -> u8 {
-        let Some(reg) = &self.extensions else {
+    fn compute_xs_bits_from(
+        extensions: Option<&Arc<crate::ext::ExtensionRegistry>>,
+        ext_states: &[Box<dyn crate::ext::ExtensionState>],
+    ) -> u8 {
+        let Some(reg) = extensions else {
             return 0;
         };
         if !reg.has_xs_extensions() {
             return 0;
         }
         let mut agg = crate::ext::ExtensionStatus::Off;
-        for (ext, state) in reg.extensions().iter().zip(self.ext_states.iter()) {
+        for (ext, state) in reg.extensions().iter().zip(ext_states.iter()) {
             if ext.descriptor().tracks_xs() {
                 agg = agg.aggregate(state.xs_status());
             }
         }
         agg as u8
+    }
+
+    pub(crate) fn compute_xs_bits(&self) -> u8 {
+        Self::compute_xs_bits_from(self.extensions.as_ref(), &self.ext_states)
     }
 
     pub(crate) fn sync_extension_xs(&mut self) {
@@ -735,7 +742,26 @@ impl RiscvCore {
                 .ok_or(crate::csr::CsrError::InvalidAddress(addr));
         }
         match csr.read_as_machine(addr) {
-            Ok(val) => Ok(val),
+            Ok(mut val) => {
+                if matches!(addr, machine::MSTATUS | crate::csr::supervisor::SSTATUS) {
+                    let live_xs = Self::compute_xs_bits_from(extensions, ext_states);
+                    if live_xs != csr.xs_bits() {
+                        val = (val & !crate::csr::mstatus::XS)
+                            | (u64::from(live_xs) << crate::csr::mstatus::XS_SHIFT);
+                        let fs_dirty =
+                            (val & crate::csr::mstatus::FS) == crate::csr::mstatus::FS_DIRTY;
+                        let vs_dirty =
+                            (val & crate::csr::mstatus::VS) == crate::csr::mstatus::VS_DIRTY;
+                        let xs_dirty = live_xs == 0b11;
+                        if fs_dirty || vs_dirty || xs_dirty {
+                            val |= crate::csr::mstatus::SD;
+                        } else {
+                            val &= !crate::csr::mstatus::SD;
+                        }
+                    }
+                }
+                Ok(val)
+            }
             Err(crate::csr::CsrError::InvalidAddress(_)) => {
                 if let Some(reg) = extensions {
                     if let Some(owner) = reg.lookup_csr_owner(addr) {
