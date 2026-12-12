@@ -1,0 +1,359 @@
+"""Offline unit tests for scripts/act4 declarative harness."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from accounting import (  # noqa: E402
+    FAILURE,
+    FOOTER,
+    HEADER,
+    classify_cli_output,
+    create_corrupt_elf,
+    evaluate_report,
+    parse_test_list_md,
+    va_to_elf_file_offset,
+)
+from config_gen import (  # noqa: E402
+    build_udb_config,
+    derive_sail_config,
+    generate_selection_configs,
+    load_selections,
+    strip_jsonc_comments,
+    validate_selection,
+)
+from provision import load_pins  # noqa: E402
+
+
+def _cli_stdout(
+    *,
+    exit_code: int = 0,
+    cycles: int = 123,
+    final_pc: str = "0x0000000080000040",
+    status: str = "SUCCESS",
+    error: str | None = None,
+    prefix: str = "",
+    suffix: str = "",
+) -> str:
+    body = [
+        HEADER,
+        f"Exit Code:  {exit_code}",
+        f"Cycles:     {cycles}",
+        f"Final PC:   {final_pc}",
+        f"Status:     {status}",
+    ]
+    if error is not None:
+        body.append(f"Error:      {error}")
+    body.append(FOOTER)
+    return prefix + "\n".join(body) + "\n" + suffix
+
+
+def _synthetic_elf64(vaddr: int = 0x80000000, offset: int = 0x1000, payload: bytes = b"\x00" * 64) -> bytes:
+    phoff = 64
+    ehsize = 64
+    phentsize = 56
+    phnum = 1
+    header = bytearray(ehsize)
+    header[0:16] = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+    struct.pack_into("<HHIQQQIHHHHHH", header, 16, 2, 0xF3, 1, vaddr, phoff, 0, 0, ehsize, phentsize, phnum, 64, 0, 0)
+    phdr = struct.pack("<IIQQQQQQ", 1, 7, offset, vaddr, vaddr, len(payload), len(payload), 0x1000)
+    pad = b"\x00" * (offset - (ehsize + phentsize))
+    return bytes(header) + phdr + pad + payload
+
+
+class PinsAndSelectionsTests(unittest.TestCase):
+    def test_pins_schema_and_hashes(self) -> None:
+        pins = load_pins()
+        self.assertEqual(pins["schema_version"], 1)
+        self.assertRegex(pins["act4"]["commit"], r"^[0-9a-f]{40}$")
+        self.assertEqual(pins["act4"]["act_version"], "0.3.0")
+        for rel, sha in pins["act4"]["dependency_files_sha256"].items():
+            self.assertTrue(rel)
+            self.assertRegex(sha, r"^[0-9a-f]{64}$")
+        for tool in ("sail", "gcc"):
+            self.assertRegex(pins[tool]["sha256"], r"^[0-9a-f]{64}$")
+            self.assertTrue(pins[tool]["url"].startswith("https://"))
+
+    def test_selections_cover_base_and_rva23(self) -> None:
+        selections = load_selections()
+        expected = {
+            "rv64i",
+            "rv64m",
+            "rv64a",
+            "rv64zca",
+            "rv64fd",
+            "rv64zcd",
+            "rv64priv",
+            "rva23-bitmanip",
+            "rva23-cmop-cond",
+            "rva23-fp",
+            "rva23-sys-misalign",
+            "rva23-priv",
+        }
+        self.assertEqual(set(selections.keys()), expected)
+
+    def test_validate_selection_rejects_bad_profile(self) -> None:
+        selections = load_selections()
+        bad = dict(selections["rv64i"], isa_profile="rv64invalid")
+        with self.assertRaises(ValueError):
+            validate_selection(bad)
+
+    def test_validate_selection_rejects_empty_extensions(self) -> None:
+        selections = load_selections()
+        bad = dict(selections["rv64i"], act_extensions=[])
+        with self.assertRaises(ValueError):
+            validate_selection(bad)
+
+
+class CliClassificationTests(unittest.TestCase):
+    def test_pass_and_fail_classification(self) -> None:
+        ok = classify_cli_output(_cli_stdout(prefix="uart noise\n"), "", 0)
+        self.assertEqual(ok["classification"], "guest-pass")
+        fail = classify_cli_output(_cli_stdout(exit_code=1, status="FAILED"), "", 1)
+        self.assertEqual(fail["classification"], "guest-fail")
+
+    def test_fail_closed_rejections(self) -> None:
+        self.assertEqual(classify_cli_output("", "", 0, timed_out=True)["reason"], "host-timeout")
+        self.assertEqual(classify_cli_output(_cli_stdout(), "warn", 0)["reason"], "simulator-stderr")
+        self.assertEqual(classify_cli_output(_cli_stdout(), "", -11)["reason"], "missing-returncode-or-process-signal")
+        self.assertEqual(
+            classify_cli_output(_cli_stdout(status="TIMEOUT", exit_code=1), "", 1)["reason"],
+            "cycle-timeout",
+        )
+        self.assertEqual(
+            classify_cli_output(_cli_stdout(exit_code=256, status="FAILED"), "", 0)["reason"],
+            "guest-failure-with-zero-process-status",
+        )
+        self.assertEqual(
+            classify_cli_output(_cli_stdout(exit_code=2, status="FAILED"), "", 1)["reason"],
+            "exit-code-returncode-mismatch",
+        )
+        self.assertEqual(
+            classify_cli_output(_cli_stdout(suffix="trailing\n"), "", 0)["reason"],
+            "unterminated-or-nonterminal-result-block",
+        )
+        self.assertEqual(
+            classify_cli_output(_cli_stdout(cycles=100), "", 0, max_cycles=50)["reason"],
+            "numeric-field-out-of-range",
+        )
+
+
+class AccountingFailClosedTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.selection = {**load_selections()["rv64i"], "expected_tests": 2}
+
+    def _base_kwargs(self) -> dict:
+        return {
+            "selection": self.selection,
+            "act4_commit": "0c9b3c90f4b0e0bd4c9c86bfb86422cdb3779fa2",
+            "sail_version": "0.17.1",
+            "act_returncode": 0,
+            "discovered": 2,
+            "generated_elfs": ["rv64i/I/a.elf", "rv64i/I/b.elf"],
+            "results": [
+                {"elf": "rv64i/I/a.elf", "classification": "guest-pass", "reason": None},
+                {"elf": "rv64i/I/b.elf", "classification": "guest-pass", "reason": None},
+            ],
+            "corrupt_control": {"classification": "guest-fail", "reason": None},
+            "elapsed_s": 1.25,
+        }
+
+    def test_happy_path(self) -> None:
+        report = evaluate_report(**self._base_kwargs())
+        self.assertTrue(report["success"])
+        self.assertEqual(report["passed"], 2)
+        self.assertEqual(report["failed"], 0)
+        self.assertTrue(report["corrupt_control"]["control_ok"])
+
+    def test_rejects_missing_elf(self) -> None:
+        kw = self._base_kwargs()
+        kw["generated_elfs"] = ["a.elf"]
+        kw["results"] = [{"elf": "a.elf", "classification": "guest-pass", "reason": None}]
+        report = evaluate_report(**kw)
+        self.assertFalse(report["success"])
+
+    def test_rejects_corrupt_control_passing(self) -> None:
+        kw = self._base_kwargs()
+        kw["corrupt_control"] = {"classification": "guest-pass", "reason": None}
+        report = evaluate_report(**kw)
+        self.assertFalse(report["success"])
+        self.assertFalse(report["corrupt_control"]["control_ok"])
+
+    def test_rejects_guest_failure_and_act_failure(self) -> None:
+        kw = self._base_kwargs()
+        kw["act_returncode"] = 1
+        kw["results"][1] = {"elf": "b.elf", "classification": FAILURE, "reason": "cycle-timeout"}
+        report = evaluate_report(**kw)
+        self.assertFalse(report["success"])
+        self.assertEqual(report["passed"], 1)
+        self.assertEqual(report["failed"], 1)
+
+    def test_parse_test_list_md(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "test_list.md"
+            p.write_text("# Selected tests for rv64i\n\n| Suite | Tests |\n| ----- | ----: |\n| I     |    51 |\n")
+            self.assertEqual(parse_test_list_md(p), {"I": 51})
+
+
+class CorruptElfMutationTests(unittest.TestCase):
+    def test_va_to_file_offset_and_bit_flip(self) -> None:
+        payload = bytes(range(64))
+        elf = _synthetic_elf64(vaddr=0x80000000, offset=0x1000, payload=payload)
+        self.assertEqual(va_to_elf_file_offset(elf, 0x80000008), 0x1008)
+        with self.assertRaises(ValueError):
+            va_to_elf_file_offset(elf, 0x90000000)
+        with self.assertRaises(ValueError):
+            va_to_elf_file_offset(b"not an elf", 0x80000000)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.elf"
+            dst = Path(tmp) / "corrupt.elf"
+            src.write_bytes(elf)
+            with mock.patch("accounting.find_symbol_va", return_value=0x80000000):
+                info = create_corrupt_elf(src, dst, "riscv64-unknown-elf-nm")
+            self.assertEqual(info["address"], "0x80000008")
+            self.assertEqual(info["file_offset"], 0x1008)
+            self.assertEqual(info["before"] ^ 1, info["after"])
+            self.assertEqual(src.read_bytes(), elf)
+            self.assertEqual(dst.read_bytes()[0x1008], info["after"])
+
+
+class ConfigGenerationTests(unittest.TestCase):
+    def _sample_sail_template(self) -> str:
+        return """{
+  // header comment with URL inside string below
+  "$schema": "https://github.com/riscv/sail-riscv/releases/download/0.17.1/sail_riscv_config_schema.json",
+  "base": {
+    "xlen": 64,
+    "E": false,
+    "misa": {"implemented": true},
+    "medeleg": {"delegatable_bits": {"len": 64, "value": "0x0000_0000_00fc_b7FF"}},
+    "xtval_nonzero": {"software_breakpoint": true},
+    "mstatus": {"fs_legal_states": "ExtContext_FourState", "vs_legal_states": "ExtContext_FourState"}
+  },
+  "memory": {
+    "asidlen": 16,
+    "pmp": {"count": 16, "usable_count": 16},
+    "misaligned": {
+      "exceptions": {
+        "load_store": {"None": null},
+        "amo": {"None": null},
+        "lrsc": {"Some": "AccessFault"}
+      }
+    }
+  },
+  "extensions": {
+    "M": {"supported": true, "mutable_misa": true},
+    "F": {"supported": true, "mutable_misa": true, "fflags_dirty_policy": "Fflags_Dirty_Precise"},
+    "V": {"support_level": "Full", "mutable_misa": true},
+    "S": {"supported": true, "mutable_misa": true, "interrupts": {"software": {"supported": true}, "external": {"supported": true}, "timer": {"supported": true}}},
+    "Zicsr": {"supported": true},
+    "Zifencei": {"supported": true},
+    "Zicclsm": {"supported": true},
+    "Svbare": {"supported": true, "sfence_vma_illegal_if_svbare_only": true}
+  }
+}"""
+
+    def test_strip_jsonc_preserves_urls(self) -> None:
+        stripped = strip_jsonc_comments(self._sample_sail_template())
+        parsed = json.loads(stripped)
+        self.assertTrue(parsed["$schema"].startswith("https://"))
+
+    def test_derive_sail_config_rv64i_and_misaligned_tagged_union(self) -> None:
+        selections = load_selections()
+        rv64i_cfg = derive_sail_config(self._sample_sail_template(), selections["rv64i"]["sail_overrides"])
+        self.assertNotIn("$schema", rv64i_cfg)
+        self.assertFalse(rv64i_cfg["extensions"]["M"]["supported"])
+        self.assertEqual(rv64i_cfg["extensions"]["V"]["support_level"], "Disabled")
+        self.assertEqual(rv64i_cfg["base"]["mstatus"]["fs_legal_states"], "ExtContext_Off")
+        self.assertEqual(rv64i_cfg["base"]["mstatus"]["vs_legal_states"], "ExtContext_Off")
+        self.assertEqual(rv64i_cfg["base"]["medeleg"]["delegatable_bits"]["value"], "0x0000_0000_0000_B3FF")
+        self.assertEqual(rv64i_cfg["memory"]["misaligned"]["exceptions"]["load_store"], {"Some": "AlignmentException"})
+
+        misalign_cfg = derive_sail_config(
+            self._sample_sail_template(),
+            selections["rva23-sys-misalign"]["sail_overrides"],
+        )
+        self.assertEqual(misalign_cfg["memory"]["misaligned"]["exceptions"]["load_store"], {"None": None})
+        self.assertEqual(misalign_cfg["base"]["mstatus"]["fs_legal_states"], "ExtContext_FourState")
+        self.assertEqual(misalign_cfg["base"]["mstatus"]["vs_legal_states"], "ExtContext_Off")
+
+    def test_generate_selection_configs_writes_all_files(self) -> None:
+        selections = load_selections()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream = root / "upstream"
+            sail_json = upstream / "config" / "sail" / "sail-rv64-max" / "sail.json"
+            sail_json.parent.mkdir(parents=True)
+            sail_json.write_text(self._sample_sail_template(), encoding="utf-8")
+
+            cfg_dir = root / "config" / "rv64i"
+            tc = generate_selection_configs(
+                selections["rv64i"],
+                cfg_dir,
+                upstream,
+                compiler_exe=Path("/opt/gcc/bin/riscv64-unknown-elf-gcc"),
+                objdump_exe=Path("/opt/gcc/bin/riscv64-unknown-elf-objdump"),
+                ref_model_exe=Path("/opt/sail/bin/sail_riscv_sim"),
+            )
+            self.assertTrue(tc.is_file())
+            for fname in ("dut.yaml", "sail.json", "rvmodel_macros.h", "link.ld", "test_config.yaml"):
+                self.assertTrue((cfg_dir / fname).is_file(), fname)
+            udb = build_udb_config(selections["rv64i"])
+            self.assertEqual(udb["name"], "rv64i")
+            self.assertEqual(udb["params"]["MXLEN"], 64)
+
+    def test_evaluate_report_fails_closed_on_expected_tests_and_test_dirs_mismatch(self) -> None:
+        sel = {
+            "name": "rva23-fp",
+            "isa_profile": "rva23-scalar",
+            "expected_tests": 40,
+            "test_dirs": ["tests/rv64i/Zfa", "tests/rv64i/Zfhmin"],
+        }
+        good_res = {"elf": "rv64i/Zfa/Zfa-fleq.s-00.elf", "classification": "guest-pass", "reason": "ok"}
+        corrupt = {"classification": "guest-fail", "reason": "exit 1"}
+
+        # Count mismatch (discovered 1 != expected 40) must fail closed.
+        rep = evaluate_report(
+            selection=sel,
+            act4_commit="0c9b3c90f4b0e0bd4c9c86bfb86422cdb3779fa2",
+            sail_version="0.17.1",
+            act_returncode=0,
+            discovered=1,
+            generated_elfs=["rv64i/Zfa/Zfa-fleq.s-00.elf"],
+            results=[good_res],
+            corrupt_control=corrupt,
+            elapsed_s=0.1,
+        )
+        self.assertFalse(rep["success"])
+        self.assertTrue(any("expected=40, discovered=1" in e for e in rep["errors"]), rep["errors"])
+
+        # Out-of-scope ELF outside declared test_dirs must fail closed.
+        sel_one = {**sel, "expected_tests": 1}
+        bad_elf = "rv64i/I/I-add-00.elf"
+        rep2 = evaluate_report(
+            selection=sel_one,
+            act4_commit="0c9b3c90f4b0e0bd4c9c86bfb86422cdb3779fa2",
+            sail_version="0.17.1",
+            act_returncode=0,
+            discovered=1,
+            generated_elfs=[bad_elf],
+            results=[{"elf": bad_elf, "classification": "guest-pass", "reason": "ok"}],
+            corrupt_control=corrupt,
+            elapsed_s=0.1,
+        )
+        self.assertFalse(rep2["success"])
+        self.assertTrue(any("outside declared test_dirs" in e for e in rep2["errors"]), rep2["errors"])
+
+
+if __name__ == "__main__":
+    unittest.main()

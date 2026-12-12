@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "act4": {
+    "repository": "https://github.com/riscv/riscv-arch-test",
+    "commit": "0c9b3c90f4b0e0bd4c9c86bfb86422cdb3779fa2",
+    "act_version": "0.3.0",
+    "dependency_files_sha256": {
+      "pyproject.toml": "44b080fc4c2db27c14cce37cdf37ac8e77822a3ba52195531bc275cf14706a67",
+      "uv.lock": "851c55eac28db93db74875799c450b01aa5ffdc0d61a1ae8079a0a536575724e",
+      "framework/pyproject.toml": "3595c44531f886d2333a09129ca552890d788d3b06a65aecdf59e6d4b0484f4f"
+    }
+  },
+  "uv": {
+    "version": "0.13.13"
+  },
+  "sail": {
+    "version": "0.17.1",
+    "url": "https://github.com/riscv/sail-riscv/releases/download/0.17.1/sail-riscv-Linux-x86_64.tar.gz",
+    "sha256": "840cc6e51834ad9ef2906bb96f948aee6d5e18ddbe6d40fc30310c58b9d8893d"
+  },
+  "gcc": {
+    "version": "2025.07.16",
+    "url": "https://github.com/riscv-collab/riscv-gnu-toolchain/releases/download/2025.07.16/riscv64-elf-ubuntu-22.04-gcc-nightly-2025.07.16-nightly.tar.xz",
+    "sha256": "ac2f8e84071c8bfc6b8a7ff1c4023c840e43ef6ed5072394d80a050907b9c8cb"
+  }
+}

@@ -1,0 +1,268 @@
+"""Declarative UDB, Sail 0.17.1, and ACT4 0.3.0 config generation."""
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+import shutil
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+VALID_ISA_PROFILES = frozenset({"rv64ima", "rv64imac", "rv64imafd", "rv64imafdc", "rva23-scalar"})
+
+DEFAULT_UDB_PARAMS: dict = {
+    "NON_STANDARD_EXTENSION_IMPLEMENTED": False,
+    "MEI_INTR_IMPL": False,
+    "MSI_INTR_IMPL": True,
+    "MTI_INTR_IMPL": True,
+    "WFI_FINITE": True,
+    "WFI_U_MODE": False,
+    "MXLEN": 64,
+    "PRECISE_SYNCHRONOUS_EXCEPTIONS": True,
+    "TRAP_ON_ECALL_FROM_M": True,
+    "TRAP_ON_EBREAK": True,
+    "MARCHID_IMPLEMENTED": False,
+    "MIMPID_IMPLEMENTED": False,
+    "VENDOR_ID_BANK": 0,
+    "VENDOR_ID_OFFSET": 0,
+    "MISALIGNED_LDST": False,
+    "MISALIGNED_LDST_EXCEPTION_PRIORITY": "high",
+    "TRAP_ON_ILLEGAL_WLRL": False,
+    "TRAP_ON_UNIMPLEMENTED_INSTRUCTION": True,
+    "TRAP_ON_RESERVED_INSTRUCTION": True,
+    "TRAP_ON_UNIMPLEMENTED_CSR": True,
+    "REPORT_VA_IN_MTVAL_ON_BREAKPOINT": False,
+    "REPORT_VA_IN_MTVAL_ON_LOAD_MISALIGNED": True,
+    "REPORT_VA_IN_MTVAL_ON_STORE_AMO_MISALIGNED": True,
+    "REPORT_VA_IN_MTVAL_ON_INSTRUCTION_MISALIGNED": True,
+    "REPORT_VA_IN_MTVAL_ON_LOAD_ACCESS_FAULT": True,
+    "REPORT_VA_IN_MTVAL_ON_STORE_AMO_ACCESS_FAULT": True,
+    "REPORT_VA_IN_MTVAL_ON_INSTRUCTION_ACCESS_FAULT": True,
+    "REPORT_ENCODING_IN_MTVAL_ON_ILLEGAL_INSTRUCTION": True,
+    "MTVAL_WIDTH": 64,
+    "CONFIG_PTR_ADDRESS": 0,
+    "PMA_GRANULARITY": 3,
+    "PHYS_ADDR_WIDTH": 56,
+    "M_MODE_ENDIANNESS": "little",
+    "MISA_CSR_IMPLEMENTED": True,
+    "MTVEC_ACCESS": "rw",
+    "MTVEC_MODES": [0, 1],
+    "MTVEC_BASE_ALIGNMENT_DIRECT": 4,
+    "MTVEC_BASE_ALIGNMENT_VECTORED": 4,
+    "MTVEC_ILLEGAL_WRITE_BEHAVIOR": "retain",
+    "NUM_PMP_ENTRIES": 0,
+    "HPM_COUNTER_EN": [False] * 32,
+    "MCOUNTINHIBIT_IMPLEMENTED": True,
+    "COUNTINHIBIT_EN": [False] * 32,
+    "MCOUNTENABLE_EN": [False] * 32,
+}
+
+
+def load_selections(path: Path | None = None) -> dict[str, dict]:
+    target = path or (SCRIPTS_DIR / "selections.json")
+    data = json.loads(target.read_text(encoding="utf-8"))
+    if data.get("schema_version") != 1:
+        raise ValueError(f"Unsupported selections schema_version: {data.get('schema_version')}")
+    selections: dict[str, dict] = {}
+    for entry in data.get("selections", []):
+        name = entry.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"Invalid selection name: {entry!r}")
+        if name in selections:
+            raise ValueError(f"Duplicate selection name: {name}")
+        validate_selection(entry)
+        selections[name] = entry
+    if not selections:
+        raise ValueError("selections.json must define at least one selection")
+    return selections
+
+
+def validate_selection(entry: dict) -> None:
+    required = (
+        "name",
+        "description",
+        "isa_profile",
+        "act_extensions",
+        "expected_tests",
+        "test_dirs",
+        "include_priv_tests",
+        "exclude",
+        "max_cycles",
+        "host_timeout_s",
+        "udb_extensions",
+        "udb_params",
+        "sail_overrides",
+    )
+    for key in required:
+        if key not in entry:
+            raise ValueError(f"Selection {entry.get('name')!r} missing required key {key!r}")
+    if entry["isa_profile"] not in VALID_ISA_PROFILES:
+        raise ValueError(f"Selection {entry['name']!r} has invalid isa_profile {entry['isa_profile']!r}")
+    if not isinstance(entry["act_extensions"], list) or not entry["act_extensions"]:
+        raise ValueError(f"Selection {entry['name']!r} must have non-empty act_extensions")
+    if isinstance(entry["expected_tests"], bool) or not isinstance(entry["expected_tests"], int) or entry["expected_tests"] <= 0:
+        raise ValueError(f"Selection {entry['name']!r} expected_tests must be positive int")
+    if not isinstance(entry["test_dirs"], list) or not entry["test_dirs"]:
+        raise ValueError(f"Selection {entry['name']!r} must have non-empty test_dirs")
+    if not isinstance(entry["include_priv_tests"], bool):
+        raise ValueError(f"Selection {entry['name']!r} include_priv_tests must be bool")
+    if not isinstance(entry["max_cycles"], int) or entry["max_cycles"] <= 0:
+        raise ValueError(f"Selection {entry['name']!r} max_cycles must be positive int")
+    if not isinstance(entry["host_timeout_s"], int) or entry["host_timeout_s"] <= 0:
+        raise ValueError(f"Selection {entry['name']!r} host_timeout_s must be positive int")
+
+
+def strip_jsonc_comments(text: str) -> str:
+    """Strip `//` and `/* ... */` comments outside JSON string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_string = False
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _is_tagged_union(node: object) -> bool:
+    return isinstance(node, dict) and len(node) == 1 and next(iter(node)) in ("Some", "None")
+
+
+def _deep_merge(base: dict, overrides: dict) -> dict:
+    for key, value in overrides.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict) and not _is_tagged_union(value) and not _is_tagged_union(base.get(key)):
+            _deep_merge(base[key], value)
+        else:
+            base[key] = copy.deepcopy(value)
+    return base
+
+
+def _disable_all_sail_extensions(node: object) -> None:
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in ("supported", "mutable_misa") and isinstance(value, bool):
+                node[key] = False
+            else:
+                _disable_all_sail_extensions(value)
+
+
+def derive_sail_config(template_text: str, sail_overrides: dict) -> dict:
+    """Build a Sail 0.17.1 config from the pinned upstream template."""
+    config = json.loads(strip_jsonc_comments(template_text))
+    config.pop("$schema", None)
+    _disable_all_sail_extensions(config["extensions"])
+    config["extensions"]["V"]["support_level"] = "Disabled"
+    config["extensions"]["Zicsr"]["supported"] = True
+    config["extensions"]["Zifencei"]["supported"] = True
+    config["extensions"]["Svbare"]["sfence_vma_illegal_if_svbare_only"] = False
+    config["extensions"]["S"]["interrupts"] = {
+        "software": {"supported": False},
+        "external": {"supported": False},
+        "timer": {"supported": False},
+    }
+
+    config["base"]["xlen"] = 64
+    config["base"]["E"] = False
+    config["base"]["misa"]["implemented"] = True
+    config["base"]["medeleg"]["delegatable_bits"]["value"] = "0x0000_0000_0000_B3FF"
+    config["base"]["xtval_nonzero"]["software_breakpoint"] = False
+
+    config["memory"]["pmp"]["count"] = 0
+    config["memory"]["pmp"]["usable_count"] = 0
+    config["memory"]["asidlen"] = 0
+    config["memory"]["misaligned"]["exceptions"]["load_store"] = {"Some": "AlignmentException"}
+    config["memory"]["misaligned"]["exceptions"]["amo"] = {"Some": "AlignmentException"}
+    config["memory"]["misaligned"]["exceptions"]["lrsc"] = {"Some": "AlignmentException"}
+
+    merged = _deep_merge(config, sail_overrides)
+    exts = merged["extensions"]
+    s_on = bool(exts.get("S", {}).get("supported", False))
+    f_on = bool(exts.get("F", {}).get("supported", False))
+    v_on = exts.get("V", {}).get("support_level", "Disabled") != "Disabled"
+    mstatus_override = sail_overrides.get("base", {}).get("mstatus", {})
+    if "fs_legal_states" not in mstatus_override:
+        merged["base"]["mstatus"]["fs_legal_states"] = (
+            "ExtContext_FourState" if (s_on or f_on) else "ExtContext_Off"
+        )
+    if "vs_legal_states" not in mstatus_override:
+        merged["base"]["mstatus"]["vs_legal_states"] = (
+            "ExtContext_FourState" if (s_on or v_on) else "ExtContext_Off"
+        )
+    return merged
+
+
+def build_udb_config(selection: dict) -> dict:
+    params = copy.deepcopy(DEFAULT_UDB_PARAMS)
+    params.update(selection.get("udb_params", {}))
+    return {
+        "$schema": "config_schema.json#",
+        "kind": "architecture configuration",
+        "type": "fully configured",
+        "name": selection["name"],
+        "description": selection["description"],
+        "implemented_extensions": copy.deepcopy(selection["udb_extensions"]),
+        "params": params,
+    }
+
+
+def generate_selection_configs(
+    selection: dict,
+    config_dir: Path,
+    upstream_dir: Path,
+    *,
+    compiler_exe: Path,
+    objdump_exe: Path,
+    ref_model_exe: Path,
+) -> Path:
+    """Write `dut.yaml`, `sail.json`, `rvmodel_macros.h`, `link.ld`, and `test_config.yaml`."""
+    config_dir.mkdir(parents=True, exist_ok=True)
+
+    dut_yaml_path = config_dir / "dut.yaml"
+    dut_yaml_path.write_text(json.dumps(build_udb_config(selection), indent=2) + "\n", encoding="utf-8")
+
+    sail_template = upstream_dir / "config" / "sail" / "sail-rv64-max" / "sail.json"
+    sail_cfg = derive_sail_config(sail_template.read_text(encoding="utf-8"), selection.get("sail_overrides", {}))
+    (config_dir / "sail.json").write_text(json.dumps(sail_cfg, indent=2) + "\n", encoding="utf-8")
+
+    shutil.copyfile(SCRIPTS_DIR / "rvmodel_macros.h", config_dir / "rvmodel_macros.h")
+    shutil.copyfile(SCRIPTS_DIR / "link.ld", config_dir / "link.ld")
+
+    test_config = {
+        "name": selection["name"],
+        "compiler_exe": str(compiler_exe),
+        "objdump_exe": str(objdump_exe),
+        "ref_model_exe": str(ref_model_exe),
+        "udb_config": "dut.yaml",
+        "linker_script": "link.ld",
+        "dut_include_dir": ".",
+        "include_priv_tests": selection["include_priv_tests"],
+    }
+    test_config_path = config_dir / "test_config.yaml"
+    test_config_path.write_text(json.dumps(test_config, indent=2) + "\n", encoding="utf-8")
+    return test_config_path

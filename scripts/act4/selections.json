@@ -1,0 +1,1441 @@
+{
+  "schema_version": 1,
+  "selections": [
+    {
+      "name": "rv64i",
+      "description": "RV64I base integer ISA (51 ACT4 tests)",
+      "isa_profile": "rv64ima",
+      "act_extensions": [
+        "I"
+      ],
+      "expected_tests": 51,
+      "test_dirs": [
+        "rv64i/I"
+      ],
+      "include_priv_tests": false,
+      "exclude": [],
+      "max_cycles": 1000000,
+      "host_timeout_s": 60,
+      "workflow_timeout_minutes": 30,
+      "udb_extensions": [
+        {
+          "name": "I",
+          "version": "= 2.1"
+        },
+        {
+          "name": "Zicsr",
+          "version": "= 2.0"
+        },
+        {
+          "name": "Zifencei",
+          "version": "= 2.0.0"
+        },
+        {
+          "name": "Sm",
+          "version": "= 1.13.0"
+        }
+      ],
+      "udb_params": {},
+      "sail_overrides": {}
+    },
+    {
+      "name": "rv64m",
+      "description": "RV64M integer multiply/divide (13 ACT4 tests)",
+      "isa_profile": "rv64ima",
+      "act_extensions": [
+        "M"
+      ],
+      "expected_tests": 13,
+      "test_dirs": [
+        "rv64i/M"
+      ],
+      "include_priv_tests": false,
+      "exclude": [],
+      "max_cycles": 1000000,
+      "host_timeout_s": 60,
+      "workflow_timeout_minutes": 30,
+      "udb_extensions": [
+        {
+          "name": "I",
+          "version": "= 2.1"
+        },
+        {
+          "name": "M",
+          "version": "= 2.0"
+        },
+        {
+          "name": "Zmmul",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zicsr",
+          "version": "= 2.0"
+        },
+        {
+          "name": "Zifencei",
+          "version": "= 2.0.0"
+        },
+        {
+          "name": "Sm",
+          "version": "= 1.13.0"
+        }
+      ],
+      "udb_params": {
+        "MUTABLE_MISA_M": false
+      },
+      "sail_overrides": {
+        "extensions": {
+          "M": {
+            "supported": true
+          },
+          "Zmmul": {
+            "supported": true
+          }
+        }
+      }
+    },
+    {
+      "name": "rv64a",
+      "description": "RV64A atomics Zaamo + Zalrsc (22 ACT4 tests)",
+      "isa_profile": "rv64ima",
+      "act_extensions": [
+        "Zaamo",
+        "Zalrsc"
+      ],
+      "expected_tests": 22,
+      "test_dirs": [
+        "rv64i/Zaamo",
+        "rv64i/Zalrsc"
+      ],
+      "include_priv_tests": false,
+      "exclude": [],
+      "max_cycles": 1000000,
+      "host_timeout_s": 60,
+      "workflow_timeout_minutes": 30,
+      "udb_extensions": [
+        {
+          "name": "I",
+          "version": "= 2.1"
+        },
+        {
+          "name": "A",
+          "version": "= 2.1.0"
+        },
+        {
+          "name": "Zaamo",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zalrsc",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zicsr",
+          "version": "= 2.0"
+        },
+        {
+          "name": "Zifencei",
+          "version": "= 2.0.0"
+        },
+        {
+          "name": "Sm",
+          "version": "= 1.13.0"
+        }
+      ],
+      "udb_params": {
+        "MUTABLE_MISA_A": false,
+        "MISALIGNED_AMO": false,
+        "LRSC_RESERVATION_STRATEGY": "reserve exactly enough to cover the access",
+        "LRSC_FAIL_ON_VA_SYNONYM": false,
+        "LRSC_MISALIGNED_BEHAVIOR": "always raise access fault",
+        "LRSC_FAIL_ON_NON_EXACT_LRSC": false
+      },
+      "sail_overrides": {
+        "extensions": {
+          "A": {
+            "supported": true
+          },
+          "Zaamo": {
+            "supported": true
+          },
+          "Zalrsc": {
+            "supported": true
+          }
+        }
+      }
+    },
+    {
+      "name": "rv64zca",
+      "description": "RV64 Zca compressed integer instructions (32 ACT4 tests)",
+      "isa_profile": "rv64imac",
+      "act_extensions": [
+        "Zca"
+      ],
+      "expected_tests": 32,
+      "test_dirs": [
+        "rv64i/Zca"
+      ],
+      "include_priv_tests": false,
+      "exclude": [],
+      "max_cycles": 1000000,
+      "host_timeout_s": 60,
+      "workflow_timeout_minutes": 30,
+      "udb_extensions": [
+        {
+          "name": "I",
+          "version": "= 2.1"
+        },
+        {
+          "name": "Zca",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zicsr",
+          "version": "= 2.0"
+        },
+        {
+          "name": "Zifencei",
+          "version": "= 2.0.0"
+        },
+        {
+          "name": "Sm",
+          "version": "= 1.13.0"
+        }
+      ],
+      "udb_params": {},
+      "sail_overrides": {
+        "extensions": {
+          "Zca": {
+            "supported": true
+          }
+        }
+      }
+    },
+    {
+      "name": "rv64fd",
+      "description": "RV64 F + D single/double floating-point (200 ACT4 tests)",
+      "isa_profile": "rv64imafd",
+      "act_extensions": [
+        "F",
+        "D"
+      ],
+      "expected_tests": 200,
+      "test_dirs": [
+        "rv64i/F",
+        "rv64i/D"
+      ],
+      "include_priv_tests": false,
+      "exclude": [],
+      "max_cycles": 2000000,
+      "host_timeout_s": 90,
+      "workflow_timeout_minutes": 90,
+      "udb_extensions": [
+        {
+          "name": "I",
+          "version": "= 2.1"
+        },
+        {
+          "name": "F",
+          "version": "= 2.2.0"
+        },
+        {
+          "name": "D",
+          "version": "= 2.2.0"
+        },
+        {
+          "name": "Zicsr",
+          "version": "= 2.0"
+        },
+        {
+          "name": "Zifencei",
+          "version": "= 2.0.0"
+        },
+        {
+          "name": "Sm",
+          "version": "= 1.13.0"
+        }
+      ],
+      "udb_params": {
+        "MUTABLE_MISA_F": false,
+        "MUTABLE_MISA_D": false,
+        "HW_MSTATUS_FS_DIRTY_UPDATE": "precise",
+        "MSTATUS_FS_LEGAL_VALUES": [
+          0,
+          1,
+          2,
+          3
+        ]
+      },
+      "sail_overrides": {
+        "extensions": {
+          "F": {
+            "supported": true,
+            "fflags_dirty_policy": "Fflags_Dirty_Precise"
+          },
+          "D": {
+            "supported": true
+          }
+        }
+      }
+    },
+    {
+      "name": "rv64zcd",
+      "description": "RV64 Zcd compressed double floating-point (4 ACT4 tests)",
+      "isa_profile": "rv64imafdc",
+      "act_extensions": [
+        "Zcd"
+      ],
+      "expected_tests": 4,
+      "test_dirs": [
+        "rv64i/Zcd"
+      ],
+      "include_priv_tests": false,
+      "exclude": [],
+      "max_cycles": 1000000,
+      "host_timeout_s": 60,
+      "workflow_timeout_minutes": 30,
+      "udb_extensions": [
+        {
+          "name": "I",
+          "version": "= 2.1"
+        },
+        {
+          "name": "F",
+          "version": "= 2.2.0"
+        },
+        {
+          "name": "D",
+          "version": "= 2.2.0"
+        },
+        {
+          "name": "C",
+          "version": "= 2.0"
+        },
+        {
+          "name": "Zca",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zcd",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zicsr",
+          "version": "= 2.0"
+        },
+        {
+          "name": "Zifencei",
+          "version": "= 2.0.0"
+        },
+        {
+          "name": "Sm",
+          "version": "= 1.13.0"
+        }
+      ],
+      "udb_params": {
+        "MUTABLE_MISA_F": false,
+        "MUTABLE_MISA_D": false,
+        "MUTABLE_MISA_C": false,
+        "HW_MSTATUS_FS_DIRTY_UPDATE": "precise",
+        "MSTATUS_FS_LEGAL_VALUES": [
+          0,
+          1,
+          2,
+          3
+        ]
+      },
+      "sail_overrides": {
+        "extensions": {
+          "F": {
+            "supported": true,
+            "fflags_dirty_policy": "Fflags_Dirty_Precise"
+          },
+          "D": {
+            "supported": true
+          },
+          "Zca": {
+            "supported": true
+          },
+          "Zcd": {
+            "supported": true
+          }
+        }
+      }
+    },
+    {
+      "name": "rv64priv",
+      "description": "RV64 privileged Svbare + Sv39 suites",
+      "isa_profile": "rv64ima",
+      "act_extensions": [
+        "Svbare",
+        "Sv"
+      ],
+      "expected_tests": 44,
+      "test_dirs": [
+        "priv/Svbare",
+        "priv/Sv"
+      ],
+      "include_priv_tests": true,
+      "exclude": [],
+      "max_cycles": 2000000,
+      "host_timeout_s": 90,
+      "workflow_timeout_minutes": 60,
+      "udb_extensions": [
+        {
+          "name": "I",
+          "version": "= 2.1"
+        },
+        {
+          "name": "Zicsr",
+          "version": "= 2.0"
+        },
+        {
+          "name": "Zifencei",
+          "version": "= 2.0.0"
+        },
+        {
+          "name": "Sm",
+          "version": "= 1.13.0"
+        },
+        {
+          "name": "U",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "S",
+          "version": "= 1.13.0"
+        },
+        {
+          "name": "Svbare",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Sv39",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Svadu",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Sstvecd",
+          "version": "= 1.0.0"
+        }
+      ],
+      "udb_params": {
+        "UXLEN": [
+          64
+        ],
+        "SXLEN": [
+          64
+        ],
+        "MUTABLE_MISA_U": false,
+        "MUTABLE_MISA_S": false,
+        "U_MODE_ENDIANNESS": "little",
+        "S_MODE_ENDIANNESS": "little",
+        "ASID_WIDTH": 0,
+        "SATP_MODE_BARE": true,
+        "SEI_INTR_IMPL": true,
+        "SSI_INTR_IMPL": true,
+        "STI_INTR_IMPL": true,
+        "REPORT_VA_IN_MTVAL_ON_LOAD_PAGE_FAULT": true,
+        "REPORT_VA_IN_MTVAL_ON_STORE_AMO_PAGE_FAULT": true,
+        "REPORT_VA_IN_MTVAL_ON_INSTRUCTION_PAGE_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_BREAKPOINT": false,
+        "REPORT_VA_IN_STVAL_ON_LOAD_MISALIGNED": true,
+        "REPORT_VA_IN_STVAL_ON_STORE_AMO_MISALIGNED": true,
+        "REPORT_VA_IN_STVAL_ON_INSTRUCTION_MISALIGNED": true,
+        "REPORT_VA_IN_STVAL_ON_LOAD_ACCESS_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_STORE_AMO_ACCESS_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_INSTRUCTION_ACCESS_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_LOAD_PAGE_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_STORE_AMO_PAGE_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_INSTRUCTION_PAGE_FAULT": true,
+        "REPORT_ENCODING_IN_STVAL_ON_ILLEGAL_INSTRUCTION": true,
+        "STVAL_WIDTH": 64,
+        "STVEC_MODES": [
+          0,
+          1
+        ],
+        "STVEC_BASE_ALIGNMENT_VECTORED": 4,
+        "TRAP_ON_ECALL_FROM_S": true,
+        "TRAP_ON_ECALL_FROM_U": true,
+        "MSTATUS_FS_LEGAL_VALUES": [
+          0
+        ],
+        "MSTATUS_VS_LEGAL_VALUES": [
+          0
+        ],
+        "MEDELEG_DELEGATABLE": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          false,
+          false,
+          true,
+          true,
+          false,
+          true,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ],
+        "MIDELEG_DELEGATABLE": [
+          false,
+          true,
+          false,
+          false,
+          false,
+          true,
+          false,
+          false,
+          false,
+          true,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ],
+        "SCOUNTENABLE_EN": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ]
+      },
+      "sail_overrides": {
+        "extensions": {
+          "U": {
+            "supported": true
+          },
+          "S": {
+            "supported": true,
+            "interrupts": {
+              "software": {
+                "supported": true
+              },
+              "external": {
+                "supported": false
+              },
+              "timer": {
+                "supported": false
+              }
+            }
+          },
+          "Svbare": {
+            "supported": true
+          },
+          "Sv39": {
+            "supported": true
+          },
+          "Svadu": {
+            "supported": true
+          },
+          "Sstvecd": {
+            "supported": true
+          }
+        }
+      }
+    },
+    {
+      "name": "rva23-bitmanip",
+      "description": "RVA23 scalar bitmanip extensions Zba, Zbb, Zbs (40 ACT4 tests)",
+      "isa_profile": "rva23-scalar",
+      "act_extensions": [
+        "Zba",
+        "Zbb",
+        "Zbs"
+      ],
+      "expected_tests": 40,
+      "test_dirs": [
+        "rv64i/Zba",
+        "rv64i/Zbb",
+        "rv64i/Zbs"
+      ],
+      "include_priv_tests": false,
+      "exclude": [],
+      "max_cycles": 1000000,
+      "host_timeout_s": 60,
+      "workflow_timeout_minutes": 45,
+      "udb_extensions": [
+        {
+          "name": "I",
+          "version": "= 2.1"
+        },
+        {
+          "name": "Zba",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zbb",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zbs",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zicsr",
+          "version": "= 2.0"
+        },
+        {
+          "name": "Zifencei",
+          "version": "= 2.0.0"
+        },
+        {
+          "name": "Sm",
+          "version": "= 1.13.0"
+        }
+      ],
+      "udb_params": {},
+      "sail_overrides": {
+        "extensions": {
+          "Zba": {
+            "supported": true
+          },
+          "Zbb": {
+            "supported": true
+          },
+          "Zbs": {
+            "supported": true
+          }
+        }
+      }
+    },
+    {
+      "name": "rva23-cmop-cond",
+      "description": "RVA23 scalar Zcb, Zicond, Zimop, Zcmop (62 ACT4 tests)",
+      "isa_profile": "rva23-scalar",
+      "act_extensions": [
+        "Zcb",
+        "Zicond",
+        "Zimop",
+        "Zcmop"
+      ],
+      "expected_tests": 62,
+      "test_dirs": [
+        "rv64i/Zcb",
+        "rv64i/Zicond",
+        "rv64i/Zimop",
+        "rv64i/Zcmop"
+      ],
+      "include_priv_tests": false,
+      "exclude": [],
+      "max_cycles": 1000000,
+      "host_timeout_s": 60,
+      "workflow_timeout_minutes": 45,
+      "udb_extensions": [
+        {
+          "name": "I",
+          "version": "= 2.1"
+        },
+        {
+          "name": "M",
+          "version": "= 2.0"
+        },
+        {
+          "name": "Zmmul",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zba",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zbb",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zca",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zcb",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zicond",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zimop",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zcmop",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zicsr",
+          "version": "= 2.0"
+        },
+        {
+          "name": "Zifencei",
+          "version": "= 2.0.0"
+        },
+        {
+          "name": "Sm",
+          "version": "= 1.13.0"
+        }
+      ],
+      "udb_params": {
+        "MUTABLE_MISA_M": false
+      },
+      "sail_overrides": {
+        "extensions": {
+          "M": {
+            "supported": true
+          },
+          "Zmmul": {
+            "supported": true
+          },
+          "Zba": {
+            "supported": true
+          },
+          "Zbb": {
+            "supported": true
+          },
+          "Zca": {
+            "supported": true
+          },
+          "Zcb": {
+            "supported": true
+          },
+          "Zicond": {
+            "supported": true
+          },
+          "Zimop": {
+            "supported": true
+          },
+          "Zcmop": {
+            "supported": true
+          }
+        }
+      }
+    },
+    {
+      "name": "rva23-fp",
+      "description": "RVA23 FP scalar extensions (Zfa, Zfhmin: 40 UDB-selected tests; 17 Zfh/Zvfh-dependent Zfa files excluded)",
+      "isa_profile": "rva23-scalar",
+      "act_extensions": [
+        "Zfa",
+        "Zfhmin"
+      ],
+      "expected_tests": 40,
+      "test_dirs": [
+        "rv64i/Zfa",
+        "rv64i/Zfhmin"
+      ],
+      "include_priv_tests": false,
+      "exclude": [],
+      "max_cycles": 2000000,
+      "host_timeout_s": 90,
+      "workflow_timeout_minutes": 60,
+      "udb_extensions": [
+        {
+          "name": "I",
+          "version": "= 2.1"
+        },
+        {
+          "name": "F",
+          "version": "= 2.2.0"
+        },
+        {
+          "name": "D",
+          "version": "= 2.2.0"
+        },
+        {
+          "name": "Zfa",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zfhmin",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zicsr",
+          "version": "= 2.0"
+        },
+        {
+          "name": "Zifencei",
+          "version": "= 2.0.0"
+        },
+        {
+          "name": "Sm",
+          "version": "= 1.13.0"
+        }
+      ],
+      "udb_params": {
+        "MUTABLE_MISA_F": false,
+        "MUTABLE_MISA_D": false,
+        "HW_MSTATUS_FS_DIRTY_UPDATE": "precise",
+        "MSTATUS_FS_LEGAL_VALUES": [
+          0,
+          1,
+          2,
+          3
+        ]
+      },
+      "sail_overrides": {
+        "extensions": {
+          "F": {
+            "supported": true,
+            "fflags_dirty_policy": "Fflags_Dirty_Precise"
+          },
+          "D": {
+            "supported": true
+          },
+          "Zfa": {
+            "supported": true
+          },
+          "Zfhmin": {
+            "supported": true
+          }
+        }
+      }
+    },
+    {
+      "name": "rva23-sys-misalign",
+      "description": "RVA23 scalar system/CBO/misaligned extensions Zicclsm, Zicbom, Zicboz, Zicntr, Zicsr, Zifencei, Zihintntl, Zihintpause",
+      "isa_profile": "rva23-scalar",
+      "act_extensions": [
+        "Zicclsm",
+        "Zicbom",
+        "Zicboz",
+        "Zicntr",
+        "Zicsr",
+        "Zifencei",
+        "Zihintntl",
+        "Zihintpause"
+      ],
+      "expected_tests": 42,
+      "test_dirs": [
+        "rv64i/Zicclsm",
+        "rv64i/Zicbom",
+        "rv64i/Zicboz",
+        "rv64i/Zicntr",
+        "rv64i/Zicsr",
+        "rv64i/Zifencei",
+        "rv64i/Zihintntl",
+        "rv64i/Zihintpause"
+      ],
+      "include_priv_tests": false,
+      "exclude": [],
+      "max_cycles": 2000000,
+      "host_timeout_s": 90,
+      "workflow_timeout_minutes": 45,
+      "udb_extensions": [
+        {
+          "name": "I",
+          "version": "= 2.1"
+        },
+        {
+          "name": "F",
+          "version": "= 2.2.0"
+        },
+        {
+          "name": "D",
+          "version": "= 2.2.0"
+        },
+        {
+          "name": "C",
+          "version": "= 2.0"
+        },
+        {
+          "name": "Zca",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zcd",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zic64b",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zicbom",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zicboz",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zicclsm",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zicntr",
+          "version": "= 2.0"
+        },
+        {
+          "name": "Zicsr",
+          "version": "= 2.0"
+        },
+        {
+          "name": "Zifencei",
+          "version": "= 2.0.0"
+        },
+        {
+          "name": "Zihintntl",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zihintpause",
+          "version": "= 2.0.0"
+        },
+        {
+          "name": "Sm",
+          "version": "= 1.13.0"
+        }
+      ],
+      "udb_params": {
+        "MUTABLE_MISA_F": false,
+        "MUTABLE_MISA_D": false,
+        "MUTABLE_MISA_C": false,
+        "HW_MSTATUS_FS_DIRTY_UPDATE": "precise",
+        "MSTATUS_FS_LEGAL_VALUES": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "CACHE_BLOCK_SIZE": 64,
+        "FORCE_UPGRADE_CBO_INVAL_TO_FLUSH": false,
+        "TIME_CSR_IMPLEMENTED": true,
+        "MISALIGNED_LDST": true,
+        "MISALIGNED_LDST_EXCEPTION_PRIORITY": "low",
+        "MISALIGNED_MAX_ATOMICITY_GRANULE_SIZE": 4096,
+        "MISALIGNED_SPLIT_STRATEGY": "sequential_bytes",
+        "MCOUNTENABLE_EN": [
+          true,
+          true,
+          true,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ]
+      },
+      "sail_overrides": {
+        "memory": {
+          "misaligned": {
+            "exceptions": {
+              "load_store": {
+                "None": null
+              }
+            }
+          }
+        },
+        "extensions": {
+          "F": {
+            "supported": true,
+            "fflags_dirty_policy": "Fflags_Dirty_Precise"
+          },
+          "D": {
+            "supported": true
+          },
+          "Zca": {
+            "supported": true
+          },
+          "Zcd": {
+            "supported": true
+          },
+          "Zic64b": {
+            "supported": true
+          },
+          "Zicbom": {
+            "supported": true
+          },
+          "Zicboz": {
+            "supported": true
+          },
+          "Zicclsm": {
+            "supported": true
+          },
+          "Zicntr": {
+            "supported": true
+          },
+          "Zihintntl": {
+            "supported": true
+          },
+          "Zihintpause": {
+            "supported": true
+          }
+        }
+      }
+    },
+    {
+      "name": "rva23-priv",
+      "description": "RVA23 privileged paging suites Svbare, Sv, Svadu, Svpbmt",
+      "isa_profile": "rva23-scalar",
+      "act_extensions": [
+        "Svbare",
+        "Sv",
+        "Svadu",
+        "Svpbmt"
+      ],
+      "expected_tests": 51,
+      "test_dirs": [
+        "priv/Svbare",
+        "priv/Sv",
+        "priv/Svadu",
+        "priv/Svpbmt"
+      ],
+      "include_priv_tests": true,
+      "exclude": [],
+      "max_cycles": 2000000,
+      "host_timeout_s": 90,
+      "workflow_timeout_minutes": 60,
+      "udb_extensions": [
+        {
+          "name": "I",
+          "version": "= 2.1"
+        },
+        {
+          "name": "Zicsr",
+          "version": "= 2.0"
+        },
+        {
+          "name": "Zifencei",
+          "version": "= 2.0.0"
+        },
+        {
+          "name": "Sm",
+          "version": "= 1.13.0"
+        },
+        {
+          "name": "U",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "S",
+          "version": "= 1.13.0"
+        },
+        {
+          "name": "Svbare",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Sv39",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Svadu",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Svpbmt",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Sstvecd",
+          "version": "= 1.0.0"
+        }
+      ],
+      "udb_params": {
+        "UXLEN": [
+          64
+        ],
+        "SXLEN": [
+          64
+        ],
+        "MUTABLE_MISA_U": false,
+        "MUTABLE_MISA_S": false,
+        "U_MODE_ENDIANNESS": "little",
+        "S_MODE_ENDIANNESS": "little",
+        "ASID_WIDTH": 0,
+        "SATP_MODE_BARE": true,
+        "SEI_INTR_IMPL": true,
+        "SSI_INTR_IMPL": true,
+        "STI_INTR_IMPL": true,
+        "REPORT_VA_IN_MTVAL_ON_LOAD_PAGE_FAULT": true,
+        "REPORT_VA_IN_MTVAL_ON_STORE_AMO_PAGE_FAULT": true,
+        "REPORT_VA_IN_MTVAL_ON_INSTRUCTION_PAGE_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_BREAKPOINT": false,
+        "REPORT_VA_IN_STVAL_ON_LOAD_MISALIGNED": true,
+        "REPORT_VA_IN_STVAL_ON_STORE_AMO_MISALIGNED": true,
+        "REPORT_VA_IN_STVAL_ON_INSTRUCTION_MISALIGNED": true,
+        "REPORT_VA_IN_STVAL_ON_LOAD_ACCESS_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_STORE_AMO_ACCESS_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_INSTRUCTION_ACCESS_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_LOAD_PAGE_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_STORE_AMO_PAGE_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_INSTRUCTION_PAGE_FAULT": true,
+        "REPORT_ENCODING_IN_STVAL_ON_ILLEGAL_INSTRUCTION": true,
+        "STVAL_WIDTH": 64,
+        "STVEC_MODES": [
+          0,
+          1
+        ],
+        "STVEC_BASE_ALIGNMENT_VECTORED": 4,
+        "TRAP_ON_ECALL_FROM_S": true,
+        "TRAP_ON_ECALL_FROM_U": true,
+        "MSTATUS_FS_LEGAL_VALUES": [
+          0
+        ],
+        "MSTATUS_VS_LEGAL_VALUES": [
+          0
+        ],
+        "MEDELEG_DELEGATABLE": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          false,
+          false,
+          true,
+          true,
+          false,
+          true,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ],
+        "MIDELEG_DELEGATABLE": [
+          false,
+          true,
+          false,
+          false,
+          false,
+          true,
+          false,
+          false,
+          false,
+          true,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ],
+        "SCOUNTENABLE_EN": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ]
+      },
+      "sail_overrides": {
+        "extensions": {
+          "U": {
+            "supported": true
+          },
+          "S": {
+            "supported": true,
+            "interrupts": {
+              "software": {
+                "supported": true
+              },
+              "external": {
+                "supported": false
+              },
+              "timer": {
+                "supported": false
+              }
+            }
+          },
+          "Svbare": {
+            "supported": true
+          },
+          "Sv39": {
+            "supported": true
+          },
+          "Svadu": {
+            "supported": true
+          },
+          "Svpbmt": {
+            "supported": true
+          },
+          "Sstvecd": {
+            "supported": true
+          }
+        }
+      }
+    }
+  ]
+}
