@@ -274,6 +274,15 @@ struct SpecialSections {
     fromhost: Option<u64>,
 }
 
+/// Resolved special symbol addresses from `.symtab`.
+#[derive(Default)]
+struct SpecialSymbolAddrs {
+    tohost: Option<u64>,
+    fromhost: Option<u64>,
+    begin_signature: Option<u64>,
+    end_signature: Option<u64>,
+}
+
 /// Parsed ELF section header summary.
 struct ParsedSectionHeader {
     name: String,
@@ -822,21 +831,32 @@ impl ElfLoader {
             }
         }
 
-        // Resolve any missing tohost/fromhost addresses from the symbol table.
+        // Resolve any missing tohost/fromhost/signature symbol addresses from `.symtab`.
         // Standard RISC-V ELFs often place both `tohost` and `fromhost` inside `.tohost`,
-        // so scan `.symtab` whenever either symbol is still unresolved.
-        if tohost_addr.is_none() || fromhost_addr.is_none() {
+        // and Sail/ACT4 ELFs mark the signature region with `begin_signature`/`end_signature`.
+        if tohost_addr.is_none() || fromhost_addr.is_none() || signature_section.is_none() {
             if let (Some((sym_offset, sym_size)), Some((str_offset, str_size))) =
                 (symtab_info, strtab_info)
             {
-                let (sym_tohost, sym_fromhost) = Self::find_host_symbols(
+                let syms = Self::find_special_symbols(
                     reader, file_size, sym_offset, sym_size, str_offset, str_size,
                 )?;
                 if tohost_addr.is_none() {
-                    tohost_addr = sym_tohost;
+                    tohost_addr = syms.tohost;
                 }
                 if fromhost_addr.is_none() {
-                    fromhost_addr = sym_fromhost;
+                    fromhost_addr = syms.fromhost;
+                }
+                if signature_section.is_none() {
+                    if let (Some(begin), Some(end)) = (syms.begin_signature, syms.end_signature) {
+                        if end >= begin {
+                            signature_section = Some(SignatureInfo {
+                                vaddr: begin,
+                                size: end - begin,
+                                file_offset: 0,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -851,20 +871,21 @@ impl ElfLoader {
         })
     }
 
-    /// Find `tohost` and `fromhost` symbol addresses from the symbol table
-    fn find_host_symbols<R: Read + Seek>(
+    /// Find `tohost`, `fromhost`, `begin_signature`, and `end_signature` symbol
+    /// addresses from `.symtab`.
+    fn find_special_symbols<R: Read + Seek>(
         reader: &mut R,
         file_size: u64,
         sym_offset: u64,
         sym_size: u64,
         str_offset: u64,
         str_size: u64,
-    ) -> Result<(Option<u64>, Option<u64>), ElfError> {
+    ) -> Result<SpecialSymbolAddrs, ElfError> {
         // Validate bounds
         if sym_offset.saturating_add(sym_size) > file_size
             || str_offset.saturating_add(str_size) > file_size
         {
-            return Ok((None, None));
+            return Ok(SpecialSymbolAddrs::default());
         }
 
         // Read string table
@@ -884,8 +905,7 @@ impl ElfLoader {
             .seek(SeekFrom::Start(sym_offset))
             .map_err(|e| ElfError::IoError(e.to_string()))?;
 
-        let mut tohost = None;
-        let mut fromhost = None;
+        let mut addrs = SpecialSymbolAddrs::default();
         for _i in 0..num_symbols {
             let mut buf = [0u8; 24];
             reader
@@ -904,18 +924,28 @@ impl ElfLoader {
 
             // Get symbol name from string table
             if let Some(name) = Self::get_string_from_table(&strtab, st_name) {
-                if tohost.is_none() && name == "tohost" {
-                    tohost = Some(st_value);
-                } else if fromhost.is_none() && name == "fromhost" {
-                    fromhost = Some(st_value);
+                match name.as_str() {
+                    "tohost" if addrs.tohost.is_none() => addrs.tohost = Some(st_value),
+                    "fromhost" if addrs.fromhost.is_none() => addrs.fromhost = Some(st_value),
+                    "begin_signature" if addrs.begin_signature.is_none() => {
+                        addrs.begin_signature = Some(st_value)
+                    }
+                    "end_signature" if addrs.end_signature.is_none() => {
+                        addrs.end_signature = Some(st_value)
+                    }
+                    _ => {}
                 }
-                if tohost.is_some() && fromhost.is_some() {
+                if addrs.tohost.is_some()
+                    && addrs.fromhost.is_some()
+                    && addrs.begin_signature.is_some()
+                    && addrs.end_signature.is_some()
+                {
                     break;
                 }
             }
         }
 
-        Ok((tohost, fromhost))
+        Ok(addrs)
     }
 
     /// Read section header string table (.shstrtab)
@@ -1376,5 +1406,100 @@ mod tests {
             0x8000_1000,
             "tohost address should be 0x80001000 (from .tohost section)"
         );
+    }
+
+    #[test]
+    fn test_begin_end_signature_symbols_fallback() {
+        // Build a minimal ELF64 with .shstrtab, .symtab, .strtab containing
+        // begin_signature and end_signature (and no .signature section).
+        let base_vaddr = 0x8000_0000u64;
+        let ehsize = 64u64;
+        let phentsize = 56u64;
+        let code_off = 0x100u64;
+        let code_len = 0x100u64;
+        let shstrtab = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
+        let strtab = b"\0begin_signature\0end_signature\0";
+
+        let sym_entry = |name_off: u32, shndx: u16, value: u64| -> [u8; 24] {
+            let mut b = [0u8; 24];
+            b[0..4].copy_from_slice(&name_off.to_le_bytes());
+            b[6..8].copy_from_slice(&shndx.to_le_bytes());
+            b[8..16].copy_from_slice(&value.to_le_bytes());
+            b
+        };
+        let mut symtab = Vec::new();
+        symtab.extend_from_slice(&[0u8; 24]); // STN_UNDEF
+        symtab.extend_from_slice(&sym_entry(1, 1, 0x8000_0080)); // begin_signature
+        symtab.extend_from_slice(&sym_entry(17, 1, 0x8000_00a0)); // end_signature
+
+        let shstrtab_off = code_off + code_len;
+        let strtab_off = shstrtab_off + shstrtab.len() as u64;
+        let symtab_off = (strtab_off + strtab.len() as u64 + 7) & !7;
+        let shoff = (symtab_off + symtab.len() as u64 + 7) & !7;
+
+        let mut elf = Vec::new();
+        // ELF header
+        elf.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+        elf.extend_from_slice(&[0u8; 8]);
+        elf.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf.extend_from_slice(&0xf3u16.to_le_bytes()); // EM_RISCV
+        elf.extend_from_slice(&1u32.to_le_bytes());
+        elf.extend_from_slice(&base_vaddr.to_le_bytes());
+        elf.extend_from_slice(&ehsize.to_le_bytes());
+        elf.extend_from_slice(&shoff.to_le_bytes());
+        elf.extend_from_slice(&0u32.to_le_bytes());
+        elf.extend_from_slice(&(ehsize as u16).to_le_bytes());
+        elf.extend_from_slice(&(phentsize as u16).to_le_bytes());
+        elf.extend_from_slice(&1u16.to_le_bytes()); // e_phnum
+        elf.extend_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        elf.extend_from_slice(&5u16.to_le_bytes()); // e_shnum
+        elf.extend_from_slice(&4u16.to_le_bytes()); // e_shstrndx = 4
+
+        // PT_LOAD
+        elf.extend_from_slice(&1u32.to_le_bytes());
+        elf.extend_from_slice(&7u32.to_le_bytes());
+        elf.extend_from_slice(&code_off.to_le_bytes());
+        elf.extend_from_slice(&base_vaddr.to_le_bytes());
+        elf.extend_from_slice(&base_vaddr.to_le_bytes());
+        elf.extend_from_slice(&code_len.to_le_bytes());
+        elf.extend_from_slice(&code_len.to_le_bytes());
+        elf.extend_from_slice(&0x1000u64.to_le_bytes());
+
+        elf.resize(code_off as usize, 0);
+        elf.extend_from_slice(&vec![0x13u8; code_len as usize]);
+        elf.extend_from_slice(shstrtab);
+        elf.extend_from_slice(strtab);
+        elf.resize(symtab_off as usize, 0);
+        elf.extend_from_slice(&symtab);
+        elf.resize(shoff as usize, 0);
+
+        let push_sh = |buf: &mut Vec<u8>,
+                       name: u32,
+                       sh_type: u32,
+                       flags: u64,
+                       addr: u64,
+                       off: u64,
+                       size: u64| {
+            buf.extend_from_slice(&name.to_le_bytes());
+            buf.extend_from_slice(&sh_type.to_le_bytes());
+            buf.extend_from_slice(&flags.to_le_bytes());
+            buf.extend_from_slice(&addr.to_le_bytes());
+            buf.extend_from_slice(&off.to_le_bytes());
+            buf.extend_from_slice(&size.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&8u64.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+        };
+        push_sh(&mut elf, 0, 0, 0, 0, 0, 0); // 0: NULL
+        push_sh(&mut elf, 1, 1, 6, base_vaddr, code_off, code_len); // 1: .text
+        push_sh(&mut elf, 7, 2, 0, 0, symtab_off, symtab.len() as u64); // 2: .symtab
+        push_sh(&mut elf, 15, 3, 0, 0, strtab_off, strtab.len() as u64); // 3: .strtab
+        push_sh(&mut elf, 23, 3, 0, 0, shstrtab_off, shstrtab.len() as u64); // 4: .shstrtab
+
+        let loaded = load_elf_file(&elf).unwrap();
+        let sig = loaded.signature.expect("begin/end_signature discovered");
+        assert_eq!(sig.vaddr, 0x8000_0080);
+        assert_eq!(sig.size, 0x20);
     }
 }

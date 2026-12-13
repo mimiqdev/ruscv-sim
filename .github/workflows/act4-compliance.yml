@@ -21,6 +21,8 @@ on:
           - rva23-fp
           - rva23-sys-misalign
           - rva23-priv
+          - rvv-sail-128
+          - rvv-sail-256
 
 permissions:
   contents: read
@@ -62,7 +64,14 @@ jobs:
         run: cargo build --locked --release
 
       - name: Run ACT4 selection
-        run: python3 scripts/act4/run_act4.py --selection "${{ inputs.selection || 'rv64i' }}"
+        run: |
+          if [ "${{ inputs.selection }}" = "rvv-sail-128" ]; then
+            python3 scripts/act4/run_rvv_sail_diff.py --vlen 128
+          elif [ "${{ inputs.selection }}" = "rvv-sail-256" ]; then
+            python3 scripts/act4/run_rvv_sail_diff.py --vlen 256
+          else
+            python3 scripts/act4/run_act4.py --selection "${{ inputs.selection || 'rv64i' }}"
+          fi
 
       - name: Retain ACT4 evidence
         if: always()
@@ -72,5 +81,7 @@ jobs:
           path: |
             target/act4/evidence/${{ inputs.selection || 'rv64i' }}
             target/act4/config/${{ inputs.selection || 'rv64i' }}
+            target/act4/evidence/rvv-sail-vlen*
+            target/act4/config/rvv-sail-vlen*
           retention-days: 14
           if-no-files-found: warn
