@@ -1358,3 +1358,205 @@ fn cbo_delegated_trap_preserves_registers_mstatus_state_and_observation() {
         42
     );
 }
+
+#[test]
+fn paging_mode_parameterizes_fetch_data_and_turn_transaction_limits() {
+    use crate::isa::MaxPagingMode;
+
+    // Sv39 bounds preserve exact ADR-0004 values (18 / 33 / 54).
+    assert_eq!(
+        oracle::worst_case_fetch_transactions_for_paging(IsaProfile::Rv64ima, MaxPagingMode::Sv39),
+        6
+    );
+    assert_eq!(
+        oracle::worst_case_fetch_transactions_for_paging(
+            IsaProfile::Rva23Scalar,
+            MaxPagingMode::Sv39
+        ),
+        12
+    );
+    assert_eq!(
+        oracle::bounded_turn_transaction_limit_for_paging(IsaProfile::Rv64ima, MaxPagingMode::Sv39),
+        18
+    );
+    assert_eq!(
+        oracle::bounded_turn_transaction_limit_for_paging(
+            IsaProfile::Rva23Scalar,
+            MaxPagingMode::Sv39
+        ),
+        33
+    );
+    assert_eq!(
+        oracle::bounded_turn_transaction_limit_with_resumable_and_paging(
+            IsaProfile::Rva23Scalar,
+            MaxPagingMode::Sv39,
+            true
+        ),
+        54
+    );
+
+    // Sv48 bounds: w = 6 (14 fetch compressed, 21 / 37 / 58 turn limits).
+    assert_eq!(
+        oracle::worst_case_fetch_transactions_for_paging(IsaProfile::Rv64ima, MaxPagingMode::Sv48),
+        7
+    );
+    assert_eq!(
+        oracle::worst_case_fetch_transactions_for_paging(
+            IsaProfile::Rva23Scalar,
+            MaxPagingMode::Sv48
+        ),
+        14
+    );
+    assert_eq!(
+        oracle::bounded_turn_transaction_limit_for_paging(IsaProfile::Rv64ima, MaxPagingMode::Sv48),
+        21
+    );
+    assert_eq!(
+        oracle::bounded_turn_transaction_limit_for_paging(
+            IsaProfile::Rva23Scalar,
+            MaxPagingMode::Sv48
+        ),
+        37
+    );
+    assert_eq!(
+        oracle::bounded_turn_transaction_limit_with_resumable_and_paging(
+            IsaProfile::Rva23Scalar,
+            MaxPagingMode::Sv48,
+            true
+        ),
+        58
+    );
+
+    // Sv57 bounds: w = 7 (16 fetch compressed, 24 / 41 / 62 turn limits).
+    assert_eq!(
+        oracle::worst_case_fetch_transactions_for_paging(IsaProfile::Rv64ima, MaxPagingMode::Sv57),
+        8
+    );
+    assert_eq!(
+        oracle::worst_case_fetch_transactions_for_paging(
+            IsaProfile::Rva23Scalar,
+            MaxPagingMode::Sv57
+        ),
+        16
+    );
+    assert_eq!(
+        oracle::bounded_turn_transaction_limit_for_paging(IsaProfile::Rv64ima, MaxPagingMode::Sv57),
+        24
+    );
+    assert_eq!(
+        oracle::bounded_turn_transaction_limit_for_paging(
+            IsaProfile::Rva23Scalar,
+            MaxPagingMode::Sv57
+        ),
+        41
+    );
+    assert_eq!(
+        oracle::bounded_turn_transaction_limit_with_resumable_and_paging(
+            IsaProfile::Rva23Scalar,
+            MaxPagingMode::Sv57,
+            true
+        ),
+        62
+    );
+
+    // RVV (2*w + 32 data) + Rva23Scalar (Sv57 default) passes ExtensionRegistry::build cleanly: 16 + 46 = 62 <= 62.
+    let rvv_reg = ExtensionRegistry::build_with_paging(
+        IsaProfile::Rva23Scalar,
+        MaxPagingMode::Sv57,
+        CompositionRoute::Bounded,
+        vec![crate::ext::rvv_extension_128()],
+    )
+    .expect("RVV 1.0 fits exact 62-transaction Sv57 bound");
+    assert_eq!(
+        oracle::bounded_turn_transaction_limit_for_composition_with_paging(
+            IsaProfile::Rva23Scalar,
+            MaxPagingMode::Sv57,
+            Some(&rvv_reg),
+        ),
+        62
+    );
+
+    // One transaction over the Sv57 resumable bound (16 + 2*7 + 33 = 63 > 62) must be rejected.
+    let over_budget = Arc::new(DummyExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("custom.over.sv57", "0.1.0"),
+            class: ExtensionClass::Custom,
+            encodings: vec![EncodingClaim::new_32(0x0000_007F, 0x0000_000B)
+                .with_atomicity(ExecutionAtomicity::ElementResumable)
+                .with_memory_access()],
+            csrs: Vec::new(),
+            has_state: false,
+            context_status: ContextStatusClass::None,
+            program_buffer_eligible: false,
+            budget: TransactionBudget {
+                max_data_translations: 2,
+                max_data_transactions: 33,
+            },
+        },
+    });
+    assert!(matches!(
+        ExtensionRegistry::build_with_paging(
+            IsaProfile::Rva23Scalar,
+            MaxPagingMode::Sv57,
+            CompositionRoute::Bounded,
+            vec![over_budget],
+        ),
+        Err(ExtensionConfigError::TransactionBudgetExceeded {
+            total: Some(63),
+            limit: 62,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn set_max_paging_mode_revalidates_bounded_extension_registry() {
+    use crate::isa::MaxPagingMode;
+
+    // 4 data translations + 1 data tx:
+    // - At Sv39 (Rva23Scalar): 12 + 4*5 + 1 = 33 <= 33 (accepted)
+    // - At Sv57 (Rva23Scalar): 16 + 4*7 + 1 = 45 > 41 (rejected)
+    let four_walk_ext = Arc::new(DummyExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("custom.four.walk", "0.1.0"),
+            class: ExtensionClass::Custom,
+            encodings: vec![EncodingClaim::new_32(0x0000_007F, 0x0000_000B).with_memory_access()],
+            csrs: Vec::new(),
+            has_state: false,
+            context_status: ContextStatusClass::None,
+            program_buffer_eligible: false,
+            budget: TransactionBudget {
+                max_data_translations: 4,
+                max_data_transactions: 1,
+            },
+        },
+    });
+
+    let mem: Arc<std::sync::Mutex<dyn crate::memory::MemoryInterface + Send + Sync>> = Arc::new(
+        std::sync::Mutex::new(crate::memory::SimpleMemory::new(0x1000)),
+    );
+    let mut core = crate::core::RiscvCore::new(mem.clone(), mem);
+    core.compose_isa_with_paging(
+        IsaProfile::Rva23Scalar,
+        MaxPagingMode::Sv39,
+        vec![four_walk_ext],
+        CompositionRoute::Bounded,
+    )
+    .expect("fits Sv39 Rva23Scalar 33-transaction bound");
+    assert_eq!(core.max_paging_mode(), MaxPagingMode::Sv39);
+
+    let err = core
+        .set_max_paging_mode(MaxPagingMode::Sv57)
+        .expect_err("raising to Sv57 must revalidate and reject 45 > 41");
+    assert!(matches!(
+        err,
+        ExtensionConfigError::TransactionBudgetExceeded {
+            total: Some(45),
+            limit: 41,
+            ..
+        }
+    ));
+    // Transactional rollback: capability remains Sv39.
+    assert_eq!(core.max_paging_mode(), MaxPagingMode::Sv39);
+    assert_eq!(core.state().csr.max_paging_mode(), MaxPagingMode::Sv39);
+}

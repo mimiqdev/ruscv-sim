@@ -119,6 +119,16 @@ impl IsaProfile {
         self == Self::Rva23Scalar
     }
 
+    /// Default maximum hardware virtual-memory paging mode for this profile.
+    pub const fn default_max_paging_mode(self) -> MaxPagingMode {
+        match self {
+            Self::Rva23Scalar => MaxPagingMode::Sv57,
+            Self::Rv64ima | Self::Rv64imac | Self::Rv64imafd | Self::Rv64imafdc => {
+                MaxPagingMode::Sv39
+            }
+        }
+    }
+
     /// Parse the approved CLI/facade profile name (contract D3).
     pub fn parse(name: &str) -> Option<Self> {
         match name {
@@ -140,5 +150,49 @@ impl IsaProfile {
             Self::Rv64imafdc => "rv64imafdc",
             Self::Rva23Scalar => "rva23-scalar",
         }
+    }
+}
+
+/// Highest virtual-memory paging mode permitted in `satp.MODE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum MaxPagingMode {
+    #[default]
+    Sv39,
+    Sv48,
+    Sv57,
+}
+
+impl MaxPagingMode {
+    /// Parses a CLI or config paging mode name (`"sv39"`, `"sv48"`, `"sv57"`).
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "sv39" => Some(Self::Sv39),
+            "sv48" => Some(Self::Sv48),
+            "sv57" => Some(Self::Sv57),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical lowercase name (`"sv39"`, `"sv48"`, `"sv57"`).
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Sv39 => "sv39",
+            Self::Sv48 => "sv48",
+            Self::Sv57 => "sv57",
+        }
+    }
+
+    /// Number of page-table walk levels for this mode (`3`, `4`, or `5`).
+    pub const fn levels(self) -> u64 {
+        match self {
+            Self::Sv39 => 3,
+            Self::Sv48 => 4,
+            Self::Sv57 => 5,
+        }
+    }
+
+    /// Worst-case physical transactions per single page-table walk under ADR-0004 (`levels + 2`).
+    pub const fn max_walk_transactions(self) -> u64 {
+        self.levels() + 2
     }
 }

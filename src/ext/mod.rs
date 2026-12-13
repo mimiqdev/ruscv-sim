@@ -268,9 +268,22 @@ impl TransactionBudget {
         max_data_transactions: 0,
     };
 
-    /// Worst-case data-side physical transactions: `max_data_translations * 5 + max_data_transactions`.
+    /// Worst-case data-side physical transactions under Sv39:
+    /// `max_data_translations * 5 + max_data_transactions`.
     pub const fn data_side_transactions(self) -> Option<u64> {
-        match self.max_data_translations.checked_mul(5) {
+        self.data_side_transactions_for_paging(crate::isa::MaxPagingMode::Sv39)
+    }
+
+    /// Worst-case data-side physical transactions for `max_paging`:
+    /// `max_data_translations * max_paging.max_walk_transactions() + max_data_transactions`.
+    pub const fn data_side_transactions_for_paging(
+        self,
+        max_paging: crate::isa::MaxPagingMode,
+    ) -> Option<u64> {
+        match self
+            .max_data_translations
+            .checked_mul(max_paging.max_walk_transactions())
+        {
             Some(walks) => walks.checked_add(self.max_data_transactions),
             None => None,
         }
@@ -1053,6 +1066,12 @@ pub trait ExtensionHost {
     /// Returns the remaining bounded-route physical transactions in the current Hart turn
     /// (`Some(remaining)` on `CompositionRoute::Bounded`, `None` on `UnboundedNative`).
     fn remaining_turn_transactions(&self) -> Option<u64>;
+
+    /// Worst-case physical transactions per single page-table walk for the Hart's active
+    /// `MaxPagingMode` capability (`5` for `Sv39`, `6` for `Sv48`, `7` for `Sv57`).
+    fn max_walk_transactions(&self) -> u64 {
+        5
+    }
 }
 
 /// Pluggable ISA and/or CSR extension trait (ADR-0005).
@@ -1289,17 +1308,28 @@ pub struct ExtensionRegistry {
 }
 
 impl ExtensionRegistry {
-    /// Builds and validates an [`ExtensionRegistry`] for `isa` and `route`, prepending any
-    /// built-in recipe modules for `isa` so an empty caller list retains recipe defaults.
+    /// Builds and validates an [`ExtensionRegistry`] for `isa` and `route` under
+    /// `isa.default_max_paging_mode()`, prepending any built-in recipe modules for `isa`
+    /// so an empty caller list retains recipe defaults.
     pub fn build(
         isa: IsaProfile,
+        route: CompositionRoute,
+        caller_extensions: Vec<Arc<dyn IsaExtension>>,
+    ) -> Result<Self, ExtensionConfigError> {
+        Self::build_with_paging(isa, isa.default_max_paging_mode(), route, caller_extensions)
+    }
+
+    /// Builds and validates an [`ExtensionRegistry`] for `(isa, max_paging, route)`.
+    pub fn build_with_paging(
+        isa: IsaProfile,
+        max_paging: crate::isa::MaxPagingMode,
         route: CompositionRoute,
         caller_extensions: Vec<Arc<dyn IsaExtension>>,
     ) -> Result<Self, ExtensionConfigError> {
         let mut extensions = isa.builtin_extensions();
         let builtin_count = extensions.len();
         extensions.extend(caller_extensions);
-        oracle::validate_extensions(isa, route, &extensions)?;
+        oracle::validate_extensions_with_paging(isa, max_paging, route, &extensions)?;
 
         let mut csr_map = Box::new([None; 4096]);
         let mut claims_16 = Vec::new();

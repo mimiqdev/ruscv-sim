@@ -24,6 +24,8 @@
 
 **2026-12-12 amendment:** The [bounded single-attempt A/D update amendment](#2026-12-12-amendment-bounded-single-attempt-ad-update) caps step-9 leaf PTE A/D updates to at most one walk-private LR/SC attempt (0 retries), preserving the `18` / `33` / `54` worst-case turn-completion bounds.
 
+**2026-12-13 amendment:** The [capability-driven multi-level paging budget amendment](#2026-12-13-amendment-capability-driven-multi-level-paging-budget) parameterizes worst-case per-walk and per-turn §7.2 transaction counts by `MaxPagingMode` (`w = 5` for `Sv39`, `6` for `Sv48`, `7` for `Sv57`) while keeping all `Sv39` bounds (`18` / `33` / `54`) unchanged.
+
 ## 1. Context and scope
 
 The first three accepted decisions establish the boundaries needed to evolve a
@@ -1509,6 +1511,21 @@ The Architectural Hardening Wave 2 contract (`W2-2`) was approved by the owner o
 1. **Single-attempt cap (`0` retries):** Each page-table walk performs at most **one** walk-private load-reserved / store-conditional (`LR`/`SC`) attempt for step-9 leaf PTE `A`/`D` updates (`0` retries). A walk never loops back to step 2 or re-issues `LR`/`SC`.
 2. **Immediate `HostBackend` termination on contention or SC failure:** If an external physical target returns `ConditionalStatus::Failure` on the `SC`, or if the `LR` observes that the PTE value changed between the walk read and the `LR` (after releasing the walk-private reservation), the walk terminates immediately with `SimulatorFailureKind::HostBackend` (`SimulatorFailure` at the Hart boundary per §5.3) rather than retrying unboundedly.
 3. **Preserved `18` / `33` / `54` transaction bounds (§7.2):** Because a leaf PTE step-9 update consumes at most 2 physical transactions (`LR` + `SC`) alongside at most 3 Sv39 walk reads (`5` transactions total per walk), the exact composition-derived `TurnCompletionBound` values (`18` baseline, `33` `rva23-scalar`, `54` bounded RVV 1.0) remain strict upper bounds on every started turn without needing a competing-writer retry budget.
+
+## 2026-12-13 amendment: capability-driven multi-level paging budget
+
+The RVA23 Privileged Foundation Phase A contract (`Sv48`/`Sv57`) was approved on 2026-12-13. It parameterizes the §7.2 worst-case physical transaction counts by the configured `MaxPagingMode` capability while keeping every `Sv39` bound (`18` / `33` / `54`) and `src/capi` legacy profile behavior completely unchanged:
+
+1. **Worst-case transactions per page-table walk `w(mode)`:** With at most `levels` PTE reads (`3` for `Sv39`, `4` for `Sv48`, `5` for `Sv57`) and at most one walk-private step-9 `LR`/`SC` A/D update (`2` transactions, `0` retries per the 2026-12-12 amendment), each walk consumes at most `w = levels + 2` transactions:
+   - `Sv39`: `3 + 2 = 5` transactions per walk (`w = 5`, unchanged).
+   - `Sv48`: `4 + 2 = 6` transactions per walk (`w = 6`).
+   - `Sv57`: `5 + 2 = 7` transactions per walk (`w = 7`).
+2. **Parameterized fetch and bounded-turn completion bounds (§7.2):**
+   - **Instruction fetch:** Up to two 4 KiB-page-straddling parcels under compressed instruction sets (`2 × (w + 1)`): `12` (`Sv39`), `14` (`Sv48`), `16` (`Sv57`); uncompressed (`w + 1`): `6` / `7` / `8`.
+   - **Baseline scalar profiles without `Zicclsm` (`rv64ima*` / `rv64imafd*`):** One 2-page-straddling fetch (`2 × (w + 1)`) plus one naturally aligned, page-confined data access (`w + 1`), totaling `3 × (w + 1)`: **`18`** (`Sv39`), **`21`** (`Sv48`), **`24`** (`Sv57`).
+   - **`IsaProfile::Rva23Scalar` (`Zicclsm` + `Zicbom`) without resumable RVV:** One straddling fetch (`2 × (w + 1)`) plus two data-side walks (`2 × w`) plus up to `11` bus data/snapshot/rollback transactions (`4 × w + 13`): **`33`** (`Sv39`), **`37`** (`Sv48`), **`41`** (`Sv57`). (Misaligned `cbom`/`cbo.zero` consumes at most `2 × (w + 1) + w + 8 = 3 × w + 10`, which is strictly smaller for all `w >= 3`.)
+   - **Bounded resumable RVV 1.0 (`ElementResumable` / `FaultOnlyFirst`):** One straddling fetch (`2 × (w + 1)`) plus at most `2` reused element sub-span walks (`2 × w`) plus up to `32` element coalesced bus transactions (`11` snapshots + `11` writes + `10` rollbacks) (`4 × w + 34`): **`54`** (`Sv39`), **`58`** (`Sv48`), **`62`** (`Sv57`).
+3. **Capability-derived invariant:** Every `TurnCompletionBound`, `TransactionBudget`, `ext::oracle` budget check, and extension data-side transaction check derives its limit from `(isa, max_paging_mode, composition)`, so configuring `Sv39` yields identical `18` / `33` / `54` numbers and configuring `Sv48` or `Sv57` never hits false turn-budget exhaustion or underestimates TLM worst-case completion horizons.
 
 ## 18. Source and test map
 

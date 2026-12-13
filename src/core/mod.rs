@@ -429,6 +429,8 @@ pub struct RiscvCore {
     /// Optional physical-permission checker (e.g., future PMP). `None` means
     /// allow-all with zero runtime overhead on the hot path.
     physical_permission_checker: Option<Arc<dyn translation::PhysicalPermissionChecker>>,
+    /// Maximum virtual-memory paging mode capability configured on this Hart.
+    max_paging_mode: crate::isa::MaxPagingMode,
     /// Per-Hart extension state owned by the Hart (not `CsrFile`) so base CSR,
     /// AMO, FP, and trap `CoreState::clone()` calls never copy extension state.
     ext_states: Vec<Box<dyn crate::ext::ExtensionState>>,
@@ -488,6 +490,7 @@ impl RiscvCore {
             native_ram_handle: None,
             software_tlb: None,
             physical_permission_checker: None,
+            max_paging_mode: crate::isa::MaxPagingMode::Sv39,
             ext_states: Vec::new(),
             observed_before_ext: None,
             extensions: None,
@@ -588,6 +591,56 @@ impl RiscvCore {
         self.isa
     }
 
+    /// Maximum virtual-memory paging mode capability supported by this Hart.
+    pub const fn max_paging_mode(&self) -> crate::isa::MaxPagingMode {
+        self.max_paging_mode
+    }
+
+    /// Builder helper configuring the maximum paging mode capability (`Sv39` / `Sv48` / `Sv57`).
+    ///
+    /// Re-validates any installed extension registry transactionally (ADR-0005 §2.1.2).
+    pub fn with_max_paging_mode(
+        mut self,
+        mode: crate::isa::MaxPagingMode,
+    ) -> Result<Self, crate::ext::ExtensionConfigError> {
+        self.set_max_paging_mode(mode)?;
+        Ok(self)
+    }
+
+    /// Configures the maximum paging mode capability (`Sv39` / `Sv48` / `Sv57`),
+    /// transactionally re-validating any installed extension registry against the
+    /// ADR-0004/ADR-0005 turn budget, sanitizing `satp` if downgraded, and flushing
+    /// translation/fast-path caches if the capability changed.
+    pub fn set_max_paging_mode(
+        &mut self,
+        mode: crate::isa::MaxPagingMode,
+    ) -> Result<(), crate::ext::ExtensionConfigError> {
+        if self.max_paging_mode == mode {
+            self.state.csr.set_max_paging_mode(mode);
+            return Ok(());
+        }
+        if let Some(reg) = &self.extensions {
+            let caller_exts = reg.caller_extensions().to_vec();
+            let route = reg.route();
+            return self.compose_isa_with_paging(self.isa, mode, caller_exts, route);
+        }
+        self.set_max_paging_mode_unchecked(mode);
+        Ok(())
+    }
+
+    /// Pre-validated internal setter used during `Machine` construction where
+    /// `ExtensionRegistry::build_with_paging` has already validated `mode`.
+    pub(crate) fn set_max_paging_mode_unchecked(&mut self, mode: crate::isa::MaxPagingMode) {
+        if self.max_paging_mode != mode {
+            self.max_paging_mode = mode;
+            self.state.csr.set_max_paging_mode(mode);
+            self.invalidate_fast_cache();
+            self.invalidate_tlb();
+        } else {
+            self.state.csr.set_max_paging_mode(mode);
+        }
+    }
+
     /// Installed validated [`crate::ext::ExtensionRegistry`], if any extensions are active.
     pub fn extensions(&self) -> Option<&Arc<crate::ext::ExtensionRegistry>> {
         self.extensions.as_ref()
@@ -604,12 +657,34 @@ impl RiscvCore {
         caller_extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
         route: crate::ext::CompositionRoute,
     ) -> Result<(), crate::ext::ExtensionConfigError> {
-        let built = crate::ext::ExtensionRegistry::build(isa, route, caller_extensions)?;
+        let max_paging = if isa != self.isa {
+            isa.default_max_paging_mode()
+        } else {
+            self.max_paging_mode
+        };
+        self.compose_isa_with_paging(isa, max_paging, caller_extensions, route)
+    }
+
+    /// Atomically composes `(isa recipe + max_paging + caller_extensions + route)` on this Hart.
+    pub fn compose_isa_with_paging(
+        &mut self,
+        isa: crate::isa::IsaProfile,
+        max_paging: crate::isa::MaxPagingMode,
+        caller_extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
+        route: crate::ext::CompositionRoute,
+    ) -> Result<(), crate::ext::ExtensionConfigError> {
+        let built = crate::ext::ExtensionRegistry::build_with_paging(
+            isa,
+            max_paging,
+            route,
+            caller_extensions,
+        )?;
         let installed = if built.is_empty() {
             None
         } else {
             Some(Arc::new(built))
         };
+        self.max_paging_mode = max_paging;
         self.install_composed_registry(isa, installed);
         Ok(())
     }
@@ -638,7 +713,9 @@ impl RiscvCore {
             .csr
             .set_extension_layout(composed_misa, has_vector_vs, xs_bits);
         self.state.csr.set_isa(isa);
+        self.state.csr.set_max_paging_mode(self.max_paging_mode);
         self.invalidate_fast_cache();
+        self.invalidate_tlb();
     }
 
     /// Borrows all registered extensions' per-Hart states in registry index order.
@@ -707,6 +784,7 @@ impl RiscvCore {
         } else if self.state.csr.xs_bits() != expected_xs {
             self.state.csr.set_xs_bits(expected_xs);
         }
+        self.state.csr.set_max_paging_mode(self.max_paging_mode);
     }
 
     pub(crate) fn csr_access_context(
@@ -941,6 +1019,7 @@ impl RiscvCore {
                     self.isa = isa;
                     self.debug.compressed = isa.allows_compressed();
                     self.state.csr.set_isa(isa);
+                    self.state.csr.set_max_paging_mode(self.max_paging_mode);
                     self.invalidate_fast_cache();
                     return Ok(());
                 }
@@ -948,7 +1027,12 @@ impl RiscvCore {
             }
             None => (Vec::new(), crate::ext::CompositionRoute::Bounded),
         };
-        self.compose_isa(isa, caller_exts, route)
+        let max_paging = if isa != self.isa {
+            isa.default_max_paging_mode()
+        } else {
+            self.max_paging_mode
+        };
+        self.compose_isa_with_paging(isa, max_paging, caller_exts, route)
     }
 
     /// Composes and installs pluggable ISA/CSR extensions on this Hart (ADR-0005 §2.1).
@@ -3267,6 +3351,7 @@ impl RiscvCore {
             .csr
             .set_extension_layout(composed_misa, has_vector_vs, xs_bits);
         self.state.csr.set_isa(self.isa);
+        self.state.csr.set_max_paging_mode(self.max_paging_mode);
         self.observed_before_ext = None;
         self.base_addr = base_addr;
         self.wfi_wait = false;

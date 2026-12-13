@@ -419,7 +419,7 @@ impl TurnCompletionBound {
     }
 
     /// Builds the bound for one guest turn sized for the composed `(isa, extensions)`
-    /// configuration (`54` when `extensions` contains any `ElementResumable` or
+    /// configuration under `Sv39` (`54` when `extensions` contains any `ElementResumable` or
     /// `FaultOnlyFirst` claim, `33` when `isa.has_rva23_scalar()`, else `18`).
     pub fn new_for_composition(
         max_delay: Femtoseconds,
@@ -427,9 +427,39 @@ impl TurnCompletionBound {
         isa: crate::isa::IsaProfile,
         extensions: Option<&crate::ext::ExtensionRegistry>,
     ) -> Result<Self, DelayConversionError> {
+        Self::new_for_composition_with_paging(
+            max_delay,
+            period,
+            isa,
+            crate::isa::MaxPagingMode::Sv39,
+            extensions,
+        )
+    }
+
+    /// Builds the bound for one guest turn sized for `(isa, max_paging, extensions)`
+    /// per ADR-0004 (2026-12-13 multi-level paging amendment).
+    pub fn new_for_composition_with_paging(
+        max_delay: Femtoseconds,
+        period: TickPeriod,
+        isa: crate::isa::IsaProfile,
+        max_paging: crate::isa::MaxPagingMode,
+        extensions: Option<&crate::ext::ExtensionRegistry>,
+    ) -> Result<Self, DelayConversionError> {
         let transactions =
-            crate::ext::oracle::bounded_turn_transaction_limit_for_composition(isa, extensions);
+            crate::ext::oracle::bounded_turn_transaction_limit_for_composition_with_paging(
+                isa, max_paging, extensions,
+            );
         Self::with_transactions(max_delay, period, transactions)
+    }
+
+    /// Builds the bound for one guest turn sized for `(isa, max_paging)` without resumable extensions.
+    pub fn new_for_isa_with_paging(
+        max_delay: Femtoseconds,
+        period: TickPeriod,
+        isa: crate::isa::IsaProfile,
+        max_paging: crate::isa::MaxPagingMode,
+    ) -> Result<Self, DelayConversionError> {
+        Self::new_for_composition_with_paging(max_delay, period, isa, max_paging, None)
     }
 
     /// Builds the bound for one guest turn with an explicit transaction budget.

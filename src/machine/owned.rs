@@ -103,6 +103,10 @@ impl OwnedMachine {
     pub(crate) fn state(&self) -> &CoreState {
         self.domain().core.state()
     }
+    #[cfg(test)]
+    pub(crate) fn max_paging_mode(&self) -> crate::isa::MaxPagingMode {
+        self.domain().core.max_paging_mode()
+    }
     pub(crate) fn read_csr(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
         self.domain().core.read_csr(addr)
     }

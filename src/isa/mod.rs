@@ -10,4 +10,4 @@ pub mod rv64i;
 pub mod rv64m;
 pub mod rva23;
 
-pub use profile::IsaProfile;
+pub use profile::{IsaProfile, MaxPagingMode};

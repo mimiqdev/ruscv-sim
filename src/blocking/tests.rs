@@ -1129,3 +1129,81 @@ fn begin_transport_turn_audit_lists_every_executor_product_file() {
         }
     }
 }
+
+#[test]
+fn turn_completion_bound_scales_across_sv39_sv48_and_sv57() {
+    use crate::isa::{IsaProfile, MaxPagingMode};
+
+    let period = TickPeriod::DEFAULT;
+    let delay = Femtoseconds::new(2_000_000);
+
+    let sv39_base = TurnCompletionBound::new_for_isa_with_paging(
+        delay,
+        period,
+        IsaProfile::Rv64ima,
+        MaxPagingMode::Sv39,
+    )
+    .unwrap();
+    let sv48_base = TurnCompletionBound::new_for_isa_with_paging(
+        delay,
+        period,
+        IsaProfile::Rv64ima,
+        MaxPagingMode::Sv48,
+    )
+    .unwrap();
+    let sv57_base = TurnCompletionBound::new_for_isa_with_paging(
+        delay,
+        period,
+        IsaProfile::Rv64ima,
+        MaxPagingMode::Sv57,
+    )
+    .unwrap();
+    assert_eq!(sv39_base.transactions(), 18);
+    assert_eq!(sv48_base.transactions(), 21);
+    assert_eq!(sv57_base.transactions(), 24);
+    assert_eq!(sv48_base.ticks(), 42);
+    assert_eq!(sv57_base.ticks(), 48);
+
+    let sv48_rva23 = TurnCompletionBound::new_for_isa_with_paging(
+        delay,
+        period,
+        IsaProfile::Rva23Scalar,
+        MaxPagingMode::Sv48,
+    )
+    .unwrap();
+    let sv57_rva23 = TurnCompletionBound::new_for_isa_with_paging(
+        delay,
+        period,
+        IsaProfile::Rva23Scalar,
+        MaxPagingMode::Sv57,
+    )
+    .unwrap();
+    assert_eq!(sv48_rva23.transactions(), 37);
+    assert_eq!(sv57_rva23.transactions(), 41);
+
+    let rvv_reg = crate::ext::ExtensionRegistry::build_with_paging(
+        IsaProfile::Rva23Scalar,
+        MaxPagingMode::Sv57,
+        crate::ext::CompositionRoute::Bounded,
+        vec![crate::ext::rvv_extension_128()],
+    )
+    .unwrap();
+    let sv48_rvv = TurnCompletionBound::new_for_composition_with_paging(
+        delay,
+        period,
+        IsaProfile::Rva23Scalar,
+        MaxPagingMode::Sv48,
+        Some(&rvv_reg),
+    )
+    .unwrap();
+    let sv57_rvv = TurnCompletionBound::new_for_composition_with_paging(
+        delay,
+        period,
+        IsaProfile::Rva23Scalar,
+        MaxPagingMode::Sv57,
+        Some(&rvv_reg),
+    )
+    .unwrap();
+    assert_eq!(sv48_rvv.transactions(), 58);
+    assert_eq!(sv57_rvv.transactions(), 62);
+}

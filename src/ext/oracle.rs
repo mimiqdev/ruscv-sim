@@ -9,49 +9,91 @@ use crate::blocking::{
     MAX_GUEST_TRANSACTIONS_PER_TURN, RVA23_SCALAR_MAX_GUEST_TRANSACTIONS_PER_TURN,
     RVV_BOUNDED_MAX_GUEST_TRANSACTIONS_PER_TURN,
 };
-use crate::isa::IsaProfile;
+use crate::isa::{IsaProfile, MaxPagingMode};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Designated RV64 32-bit custom major opcodes (Unprivileged Spec).
 const CUSTOM_OPCODES: [u8; 4] = [0x0B, 0x2B, 0x5B, 0x7B];
 
-/// Worst-case instruction fetch transactions per turn for `isa` (ADR-0005 §2.1.6).
+/// Worst-case instruction fetch transactions per turn for `(isa, max_paging)` (ADR-0004 / ADR-0005).
+pub fn worst_case_fetch_transactions_for_paging(isa: IsaProfile, max_paging: MaxPagingMode) -> u64 {
+    let per_walk_plus_fetch = max_paging.max_walk_transactions() + 1;
+    if isa.allows_compressed() {
+        2 * per_walk_plus_fetch
+    } else {
+        per_walk_plus_fetch
+    }
+}
+
+/// Worst-case instruction fetch transactions per turn for `isa` under `Sv39` (ADR-0005 §2.1.6).
 ///
 /// - `IALIGN = 16` (`rv64imac`, `rv64imafdc`, `rva23-scalar`): 2 straddling parcels × 6 tx = 12.
 /// - `IALIGN = 32` (`rv64ima`, `rv64imafd`): 1 aligned word × 6 tx = 6.
 pub fn worst_case_fetch_transactions(isa: IsaProfile) -> u64 {
-    if isa.allows_compressed() {
-        12
-    } else {
-        6
-    }
+    worst_case_fetch_transactions_for_paging(isa, MaxPagingMode::Sv39)
 }
 
-/// Bounded per-turn guest physical-transaction limit for `isa` (ADR-0004 / ADR-0005 §2.1.6).
+/// Bounded per-turn guest physical-transaction limit for `isa` under `Sv39` (ADR-0004 / ADR-0005 §2.1.6).
 pub fn bounded_turn_transaction_limit(isa: IsaProfile) -> u64 {
     bounded_turn_transaction_limit_with_resumable(isa, false)
 }
 
+/// Bounded per-turn guest physical-transaction limit for `(isa, max_paging)`.
+pub fn bounded_turn_transaction_limit_for_paging(
+    isa: IsaProfile,
+    max_paging: MaxPagingMode,
+) -> u64 {
+    bounded_turn_transaction_limit_with_resumable_and_paging(isa, max_paging, false)
+}
+
 /// Bounded per-turn guest physical-transaction limit for a composed `(isa, extensions)` pair
-/// (ADR-0004 2026-12-10 amendment).
+/// under `Sv39` (ADR-0004 2026-12-10 amendment).
 pub fn bounded_turn_transaction_limit_for_composition(
     isa: IsaProfile,
     extensions: Option<&super::ExtensionRegistry>,
 ) -> u64 {
+    bounded_turn_transaction_limit_for_composition_with_paging(isa, MaxPagingMode::Sv39, extensions)
+}
+
+/// Bounded per-turn guest physical-transaction limit for `(isa, max_paging, extensions)`
+/// (ADR-0004 2026-12-13 amendment).
+pub fn bounded_turn_transaction_limit_for_composition_with_paging(
+    isa: IsaProfile,
+    max_paging: MaxPagingMode,
+    extensions: Option<&super::ExtensionRegistry>,
+) -> u64 {
     let has_resumable = extensions.is_some_and(super::ExtensionRegistry::has_resumable_claims);
-    bounded_turn_transaction_limit_with_resumable(isa, has_resumable)
+    bounded_turn_transaction_limit_with_resumable_and_paging(isa, max_paging, has_resumable)
 }
 
 /// Bounded per-turn guest physical-transaction limit given `isa` and whether an
-/// `ElementResumable`/`FaultOnlyFirst` claim is active.
+/// `ElementResumable`/`FaultOnlyFirst` claim is active (under `Sv39`).
 pub fn bounded_turn_transaction_limit_with_resumable(isa: IsaProfile, has_resumable: bool) -> u64 {
+    bounded_turn_transaction_limit_with_resumable_and_paging(
+        isa,
+        MaxPagingMode::Sv39,
+        has_resumable,
+    )
+}
+
+/// Bounded per-turn guest physical-transaction limit given `(isa, max_paging, has_resumable)`
+/// per ADR-0004 2026-12-13 amendment.
+pub fn bounded_turn_transaction_limit_with_resumable_and_paging(
+    isa: IsaProfile,
+    max_paging: MaxPagingMode,
+    has_resumable: bool,
+) -> u64 {
+    let w = max_paging.max_walk_transactions();
     if has_resumable {
-        RVV_BOUNDED_MAX_GUEST_TRANSACTIONS_PER_TURN
+        debug_assert_eq!(4 * 5 + 34, RVV_BOUNDED_MAX_GUEST_TRANSACTIONS_PER_TURN);
+        4 * w + 34
     } else if isa.has_rva23_scalar() {
-        RVA23_SCALAR_MAX_GUEST_TRANSACTIONS_PER_TURN
+        debug_assert_eq!(4 * 5 + 13, RVA23_SCALAR_MAX_GUEST_TRANSACTIONS_PER_TURN);
+        4 * w + 13
     } else {
-        MAX_GUEST_TRANSACTIONS_PER_TURN
+        debug_assert_eq!(3 * (5 + 1), MAX_GUEST_TRANSACTIONS_PER_TURN);
+        3 * (w + 1)
     }
 }
 
@@ -328,9 +370,20 @@ fn is_authorized_vector_vs_spec(spec_name: &str, spec_version: &str) -> bool {
     spec_name == "RVV" && spec_version == "1.0"
 }
 
-/// Validates a list of extensions against ADR-0005 §2.1.4–2.1.6 rules.
+/// Validates a list of extensions against ADR-0005 §2.1.4–2.1.6 rules under `isa.default_max_paging_mode()`.
+#[allow(dead_code)]
 pub(crate) fn validate_extensions(
     isa: IsaProfile,
+    route: CompositionRoute,
+    extensions: &[Arc<dyn IsaExtension>],
+) -> Result<(), ExtensionConfigError> {
+    validate_extensions_with_paging(isa, isa.default_max_paging_mode(), route, extensions)
+}
+
+/// Validates a list of extensions against ADR-0005 §2.1.4–2.1.6 rules for `(isa, max_paging)`.
+pub(crate) fn validate_extensions_with_paging(
+    isa: IsaProfile,
+    max_paging: MaxPagingMode,
     route: CompositionRoute,
     extensions: &[Arc<dyn IsaExtension>],
 ) -> Result<(), ExtensionConfigError> {
@@ -340,7 +393,7 @@ pub(crate) fn validate_extensions(
     let mut vector_vs_owner: Option<String> = None;
     let mut all_claims: Vec<(String, usize, EncodingClaim)> = Vec::new();
 
-    let fetch_tx = worst_case_fetch_transactions(isa);
+    let fetch_tx = worst_case_fetch_transactions_for_paging(isa, max_paging);
 
     for ext in extensions {
         let desc = ext.descriptor();
@@ -616,11 +669,15 @@ pub(crate) fn validate_extensions(
         }
 
         // 3. Validate per-turn (or per-element for resumable vector ops) physical transaction
-        // budget (ADR-0004 2026-12-10 amendment, ADR-0005 §2.1.5).
-        let turn_limit = bounded_turn_transaction_limit_with_resumable(isa, ext_has_resumable);
+        // budget (ADR-0004 2026-12-10 / 2026-12-13 amendments, ADR-0005 §2.1.5).
+        let turn_limit = bounded_turn_transaction_limit_with_resumable_and_paging(
+            isa,
+            max_paging,
+            ext_has_resumable,
+        );
         let total = desc
             .budget
-            .data_side_transactions()
+            .data_side_transactions_for_paging(max_paging)
             .and_then(|d| fetch_tx.checked_add(d));
         if route == CompositionRoute::Bounded {
             match total {

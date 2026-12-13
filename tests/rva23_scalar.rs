@@ -3135,3 +3135,90 @@ fn svpbmt_sv39_pbmt_leaf_nonleaf_reserved_and_pbmte_gating() {
     );
     assert_eq!(stop_base, 1);
 }
+
+#[test]
+fn cli_max_paging_flag_controls_satp_mode_warl_and_rejects_invalid() {
+    use ruscv_sim::MaxPagingMode;
+
+    // Program writes Sv48 (mode=9) into satp in M-mode, reads satp.MODE >> 60 into x10,
+    // and exits 0 iff satp.MODE == expected_mode.
+    let make_prog = |expected_mode: u64| {
+        let mut prog = Vec::new();
+        // Set x11 = 9 << 60 (Sv48 mode, PPN = 0)
+        emit_li64(&mut prog, 11, 9u64 << 60);
+        prog.push(csrrw(0, CSR_SATP, 11));
+        prog.push(csrrs(10, CSR_SATP, 0));
+        prog.push(enc_i(60, 10, 0b101, 10, 0x13)); // srli x10, x10, 60
+        emit_expect_eq(&mut prog, 10, expected_mode, 1);
+        emit_exit(&mut prog, 1); // pass code 0 (tohost = 1)
+        build_raw_words(&prog)
+    };
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let bin_accept = tmp_dir.path().join("sv48_accept.bin");
+    let bin_reject = tmp_dir.path().join("sv48_reject.bin");
+    std::fs::write(&bin_accept, make_prog(9)).unwrap();
+    std::fs::write(&bin_reject, make_prog(0)).unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_ruscv-sim");
+    // `--isa rv64imafdc --max-paging sv48` accepts Sv48 (satp.MODE becomes 9).
+    let ok_sv48 = Command::new(exe)
+        .args([
+            "run",
+            bin_accept.to_str().unwrap(),
+            "--raw",
+            "--ram-size",
+            "128K",
+            "--tohost",
+            "0x8000f000",
+            "--isa",
+            "rv64imafdc",
+            "--max-paging",
+            MaxPagingMode::Sv48.name(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_sv48.status.success(),
+        "expected exit 0, stdout={}, stderr={}",
+        String::from_utf8_lossy(&ok_sv48.stdout),
+        String::from_utf8_lossy(&ok_sv48.stderr)
+    );
+
+    // `--isa rva23-scalar --max-paging sv39` restricts satp.MODE to Sv39 (Sv48 rejected -> mode stays 0).
+    let ok_capped = Command::new(exe)
+        .args([
+            "run",
+            bin_reject.to_str().unwrap(),
+            "--raw",
+            "--ram-size",
+            "128K",
+            "--tohost",
+            "0x8000f000",
+            "--isa",
+            "rva23-scalar",
+            "--max-paging",
+            MaxPagingMode::Sv39.name(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_capped.status.success(),
+        "expected exit 0, stdout={}, stderr={}",
+        String::from_utf8_lossy(&ok_capped.stdout),
+        String::from_utf8_lossy(&ok_capped.stderr)
+    );
+
+    // Invalid `--max-paging sv64` is rejected by CLI parser.
+    let bad = Command::new(exe)
+        .args([
+            "run",
+            bin_accept.to_str().unwrap(),
+            "--raw",
+            "--max-paging",
+            "sv64",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+}

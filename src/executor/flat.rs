@@ -3,7 +3,7 @@
 use crate::core::{CoreState, RiscvCore, StepOutcome, TrapContinuationPolicy};
 use crate::elf::{ElfError, LoadImage};
 use crate::jtag::RemoteBitbangConfig;
-use crate::machine::{IsaProfile, MachineConfig, OwnedMachine, PlatformKind};
+use crate::machine::{IsaProfile, MachineConfig, MaxPagingMode, OwnedMachine, PlatformKind};
 use crate::memory::MemoryInterface;
 use std::sync::{Arc, Mutex};
 
@@ -96,8 +96,20 @@ impl RiscVSimulator {
         isa: IsaProfile,
         extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
     ) -> Result<Self, ExecutorError> {
+        Self::new_with_paging(mem_size, isa, None, extensions)
+    }
+
+    /// Creates a flat simulator with explicit [`IsaProfile`], optional [`MaxPagingMode`]
+    /// override, and validated pluggable ISA/CSR extensions.
+    pub fn new_with_paging(
+        mem_size: usize,
+        isa: IsaProfile,
+        max_paging_mode: Option<MaxPagingMode>,
+        extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
+    ) -> Result<Self, ExecutorError> {
         let mut config = MachineConfig::new(PlatformKind::Flat);
         config.isa = isa;
+        config.max_paging_mode = max_paging_mode;
         config.extensions = extensions;
         let machine = OwnedMachine::new(config, Arc::new(LoadImage::blank(mem_size)))
             .map_err(|err| ExecutorError::ExecutionError(err.to_string()))?;
@@ -110,6 +122,11 @@ impl RiscVSimulator {
             max_cycles: DEFAULT_MAX_CYCLES,
             verbose: false,
         })
+    }
+
+    /// Returns the configured maximum hardware paging mode on the underlying Machine.
+    pub fn max_paging_mode(&self) -> MaxPagingMode {
+        self.machine.state().csr.max_paging_mode()
     }
 
     /// Flat storage offset polled by [`RiscVSimulator::run`] for the exit signal.

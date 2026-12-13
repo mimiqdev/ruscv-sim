@@ -10,8 +10,8 @@ use ruscv_sim::machine::{
 };
 use ruscv_sim::{
     load_and_run_file_with_debug_isa, load_and_run_file_with_isa,
-    load_and_run_image_with_config_and_rx, ExecutionResult, IsaProfile, RemoteBitbangConfig,
-    Transport, ZeroDelayRam,
+    load_and_run_image_with_config_and_rx, ExecutionResult, IsaProfile, MaxPagingMode,
+    RemoteBitbangConfig, Transport, ZeroDelayRam,
 };
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -198,6 +198,11 @@ enum Commands {
         /// Requires `--signature`.
         #[arg(long, value_name = "BYTES")]
         signature_granularity: Option<usize>,
+
+        /// Maximum virtual-memory paging mode in `satp.MODE`: `sv39`, `sv48`, or `sv57`
+        /// (defaults to `sv57` for `rva23-scalar`, `sv39` for legacy profiles)
+        #[arg(long = "max-paging", value_name = "MODE")]
+        max_paging: Option<MaxPagingModeArg>,
     },
 }
 
@@ -236,6 +241,19 @@ impl std::str::FromStr for IsaProfileArg {
     }
 }
 
+/// Approved `--max-paging` mode names.
+#[derive(Debug, Clone, Copy)]
+struct MaxPagingModeArg(MaxPagingMode);
+
+impl std::str::FromStr for MaxPagingModeArg {
+    type Err = String;
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        MaxPagingMode::parse(name)
+            .map(Self)
+            .ok_or_else(|| format!("invalid max paging mode '{name}': expected sv39, sv48 or sv57"))
+    }
+}
+
 fn main() {
     let args = Args::parse();
 
@@ -268,6 +286,7 @@ fn main() {
             disk_ro,
             signature,
             signature_granularity,
+            max_paging,
         } => {
             if disk_ro && disk.is_none() {
                 eprintln!("error: --disk-ro requires --disk");
@@ -364,6 +383,7 @@ fn main() {
                     rbb_port,
                     halted,
                     isa: isa.0,
+                    max_paging: max_paging.map(|m| m.0),
                     rvv,
                     vlen: effective_vlen,
                     transport,
@@ -419,6 +439,7 @@ struct RunOptions {
     rbb_port: Option<u16>,
     halted: bool,
     isa: IsaProfile,
+    max_paging: Option<MaxPagingMode>,
     rvv: bool,
     vlen: u32,
     transport: TransportArg,
@@ -457,7 +478,11 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
         || options.raw
         || options.disk.is_some();
 
-    if options.transport == TransportArg::Native && !has_boot_options && !options.rvv {
+    if options.transport == TransportArg::Native
+        && !has_boot_options
+        && !options.rvv
+        && options.max_paging.is_none()
+    {
         return match options.rbb_port {
             Some(port) => load_and_run_file_with_debug_isa(
                 path,
@@ -482,6 +507,7 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
 
     let mut config = MachineConfig::new(PlatformKind::Native);
     config.isa = options.isa;
+    config.max_paging_mode = options.max_paging;
     if options.rvv {
         config = config
             .with_rvv(options.vlen)
