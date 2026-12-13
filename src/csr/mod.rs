@@ -99,6 +99,8 @@ pub mod envcfg {
     pub const CBZE: u64 = 1 << 7;
     /// Writable CBO control bits enabled under `IsaProfile::Rva23Scalar`.
     pub const CBO_MASK: u64 = CBIE | CBCFE | CBZE;
+    /// Page-Based Memory Types Enable (`Svpbmt`, `menvcfg` bit 62).
+    pub const PBMTE: u64 = 1 << 62;
     /// Supervisor Timer Compare Enable (Sstc, `menvcfg` bit 63).
     pub const STCE: u64 = 1 << 63;
     /// Writable bits in `menvcfg` (base profiles).
@@ -829,7 +831,7 @@ impl CsrFile {
             },
             machine::MENVCFG => {
                 let mask = if self.rva23_scalar {
-                    envcfg::MENVCFG_WRITABLE | envcfg::CBO_MASK
+                    envcfg::MENVCFG_WRITABLE | envcfg::CBO_MASK | envcfg::PBMTE
                 } else {
                     envcfg::MENVCFG_WRITABLE
                 };
@@ -993,6 +995,12 @@ impl CsrFile {
     #[inline]
     pub(crate) const fn is_rva23_scalar(&self) -> bool {
         self.rva23_scalar
+    }
+
+    /// True when `Svpbmt` is active (`Rva23Scalar` profile and `menvcfg.PBMTE == 1`).
+    #[inline]
+    pub(crate) fn svpbmt_enabled(&self) -> bool {
+        self.rva23_scalar && (self.csrs.menvcfg & envcfg::PBMTE) != 0
     }
 
     /// True when `cbo.zero` (`Zicboz`) is permitted in the current privilege mode.
@@ -1166,6 +1174,7 @@ impl CsrFile {
             if target == supervisor::SATP
                 || (target == machine::MSTATUS
                     && (self.csrs.mstatus ^ legal) & mstatus::TRANSLATION_CONTROL_MASK != 0)
+                || (target == machine::MENVCFG && (self.csrs.menvcfg ^ legal) & envcfg::PBMTE != 0)
             {
                 self.translation_epoch = self.translation_epoch.wrapping_add(1);
             }
@@ -1322,6 +1331,7 @@ impl CsrFile {
             if target == supervisor::SATP
                 || (target == machine::MSTATUS
                     && (self.csrs.mstatus ^ legal) & mstatus::TRANSLATION_CONTROL_MASK != 0)
+                || (target == machine::MENVCFG && (self.csrs.menvcfg ^ legal) & envcfg::PBMTE != 0)
             {
                 self.translation_epoch = self.translation_epoch.wrapping_add(1);
             }
@@ -1566,5 +1576,30 @@ mod tests {
             CsrPermission::from_address(machine::MHARTID),
             CsrPermission::ReadOnly
         );
+    }
+
+    #[test]
+    fn menvcfg_pbmte_is_writable_only_under_rva23_scalar_and_bumps_translation_epoch() {
+        let mut base = CsrFile::new(0);
+        base.set_isa(crate::isa::IsaProfile::Rv64ima);
+        base.write(machine::MENVCFG, envcfg::PBMTE).unwrap();
+        assert_eq!(base.read(machine::MENVCFG).unwrap() & envcfg::PBMTE, 0);
+        assert!(!base.svpbmt_enabled());
+
+        let mut rva23 = CsrFile::new(0);
+        rva23.set_isa(crate::isa::IsaProfile::Rva23Scalar);
+        let epoch0 = rva23.translation_epoch();
+        rva23.write(machine::MENVCFG, envcfg::PBMTE).unwrap();
+        assert_eq!(
+            rva23.read(machine::MENVCFG).unwrap() & envcfg::PBMTE,
+            envcfg::PBMTE
+        );
+        assert!(rva23.svpbmt_enabled());
+        let epoch1 = rva23.translation_epoch();
+        assert!(epoch1 > epoch0);
+
+        rva23.read_clear(machine::MENVCFG, envcfg::PBMTE).unwrap();
+        assert!(!rva23.svpbmt_enabled());
+        assert!(rva23.translation_epoch() > epoch1);
     }
 }

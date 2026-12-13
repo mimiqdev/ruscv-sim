@@ -381,13 +381,15 @@ pub(crate) struct SoftwareTlb {
     satp: u64,
     /// Last synchronized `mstatus & mstatus::TRANSLATION_CONTROL_MASK`.
     mstatus_ctrl: u64,
+    /// Last synchronized `Svpbmt` active state (`Rva23Scalar && menvcfg.PBMTE`).
+    svpbmt_enabled: bool,
     stats: SoftwareTlbStats,
 }
 
 impl SoftwareTlb {
     #[allow(dead_code)] // Convenience constructor for tests and future callers.
     pub(crate) fn new() -> Self {
-        Self::with_epochs(0, 0, 0, 0)
+        Self::with_epochs(0, 0, 0, 0, false)
     }
 
     pub(crate) fn with_epochs(
@@ -395,6 +397,7 @@ impl SoftwareTlb {
         csr_epoch: u64,
         satp: u64,
         mstatus_ctrl: u64,
+        svpbmt_enabled: bool,
     ) -> Self {
         Self {
             entries_4k: [TlbSlot::EMPTY; TLB_4K_SLOTS],
@@ -409,6 +412,7 @@ impl SoftwareTlb {
             csr_epoch,
             satp,
             mstatus_ctrl,
+            svpbmt_enabled,
             stats: SoftwareTlbStats::default(),
         }
     }
@@ -446,11 +450,13 @@ impl SoftwareTlb {
         csr_epoch: u64,
         satp: u64,
         mstatus_ctrl: u64,
+        svpbmt_enabled: bool,
     ) -> bool {
         self.ram_write_gen == ram_write_gen
             && self.csr_epoch == csr_epoch
             && self.satp == satp
             && self.mstatus_ctrl == mstatus_ctrl
+            && self.svpbmt_enabled == svpbmt_enabled
     }
 
     /// Synchronizes the TLB against the current RAM write generation and
@@ -463,13 +469,15 @@ impl SoftwareTlb {
         csr_epoch: u64,
         satp: u64,
         mstatus_ctrl: u64,
+        svpbmt_enabled: bool,
     ) {
-        if !self.is_synced_with(ram_write_gen, csr_epoch, satp, mstatus_ctrl) {
+        if !self.is_synced_with(ram_write_gen, csr_epoch, satp, mstatus_ctrl, svpbmt_enabled) {
             self.invalidate_all();
             self.ram_write_gen = ram_write_gen;
             self.csr_epoch = csr_epoch;
             self.satp = satp;
             self.mstatus_ctrl = mstatus_ctrl;
+            self.svpbmt_enabled = svpbmt_enabled;
         }
     }
 
@@ -569,7 +577,10 @@ impl SoftwareTlb {
         if !matches!(page_shift, 12 | 21 | 30 | 39 | 48) {
             return false;
         }
-        if !pte.is_valid_leaf() || !pte.has_valid_permissions() || (pte.bits() >> 54) != 0 {
+        if !pte.is_valid_leaf()
+            || !pte.has_valid_permissions()
+            || !pte.valid_leaf_upper_bits(self.svpbmt_enabled)
+        {
             return false;
         }
         let low_ppn_mask = (1u64 << (page_shift - 12)) - 1;
@@ -1107,7 +1118,8 @@ impl RiscvCore {
         let csr_epoch = self.state.csr.translation_epoch();
         let satp = self.state.csr.satp();
         let mstatus_ctrl = self.state.csr.mstatus() & mstatus::TRANSLATION_CONTROL_MASK;
-        tlb.sync_epochs(ram_write_gen, csr_epoch, satp, mstatus_ctrl);
+        let svpbmt_enabled = self.state.csr.svpbmt_enabled();
+        tlb.sync_epochs(ram_write_gen, csr_epoch, satp, mstatus_ctrl, svpbmt_enabled);
     }
 
     /// Looks up `va` in the software TLB for `access` without triggering a
@@ -1152,11 +1164,13 @@ impl RiscvCore {
         let csr_epoch = self.state.csr.translation_epoch();
         let satp = self.state.csr.satp();
         let mstatus_ctrl = self.state.csr.mstatus() & mstatus::TRANSLATION_CONTROL_MASK;
+        let svpbmt_enabled = self.state.csr.svpbmt_enabled();
         if !self.software_tlb.as_deref()?.is_synced_with(
             live_ram_gen,
             csr_epoch,
             satp,
             mstatus_ctrl,
+            svpbmt_enabled,
         ) {
             return None;
         }
@@ -1504,6 +1518,7 @@ impl RiscvCore {
             }
         };
         let status = self.state.csr.mstatus();
+        let svpbmt_enabled = self.state.csr.svpbmt_enabled();
         let satp = self.state.csr.architectural_value(supervisor::SATP);
         let mut table_ppn = satp & ((1 << 44) - 1);
         let mut level = levels - 1;
@@ -1518,7 +1533,7 @@ impl RiscvCore {
         };
         loop {
             let pte = PageTableEntry::from_raw(pte_value);
-            if !pte.valid_sv39_at_level(level) {
+            if !pte.valid_sv39_at_level_with_svpbmt(level, svpbmt_enabled) {
                 return Walk::PageFault;
             }
             if !pte.is_leaf() {

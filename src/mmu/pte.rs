@@ -54,6 +54,14 @@ pub mod flags {
     pub const RSW_MASK: u64 = 0b11 << 8;
     /// Physical Page Number mask (bits 10-53)
     pub const PPN_MASK: u64 = 0xFFFFFFFFFFF << 10;
+    /// Svpbmt Page-Based Memory Type shift (bits 62:61)
+    pub const PBMT_SHIFT: u32 = 61;
+    /// Svpbmt Page-Based Memory Type mask (bits 62:61)
+    pub const PBMT_MASK: u64 = 0b11 << PBMT_SHIFT;
+    /// Reserved Svpbmt PBMT encoding (`0b11`)
+    pub const PBMT_RESERVED: u64 = 0b11;
+    /// Upper PTE bits `[63:54]` excluding Svpbmt PBMT `[62:61]` (N bit 63 and bits 60:54)
+    pub const UPPER_RESERVED_NON_PBMT_MASK: u64 = (0x3FFu64 << 54) & !PBMT_MASK;
 }
 
 /// Page permissions
@@ -241,7 +249,7 @@ impl PageTableEntry {
     ///
     /// Combines PPN2, PPN1, and PPN0 into a single 44-bit value
     pub fn ppn(&self) -> u64 {
-        self.0 >> 10
+        (self.0 & flags::PPN_MASK) >> 10
     }
 
     /// Get the physical address (page-aligned)
@@ -337,15 +345,36 @@ impl PageTableEntry {
         !(self.0 & flags::W != 0 && self.0 & flags::R == 0)
     }
 
-    pub(crate) fn valid_sv39_at_level(&self, level: usize) -> bool {
+    /// Validates leaf PTE upper bits `[63:54]`: requires all zeros unless
+    /// `svpbmt_enabled` is true, in which case `PBMT` (bits `[62:61]`) may be
+    /// `0`, `1`, or `2` (`3` and all other bits `[63, 60:54]` remain reserved).
+    pub(crate) const fn valid_leaf_upper_bits(&self, svpbmt_enabled: bool) -> bool {
+        if svpbmt_enabled {
+            (self.0 & flags::UPPER_RESERVED_NON_PBMT_MASK) == 0
+                && ((self.0 & flags::PBMT_MASK) >> flags::PBMT_SHIFT) != flags::PBMT_RESERVED
+        } else {
+            (self.0 >> 54) == 0
+        }
+    }
+
+    pub(crate) fn valid_sv39_at_level_with_svpbmt(
+        &self,
+        level: usize,
+        svpbmt_enabled: bool,
+    ) -> bool {
         self.is_valid()
-            && self.0 >> 54 == 0
             && self.has_valid_permissions()
             && if self.is_leaf() {
-                self.ppn() & ((1 << (9 * level)) - 1) == 0
+                self.valid_leaf_upper_bits(svpbmt_enabled)
+                    && self.ppn() & ((1 << (9 * level)) - 1) == 0
             } else {
-                level != 0 && self.0 & (flags::D | flags::A | flags::U) == 0
+                (self.0 >> 54) == 0 && level != 0 && self.0 & (flags::D | flags::A | flags::U) == 0
             }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn valid_sv39_at_level(&self, level: usize) -> bool {
+        self.valid_sv39_at_level_with_svpbmt(level, false)
     }
 
     /// Check if this PTE allows read access
@@ -502,5 +531,32 @@ mod tests {
 
         let invalid = PageTableEntry::from_raw(0);
         assert!(!invalid.is_valid_leaf());
+    }
+
+    #[test]
+    fn test_svpbmt_pte_validation_and_ppn_mask() {
+        let ppn = 0x8_0010u64;
+        let pbmt_nc = PageTableEntry::from_raw((1u64 << 61) | (ppn << 10) | flags::V | flags::R);
+        let pbmt_io = PageTableEntry::from_raw((2u64 << 61) | (ppn << 10) | flags::V | flags::R);
+        let pbmt_res = PageTableEntry::from_raw((3u64 << 61) | (ppn << 10) | flags::V | flags::R);
+        let bit63 = PageTableEntry::from_raw((1u64 << 63) | (ppn << 10) | flags::V | flags::R);
+        let nonleaf_pbmt = PageTableEntry::from_raw((1u64 << 61) | (ppn << 10) | flags::V);
+
+        assert_eq!(pbmt_nc.ppn(), ppn);
+        assert_eq!(pbmt_io.ppn(), ppn);
+        assert!(!pbmt_nc.valid_sv39_at_level(0));
+        assert!(pbmt_nc.valid_sv39_at_level_with_svpbmt(0, true));
+        assert!(pbmt_io.valid_sv39_at_level_with_svpbmt(0, true));
+        assert!(!pbmt_res.valid_sv39_at_level_with_svpbmt(0, true));
+        assert!(!bit63.valid_sv39_at_level_with_svpbmt(0, true));
+        for bit in 54..=60 {
+            let reserved =
+                PageTableEntry::from_raw((1u64 << bit) | (ppn << 10) | flags::V | flags::R);
+            assert!(
+                !reserved.valid_sv39_at_level_with_svpbmt(0, true),
+                "reserved bit {bit} must fault even with Svpbmt enabled"
+            );
+        }
+        assert!(!nonleaf_pbmt.valid_sv39_at_level_with_svpbmt(1, true));
     }
 }
