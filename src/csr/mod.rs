@@ -58,8 +58,39 @@ pub mod machine {
 
     // Machine Memory Protection
     pub const PMPCFG0: u16 = 0x3A0;
+    pub const PMPCFG2: u16 = 0x3A2;
     pub const PMPADDR0: u16 = 0x3B0;
+    pub const PMPADDR15: u16 = 0x3BF;
 }
+
+/// Physical Memory Protection (`pmpcfg*` / `pmpaddr*`) field masks (Privileged Spec §3.7).
+pub mod pmpcfg {
+    /// Read permission bit.
+    pub const R: u8 = 1 << 0;
+    /// Write permission bit (`R=0, W=1` is reserved and cleared to `W=0` via WARL).
+    pub const W: u8 = 1 << 1;
+    /// Execute permission bit.
+    pub const X: u8 = 1 << 2;
+    /// Address-matching mode field mask (bits `[4:3]`).
+    pub const A_MASK: u8 = 0b11 << 3;
+    /// Address-matching mode field shift.
+    pub const A_SHIFT: u32 = 3;
+    /// `A = 0` (`OFF`): null region (disabled).
+    pub const A_OFF: u8 = 0 << 3;
+    /// `A = 1` (`TOR`): top of range `[pmpaddr[i-1] << 2, pmpaddr[i] << 2)`.
+    pub const A_TOR: u8 = 1 << 3;
+    /// `A = 2` (`NA4`): naturally aligned 4-byte region (`G = 0`).
+    pub const A_NA4: u8 = 2 << 3;
+    /// `A = 3` (`NAPOT`): naturally aligned power-of-two region (`>= 8` bytes).
+    pub const A_NAPOT: u8 = 3 << 3;
+    /// Reserved bits `[6:5]` (WARL hardwired to `0`).
+    pub const RESERVED: u8 = 0b0110_0000;
+    /// Lock bit (bit `7`): locks `pmpcfg[i]`, `pmpaddr[i]`, and (when `A == TOR`) `pmpaddr[i-1]`.
+    pub const L: u8 = 1 << 7;
+}
+
+/// Implemented physical address bits `[55:2]` stored in `pmpaddr0..15` (`PHYS_ADDR_WIDTH = 56`, `G = 0`).
+pub const PMPADDR_MASK: u64 = (1u64 << 54) - 1;
 
 /// CSR address constants (Supervisor Mode)
 pub mod supervisor {
@@ -324,7 +355,28 @@ impl CsrAccess {
     }
 }
 
-/// Inline storage for the 25 backed CSRs in this profile (zero heap allocation).
+/// Inline architectural storage for the 16-entry RV64 PMP CSRs (`pmpcfg0`/`pmpcfg2`, `pmpaddr0..15`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct PmpBank {
+    pub(crate) cfg: [u64; 2],
+    pub(crate) addr: [u64; 16],
+}
+
+impl PmpBank {
+    #[inline]
+    pub(crate) const fn entry_cfg(&self, index: usize) -> u8 {
+        let word = index >> 3;
+        let shift = (index & 7) * 8;
+        ((self.cfg[word] >> shift) & 0xFF) as u8
+    }
+
+    #[inline]
+    pub(crate) const fn entry_addr(&self, index: usize) -> u64 {
+        self.addr[index]
+    }
+}
+
+/// Inline storage for backed CSRs in this profile (zero heap allocation).
 #[derive(Debug, Clone, Copy)]
 struct CsrStorage {
     mhartid: u64,
@@ -352,9 +404,41 @@ struct CsrStorage {
     stval: u64,
     satp: u64,
     stimecmp: u64,
+    pmp: PmpBank,
 }
 
 impl CsrStorage {
+    fn new(hart_id: u64, misa: u64) -> Self {
+        Self {
+            mhartid: hart_id,
+            mstatus: mstatus::RESET,
+            misa,
+            medeleg: 0,
+            mideleg: 0,
+            mie: 0,
+            mtvec: 0,
+            mcounteren: 0,
+            menvcfg: 0,
+            mcycle: 0,
+            minstret: 0,
+            mscratch: 0,
+            mepc: 0,
+            mcause: 0,
+            mtval: 0,
+            mip: 0,
+            stvec: 0,
+            scounteren: 0,
+            senvcfg: 0,
+            sscratch: 0,
+            sepc: 0,
+            scause: 0,
+            stval: 0,
+            satp: 0,
+            stimecmp: u64::MAX,
+            pmp: PmpBank::default(),
+        }
+    }
+
     #[inline]
     fn get(&self, addr: u16) -> Option<u64> {
         Some(match addr {
@@ -383,6 +467,11 @@ impl CsrStorage {
             supervisor::STVAL => self.stval,
             supervisor::SATP => self.satp,
             supervisor::STIMECMP => self.stimecmp,
+            machine::PMPCFG0 => self.pmp.cfg[0],
+            machine::PMPCFG2 => self.pmp.cfg[1],
+            machine::PMPADDR0..=machine::PMPADDR15 => {
+                self.pmp.addr[(addr - machine::PMPADDR0) as usize]
+            }
             _ => return None,
         })
     }
@@ -415,6 +504,11 @@ impl CsrStorage {
             supervisor::STVAL => self.stval = value,
             supervisor::SATP => self.satp = value,
             supervisor::STIMECMP => self.stimecmp = value,
+            machine::PMPCFG0 => self.pmp.cfg[0] = value,
+            machine::PMPCFG2 => self.pmp.cfg[1] = value,
+            machine::PMPADDR0..=machine::PMPADDR15 => {
+                self.pmp.addr[(addr - machine::PMPADDR0) as usize] = value;
+            }
             _ => {}
         }
     }
@@ -478,6 +572,10 @@ pub struct CsrFile {
     installed_isa: Option<crate::isa::IsaProfile>,
     /// Maximum supported virtual-memory paging mode enforced by `satp.MODE` WARL.
     max_paging_mode: crate::isa::MaxPagingMode,
+    /// Configured PMP entry count (`Disabled` = 0 read-only-zero, `Sixteen` = 16 entries at G=0).
+    pmp_entries: crate::isa::PmpEntries,
+    /// Monotonic counter bumped on effective PMP CSR or capability changes.
+    pmp_epoch: u64,
     /// Latched when a routed CSR bank write signals `invalidate_fast_cache`.
     pending_fast_cache_invalidation: bool,
 }
@@ -485,35 +583,7 @@ pub struct CsrFile {
 impl CsrFile {
     /// Create a new CSR file
     pub fn new(hart_id: u64) -> Self {
-        // Stored registers.  Views (`sstatus`, `sie`, `sip`) and the
-        // read-only-zero sets (PMP, identity, HPM) have no storage entry.
-        let csrs = CsrStorage {
-            mhartid: hart_id,
-            mstatus: mstatus::RESET,
-            misa: MISA_VALUE,
-            medeleg: 0,
-            mideleg: 0,
-            mie: 0,
-            mtvec: 0,
-            mcounteren: 0,
-            menvcfg: 0,
-            mcycle: 0,
-            minstret: 0,
-            mscratch: 0,
-            mepc: 0,
-            mcause: 0,
-            mtval: 0,
-            mip: 0,
-            stvec: 0,
-            scounteren: 0,
-            senvcfg: 0,
-            sscratch: 0,
-            sepc: 0,
-            scause: 0,
-            stval: 0,
-            satp: 0,
-            stimecmp: u64::MAX,
-        };
+        let csrs = CsrStorage::new(hart_id, MISA_VALUE);
 
         Self {
             csrs,
@@ -532,8 +602,30 @@ impl CsrFile {
             xs_bits: 0,
             installed_isa: None,
             max_paging_mode: crate::isa::MaxPagingMode::Sv39,
+            pmp_entries: crate::isa::PmpEntries::Disabled,
+            pmp_epoch: 0,
             pending_fast_cache_invalidation: false,
         }
+    }
+
+    /// Resets architectural CSR values (including all `pmpcfg*` lock bits and `pmpaddr*`)
+    /// to their power-on state while preserving installed capability metadata
+    /// (`installed_isa`, `max_paging_mode`, `pmp_entries`, and extension layout).
+    pub fn reset(&mut self) {
+        let misa = self.composed_misa.unwrap_or_else(|| {
+            self.installed_isa
+                .map_or(MISA_VALUE, |isa| isa.misa_value())
+        });
+        self.csrs = CsrStorage::new(self.hart_id, misa);
+        self.privilege = PrivilegeMode::Machine;
+        self.time = 0;
+        self.seip_external = false;
+        self.translation_epoch = self.translation_epoch.wrapping_add(1);
+        self.pmp_epoch = self.pmp_epoch.wrapping_add(1);
+        self.pending_fast_cache_invalidation = true;
+        self.observed_writes = None;
+        self.observed_fp_csr_writes = None;
+        self.sync_xs_sd();
     }
 
     /// Installs extension CSR metadata (`composed_misa`, `has_vector_vs`, and cached
@@ -722,6 +814,42 @@ impl CsrFile {
         self.sanitize_satp_for_max_paging();
     }
 
+    /// Configured PMP entry count (`0` = disabled/read-only-zero, `16` = 16 entries at `G=0`).
+    #[inline]
+    pub const fn pmp_entries(&self) -> crate::isa::PmpEntries {
+        self.pmp_entries
+    }
+
+    /// Configures the number of hardware PMP entries (`Disabled` or `Sixteen`).
+    ///
+    /// Disabling PMP clears any stored `pmpcfg*`/`pmpaddr*` entries; changing the
+    /// capability bumps `translation_epoch`/`pmp_epoch` and flags fast-cache invalidation.
+    pub fn set_pmp_entries(&mut self, entries: crate::isa::PmpEntries) {
+        if self.pmp_entries != entries {
+            self.pmp_entries = entries;
+            if !entries.is_enabled() {
+                self.csrs.pmp = PmpBank::default();
+            }
+            self.translation_epoch = self.translation_epoch.wrapping_add(1);
+            self.pmp_epoch = self.pmp_epoch.wrapping_add(1);
+            self.pending_fast_cache_invalidation = true;
+        } else if !entries.is_enabled() {
+            self.csrs.pmp = PmpBank::default();
+        }
+    }
+
+    /// Returns a read-only view of the architectural 16-entry PMP CSR bank.
+    #[inline]
+    pub(crate) const fn pmp_bank(&self) -> &PmpBank {
+        &self.csrs.pmp
+    }
+
+    /// Monotonic epoch incremented whenever `pmp_entries` or an active PMP CSR changes.
+    #[inline]
+    pub(crate) const fn pmp_epoch(&self) -> u64 {
+        self.pmp_epoch
+    }
+
     /// `mstatus` fields software can change in the selected profile.
     fn writable_mstatus(&self) -> u64 {
         let mut mask = if self.fp_enabled {
@@ -775,23 +903,35 @@ impl CsrFile {
     }
 
     /// Return whether `addr` is a register that always reads zero and
-    /// ignores writes in this profile.
-    fn is_read_only_zero(addr: u16) -> bool {
-        matches!(addr,
+    /// ignores writes in this configuration.
+    fn is_read_only_zero(&self, addr: u16) -> bool {
+        match addr {
             // Even pmpcfg0..pmpcfg14; odd numbers do not exist on RV64.
-            0x3A0..=0x3AF if addr.is_multiple_of(2))
-            || matches!(addr,
-                // pmpaddr0..pmpaddr63
-                0x3B0..=0x3EF
-                // mhpmcounter3..mhpmcounter31
-                | 0xB03..=0xB1F
-                // mhpmevent3..mhpmevent31
-                | 0x323..=0x33F
-                | machine::MCOUNTINHIBIT
-                | machine::MVENDORID
-                | machine::MARCHID
-                | machine::MIMPID
-                | machine::MCONFIGPTR)
+            0x3A0..=0x3AE if addr.is_multiple_of(2) => {
+                !self.pmp_entries.is_enabled()
+                    || (addr != machine::PMPCFG0 && addr != machine::PMPCFG2)
+            }
+            // pmpaddr0..pmpaddr63
+            0x3B0..=0x3EF => !self.pmp_entries.is_enabled() || addr > machine::PMPADDR15,
+            // mhpmcounter3..mhpmcounter31, mhpmevent3..mhpmevent31, mcountinhibit, machine IDs
+            0xB03..=0xB1F
+            | 0x323..=0x33F
+            | machine::MCOUNTINHIBIT
+            | machine::MVENDORID
+            | machine::MARCHID
+            | machine::MIMPID
+            | machine::MCONFIGPTR => true,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn is_pmp_csr(&self, addr: u16) -> bool {
+        self.pmp_entries.is_enabled()
+            && matches!(
+                addr,
+                machine::PMPCFG0 | machine::PMPCFG2 | machine::PMPADDR0..=machine::PMPADDR15
+            )
     }
 
     #[inline]
@@ -812,7 +952,7 @@ impl CsrFile {
             unprivileged::CYCLE => Some(self.csrs.mcycle),
             unprivileged::TIME => Some(self.time),
             unprivileged::INSTRET => Some(self.csrs.minstret),
-            _ if Self::is_read_only_zero(addr) => Some(0),
+            _ if self.is_read_only_zero(addr) => Some(0),
             _ => self.csrs.get(addr),
         }
     }
@@ -910,6 +1050,39 @@ impl CsrFile {
                     next &= !envcfg::CBIE;
                 }
                 (addr, next)
+            }
+            machine::PMPCFG0 | machine::PMPCFG2 if self.pmp_entries.is_enabled() => {
+                let mut next_cfg = 0u64;
+                for lane in 0..8u32 {
+                    let shift = lane * 8;
+                    let old_byte = ((old >> shift) & 0xFF) as u8;
+                    let new_byte = if (old_byte & pmpcfg::L) != 0 {
+                        old_byte
+                    } else {
+                        let mut candidate = ((value >> shift) & 0xFF) as u8;
+                        candidate &= !pmpcfg::RESERVED;
+                        // Reserved R=0, W=1: WARL clear W to 0 (Privileged Spec §3.7.1).
+                        if (candidate & (pmpcfg::R | pmpcfg::W)) == pmpcfg::W {
+                            candidate &= !pmpcfg::W;
+                        }
+                        candidate
+                    };
+                    next_cfg |= u64::from(new_byte) << shift;
+                }
+                (addr, next_cfg)
+            }
+            machine::PMPADDR0..=machine::PMPADDR15 if self.pmp_entries.is_enabled() => {
+                let idx = (addr - machine::PMPADDR0) as usize;
+                let locked_self = (self.csrs.pmp.entry_cfg(idx) & pmpcfg::L) != 0;
+                let locked_next_tor = idx + 1 < 16 && {
+                    let next_cfg = self.csrs.pmp.entry_cfg(idx + 1);
+                    (next_cfg & (pmpcfg::L | pmpcfg::A_MASK)) == (pmpcfg::L | pmpcfg::A_TOR)
+                };
+                if locked_self || locked_next_tor {
+                    (addr, old)
+                } else {
+                    (addr, value & PMPADDR_MASK)
+                }
             }
             _ => (addr, value),
         }
@@ -1214,6 +1387,23 @@ impl CsrFile {
         self.write_inner(addr, value, true).map(|_| ())
     }
 
+    /// Records translation/fast-cache invalidation epochs triggered by a standard CSR write.
+    fn record_csr_write_side_effects(&mut self, target: u16, legal: u64) {
+        let pmp_changed = self.is_pmp_csr(target) && self.csrs.get(target) != Some(legal);
+        if target == supervisor::SATP
+            || (target == machine::MSTATUS
+                && (self.csrs.mstatus ^ legal) & mstatus::TRANSLATION_CONTROL_MASK != 0)
+            || (target == machine::MENVCFG && (self.csrs.menvcfg ^ legal) & envcfg::PBMTE != 0)
+            || pmp_changed
+        {
+            self.translation_epoch = self.translation_epoch.wrapping_add(1);
+        }
+        if pmp_changed {
+            self.pmp_epoch = self.pmp_epoch.wrapping_add(1);
+            self.pending_fast_cache_invalidation = true;
+        }
+    }
+
     /// Internal write path returning the WARL-legalized `new_value` directly without a post-write
     /// re-read (ADR-0005 §2.3.3).
     ///
@@ -1226,15 +1416,9 @@ impl CsrFile {
         }
 
         let old_val = self.view(addr).ok_or(CsrError::InvalidAddress(addr))?;
-        if !Self::is_read_only_zero(addr) {
+        if !self.is_read_only_zero(addr) {
             let (target, legal) = self.legalize(addr, value);
-            if target == supervisor::SATP
-                || (target == machine::MSTATUS
-                    && (self.csrs.mstatus ^ legal) & mstatus::TRANSLATION_CONTROL_MASK != 0)
-                || (target == machine::MENVCFG && (self.csrs.menvcfg ^ legal) & envcfg::PBMTE != 0)
-            {
-                self.translation_epoch = self.translation_epoch.wrapping_add(1);
-            }
+            self.record_csr_write_side_effects(target, legal);
             self.csrs.set(target, legal);
         }
         let new_value = self.view(addr).unwrap_or(0);
@@ -1383,15 +1567,9 @@ impl CsrFile {
     /// issuing any extra read.
     fn write_after_read(&mut self, addr: u16, value: u64, old_value: u64) -> Result<u64, CsrError> {
         let _standard = self.view(addr).ok_or(CsrError::InvalidAddress(addr))?;
-        if !Self::is_read_only_zero(addr) {
+        if !self.is_read_only_zero(addr) {
             let (target, legal) = self.legalize(addr, value);
-            if target == supervisor::SATP
-                || (target == machine::MSTATUS
-                    && (self.csrs.mstatus ^ legal) & mstatus::TRANSLATION_CONTROL_MASK != 0)
-                || (target == machine::MENVCFG && (self.csrs.menvcfg ^ legal) & envcfg::PBMTE != 0)
-            {
-                self.translation_epoch = self.translation_epoch.wrapping_add(1);
-            }
+            self.record_csr_write_side_effects(target, legal);
             self.csrs.set(target, legal);
         }
         let new_value = self.view(addr).unwrap_or(0);

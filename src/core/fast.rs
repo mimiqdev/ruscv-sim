@@ -13,9 +13,10 @@
 
 use super::ext_exec::{ExtAttempt, HostMemory};
 use super::fast_fp::{exec_fp_compute, FpSubOp};
+use super::pmp::pmp_uniform_page_perms;
 use super::translation::{AccessKind, SoftwareTlb};
 use super::{CoreState, PrivilegeMode, RiscvCore};
-use crate::csr::mstatus;
+use crate::csr::{mstatus, PmpBank};
 use crate::decode::{
     DecodedInstruction, FpFormat, FpOp, Funct3, InstructionDecoder, IntWidth, Opcode,
 };
@@ -248,6 +249,7 @@ pub(crate) struct FastBlockCache {
     ram_base: u64,
     ram_size: usize,
     ram_write_gen: u64,
+    pmp_epoch: u64,
     isa: IsaProfile,
     /// Latches true once an FP instruction is encountered with `mstatus.FS != Off`,
     /// routing subsequent batches directly into the FP-capable executor while keeping
@@ -273,6 +275,7 @@ impl FastBlockCache {
             ram_base,
             ram_size,
             ram_write_gen,
+            pmp_epoch: 0,
             isa,
             fp_hint: false,
             fp_retry: false,
@@ -467,7 +470,14 @@ impl FastBlockCache {
     }
 
     #[inline]
-    fn ensure_valid(&mut self, isa: IsaProfile, ram_base: u64, ram_size: usize, write_gen: u64) {
+    fn ensure_valid(
+        &mut self,
+        isa: IsaProfile,
+        ram_base: u64,
+        ram_size: usize,
+        write_gen: u64,
+        pmp_epoch: u64,
+    ) {
         if self.isa != isa || self.ram_base != ram_base || self.ram_size != ram_size {
             self.isa = isa;
             self.ram_base = ram_base;
@@ -477,9 +487,11 @@ impl FastBlockCache {
             self.cached_pages.resize(words, 0);
             self.invalidate();
             self.ram_write_gen = write_gen;
-        } else if self.ram_write_gen != write_gen {
+            self.pmp_epoch = pmp_epoch;
+        } else if self.ram_write_gen != write_gen || self.pmp_epoch != pmp_epoch {
             self.invalidate();
             self.ram_write_gen = write_gen;
+            self.pmp_epoch = pmp_epoch;
         }
     }
 
@@ -1117,11 +1129,14 @@ impl MiniTlbEntry {
 
 /// Cold Sv39 fetch TLB miss path for `run_fast_batch_impl`: resolves `pc` via
 /// the Hart's software TLB and populates `fetch_mini` with the full leaf page
-/// or superpage (`4 KiB`, `2 MiB`, `1 GiB`).
+/// or superpage (`4 KiB`, `2 MiB`, `1 GiB`), or a single 4 KiB PMP-uniform page
+/// when hardware PMP is enabled.
 #[cold]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn slow_translate_fetch(
     tlb: &mut Option<Box<SoftwareTlb>>,
+    pmp_bank: Option<&PmpBank>,
     pc: u64,
     asid: u16,
     fetch_priv: PrivilegeMode,
@@ -1131,15 +1146,69 @@ fn slow_translate_fetch(
 ) -> Option<u64> {
     let tlb_ref = tlb.as_deref_mut()?;
     let hit = tlb_ref.lookup(pc, asid, fetch_priv, sum, mxr, AccessKind::Fetch)?;
-    let page_size = 1u64 << hit.page_shift;
-    let va_base = pc & !(page_size - 1);
-    let pa_base = hit.ppn << 12;
-    *fetch_mini = MiniTlbEntry {
-        va_base,
-        span_len: page_size,
-        out_base: pa_base,
-    };
+    if let Some(bank) = pmp_bank {
+        let pa_page = hit.paddr & !0xFFFu64;
+        let perms = pmp_uniform_page_perms(bank, pa_page, fetch_priv)?;
+        if !perms.x {
+            return None;
+        }
+        *fetch_mini = MiniTlbEntry {
+            va_base: pc & !0xFFFu64,
+            span_len: 4096,
+            out_base: pa_page,
+        };
+    } else {
+        let page_size = 1u64 << hit.page_shift;
+        let va_base = pc & !(page_size - 1);
+        let pa_base = hit.ppn << 12;
+        *fetch_mini = MiniTlbEntry {
+            va_base,
+            span_len: page_size,
+            out_base: pa_base,
+        };
+    }
     Some(hit.paddr)
+}
+
+/// Cold bare-mode PMP check for instruction fetch on a newly entered 4 KiB page.
+#[cold]
+#[inline(never)]
+fn slow_check_bare_fetch_pmp(
+    bank: &PmpBank,
+    page_pa: u64,
+    fetch_priv: PrivilegeMode,
+    last_page: &mut u64,
+) -> bool {
+    let Some(perms) = pmp_uniform_page_perms(bank, page_pa, fetch_priv) else {
+        return false;
+    };
+    if !perms.x {
+        return false;
+    }
+    *last_page = page_pa;
+    true
+}
+
+/// Cold bare-mode PMP check for data load/store on a newly touched 4 KiB page.
+#[cold]
+#[inline(never)]
+fn slow_check_bare_data_pmp(
+    bank: &PmpBank,
+    page_pa: u64,
+    data_priv: PrivilegeMode,
+    need_write: bool,
+    pages: &mut [u64; 2],
+) -> bool {
+    let Some(perms) = pmp_uniform_page_perms(bank, page_pa, data_priv) else {
+        return false;
+    };
+    let allowed = if need_write { perms.w } else { perms.r };
+    if !allowed {
+        return false;
+    }
+    pages[1] = pages[0];
+    pages[0] = page_pa;
+    true
 }
 
 /// Returns whether a RAM load/store of `width = align_mask + 1` bytes at
@@ -1181,6 +1250,7 @@ fn fast_ram_access_allowed(
 #[allow(clippy::too_many_arguments)]
 fn slow_translate_load(
     tlb: &mut Option<Box<SoftwareTlb>>,
+    pmp_bank: Option<&PmpBank>,
     vaddr: u64,
     align_mask: u64,
     ram_max: u64,
@@ -1201,6 +1271,25 @@ fn slow_translate_load(
     let off = paddr.checked_sub(ram_base)?;
     if !fast_ram_access_allowed(vaddr, off, align_mask, ram_max, allow_misaligned, ram_base) {
         return None;
+    }
+    if let Some(bank) = pmp_bank {
+        let perms = pmp_uniform_page_perms(bank, pa_page, data_priv)?;
+        if !perms.r {
+            return None;
+        }
+        if ram_page_aligned && effective_ram_len >= 4096 {
+            let ram_4k_len = effective_ram_len & !0xFFFu64;
+            let ram_last_incl = ram_base + (ram_4k_len - 1);
+            if pa_page >= ram_base && pa_page <= ram_last_incl {
+                load_mini[1] = load_mini[0];
+                load_mini[0] = MiniTlbEntry {
+                    va_base: vaddr & !0xFFFu64,
+                    span_len: 4096,
+                    out_base: pa_page - ram_base,
+                };
+            }
+        }
+        return Some(off);
     }
     if ram_page_aligned && effective_ram_len >= 4096 {
         let ram_4k_len = effective_ram_len & !0xFFFu64;
@@ -1226,12 +1315,14 @@ fn slow_translate_load(
 /// Cold Sv39 store TLB miss path for `run_fast_batch_impl`: resolves `vaddr`,
 /// validates RAM bounds, checks tracked page-table pages, and populates
 /// `store_mini` with the largest clean 4 KiB-aligned sub-range containing
-/// `pa_page` that overlaps zero tracked page-table pages.
+/// `pa_page` that overlaps zero tracked page-table pages (or a single 4 KiB
+/// page when hardware PMP is enabled).
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn slow_translate_store(
     tlb: &mut Option<Box<SoftwareTlb>>,
+    pmp_bank: Option<&PmpBank>,
     vaddr: u64,
     align_mask: u64,
     ram_max: u64,
@@ -1253,25 +1344,42 @@ fn slow_translate_store(
     if !fast_ram_access_allowed(vaddr, off, align_mask, ram_max, allow_misaligned, ram_base) {
         return None;
     }
+    if let Some(bank) = pmp_bank {
+        let perms = pmp_uniform_page_perms(bank, pa_page, data_priv)?;
+        if !perms.w {
+            return None;
+        }
+    }
     let is_pt = tlb_ref.is_page_table_page(pa_page >> 12);
     if !is_pt && ram_page_aligned && effective_ram_len >= 4096 {
         let ram_4k_len = effective_ram_len & !0xFFFu64;
-        let page_size = 1u64 << hit.page_shift;
-        let va_base = vaddr & !(page_size - 1);
-        let pa_base = hit.ppn << 12;
-        let pa_end_incl = pa_base.saturating_add(page_size - 1);
         let ram_last_incl = ram_base + (ram_4k_len - 1);
-        let clip_lo = pa_base.max(ram_base);
-        let clip_hi_incl = pa_end_incl.min(ram_last_incl);
-        if let Some((clean_lo, clean_hi_incl)) =
-            tlb_ref.clean_store_subrange(clip_lo, clip_hi_incl, pa_page)
-        {
-            store_mini[1] = store_mini[0];
-            store_mini[0] = MiniTlbEntry {
-                va_base: va_base + (clean_lo - pa_base),
-                span_len: (clean_hi_incl - clean_lo) + 1,
-                out_base: clean_lo - ram_base,
-            };
+        if pmp_bank.is_some() {
+            if pa_page >= ram_base && pa_page <= ram_last_incl {
+                store_mini[1] = store_mini[0];
+                store_mini[0] = MiniTlbEntry {
+                    va_base: vaddr & !0xFFFu64,
+                    span_len: 4096,
+                    out_base: pa_page - ram_base,
+                };
+            }
+        } else {
+            let page_size = 1u64 << hit.page_shift;
+            let va_base = vaddr & !(page_size - 1);
+            let pa_base = hit.ppn << 12;
+            let pa_end_incl = pa_base.saturating_add(page_size - 1);
+            let clip_lo = pa_base.max(ram_base);
+            let clip_hi_incl = pa_end_incl.min(ram_last_incl);
+            if let Some((clean_lo, clean_hi_incl)) =
+                tlb_ref.clean_store_subrange(clip_lo, clip_hi_incl, pa_page)
+            {
+                store_mini[1] = store_mini[0];
+                store_mini[0] = MiniTlbEntry {
+                    va_base: va_base + (clean_lo - pa_base),
+                    span_len: (clean_hi_incl - clean_lo) + 1,
+                    out_base: clean_lo - ram_base,
+                };
+            }
         }
     }
     Some((off, is_pt))
@@ -1337,6 +1445,9 @@ impl RiscvCore {
     ) -> FastBatchOutcome {
         if self.physical_permission_checker.is_some() {
             return FastBatchOutcome::ZERO;
+        }
+        if self.state.csr.take_fast_cache_invalidation() {
+            self.invalidate_fast_cache();
         }
         // Sync CSR privilege mirror once at batch entry.
         if self.state.csr.get_privilege() != self.state.privilege {
@@ -1517,6 +1628,8 @@ impl RiscvCore {
             };
 
         let isa = self.isa;
+        let pmp_enabled = self.pmp_entries.is_enabled();
+        let pmp_epoch = self.state.csr.pmp_epoch();
         let allow_misaligned = isa.has_rva23_scalar();
         let ialign_mask = isa.ialign_bytes() - 1;
         let ram_max_1 = effective_ram_len - 1;
@@ -1529,7 +1642,7 @@ impl RiscvCore {
         let mut cache = self.fast_cache.take().unwrap_or_else(|| {
             Box::new(FastBlockCache::new(isa, ram_base, ram_len, ram_write_gen))
         });
-        cache.ensure_valid(isa, ram_base, ram_len, ram_write_gen);
+        cache.ensure_valid(isa, ram_base, ram_len, ram_write_gen, pmp_epoch);
 
         let mut pc = self.state.pc;
         let mut executed: u64 = 0;
@@ -1554,6 +1667,10 @@ impl RiscvCore {
         let mut fetch_mini = MiniTlbEntry::EMPTY;
         let mut load_mini = [MiniTlbEntry::EMPTY; 2];
         let mut store_mini = [MiniTlbEntry::EMPTY; 2];
+        // Bare-mode 4 KiB page-uniform PMP caches (sentinels are non-page-aligned).
+        let mut last_bare_fetch_pmp_page = u64::MAX;
+        let mut bare_load_pmp_pages = [u64::MAX; 2];
+        let mut bare_store_pmp_pages = [u64::MAX; 2];
 
         'batch: while executed < max_steps {
             if pc & ialign_mask != 0 {
@@ -1564,8 +1681,10 @@ impl RiscvCore {
                 if rel < fetch_mini.span_len {
                     fetch_mini.out_base + rel
                 } else {
+                    let pmp_opt = pmp_enabled.then(|| self.state.csr.pmp_bank());
                     let Some(pa) = slow_translate_fetch(
                         &mut tlb,
+                        pmp_opt,
                         pc,
                         asid,
                         fetch_priv,
@@ -1578,6 +1697,19 @@ impl RiscvCore {
                     pa
                 }
             } else {
+                if pmp_enabled {
+                    let fetch_page = pc & !0xFFFu64;
+                    if fetch_page != last_bare_fetch_pmp_page
+                        && !slow_check_bare_fetch_pmp(
+                            self.state.csr.pmp_bank(),
+                            fetch_page,
+                            fetch_priv,
+                            &mut last_bare_fetch_pmp_page,
+                        )
+                    {
+                        break;
+                    }
+                }
                 pc
             };
 
@@ -1596,6 +1728,7 @@ impl RiscvCore {
             let regs = &mut self.state.regs;
             let fpr = &mut self.state.fpr;
             let fcsr = &mut self.state.fcsr;
+            let pmp_bank = self.state.csr.pmp_bank();
             let mut terminated_by_control = false;
             let mut pending_ext_call: Option<(usize, FastOp, u8)> = None;
 
@@ -1638,6 +1771,7 @@ impl RiscvCore {
                             } else {
                                 let Some(off) = slow_translate_load(
                                     &mut tlb,
+                                    pmp_enabled.then_some(pmp_bank),
                                     vaddr,
                                     $align_mask,
                                     $ram_max,
@@ -1670,6 +1804,21 @@ impl RiscvCore {
                         ) {
                             bail_before_op!($idx, $op);
                         }
+                        if pmp_enabled {
+                            let pa_page = vaddr & !0xFFFu64;
+                            if pa_page != bare_load_pmp_pages[0]
+                                && pa_page != bare_load_pmp_pages[1]
+                                && !slow_check_bare_data_pmp(
+                                    pmp_bank,
+                                    pa_page,
+                                    data_priv,
+                                    false,
+                                    &mut bare_load_pmp_pages,
+                                )
+                            {
+                                bail_before_op!($idx, $op);
+                            }
+                        }
                         off
                     }
                 }};
@@ -1686,6 +1835,7 @@ impl RiscvCore {
                             } else {
                                 let Some(off) = slow_translate_load(
                                     &mut tlb,
+                                    pmp_enabled.then_some(pmp_bank),
                                     vaddr,
                                     0,
                                     $ram_max,
@@ -1710,6 +1860,21 @@ impl RiscvCore {
                         };
                         if off > $ram_max {
                             bail_before_op!($idx, $op);
+                        }
+                        if pmp_enabled {
+                            let pa_page = vaddr & !0xFFFu64;
+                            if pa_page != bare_load_pmp_pages[0]
+                                && pa_page != bare_load_pmp_pages[1]
+                                && !slow_check_bare_data_pmp(
+                                    pmp_bank,
+                                    pa_page,
+                                    data_priv,
+                                    false,
+                                    &mut bare_load_pmp_pages,
+                                )
+                            {
+                                bail_before_op!($idx, $op);
+                            }
                         }
                         off
                     }
@@ -1741,6 +1906,7 @@ impl RiscvCore {
                             } else {
                                 let Some(res) = slow_translate_store(
                                     &mut tlb,
+                                    pmp_enabled.then_some(pmp_bank),
                                     vaddr,
                                     $align_mask,
                                     $ram_max,
@@ -1773,6 +1939,21 @@ impl RiscvCore {
                         ) {
                             bail_before_op!($idx, $op);
                         }
+                        if pmp_enabled {
+                            let pa_page = vaddr & !0xFFFu64;
+                            if pa_page != bare_store_pmp_pages[0]
+                                && pa_page != bare_store_pmp_pages[1]
+                                && !slow_check_bare_data_pmp(
+                                    pmp_bank,
+                                    pa_page,
+                                    data_priv,
+                                    true,
+                                    &mut bare_store_pmp_pages,
+                                )
+                            {
+                                bail_before_op!($idx, $op);
+                            }
+                        }
                         (off, false)
                     }
                 }};
@@ -1789,6 +1970,7 @@ impl RiscvCore {
                             } else {
                                 let Some(res) = slow_translate_store(
                                     &mut tlb,
+                                    pmp_enabled.then_some(pmp_bank),
                                     vaddr,
                                     0,
                                     $ram_max,
@@ -1813,6 +1995,21 @@ impl RiscvCore {
                         };
                         if off > $ram_max {
                             bail_before_op!($idx, $op);
+                        }
+                        if pmp_enabled {
+                            let pa_page = vaddr & !0xFFFu64;
+                            if pa_page != bare_store_pmp_pages[0]
+                                && pa_page != bare_store_pmp_pages[1]
+                                && !slow_check_bare_data_pmp(
+                                    pmp_bank,
+                                    pa_page,
+                                    data_priv,
+                                    true,
+                                    &mut bare_store_pmp_pages,
+                                )
+                            {
+                                bail_before_op!($idx, $op);
+                            }
                         }
                         (off, false)
                     }
@@ -2265,15 +2462,15 @@ mod tests {
         assert!(cache.page_is_cached(0));
         assert!(cache.page_is_cached(NUM_PAGES - 1));
 
-        // Same write_gen leaves all cached entries intact.
-        cache.ensure_valid(IsaProfile::Rv64imafdc, BASE, ram.len(), 0);
+        // Same write_gen and pmp_epoch leaves all cached entries intact.
+        cache.ensure_valid(IsaProfile::Rv64imafdc, BASE, ram.len(), 0, 0);
         assert!(
             cache.blocks.iter().all(|b| b.epoch == cache.epoch),
             "unchanged write_gen must preserve all 4096 cached blocks"
         );
 
         // Changed write_gen in `ensure_valid` invalidates all 4096 slots via epoch bump and clears page bits.
-        cache.ensure_valid(IsaProfile::Rv64imafdc, BASE, ram.len(), 1);
+        cache.ensure_valid(IsaProfile::Rv64imafdc, BASE, ram.len(), 1, 0);
         assert!(
             cache.blocks.iter().all(|b| b.epoch != cache.epoch),
             "bumped write_gen must invalidate every cached block slot"

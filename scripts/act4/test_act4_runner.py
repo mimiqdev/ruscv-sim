@@ -104,6 +104,7 @@ class PinsAndSelectionsTests(unittest.TestCase):
             "rva23-priv",
             "sv48",
             "sv57",
+            "pmp",
         }
         self.assertEqual(set(selections.keys()), expected)
 
@@ -112,6 +113,84 @@ class PinsAndSelectionsTests(unittest.TestCase):
         bad = dict(selections["sv48"], max_paging="sv64")
         with self.assertRaises(ValueError):
             validate_selection(bad)
+
+    def test_validate_selection_rejects_bad_pmp_entries(self) -> None:
+        selections = load_selections()
+        for invalid in (8, 64, -1, True, "16"):
+            bad = dict(selections["pmp"], pmp_entries=invalid)
+            with self.assertRaises(ValueError):
+                validate_selection(bad)
+
+    def test_pmp_selection_config_and_cli_args(self) -> None:
+        selections = load_selections()
+        pmp_sel = selections["pmp"]
+        self.assertEqual(pmp_sel["pmp_entries"], 16)
+        udb = build_udb_config(pmp_sel)
+        self.assertEqual(udb["params"]["NUM_PMP_ENTRIES"], 16)
+        self.assertEqual(udb["params"]["NUM_USABLE_PMP_ENTRIES"], 16)
+        self.assertEqual(udb["params"]["PMP_GRANULARITY"], 2)
+        self.assertTrue(udb["params"]["PMP_NA4_SUPPORTED"])
+        self.assertTrue(udb["params"]["PMP_NAPOT_SUPPORTED"])
+        self.assertTrue(udb["params"]["PMP_TOR_SUPPORTED"])
+
+        template_text = json.dumps(
+            {
+                "base": {
+                    "xlen": 64,
+                    "E": False,
+                    "misa": {"implemented": True},
+                    "medeleg": {"delegatable_bits": {"value": "0x0"}},
+                    "xtval_nonzero": {"software_breakpoint": False},
+                    "mstatus": {"fs_legal_states": "ExtContext_Off", "vs_legal_states": "ExtContext_Off"},
+                },
+                "memory": {
+                    "pmp": {"grain": 0, "count": 64, "usable_count": 64, "tor_supported": False, "na4_supported": False, "napot_supported": False},
+                    "asidlen": 16,
+                    "misaligned": {"exceptions": {"load_store": {"None": None}, "amo": {"None": None}, "lrsc": {"None": None}}},
+                },
+                "extensions": {
+                    "V": {"support_level": "Disabled"},
+                    "Zicsr": {"supported": True},
+                    "Zifencei": {"supported": True},
+                    "Svbare": {"supported": False, "sfence_vma_illegal_if_svbare_only": False},
+                    "S": {"supported": False, "interrupts": {}},
+                    "F": {"supported": False},
+                },
+            }
+        )
+        sail_cfg = derive_sail_config(template_text, pmp_sel["sail_overrides"], pmp_entries=16)
+        self.assertEqual(sail_cfg["memory"]["pmp"]["count"], 16)
+        self.assertEqual(sail_cfg["memory"]["pmp"]["usable_count"], 16)
+        self.assertEqual(sail_cfg["memory"]["pmp"]["grain"], 0)
+        self.assertTrue(sail_cfg["memory"]["pmp"]["tor_supported"])
+        self.assertTrue(sail_cfg["memory"]["pmp"]["na4_supported"])
+        self.assertTrue(sail_cfg["memory"]["pmp"]["napot_supported"])
+
+        seen_commands: list[list[str]] = []
+
+        class _FakeCompleted:
+            stdout = "STOP: tohost = 0x1\n"
+            stderr = ""
+            returncode = 0
+
+        def _fake_run(cmd: list[str], **_kwargs: object) -> _FakeCompleted:
+            seen_commands.append(cmd)
+            return _FakeCompleted()
+
+        with unittest.mock.patch("subprocess.run", side_effect=_fake_run):
+            run_sim_elf(
+                Path("/tmp/ruscv-sim"),
+                Path("/tmp/test.elf"),
+                isa_profile="rva23-scalar",
+                max_paging="sv57",
+                pmp_entries=16,
+                max_cycles=1000,
+                timeout_s=10,
+            )
+        self.assertEqual(len(seen_commands), 1)
+        self.assertIn("--pmp-entries", seen_commands[0])
+        idx = seen_commands[0].index("--pmp-entries")
+        self.assertEqual(seen_commands[0][idx + 1], "16")
 
     def test_validate_selection_rejects_bad_profile(self) -> None:
         selections = load_selections()

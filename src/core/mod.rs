@@ -9,6 +9,7 @@ mod ext_exec;
 pub(crate) mod fast;
 pub mod observation;
 mod observed_memory;
+pub(crate) mod pmp;
 mod translation;
 #[cfg(test)]
 pub(crate) use translation::SoftwareTlbStats;
@@ -431,6 +432,8 @@ pub struct RiscvCore {
     physical_permission_checker: Option<Arc<dyn translation::PhysicalPermissionChecker>>,
     /// Maximum virtual-memory paging mode capability configured on this Hart.
     max_paging_mode: crate::isa::MaxPagingMode,
+    /// Configured PMP entry count (`Disabled` = 0 read-only-zero, `Sixteen` = 16 entries at G=0).
+    pmp_entries: crate::isa::PmpEntries,
     /// Per-Hart extension state owned by the Hart (not `CsrFile`) so base CSR,
     /// AMO, FP, and trap `CoreState::clone()` calls never copy extension state.
     ext_states: Vec<Box<dyn crate::ext::ExtensionState>>,
@@ -491,6 +494,7 @@ impl RiscvCore {
             software_tlb: None,
             physical_permission_checker: None,
             max_paging_mode: crate::isa::MaxPagingMode::Sv39,
+            pmp_entries: crate::isa::PmpEntries::Disabled,
             ext_states: Vec::new(),
             observed_before_ext: None,
             extensions: None,
@@ -628,6 +632,30 @@ impl RiscvCore {
         Ok(())
     }
 
+    /// Configured PMP entry count (`Disabled` = 0, `Sixteen` = 16 entries at `G = 0`).
+    pub const fn pmp_entries(&self) -> crate::isa::PmpEntries {
+        self.pmp_entries
+    }
+
+    /// Builder helper configuring the hardware PMP entry count (`Disabled` or `Sixteen`).
+    pub fn with_pmp_entries(mut self, entries: crate::isa::PmpEntries) -> Self {
+        self.set_pmp_entries(entries);
+        self
+    }
+
+    /// Configures the hardware PMP entry count (`Disabled` or `Sixteen`), synchronizing
+    /// `CsrFile` and flushing translation/fast-path caches when the capability changes.
+    pub fn set_pmp_entries(&mut self, entries: crate::isa::PmpEntries) {
+        if self.pmp_entries != entries {
+            self.pmp_entries = entries;
+            self.state.csr.set_pmp_entries(entries);
+            self.invalidate_fast_cache();
+            self.invalidate_tlb();
+        } else {
+            self.state.csr.set_pmp_entries(entries);
+        }
+    }
+
     /// Pre-validated internal setter used during `Machine` construction where
     /// `ExtensionRegistry::build_with_paging` has already validated `mode`.
     pub(crate) fn set_max_paging_mode_unchecked(&mut self, mode: crate::isa::MaxPagingMode) {
@@ -714,6 +742,7 @@ impl RiscvCore {
             .set_extension_layout(composed_misa, has_vector_vs, xs_bits);
         self.state.csr.set_isa(isa);
         self.state.csr.set_max_paging_mode(self.max_paging_mode);
+        self.state.csr.set_pmp_entries(self.pmp_entries);
         self.invalidate_fast_cache();
         self.invalidate_tlb();
     }
@@ -785,6 +814,7 @@ impl RiscvCore {
             self.state.csr.set_xs_bits(expected_xs);
         }
         self.state.csr.set_max_paging_mode(self.max_paging_mode);
+        self.state.csr.set_pmp_entries(self.pmp_entries);
     }
 
     pub(crate) fn csr_access_context(
@@ -3352,6 +3382,7 @@ impl RiscvCore {
             .set_extension_layout(composed_misa, has_vector_vs, xs_bits);
         self.state.csr.set_isa(self.isa);
         self.state.csr.set_max_paging_mode(self.max_paging_mode);
+        self.state.csr.set_pmp_entries(self.pmp_entries);
         self.observed_before_ext = None;
         self.base_addr = base_addr;
         self.wfi_wait = false;

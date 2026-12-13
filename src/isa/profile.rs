@@ -196,3 +196,57 @@ impl MaxPagingMode {
         self.levels() + 2
     }
 }
+
+/// Error returned when an unsupported PMP entry count is requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("unsupported PMP entry count {0}: expected 0 or 16")]
+pub struct InvalidPmpEntriesError(pub u8);
+
+/// Supported Physical Memory Protection (PMP) entry counts (granularity `G = 0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum PmpEntries {
+    /// PMP disabled (`0` entries): all `pmpcfg*` and `pmpaddr*` remain read-only zero.
+    #[default]
+    Disabled = 0,
+    /// 16 PMP entries (`pmpcfg0`/`pmpcfg2`, `pmpaddr0..15`) at granularity `G = 0` (4-byte).
+    Sixteen = 16,
+}
+
+impl PmpEntries {
+    /// Parses a CLI or config PMP entry count (`"0"` or `"16"`).
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "0" => Some(Self::Disabled),
+            "16" => Some(Self::Sixteen),
+            _ => None,
+        }
+    }
+
+    /// Validates an integer PMP entry count (`0` or `16`).
+    pub const fn from_count(count: u8) -> Result<Self, InvalidPmpEntriesError> {
+        match count {
+            0 => Ok(Self::Disabled),
+            16 => Ok(Self::Sixteen),
+            other => Err(InvalidPmpEntriesError(other)),
+        }
+    }
+
+    /// Returns the number of architectural PMP entries (`0` or `16`).
+    pub const fn count(self) -> u8 {
+        self as u8
+    }
+
+    /// Returns `true` when hardware PMP enforcement and CSRs are enabled (`16` entries).
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Sixteen)
+    }
+}
+
+impl TryFrom<u8> for PmpEntries {
+    type Error = InvalidPmpEntriesError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::from_count(value)
+    }
+}
