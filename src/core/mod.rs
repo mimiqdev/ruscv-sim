@@ -509,6 +509,7 @@ impl RiscvCore {
         let csr_epoch = self.state.csr.translation_epoch();
         let satp = self.state.csr.satp();
         let mstatus_ctrl = self.state.csr.mstatus() & mstatus::TRANSLATION_CONTROL_MASK;
+        let svpbmt_enabled = self.state.csr.svpbmt_enabled();
         self.native_ram_tlb = Some(translation::NativeRamTlbBinding {
             write_gen: ram_write_gen,
             ram_base,
@@ -519,6 +520,7 @@ impl RiscvCore {
             csr_epoch,
             satp,
             mstatus_ctrl,
+            svpbmt_enabled,
         )));
     }
 

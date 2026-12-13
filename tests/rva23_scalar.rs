@@ -2891,3 +2891,245 @@ fn rva23_execute_cache_block_op_enforces_budget_debug_mode_and_error_precedence(
         assert_eq!(after.as_slice(), &[0u8; 64], "16-bit CBO must zero RAM");
     }
 }
+
+#[test]
+fn svpbmt_sv39_pbmt_leaf_nonleaf_reserved_and_pbmte_gating() {
+    // Regression test for Svpbmt under IsaProfile::Rva23Scalar (and negative control under Rv64ima):
+    // - menvcfg.PBMTE (bit 62) is writable only under Rva23Scalar, resetting to 0.
+    // - When PBMTE=0, leaf PTEs with PBMT=1/2 fault (LoadPageFault=13 / StorePageFault=15).
+    // - When PBMTE=1, leaf PTEs with PBMT=1 (NC) and PBMT=2 (IO) translate to the masked PA
+    //   for store, load, and fetch, while PBMT=3 and non-leaf PBMT!=0 fault.
+    // - Clearing PBMTE=0 invalidates cached TLB entries without requiring sfence.vma.
+    fn jalr(rd: u32, rs1: u32, imm: i32) -> u32 {
+        enc_i(imm, rs1, 0, rd, 0x67)
+    }
+
+    let l2 = BASE + 0x1_0000u64;
+    let l1 = BASE + 0x1_1000u64;
+    let l0 = BASE + 0x1_2000u64;
+    let l1_nonleaf_pbmt = BASE + 0x1_3000u64;
+    let l0_nonleaf_pbmt = BASE + 0x1_4000u64;
+    let pbmte_bit = 1u64 << 62;
+
+    // VA layout:
+    //   0x8000_0000 .. 0x8000_FFFF -> identity mapped (pages 0..15)
+    //   0x4000_0000 (VPN[2]=1): non-leaf L2[1] with PBMT=1 -> l1_nonleaf_pbmt -> l0_nonleaf_pbmt -> page 5
+    //   Pages 5 (NC, PBMT=1): VA BASE+0x5000 -> PA BASE+0x5000 (RWX+A+D)
+    //   Pages 6 (IO, PBMT=2): VA BASE+0x6000 -> PA BASE+0x6000 (RWX+A+D)
+    //   Pages 7 (Reserved, PBMT=3): VA BASE+0x7000 -> PA BASE+0x7000 (RWX+A+D)
+    let mut sv = Vec::new();
+    // Delegate instruction/load/store page faults (12, 13, 15) to S-mode
+    emit_li64(&mut sv, 2, (1u64 << 12) | (1u64 << 13) | (1u64 << 15));
+    sv.push(csrrw(0, CSR_MEDELEG, 2));
+    emit_li64(&mut sv, 2, BASE + 0x2400); // S-mode trap handler
+    sv.push(csrrw(0, CSR_STVEC, 2));
+
+    // L2[2] -> l1, L1[0] -> l0
+    emit_li64(&mut sv, 2, l2);
+    emit_li64(&mut sv, 3, ((l1 >> 12) << 10) | 0x01);
+    sv.push(sd(3, 2, 2 * 8));
+    // L2[1] (VA 0x4000_0000) -> non-leaf with PBMT=1 (reserved!)
+    emit_li64(
+        &mut sv,
+        3,
+        (1u64 << 61) | ((l1_nonleaf_pbmt >> 12) << 10) | 0x01,
+    );
+    sv.push(sd(3, 2, 1 * 8));
+
+    emit_li64(&mut sv, 2, l1);
+    emit_li64(&mut sv, 3, ((l0 >> 12) << 10) | 0x01);
+    sv.push(sd(3, 2, 0));
+
+    emit_li64(&mut sv, 2, l1_nonleaf_pbmt);
+    emit_li64(&mut sv, 3, ((l0_nonleaf_pbmt >> 12) << 10) | 0x01);
+    sv.push(sd(3, 2, 0));
+
+    emit_li64(&mut sv, 2, l0_nonleaf_pbmt);
+    emit_li64(&mut sv, 3, (((BASE + 0x5000) >> 12) << 10) | 0xCF);
+    sv.push(sd(3, 2, 0));
+
+    emit_li64(&mut sv, 2, l0);
+    for p in [0u64, 1, 2, 3, 4, 15] {
+        let pa = BASE + p * 0x1000;
+        emit_li64(&mut sv, 3, ((pa >> 12) << 10) | 0xCF);
+        sv.push(sd(3, 2, (p * 8) as i32));
+    }
+    // Page 5: PBMT=1 (NC), PA BASE+0x5000
+    emit_li64(
+        &mut sv,
+        3,
+        (1u64 << 61) | (((BASE + 0x5000) >> 12) << 10) | 0xCF,
+    );
+    sv.push(sd(3, 2, 5 * 8));
+    // Page 6: PBMT=2 (IO), PA BASE+0x6000
+    emit_li64(
+        &mut sv,
+        3,
+        (2u64 << 61) | (((BASE + 0x6000) >> 12) << 10) | 0xCF,
+    );
+    sv.push(sd(3, 2, 6 * 8));
+    // Page 7: PBMT=3 (reserved), PA BASE+0x7000
+    emit_li64(
+        &mut sv,
+        3,
+        (3u64 << 61) | (((BASE + 0x7000) >> 12) << 10) | 0xCF,
+    );
+    sv.push(sd(3, 2, 7 * 8));
+
+    // Seed executable code at PA BASE+0x5000 and BASE+0x6000 (`addi a0, a0, 7; jalr zero, ra, 0`)
+    emit_li64(&mut sv, 2, BASE + 0x5000);
+    emit_li64(&mut sv, 3, u64::from(addi(10, 10, 7)));
+    sv.push(enc_s(0, 3, 2, 2, 0x23)); // sw
+    emit_li64(&mut sv, 3, u64::from(jalr(0, 1, 0)));
+    sv.push(enc_s(4, 3, 2, 2, 0x23)); // sw at +4
+    emit_li64(&mut sv, 2, BASE + 0x6000);
+    emit_li64(&mut sv, 3, u64::from(addi(10, 10, 11)));
+    sv.push(enc_s(0, 3, 2, 2, 0x23));
+    emit_li64(&mut sv, 3, u64::from(jalr(0, 1, 0)));
+    sv.push(enc_s(4, 3, 2, 2, 0x23));
+
+    // Verify menvcfg resets to 0
+    sv.push(csrrs(4, CSR_MENVCFG, 0));
+    emit_expect_eq(&mut sv, 4, 0, 1);
+
+    // Enable Sv39 and enter S-mode at BASE + 0x1000
+    emit_li64(&mut sv, 2, (8u64 << 60) | (l2 >> 12));
+    sv.push(csrrw(0, CSR_SATP, 2));
+    sv.push(SFENCE_VMA);
+    emit_li64(&mut sv, 2, BASE + 0x1000);
+    sv.push(csrrw(0, CSR_MEPC, 2));
+    emit_li64(&mut sv, 2, 1u64 << 11); // MPP = S
+    sv.push(csrrw(0, CSR_MSTATUS, 2));
+    emit_li64(&mut sv, 2, BASE + 0x2000); // M-mode trap handler
+    sv.push(csrrw(0, CSR_MTVEC, 2));
+    sv.push(MRET);
+
+    while sv.len() * 4 < 0x1000 {
+        sv.push(0x0000_0013);
+    }
+    // S-mode entry at BASE + 0x1000: x21 = S-trap count, x22 = scause, x23 = stval
+    sv.push(addi(21, 0, 0));
+    // 1) With PBMTE=0, accessing PBMT=1 (load) and PBMT=2 (store) must page fault!
+    emit_li64(&mut sv, 18, BASE + 0x5020);
+    sv.push(ld(19, 18, 0));
+    emit_expect_eq(&mut sv, 21, 1, 2);
+    emit_expect_eq(&mut sv, 22, 13, 3);
+    emit_expect_eq(&mut sv, 23, BASE + 0x5020, 4);
+
+    emit_li64(&mut sv, 18, BASE + 0x6020);
+    sv.push(sd(18, 18, 0));
+    emit_expect_eq(&mut sv, 21, 2, 5);
+    emit_expect_eq(&mut sv, 22, 15, 6);
+    emit_expect_eq(&mut sv, 23, BASE + 0x6020, 7);
+
+    // 2) Ask M-mode via ECALL to set menvcfg.PBMTE = 1
+    emit_li64(&mut sv, 10, pbmte_bit);
+    sv.push(0x0000_0073); // ecall -> M sets menvcfg = a0, returns readback in a0
+    emit_expect_eq(&mut sv, 10, pbmte_bit, 8);
+
+    // 3) PBMT=1 (NC): store, load, and fetch execute cleanly at BASE+0x5000
+    emit_li64(&mut sv, 18, BASE + 0x5020);
+    emit_li64(&mut sv, 19, 0x1122_3344_5566_7788);
+    sv.push(sd(19, 18, 0));
+    sv.push(ld(20, 18, 0));
+    emit_expect_eq(&mut sv, 20, 0x1122_3344_5566_7788, 9);
+    sv.push(addi(10, 0, 10));
+    emit_li64(&mut sv, 18, BASE + 0x5000);
+    sv.push(jalr(1, 18, 0));
+    emit_expect_eq(&mut sv, 10, 17, 10);
+    emit_expect_eq(&mut sv, 21, 2, 11); // no new traps!
+
+    // 4) PBMT=2 (IO): store, load, and fetch execute cleanly at BASE+0x6000
+    emit_li64(&mut sv, 18, BASE + 0x6020);
+    emit_li64(&mut sv, 19, 0xAABB_CCDD_EEFF_0011);
+    sv.push(sd(19, 18, 0));
+    sv.push(ld(20, 18, 0));
+    emit_expect_eq(&mut sv, 20, 0xAABB_CCDD_EEFF_0011, 12);
+    sv.push(addi(10, 0, 20));
+    emit_li64(&mut sv, 18, BASE + 0x6000);
+    sv.push(jalr(1, 18, 0));
+    emit_expect_eq(&mut sv, 10, 31, 13);
+    emit_expect_eq(&mut sv, 21, 2, 14);
+
+    // 5) PBMT=3 (reserved) MUST trap LoadPageFault (13) and StorePageFault (15)
+    emit_li64(&mut sv, 18, BASE + 0x7020);
+    sv.push(ld(19, 18, 0));
+    emit_expect_eq(&mut sv, 21, 3, 15);
+    emit_expect_eq(&mut sv, 22, 13, 16);
+    sv.push(sd(19, 18, 0));
+    emit_expect_eq(&mut sv, 21, 4, 17);
+    emit_expect_eq(&mut sv, 22, 15, 18);
+
+    // 6) Non-leaf PTE with PBMT=1 (VA 0x4000_0000) MUST trap LoadPageFault (13)
+    emit_li64(&mut sv, 18, 0x4000_0020);
+    sv.push(ld(19, 18, 0));
+    emit_expect_eq(&mut sv, 21, 5, 19);
+    emit_expect_eq(&mut sv, 22, 13, 20);
+    emit_expect_eq(&mut sv, 23, 0x4000_0020, 21);
+
+    // 7) Clear menvcfg.PBMTE back to 0 WITHOUT sfence.vma: cached PBMT=1 page must now fault!
+    sv.push(addi(10, 0, 0));
+    sv.push(0x0000_0073); // ecall -> menvcfg = 0
+    emit_expect_eq(&mut sv, 10, 0, 22);
+    emit_li64(&mut sv, 18, BASE + 0x5020);
+    sv.push(ld(19, 18, 0));
+    emit_expect_eq(&mut sv, 21, 6, 23);
+    emit_expect_eq(&mut sv, 22, 13, 24);
+
+    emit_exit(&mut sv, 1);
+
+    // M-mode ECALL handler at BASE + 0x2000: menvcfg = a0; a0 = csrr(menvcfg); mepc += 4; mret
+    while sv.len() * 4 < 0x2000 {
+        sv.push(0x0000_0013);
+    }
+    sv.push(csrrw(0, CSR_MENVCFG, 10));
+    sv.push(csrrs(10, CSR_MENVCFG, 0));
+    sv.push(csrrs(25, CSR_MEPC, 0));
+    sv.push(addi(25, 25, 4));
+    sv.push(csrrw(0, CSR_MEPC, 25));
+    sv.push(MRET);
+
+    // S-mode trap handler at BASE + 0x2400: scause->x22, stval->x23, x21++, sepc+=4, sret
+    while sv.len() * 4 < 0x2400 {
+        sv.push(0x0000_0013);
+    }
+    sv.push(csrrs(22, CSR_SCAUSE, 0));
+    sv.push(csrrs(23, CSR_STVAL, 0));
+    sv.push(addi(21, 21, 1));
+    sv.push(csrrs(24, CSR_SEPC, 0));
+    sv.push(addi(24, 24, 4));
+    sv.push(csrrw(0, CSR_SEPC, 24));
+    sv.push(SRET);
+
+    let bin = build_raw_words(&sv);
+    for observed in [false, true] {
+        let (stop, _) = run_raw(
+            &bin,
+            IsaProfile::Rva23Scalar,
+            observed,
+            Transport::Native,
+            false,
+            0,
+            0x20000,
+        );
+        assert_eq!(stop, 1, "Svpbmt Rva23Scalar failed for observed={observed}");
+    }
+
+    // Negative control under Rv64ima: PBMTE is read-only 0 and PBMT=1 leaf PTE faults.
+    let mut base_prog = Vec::new();
+    emit_li64(&mut base_prog, 10, pbmte_bit);
+    base_prog.push(csrrw(0, CSR_MENVCFG, 10));
+    base_prog.push(csrrs(10, CSR_MENVCFG, 0));
+    emit_expect_eq(&mut base_prog, 10, 0, 1);
+    emit_exit(&mut base_prog, 1);
+    let (stop_base, _) = run_raw(
+        &build_raw_words(&base_prog),
+        IsaProfile::Rv64ima,
+        false,
+        Transport::Native,
+        false,
+        0,
+        0x20000,
+    );
+    assert_eq!(stop_base, 1);
+}

@@ -2882,3 +2882,114 @@ fn step9_ad_normal_sc_success_commits_and_translates() {
     assert_eq!(recorded.lr_addrs.len(), 2);
     assert_eq!(recorded.sc_addrs.len(), 2);
 }
+
+#[test]
+fn software_tlb_svpbmt_upper_bits_and_epoch_invalidation() {
+    let pte_nc = PageTableEntry::from_raw(
+        (1u64 << 61) | (0x8_0010u64 << 10) | flags::V | flags::R | flags::W | flags::A | flags::D,
+    );
+    let pte_io = PageTableEntry::from_raw(
+        (2u64 << 61) | (0x8_0011u64 << 10) | flags::V | flags::R | flags::A,
+    );
+    let pte_res = PageTableEntry::from_raw(
+        (3u64 << 61) | (0x8_0012u64 << 10) | flags::V | flags::R | flags::A,
+    );
+
+    let mut tlb_off = SoftwareTlb::with_epochs(0, 0, 0, 0, false);
+    assert!(!tlb_off.admit(
+        0x1000,
+        0,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Load,
+        pte_nc,
+        12,
+        &[],
+    ));
+    assert!(!tlb_off.admit(
+        0x2000,
+        0,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Load,
+        pte_io,
+        12,
+        &[],
+    ));
+
+    let mut tlb_on = SoftwareTlb::with_epochs(0, 0, 0, 0, true);
+    assert!(tlb_on.admit(
+        0x1000,
+        0,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Store,
+        pte_nc,
+        12,
+        &[],
+    ));
+    assert!(tlb_on.admit(
+        0x2000,
+        0,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Load,
+        pte_io,
+        12,
+        &[],
+    ));
+    assert!(!tlb_on.admit(
+        0x3000,
+        0,
+        PrivilegeMode::Supervisor,
+        false,
+        false,
+        AccessKind::Load,
+        pte_res,
+        12,
+        &[],
+    ));
+
+    let hit_nc = tlb_on
+        .lookup(
+            0x1234,
+            0,
+            PrivilegeMode::Supervisor,
+            false,
+            false,
+            AccessKind::Store,
+        )
+        .expect("PBMT=1 TLB hit");
+    assert_eq!(hit_nc.ppn, 0x8_0010);
+    assert_eq!(hit_nc.paddr, 0x8001_0234);
+
+    let hit_io = tlb_on
+        .lookup(
+            0x2345,
+            0,
+            PrivilegeMode::Supervisor,
+            false,
+            false,
+            AccessKind::Load,
+        )
+        .expect("PBMT=2 TLB hit");
+    assert_eq!(hit_io.ppn, 0x8_0011);
+    assert_eq!(hit_io.paddr, 0x8001_1345);
+
+    // Flipping svpbmt_enabled to false must invalidate cached PBMT entries.
+    tlb_on.sync_epochs(0, 1, 0, 0, false);
+    assert!(tlb_on
+        .lookup(
+            0x1234,
+            0,
+            PrivilegeMode::Supervisor,
+            false,
+            false,
+            AccessKind::Store
+        )
+        .is_none());
+}
