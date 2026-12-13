@@ -25,7 +25,7 @@ from provision import REPO_ROOT, load_pins, provision_all  # noqa: E402
 
 GUESTS_DIR = SCRIPTS_DIR / "rvv_diff_tests"
 SUPPORTED_VLENS = (128, 256)
-GCC_MARCH = "rv64gcv_zba_zbb_zbs_zicond_zfa_zfhmin"
+GCC_MARCH = "rv64gcv_zba_zbb_zbs_zicond_zfa_zfhmin_zvbb_zvfhmin"
 GCC_MABI = "lp64d"
 DEFAULT_MAX_CYCLES = 2_000_000
 DEFAULT_HOST_TIMEOUT_S = 60
@@ -40,7 +40,7 @@ def vlen_to_exp(vlen: int) -> int:
 
 
 def derive_rvv_sail_config(template_text: str, vlen: int) -> dict:
-    """Derive a Sail 0.17.1 config matching `ruscv-sim --isa rva23-scalar --rvv --vlen <N>`."""
+    """Derive a Sail 0.17.1 config matching `ruscv-sim --isa rva23-scalar --rvv --vlen <N> --zvbb --zvfhmin`."""
     vlen_exp = vlen_to_exp(vlen)
     overrides = {
         "memory": {
@@ -65,6 +65,8 @@ def derive_rvv_sail_config(template_text: str, vlen: int) -> dict:
             "Zicond": {"supported": True},
             "Zfa": {"supported": True},
             "Zfhmin": {"supported": True},
+            "Zvbb": {"supported": True},
+            "Zvfhmin": {"supported": True},
             "Zicclsm": {"supported": True},
             "Zicntr": {"supported": True},
             "U": {"supported": True},
@@ -328,6 +330,8 @@ def run_dut_guest(
         "--rvv",
         "--vlen",
         str(vlen),
+        "--zvbb",
+        "--zvfhmin",
         "--max-cycles",
         str(max_cycles),
         "--signature",
@@ -388,6 +392,8 @@ def evaluate_rvv_report(
         "suite": f"rvv-sail-vlen{vlen}",
         "isa_profile": "rva23-scalar",
         "rvv": True,
+        "zvbb": True,
+        "zvfhmin": True,
         "vlen": vlen,
         "sail_version": sail_version,
         "gcc_version": gcc_version,

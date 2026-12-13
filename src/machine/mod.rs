@@ -205,6 +205,18 @@ impl MachineConfig {
         Ok(self)
     }
 
+    /// Enables the ratified RISC-V Vector 1.0 (`V`) extension with the given
+    /// `vlen` in bits and optional sub-extension features (`Zvbb`, `Zvfhmin`).
+    pub fn with_rvv_with_features(
+        mut self,
+        vlen: u32,
+        features: crate::ext::RvvFeatures,
+    ) -> Result<Self, crate::ext::ExtensionConfigError> {
+        self.extensions
+            .push(crate::ext::rvv_extension_with_features(vlen, features)?);
+        Ok(self)
+    }
+
     /// Enables the ratified RISC-V Vector 1.0 (`V`) extension with the default
     /// `VLEN = 128`.
     pub fn with_rvv_128(mut self) -> Self {

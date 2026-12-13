@@ -4,7 +4,7 @@
 
 use clap::{Parser, Subcommand};
 use ruscv_sim::elf::LoadImage;
-use ruscv_sim::ext::rvv::{is_valid_vlen, RVV_DEFAULT_VLEN};
+use ruscv_sim::ext::rvv::{is_valid_vlen, RvvFeatures, RVV_DEFAULT_VLEN};
 use ruscv_sim::machine::{
     BootBlob, BootRegs, MachineConfig, PlatformKind, VirtioBlkBackend, VirtioBlkConfig,
 };
@@ -190,6 +190,16 @@ enum Commands {
         #[arg(long, value_name = "BITS")]
         vlen: Option<u32>,
 
+        /// Enable the ratified `Zvbb` 1.0 (Vector Basic Bit-Manipulation) sub-extension.
+        /// Requires `--rvv`.
+        #[arg(long)]
+        zvbb: bool,
+
+        /// Enable the ratified `Zvfhmin` 1.0 (Vector Minimal Half-Precision FP) sub-extension.
+        /// Requires `--rvv`.
+        #[arg(long)]
+        zvfhmin: bool,
+
         /// Write Sail-compatible memory signature hex dump to `<FILE>`
         #[arg(long, value_name = "FILE")]
         signature: Option<PathBuf>,
@@ -287,6 +297,8 @@ fn main() {
             isa,
             rvv,
             vlen,
+            zvbb,
+            zvfhmin,
             transport,
             direct_mem,
             quantum,
@@ -329,6 +341,14 @@ fn main() {
             }
             if vlen.is_some() && !rvv {
                 eprintln!("error: --vlen requires --rvv");
+                std::process::exit(2);
+            }
+            if zvbb && !rvv {
+                eprintln!("error: --zvbb requires --rvv");
+                std::process::exit(2);
+            }
+            if zvfhmin && !rvv {
+                eprintln!("error: --zvfhmin requires --rvv");
                 std::process::exit(2);
             }
             if signature_granularity.is_some() && signature.is_none() {
@@ -375,7 +395,9 @@ fn main() {
                     eprintln!("Commit log: {:?}", path);
                 }
                 if rvv {
-                    eprintln!("RVV 1.0: enabled (VLEN={effective_vlen})");
+                    eprintln!(
+                        "RVV 1.0: enabled (VLEN={effective_vlen}, zvbb={zvbb}, zvfhmin={zvfhmin})"
+                    );
                 }
                 eprintln!("Transport: {:?}", transport);
                 if direct_mem {
@@ -406,6 +428,7 @@ fn main() {
                     pmp_entries: pmp_entries.0,
                     rvv,
                     vlen: effective_vlen,
+                    rvv_features: RvvFeatures { zvbb, zvfhmin },
                     transport,
                     direct_mem,
                     quantum: quantum.unwrap_or(0),
@@ -463,6 +486,7 @@ struct RunOptions {
     pmp_entries: PmpEntries,
     rvv: bool,
     vlen: u32,
+    rvv_features: RvvFeatures,
     transport: TransportArg,
     direct_mem: bool,
     /// quantum D2: the selected quantum in Platform ticks; zero is off.
@@ -533,7 +557,7 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
     config.pmp_entries = options.pmp_entries;
     if options.rvv {
         config = config
-            .with_rvv(options.vlen)
+            .with_rvv_with_features(options.vlen, options.rvv_features)
             .map_err(|e| format!("Invalid RVV configuration: {e}"))?;
     }
     config.verbose = options.verbose;
@@ -891,6 +915,8 @@ mod tests {
             .to_string();
         assert!(help.contains("--rvv"), "{help}");
         assert!(help.contains("--vlen <BITS>"), "{help}");
+        assert!(help.contains("--zvbb"), "{help}");
+        assert!(help.contains("--zvfhmin"), "{help}");
         assert!(help.contains("Requires `--rvv`"), "{help}");
         assert!(help.contains("--signature <FILE>"), "{help}");
         assert!(help.contains("--signature-granularity <BYTES>"), "{help}");
