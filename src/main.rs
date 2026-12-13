@@ -189,6 +189,15 @@ enum Commands {
         /// Requires `--rvv`.
         #[arg(long, value_name = "BITS")]
         vlen: Option<u32>,
+
+        /// Write Sail-compatible memory signature hex dump to `<FILE>`
+        #[arg(long, value_name = "FILE")]
+        signature: Option<PathBuf>,
+
+        /// Signature word granularity in bytes (`1`, `2`, `4`, `8`, or `16`; default `8`).
+        /// Requires `--signature`.
+        #[arg(long, value_name = "BYTES")]
+        signature_granularity: Option<usize>,
     },
 }
 
@@ -257,6 +266,8 @@ fn main() {
             load_addr,
             disk,
             disk_ro,
+            signature,
+            signature_granularity,
         } => {
             if disk_ro && disk.is_none() {
                 eprintln!("error: --disk-ro requires --disk");
@@ -280,6 +291,17 @@ fn main() {
             }
             if vlen.is_some() && !rvv {
                 eprintln!("error: --vlen requires --rvv");
+                std::process::exit(2);
+            }
+            if signature_granularity.is_some() && signature.is_none() {
+                eprintln!("error: --signature-granularity requires --signature");
+                std::process::exit(2);
+            }
+            let effective_sig_granularity = signature_granularity.unwrap_or(8);
+            if !matches!(effective_sig_granularity, 1 | 2 | 4 | 8 | 16) {
+                eprintln!(
+                    "error: invalid signature granularity '{effective_sig_granularity}': expected 1, 2, 4, 8, or 16"
+                );
                 std::process::exit(2);
             }
             if let Some(bits) = vlen {
@@ -362,6 +384,20 @@ fn main() {
                 },
             ) {
                 Ok(result) => {
+                    if let Some(ref sig_path) = signature {
+                        let Some(ref bytes) = result.signature_data else {
+                            eprintln!(
+                                "Error: --signature requested, but no signature data was produced"
+                            );
+                            std::process::exit(1);
+                        };
+                        if let Err(err) =
+                            write_signature_file(sig_path, bytes, effective_sig_granularity)
+                        {
+                            eprintln!("Error: {err}");
+                            std::process::exit(1);
+                        }
+                    }
                     print_result(&result);
                     std::process::exit(process_exit_code(&result));
                 }
@@ -638,6 +674,47 @@ fn process_exit_code(result: &ExecutionResult) -> i32 {
     }
 }
 
+fn format_signature_hex(bytes: &[u8], granularity: usize) -> Result<String, String> {
+    if !matches!(granularity, 1 | 2 | 4 | 8 | 16) {
+        return Err(format!(
+            "Invalid signature granularity '{granularity}': expected 1, 2, 4, 8, or 16"
+        ));
+    }
+    if !bytes.len().is_multiple_of(granularity) {
+        return Err(format!(
+            "Signature size ({} bytes) is not a multiple of granularity ({granularity} bytes)",
+            bytes.len()
+        ));
+    }
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2 + bytes.len() / granularity);
+    for chunk in bytes.chunks_exact(granularity) {
+        for &b in chunk.iter().rev() {
+            let _ = write!(out, "{b:02x}");
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn write_signature_file(
+    path: &std::path::Path,
+    bytes: &[u8],
+    granularity: usize,
+) -> Result<(), String> {
+    let text = format_signature_hex(bytes, granularity)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Failed to create signature parent dir '{}': {e}",
+                parent.display()
+            )
+        })?;
+    }
+    std::fs::write(path, text)
+        .map_err(|e| format!("Failed to write signature file '{}': {e}", path.display()))
+}
+
 fn print_result(result: &ExecutionResult) {
     println!();
     println!("========== Execution Result ==========");
@@ -766,6 +843,30 @@ mod tests {
         assert!(help.contains("--rvv"), "{help}");
         assert!(help.contains("--vlen <BITS>"), "{help}");
         assert!(help.contains("Requires `--rvv`"), "{help}");
+        assert!(help.contains("--signature <FILE>"), "{help}");
+        assert!(help.contains("--signature-granularity <BYTES>"), "{help}");
+    }
+
+    #[test]
+    fn format_signature_hex_matches_sail_endianness_and_granularity() {
+        let bytes = [
+            0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0xbe, 0xba, 0xfe, 0xca, 0xef, 0xbe,
+            0xad, 0xde,
+        ];
+        assert_eq!(
+            format_signature_hex(&bytes, 8).unwrap(),
+            "1122334455667788\ndeadbeefcafebabe\n"
+        );
+        assert_eq!(
+            format_signature_hex(&bytes, 4).unwrap(),
+            "55667788\n11223344\ncafebabe\ndeadbeef\n"
+        );
+        assert_eq!(
+            format_signature_hex(&bytes, 16).unwrap(),
+            "deadbeefcafebabe1122334455667788\n"
+        );
+        assert!(format_signature_hex(&bytes[..3], 8).is_err());
+        assert!(format_signature_hex(&bytes, 3).is_err());
     }
 
     #[test]
