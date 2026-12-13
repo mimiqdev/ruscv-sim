@@ -9,6 +9,7 @@ import shutil
 SCRIPTS_DIR = Path(__file__).resolve().parent
 VALID_ISA_PROFILES = frozenset({"rv64ima", "rv64imac", "rv64imafd", "rv64imafdc", "rva23-scalar"})
 VALID_MAX_PAGING_MODES = frozenset({"sv39", "sv48", "sv57"})
+VALID_PMP_ENTRIES = frozenset({0, 16})
 
 DEFAULT_UDB_PARAMS: dict = {
     "NON_STANDARD_EXTENSION_IMPLEMENTED": False,
@@ -101,6 +102,13 @@ def validate_selection(entry: dict) -> None:
     max_paging = entry.get("max_paging")
     if max_paging is not None and max_paging not in VALID_MAX_PAGING_MODES:
         raise ValueError(f"Selection {entry['name']!r} has invalid max_paging {max_paging!r}")
+    pmp_entries = entry.get("pmp_entries")
+    if pmp_entries is not None and (
+        isinstance(pmp_entries, bool)
+        or not isinstance(pmp_entries, int)
+        or pmp_entries not in VALID_PMP_ENTRIES
+    ):
+        raise ValueError(f"Selection {entry['name']!r} has invalid pmp_entries {pmp_entries!r}")
     if not isinstance(entry["act_extensions"], list) or not entry["act_extensions"]:
         raise ValueError(f"Selection {entry['name']!r} must have non-empty act_extensions")
     if isinstance(entry["expected_tests"], bool) or not isinstance(entry["expected_tests"], int) or entry["expected_tests"] <= 0:
@@ -176,7 +184,7 @@ def _disable_all_sail_extensions(node: object) -> None:
                 _disable_all_sail_extensions(value)
 
 
-def derive_sail_config(template_text: str, sail_overrides: dict) -> dict:
+def derive_sail_config(template_text: str, sail_overrides: dict, *, pmp_entries: int = 0) -> dict:
     """Build a Sail 0.17.1 config from the pinned upstream template."""
     config = json.loads(strip_jsonc_comments(template_text))
     config.pop("$schema", None)
@@ -197,8 +205,13 @@ def derive_sail_config(template_text: str, sail_overrides: dict) -> dict:
     config["base"]["medeleg"]["delegatable_bits"]["value"] = "0x0000_0000_0000_B3FF"
     config["base"]["xtval_nonzero"]["software_breakpoint"] = False
 
-    config["memory"]["pmp"]["count"] = 0
-    config["memory"]["pmp"]["usable_count"] = 0
+    config["memory"]["pmp"]["count"] = pmp_entries
+    config["memory"]["pmp"]["usable_count"] = pmp_entries
+    if pmp_entries > 0:
+        config["memory"]["pmp"]["grain"] = 0
+        config["memory"]["pmp"]["tor_supported"] = True
+        config["memory"]["pmp"]["na4_supported"] = True
+        config["memory"]["pmp"]["napot_supported"] = True
     config["memory"]["asidlen"] = 0
     config["memory"]["misaligned"]["exceptions"]["load_store"] = {"Some": "AlignmentException"}
     config["memory"]["misaligned"]["exceptions"]["amo"] = {"Some": "AlignmentException"}
@@ -223,6 +236,14 @@ def derive_sail_config(template_text: str, sail_overrides: dict) -> dict:
 
 def build_udb_config(selection: dict) -> dict:
     params = copy.deepcopy(DEFAULT_UDB_PARAMS)
+    pmp_entries = selection.get("pmp_entries") or 0
+    params["NUM_PMP_ENTRIES"] = pmp_entries
+    if pmp_entries > 0:
+        params["NUM_USABLE_PMP_ENTRIES"] = pmp_entries
+        params["PMP_GRANULARITY"] = 2
+        params["PMP_NA4_SUPPORTED"] = True
+        params["PMP_NAPOT_SUPPORTED"] = True
+        params["PMP_TOR_SUPPORTED"] = True
     params.update(selection.get("udb_params", {}))
     return {
         "$schema": "config_schema.json#",
@@ -251,7 +272,11 @@ def generate_selection_configs(
     dut_yaml_path.write_text(json.dumps(build_udb_config(selection), indent=2) + "\n", encoding="utf-8")
 
     sail_template = upstream_dir / "config" / "sail" / "sail-rv64-max" / "sail.json"
-    sail_cfg = derive_sail_config(sail_template.read_text(encoding="utf-8"), selection.get("sail_overrides", {}))
+    sail_cfg = derive_sail_config(
+        sail_template.read_text(encoding="utf-8"),
+        selection.get("sail_overrides", {}),
+        pmp_entries=selection.get("pmp_entries") or 0,
+    )
     (config_dir / "sail.json").write_text(json.dumps(sail_cfg, indent=2) + "\n", encoding="utf-8")
 
     shutil.copyfile(SCRIPTS_DIR / "rvmodel_macros.h", config_dir / "rvmodel_macros.h")

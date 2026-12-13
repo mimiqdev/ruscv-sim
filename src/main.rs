@@ -10,7 +10,7 @@ use ruscv_sim::machine::{
 };
 use ruscv_sim::{
     load_and_run_file_with_debug_isa, load_and_run_file_with_isa,
-    load_and_run_image_with_config_and_rx, ExecutionResult, IsaProfile, MaxPagingMode,
+    load_and_run_image_with_config_and_rx, ExecutionResult, IsaProfile, MaxPagingMode, PmpEntries,
     RemoteBitbangConfig, Transport, ZeroDelayRam,
 };
 use std::io::{Read, Write};
@@ -203,6 +203,11 @@ enum Commands {
         /// (defaults to `sv57` for `rva23-scalar`, `sv39` for legacy profiles)
         #[arg(long = "max-paging", value_name = "MODE")]
         max_paging: Option<MaxPagingModeArg>,
+
+        /// Number of hardware Physical Memory Protection (PMP) entries (`0` or `16`,
+        /// granularity `G = 0`; default `0`).
+        #[arg(long = "pmp-entries", value_name = "COUNT", default_value = "0")]
+        pmp_entries: PmpEntriesArg,
     },
 }
 
@@ -254,6 +259,19 @@ impl std::str::FromStr for MaxPagingModeArg {
     }
 }
 
+/// Approved `--pmp-entries` counts.
+#[derive(Debug, Clone, Copy)]
+struct PmpEntriesArg(PmpEntries);
+
+impl std::str::FromStr for PmpEntriesArg {
+    type Err = String;
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        PmpEntries::parse(name)
+            .map(Self)
+            .ok_or_else(|| format!("invalid PMP entry count '{name}': expected 0 or 16"))
+    }
+}
+
 fn main() {
     let args = Args::parse();
 
@@ -287,6 +305,7 @@ fn main() {
             signature,
             signature_granularity,
             max_paging,
+            pmp_entries,
         } => {
             if disk_ro && disk.is_none() {
                 eprintln!("error: --disk-ro requires --disk");
@@ -384,6 +403,7 @@ fn main() {
                     halted,
                     isa: isa.0,
                     max_paging: max_paging.map(|m| m.0),
+                    pmp_entries: pmp_entries.0,
                     rvv,
                     vlen: effective_vlen,
                     transport,
@@ -440,6 +460,7 @@ struct RunOptions {
     halted: bool,
     isa: IsaProfile,
     max_paging: Option<MaxPagingMode>,
+    pmp_entries: PmpEntries,
     rvv: bool,
     vlen: u32,
     transport: TransportArg,
@@ -482,6 +503,7 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
         && !has_boot_options
         && !options.rvv
         && options.max_paging.is_none()
+        && !options.pmp_entries.is_enabled()
     {
         return match options.rbb_port {
             Some(port) => load_and_run_file_with_debug_isa(
@@ -508,6 +530,7 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
     let mut config = MachineConfig::new(PlatformKind::Native);
     config.isa = options.isa;
     config.max_paging_mode = options.max_paging;
+    config.pmp_entries = options.pmp_entries;
     if options.rvv {
         config = config
             .with_rvv(options.vlen)

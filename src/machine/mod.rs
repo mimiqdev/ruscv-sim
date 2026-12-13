@@ -18,7 +18,7 @@ use crate::blocking::{DeviceTargets, TickPeriod, Transport};
 use crate::core::observation::{HartTransition, ObservationSink};
 use crate::core::{CoreState, RiscvCore, StepOutcome};
 use crate::elf::LoadImage;
-pub use crate::isa::{IsaProfile, MaxPagingMode};
+pub use crate::isa::{InvalidPmpEntriesError, IsaProfile, MaxPagingMode, PmpEntries};
 use crate::memory::{MemoryError, MemoryInterface};
 use crate::peripherals::uart16550::UartInspection;
 use admission::{lock, Admission, Gate, Lease};
@@ -147,6 +147,9 @@ pub struct MachineConfig {
     /// When `None`, defaults to [`IsaProfile::default_max_paging_mode`] (`Sv57` for
     /// `Rva23Scalar`, `Sv39` for legacy profiles).
     pub max_paging_mode: Option<MaxPagingMode>,
+    /// Configured hardware Physical Memory Protection (PMP) entry count (`Disabled` = 0,
+    /// `Sixteen` = 16 entries at granularity `G = 0`). Defaults to `Disabled`.
+    pub pmp_entries: PmpEntries,
 }
 impl MachineConfig {
     pub fn new(platform: PlatformKind) -> Self {
@@ -171,12 +174,19 @@ impl MachineConfig {
             extensions: Vec::new(),
             allow_unbounded_native_extensions: false,
             max_paging_mode: None,
+            pmp_entries: PmpEntries::Disabled,
         }
     }
 
     /// Sets an explicit maximum hardware paging mode (`Sv39`, `Sv48`, `Sv57`).
     pub fn with_max_paging_mode(mut self, mode: MaxPagingMode) -> Self {
         self.max_paging_mode = Some(mode);
+        self
+    }
+
+    /// Sets the hardware PMP entry count (`Disabled` = 0, `Sixteen` = 16 at `G = 0`).
+    pub fn with_pmp_entries(mut self, entries: PmpEntries) -> Self {
+        self.pmp_entries = entries;
         self
     }
 
@@ -604,6 +614,7 @@ impl Installed {
         // The Machine owns the ISA profile + extension recipe and composes them
         // transactionally at Hart construction (ADR-0003, ADR-0005 §2.1.2).
         core.set_max_paging_mode_unchecked(effective_max_paging);
+        core.set_pmp_entries(config.pmp_entries);
         core.install_composed_registry(config.isa, registry);
         core.set_ram_window(image.base_addr(), platform.ram_size());
         core.set_ram_tohost_window(

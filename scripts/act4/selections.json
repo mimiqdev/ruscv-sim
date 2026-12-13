@@ -2170,6 +2170,475 @@
           }
         }
       }
+    },
+    {
+      "name": "pmp",
+      "description": "RISC-V Privileged Spec 16-entry PMP (G=0) compliance suite (128 RV64 non-H tests)",
+      "isa_profile": "rva23-scalar",
+      "max_paging": "sv57",
+      "pmp_entries": 16,
+      "act_extensions": [
+        "PMP"
+      ],
+      "expected_tests": 128,
+      "test_dirs": [
+        "priv/PMP"
+      ],
+      "include_priv_tests": true,
+      "exclude": [],
+      "max_cycles": 2000000,
+      "host_timeout_s": 90,
+      "udb_extensions": [
+        {
+          "name": "I",
+          "version": "= 2.1"
+        },
+        {
+          "name": "C",
+          "version": "= 2.0"
+        },
+        {
+          "name": "F",
+          "version": "= 2.2.0"
+        },
+        {
+          "name": "D",
+          "version": "= 2.2.0"
+        },
+        {
+          "name": "Zaamo",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zalrsc",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zca",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zcb",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zcd",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zba",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zbb",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zbs",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zic64b",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zicbom",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zicbop",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zicboz",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zicclsm",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zicond",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Zicsr",
+          "version": "= 2.0"
+        },
+        {
+          "name": "Zifencei",
+          "version": "= 2.0.0"
+        },
+        {
+          "name": "Sm",
+          "version": "= 1.13.0"
+        },
+        {
+          "name": "U",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "S",
+          "version": "= 1.13.0"
+        },
+        {
+          "name": "Svbare",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Sv39",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Sv48",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Sv57",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Svadu",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Svpbmt",
+          "version": "= 1.0.0"
+        },
+        {
+          "name": "Sstvecd",
+          "version": "= 1.0.0"
+        }
+      ],
+      "udb_params": {
+        "UXLEN": [
+          64
+        ],
+        "SXLEN": [
+          64
+        ],
+        "MUTABLE_MISA_U": false,
+        "MUTABLE_MISA_S": false,
+        "U_MODE_ENDIANNESS": "little",
+        "S_MODE_ENDIANNESS": "little",
+        "ASID_WIDTH": 0,
+        "SATP_MODE_BARE": true,
+        "SEI_INTR_IMPL": true,
+        "SSI_INTR_IMPL": true,
+        "STI_INTR_IMPL": true,
+        "REPORT_VA_IN_MTVAL_ON_LOAD_PAGE_FAULT": true,
+        "REPORT_VA_IN_MTVAL_ON_STORE_AMO_PAGE_FAULT": true,
+        "REPORT_VA_IN_MTVAL_ON_INSTRUCTION_PAGE_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_BREAKPOINT": false,
+        "REPORT_VA_IN_STVAL_ON_LOAD_MISALIGNED": true,
+        "REPORT_VA_IN_STVAL_ON_STORE_AMO_MISALIGNED": true,
+        "REPORT_VA_IN_STVAL_ON_INSTRUCTION_MISALIGNED": true,
+        "REPORT_VA_IN_STVAL_ON_LOAD_ACCESS_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_STORE_AMO_ACCESS_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_INSTRUCTION_ACCESS_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_LOAD_PAGE_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_STORE_AMO_PAGE_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_INSTRUCTION_PAGE_FAULT": true,
+        "REPORT_ENCODING_IN_STVAL_ON_ILLEGAL_INSTRUCTION": true,
+        "STVAL_WIDTH": 64,
+        "STVEC_MODES": [
+          0,
+          1
+        ],
+        "STVEC_BASE_ALIGNMENT_VECTORED": 4,
+        "TRAP_ON_ECALL_FROM_S": true,
+        "TRAP_ON_ECALL_FROM_U": true,
+        "HW_MSTATUS_FS_DIRTY_UPDATE": "precise",
+        "MSTATUS_FS_LEGAL_VALUES": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "MSTATUS_VS_LEGAL_VALUES": [
+          0
+        ],
+        "CACHE_BLOCK_SIZE": 64,
+        "FORCE_UPGRADE_CBO_INVAL_TO_FLUSH": false,
+        "MUTABLE_MISA_F": false,
+        "MUTABLE_MISA_D": false,
+        "MISALIGNED_AMO": false,
+        "LRSC_RESERVATION_STRATEGY": "reserve exactly enough to cover the access",
+        "LRSC_FAIL_ON_VA_SYNONYM": false,
+        "LRSC_MISALIGNED_BEHAVIOR": "always raise access fault",
+        "LRSC_FAIL_ON_NON_EXACT_LRSC": false,
+        "MEDELEG_DELEGATABLE": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          false,
+          false,
+          true,
+          true,
+          false,
+          true,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ],
+        "MIDELEG_DELEGATABLE": [
+          false,
+          true,
+          false,
+          false,
+          false,
+          true,
+          false,
+          false,
+          false,
+          true,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ],
+        "SCOUNTENABLE_EN": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ],
+        "MUTABLE_MISA_C": false,
+        "MISALIGNED_LDST": true,
+        "MISALIGNED_LDST_EXCEPTION_PRIORITY": "low",
+        "MISALIGNED_MAX_ATOMICITY_GRANULE_SIZE": 4096,
+        "MISALIGNED_SPLIT_STRATEGY": "sequential_bytes"
+      },
+      "sail_overrides": {
+        "memory": {
+          "misaligned": {
+            "exceptions": {
+              "load_store": {
+                "None": null
+              }
+            }
+          }
+        },
+        "extensions": {
+          "F": {
+            "supported": true,
+            "fflags_dirty_policy": "Fflags_Dirty_Precise"
+          },
+          "D": {
+            "supported": true
+          },
+          "Zaamo": {
+            "supported": true
+          },
+          "Zalrsc": {
+            "supported": true
+          },
+          "Zba": {
+            "supported": true
+          },
+          "Zbb": {
+            "supported": true
+          },
+          "Zbs": {
+            "supported": true
+          },
+          "Zca": {
+            "supported": true
+          },
+          "Zcb": {
+            "supported": true
+          },
+          "Zcd": {
+            "supported": true
+          },
+          "Zic64b": {
+            "supported": true
+          },
+          "Zicbom": {
+            "supported": true
+          },
+          "Zicbop": {
+            "supported": true
+          },
+          "Zicboz": {
+            "supported": true
+          },
+          "Zicclsm": {
+            "supported": true
+          },
+          "Zicond": {
+            "supported": true
+          },
+          "U": {
+            "supported": true
+          },
+          "S": {
+            "supported": true,
+            "interrupts": {
+              "software": {
+                "supported": true
+              },
+              "external": {
+                "supported": false
+              },
+              "timer": {
+                "supported": false
+              }
+            }
+          },
+          "Svbare": {
+            "supported": true
+          },
+          "Sv39": {
+            "supported": true
+          },
+          "Sv48": {
+            "supported": true
+          },
+          "Sv57": {
+            "supported": true
+          },
+          "Svadu": {
+            "supported": true
+          },
+          "Svpbmt": {
+            "supported": true
+          },
+          "Sstvecd": {
+            "supported": true
+          }
+        }
+      }
     }
   ]
 }

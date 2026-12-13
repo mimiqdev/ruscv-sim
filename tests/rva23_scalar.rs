@@ -3222,3 +3222,88 @@ fn cli_max_paging_flag_controls_satp_mode_warl_and_rejects_invalid() {
         .unwrap();
     assert!(!bad.status.success());
 }
+
+#[test]
+fn cli_pmp_entries_flag_controls_pmp_csrs_and_rejects_invalid() {
+    const CSR_PMPCFG0: u32 = 0x3A0;
+    const CSR_PMPADDR0: u32 = 0x3B0;
+
+    let make_prog = |expected_addr0: u64, expected_cfg0: u64| {
+        let mut prog = Vec::new();
+        emit_li64(&mut prog, 11, 0x1234);
+        prog.push(csrrw(0, CSR_PMPADDR0, 11));
+        prog.push(csrrs(10, CSR_PMPADDR0, 0));
+        emit_expect_eq(&mut prog, 10, expected_addr0, 1);
+
+        emit_li64(&mut prog, 12, 0x1F); // NAPOT | R | W | X
+        prog.push(csrrw(0, CSR_PMPCFG0, 12));
+        prog.push(csrrs(13, CSR_PMPCFG0, 0));
+        emit_expect_eq(&mut prog, 13, expected_cfg0, 2);
+
+        emit_exit(&mut prog, 1);
+        build_raw_words(&prog)
+    };
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let bin_enabled = tmp_dir.path().join("pmp16.bin");
+    let bin_disabled = tmp_dir.path().join("pmp0.bin");
+    std::fs::write(&bin_enabled, make_prog(0x1234, 0x1F)).unwrap();
+    std::fs::write(&bin_disabled, make_prog(0, 0)).unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_ruscv-sim");
+    let ok_16 = Command::new(exe)
+        .args([
+            "run",
+            bin_enabled.to_str().unwrap(),
+            "--raw",
+            "--ram-size",
+            "128K",
+            "--tohost",
+            "0x8000f000",
+            "--isa",
+            "rva23-scalar",
+            "--pmp-entries",
+            "16",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_16.status.success(),
+        "expected exit 0 for --pmp-entries 16, stdout={}, stderr={}",
+        String::from_utf8_lossy(&ok_16.stdout),
+        String::from_utf8_lossy(&ok_16.stderr)
+    );
+
+    let ok_default_0 = Command::new(exe)
+        .args([
+            "run",
+            bin_disabled.to_str().unwrap(),
+            "--raw",
+            "--ram-size",
+            "128K",
+            "--tohost",
+            "0x8000f000",
+            "--isa",
+            "rva23-scalar",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_default_0.status.success(),
+        "expected exit 0 for default --pmp-entries 0, stdout={}, stderr={}",
+        String::from_utf8_lossy(&ok_default_0.stdout),
+        String::from_utf8_lossy(&ok_default_0.stderr)
+    );
+
+    let bad = Command::new(exe)
+        .args([
+            "run",
+            bin_enabled.to_str().unwrap(),
+            "--raw",
+            "--pmp-entries",
+            "8",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+}

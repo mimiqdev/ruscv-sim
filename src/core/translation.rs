@@ -1037,6 +1037,9 @@ impl RiscvCore {
         access: PhysicalAccessKind,
         privilege: PrivilegeMode,
     ) -> Result<(), PhysicalPermissionFault> {
+        if self.pmp_entries.is_enabled() && !self.debug.halted && self.debug_word.is_none() {
+            super::pmp::check_pmp_access(self.state.csr.pmp_bank(), paddr, len, access, privilege)?;
+        }
         match &self.physical_permission_checker {
             None => Ok(()),
             Some(checker) => checker.check_physical(paddr, len, access, privilege),
@@ -1052,21 +1055,21 @@ impl RiscvCore {
         privilege: PrivilegeMode,
         check_mode: PhysicalCheckMode,
     ) -> Result<(), PhysicalPermissionFault> {
-        let Some(checker) = &self.physical_permission_checker else {
+        if !self.pmp_entries.is_enabled() && self.physical_permission_checker.is_none() {
             return Ok(());
-        };
+        }
         match check_mode {
             PhysicalCheckMode::Standard => {
-                checker.check_physical(paddr, len, access.physical_kind(), privilege)
+                self.check_physical_access(paddr, len, access.physical_kind(), privilege)
             }
             PhysicalCheckMode::ReadAndWrite => {
-                checker.check_physical(paddr, len, PhysicalAccessKind::DataRead, privilege)?;
-                checker.check_physical(paddr, len, PhysicalAccessKind::DataWrite, privilege)
+                self.check_physical_access(paddr, len, PhysicalAccessKind::DataRead, privilege)?;
+                self.check_physical_access(paddr, len, PhysicalAccessKind::DataWrite, privilege)
             }
-            PhysicalCheckMode::ReadOrWrite => checker
-                .check_physical(paddr, len, PhysicalAccessKind::DataRead, privilege)
+            PhysicalCheckMode::ReadOrWrite => self
+                .check_physical_access(paddr, len, PhysicalAccessKind::DataRead, privilege)
                 .or_else(|_| {
-                    checker.check_physical(paddr, len, PhysicalAccessKind::DataWrite, privilege)
+                    self.check_physical_access(paddr, len, PhysicalAccessKind::DataWrite, privilege)
                 }),
         }
     }

@@ -3,7 +3,9 @@
 use crate::core::{CoreState, RiscvCore, StepOutcome, TrapContinuationPolicy};
 use crate::elf::{ElfError, LoadImage};
 use crate::jtag::RemoteBitbangConfig;
-use crate::machine::{IsaProfile, MachineConfig, MaxPagingMode, OwnedMachine, PlatformKind};
+use crate::machine::{
+    IsaProfile, MachineConfig, MaxPagingMode, OwnedMachine, PlatformKind, PmpEntries,
+};
 use crate::memory::MemoryInterface;
 use std::sync::{Arc, Mutex};
 
@@ -107,9 +109,28 @@ impl RiscVSimulator {
         max_paging_mode: Option<MaxPagingMode>,
         extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
     ) -> Result<Self, ExecutorError> {
+        Self::new_with_capabilities(
+            mem_size,
+            isa,
+            max_paging_mode,
+            PmpEntries::Disabled,
+            extensions,
+        )
+    }
+
+    /// Creates a flat simulator with explicit [`IsaProfile`], optional [`MaxPagingMode`]
+    /// override, [`PmpEntries`] capability, and validated pluggable ISA/CSR extensions.
+    pub fn new_with_capabilities(
+        mem_size: usize,
+        isa: IsaProfile,
+        max_paging_mode: Option<MaxPagingMode>,
+        pmp_entries: PmpEntries,
+        extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
+    ) -> Result<Self, ExecutorError> {
         let mut config = MachineConfig::new(PlatformKind::Flat);
         config.isa = isa;
         config.max_paging_mode = max_paging_mode;
+        config.pmp_entries = pmp_entries;
         config.extensions = extensions;
         let machine = OwnedMachine::new(config, Arc::new(LoadImage::blank(mem_size)))
             .map_err(|err| ExecutorError::ExecutionError(err.to_string()))?;
@@ -127,6 +148,11 @@ impl RiscVSimulator {
     /// Returns the configured maximum hardware paging mode on the underlying Machine.
     pub fn max_paging_mode(&self) -> MaxPagingMode {
         self.machine.state().csr.max_paging_mode()
+    }
+
+    /// Returns the configured PMP entry count on the underlying Machine.
+    pub fn pmp_entries(&self) -> PmpEntries {
+        self.machine.state().csr.pmp_entries()
     }
 
     /// Flat storage offset polled by [`RiscVSimulator::run`] for the exit signal.
