@@ -20,11 +20,11 @@ const RVV_WIDTHS: [u32; 4] = [0b000, 0b101, 0b110, 0b111];
 /// Valid whole-register `nf` encodings (`nf_raw ∈ {0, 1, 3, 7}` -> `N ∈ {1, 2, 4, 8}`).
 const WHOLE_REG_NF_RAW: [u32; 4] = [0, 1, 3, 7];
 
-/// Worst-case per-element bounded transactions for a vector load (`2 × 5` walks + `11` reads).
-const WORST_CASE_LOAD_ELEM_TX: u64 = 21;
-/// Worst-case per-element bounded transactions for a vector store
-/// (`2 × 5` walks + `11` snapshots + `11` writes + `10` rollbacks).
-const WORST_CASE_STORE_ELEM_TX: u64 = 42;
+/// Extra data transactions per element for a vector load (`11` reads).
+const MAX_LOAD_ELEM_DATA_TX: u64 = 11;
+/// Extra data transactions per element for a vector store
+/// (`11` snapshots + `11` writes + `10` rollbacks).
+const MAX_STORE_ELEM_DATA_TX: u64 = 32;
 
 /// Returns all RVV 1.0 §7 vector load and store encoding claims.
 ///
@@ -396,11 +396,13 @@ pub(super) fn execute_mem(
         });
     }
 
-    let worst_case_elem_tx = if op.is_load {
-        WORST_CASE_LOAD_ELEM_TX
-    } else {
-        WORST_CASE_STORE_ELEM_TX
-    };
+    let w = host.max_walk_transactions();
+    let worst_case_elem_tx = 2 * w
+        + if op.is_load {
+            MAX_LOAD_ELEM_DATA_TX
+        } else {
+            MAX_STORE_ELEM_DATA_TX
+        };
     let start_idx = vstart_in as usize;
     let evl_usize = op.evl as usize;
     let mut committed_any_in_turn = false;

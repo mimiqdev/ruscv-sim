@@ -77,8 +77,9 @@ impl Platform {
         let built_ext = if config.extensions.is_empty() {
             None
         } else {
-            Some(crate::ext::ExtensionRegistry::build(
+            Some(crate::ext::ExtensionRegistry::build_with_paging(
                 config.isa,
+                config.effective_max_paging_mode(),
                 route,
                 config.extensions.clone(),
             )?)
@@ -252,7 +253,7 @@ impl Platform {
                     .map_err(|error| MachineError::Placement(error.to_string()))?;
                 RamSlot::native(Arc::new(Mutex::new(mem)), image.base_addr(), ram_size)
             }
-            Transport::Tlm(target) => RamSlot::tlm_for_composition(
+            Transport::Tlm(target) => RamSlot::tlm_for_composition_with_paging(
                 target.clone(),
                 image.base_addr(),
                 ram_size,
@@ -262,6 +263,7 @@ impl Platform {
                 // offset is zero, whatever this turn has already charged.
                 config.quantum != 0,
                 config.isa,
+                config.effective_max_paging_mode(),
                 extensions,
             )
             .map_err(|error| {

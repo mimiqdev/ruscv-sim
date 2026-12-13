@@ -264,10 +264,14 @@ const SEIP_BIT: u64 = 1 << 9;
 /// supervisor PLIC line is ORed at read time (privileged §3.1.9).
 const MACHINE_LINE_BITS: u64 = (1 << 3) | (1 << 7) | (1 << 11);
 
-/// `satp` MODE encodings this profile implements.
+/// `satp` MODE encodings this simulator may implement.
 pub const SATP_MODE_BARE: u64 = 0;
 /// `satp` MODE encoding for Sv39.
 pub const SATP_MODE_SV39: u64 = 8;
+/// `satp` MODE encoding for Sv48.
+pub const SATP_MODE_SV48: u64 = 9;
+/// `satp` MODE encoding for Sv57.
+pub const SATP_MODE_SV57: u64 = 10;
 /// `satp` ASID field (bits 59:44), read-only zero because ASIDLEN is 0.
 const SATP_ASID_MASK: u64 = 0xFFFF << 44;
 /// Implemented ASID bit mask in `satp` and `SFENCE.VMA` `rs2` (0 for ASIDLEN = 0).
@@ -472,6 +476,8 @@ pub struct CsrFile {
     xs_bits: u8,
     /// Installed ISA profile mirrored from the Hart for O(1) control-plane sync checks.
     installed_isa: Option<crate::isa::IsaProfile>,
+    /// Maximum supported virtual-memory paging mode enforced by `satp.MODE` WARL.
+    max_paging_mode: crate::isa::MaxPagingMode,
     /// Latched when a routed CSR bank write signals `invalidate_fast_cache`.
     pending_fast_cache_invalidation: bool,
 }
@@ -525,6 +531,7 @@ impl CsrFile {
             has_vector_vs: false,
             xs_bits: 0,
             installed_isa: None,
+            max_paging_mode: crate::isa::MaxPagingMode::Sv39,
             pending_fast_cache_invalidation: false,
         }
     }
@@ -658,6 +665,7 @@ impl CsrFile {
         self.epc_ialign32 = !isa.allows_compressed();
         self.fp_enabled = isa.has_fp();
         self.rva23_scalar = isa.has_rva23_scalar();
+        self.max_paging_mode = isa.default_max_paging_mode();
         self.csrs.misa = self.composed_misa.unwrap_or_else(|| isa.misa_value());
         // A profile installed on live state (a fresh Hart, or a test helper
         // that rebuilds the profile) must not keep `FS`/`SD` bits the new
@@ -670,9 +678,23 @@ impl CsrFile {
         }
     }
 
-    /// True when the selected profile has architectural floating-point state.
+    /// Returns `true` when the selected profile has architectural floating-point state.
     pub(crate) fn has_fp(&self) -> bool {
         self.fp_enabled
+    }
+
+    /// Maximum virtual-memory paging mode enforced by `satp.MODE` WARL.
+    #[inline]
+    pub fn max_paging_mode(&self) -> crate::isa::MaxPagingMode {
+        self.max_paging_mode
+    }
+
+    /// Configures the maximum `satp.MODE` accepted by this CSR file.
+    pub fn set_max_paging_mode(&mut self, mode: crate::isa::MaxPagingMode) {
+        if self.max_paging_mode != mode {
+            self.max_paging_mode = mode;
+            self.translation_epoch = self.translation_epoch.wrapping_add(1);
+        }
     }
 
     /// `mstatus` fields software can change in the selected profile.
@@ -824,11 +846,21 @@ impl CsrFile {
                 };
                 (addr, (value & !0b11) | mode)
             }
-            supervisor::SATP => match value >> 60 {
-                SATP_MODE_BARE | SATP_MODE_SV39 => (addr, value & !SATP_ASID_MASK),
-                // An unsupported MODE leaves the whole register unchanged.
-                _ => (addr, old),
-            },
+            supervisor::SATP => {
+                use crate::isa::MaxPagingMode;
+                let supported = match value >> 60 {
+                    SATP_MODE_BARE | SATP_MODE_SV39 => true,
+                    SATP_MODE_SV48 => self.max_paging_mode >= MaxPagingMode::Sv48,
+                    SATP_MODE_SV57 => self.max_paging_mode >= MaxPagingMode::Sv57,
+                    _ => false,
+                };
+                if supported {
+                    (addr, value & !SATP_ASID_MASK)
+                } else {
+                    // An unsupported MODE leaves the whole register unchanged (Privileged Spec §11.1.1).
+                    (addr, old)
+                }
+            }
             machine::MENVCFG => {
                 let mask = if self.rva23_scalar {
                     envcfg::MENVCFG_WRITABLE | envcfg::CBO_MASK | envcfg::PBMTE

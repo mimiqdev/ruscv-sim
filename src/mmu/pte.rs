@@ -357,24 +357,21 @@ impl PageTableEntry {
         }
     }
 
-    pub(crate) fn valid_sv39_at_level_with_svpbmt(
-        &self,
-        level: usize,
-        svpbmt_enabled: bool,
-    ) -> bool {
+    pub(crate) fn valid_at_level_with_svpbmt(&self, level: usize, svpbmt_enabled: bool) -> bool {
         self.is_valid()
             && self.has_valid_permissions()
+            && level < 5
             && if self.is_leaf() {
                 self.valid_leaf_upper_bits(svpbmt_enabled)
-                    && self.ppn() & ((1 << (9 * level)) - 1) == 0
+                    && self.ppn() & ((1u64 << (9 * level)) - 1) == 0
             } else {
                 (self.0 >> 54) == 0 && level != 0 && self.0 & (flags::D | flags::A | flags::U) == 0
             }
     }
 
     #[cfg(test)]
-    pub(crate) fn valid_sv39_at_level(&self, level: usize) -> bool {
-        self.valid_sv39_at_level_with_svpbmt(level, false)
+    pub(crate) fn valid_at_level(&self, level: usize) -> bool {
+        self.valid_at_level_with_svpbmt(level, false)
     }
 
     /// Check if this PTE allows read access
@@ -544,19 +541,19 @@ mod tests {
 
         assert_eq!(pbmt_nc.ppn(), ppn);
         assert_eq!(pbmt_io.ppn(), ppn);
-        assert!(!pbmt_nc.valid_sv39_at_level(0));
-        assert!(pbmt_nc.valid_sv39_at_level_with_svpbmt(0, true));
-        assert!(pbmt_io.valid_sv39_at_level_with_svpbmt(0, true));
-        assert!(!pbmt_res.valid_sv39_at_level_with_svpbmt(0, true));
-        assert!(!bit63.valid_sv39_at_level_with_svpbmt(0, true));
+        assert!(!pbmt_nc.valid_at_level(0));
+        assert!(pbmt_nc.valid_at_level_with_svpbmt(0, true));
+        assert!(pbmt_io.valid_at_level_with_svpbmt(0, true));
+        assert!(!pbmt_res.valid_at_level_with_svpbmt(0, true));
+        assert!(!bit63.valid_at_level_with_svpbmt(0, true));
         for bit in 54..=60 {
             let reserved =
                 PageTableEntry::from_raw((1u64 << bit) | (ppn << 10) | flags::V | flags::R);
             assert!(
-                !reserved.valid_sv39_at_level_with_svpbmt(0, true),
+                !reserved.valid_at_level_with_svpbmt(0, true),
                 "reserved bit {bit} must fault even with Svpbmt enabled"
             );
         }
-        assert!(!nonleaf_pbmt.valid_sv39_at_level_with_svpbmt(1, true));
+        assert!(!nonleaf_pbmt.valid_at_level_with_svpbmt(1, true));
     }
 }

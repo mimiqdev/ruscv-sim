@@ -184,7 +184,8 @@ impl TlmRamAdapter {
         Self::with_tick_period_and_composition(target, period, direct_mem, quantum, isa, None)
     }
 
-    /// Wraps one shared blocking target with a composition-derived turn completion bound.
+    /// Wraps one shared blocking target with a composition-derived turn completion bound under `Sv39`.
+    #[allow(dead_code)]
     pub(crate) fn with_tick_period_and_composition(
         target: Arc<dyn BlockingTarget>,
         period: TickPeriod,
@@ -193,10 +194,32 @@ impl TlmRamAdapter {
         isa: crate::isa::IsaProfile,
         extensions: Option<&crate::ext::ExtensionRegistry>,
     ) -> Result<Self, DelayConversionError> {
-        let bound = TurnCompletionBound::new_for_composition(
+        Self::with_tick_period_and_composition_with_paging(
+            target,
+            period,
+            direct_mem,
+            quantum,
+            isa,
+            crate::isa::MaxPagingMode::Sv39,
+            extensions,
+        )
+    }
+
+    /// Wraps one shared blocking target with a composition- and paging-derived turn completion bound.
+    pub(crate) fn with_tick_period_and_composition_with_paging(
+        target: Arc<dyn BlockingTarget>,
+        period: TickPeriod,
+        direct_mem: bool,
+        quantum: bool,
+        isa: crate::isa::IsaProfile,
+        max_paging: crate::isa::MaxPagingMode,
+        extensions: Option<&crate::ext::ExtensionRegistry>,
+    ) -> Result<Self, DelayConversionError> {
+        let bound = TurnCompletionBound::new_for_composition_with_paging(
             target.declared_max_delay(),
             period,
             isa,
+            max_paging,
             extensions,
         )?;
         let mut adapter = Self::with_tick_period(target, period, direct_mem, quantum)?;

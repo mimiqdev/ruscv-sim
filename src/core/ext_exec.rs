@@ -15,7 +15,8 @@ use super::{
     SingleStepRetirePlan, SingleStepTlbInvalidation, StepOutcome,
 };
 use crate::ext::oracle::{
-    bounded_turn_transaction_limit_for_composition, worst_case_fetch_transactions,
+    bounded_turn_transaction_limit_for_composition_with_paging,
+    worst_case_fetch_transactions_for_paging,
 };
 use crate::ext::{
     CompositionRoute, ExecutionAtomicity, ExtensionExecError, ExtensionExecOutcome, ExtensionHost,
@@ -188,6 +189,7 @@ struct HartExtensionHost<'a> {
     declared_data_budget: u64,
     bounded_turn_limit: Option<u64>,
     fetch_tx_worst_case: u64,
+    max_walk_transactions: u64,
     element_data_translations_used: u64,
     element_data_transactions_used: u64,
     committed_resumable_elements: u64,
@@ -332,7 +334,7 @@ impl<'a> HartExtensionHost<'a> {
             );
         };
         let Some(elem_data_used) = next_elem_tr
-            .checked_mul(5)
+            .checked_mul(self.max_walk_transactions)
             .and_then(|w| w.checked_add(next_elem_tx))
         else {
             return Err(
@@ -356,7 +358,9 @@ impl<'a> HartExtensionHost<'a> {
                 self.latch_failure("extension turn data transaction counter overflow".to_string())
             );
         };
-        let Some(turn_data_used) = next_tr.checked_mul(5).and_then(|w| w.checked_add(next_tx))
+        let Some(turn_data_used) = next_tr
+            .checked_mul(self.max_walk_transactions)
+            .and_then(|w| w.checked_add(next_tx))
         else {
             return Err(self.latch_failure(
                 "extension turn transaction budget arithmetic overflow".to_string(),
@@ -1608,10 +1612,14 @@ impl ExtensionHost for HartExtensionHost<'_> {
         let limit = self.bounded_turn_limit?;
         let data_used = self
             .data_translations_used
-            .saturating_mul(5)
+            .saturating_mul(self.max_walk_transactions)
             .saturating_add(self.data_transactions_used);
         let used = self.fetch_tx_worst_case.saturating_add(data_used);
         Some(limit.saturating_sub(used))
+    }
+
+    fn max_walk_transactions(&self) -> u64 {
+        self.max_walk_transactions
     }
 }
 
@@ -1678,11 +1686,20 @@ impl RiscvCore {
             });
         }
 
-        let declared_data_budget = desc.budget.data_side_transactions().unwrap_or(u64::MAX);
+        let max_paging = self.max_paging_mode;
+        let max_walk_transactions = max_paging.max_walk_transactions();
+        let declared_data_budget = desc
+            .budget
+            .data_side_transactions_for_paging(max_paging)
+            .unwrap_or(u64::MAX);
         let bounded_turn_limit = (registry.route() == CompositionRoute::Bounded).then(|| {
-            bounded_turn_transaction_limit_for_composition(self.isa, Some(registry.as_ref()))
+            bounded_turn_transaction_limit_for_composition_with_paging(
+                self.isa,
+                max_paging,
+                Some(registry.as_ref()),
+            )
         });
-        let fetch_tx_worst_case = worst_case_fetch_transactions(self.isa);
+        let fetch_tx_worst_case = worst_case_fetch_transactions_for_paging(self.isa, max_paging);
 
         let old_pc = self.state.pc;
         let old_branch_taken = self.state.branch_taken;
@@ -1747,6 +1764,7 @@ impl RiscvCore {
                 declared_data_budget,
                 bounded_turn_limit,
                 fetch_tx_worst_case,
+                max_walk_transactions,
                 element_data_translations_used: 0,
                 element_data_transactions_used: 0,
                 committed_resumable_elements: 0,

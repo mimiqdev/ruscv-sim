@@ -1901,14 +1901,20 @@ fn paging_mode_sv39_geometry_and_satp_warl_invariants() {
         0x8020_3456
     );
 
-    // satp.MODE decoding keeps Bare=0, Sv39=8, and ignores Sv48/Sv57 per CsrFile WARL contract.
+    // satp.MODE decoding maps Bare=0, Sv39=8, Sv48=9, Sv57=10; CsrFile WARL still rejects 9/10 when max_paging_mode is Sv39.
     assert_eq!(PagingMode::from_satp(0), PagingMode::Bare);
     assert_eq!(
         PagingMode::from_satp(SATP_MODE_SV39 << 60),
         PagingMode::Sv39
     );
-    assert_eq!(PagingMode::from_satp(9 << 60), PagingMode::Bare);
-    assert_eq!(PagingMode::from_satp(10 << 60), PagingMode::Bare);
+    assert_eq!(
+        PagingMode::from_satp(SATP_MODE_SV48 << 60),
+        PagingMode::Sv48
+    );
+    assert_eq!(
+        PagingMode::from_satp(SATP_MODE_SV57 << 60),
+        PagingMode::Sv57
+    );
 
     let mut h = Harness::new(false);
     h.core
@@ -2993,4 +2999,339 @@ fn software_tlb_svpbmt_upper_bits_and_epoch_invalidation() {
             AccessKind::Store
         )
         .is_none());
+}
+
+fn satp_sv48(ppn: u64) -> u64 {
+    (SATP_MODE_SV48 << 60) | ppn
+}
+
+fn satp_sv57(ppn: u64) -> u64 {
+    (SATP_MODE_SV57 << 60) | ppn
+}
+
+#[test]
+fn satp_mode_warl_respects_max_paging_mode_and_retains_prior_value() {
+    use crate::isa::MaxPagingMode;
+
+    let mut h = Harness::new(false);
+    h.core
+        .state_mut()
+        .csr
+        .set_privilege(PrivilegeMode::Supervisor);
+
+    let initial_sv39 = satp_sv39(ROOT_PPN);
+    h.core
+        .state_mut()
+        .csr
+        .write(supervisor::SATP, initial_sv39)
+        .unwrap();
+    assert_eq!(h.core.state().csr.satp(), initial_sv39);
+
+    // Under MaxPagingMode::Sv39, writes requesting Sv48 or Sv57 retain the ENTIRE old satp.
+    h.core
+        .state_mut()
+        .csr
+        .write(supervisor::SATP, satp_sv48(ROOT2_PPN))
+        .unwrap();
+    assert_eq!(h.core.state().csr.satp(), initial_sv39);
+    h.core
+        .state_mut()
+        .csr
+        .write(supervisor::SATP, satp_sv57(ROOT2_PPN))
+        .unwrap();
+    assert_eq!(h.core.state().csr.satp(), initial_sv39);
+
+    // Raise capability to Sv48: accepts Sv48, still rejects Sv57.
+    h.core.set_max_paging_mode(MaxPagingMode::Sv48);
+    let sv48_val = satp_sv48(ROOT2_PPN);
+    h.core
+        .state_mut()
+        .csr
+        .write(supervisor::SATP, sv48_val)
+        .unwrap();
+    assert_eq!(h.core.state().csr.satp(), sv48_val);
+    h.core
+        .state_mut()
+        .csr
+        .write(supervisor::SATP, satp_sv57(ROOT_PPN))
+        .unwrap();
+    assert_eq!(h.core.state().csr.satp(), sv48_val);
+
+    // Raise capability to Sv57: accepts Sv57.
+    h.core.set_max_paging_mode(MaxPagingMode::Sv57);
+    let sv57_val = satp_sv57(ROOT_PPN);
+    h.core
+        .state_mut()
+        .csr
+        .write(supervisor::SATP, sv57_val)
+        .unwrap();
+    assert_eq!(h.core.state().csr.satp(), sv57_val);
+}
+
+#[test]
+fn sv48_four_level_walk_512g_superpage_and_noncanonical_faults() {
+    use crate::isa::MaxPagingMode;
+
+    let mut h = Harness::new(true);
+    h.core.set_max_paging_mode(MaxPagingMode::Sv48);
+
+    // Root=ROOT_PPN (L3), L2=MID_PPN, L1=LEAF_PPN, L0=ROOT2_PPN
+    const L2_PPN: u64 = MID_PPN;
+    const L1_PPN: u64 = LEAF_PPN;
+    const L0_PPN: u64 = ROOT2_PPN;
+    let va_4k: u64 = 0xFFFF_8012_3456_7000; // canonical high-half VA (bit 47 == 1)
+    let vpn3 = (va_4k >> 39) & 0x1FF;
+    let vpn2 = (va_4k >> 30) & 0x1FF;
+    let vpn1 = (va_4k >> 21) & 0x1FF;
+    let vpn0 = (va_4k >> 12) & 0x1FF;
+    h.gp_write(ROOT_PPN * PAGE + vpn3 * 8, (L2_PPN << 10) | flags::V);
+    h.gp_write(L2_PPN * PAGE + vpn2 * 8, (L1_PPN << 10) | flags::V);
+    h.gp_write(L1_PPN * PAGE + vpn1 * 8, (L0_PPN << 10) | flags::V);
+    h.gp_write(
+        L0_PPN * PAGE + vpn0 * 8,
+        ((DATA_PA >> 12) << 10) | flags::R | flags::W | flags::A | flags::D | flags::V,
+    );
+
+    // 512 GiB superpage at L3 mapping low canonical VA 0x0000_0080_0000_0000 -> PA 0x8000_0000.
+    //Wait: PA 0x8000_0000 is not 512 GiB aligned! Only PA 0x0000_0000_0000_0000 is 512 GiB aligned (ppn[26:0] == 0).
+    // Verify valid 512 GiB leaf arithmetic (PPN = 0 -> identity low window) AND misaligned L3 leaf fault!
+    let va_512g: u64 = 0x0000_0080_0000_0000; // vpn3 = 1 -> PA will be 0x8001_1000 when base PA=0
+    let misaligned_l3_va: u64 = 0x0000_0100_0000_0000; // vpn3 = 2
+    h.gp_write(
+        ROOT_PPN * PAGE + ((va_512g >> 39) & 0x1FF) * 8,
+        // PPN = 0 => ppn[26:0] == 0 (512 GiB aligned), offset bits [38:0] supply 0x8001_1000!
+        flags::R | flags::W | flags::X | flags::A | flags::D | flags::V,
+    );
+    h.gp_write(
+        ROOT_PPN * PAGE + ((misaligned_l3_va >> 39) & 0x1FF) * 8,
+        // Misaligned PPN = 1 at level 3 (ppn[26:0] != 0) MUST fault.
+        (1u64 << 10) | flags::R | flags::W | flags::A | flags::D | flags::V,
+    );
+
+    // Identity-map PROG_PA (2 MiB misaligned check: 4 KiB page under vpn3=0, vpn2=2, vpn1=0, vpn0=16)
+    const PROG_L2: u64 = MID2_PPN;
+    const PROG_L1: u64 = LEAF2_PPN;
+    const PROG_L0: u64 = ROOT_PPN + 6;
+    h.gp_write(
+        ROOT_PPN * PAGE + ((PROG_PA >> 39) & 0x1FF) * 8,
+        (PROG_L2 << 10) | flags::V,
+    );
+    h.gp_write(
+        PROG_L2 * PAGE + ((PROG_PA >> 30) & 0x1FF) * 8,
+        (PROG_L1 << 10) | flags::V,
+    );
+    h.gp_write(
+        PROG_L1 * PAGE + ((PROG_PA >> 21) & 0x1FF) * 8,
+        (PROG_L0 << 10) | flags::V,
+    );
+    h.gp_write(
+        PROG_L0 * PAGE + ((PROG_PA >> 12) & 0x1FF) * 8,
+        ((PROG_PA >> 12) << 10) | flags::R | flags::X | flags::A | flags::V,
+    );
+
+    h.gp_write(DATA_PA, 0xCAFE_BABE_1234_5678);
+    // Program at PROG_PA:
+    //   ld x5, 0(x10)   # loads va_4k (4-level walk)
+    //   ld x6, 0(x11)   # loads 512G superpage VA -> DATA_PA
+    //   ld x7, 0(x12)   # loads misaligned 512G VA -> traps LoadPageFault
+    //   ld x8, 0(x13)   # loads non-canonical VA (bit47=1, upper=0) -> traps LoadPageFault
+    h.store_code(
+        PROG_PA,
+        &[ld(5, 10, 0), ld(6, 11, 0), ld(7, 12, 0), ld(8, 13, 0)],
+    );
+
+    h.core
+        .state_mut()
+        .csr
+        .set_privilege(PrivilegeMode::Supervisor);
+    h.core
+        .state_mut()
+        .csr
+        .write(supervisor::SATP, satp_sv48(ROOT_PPN))
+        .unwrap();
+    h.core
+        .state_mut()
+        .csr
+        .write(supervisor::STVEC, PROG_PA + 0x200)
+        .unwrap();
+    h.core.state_mut().privilege = PrivilegeMode::Supervisor;
+    h.core.state_mut().pc = PROG_PA;
+    h.core.state_mut().regs[10] = va_4k;
+    h.core.state_mut().regs[11] = va_512g | (DATA_PA & ((1u64 << 39) - 1));
+    h.core.state_mut().regs[12] = misaligned_l3_va;
+    h.core.state_mut().regs[13] = 0x0000_8000_0000_0000; // Non-canonical for Sv48!
+
+    assert!(matches!(
+        h.core.step_transition(false).outcome,
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(h.core.state().regs[5], 0xCAFE_BABE_1234_5678);
+
+    assert!(matches!(
+        h.core.step_transition(false).outcome,
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(h.core.state().regs[6], 0xCAFE_BABE_1234_5678);
+
+    // Step 3: misaligned 512 GiB L3 superpage must raise LoadPageFault in Supervisor.
+    let s3 = h.core.step_transition(false).outcome;
+    assert!(matches!(
+        s3,
+        StepOutcome::TrapEntered(ref t) if t.cause == Trap::Exception(ExceptionCause::LoadPageFault)
+    ));
+    // Re-enter Supervisor mode for next instruction (`ld x8, 0(x13)`).
+    h.core
+        .state_mut()
+        .csr
+        .set_privilege(PrivilegeMode::Supervisor);
+    h.core.state_mut().privilege = PrivilegeMode::Supervisor;
+    h.core.state_mut().pc = PROG_PA + 12;
+    let s4 = h.core.step_transition(false).outcome;
+    assert!(matches!(
+        s4,
+        StepOutcome::TrapEntered(ref t) if t.cause == Trap::Exception(ExceptionCause::LoadPageFault)
+    ));
+}
+
+#[test]
+fn sv57_five_level_walk_256t_superpage_svpbmt_svadu_and_noncanonical_faults() {
+    use crate::csr::envcfg;
+    use crate::isa::MaxPagingMode;
+
+    let mut h = Harness::new(false);
+    h.core
+        .set_isa_profile(crate::isa::IsaProfile::Rva23Scalar)
+        .unwrap();
+    assert_eq!(h.core.max_paging_mode(), MaxPagingMode::Sv57);
+
+    // Enable menvcfg.PBMTE so Svpbmt leaf checks run under Sv57.
+    h.core.state_mut().csr.set_privilege(PrivilegeMode::Machine);
+    h.core
+        .state_mut()
+        .csr
+        .write(machine::MENVCFG, envcfg::PBMTE)
+        .unwrap();
+
+    // 5-level hierarchy (L4=ROOT_PPN -> L3 -> L2 -> L1 -> L0) for high canonical VA.
+    const L3_PPN: u64 = MID_PPN;
+    const L2_PPN: u64 = LEAF_PPN;
+    const L1_PPN: u64 = ROOT2_PPN;
+    const L0_PPN: u64 = MID2_PPN;
+    let va_4k: u64 = 0xFF00_0010_0000_2000; // Canonical for Sv57 (bits 63..56 all 1)
+    let vpn4 = (va_4k >> 48) & 0x1FF;
+    let vpn3 = (va_4k >> 39) & 0x1FF;
+    let vpn2 = (va_4k >> 30) & 0x1FF;
+    let vpn1 = (va_4k >> 21) & 0x1FF;
+    let vpn0 = (va_4k >> 12) & 0x1FF;
+    h.gp_write(ROOT_PPN * PAGE + vpn4 * 8, (L3_PPN << 10) | flags::V);
+    h.gp_write(L3_PPN * PAGE + vpn3 * 8, (L2_PPN << 10) | flags::V);
+    h.gp_write(L2_PPN * PAGE + vpn2 * 8, (L1_PPN << 10) | flags::V);
+    h.gp_write(L1_PPN * PAGE + vpn1 * 8, (L0_PPN << 10) | flags::V);
+    // Clear A/D bits + set PBMT=NC (bit 61): Svadu must update A and D via LR/SC under Sv57!
+    let leaf_pte_addr = L0_PPN * PAGE + vpn0 * 8;
+    h.gp_write(
+        leaf_pte_addr,
+        (1u64 << 61) | ((DATA_PA >> 12) << 10) | flags::R | flags::W | flags::V,
+    );
+
+    // 256 TiB superpage at L4 (ppn = 0 => ppn[35:0] == 0) + misaligned 256 TiB leaf at vpn4=2.
+    let va_256t: u64 = 0x0001_0000_0000_0000; // vpn4 = 1
+    let va_256t_misaligned: u64 = 0x0002_0000_0000_0000; // vpn4 = 2
+    h.gp_write(
+        ROOT_PPN * PAGE + 8,
+        flags::R | flags::W | flags::X | flags::A | flags::D | flags::V,
+    );
+    h.gp_write(
+        ROOT_PPN * PAGE + 2 * 8,
+        (1u64 << 10) | flags::R | flags::W | flags::A | flags::D | flags::V,
+    );
+
+    // Identity 256 TiB leaf at vpn4 = 0 covers PROG_PA for fetch under Sv57.
+    h.gp_write(
+        ROOT_PPN * PAGE,
+        flags::R | flags::W | flags::X | flags::A | flags::D | flags::V,
+    );
+
+    h.gp_write(DATA_PA, 0x1122_3344_5566_7788);
+    h.store_code(
+        PROG_PA,
+        &[
+            ld(5, 10, 0),
+            sd(5, 10, 8),
+            ld(6, 11, 0),
+            ld(7, 12, 0),
+            ld(8, 13, 0),
+        ],
+    );
+
+    h.core
+        .state_mut()
+        .csr
+        .set_privilege(PrivilegeMode::Supervisor);
+    h.core
+        .state_mut()
+        .csr
+        .write(supervisor::SATP, satp_sv57(ROOT_PPN))
+        .unwrap();
+    h.core
+        .state_mut()
+        .csr
+        .write(supervisor::STVEC, PROG_PA + 0x200)
+        .unwrap();
+    h.core.state_mut().privilege = PrivilegeMode::Supervisor;
+    h.core.state_mut().pc = PROG_PA;
+    h.core.state_mut().regs[10] = va_4k;
+    h.core.state_mut().regs[11] = va_256t + DATA_PA;
+    h.core.state_mut().regs[12] = va_256t_misaligned;
+    h.core.state_mut().regs[13] = 0x0080_0000_0000_0000; // Non-canonical for Sv57 (bit 55=0, bit 56=1)
+
+    assert!(matches!(
+        h.core.step_transition(false).outcome,
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(h.core.state().regs[5], 0x1122_3344_5566_7788);
+    assert_ne!(
+        h.gp_read(leaf_pte_addr) & flags::A,
+        0,
+        "Svadu must set A under Sv57"
+    );
+    assert_eq!(h.gp_read(leaf_pte_addr) & flags::D, 0);
+
+    assert!(matches!(
+        h.core.step_transition(false).outcome,
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(h.gp_read(DATA_PA + 8), 0x1122_3344_5566_7788);
+    assert_ne!(
+        h.gp_read(leaf_pte_addr) & flags::D,
+        0,
+        "Svadu must set D under Sv57"
+    );
+
+    // 256 TiB superpage load
+    assert!(matches!(
+        h.core.step_transition(false).outcome,
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(h.core.state().regs[6], 0x1122_3344_5566_7788);
+
+    // Misaligned 256 TiB leaf -> LoadPageFault
+    let s4 = h.core.step_transition(false).outcome;
+    assert!(matches!(
+        s4,
+        StepOutcome::TrapEntered(ref t) if t.cause == Trap::Exception(ExceptionCause::LoadPageFault)
+    ));
+
+    // Non-canonical Sv57 VA -> LoadPageFault (re-enter Supervisor after previous trap).
+    h.core
+        .state_mut()
+        .csr
+        .set_privilege(PrivilegeMode::Supervisor);
+    h.core.state_mut().privilege = PrivilegeMode::Supervisor;
+    h.core.state_mut().pc = PROG_PA + 16;
+    let s5 = h.core.step_transition(false).outcome;
+    assert!(matches!(
+        s5,
+        StepOutcome::TrapEntered(ref t) if t.cause == Trap::Exception(ExceptionCause::LoadPageFault)
+    ));
 }

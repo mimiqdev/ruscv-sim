@@ -119,6 +119,7 @@ impl RamSlot {
         Self::tlm_for_composition(target, base, size, period, direct_mem, quantum, isa, None)
     }
 
+    #[allow(dead_code)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn tlm_for_composition(
         target: Arc<dyn BlockingTarget>,
@@ -130,12 +131,37 @@ impl RamSlot {
         isa: crate::machine::IsaProfile,
         extensions: Option<&crate::ext::ExtensionRegistry>,
     ) -> Result<Self, DelayConversionError> {
+        Self::tlm_for_composition_with_paging(
+            target,
+            base,
+            size,
+            period,
+            direct_mem,
+            quantum,
+            isa,
+            crate::isa::MaxPagingMode::Sv39,
+            extensions,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tlm_for_composition_with_paging(
+        target: Arc<dyn BlockingTarget>,
+        base: u64,
+        size: usize,
+        period: TickPeriod,
+        direct_mem: bool,
+        quantum: bool,
+        isa: crate::machine::IsaProfile,
+        max_paging: crate::isa::MaxPagingMode,
+        extensions: Option<&crate::ext::ExtensionRegistry>,
+    ) -> Result<Self, DelayConversionError> {
         Ok(Self {
             inner: Arc::new(RamSlotInner {
                 base,
                 size,
-                kind: RamKind::Tlm(TlmRamAdapter::with_tick_period_and_composition(
-                    target, period, direct_mem, quantum, isa, extensions,
+                kind: RamKind::Tlm(TlmRamAdapter::with_tick_period_and_composition_with_paging(
+                    target, period, direct_mem, quantum, isa, max_paging, extensions,
                 )?),
             }),
         })

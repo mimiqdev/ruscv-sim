@@ -24,6 +24,7 @@ from accounting import (  # noqa: E402
     create_corrupt_elf,
     evaluate_report,
     parse_test_list_md,
+    run_sim_elf,
     va_to_elf_file_offset,
 )
 from config_gen import (  # noqa: E402
@@ -101,8 +102,16 @@ class PinsAndSelectionsTests(unittest.TestCase):
             "rva23-fp",
             "rva23-sys-misalign",
             "rva23-priv",
+            "sv48",
+            "sv57",
         }
         self.assertEqual(set(selections.keys()), expected)
+
+    def test_validate_selection_rejects_bad_max_paging(self) -> None:
+        selections = load_selections()
+        bad = dict(selections["sv48"], max_paging="sv64")
+        with self.assertRaises(ValueError):
+            validate_selection(bad)
 
     def test_validate_selection_rejects_bad_profile(self) -> None:
         selections = load_selections()
@@ -205,6 +214,29 @@ class AccountingFailClosedTests(unittest.TestCase):
             p = Path(tmp) / "test_list.md"
             p.write_text("# Selected tests for rv64i\n\n| Suite | Tests |\n| ----- | ----: |\n| I     |    51 |\n")
             self.assertEqual(parse_test_list_md(p), {"I": 51})
+
+    def test_run_sim_elf_passes_max_paging_only_when_set(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sim_bin = Path(tmp) / "ruscv-sim"
+            elf_path = Path(tmp) / "test.elf"
+            sim_bin.write_bytes(b"")
+            elf_path.write_bytes(b"")
+            mock_proc = subprocess.CompletedProcess([], 0, _cli_stdout(), "")
+            with mock.patch("accounting.subprocess.run", return_value=mock_proc) as mocked:
+                res_default = run_sim_elf(
+                    sim_bin, elf_path, isa_profile="rv64imafdc", max_cycles=100, timeout_s=10
+                )
+                res_sv48 = run_sim_elf(
+                    sim_bin,
+                    elf_path,
+                    isa_profile="rva23-scalar",
+                    max_paging="sv48",
+                    max_cycles=100,
+                    timeout_s=10,
+                )
+            self.assertNotIn("--max-paging", res_default["command"])
+            self.assertEqual(res_sv48["command"][-2:], ["--max-paging", "sv48"])
+            self.assertEqual(mocked.call_count, 2)
 
 
 class CorruptElfMutationTests(unittest.TestCase):

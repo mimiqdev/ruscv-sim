@@ -8,6 +8,7 @@ import shutil
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 VALID_ISA_PROFILES = frozenset({"rv64ima", "rv64imac", "rv64imafd", "rv64imafdc", "rva23-scalar"})
+VALID_MAX_PAGING_MODES = frozenset({"sv39", "sv48", "sv57"})
 
 DEFAULT_UDB_PARAMS: dict = {
     "NON_STANDARD_EXTENSION_IMPLEMENTED": False,
@@ -97,6 +98,9 @@ def validate_selection(entry: dict) -> None:
             raise ValueError(f"Selection {entry.get('name')!r} missing required key {key!r}")
     if entry["isa_profile"] not in VALID_ISA_PROFILES:
         raise ValueError(f"Selection {entry['name']!r} has invalid isa_profile {entry['isa_profile']!r}")
+    max_paging = entry.get("max_paging")
+    if max_paging is not None and max_paging not in VALID_MAX_PAGING_MODES:
+        raise ValueError(f"Selection {entry['name']!r} has invalid max_paging {max_paging!r}")
     if not isinstance(entry["act_extensions"], list) or not entry["act_extensions"]:
         raise ValueError(f"Selection {entry['name']!r} must have non-empty act_extensions")
     if isinstance(entry["expected_tests"], bool) or not isinstance(entry["expected_tests"], int) or entry["expected_tests"] <= 0:

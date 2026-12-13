@@ -18,7 +18,7 @@ use crate::blocking::{DeviceTargets, TickPeriod, Transport};
 use crate::core::observation::{HartTransition, ObservationSink};
 use crate::core::{CoreState, RiscvCore, StepOutcome};
 use crate::elf::LoadImage;
-pub use crate::isa::IsaProfile;
+pub use crate::isa::{IsaProfile, MaxPagingMode};
 use crate::memory::{MemoryError, MemoryInterface};
 use crate::peripherals::uart16550::UartInspection;
 use admission::{lock, Admission, Gate, Lease};
@@ -143,6 +143,10 @@ pub struct MachineConfig {
     /// transaction budget exceeds the bounded per-turn limit (`18` / `33`). Ignored on
     /// TLM/bounded routes, which always enforce the bounded limit (ADR-0005 §2.1.6).
     pub allow_unbounded_native_extensions: bool,
+    /// Optional override for the highest hardware paging mode permitted in `satp.MODE`.
+    /// When `None`, defaults to [`IsaProfile::default_max_paging_mode`] (`Sv57` for
+    /// `Rva23Scalar`, `Sv39` for legacy profiles).
+    pub max_paging_mode: Option<MaxPagingMode>,
 }
 impl MachineConfig {
     pub fn new(platform: PlatformKind) -> Self {
@@ -166,6 +170,21 @@ impl MachineConfig {
             virtio_blk: None,
             extensions: Vec::new(),
             allow_unbounded_native_extensions: false,
+            max_paging_mode: None,
+        }
+    }
+
+    /// Sets an explicit maximum hardware paging mode (`Sv39`, `Sv48`, `Sv57`).
+    pub fn with_max_paging_mode(mut self, mode: MaxPagingMode) -> Self {
+        self.max_paging_mode = Some(mode);
+        self
+    }
+
+    /// Returns the effective maximum paging mode for this configuration.
+    pub const fn effective_max_paging_mode(&self) -> MaxPagingMode {
+        match self.max_paging_mode {
+            Some(mode) => mode,
+            None => self.isa.default_max_paging_mode(),
         }
     }
 
@@ -563,12 +582,14 @@ impl Installed {
         } else {
             crate::ext::CompositionRoute::Bounded
         };
+        let effective_max_paging = config.effective_max_paging_mode();
         let registry = if config.extensions.is_empty() && config.isa.builtin_extensions().is_empty()
         {
             None
         } else {
-            Some(Arc::new(crate::ext::ExtensionRegistry::build(
+            Some(Arc::new(crate::ext::ExtensionRegistry::build_with_paging(
                 config.isa,
+                effective_max_paging,
                 route,
                 config.extensions.clone(),
             )?))
@@ -582,6 +603,7 @@ impl Installed {
         );
         // The Machine owns the ISA profile + extension recipe and composes them
         // transactionally at Hart construction (ADR-0003, ADR-0005 §2.1.2).
+        core.set_max_paging_mode(effective_max_paging);
         core.install_composed_registry(config.isa, registry);
         core.set_ram_window(image.base_addr(), platform.ram_size());
         core.set_ram_tohost_window(

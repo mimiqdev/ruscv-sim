@@ -168,6 +168,7 @@ def run_sim_elf(
     elf_path: Path,
     *,
     isa_profile: str,
+    max_paging: str | None = None,
     max_cycles: int,
     timeout_s: int,
     diag_prefix: Path | None = None,
@@ -181,6 +182,8 @@ def run_sim_elf(
         "--max-cycles",
         str(max_cycles),
     ]
+    if max_paging is not None:
+        command.extend(["--max-paging", max_paging])
     timed_out = False
     try:
         completed = subprocess.run(command, capture_output=True, text=True, timeout=timeout_s)

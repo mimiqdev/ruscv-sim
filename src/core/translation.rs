@@ -31,7 +31,7 @@ use super::{
     Trap,
 };
 use crate::core::observation::{AtomicEffect, MemoryEffect};
-use crate::csr::{mstatus, supervisor, SATP_MODE_SV39};
+use crate::csr::{mstatus, supervisor, SATP_MODE_SV39, SATP_MODE_SV48, SATP_MODE_SV57};
 use crate::mmu::pte::{flags, PagePermissions, PageTableEntry};
 use crate::physical::{
     AtomicAccessError, AtomicOrdering, AtomicRequest, AtomicReservationContext, ConditionalStatus,
@@ -62,25 +62,27 @@ impl NativeRamTlbBinding {
 
 /// Virtual-memory paging geometry supported by the Hart's page-table walker.
 ///
-/// Only `Bare` (`satp.MODE = 0`) and `Sv39` (`satp.MODE = 8`) are enabled in
-/// `CsrFile` today; `PagingMode` parameterizes the walker geometry so future
-/// `Sv48` (4 levels) and `Sv57` (5 levels) can be added without rewriting the
-/// walk loop.
+/// `PagingMode` parameterizes the walker geometry across `Bare`, `Sv39` (3 levels),
+/// `Sv48` (4 levels), and `Sv57` (5 levels).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PagingMode {
     Bare,
     Sv39,
+    Sv48,
+    Sv57,
 }
 
 impl PagingMode {
     /// Maximum number of page-table levels supported across Sv39/Sv48/Sv57.
     pub(crate) const MAX_LEVELS: usize = 5;
 
-    /// Decodes `satp.MODE` according to the current `CsrFile` WARL contract.
+    /// Decodes `satp.MODE`. `CsrFile` WARL ensures unsupported modes cannot be written.
     #[inline]
     pub(crate) const fn from_satp(satp: u64) -> Self {
         match satp >> 60 {
             SATP_MODE_SV39 => Self::Sv39,
+            SATP_MODE_SV48 => Self::Sv48,
+            SATP_MODE_SV57 => Self::Sv57,
             _ => Self::Bare,
         }
     }
@@ -95,6 +97,8 @@ impl PagingMode {
         match self {
             Self::Bare => 0,
             Self::Sv39 => 3,
+            Self::Sv48 => 4,
+            Self::Sv57 => 5,
         }
     }
 
@@ -1533,7 +1537,7 @@ impl RiscvCore {
         };
         loop {
             let pte = PageTableEntry::from_raw(pte_value);
-            if !pte.valid_sv39_at_level_with_svpbmt(level, svpbmt_enabled) {
+            if !pte.valid_at_level_with_svpbmt(level, svpbmt_enabled) {
                 return Walk::PageFault;
             }
             if !pte.is_leaf() {

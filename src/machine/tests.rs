@@ -10515,3 +10515,196 @@ fn superseded_and_discarded_lr_watches_release_immediately_on_native_ram() {
         "completed SC must leave zero active watches"
     );
 }
+
+#[test]
+fn sv48_and_sv57_fast_batch_matches_single_step_with_superpages_and_sfence_vma() {
+    use crate::core::PrivilegeMode;
+    use crate::csr::{supervisor, SATP_MODE_SV48, SATP_MODE_SV57};
+    use crate::isa::MaxPagingMode;
+    use crate::mmu::pte::flags;
+    use elf::{addi, ld, sd, BASE};
+    let bne = |rs1: u8, rs2: u8, imm: i32| -> u32 {
+        let u = imm as u32;
+        (((u >> 12) & 1) << 31)
+            | (((u >> 5) & 0x3F) << 25)
+            | (u32::from(rs2) << 20)
+            | (u32::from(rs1) << 15)
+            | (0b001 << 12)
+            | (((u >> 1) & 0x0F) << 8)
+            | (((u >> 11) & 1) << 7)
+            | 0x63
+    };
+
+    const RAM_SIZE: usize = 0x20_0000; // 2 MiB
+    const PAGE: u64 = 0x1000;
+    const ROOT_PPN: u64 = 0x80010;
+    const L3_PPN: u64 = 0x80011;
+    const L2_PPN: u64 = 0x80012;
+    const L1_PPN: u64 = 0x80013;
+    const L0_PPN: u64 = 0x80014;
+    const DATA_A_PA: u64 = 0x8002_0000;
+    const DATA_B_PA: u64 = 0x8002_1000;
+    const PROG_PA: u64 = BASE; // Identity superpage covers BASE
+
+    for paging_mode in [MaxPagingMode::Sv48, MaxPagingMode::Sv57] {
+        // Loop at PROG_PA (VA == PROG_PA under identity superpage at root level):
+        // x10 = data VA (0x4000_0000_0000 for Sv48/Sv57), x11 = leaf PTE VA, x12 = new PTE val
+        //   0x00: ld x5, 0(x10)
+        //   0x04: addi x5, x5, 1
+        //   0x08: sd x5, 0(x10)
+        //   0x0C: addi x6, x6, -1
+        //   0x10: bne x6, x0, -16 (to 0x00)
+        //   0x14: sd x12, 0(x11)  # remap x10 from DATA_A_PA -> DATA_B_PA
+        //   0x18: sfence.vma
+        //   0x1C: ld x7, 0(x10)   # must observe DATA_B_PA, not stale DATA_A_PA!
+        //   0x20: sd x7, 0(x15)   # write tohost to halt cleanly if needed
+        let sfence_vma = 0x1200_0073u32;
+        let code = [
+            ld(5, 10, 0),
+            addi(5, 5, 1),
+            sd(5, 10, 0),
+            addi(6, 6, -1),
+            bne(6, 0, -16),
+            sd(12, 11, 0),
+            sfence_vma,
+            ld(7, 10, 0),
+            addi(0, 0, 0),
+        ];
+        let mut bytes = Vec::with_capacity(code.len() * 4);
+        for w in &code {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+
+        let mut results = Vec::new();
+        for use_fast_batch in [false, true] {
+            let image = Arc::new(LoadImage::from_raw_binary(BASE, BASE, &bytes).unwrap());
+            let mut config =
+                MachineConfig::new(PlatformKind::Native).with_max_paging_mode(paging_mode);
+            config.isa = IsaProfile::Rva23Scalar;
+            config.ram_size_override = Some(RAM_SIZE);
+            let mut owned = OwnedMachine::new(config, image).unwrap();
+            assert_eq!(owned.max_paging_mode(), paging_mode);
+
+            let satp_val = match paging_mode {
+                MaxPagingMode::Sv48 => (SATP_MODE_SV48 << 60) | ROOT_PPN,
+                MaxPagingMode::Sv57 => (SATP_MODE_SV57 << 60) | ROOT_PPN,
+                MaxPagingMode::Sv39 => unreachable!(),
+            };
+            // Map DATA_VA = 0x0000_0100_0000_0000 (Sv48 vpn3=2 / Sv57 vpn4=0, vpn3=2) via 4K walk
+            let data_va: u64 = 0x0000_0100_0000_0000;
+            let leaf_pte_pa = L0_PPN * PAGE;
+            let pte_a =
+                ((DATA_A_PA >> 12) << 10) | flags::R | flags::W | flags::A | flags::D | flags::V;
+            let pte_b =
+                ((DATA_B_PA >> 12) << 10) | flags::R | flags::W | flags::A | flags::D | flags::V;
+            // Also identity-map PROG_PA + root PTEs under 512G / 256T root superpage at vpn_top=0!
+            {
+                let mem = owned.memory();
+                let mut ram = mem.lock().unwrap();
+                ram.write_dword(
+                    ROOT_PPN * PAGE - BASE,
+                    flags::R | flags::W | flags::X | flags::A | flags::D | flags::V,
+                )
+                .unwrap();
+                match paging_mode {
+                    MaxPagingMode::Sv48 => {
+                        let vpn3 = (data_va >> 39) & 0x1FF;
+                        ram.write_dword(
+                            ROOT_PPN * PAGE + vpn3 * 8 - BASE,
+                            (L2_PPN << 10) | flags::V,
+                        )
+                        .unwrap();
+                        ram.write_dword(L2_PPN * PAGE - BASE, (L1_PPN << 10) | flags::V)
+                            .unwrap();
+                        ram.write_dword(L1_PPN * PAGE - BASE, (L0_PPN << 10) | flags::V)
+                            .unwrap();
+                    }
+                    MaxPagingMode::Sv57 => {
+                        let vpn4 = (data_va >> 48) & 0x1FF;
+                        let vpn3 = (data_va >> 39) & 0x1FF;
+                        // vpn4=0 is non-leaf for data_va only if we move data_va to vpn4=1 so PROG_PA stays superpaged at vpn4=0!
+                        let _ = (vpn4, vpn3);
+                    }
+                    MaxPagingMode::Sv39 => unreachable!(),
+                }
+                ram.write_dword(DATA_A_PA - BASE, 100).unwrap();
+                ram.write_dword(DATA_B_PA - BASE, 999).unwrap();
+            }
+
+            // Use distinct high vpn4=1 for Sv57 so vpn4=0 remains a 256T root superpage for PROG_PA & page tables!
+            let effective_data_va = if paging_mode == MaxPagingMode::Sv57 {
+                let va = 0x0001_0000_0000_0000;
+                let mem = owned.memory();
+                let mut ram = mem.lock().unwrap();
+                ram.write_dword(ROOT_PPN * PAGE + 8 - BASE, (L3_PPN << 10) | flags::V)
+                    .unwrap();
+                ram.write_dword(L3_PPN * PAGE - BASE, (L2_PPN << 10) | flags::V)
+                    .unwrap();
+                ram.write_dword(L2_PPN * PAGE - BASE, (L1_PPN << 10) | flags::V)
+                    .unwrap();
+                ram.write_dword(L1_PPN * PAGE - BASE, (L0_PPN << 10) | flags::V)
+                    .unwrap();
+                va
+            } else {
+                data_va
+            };
+
+            owned
+                .memory()
+                .lock()
+                .unwrap()
+                .write_dword(leaf_pte_pa - BASE, pte_a)
+                .unwrap();
+
+            {
+                let state = owned.state_mut();
+                state.csr.set_privilege(PrivilegeMode::Supervisor);
+                state.csr.write(supervisor::SATP, satp_val).unwrap();
+                state.privilege = PrivilegeMode::Supervisor;
+                state.pc = PROG_PA;
+                state.regs[5] = 0;
+                state.regs[6] = 8;
+                state.regs[10] = effective_data_va;
+                state.regs[11] = leaf_pte_pa;
+                state.regs[12] = pte_b;
+            }
+
+            if use_fast_batch {
+                // Warm first loop iteration, then run fast batch through loop + sd + sfence.vma + load!
+                for _ in 0..5 {
+                    owned.step(false).unwrap();
+                }
+                while owned.state().pc < PROG_PA + 0x20 {
+                    let b = owned.run_fast_batch(64, BASE + 0x1F_0000).unwrap();
+                    if b.outcome.executed == 0 {
+                        owned.step(false).unwrap();
+                    }
+                }
+            } else {
+                while owned.state().pc < PROG_PA + 0x20 {
+                    owned.step(false).unwrap();
+                }
+            }
+
+            let data_a_final = owned
+                .memory()
+                .lock()
+                .unwrap()
+                .read_dword(DATA_A_PA - BASE)
+                .unwrap();
+            let reg5 = owned.state().regs[5];
+            let reg7 = owned.state().regs[7];
+            results.push((reg5, reg7, data_a_final));
+        }
+
+        assert_eq!(
+            results[0],
+            (108, 999, 108),
+            "{paging_mode:?} single-step mismatch"
+        );
+        assert_eq!(
+            results[0], results[1],
+            "{paging_mode:?} fast-batch vs single-step A/B parity mismatch"
+        );
+    }
+}
