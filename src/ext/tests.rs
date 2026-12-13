@@ -1508,3 +1508,55 @@ fn paging_mode_parameterizes_fetch_data_and_turn_transaction_limits() {
         })
     ));
 }
+
+#[test]
+fn set_max_paging_mode_revalidates_bounded_extension_registry() {
+    use crate::isa::MaxPagingMode;
+
+    // 4 data translations + 1 data tx:
+    // - At Sv39 (Rva23Scalar): 12 + 4*5 + 1 = 33 <= 33 (accepted)
+    // - At Sv57 (Rva23Scalar): 16 + 4*7 + 1 = 45 > 41 (rejected)
+    let four_walk_ext = Arc::new(DummyExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("custom.four.walk", "0.1.0"),
+            class: ExtensionClass::Custom,
+            encodings: vec![EncodingClaim::new_32(0x0000_007F, 0x0000_000B).with_memory_access()],
+            csrs: Vec::new(),
+            has_state: false,
+            context_status: ContextStatusClass::None,
+            program_buffer_eligible: false,
+            budget: TransactionBudget {
+                max_data_translations: 4,
+                max_data_transactions: 1,
+            },
+        },
+    });
+
+    let mem: Arc<std::sync::Mutex<dyn crate::memory::MemoryInterface + Send + Sync>> = Arc::new(
+        std::sync::Mutex::new(crate::memory::SimpleMemory::new(0x1000)),
+    );
+    let mut core = crate::core::RiscvCore::new(mem.clone(), mem);
+    core.compose_isa_with_paging(
+        IsaProfile::Rva23Scalar,
+        MaxPagingMode::Sv39,
+        vec![four_walk_ext],
+        CompositionRoute::Bounded,
+    )
+    .expect("fits Sv39 Rva23Scalar 33-transaction bound");
+    assert_eq!(core.max_paging_mode(), MaxPagingMode::Sv39);
+
+    let err = core
+        .set_max_paging_mode(MaxPagingMode::Sv57)
+        .expect_err("raising to Sv57 must revalidate and reject 45 > 41");
+    assert!(matches!(
+        err,
+        ExtensionConfigError::TransactionBudgetExceeded {
+            total: Some(45),
+            limit: 41,
+            ..
+        }
+    ));
+    // Transactional rollback: capability remains Sv39.
+    assert_eq!(core.max_paging_mode(), MaxPagingMode::Sv39);
+    assert_eq!(core.state().csr.max_paging_mode(), MaxPagingMode::Sv39);
+}

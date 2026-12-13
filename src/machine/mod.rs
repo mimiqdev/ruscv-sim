@@ -603,7 +603,7 @@ impl Installed {
         );
         // The Machine owns the ISA profile + extension recipe and composes them
         // transactionally at Hart construction (ADR-0003, ADR-0005 §2.1.2).
-        core.set_max_paging_mode(effective_max_paging);
+        core.set_max_paging_mode_unchecked(effective_max_paging);
         core.install_composed_registry(config.isa, registry);
         core.set_ram_window(image.base_addr(), platform.ram_size());
         core.set_ram_tohost_window(
@@ -1799,6 +1799,7 @@ impl Machine {
         core.clear_reservation();
         *core.state_mut() = state;
         core.sync_csr_extension_metadata();
+        core.invalidate_fast_cache();
         core.invalidate_tlb();
         Ok(())
     }

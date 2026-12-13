@@ -76,13 +76,17 @@ impl PagingMode {
     /// Maximum number of page-table levels supported across Sv39/Sv48/Sv57.
     pub(crate) const MAX_LEVELS: usize = 5;
 
-    /// Decodes `satp.MODE`. `CsrFile` WARL ensures unsupported modes cannot be written.
+    /// Decodes `satp.MODE` gated by the Hart's configured `max_paging` capability.
+    /// Modes above `max_paging` degrade to `Bare` as defense-in-depth alongside
+    /// `CsrFile`'s `satp.MODE` WARL enforcement.
     #[inline]
-    pub(crate) const fn from_satp(satp: u64) -> Self {
-        match satp >> 60 {
-            SATP_MODE_SV39 => Self::Sv39,
-            SATP_MODE_SV48 => Self::Sv48,
-            SATP_MODE_SV57 => Self::Sv57,
+    pub(crate) const fn from_satp_capped(satp: u64, max_paging: crate::isa::MaxPagingMode) -> Self {
+        match (satp >> 60, max_paging) {
+            (SATP_MODE_SV39, _) => Self::Sv39,
+            (SATP_MODE_SV48, crate::isa::MaxPagingMode::Sv48 | crate::isa::MaxPagingMode::Sv57) => {
+                Self::Sv48
+            }
+            (SATP_MODE_SV57, crate::isa::MaxPagingMode::Sv57) => Self::Sv57,
             _ => Self::Bare,
         }
     }
@@ -1067,15 +1071,15 @@ impl RiscvCore {
         }
     }
 
-    /// Active paging geometry for `privilege`. M-mode effective privilege and
-    /// `satp.MODE = Bare` stay untranslated; unsupported `satp.MODE` values
-    /// remain `Bare` per the current `CsrFile` WARL contract.
+    /// Active paging geometry for `privilege`. M-mode effective privilege,
+    /// `satp.MODE = Bare`, and any `satp.MODE` exceeding `self.max_paging_mode`
+    /// stay untranslated.
     #[inline]
     pub(crate) fn paging_mode(&self, privilege: PrivilegeMode) -> PagingMode {
         if privilege == PrivilegeMode::Machine {
             PagingMode::Bare
         } else {
-            PagingMode::from_satp(self.state.csr.satp())
+            PagingMode::from_satp_capped(self.state.csr.satp(), self.max_paging_mode)
         }
     }
 

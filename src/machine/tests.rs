@@ -10557,7 +10557,7 @@ fn sv48_and_sv57_fast_batch_matches_single_step_with_superpages_and_sfence_vma()
         //   0x14: sd x12, 0(x11)  # remap x10 from DATA_A_PA -> DATA_B_PA
         //   0x18: sfence.vma
         //   0x1C: ld x7, 0(x10)   # must observe DATA_B_PA, not stale DATA_A_PA!
-        //   0x20: sd x7, 0(x15)   # write tohost to halt cleanly if needed
+        //   0x20: addi x0, x0, 0  # sentinel stop PC
         let sfence_vma = 0x1200_0073u32;
         let code = [
             ld(5, 10, 0),
@@ -10620,10 +10620,7 @@ fn sv48_and_sv57_fast_batch_matches_single_step_with_superpages_and_sfence_vma()
                             .unwrap();
                     }
                     MaxPagingMode::Sv57 => {
-                        let vpn4 = (data_va >> 48) & 0x1FF;
-                        let vpn3 = (data_va >> 39) & 0x1FF;
-                        // vpn4=0 is non-leaf for data_va only if we move data_va to vpn4=1 so PROG_PA stays superpaged at vpn4=0!
-                        let _ = (vpn4, vpn3);
+                        // Leaf tables for Sv57 are installed at vpn4=1 below so vpn4=0 stays a 256T superpage.
                     }
                     MaxPagingMode::Sv39 => unreachable!(),
                 }
@@ -10674,12 +10671,18 @@ fn sv48_and_sv57_fast_batch_matches_single_step_with_superpages_and_sfence_vma()
                 for _ in 0..5 {
                     owned.step(false).unwrap();
                 }
+                let mut fast_executed = 0u64;
                 while owned.state().pc < PROG_PA + 0x20 {
                     let b = owned.run_fast_batch(64, BASE + 0x1F_0000).unwrap();
+                    fast_executed += b.outcome.executed;
                     if b.outcome.executed == 0 {
                         owned.step(false).unwrap();
                     }
                 }
+                assert!(
+                    fast_executed >= 30,
+                    "{paging_mode:?} expected fast_batch to execute loop iterations, got {fast_executed}"
+                );
             } else {
                 while owned.state().pc < PROG_PA + 0x20 {
                     owned.step(false).unwrap();
@@ -10707,4 +10710,36 @@ fn sv48_and_sv57_fast_batch_matches_single_step_with_superpages_and_sfence_vma()
             "{paging_mode:?} fast-batch vs single-step A/B parity mismatch"
         );
     }
+}
+
+#[test]
+fn set_hart_state_sanitizes_unsupported_sv57_satp_on_sv39_machine() {
+    use crate::csr::{supervisor, SATP_MODE_SV57};
+    use crate::isa::MaxPagingMode;
+    use elf::{addi, BASE};
+
+    let bytes = addi(0, 0, 0).to_le_bytes();
+    let image = Arc::new(LoadImage::from_raw_binary(BASE, BASE, &bytes).unwrap());
+    let mut cfg =
+        MachineConfig::new(PlatformKind::Native).with_max_paging_mode(MaxPagingMode::Sv39);
+    cfg.isa = IsaProfile::Rv64imafdc;
+    let machine = Machine::new(cfg);
+    machine.install(image).unwrap();
+
+    let mut imported = machine.inspect().unwrap().hart;
+    imported.csr.set_max_paging_mode(MaxPagingMode::Sv57);
+    imported
+        .csr
+        .write_as_machine(supervisor::SATP, (SATP_MODE_SV57 << 60) | 0x80010)
+        .unwrap();
+    assert_eq!(imported.csr.satp() >> 60, SATP_MODE_SV57);
+
+    machine.set_hart_state(imported).unwrap();
+    let after = machine.inspect().unwrap().hart;
+    assert_eq!(after.csr.max_paging_mode(), MaxPagingMode::Sv39);
+    assert_eq!(
+        after.csr.satp(),
+        0,
+        "set_hart_state must sanitize imported Sv57 satp back to Bare on an Sv39 Machine"
+    );
 }

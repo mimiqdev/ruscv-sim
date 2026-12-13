@@ -676,6 +676,7 @@ impl CsrFile {
             self.csrs.menvcfg &= envcfg::MENVCFG_WRITABLE;
             self.csrs.senvcfg &= envcfg::SENVCFG_WRITABLE;
         }
+        self.sanitize_satp_for_max_paging();
     }
 
     /// Returns `true` when the selected profile has architectural floating-point state.
@@ -689,12 +690,36 @@ impl CsrFile {
         self.max_paging_mode
     }
 
-    /// Configures the maximum `satp.MODE` accepted by this CSR file.
+    #[inline]
+    fn satp_mode_supported(&self, mode: u64) -> bool {
+        matches!(
+            (mode, self.max_paging_mode),
+            (SATP_MODE_BARE | SATP_MODE_SV39, _)
+                | (
+                    SATP_MODE_SV48,
+                    crate::isa::MaxPagingMode::Sv48 | crate::isa::MaxPagingMode::Sv57
+                )
+                | (SATP_MODE_SV57, crate::isa::MaxPagingMode::Sv57)
+        )
+    }
+
+    /// Clears `satp` to `Bare` (`0`) if its active `MODE` is no longer supported
+    /// under `self.max_paging_mode` (e.g., after a capability downgrade or state import).
+    fn sanitize_satp_for_max_paging(&mut self) {
+        if !self.satp_mode_supported(self.csrs.satp >> 60) {
+            self.csrs.satp = 0;
+            self.translation_epoch = self.translation_epoch.wrapping_add(1);
+        }
+    }
+
+    /// Configures the maximum `satp.MODE` accepted by this CSR file, sanitizing
+    /// `satp` back to `Bare` if its current `MODE` exceeds `mode`.
     pub fn set_max_paging_mode(&mut self, mode: crate::isa::MaxPagingMode) {
         if self.max_paging_mode != mode {
             self.max_paging_mode = mode;
             self.translation_epoch = self.translation_epoch.wrapping_add(1);
         }
+        self.sanitize_satp_for_max_paging();
     }
 
     /// `mstatus` fields software can change in the selected profile.

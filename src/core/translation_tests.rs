@@ -1901,18 +1901,29 @@ fn paging_mode_sv39_geometry_and_satp_warl_invariants() {
         0x8020_3456
     );
 
-    // satp.MODE decoding maps Bare=0, Sv39=8, Sv48=9, Sv57=10; CsrFile WARL still rejects 9/10 when max_paging_mode is Sv39.
-    assert_eq!(PagingMode::from_satp(0), PagingMode::Bare);
+    // satp.MODE decoding maps Bare=0, Sv39=8, Sv48=9, Sv57=10 gated by MaxPagingMode.
     assert_eq!(
-        PagingMode::from_satp(SATP_MODE_SV39 << 60),
+        PagingMode::from_satp_capped(0, crate::isa::MaxPagingMode::Sv39),
+        PagingMode::Bare
+    );
+    assert_eq!(
+        PagingMode::from_satp_capped(SATP_MODE_SV39 << 60, crate::isa::MaxPagingMode::Sv39),
         PagingMode::Sv39
     );
     assert_eq!(
-        PagingMode::from_satp(SATP_MODE_SV48 << 60),
+        PagingMode::from_satp_capped(SATP_MODE_SV48 << 60, crate::isa::MaxPagingMode::Sv39),
+        PagingMode::Bare
+    );
+    assert_eq!(
+        PagingMode::from_satp_capped(SATP_MODE_SV48 << 60, crate::isa::MaxPagingMode::Sv48),
         PagingMode::Sv48
     );
     assert_eq!(
-        PagingMode::from_satp(SATP_MODE_SV57 << 60),
+        PagingMode::from_satp_capped(SATP_MODE_SV57 << 60, crate::isa::MaxPagingMode::Sv48),
+        PagingMode::Bare
+    );
+    assert_eq!(
+        PagingMode::from_satp_capped(SATP_MODE_SV57 << 60, crate::isa::MaxPagingMode::Sv57),
         PagingMode::Sv57
     );
 
@@ -3042,7 +3053,7 @@ fn satp_mode_warl_respects_max_paging_mode_and_retains_prior_value() {
     assert_eq!(h.core.state().csr.satp(), initial_sv39);
 
     // Raise capability to Sv48: accepts Sv48, still rejects Sv57.
-    h.core.set_max_paging_mode(MaxPagingMode::Sv48);
+    h.core.set_max_paging_mode(MaxPagingMode::Sv48).unwrap();
     let sv48_val = satp_sv48(ROOT2_PPN);
     h.core
         .state_mut()
@@ -3058,7 +3069,7 @@ fn satp_mode_warl_respects_max_paging_mode_and_retains_prior_value() {
     assert_eq!(h.core.state().csr.satp(), sv48_val);
 
     // Raise capability to Sv57: accepts Sv57.
-    h.core.set_max_paging_mode(MaxPagingMode::Sv57);
+    h.core.set_max_paging_mode(MaxPagingMode::Sv57).unwrap();
     let sv57_val = satp_sv57(ROOT_PPN);
     h.core
         .state_mut()
@@ -3073,7 +3084,7 @@ fn sv48_four_level_walk_512g_superpage_and_noncanonical_faults() {
     use crate::isa::MaxPagingMode;
 
     let mut h = Harness::new(true);
-    h.core.set_max_paging_mode(MaxPagingMode::Sv48);
+    h.core.set_max_paging_mode(MaxPagingMode::Sv48).unwrap();
 
     // Root=ROOT_PPN (L3), L2=MID_PPN, L1=LEAF_PPN, L0=ROOT2_PPN
     const L2_PPN: u64 = MID_PPN;
@@ -3334,4 +3345,63 @@ fn sv57_five_level_walk_256t_superpage_svpbmt_svadu_and_noncanonical_faults() {
         s5,
         StepOutcome::TrapEntered(ref t) if t.cause == Trap::Exception(ExceptionCause::LoadPageFault)
     ));
+}
+
+#[test]
+fn lowering_max_paging_mode_sanitizes_satp_and_caps_paging_mode() {
+    use crate::isa::{IsaProfile, MaxPagingMode};
+
+    let mut h = Harness::new(true);
+    h.core.set_max_paging_mode(MaxPagingMode::Sv57).unwrap();
+    h.core
+        .state_mut()
+        .csr
+        .write(supervisor::SATP, satp_sv57(ROOT_PPN))
+        .unwrap();
+    assert_eq!(
+        h.core.paging_mode(PrivilegeMode::Supervisor),
+        PagingMode::Sv57
+    );
+
+    // Downgrading max_paging_mode clears unsupported Sv57 satp back to Bare.
+    h.core.set_max_paging_mode(MaxPagingMode::Sv39).unwrap();
+    assert_eq!(h.core.state().csr.satp(), 0);
+    assert_eq!(
+        h.core.paging_mode(PrivilegeMode::Supervisor),
+        PagingMode::Bare
+    );
+
+    // Switching ISA profile from Rva23Scalar (Sv57) down to Rv64imafdc (Sv39) also sanitizes satp.
+    h.core.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
+    h.core
+        .state_mut()
+        .csr
+        .write(supervisor::SATP, satp_sv57(ROOT_PPN))
+        .unwrap();
+    assert_eq!(
+        h.core.paging_mode(PrivilegeMode::Supervisor),
+        PagingMode::Sv57
+    );
+    h.core.set_isa_profile(IsaProfile::Rv64imafdc).unwrap();
+    assert_eq!(h.core.max_paging_mode(), MaxPagingMode::Sv39);
+    assert_eq!(h.core.state().csr.satp(), 0);
+    assert_eq!(
+        h.core.paging_mode(PrivilegeMode::Supervisor),
+        PagingMode::Bare
+    );
+
+    // Defense-in-depth: even if state_mut().csr is mutated out of band, paging_mode() caps at max_paging_mode.
+    h.core
+        .state_mut()
+        .csr
+        .set_max_paging_mode(MaxPagingMode::Sv57);
+    h.core
+        .state_mut()
+        .csr
+        .write(supervisor::SATP, satp_sv57(ROOT_PPN))
+        .unwrap();
+    assert_eq!(
+        h.core.paging_mode(PrivilegeMode::Supervisor),
+        PagingMode::Bare
+    );
 }
