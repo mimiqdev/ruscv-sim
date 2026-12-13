@@ -1408,16 +1408,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_begin_end_signature_symbols_fallback() {
-        // Build a minimal ELF64 with .shstrtab, .symtab, .strtab containing
-        // begin_signature and end_signature (and no .signature section).
+    fn build_sig_test_elf(
+        begin_sym: u64,
+        end_sym: u64,
+        sig_section: Option<(u64, u64)>,
+    ) -> Vec<u8> {
         let base_vaddr = 0x8000_0000u64;
         let ehsize = 64u64;
         let phentsize = 56u64;
         let code_off = 0x100u64;
         let code_len = 0x100u64;
-        let shstrtab = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
+        let shstrtab: &[u8] = if sig_section.is_some() {
+            b"\0.text\0.symtab\0.strtab\0.shstrtab\0.signature\0"
+        } else {
+            b"\0.text\0.symtab\0.strtab\0.shstrtab\0"
+        };
         let strtab = b"\0begin_signature\0end_signature\0";
 
         let sym_entry = |name_off: u32, shndx: u16, value: u64| -> [u8; 24] {
@@ -1429,13 +1434,14 @@ mod tests {
         };
         let mut symtab = Vec::new();
         symtab.extend_from_slice(&[0u8; 24]); // STN_UNDEF
-        symtab.extend_from_slice(&sym_entry(1, 1, 0x8000_0080)); // begin_signature
-        symtab.extend_from_slice(&sym_entry(17, 1, 0x8000_00a0)); // end_signature
+        symtab.extend_from_slice(&sym_entry(1, 1, begin_sym)); // begin_signature
+        symtab.extend_from_slice(&sym_entry(17, 1, end_sym)); // end_signature
 
         let shstrtab_off = code_off + code_len;
         let strtab_off = shstrtab_off + shstrtab.len() as u64;
         let symtab_off = (strtab_off + strtab.len() as u64 + 7) & !7;
         let shoff = (symtab_off + symtab.len() as u64 + 7) & !7;
+        let shnum: u16 = if sig_section.is_some() { 6 } else { 5 };
 
         let mut elf = Vec::new();
         // ELF header
@@ -1452,7 +1458,7 @@ mod tests {
         elf.extend_from_slice(&(phentsize as u16).to_le_bytes());
         elf.extend_from_slice(&1u16.to_le_bytes()); // e_phnum
         elf.extend_from_slice(&64u16.to_le_bytes()); // e_shentsize
-        elf.extend_from_slice(&5u16.to_le_bytes()); // e_shnum
+        elf.extend_from_slice(&shnum.to_le_bytes()); // e_shnum
         elf.extend_from_slice(&4u16.to_le_bytes()); // e_shstrndx = 4
 
         // PT_LOAD
@@ -1496,10 +1502,34 @@ mod tests {
         push_sh(&mut elf, 7, 2, 0, 0, symtab_off, symtab.len() as u64); // 2: .symtab
         push_sh(&mut elf, 15, 3, 0, 0, strtab_off, strtab.len() as u64); // 3: .strtab
         push_sh(&mut elf, 23, 3, 0, 0, shstrtab_off, shstrtab.len() as u64); // 4: .shstrtab
+        if let Some((sec_addr, sec_size)) = sig_section {
+            push_sh(&mut elf, 33, 1, 3, sec_addr, code_off, sec_size); // 5: .signature
+        }
+        elf
+    }
 
+    #[test]
+    fn test_begin_end_signature_symbols_fallback() {
+        let elf = build_sig_test_elf(0x8000_0080, 0x8000_00a0, None);
         let loaded = load_elf_file(&elf).unwrap();
         let sig = loaded.signature.expect("begin/end_signature discovered");
         assert_eq!(sig.vaddr, 0x8000_0080);
         assert_eq!(sig.size, 0x20);
+    }
+
+    #[test]
+    fn test_signature_section_overrides_begin_end_symbols() {
+        let elf = build_sig_test_elf(0x8000_0080, 0x8000_00a0, Some((0x8000_0040, 0x10)));
+        let loaded = load_elf_file(&elf).unwrap();
+        let sig = loaded.signature.expect(".signature section discovered");
+        assert_eq!(sig.vaddr, 0x8000_0040);
+        assert_eq!(sig.size, 0x10);
+    }
+
+    #[test]
+    fn test_inverted_begin_end_signature_symbols_ignored() {
+        let elf = build_sig_test_elf(0x8000_00a0, 0x8000_0080, None);
+        let loaded = load_elf_file(&elf).unwrap();
+        assert!(loaded.signature.is_none());
     }
 }

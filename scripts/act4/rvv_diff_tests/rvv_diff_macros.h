@@ -122,6 +122,12 @@ rvv_diff_trap_handler:
     csrw    mepc, t5
     mret
 
+    /* Guard gap in .data (placed before .tohost in link.ld) so an accidental
+     * overrun past end_signature cannot hit tohost before RVV_DIFF_HALT_PASS checks s0. */
+    .pushsection .data,"aw",@progbits
+    .space 256
+    .popsection
+
     .pushsection .tohost,"aw",@progbits
     .balign 8
     .globl tohost

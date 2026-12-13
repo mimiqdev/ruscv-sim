@@ -584,6 +584,26 @@ rvtest_entry_point:
     SIG_TRAP_INFO
     csrwi   vstart, 0
 
+    /* Full-VLMAX upper-lane coverage (exercises lanes 16..31 on VLEN=256). */
+    vsetvli t0, x0, e8, m1, ta, ma
+    vid.v   v2
+    vadd.vi v3, v2, 7
+    vmv.v.i v4, 15
+    vslideup.vi v4, v3, 17
+    li      t3, 31
+    vrsub.vx v5, v2, t3
+    vrgather.vv v6, v3, v5
+    vmsgtu.vi v0, v2, 15
+    vcpop.m t1, v0
+    vfirst.m t2, v0
+    SIG_U64 t0
+    SIG_U64 t1
+    SIG_U64 t2
+    SIG_VREG_E8_SLOT v2
+    SIG_VREG_E8_SLOT v3
+    SIG_VREG_E8_SLOT v4
+    SIG_VREG_E8_SLOT v6
+
     RVV_DIFF_HALT_PASS
 
 RVV_DIFF_TRAP_AND_DATA

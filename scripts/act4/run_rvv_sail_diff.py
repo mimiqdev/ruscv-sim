@@ -179,27 +179,39 @@ def compare_signatures(
 
 
 def flip_one_signature_bit(src_sig_path: Path, dst_sig_path: Path) -> dict:
-    """Write a copy of `src_sig_path` with 1 bit flipped in its first hex word."""
+    """Write a copy of `src_sig_path` with 1 bit flipped in its last non-zero hex word (or first word if all zero)."""
     raw = src_sig_path.read_text(encoding="ascii")
     lines = raw.splitlines(keepends=True)
+    target_idx: int | None = None
+    first_idx: int | None = None
     for idx, line in enumerate(lines):
         stripped = line.rstrip("\r\n")
         if not stripped:
             continue
-        ending = line[len(stripped) :]
-        last_nibble = int(stripped[-1], 16)
-        flipped_nibble = f"{last_nibble ^ 1:x}"
-        before = stripped
-        after = stripped[:-1] + flipped_nibble
-        lines[idx] = after + ending
-        dst_sig_path.parent.mkdir(parents=True, exist_ok=True)
-        dst_sig_path.write_text("".join(lines), encoding="ascii")
-        return {
-            "word_index": idx,
-            "before": before,
-            "after": after,
-        }
-    raise ValueError(f"Cannot flip bit in empty signature file: {src_sig_path}")
+        if first_idx is None:
+            first_idx = idx
+        if int(stripped, 16) != 0:
+            target_idx = idx
+    if target_idx is None:
+        target_idx = first_idx
+    if target_idx is None:
+        raise ValueError(f"Cannot flip bit in empty signature file: {src_sig_path}")
+
+    line = lines[target_idx]
+    stripped = line.rstrip("\r\n")
+    ending = line[len(stripped) :]
+    last_nibble = int(stripped[-1], 16)
+    flipped_nibble = f"{last_nibble ^ 1:x}"
+    before = stripped
+    after = stripped[:-1] + flipped_nibble
+    lines[target_idx] = after + ending
+    dst_sig_path.parent.mkdir(parents=True, exist_ok=True)
+    dst_sig_path.write_text("".join(lines), encoding="ascii")
+    return {
+        "word_index": target_idx,
+        "before": before,
+        "after": after,
+    }
 
 
 def run_negative_control(

@@ -102,7 +102,8 @@ class SignatureComparisonTests(unittest.TestCase):
             ctrl = run_negative_control(sail_sig, ctrl_sig, dut_sig, begin_va=0x80004000, granularity=8)
             self.assertTrue(ctrl["control_ok"])
             self.assertFalse(ctrl["matched"])
-            self.assertIn("word 0", ctrl["reason"])
+            self.assertEqual(ctrl["mutation"]["word_index"], 1)
+            self.assertIn("word 1", ctrl["reason"])
             self.assertEqual(sail_sig.read_text(encoding="ascii"), payload)
 
     def test_mismatch_reports_exact_word_offset_va_and_values(self) -> None:
