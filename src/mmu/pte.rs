@@ -540,7 +540,6 @@ mod tests {
         let pbmt_io = PageTableEntry::from_raw((2u64 << 61) | (ppn << 10) | flags::V | flags::R);
         let pbmt_res = PageTableEntry::from_raw((3u64 << 61) | (ppn << 10) | flags::V | flags::R);
         let bit63 = PageTableEntry::from_raw((1u64 << 63) | (ppn << 10) | flags::V | flags::R);
-        let bit54 = PageTableEntry::from_raw((1u64 << 54) | (ppn << 10) | flags::V | flags::R);
         let nonleaf_pbmt = PageTableEntry::from_raw((1u64 << 61) | (ppn << 10) | flags::V);
 
         assert_eq!(pbmt_nc.ppn(), ppn);
@@ -550,7 +549,14 @@ mod tests {
         assert!(pbmt_io.valid_sv39_at_level_with_svpbmt(0, true));
         assert!(!pbmt_res.valid_sv39_at_level_with_svpbmt(0, true));
         assert!(!bit63.valid_sv39_at_level_with_svpbmt(0, true));
-        assert!(!bit54.valid_sv39_at_level_with_svpbmt(0, true));
+        for bit in 54..=60 {
+            let reserved =
+                PageTableEntry::from_raw((1u64 << bit) | (ppn << 10) | flags::V | flags::R);
+            assert!(
+                !reserved.valid_sv39_at_level_with_svpbmt(0, true),
+                "reserved bit {bit} must fault even with Svpbmt enabled"
+            );
+        }
         assert!(!nonleaf_pbmt.valid_sv39_at_level_with_svpbmt(1, true));
     }
 }

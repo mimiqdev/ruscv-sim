@@ -2899,7 +2899,9 @@ fn svpbmt_sv39_pbmt_leaf_nonleaf_reserved_and_pbmte_gating() {
     // - When PBMTE=0, leaf PTEs with PBMT=1/2 fault (LoadPageFault=13 / StorePageFault=15).
     // - When PBMTE=1, leaf PTEs with PBMT=1 (NC) and PBMT=2 (IO) translate to the masked PA
     //   for store, load, and fetch, while PBMT=3 and non-leaf PBMT!=0 fault.
-    // - Clearing PBMTE=0 invalidates cached TLB entries without requiring sfence.vma.
+    // - After clearing PBMTE=0 (via M-mode ECALL/MRET without sfence.vma), subsequent S-mode
+    //   accesses to the PBMT=1 page fault again (the isolated PBMTE epoch bump and TLB
+    //   `svpbmt_enabled` sync are covered by unit tests in `csr` and `core::translation_tests`).
     fn jalr(rd: u32, rs1: u32, imm: i32) -> u32 {
         enc_i(imm, rs1, 0, rd, 0x67)
     }
@@ -3067,7 +3069,7 @@ fn svpbmt_sv39_pbmt_leaf_nonleaf_reserved_and_pbmte_gating() {
     emit_expect_eq(&mut sv, 22, 13, 20);
     emit_expect_eq(&mut sv, 23, 0x4000_0020, 21);
 
-    // 7) Clear menvcfg.PBMTE back to 0 WITHOUT sfence.vma: cached PBMT=1 page must now fault!
+    // 7) Clear menvcfg.PBMTE back to 0 via M-mode ECALL/MRET (no sfence.vma): PBMT=1 page must fault again
     sv.push(addi(10, 0, 0));
     sv.push(0x0000_0073); // ecall -> menvcfg = 0
     emit_expect_eq(&mut sv, 10, 0, 22);

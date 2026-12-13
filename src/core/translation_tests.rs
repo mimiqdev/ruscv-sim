@@ -2980,8 +2980,9 @@ fn software_tlb_svpbmt_upper_bits_and_epoch_invalidation() {
     assert_eq!(hit_io.ppn, 0x8_0011);
     assert_eq!(hit_io.paddr, 0x8001_1345);
 
-    // Flipping svpbmt_enabled to false must invalidate cached PBMT entries.
-    tlb_on.sync_epochs(0, 1, 0, 0, false);
+    // Flipping svpbmt_enabled to false alone (with csr_epoch held at 0) must
+    // invalidate cached PBMT entries.
+    tlb_on.sync_epochs(0, 0, 0, 0, false);
     assert!(tlb_on
         .lookup(
             0x1234,
