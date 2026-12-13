@@ -16,7 +16,6 @@
       "exclude": [],
       "max_cycles": 1000000,
       "host_timeout_s": 60,
-      "workflow_timeout_minutes": 30,
       "udb_extensions": [
         {
           "name": "I",
@@ -53,7 +52,6 @@
       "exclude": [],
       "max_cycles": 1000000,
       "host_timeout_s": 60,
-      "workflow_timeout_minutes": 30,
       "udb_extensions": [
         {
           "name": "I",
@@ -111,7 +109,6 @@
       "exclude": [],
       "max_cycles": 1000000,
       "host_timeout_s": 60,
-      "workflow_timeout_minutes": 30,
       "udb_extensions": [
         {
           "name": "I",
@@ -179,7 +176,6 @@
       "exclude": [],
       "max_cycles": 1000000,
       "host_timeout_s": 60,
-      "workflow_timeout_minutes": 30,
       "udb_extensions": [
         {
           "name": "I",
@@ -228,7 +224,6 @@
       "exclude": [],
       "max_cycles": 2000000,
       "host_timeout_s": 90,
-      "workflow_timeout_minutes": 90,
       "udb_extensions": [
         {
           "name": "I",
@@ -293,7 +288,6 @@
       "exclude": [],
       "max_cycles": 1000000,
       "host_timeout_s": 60,
-      "workflow_timeout_minutes": 30,
       "udb_extensions": [
         {
           "name": "I",
@@ -379,7 +373,6 @@
       "exclude": [],
       "max_cycles": 2000000,
       "host_timeout_s": 90,
-      "workflow_timeout_minutes": 60,
       "udb_extensions": [
         {
           "name": "I",
@@ -686,7 +679,6 @@
       "exclude": [],
       "max_cycles": 1000000,
       "host_timeout_s": 60,
-      "workflow_timeout_minutes": 45,
       "udb_extensions": [
         {
           "name": "I",
@@ -753,7 +745,6 @@
       "exclude": [],
       "max_cycles": 1000000,
       "host_timeout_s": 60,
-      "workflow_timeout_minutes": 45,
       "udb_extensions": [
         {
           "name": "I",
@@ -860,7 +851,6 @@
       "exclude": [],
       "max_cycles": 2000000,
       "host_timeout_s": 90,
-      "workflow_timeout_minutes": 60,
       "udb_extensions": [
         {
           "name": "I",
@@ -953,7 +943,6 @@
       "exclude": [],
       "max_cycles": 2000000,
       "host_timeout_s": 90,
-      "workflow_timeout_minutes": 45,
       "udb_extensions": [
         {
           "name": "I",
@@ -1142,7 +1131,6 @@
       "exclude": [],
       "max_cycles": 2000000,
       "host_timeout_s": 90,
-      "workflow_timeout_minutes": 60,
       "udb_extensions": [
         {
           "name": "I",
