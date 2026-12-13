@@ -933,3 +933,162 @@ fn paged_sv39_fast_batch_clips_superpages_and_matches_single_step() {
     assert_eq!(fast_m.state().regs[16], 0x7766);
     assert_eq!(fast_m.state().regs[17], 1);
 }
+
+#[test]
+fn bare_fast_batch_enforces_pmp_for_u_mode_s_mode_and_mprv() {
+    // Regression test for P1-1: Bare-mode fast path must check PMP using the effective
+    // fetch_priv/data_priv (U, S, or M+MPRV), never hardcoded Machine privilege.
+    const RAM_SIZE: usize = 0x2_0000; // 128 KiB
+    const CODE_PA: u64 = BASE; // 0x8000_0000..0x8000_2000 (8 KiB NAPOT R|X)
+    const RO_DATA_PA: u64 = BASE + 0x2000; // 0x8000_2000..0x8000_3000 (4 KiB NAPOT R-only)
+    const UNMATCHED_PA: u64 = BASE + 0x4000; // no PMP entry matches
+    const HANDLER_PA: u64 = BASE + 0x1000;
+    const SENTINEL_PC: u64 = BASE + 0x0024;
+
+    // Code at CODE_PA:
+    //   x10 = RO_DATA_PA, x11 = 0x55, x12 = 10, x13 = UNMATCHED_PA
+    //   0x00: ld   x14, 0(x10)      # allowed (R-only page)
+    //   0x04: addi x14, x14, 1
+    //   0x08: sd   x11, 0(x10)      # MUST fault (StoreAccessFault: R-only page, L=0)
+    //   0x0C: addi x12, x12, -1
+    //   0x10: bne  x12, x0, -16     # loop 10 times
+    //   0x14: ld   x15, 0(x13)      # MUST fault (LoadAccessFault: unmatched address)
+    //   0x18: sd   x11, 0(x13)      # MUST fault (StoreAccessFault: unmatched address)
+    //   0x1C: addi x16, x0, 42
+    //   0x20: addi x0, x0, 0
+    let mut ram_bytes = vec![0u8; RAM_SIZE];
+    let code = [
+        ld(14, 10, 0),
+        addi(14, 14, 1),
+        sd(11, 10, 0),
+        addi(12, 12, -1),
+        bne(12, 0, -16),
+        ld(15, 13, 0),
+        sd(11, 13, 0),
+        addi(16, 0, 42),
+        addi(0, 0, 0),
+    ];
+    for (i, w) in code.iter().enumerate() {
+        ram_bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+
+    // M-mode trap handler at HANDLER_PA: count traps in x17, advance mepc += 4, mret.
+    let handler = [
+        addi(17, 17, 1),
+        csrrw(5, machine::MEPC, 0),
+        addi(5, 5, 4),
+        csrrw(0, machine::MEPC, 5),
+        mret_insn(),
+    ];
+    for (i, w) in handler.iter().enumerate() {
+        let off = (HANDLER_PA - BASE) as usize + i * 4;
+        ram_bytes[off..off + 4].copy_from_slice(&w.to_le_bytes());
+    }
+
+    for (label, priv_mode, mstatus_bits) in [
+        ("U-mode Bare", PrivilegeMode::User, 0u64),
+        ("S-mode Bare", PrivilegeMode::Supervisor, 0u64),
+        (
+            "M-mode MPRV=1 MPP=U Bare",
+            PrivilegeMode::Machine,
+            crate::csr::mstatus::MPRV, // MPP = 0 (User)
+        ),
+    ] {
+        let image = Arc::new(LoadImage::from_raw_binary(BASE, BASE, &ram_bytes).unwrap());
+        let mut config =
+            MachineConfig::new(PlatformKind::Native).with_pmp_entries(PmpEntries::Sixteen);
+        config.ram_size_override = Some(RAM_SIZE);
+
+        let mut fast_m = OwnedMachine::new(config.clone(), image.clone()).unwrap();
+        let mut slow_m = OwnedMachine::new(config, image).unwrap();
+
+        let napot = |base: u64, size: u64| (base >> 2) | ((size >> 3) - 1);
+        for m in [&mut fast_m, &mut slow_m] {
+            let st = m.state_mut();
+            st.csr.set_privilege(PrivilegeMode::Machine);
+            // Entry 0: 8 KiB NAPOT at CODE_PA, R|X (L=0)
+            st.csr.write(pmpaddr(0), napot(CODE_PA, 0x2000)).unwrap();
+            // Entry 1: 4 KiB NAPOT at RO_DATA_PA, R-only (L=0)
+            st.csr.write(pmpaddr(1), napot(RO_DATA_PA, 0x1000)).unwrap();
+            let cfg0 = u64::from(pmpcfg::A_NAPOT | pmpcfg::R | pmpcfg::X)
+                | (u64::from(pmpcfg::A_NAPOT | pmpcfg::R) << 8);
+            st.csr.write(machine::PMPCFG0, cfg0).unwrap();
+            st.csr.write(machine::MTVEC, HANDLER_PA).unwrap();
+            if mstatus_bits != 0 {
+                st.csr.write(machine::MSTATUS, mstatus_bits).unwrap();
+            }
+            st.csr.set_privilege(priv_mode);
+            st.privilege = priv_mode;
+            st.pc = CODE_PA;
+            st.regs[10] = RO_DATA_PA;
+            st.regs[11] = 0x55;
+            st.regs[12] = 10;
+            st.regs[13] = UNMATCHED_PA;
+            st.regs[17] = 0;
+        }
+
+        let mut fast_executed = 0u64;
+        for _ in 0..500 {
+            if fast_m.state().pc == SENTINEL_PC {
+                break;
+            }
+            let batch = fast_m.run_fast_batch(64, BASE + 0x1_F000).unwrap();
+            if batch.outcome.executed > 0 {
+                fast_executed += batch.outcome.executed;
+            } else {
+                fast_m.step(false).unwrap();
+            }
+        }
+        for _ in 0..500 {
+            if slow_m.state().pc == SENTINEL_PC {
+                break;
+            }
+            slow_m.step(true).unwrap();
+        }
+
+        let fast_ro_mem = fast_m
+            .memory()
+            .lock()
+            .unwrap()
+            .read_dword(RO_DATA_PA - BASE)
+            .unwrap();
+        let slow_ro_mem = slow_m
+            .memory()
+            .lock()
+            .unwrap()
+            .read_dword(RO_DATA_PA - BASE)
+            .unwrap();
+        let fast_unmatched_mem = fast_m
+            .memory()
+            .lock()
+            .unwrap()
+            .read_dword(UNMATCHED_PA - BASE)
+            .unwrap();
+
+        assert!(
+            fast_executed > 0,
+            "{label}: expected Bare fast path to execute allowed instructions, got 0"
+        );
+        assert_eq!(
+            fast_m.state().pc,
+            SENTINEL_PC,
+            "{label}: fast path did not reach sentinel PC"
+        );
+        assert_eq!(
+            fast_m.state().regs[17],
+            12,
+            "{label}: expected 10 RO-page store faults + 2 unmatched-page faults"
+        );
+        assert_eq!(fast_ro_mem, 0, "{label}: RO page must not be modified");
+        assert_eq!(
+            fast_unmatched_mem, 0,
+            "{label}: unmatched page must not be modified"
+        );
+        assert_eq!(fast_ro_mem, slow_ro_mem, "{label}: RO memory parity");
+        assert_eq!(
+            fast_m.state().regs,
+            slow_m.state().regs,
+            "{label}: register parity"
+        );
+    }
+}

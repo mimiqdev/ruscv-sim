@@ -1468,8 +1468,12 @@ impl RiscvCore {
                 .is_some_and(|cache| cache.fp_hint);
 
         match (fetch_translated, data_translated, use_fp_loop) {
-            (false, false, false) => self.run_fast_batch_bare_int(ctx, max_steps, record_write),
-            (false, false, true) => self.run_fast_batch_bare_fp(ctx, max_steps, record_write),
+            (false, false, false) => {
+                self.run_fast_batch_bare_int(ctx, max_steps, fetch_priv, data_priv, record_write)
+            }
+            (false, false, true) => {
+                self.run_fast_batch_bare_fp(ctx, max_steps, fetch_priv, data_priv, record_write)
+            }
             (true, true, false) => self.run_fast_batch_paged::<true, true, false, _>(
                 ctx,
                 max_steps,
@@ -1529,13 +1533,15 @@ impl RiscvCore {
         &mut self,
         ctx: FastRamSlice<'_>,
         max_steps: u64,
+        fetch_priv: PrivilegeMode,
+        data_priv: PrivilegeMode,
         record_write: F,
     ) -> FastBatchOutcome {
         self.run_fast_batch_impl::<false, false, false, _>(
             ctx,
             max_steps,
-            PrivilegeMode::Machine,
-            PrivilegeMode::Machine,
+            fetch_priv,
+            data_priv,
             record_write,
         )
     }
@@ -1545,13 +1551,15 @@ impl RiscvCore {
         &mut self,
         ctx: FastRamSlice<'_>,
         max_steps: u64,
+        fetch_priv: PrivilegeMode,
+        data_priv: PrivilegeMode,
         record_write: F,
     ) -> FastBatchOutcome {
         self.run_fast_batch_impl::<false, false, true, _>(
             ctx,
             max_steps,
-            PrivilegeMode::Machine,
-            PrivilegeMode::Machine,
+            fetch_priv,
+            data_priv,
             record_write,
         )
     }
