@@ -1404,6 +1404,7 @@ impl RiscvCore {
             && self.debug_word.is_none()
             && self.base_addr == 0
             && (translation_inactive(&self.state) || self.software_tlb_enabled())
+            && !self.state.csr.has_active_hpm_counter()
             && self.accepted_interrupt().is_none()
     }
 

@@ -477,6 +477,10 @@ pub struct RiscvCore {
     svinval: bool,
     /// True when `Svnapot` (64 KiB contiguous NAPOT leaf PTEs) is enabled.
     svnapot: bool,
+    /// True when `Smstateen`/`Ssstateen` 1.0 (`mstateen0..3`, `sstateen0..3`) is enabled.
+    ssstateen: bool,
+    /// True when `Sscofpmf` 1.0 (`scountovf`, `mhpmevent*` `OF`/`xINH`, `LCOFI`) is enabled.
+    sscofpmf: bool,
     /// Per-Hart extension state owned by the Hart (not `CsrFile`) so base CSR,
     /// AMO, FP, and trap `CoreState::clone()` calls never copy extension state.
     ext_states: Vec<Box<dyn crate::ext::ExtensionState>>,
@@ -541,6 +545,8 @@ impl RiscvCore {
             pointer_masking: false,
             svinval: false,
             svnapot: false,
+            ssstateen: false,
+            sscofpmf: false,
             ext_states: Vec::new(),
             observed_before_ext: None,
             extensions: None,
@@ -751,10 +757,12 @@ impl RiscvCore {
         }
         if enabled {
             if let Some(reg) = &self.extensions {
-                crate::ext::oracle::validate_extensions_with_capabilities(
+                crate::ext::oracle::validate_extensions_with_privileged_capabilities(
                     self.isa,
                     self.max_paging_mode,
                     true,
+                    self.ssstateen,
+                    self.sscofpmf,
                     reg.route(),
                     reg.extensions(),
                 )?;
@@ -798,6 +806,108 @@ impl RiscvCore {
             self.invalidate_tlb();
         } else {
             self.state.csr.set_svnapot(enabled);
+        }
+    }
+
+    /// True when `Smstateen`/`Ssstateen` 1.0 (`mstateen0..3`, `sstateen0..3`) is enabled.
+    pub const fn ssstateen(&self) -> bool {
+        self.ssstateen
+    }
+
+    /// Builder helper enabling or disabling `Smstateen`/`Ssstateen` 1.0,
+    /// transactionally re-validating any installed extension registry against
+    /// `mstateen0..3`/`sstateen0..3` CSR ownership (ADR-0005 §2.1.4).
+    pub fn with_ssstateen(
+        mut self,
+        enabled: bool,
+    ) -> Result<Self, crate::ext::ExtensionConfigError> {
+        self.set_ssstateen(enabled)?;
+        Ok(self)
+    }
+
+    /// Configures `Smstateen`/`Ssstateen` 1.0, validating any installed extension
+    /// registry in-place without resetting live `ext_states`.
+    pub fn set_ssstateen(&mut self, enabled: bool) -> Result<(), crate::ext::ExtensionConfigError> {
+        if self.ssstateen == enabled {
+            self.state.csr.set_ssstateen(enabled);
+            return Ok(());
+        }
+        if enabled {
+            if let Some(reg) = &self.extensions {
+                crate::ext::oracle::validate_extensions_with_privileged_capabilities(
+                    self.isa,
+                    self.max_paging_mode,
+                    self.svinval,
+                    true,
+                    self.sscofpmf,
+                    reg.route(),
+                    reg.extensions(),
+                )?;
+            }
+        }
+        self.set_ssstateen_unchecked(enabled);
+        Ok(())
+    }
+
+    /// Pre-validated internal setter used during `Machine` construction.
+    pub(crate) fn set_ssstateen_unchecked(&mut self, enabled: bool) {
+        if self.ssstateen != enabled {
+            self.ssstateen = enabled;
+            self.state.csr.set_ssstateen(enabled);
+            self.invalidate_fast_cache();
+        } else {
+            self.state.csr.set_ssstateen(enabled);
+        }
+    }
+
+    /// True when `Sscofpmf` 1.0 (`scountovf`, `mhpmevent*`, `LCOFI`) is enabled.
+    pub const fn sscofpmf(&self) -> bool {
+        self.sscofpmf
+    }
+
+    /// Builder helper enabling or disabling `Sscofpmf` 1.0, transactionally
+    /// re-validating any installed extension registry against
+    /// `scountovf`/`hpmcounter3..31` CSR ownership (ADR-0005 §2.1.4).
+    pub fn with_sscofpmf(
+        mut self,
+        enabled: bool,
+    ) -> Result<Self, crate::ext::ExtensionConfigError> {
+        self.set_sscofpmf(enabled)?;
+        Ok(self)
+    }
+
+    /// Configures `Sscofpmf` 1.0, validating any installed extension registry
+    /// in-place without resetting live `ext_states`.
+    pub fn set_sscofpmf(&mut self, enabled: bool) -> Result<(), crate::ext::ExtensionConfigError> {
+        if self.sscofpmf == enabled {
+            self.state.csr.set_sscofpmf(enabled);
+            return Ok(());
+        }
+        if enabled {
+            if let Some(reg) = &self.extensions {
+                crate::ext::oracle::validate_extensions_with_privileged_capabilities(
+                    self.isa,
+                    self.max_paging_mode,
+                    self.svinval,
+                    self.ssstateen,
+                    true,
+                    reg.route(),
+                    reg.extensions(),
+                )?;
+            }
+        }
+        self.set_sscofpmf_unchecked(enabled);
+        Ok(())
+    }
+
+    /// Pre-validated internal setter used during `Machine` construction.
+    pub(crate) fn set_sscofpmf_unchecked(&mut self, enabled: bool) {
+        if self.sscofpmf != enabled {
+            self.sscofpmf = enabled;
+            self.state.csr.set_sscofpmf(enabled);
+            self.invalidate_fast_cache();
+        } else {
+            self.state.csr.set_sscofpmf(enabled);
         }
     }
 
@@ -846,10 +956,12 @@ impl RiscvCore {
         caller_extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
         route: crate::ext::CompositionRoute,
     ) -> Result<(), crate::ext::ExtensionConfigError> {
-        let built = crate::ext::ExtensionRegistry::build_with_capabilities(
+        let built = crate::ext::ExtensionRegistry::build_with_privileged_capabilities(
             isa,
             max_paging,
             self.svinval,
+            self.ssstateen,
+            self.sscofpmf,
             route,
             caller_extensions,
         )?;
@@ -895,6 +1007,8 @@ impl RiscvCore {
         self.state.csr.set_pmp_entries(self.pmp_entries);
         self.state.csr.set_svinval(self.svinval);
         self.state.csr.set_svnapot(self.svnapot);
+        self.state.csr.set_ssstateen(self.ssstateen);
+        self.state.csr.set_sscofpmf(self.sscofpmf);
         self.invalidate_fast_cache();
         self.invalidate_tlb();
     }
@@ -974,6 +1088,8 @@ impl RiscvCore {
         self.state.csr.set_pointer_masking(self.pointer_masking);
         self.state.csr.set_svinval(self.svinval);
         self.state.csr.set_svnapot(self.svnapot);
+        self.state.csr.set_ssstateen(self.ssstateen);
+        self.state.csr.set_sscofpmf(self.sscofpmf);
     }
 
     pub(crate) fn csr_access_context(
@@ -1010,7 +1126,12 @@ impl RiscvCore {
                 .fp_csr_value(addr)
                 .ok_or(crate::csr::CsrError::InvalidAddress(addr));
         }
-        match csr.read_as_machine(addr) {
+        let raw_csr = if is_debug_abstract {
+            csr.read_as_machine(addr)
+        } else {
+            csr.read_at_unchecked(state.privilege, addr)
+        };
+        match raw_csr {
             Ok(mut val) => {
                 if matches!(addr, machine::MSTATUS | crate::csr::supervisor::SSTATUS) {
                     let live_xs = Self::compute_xs_bits_from(extensions, ext_states);
@@ -1902,7 +2023,7 @@ impl RiscvCore {
     }
 
     fn accepted_interrupt(&self) -> Option<InterruptCause> {
-        const M_PRIORITY: [(u64, InterruptCause); 6] = [
+        const M_PRIORITY: [(u64, InterruptCause); 7] = [
             (
                 1u64 << (InterruptCause::MachineExternal as u32),
                 InterruptCause::MachineExternal,
@@ -1927,8 +2048,12 @@ impl RiscvCore {
                 1u64 << (InterruptCause::SupervisorTimer as u32),
                 InterruptCause::SupervisorTimer,
             ),
+            (
+                1u64 << (InterruptCause::LocalCounterOverflow as u32),
+                InterruptCause::LocalCounterOverflow,
+            ),
         ];
-        const S_PRIORITY: [(u64, InterruptCause); 3] = [
+        const S_PRIORITY: [(u64, InterruptCause); 4] = [
             (
                 1u64 << (InterruptCause::SupervisorExternal as u32),
                 InterruptCause::SupervisorExternal,
@@ -1940,6 +2065,10 @@ impl RiscvCore {
             (
                 1u64 << (InterruptCause::SupervisorTimer as u32),
                 InterruptCause::SupervisorTimer,
+            ),
+            (
+                1u64 << (InterruptCause::LocalCounterOverflow as u32),
+                InterruptCause::LocalCounterOverflow,
             ),
         ];
         let mip_mie = self.state.csr.mip() & self.state.csr.mie();
@@ -2398,6 +2527,16 @@ impl RiscvCore {
             };
             if !plan.explicit_mcycle_write && !debugging {
                 target_state.csr.increment_mcycle();
+            }
+            if !debugging
+                && plan.instruction_length == 4
+                && (plan.instruction & 0x0000_707F) == 0x0000_000F
+                && plan.instruction != 0x8330_000F
+                && !(self.isa.has_rva23_scalar() && plan.instruction == 0x0100_000F)
+            {
+                target_state
+                    .csr
+                    .record_hpm_event(crate::csr::mhpmevent::EVENT_FENCE, privilege);
             }
             let invalidate_fast_from_csr = target_state.csr.take_fast_cache_invalidation();
             (
@@ -3567,6 +3706,8 @@ impl RiscvCore {
         self.state.csr.set_pmp_entries(self.pmp_entries);
         self.state.csr.set_svinval(self.svinval);
         self.state.csr.set_svnapot(self.svnapot);
+        self.state.csr.set_ssstateen(self.ssstateen);
+        self.state.csr.set_sscofpmf(self.sscofpmf);
         self.observed_before_ext = None;
         self.base_addr = base_addr;
         self.wfi_wait = false;
@@ -3844,6 +3985,10 @@ mod supm_tests;
 #[cfg(test)]
 #[path = "svinval_svnapot_tests.rs"]
 mod svinval_svnapot_tests;
+
+#[cfg(test)]
+#[path = "stateen_sscofpmf_tests.rs"]
+mod stateen_sscofpmf_tests;
 
 pub(super) enum ExtStoreTracking {
     /// All spans lay inside native RAM and were precisely tracked against TLB and block cache.

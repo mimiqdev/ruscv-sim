@@ -239,6 +239,16 @@ enum Commands {
         /// (`N = 1`, `ppn[3:0] = 0b1000` at level 0). Defaults to `false`.
         #[arg(long)]
         svnapot: bool,
+
+        /// Enable `Smstateen`/`Ssstateen` 1.0 state-enable access control
+        /// (`mstateen0..3`, `sstateen0..3`, S-mode `senvcfg` gating). Defaults to `false`.
+        #[arg(long)]
+        ssstateen: bool,
+
+        /// Enable `Sscofpmf` 1.0 count overflow and mode-based filtering
+        /// (`scountovf`, `mhpmevent3..31` `OF`/`xINH`, `LCOFI` interrupt 13). Defaults to `false`.
+        #[arg(long)]
+        sscofpmf: bool,
     },
 }
 
@@ -359,6 +369,8 @@ fn main() {
             pointer_masking,
             svinval,
             svnapot,
+            ssstateen,
+            sscofpmf,
         } => {
             if disk_ro && disk.is_none() {
                 eprintln!("error: --disk-ro requires --disk");
@@ -471,6 +483,8 @@ fn main() {
                     pointer_masking: pointer_masking.map(|p| p.0),
                     svinval,
                     svnapot,
+                    ssstateen,
+                    sscofpmf,
                     rvv,
                     vlen: effective_vlen,
                     rvv_features: RvvFeatures { zvbb, zvfhmin },
@@ -532,6 +546,8 @@ struct RunOptions {
     pointer_masking: Option<bool>,
     svinval: bool,
     svnapot: bool,
+    ssstateen: bool,
+    sscofpmf: bool,
     rvv: bool,
     vlen: u32,
     rvv_features: RvvFeatures,
@@ -580,6 +596,8 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
         && options.pointer_masking.is_none()
         && !options.svinval
         && !options.svnapot
+        && !options.ssstateen
+        && !options.sscofpmf
     {
         return match options.rbb_port {
             Some(port) => load_and_run_file_with_debug_isa(
@@ -610,6 +628,8 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
     config.pointer_masking = options.pointer_masking;
     config.svinval = options.svinval;
     config.svnapot = options.svnapot;
+    config.ssstateen = options.ssstateen;
+    config.sscofpmf = options.sscofpmf;
     if options.isa.has_rva23_vector() {
         if options.vlen != RVV_DEFAULT_VLEN {
             config = config
@@ -981,6 +1001,8 @@ mod tests {
         assert!(help.contains("Requires `--rvv`"), "{help}");
         assert!(help.contains("--signature <FILE>"), "{help}");
         assert!(help.contains("--signature-granularity <BYTES>"), "{help}");
+        assert!(help.contains("--ssstateen"), "{help}");
+        assert!(help.contains("--sscofpmf"), "{help}");
     }
 
     #[test]

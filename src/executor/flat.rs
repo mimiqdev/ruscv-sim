@@ -174,6 +174,37 @@ impl RiscVSimulator {
         svnapot: bool,
         extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
     ) -> Result<Self, ExecutorError> {
+        Self::new_with_rva23s64_capabilities(
+            mem_size,
+            isa,
+            max_paging_mode,
+            pmp_entries,
+            pointer_masking,
+            svinval,
+            svnapot,
+            false,
+            false,
+            extensions,
+        )
+    }
+
+    /// Creates a flat simulator with explicit [`IsaProfile`], optional [`MaxPagingMode`]
+    /// override, [`PmpEntries`] capability, optional `pointer_masking` override,
+    /// all Milestone 3 RVA23S64 capabilities (`svinval`, `svnapot`, `ssstateen`,
+    /// `sscofpmf`), and validated pluggable ISA/CSR extensions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_rva23s64_capabilities(
+        mem_size: usize,
+        isa: IsaProfile,
+        max_paging_mode: Option<MaxPagingMode>,
+        pmp_entries: PmpEntries,
+        pointer_masking: Option<bool>,
+        svinval: bool,
+        svnapot: bool,
+        ssstateen: bool,
+        sscofpmf: bool,
+        extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
+    ) -> Result<Self, ExecutorError> {
         let mut config = MachineConfig::new(PlatformKind::Flat);
         config.isa = isa;
         config.max_paging_mode = max_paging_mode;
@@ -181,6 +212,8 @@ impl RiscVSimulator {
         config.pointer_masking = pointer_masking;
         config.svinval = svinval;
         config.svnapot = svnapot;
+        config.ssstateen = ssstateen;
+        config.sscofpmf = sscofpmf;
         config.extensions = extensions;
         let machine = OwnedMachine::new(config, Arc::new(LoadImage::blank(mem_size)))
             .map_err(|err| ExecutorError::ExecutionError(err.to_string()))?;
@@ -218,6 +251,16 @@ impl RiscVSimulator {
     /// Returns whether `Svnapot` 1.0 (64 KiB contiguous NAPOT leaf PTEs) is enabled.
     pub fn svnapot(&self) -> bool {
         self.machine.state().csr.svnapot()
+    }
+
+    /// Returns whether `Smstateen`/`Ssstateen` 1.0 (`mstateen0..3`, `sstateen0..3`) is enabled.
+    pub fn ssstateen(&self) -> bool {
+        self.machine.state().csr.ssstateen()
+    }
+
+    /// Returns whether `Sscofpmf` 1.0 (`scountovf`, `mhpmevent*`, `LCOFI`) is enabled.
+    pub fn sscofpmf(&self) -> bool {
+        self.machine.state().csr.sscofpmf()
     }
 
     /// Flat storage offset polled by [`RiscVSimulator::run`] for the exit signal.

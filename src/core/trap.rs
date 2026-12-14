@@ -163,6 +163,8 @@ pub enum InterruptCause {
     SupervisorExternal = 9,
     /// 11 - Machine external interrupt
     MachineExternal = 11,
+    /// 13 - Local counter overflow interrupt (Sscofpmf)
+    LocalCounterOverflow = 13,
 }
 
 impl InterruptCause {

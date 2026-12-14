@@ -73,6 +73,8 @@ cargo run --release -- run program.elf --rbb-port 9824 --halted
 | `--pointer-masking[=<BOOL>]` | Enable/disable Pointer Masking (`Smnpm`/`Ssnpm`/`Supm`: `true`/`false`, `on`/`off`; defaults to `true` for `rva23u64`, `false` otherwise) |
 | `--svinval` | Enable `Svinval` 1.0 fine-grained TLB invalidation (`sinval.vma`, `sfence.w.inval`, `sfence.inval.ir`; default `false`) |
 | `--svnapot` | Enable `Svnapot` 1.0 64 KiB contiguous NAPOT leaf PTEs (`N = 1`, `ppn[3:0] = 0b1000` at level 0; default `false`) |
+| `--ssstateen` | Enable `Smstateen`/`Ssstateen` 1.0 state enable CSRs (`mstateen0..3`, `sstateen0..3`, `SE0`/`ENVCFG` gating; default `false`) |
+| `--sscofpmf` | Enable `Sscofpmf` 1.0 count overflow & privilege-mode filtering (`scountovf`, `mhpmevent3..31`, `LCOFI` interrupt 13; default `false`) |
 | `--rvv` | Enable the ratified RISC-V Vector 1.0 (`V`) extension (default `VLEN = 128`) |
 | `--vlen <BITS>` | Set RVV `VLEN` in bits (power of two in `128..=65536`, default `128`; requires `--rvv` or `--isa rva23u64`) |
 | `--zvbb` | Enable the ratified `Zvbb` 1.0 (Vector Basic Bit-Manipulation) sub-extension (requires `--rvv` or `--isa rva23u64`) |

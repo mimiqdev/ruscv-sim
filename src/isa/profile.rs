@@ -184,6 +184,16 @@ impl IsaProfile {
         false
     }
 
+    /// Default `Smstateen`/`Ssstateen` 1.0 (`mstateen0..3`/`sstateen0..3`) enablement.
+    pub const fn default_ssstateen(self) -> bool {
+        false
+    }
+
+    /// Default `Sscofpmf` 1.0 (`scountovf`, `mhpmevent*` `OF`/`xINH`, `LCOFI`) enablement.
+    pub const fn default_sscofpmf(self) -> bool {
+        false
+    }
+
     /// Parse the approved CLI/facade profile name (contract D3).
     pub fn parse(name: &str) -> Option<Self> {
         match name {

@@ -67,6 +67,8 @@ cargo run --release -- run program.elf --rbb-port 9824 --halted
 | `--pointer-masking[=<BOOL>]` | 启用或禁用指针掩码（`Smnpm`/`Ssnpm`/`Supm`：`true`/`false`、`on`/`off`；`rva23u64` 默认为 `true`，其余默认为 `false`） |
 | `--svinval` | 启用 `Svinval` 1.0 细粒度 TLB 失效指令（`sinval.vma`、`sfence.w.inval`、`sfence.inval.ir`；默认 `false`） |
 | `--svnapot` | 启用 `Svnapot` 1.0 64 KiB 连续 NAPOT 页表叶子项（`N = 1`、level 0 `ppn[3:0] = 0b1000`；默认 `false`） |
+| `--ssstateen` | 启用 `Smstateen`/`Ssstateen` 1.0 状态使能 CSR（`mstateen0..3`、`sstateen0..3`、`SE0`/`ENVCFG` 访问控制；默认 `false`） |
+| `--sscofpmf` | 启用 `Sscofpmf` 1.0 计数器溢出与特权级事件过滤（`scountovf`、`mhpmevent3..31`、本地溢出中断 `LCOFI`；默认 `false`） |
 | `--transport <KIND>` | Guest RAM 传输：`native`（默认）或 `tlm`（内置零延迟 blocking TLM target） |
 | `--dmi` | 启用 TLM Direct Memory Interface（需搭配 `--transport tlm`） |
 | `--quantum <TICKS>` | 启用以 Platform tick 为单位的时间解耦 quantum（需搭配 `--transport tlm`） |
