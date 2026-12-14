@@ -1340,6 +1340,28 @@ impl ExtensionRegistry {
         route: CompositionRoute,
         caller_extensions: Vec<Arc<dyn IsaExtension>>,
     ) -> Result<Self, ExtensionConfigError> {
+        Self::build_with_privileged_capabilities(
+            isa,
+            max_paging,
+            svinval,
+            false,
+            false,
+            route,
+            caller_extensions,
+        )
+    }
+
+    /// Builds and validates an [`ExtensionRegistry`] for
+    /// `(isa, max_paging, svinval, ssstateen, sscofpmf, route)`.
+    pub fn build_with_privileged_capabilities(
+        isa: IsaProfile,
+        max_paging: crate::isa::MaxPagingMode,
+        svinval: bool,
+        ssstateen: bool,
+        sscofpmf: bool,
+        route: CompositionRoute,
+        caller_extensions: Vec<Arc<dyn IsaExtension>>,
+    ) -> Result<Self, ExtensionConfigError> {
         let mut extensions = isa.builtin_extensions();
         // When an ISA profile bundles a built-in RVV module (`Rva23U64`), only a
         // concrete ratified `RvvExtension` (verified via unforgeable `Any` downcast)
@@ -1355,10 +1377,12 @@ impl ExtensionRegistry {
         }
         let builtin_count = extensions.len();
         extensions.extend(caller_extensions);
-        oracle::validate_extensions_with_capabilities(
+        oracle::validate_extensions_with_privileged_capabilities(
             isa,
             max_paging,
             svinval,
+            ssstateen,
+            sscofpmf,
             route,
             &extensions,
         )?;
@@ -1570,6 +1594,11 @@ impl ExtensionRegistry {
             misa |= crate::csr::MISA_X_BIT;
         }
         misa
+    }
+
+    /// True when at least one `ExtensionClass::Custom` extension is registered (`misa.X == 1`).
+    pub const fn has_custom_extensions(&self) -> bool {
+        self.has_custom
     }
 
     /// True when at least one registered extension participates in `mstatus.XS`.

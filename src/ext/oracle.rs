@@ -121,12 +121,39 @@ pub const fn is_custom_csr_address(addr: u16) -> bool {
 /// Returns true iff `addr` is occupied by the selected base `IsaProfile` (or exclusively owned
 /// by the Debug Module `0x7B0..=0x7BF`).
 pub fn is_base_csr_occupied(isa: IsaProfile, addr: u16) -> bool {
+    is_base_csr_occupied_with_capabilities(isa, false, false, addr)
+}
+
+/// Returns true iff `addr` is occupied by `(isa, ssstateen, sscofpmf)` (or exclusively owned
+/// by the Debug Module `0x7B0..=0x7BF`).
+pub fn is_base_csr_occupied_with_capabilities(
+    isa: IsaProfile,
+    ssstateen: bool,
+    sscofpmf: bool,
+    addr: u16,
+) -> bool {
     // Internal Debug Module CSRs (0x7B0..=0x7BF) are always owned by Debug Mode.
     if (0x7B0..=0x7BF).contains(&addr) {
         return true;
     }
     // Floating-point CSRs exist when the base profile has FP state.
     if isa.has_fp() && crate::csr::is_fp_csr(addr) {
+        return true;
+    }
+    if ssstateen
+        && matches!(
+            addr,
+            crate::csr::machine::MSTATEEN0..=crate::csr::machine::MSTATEEN3
+                | crate::csr::supervisor::SSTATEEN0..=crate::csr::supervisor::SSTATEEN3
+        )
+    {
+        return true;
+    }
+    if sscofpmf
+        && (addr == crate::csr::supervisor::SCOUNTOVF
+            || (crate::csr::unprivileged::HPMCOUNTER3..=crate::csr::unprivileged::HPMCOUNTER31)
+                .contains(&addr))
+    {
         return true;
     }
     // Standard backed CSRs + views + read-only-zero CSRs in CsrFile.
@@ -417,10 +444,27 @@ pub(crate) fn validate_extensions_with_paging(
 
 /// Validates a list of extensions against ADR-0005 §2.1.4–2.1.6 rules for
 /// `(isa, max_paging, svinval)`.
+#[allow(dead_code)]
 pub(crate) fn validate_extensions_with_capabilities(
     isa: IsaProfile,
     max_paging: MaxPagingMode,
     svinval: bool,
+    route: CompositionRoute,
+    extensions: &[Arc<dyn IsaExtension>],
+) -> Result<(), ExtensionConfigError> {
+    validate_extensions_with_privileged_capabilities(
+        isa, max_paging, svinval, false, false, route, extensions,
+    )
+}
+
+/// Validates a list of extensions against ADR-0005 §2.1.4–2.1.6 rules for
+/// `(isa, max_paging, svinval, ssstateen, sscofpmf)`.
+pub(crate) fn validate_extensions_with_privileged_capabilities(
+    isa: IsaProfile,
+    max_paging: MaxPagingMode,
+    svinval: bool,
+    ssstateen: bool,
+    sscofpmf: bool,
     route: CompositionRoute,
     extensions: &[Arc<dyn IsaExtension>],
 ) -> Result<(), ExtensionConfigError> {
@@ -691,7 +735,7 @@ pub(crate) fn validate_extensions_with_capabilities(
                         reason: "standard/draft extension cannot claim Privileged Spec §2.1 custom CSR ranges",
                     });
                 }
-                if is_base_csr_occupied(isa, addr) {
+                if is_base_csr_occupied_with_capabilities(isa, ssstateen, sscofpmf, addr) {
                     return Err(ExtensionConfigError::BaseCsrCollision {
                         ext: ext_label,
                         addr,

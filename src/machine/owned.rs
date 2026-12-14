@@ -123,6 +123,14 @@ impl OwnedMachine {
     pub(crate) fn svnapot(&self) -> bool {
         self.domain().core.svnapot()
     }
+    #[cfg(test)]
+    pub(crate) fn ssstateen(&self) -> bool {
+        self.domain().core.ssstateen()
+    }
+    #[cfg(test)]
+    pub(crate) fn sscofpmf(&self) -> bool {
+        self.domain().core.sscofpmf()
+    }
     pub(crate) fn read_csr(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
         self.domain().core.read_csr(addr)
     }

@@ -1560,3 +1560,103 @@ fn set_max_paging_mode_revalidates_bounded_extension_registry() {
     assert_eq!(core.max_paging_mode(), MaxPagingMode::Sv39);
     assert_eq!(core.state().csr.max_paging_mode(), MaxPagingMode::Sv39);
 }
+
+#[test]
+fn stateen_and_sscofpmf_oracle_rejects_shadowed_csrs_only_when_enabled() {
+    use crate::ext::oracle::is_base_csr_occupied_with_capabilities;
+    use crate::isa::MaxPagingMode;
+
+    for addr in [
+        crate::csr::machine::MSTATEEN0,
+        crate::csr::machine::MSTATEEN3,
+        crate::csr::supervisor::SSTATEEN0,
+        crate::csr::supervisor::SSTATEEN3,
+    ] {
+        assert!(!is_base_csr_occupied(IsaProfile::Rv64imafdc, addr));
+        assert!(is_base_csr_occupied_with_capabilities(
+            IsaProfile::Rv64imafdc,
+            true,
+            false,
+            addr
+        ));
+    }
+    for addr in [
+        crate::csr::supervisor::SCOUNTOVF,
+        crate::csr::unprivileged::HPMCOUNTER3,
+        crate::csr::unprivileged::HPMCOUNTER31,
+    ] {
+        assert!(!is_base_csr_occupied(IsaProfile::Rv64imafdc, addr));
+        assert!(is_base_csr_occupied_with_capabilities(
+            IsaProfile::Rv64imafdc,
+            false,
+            true,
+            addr
+        ));
+    }
+
+    let stateen_ext = DummyExt::draft(
+        "draft.stateen",
+        Vec::new(),
+        vec![CsrRange::single(crate::csr::supervisor::SSTATEEN0)],
+        TransactionBudget::ZERO,
+        None,
+    );
+    assert!(ExtensionRegistry::build_with_privileged_capabilities(
+        IsaProfile::Rv64imafdc,
+        MaxPagingMode::Sv39,
+        false,
+        false,
+        false,
+        CompositionRoute::Bounded,
+        vec![stateen_ext.clone()],
+    )
+    .is_ok());
+    assert!(matches!(
+        ExtensionRegistry::build_with_privileged_capabilities(
+            IsaProfile::Rv64imafdc,
+            MaxPagingMode::Sv39,
+            false,
+            true,
+            false,
+            CompositionRoute::Bounded,
+            vec![stateen_ext],
+        ),
+        Err(ExtensionConfigError::BaseCsrCollision {
+            addr: crate::csr::supervisor::SSTATEEN0,
+            ..
+        })
+    ));
+
+    let scountovf_ext = DummyExt::draft(
+        "draft.scountovf",
+        Vec::new(),
+        vec![CsrRange::single(crate::csr::supervisor::SCOUNTOVF)],
+        TransactionBudget::ZERO,
+        None,
+    );
+    assert!(ExtensionRegistry::build_with_privileged_capabilities(
+        IsaProfile::Rv64imafdc,
+        MaxPagingMode::Sv39,
+        false,
+        false,
+        false,
+        CompositionRoute::Bounded,
+        vec![scountovf_ext.clone()],
+    )
+    .is_ok());
+    assert!(matches!(
+        ExtensionRegistry::build_with_privileged_capabilities(
+            IsaProfile::Rv64imafdc,
+            MaxPagingMode::Sv39,
+            false,
+            false,
+            true,
+            CompositionRoute::Bounded,
+            vec![scountovf_ext],
+        ),
+        Err(ExtensionConfigError::BaseCsrCollision {
+            addr: crate::csr::supervisor::SCOUNTOVF,
+            ..
+        })
+    ));
+}

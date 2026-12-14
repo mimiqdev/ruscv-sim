@@ -158,6 +158,10 @@ pub struct MachineConfig {
     pub svinval: bool,
     /// Enables `Svnapot` 1.0 (64 KiB contiguous NAPOT leaf PTEs). Defaults to `false`.
     pub svnapot: bool,
+    /// Enables `Smstateen`/`Ssstateen` 1.0 (`mstateen0..3`, `sstateen0..3`). Defaults to `false`.
+    pub ssstateen: bool,
+    /// Enables `Sscofpmf` 1.0 (`scountovf`, `mhpmevent*` `OF`/`xINH`, `LCOFI`). Defaults to `false`.
+    pub sscofpmf: bool,
 }
 impl MachineConfig {
     pub fn new(platform: PlatformKind) -> Self {
@@ -186,6 +190,8 @@ impl MachineConfig {
             pointer_masking: None,
             svinval: false,
             svnapot: false,
+            ssstateen: false,
+            sscofpmf: false,
         }
     }
 
@@ -216,6 +222,18 @@ impl MachineConfig {
     /// Explicitly enables or disables `Svnapot` 1.0 (64 KiB contiguous NAPOT leaf PTEs).
     pub fn with_svnapot(mut self, enabled: bool) -> Self {
         self.svnapot = enabled;
+        self
+    }
+
+    /// Explicitly enables or disables `Smstateen`/`Ssstateen` 1.0 (`mstateen0..3`, `sstateen0..3`).
+    pub fn with_ssstateen(mut self, enabled: bool) -> Self {
+        self.ssstateen = enabled;
+        self
+    }
+
+    /// Explicitly enables or disables `Sscofpmf` 1.0 (`scountovf`, `mhpmevent*` `OF`/`xINH`, `LCOFI`).
+    pub fn with_sscofpmf(mut self, enabled: bool) -> Self {
+        self.sscofpmf = enabled;
         self
     }
 
@@ -655,10 +673,12 @@ impl Installed {
             None
         } else {
             Some(Arc::new(
-                crate::ext::ExtensionRegistry::build_with_capabilities(
+                crate::ext::ExtensionRegistry::build_with_privileged_capabilities(
                     config.isa,
                     effective_max_paging,
                     config.svinval,
+                    config.ssstateen,
+                    config.sscofpmf,
                     route,
                     config.extensions.clone(),
                 )?,
@@ -679,6 +699,8 @@ impl Installed {
         core.set_pointer_masking(config.effective_pointer_masking());
         core.set_svinval_unchecked(config.svinval);
         core.set_svnapot(config.svnapot);
+        core.set_ssstateen_unchecked(config.ssstateen);
+        core.set_sscofpmf_unchecked(config.sscofpmf);
         core.set_ram_window(image.base_addr(), platform.ram_size());
         core.set_ram_tohost_window(
             platform
@@ -1872,7 +1894,7 @@ impl Machine {
         let core = &mut domain.as_mut().ok_or(MachineError::NoImage)?.core;
         core.clear_reservation();
         *core.state_mut() = state;
-        core.sync_csr_extension_metadata();
+        core.sync_and_sanitize_csr_metadata();
         core.invalidate_fast_cache();
         core.invalidate_tlb();
         Ok(())
@@ -2070,3 +2092,6 @@ mod supm_tests;
 
 #[cfg(test)]
 mod svinval_svnapot_tests;
+
+#[cfg(test)]
+mod stateen_sscofpmf_tests;

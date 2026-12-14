@@ -42,12 +42,22 @@ pub mod machine {
 
     // Machine Configuration
     pub const MENVCFG: u16 = 0x30A;
-    // Machine Counter-Inhibit (Privileged v1.11+; read-only zero in this profile)
+    // Machine State Enable (Smstateen)
+    pub const MSTATEEN0: u16 = 0x30C;
+    pub const MSTATEEN1: u16 = 0x30D;
+    pub const MSTATEEN2: u16 = 0x30E;
+    pub const MSTATEEN3: u16 = 0x30F;
+    // Machine Counter-Inhibit (Privileged v1.11+; read-only zero unless Sscofpmf is enabled)
     pub const MCOUNTINHIBIT: u16 = 0x320;
+    // Machine HPM Event Selectors (mhpmevent3..mhpmevent31)
+    pub const MHPMEVENT3: u16 = 0x323;
+    pub const MHPMEVENT31: u16 = 0x33F;
 
     // Machine Counters
     pub const MCYCLE: u16 = 0xB00;
     pub const MINSTRET: u16 = 0xB02;
+    pub const MHPMCOUNTER3: u16 = 0xB03;
+    pub const MHPMCOUNTER31: u16 = 0xB1F;
 
     // Machine Trap Handling
     pub const MSCRATCH: u16 = 0x340;
@@ -102,6 +112,15 @@ pub mod supervisor {
 
     // Supervisor Configuration
     pub const SENVCFG: u16 = 0x10A;
+
+    // Supervisor State Enable (Ssstateen)
+    pub const SSTATEEN0: u16 = 0x10C;
+    pub const SSTATEEN1: u16 = 0x10D;
+    pub const SSTATEEN2: u16 = 0x10E;
+    pub const SSTATEEN3: u16 = 0x10F;
+
+    // Supervisor Count Overflow (Sscofpmf, read-only)
+    pub const SCOUNTOVF: u16 = 0xDA0;
 
     // Supervisor Trap Handling
     pub const SSCRATCH: u16 = 0x140;
@@ -179,10 +198,52 @@ pub mod unprivileged {
     pub const CYCLE: u16 = 0xC00;
     pub const TIME: u16 = 0xC01;
     pub const INSTRET: u16 = 0xC02;
+    pub const HPMCOUNTER3: u16 = 0xC03;
+    pub const HPMCOUNTER31: u16 = 0xC1F;
 
     pub const FFLAGS: u16 = 0x001;
     pub const FRM: u16 = 0x002;
     pub const FCSR: u16 = 0x003;
+}
+
+/// `mstateen0..3` / `sstateen0..3` field masks (`Smstateen` / `Ssstateen` 1.0).
+pub mod stateen {
+    /// `C` (bit 0): gates lower-privilege access to custom extension state.
+    pub const C: u64 = 1 << 0;
+    /// `ENVCFG` (bit 62): gates S-mode access to `senvcfg` (bit 62 of `mstateen0`).
+    pub const ENVCFG: u64 = 1 << 62;
+    /// `SE0` (bit 63): gates S-mode access to `sstateen0..3`.
+    pub const SE0: u64 = 1 << 63;
+    /// Base writable bits of `mstateen0` on this non-H RV64 core (matches Sail 0.17.1
+    /// when no custom extension is installed; bit `C` becomes writable when a custom
+    /// extension is composed on the Hart).
+    pub const MSTATEEN0_WRITABLE: u64 = ENVCFG | SE0;
+    /// Writable bits of `mstateen1..3` on this non-H core (read-only zero without H).
+    pub const MSTATEEN_HIGH_WRITABLE: u64 = 0;
+    /// Base writable bits of `sstateen0` on this non-H, non-Zfinx/Zcmt core (bit `C`
+    /// becomes writable when a custom extension is composed on the Hart and `mstateen0.C == 1`).
+    pub const SSTATEEN0_WRITABLE: u64 = 0;
+}
+
+/// `mhpmevent3..31` field masks and implemented event selectors (`Sscofpmf` 1.0).
+pub mod mhpmevent {
+    /// Overflow Flag (bit 63).
+    pub const OF: u64 = 1 << 63;
+    /// Machine-mode counting inhibit (bit 62).
+    pub const MINH: u64 = 1 << 62;
+    /// Supervisor-mode counting inhibit (bit 61).
+    pub const SINH: u64 = 1 << 61;
+    /// User-mode counting inhibit (bit 60).
+    pub const UINH: u64 = 1 << 60;
+    /// Event selector field (bits `[55:0]`).
+    pub const EVENT_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF;
+    /// Writable bits of `mhpmevent3..31` on a non-H RV64 core (`0xF0FF_FFFF_FFFF_FFFF`,
+    /// matching Sail 0.17.1).
+    pub const WRITABLE: u64 = OF | MINH | SINH | UINH | EVENT_MASK;
+    /// Disabled event selector (`0` = no event counted).
+    pub const EVENT_NONE: u64 = 0;
+    /// `EV_FENCE` (`0x1` in Sail 0.17.1 default `event_selectors`).
+    pub const EVENT_FENCE: u64 = 1;
 }
 
 /// True when `addr` is one of the three floating-point CSRs.
@@ -290,6 +351,8 @@ pub const MISA_X_BIT: u64 = 1 << 23;
 
 /// Supervisor bits of `mip` and `mie`: SSIP/SSIE, STIP/STIE, SEIP/SEIE.
 pub const SUPERVISOR_INTERRUPTS: u64 = 0x222;
+/// `mip`/`mie`/`mideleg`/`sip`/`sie` bit for Local Counter Overflow Interrupt (`LCOFI`, cause 13).
+pub const LCOFI_BIT: u64 = 1 << 13;
 
 /// Implemented writable bits of `medeleg` (causes `0..=9`, `12`, `13`, `15`).
 /// Bit 11 (`EcallM`) and reserved bits remain read-only zero (Privileged §3.1.8).
@@ -298,6 +361,12 @@ pub const MEDELEG_MASK: u64 = 0x0000_0000_0000_B3FF;
 /// Implemented writable Zicntr bits of `mcounteren` and `scounteren`
 /// (`CY` bit 0, `TM` bit 1, `IR` bit 2).
 pub const COUNTEREN_MASK: u64 = 0b111;
+/// Writable bits of `mcounteren` and `scounteren` when `Sscofpmf` is enabled
+/// (`CY`, `TM`, `IR`, and `HPM3..HPM31`).
+pub const COUNTEREN_MASK_SSCOFPMF: u64 = 0x0000_0000_FFFF_FFFF;
+/// Writable bits of `mcountinhibit` when `Sscofpmf` is enabled
+/// (`CY`, `IR`, and `HPM3..HPM31`; bit 1 `TM` is read-only zero).
+pub const MCOUNTINHIBIT_MASK: u64 = 0x0000_0000_FFFF_FFFD;
 
 /// `mip`/`sip` bit for Supervisor Software Interrupt Pending (`SSIP`).
 const SSIP_BIT: u64 = 1 << 1;
@@ -420,6 +489,11 @@ struct CsrStorage {
     stval: u64,
     satp: u64,
     stimecmp: u64,
+    mstateen: [u64; 4],
+    sstateen: [u64; 4],
+    mcountinhibit: u64,
+    mhpmcounter: [u64; 29],
+    mhpmevent: [u64; 29],
     pmp: PmpBank,
 }
 
@@ -451,6 +525,11 @@ impl CsrStorage {
             stval: 0,
             satp: 0,
             stimecmp: u64::MAX,
+            mstateen: [0; 4],
+            sstateen: [0; 4],
+            mcountinhibit: 0,
+            mhpmcounter: [0; 29],
+            mhpmevent: [0; 29],
             pmp: PmpBank::default(),
         }
     }
@@ -467,8 +546,18 @@ impl CsrStorage {
             machine::MTVEC => self.mtvec,
             machine::MCOUNTEREN => self.mcounteren,
             machine::MENVCFG => self.menvcfg,
+            machine::MSTATEEN0..=machine::MSTATEEN3 => {
+                self.mstateen[(addr - machine::MSTATEEN0) as usize]
+            }
+            machine::MCOUNTINHIBIT => self.mcountinhibit,
+            machine::MHPMEVENT3..=machine::MHPMEVENT31 => {
+                self.mhpmevent[(addr - machine::MHPMEVENT3) as usize]
+            }
             machine::MCYCLE => self.mcycle,
             machine::MINSTRET => self.minstret,
+            machine::MHPMCOUNTER3..=machine::MHPMCOUNTER31 => {
+                self.mhpmcounter[(addr - machine::MHPMCOUNTER3) as usize]
+            }
             machine::MSCRATCH => self.mscratch,
             machine::MEPC => self.mepc,
             machine::MCAUSE => self.mcause,
@@ -477,6 +566,9 @@ impl CsrStorage {
             supervisor::STVEC => self.stvec,
             supervisor::SCOUNTEREN => self.scounteren,
             supervisor::SENVCFG => self.senvcfg,
+            supervisor::SSTATEEN0..=supervisor::SSTATEEN3 => {
+                self.sstateen[(addr - supervisor::SSTATEEN0) as usize]
+            }
             supervisor::SSCRATCH => self.sscratch,
             supervisor::SEPC => self.sepc,
             supervisor::SCAUSE => self.scause,
@@ -504,8 +596,18 @@ impl CsrStorage {
             machine::MTVEC => self.mtvec = value,
             machine::MCOUNTEREN => self.mcounteren = value,
             machine::MENVCFG => self.menvcfg = value,
+            machine::MSTATEEN0..=machine::MSTATEEN3 => {
+                self.mstateen[(addr - machine::MSTATEEN0) as usize] = value;
+            }
+            machine::MCOUNTINHIBIT => self.mcountinhibit = value,
+            machine::MHPMEVENT3..=machine::MHPMEVENT31 => {
+                self.mhpmevent[(addr - machine::MHPMEVENT3) as usize] = value;
+            }
             machine::MCYCLE => self.mcycle = value,
             machine::MINSTRET => self.minstret = value,
+            machine::MHPMCOUNTER3..=machine::MHPMCOUNTER31 => {
+                self.mhpmcounter[(addr - machine::MHPMCOUNTER3) as usize] = value;
+            }
             machine::MSCRATCH => self.mscratch = value,
             machine::MEPC => self.mepc = value,
             machine::MCAUSE => self.mcause = value,
@@ -514,6 +616,9 @@ impl CsrStorage {
             supervisor::STVEC => self.stvec = value,
             supervisor::SCOUNTEREN => self.scounteren = value,
             supervisor::SENVCFG => self.senvcfg = value,
+            supervisor::SSTATEEN0..=supervisor::SSTATEEN3 => {
+                self.sstateen[(addr - supervisor::SSTATEEN0) as usize] = value;
+            }
             supervisor::SSCRATCH => self.sscratch = value,
             supervisor::SEPC => self.sepc = value,
             supervisor::SCAUSE => self.scause = value,
@@ -581,6 +686,8 @@ pub struct CsrFile {
     composed_misa: Option<u64>,
     /// True when a ratified `VectorVs` extension is installed on the Hart.
     has_vector_vs: bool,
+    /// True when at least one `ExtensionClass::Custom` extension is installed on the Hart.
+    has_custom_extension: bool,
     /// Cached 2-bit `mstatus.XS` aggregate (`0=Off`, `1=Initial`, `2=Clean`, `3=Dirty`),
     /// kept synchronized by the Hart from `RiscvCore::ext_states`.
     xs_bits: u8,
@@ -596,6 +703,10 @@ pub struct CsrFile {
     svinval: bool,
     /// True when `Svnapot` (64 KiB contiguous NAPOT leaf PTEs) is enabled.
     svnapot: bool,
+    /// True when `Smstateen`/`Ssstateen` 1.0 (`mstateen0..3`, `sstateen0..3`) is enabled.
+    ssstateen: bool,
+    /// True when `Sscofpmf` 1.0 (`scountovf`, `mhpmevent*` `OF`/`xINH`, `LCOFI`) is enabled.
+    sscofpmf: bool,
     /// Monotonic counter bumped on effective PMP CSR or capability changes.
     pmp_epoch: u64,
     /// Latched when a routed CSR bank write signals `invalidate_fast_cache`.
@@ -621,6 +732,7 @@ impl CsrFile {
             translation_epoch: 0,
             composed_misa: None,
             has_vector_vs: false,
+            has_custom_extension: false,
             xs_bits: 0,
             installed_isa: None,
             max_paging_mode: crate::isa::MaxPagingMode::Sv39,
@@ -628,6 +740,8 @@ impl CsrFile {
             pointer_masking: false,
             svinval: false,
             svnapot: false,
+            ssstateen: false,
+            sscofpmf: false,
             pmp_epoch: 0,
             pending_fast_cache_invalidation: false,
         }
@@ -653,20 +767,25 @@ impl CsrFile {
         self.sync_xs_sd();
     }
 
-    /// Installs extension CSR metadata (`composed_misa`, `has_vector_vs`, and cached
-    /// 2-bit `xs_bits`) from the Hart without holding any extension registry or state.
+    /// Installs extension CSR metadata (`composed_misa`, `has_vector_vs`,
+    /// `has_custom_extension`, and cached 2-bit `xs_bits`) from the Hart without
+    /// holding any extension registry or state.
     pub(crate) fn set_extension_layout(
         &mut self,
         composed_misa: Option<u64>,
         has_vector_vs: bool,
+        has_custom_extension: bool,
         xs_bits: u8,
     ) {
         self.composed_misa = composed_misa;
         self.has_vector_vs = has_vector_vs;
+        self.has_custom_extension = has_custom_extension;
         self.xs_bits = xs_bits & 0b11;
         if let Some(misa) = composed_misa {
             self.csrs.misa = misa;
         }
+        self.csrs.mstateen[0] &= self.mstateen0_writable_mask();
+        self.csrs.sstateen[0] &= self.sstateen0_writable_mask() & self.csrs.mstateen[0];
         self.pending_fast_cache_invalidation = false;
         self.sync_xs_sd();
     }
@@ -677,11 +796,13 @@ impl CsrFile {
         &self,
         composed_misa: Option<u64>,
         has_vector_vs: bool,
+        has_custom_extension: bool,
         isa: crate::isa::IsaProfile,
     ) -> bool {
         self.installed_isa == Some(isa)
             && self.composed_misa == composed_misa
             && self.has_vector_vs == has_vector_vs
+            && self.has_custom_extension == has_custom_extension
     }
 
     /// Cached 2-bit `mstatus.XS` status (`0=Off`, `1=Initial`, `2=Clean`, `3=Dirty`).
@@ -817,6 +938,8 @@ impl CsrFile {
         }
         self.set_max_paging_mode(max_paging);
         self.set_pointer_masking(pointer_masking);
+        self.set_ssstateen(self.ssstateen);
+        self.set_sscofpmf(self.sscofpmf);
     }
 
     /// Returns `true` when the selected profile has architectural floating-point state.
@@ -953,6 +1076,210 @@ impl CsrFile {
         }
     }
 
+    /// True when `Smstateen`/`Ssstateen` 1.0 (`mstateen0..3`, `sstateen0..3`) is enabled.
+    #[inline]
+    pub const fn ssstateen(&self) -> bool {
+        self.ssstateen
+    }
+
+    #[inline]
+    const fn mstateen0_writable_mask(&self) -> u64 {
+        if self.has_custom_extension {
+            stateen::MSTATEEN0_WRITABLE | stateen::C
+        } else {
+            stateen::MSTATEEN0_WRITABLE
+        }
+    }
+
+    #[inline]
+    const fn sstateen0_writable_mask(&self) -> u64 {
+        if self.has_custom_extension {
+            stateen::SSTATEEN0_WRITABLE | stateen::C
+        } else {
+            stateen::SSTATEEN0_WRITABLE
+        }
+    }
+
+    /// True when `ExtensionClass::Custom` state is accessible at `privilege`
+    /// under `Smstateen`/`Ssstateen` 1.0 (`mstateen0.C` / `sstateen0.C`).
+    #[inline]
+    pub(crate) const fn custom_state_enabled_at(&self, privilege: PrivilegeMode) -> bool {
+        if !self.ssstateen {
+            return true;
+        }
+        match privilege {
+            PrivilegeMode::Machine => true,
+            PrivilegeMode::Supervisor => (self.csrs.mstateen[0] & stateen::C) != 0,
+            PrivilegeMode::User => {
+                (self.csrs.mstateen[0] & self.csrs.sstateen[0] & stateen::C) != 0
+            }
+        }
+    }
+
+    /// Configures `Smstateen`/`Ssstateen` 1.0, sanitizing stateen CSRs against
+    /// the target capability (clearing all stateen state when disabled, or
+    /// re-legalizing imported values when enabled).
+    pub fn set_ssstateen(&mut self, enabled: bool) {
+        if enabled {
+            self.csrs.mstateen[0] &= self.mstateen0_writable_mask();
+            self.csrs.mstateen[1] = 0;
+            self.csrs.mstateen[2] = 0;
+            self.csrs.mstateen[3] = 0;
+            self.csrs.sstateen[0] &= self.sstateen0_writable_mask() & self.csrs.mstateen[0];
+            self.csrs.sstateen[1] = 0;
+            self.csrs.sstateen[2] = 0;
+            self.csrs.sstateen[3] = 0;
+            if !self.ssstateen {
+                self.ssstateen = true;
+                self.pending_fast_cache_invalidation = true;
+            }
+        } else {
+            let had_state = self.csrs.mstateen != [0; 4] || self.csrs.sstateen != [0; 4];
+            self.csrs.mstateen = [0; 4];
+            self.csrs.sstateen = [0; 4];
+            if self.ssstateen || had_state {
+                self.ssstateen = false;
+                self.pending_fast_cache_invalidation = true;
+            }
+        }
+    }
+
+    /// True when `Sscofpmf` 1.0 (`scountovf`, `mhpmevent*`, `LCOFI`) is enabled.
+    #[inline]
+    pub const fn sscofpmf(&self) -> bool {
+        self.sscofpmf
+    }
+
+    /// Configures `Sscofpmf` 1.0, sanitizing HPM/counteren/interrupt state against
+    /// the target capability (clearing `mcountinhibit`, `mhpmcounter3..31`,
+    /// `mhpmevent3..31`, bits `[31:3]` of `*counteren`, and bit 13 `LCOFI` in
+    /// `mideleg`/`mie`/`mip` when disabled).
+    pub fn set_sscofpmf(&mut self, enabled: bool) {
+        if enabled {
+            self.csrs.mcountinhibit &= MCOUNTINHIBIT_MASK;
+            self.csrs.mcounteren &= COUNTEREN_MASK_SSCOFPMF;
+            self.csrs.scounteren &= COUNTEREN_MASK_SSCOFPMF;
+            for ev in &mut self.csrs.mhpmevent {
+                *ev &= mhpmevent::WRITABLE;
+            }
+            if !self.sscofpmf {
+                self.sscofpmf = true;
+                self.pending_fast_cache_invalidation = true;
+            }
+        } else {
+            let had_state = self.csrs.mcountinhibit != 0
+                || self.csrs.mhpmcounter.iter().any(|&v| v != 0)
+                || self.csrs.mhpmevent.iter().any(|&v| v != 0)
+                || (self.csrs.mcounteren & !COUNTEREN_MASK) != 0
+                || (self.csrs.scounteren & !COUNTEREN_MASK) != 0
+                || (self.csrs.mideleg & LCOFI_BIT) != 0
+                || (self.csrs.mie & LCOFI_BIT) != 0
+                || (self.csrs.mip & LCOFI_BIT) != 0;
+            self.csrs.mcountinhibit = 0;
+            self.csrs.mhpmcounter = [0; 29];
+            self.csrs.mhpmevent = [0; 29];
+            self.csrs.mcounteren &= COUNTEREN_MASK;
+            self.csrs.scounteren &= COUNTEREN_MASK;
+            self.csrs.mideleg &= !LCOFI_BIT;
+            self.csrs.mie &= !LCOFI_BIT;
+            self.csrs.mip &= !LCOFI_BIT;
+            if self.sscofpmf || had_state {
+                self.sscofpmf = false;
+                self.pending_fast_cache_invalidation = true;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn mcountinhibit(&self) -> u64 {
+        self.csrs.mcountinhibit
+    }
+
+    /// True when `Sscofpmf` is enabled and either a base counter (`mcycle`/`minstret`)
+    /// is inhibited or any HPM counter (`3..=31`) is actively counting an implemented
+    /// event in the current privilege mode (used to keep fast-path and single-step identical).
+    #[inline]
+    pub(crate) fn has_active_hpm_counter(&self) -> bool {
+        if !self.sscofpmf {
+            return false;
+        }
+        if (self.csrs.mcountinhibit & 0b101) != 0 {
+            return true;
+        }
+        let inhibit_bit = match self.privilege {
+            PrivilegeMode::Machine => mhpmevent::MINH,
+            PrivilegeMode::Supervisor => mhpmevent::SINH,
+            PrivilegeMode::User => mhpmevent::UINH,
+        };
+        for i in 0..29 {
+            let counter_num = 3 + i;
+            if ((self.csrs.mcountinhibit >> counter_num) & 1) != 0 {
+                continue;
+            }
+            let ev = self.csrs.mhpmevent[i];
+            if (ev & mhpmevent::EVENT_MASK) == mhpmevent::EVENT_FENCE && (ev & inhibit_bit) == 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Record one architectural HPM event occurrence in `privilege` for all
+    /// matching uninhibited `mhpmcounter3..31` registers, latching `mhpmevent.OF`
+    /// and `mip.LCOFIP` on a `0xFFFF_FFFF_FFFF_FFFF -> 0` wrap when `OF` was 0.
+    pub(crate) fn record_hpm_event(&mut self, event: u64, privilege: PrivilegeMode) {
+        if !self.sscofpmf || event == mhpmevent::EVENT_NONE {
+            return;
+        }
+        let inhibit_bit = match privilege {
+            PrivilegeMode::Machine => mhpmevent::MINH,
+            PrivilegeMode::Supervisor => mhpmevent::SINH,
+            PrivilegeMode::User => mhpmevent::UINH,
+        };
+        for i in 0..29 {
+            let counter_num = 3 + i;
+            if ((self.csrs.mcountinhibit >> counter_num) & 1) != 0 {
+                continue;
+            }
+            let ev = self.csrs.mhpmevent[i];
+            if (ev & mhpmevent::EVENT_MASK) != event || (ev & inhibit_bit) != 0 {
+                continue;
+            }
+            let old_val = self.csrs.mhpmcounter[i];
+            let (new_val, overflowed) = old_val.overflowing_add(1);
+            self.csrs.mhpmcounter[i] = new_val;
+            if let Some(writes) = &mut self.observed_writes {
+                writes.push(CsrAccess {
+                    addr: machine::MHPMCOUNTER3 + i as u16,
+                    old_value: Some(old_val),
+                    new_value: new_val,
+                    wrote: true,
+                });
+            }
+            if overflowed && (ev & mhpmevent::OF) == 0 {
+                let new_ev = ev | mhpmevent::OF;
+                self.csrs.mhpmevent[i] = new_ev;
+                let old_mip = self.csrs.mip;
+                let new_mip = old_mip | LCOFI_BIT;
+                self.csrs.mip = new_mip;
+                if let Some(writes) = &mut self.observed_writes {
+                    writes.push(CsrAccess {
+                        addr: machine::MHPMEVENT3 + i as u16,
+                        old_value: Some(ev),
+                        new_value: new_ev,
+                        wrote: true,
+                    });
+                    writes.push(CsrAccess {
+                        addr: machine::MIP,
+                        old_value: Some(old_mip),
+                        new_value: new_mip,
+                        wrote: true,
+                    });
+                }
+            }
+        }
+    }
+
     /// Effective pointer-masking `PMLEN` (`0`, `7`, or `16`) for explicit data
     /// accesses at `data_priv` (Pointer Masking Spec §17.1.2.6 disables pointer
     /// masking whenever `mstatus.MXR = 1`, including in Bare mode).
@@ -1032,16 +1359,40 @@ impl CsrFile {
             }
             // pmpaddr0..pmpaddr63
             0x3B0..=0x3EF => !self.pmp_entries.is_enabled() || addr > machine::PMPADDR15,
-            // mhpmcounter3..mhpmcounter31, mhpmevent3..mhpmevent31, mcountinhibit, machine IDs
-            0xB03..=0xB1F
-            | 0x323..=0x33F
-            | machine::MCOUNTINHIBIT
-            | machine::MVENDORID
-            | machine::MARCHID
-            | machine::MIMPID
-            | machine::MCONFIGPTR => true,
+            // mhpmcounter3..mhpmcounter31, mhpmevent3..mhpmevent31, mcountinhibit are
+            // read-only zero unless `Sscofpmf` is enabled; machine IDs are always RO0.
+            0xB03..=0xB1F | 0x323..=0x33F | machine::MCOUNTINHIBIT => !self.sscofpmf,
+            machine::MVENDORID | machine::MARCHID | machine::MIMPID | machine::MCONFIGPTR => true,
             _ => false,
         }
+    }
+
+    #[inline]
+    fn writable_supervisor_interrupts(&self) -> u64 {
+        if self.sscofpmf {
+            SUPERVISOR_INTERRUPTS | LCOFI_BIT
+        } else {
+            SUPERVISOR_INTERRUPTS
+        }
+    }
+
+    #[inline]
+    fn writable_counteren_mask(&self) -> u64 {
+        if self.sscofpmf {
+            COUNTEREN_MASK_SSCOFPMF
+        } else {
+            COUNTEREN_MASK
+        }
+    }
+
+    fn scountovf_of_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        for (i, &ev) in self.csrs.mhpmevent.iter().enumerate() {
+            if (ev & mhpmevent::OF) != 0 {
+                mask |= 1u64 << (i + 3);
+            }
+        }
+        mask
     }
 
     #[inline]
@@ -1058,9 +1409,9 @@ impl CsrFile {
         self.csrs.get(addr).unwrap_or(0)
     }
 
-    /// Architectural value at `addr`, or `None` when the address does not
-    /// exist.  This applies no privilege check.
-    fn view(&self, addr: u16) -> Option<u64> {
+    /// Architectural value at `addr` observed from `privilege`, or `None` when
+    /// the address does not exist. Applies no privilege-trap check.
+    fn view_at(&self, privilege: PrivilegeMode, addr: u16) -> Option<u64> {
         match addr {
             supervisor::SSTATUS => Some(self.csrs.mstatus & mstatus::SSTATUS_VIEW),
             supervisor::SIE => Some(self.csrs.mie & self.csrs.mideleg),
@@ -1071,15 +1422,40 @@ impl CsrFile {
             unprivileged::CYCLE => Some(self.csrs.mcycle),
             unprivileged::TIME => Some(self.time),
             unprivileged::INSTRET => Some(self.csrs.minstret),
+            unprivileged::HPMCOUNTER3..=unprivileged::HPMCOUNTER31 => self
+                .sscofpmf
+                .then(|| self.csrs.mhpmcounter[(addr - unprivileged::HPMCOUNTER3) as usize]),
+            supervisor::SCOUNTOVF => self.sscofpmf.then(|| {
+                let of = self.scountovf_of_mask();
+                match privilege {
+                    PrivilegeMode::Machine => of,
+                    PrivilegeMode::Supervisor => of & self.csrs.mcounteren,
+                    PrivilegeMode::User => 0,
+                }
+            }),
+            machine::MSTATEEN0..=machine::MSTATEEN3 => self
+                .ssstateen
+                .then(|| self.csrs.mstateen[(addr - machine::MSTATEEN0) as usize]),
+            supervisor::SSTATEEN0 => self.ssstateen.then(|| {
+                self.csrs.sstateen[0] & self.csrs.mstateen[0] & self.sstateen0_writable_mask()
+            }),
+            supervisor::SSTATEEN1..=supervisor::SSTATEEN3 => self.ssstateen.then_some(0),
             _ if self.is_read_only_zero(addr) => Some(0),
             _ => self.csrs.get(addr),
         }
+    }
+
+    /// Architectural value at `addr`, or `None` when the address does not
+    /// exist.  This applies no privilege check.
+    fn view(&self, addr: u16) -> Option<u64> {
+        self.view_at(self.privilege, addr)
     }
 
     /// Legalize a write of `value` through `addr`.  Returns the backing
     /// register and the value it holds after the write.
     fn legalize(&self, addr: u16, value: u64) -> (u16, u64) {
         let old = self.stored(addr);
+        let sup_int_mask = self.writable_supervisor_interrupts();
         match addr {
             machine::MSTATUS => (machine::MSTATUS, self.legal_mstatus(old, value)),
             supervisor::SSTATUS => {
@@ -1092,29 +1468,47 @@ impl CsrFile {
             machine::MISA => (addr, old),
             // Writable trap delegation (ADR-0004 2026-12-08 OS Boot amendment).
             machine::MEDELEG => (addr, value & MEDELEG_MASK),
-            machine::MIDELEG => (addr, value & SUPERVISOR_INTERRUPTS),
-            // Writable Zicntr counter-enable bits (CY, TM, IR).
-            machine::MCOUNTEREN | supervisor::SCOUNTEREN => (addr, value & COUNTEREN_MASK),
-            machine::MIE => (addr, value & (SUPERVISOR_INTERRUPTS | MACHINE_LINE_BITS)),
+            machine::MIDELEG => (addr, value & sup_int_mask),
+            // Writable counter-enable bits (`CY`, `TM`, `IR`, plus `HPM3..31` with `Sscofpmf`).
+            machine::MCOUNTEREN | supervisor::SCOUNTEREN => {
+                (addr, value & self.writable_counteren_mask())
+            }
+            machine::MCOUNTINHIBIT => (addr, value & MCOUNTINHIBIT_MASK),
+            machine::MHPMEVENT3..=machine::MHPMEVENT31 => (addr, value & mhpmevent::WRITABLE),
+            machine::MSTATEEN0 => (addr, value & self.mstateen0_writable_mask()),
+            machine::MSTATEEN1..=machine::MSTATEEN3 => {
+                (addr, value & stateen::MSTATEEN_HIGH_WRITABLE)
+            }
+            supervisor::SSTATEEN0 => (
+                addr,
+                value & self.sstateen0_writable_mask() & self.csrs.mstateen[0],
+            ),
+            supervisor::SSTATEEN1..=supervisor::SSTATEEN3 => (addr, 0),
+            machine::MIE => (addr, value & (sup_int_mask | MACHINE_LINE_BITS)),
             machine::MIP => {
                 // While Sstc is active (`menvcfg.STCE == 1`), `mip.STIP` is
                 // read-only and driven solely by `time >= stimecmp` (Sstc §2.1).
                 let writable = if self.sstc_enabled() {
-                    SUPERVISOR_INTERRUPTS & !STIP_BIT
+                    sup_int_mask & !STIP_BIT
                 } else {
-                    SUPERVISOR_INTERRUPTS
+                    sup_int_mask
                 };
                 (addr, (value & writable) | (old & !writable))
             }
             supervisor::SIE => {
-                let delegated = self.stored(machine::MIDELEG) & SUPERVISOR_INTERRUPTS;
+                let delegated = self.stored(machine::MIDELEG) & sup_int_mask;
                 let current = self.stored(machine::MIE);
                 (machine::MIE, (current & !delegated) | (value & delegated))
             }
             supervisor::SIP => {
-                // Privileged Spec §4.1.3: only `SSIP` (bit 1) is writable via
-                // `sip`, and only when delegated in `mideleg`.
-                let writable = self.stored(machine::MIDELEG) & SSIP_BIT;
+                // Privileged Spec §4.1.3 & Sscofpmf: `SSIP` (bit 1) and (when Sscofpmf is
+                // enabled) `LCOFIP` (bit 13) are writable via `sip` when delegated in `mideleg`.
+                let sip_writable = if self.sscofpmf {
+                    SSIP_BIT | LCOFI_BIT
+                } else {
+                    SSIP_BIT
+                };
+                let writable = self.stored(machine::MIDELEG) & sip_writable;
                 let current = self.stored(machine::MIP);
                 (machine::MIP, (current & !writable) | (value & writable))
             }
@@ -1287,13 +1681,15 @@ impl CsrFile {
         if (privilege as u8) < (required as u8) {
             return Err(CsrError::PrivilegeViolation(addr));
         }
-        // Zicntr counter gating (Privileged §3.1.11, §4.1.7):
+        // Zicntr / HPM counter gating (Privileged §3.1.11, §4.1.7):
         // M-mode is always permitted; S-mode requires the matching bit in
         // `mcounteren`; U-mode requires it in both `mcounteren` and `scounteren`.
         if matches!(
             addr,
             unprivileged::CYCLE | unprivileged::TIME | unprivileged::INSTRET
-        ) {
+        ) || (self.sscofpmf
+            && (unprivileged::HPMCOUNTER3..=unprivileged::HPMCOUNTER31).contains(&addr))
+        {
             let bit = 1u64 << (addr - unprivileged::CYCLE);
             let allowed = match privilege {
                 PrivilegeMode::Machine => true,
@@ -1302,6 +1698,20 @@ impl CsrFile {
             };
             if !allowed {
                 return Err(CsrError::PrivilegeViolation(addr));
+            }
+        }
+        // Smstateen/Ssstateen gating when enabled:
+        // - `mstateen0.ENVCFG == 0` blocks S-mode access to `senvcfg`.
+        // - `mstateen[i].SE0 == 0` blocks S-mode access to `sstateen[i]`.
+        if self.ssstateen && privilege == PrivilegeMode::Supervisor {
+            if addr == supervisor::SENVCFG && (self.csrs.mstateen[0] & stateen::ENVCFG) == 0 {
+                return Err(CsrError::PrivilegeViolation(addr));
+            }
+            if (supervisor::SSTATEEN0..=supervisor::SSTATEEN3).contains(&addr) {
+                let idx = (addr - supervisor::SSTATEEN0) as usize;
+                if (self.csrs.mstateen[idx] & stateen::SE0) == 0 {
+                    return Err(CsrError::PrivilegeViolation(addr));
+                }
             }
         }
         // Sstc §2.1: S-mode access to `stimecmp` requires both
@@ -1496,7 +1906,18 @@ impl CsrFile {
     /// M-mode CSR read. The halted hart's privilege is not consulted, and
     /// this path does not trap.
     pub fn read_as_machine(&self, addr: u16) -> Result<u64, CsrError> {
-        self.view(addr).ok_or(CsrError::InvalidAddress(addr))
+        self.view_at(PrivilegeMode::Machine, addr)
+            .ok_or(CsrError::InvalidAddress(addr))
+    }
+
+    /// Read a base CSR at `privilege` after privilege checking (internal helper for `read_csr_parts`).
+    pub(crate) fn read_at_unchecked(
+        &self,
+        privilege: PrivilegeMode,
+        addr: u16,
+    ) -> Result<u64, CsrError> {
+        self.view_at(privilege, addr)
+            .ok_or(CsrError::InvalidAddress(addr))
     }
 
     /// Architectural CSR read for base CSRs (for Zicsr instructions).
@@ -1625,9 +2046,14 @@ impl CsrFile {
         self.csrs.minstret
     }
 
-    /// Increment `mcycle` for one completed Hart turn.
+    /// Increment `mcycle` for one completed Hart turn using the supplied
+    /// pre-instruction `mcountinhibit` mask (writes to `mcountinhibit` take
+    /// effect starting with the following instruction).
     #[inline]
-    pub(crate) fn increment_mcycle(&mut self) -> u64 {
+    pub(crate) fn increment_mcycle_with_inhibit(&mut self, inhibit_mask: u64) -> u64 {
+        if self.sscofpmf && (inhibit_mask & 1) != 0 {
+            return self.csrs.mcycle;
+        }
         let old_value = self.csrs.mcycle;
         let new_value = old_value.wrapping_add(1);
         self.csrs.mcycle = new_value;
@@ -1642,10 +2068,20 @@ impl CsrFile {
         new_value
     }
 
-    /// Increment the single authoritative `minstret` storage for one retired
-    /// instruction.
+    /// Increment `mcycle` for one completed Hart turn (trap entry or non-terminal slice).
     #[inline]
-    pub(crate) fn increment_minstret(&mut self) -> u64 {
+    pub(crate) fn increment_mcycle(&mut self) -> u64 {
+        let inhibit = self.csrs.mcountinhibit;
+        self.increment_mcycle_with_inhibit(inhibit)
+    }
+
+    /// Increment the single authoritative `minstret` storage for one retired
+    /// instruction using the supplied pre-instruction `mcountinhibit` mask.
+    #[inline]
+    pub(crate) fn increment_minstret_with_inhibit(&mut self, inhibit_mask: u64) -> u64 {
+        if self.sscofpmf && (inhibit_mask & (1 << 2)) != 0 {
+            return self.csrs.minstret;
+        }
         let old_value = self.csrs.minstret;
         let new_value = old_value.wrapping_add(1);
         self.csrs.minstret = new_value;
@@ -1660,12 +2096,26 @@ impl CsrFile {
         new_value
     }
 
+    /// Increment the single authoritative `minstret` storage for one retired
+    /// instruction using the current `mcountinhibit` mask (retained for Stage 6
+    /// mutation patch compatibility).
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn increment_minstret(&mut self) -> u64 {
+        let inhibit = self.csrs.mcountinhibit;
+        self.increment_minstret_with_inhibit(inhibit)
+    }
+
     /// Advance `mcycle` and `minstret` by `delta` retired instructions in a
     /// fast-path batch (no observation subscriber active).
     #[inline]
     pub(crate) fn add_retired_counters(&mut self, delta: u64) {
-        self.csrs.mcycle = self.csrs.mcycle.wrapping_add(delta);
-        self.csrs.minstret = self.csrs.minstret.wrapping_add(delta);
+        if !self.sscofpmf || (self.csrs.mcountinhibit & 1) == 0 {
+            self.csrs.mcycle = self.csrs.mcycle.wrapping_add(delta);
+        }
+        if !self.sscofpmf || (self.csrs.mcountinhibit & (1 << 2)) == 0 {
+            self.csrs.minstret = self.csrs.minstret.wrapping_add(delta);
+        }
     }
 
     /// Write a CSR without performing an architectural read (`CSRRW[I] rd == x0`,
@@ -1977,3 +2427,7 @@ mod tests {
         assert!(rva23.translation_epoch() > epoch1);
     }
 }
+
+#[cfg(test)]
+#[path = "stateen_sscofpmf_tests.rs"]
+mod stateen_sscofpmf_tests;
