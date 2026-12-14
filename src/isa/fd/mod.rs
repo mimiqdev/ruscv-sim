@@ -497,5 +497,5 @@ fn effective_address(instr: &DecodedInstruction, state: &CoreState) -> Result<u6
     let rs1 = instr.rs1.ok_or(ExecuteError::IllegalInstruction)?;
     let imm = instr.imm.ok_or(ExecuteError::IllegalInstruction)?;
     let offset = ((imm as i32) << 20 >> 20) as i64 as u64;
-    Ok(state.regs[rs1 as usize].wrapping_add(offset))
+    Ok(state.mask_data_address(state.regs[rs1 as usize].wrapping_add(offset)))
 }

@@ -85,7 +85,7 @@ pub fn bounded_turn_transaction_limit_with_resumable_and_paging(
     has_resumable: bool,
 ) -> u64 {
     let w = max_paging.max_walk_transactions();
-    if has_resumable {
+    if has_resumable || isa.has_rva23_vector() {
         debug_assert_eq!(4 * 5 + 34, RVV_BOUNDED_MAX_GUEST_TRANSACTIONS_PER_TURN);
         4 * w + 34
     } else if isa.has_rva23_scalar() {
@@ -462,7 +462,8 @@ pub(crate) fn validate_extensions_with_paging(
                 if *bit != AUTHORIZED_OPTIONAL_MISA_V
                     || !is_authorized_vector_vs_spec(spec_name, spec_version)
                     || desc.context_status != ContextStatusClass::VectorVs
-                    || (isa.misa_value() & (1u64 << (*bit as u32))) != 0
+                    || ((isa.misa_value() & (1u64 << (*bit as u32))) != 0
+                        && !isa.has_rva23_vector())
                 {
                     return Err(ExtensionConfigError::UnauthorizedMisaBit {
                         ext: ext_label,

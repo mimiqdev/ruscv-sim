@@ -1078,7 +1078,7 @@ pub trait ExtensionHost {
 }
 
 /// Pluggable ISA and/or CSR extension trait (ADR-0005).
-pub trait IsaExtension: Send + Sync + fmt::Debug {
+pub trait IsaExtension: Any + Send + Sync + fmt::Debug {
     /// Returns the immutable composition-time descriptor for this extension.
     fn descriptor(&self) -> &ExtensionDescriptor;
 
@@ -1330,6 +1330,18 @@ impl ExtensionRegistry {
         caller_extensions: Vec<Arc<dyn IsaExtension>>,
     ) -> Result<Self, ExtensionConfigError> {
         let mut extensions = isa.builtin_extensions();
+        // When an ISA profile bundles a built-in RVV module (`Rva23U64`), only a
+        // concrete ratified `RvvExtension` (verified via unforgeable `Any` downcast)
+        // that preserves all mandatory RVA23 vector sub-extensions (`Zvbb` + `Zvfhmin`,
+        // e.g. `--vlen 256`) replaces the default built-in `rvv@1.0`.
+        let is_ratified_rva23_rvv = |ext: &Arc<dyn IsaExtension>| {
+            (ext.as_ref() as &dyn Any)
+                .downcast_ref::<rvv::RvvExtension>()
+                .is_some_and(|rvv| rvv.features() == RvvFeatures::RVA23)
+        };
+        if isa.has_rva23_vector() && caller_extensions.iter().any(is_ratified_rva23_rvv) {
+            extensions.retain(|ext| !is_ratified_rva23_rvv(ext));
+        }
         let builtin_count = extensions.len();
         extensions.extend(caller_extensions);
         oracle::validate_extensions_with_paging(isa, max_paging, route, &extensions)?;

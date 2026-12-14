@@ -130,6 +130,10 @@ pub mod envcfg {
     pub const CBZE: u64 = 1 << 7;
     /// Writable CBO control bits enabled under `IsaProfile::Rva23Scalar`.
     pub const CBO_MASK: u64 = CBIE | CBCFE | CBZE;
+    /// Pointer Masking Mode shift (`Smnpm`/`Ssnpm`, bits `[33:32]`).
+    pub const PMM_SHIFT: u32 = 32;
+    /// Pointer Masking Mode field (`Smnpm`/`Ssnpm`, `menvcfg` / `senvcfg` bits `[33:32]`).
+    pub const PMM: u64 = 0b11 << PMM_SHIFT;
     /// Page-Based Memory Types Enable (`Svpbmt`, `menvcfg` bit 62).
     pub const PBMTE: u64 = 1 << 62;
     /// Supervisor Timer Compare Enable (Sstc, `menvcfg` bit 63).
@@ -138,6 +142,16 @@ pub mod envcfg {
     pub const MENVCFG_WRITABLE: u64 = FIOM | STCE;
     /// Writable bits in `senvcfg` (base profiles).
     pub const SENVCFG_WRITABLE: u64 = FIOM;
+
+    /// Converts a 2-bit `PMM` field (`0..=3`) to effective `PMLEN` (`0`, `7`, or `16`).
+    #[inline]
+    pub const fn pmm_to_pmlen(pmm: u64) -> u8 {
+        match pmm & 0b11 {
+            0b10 => 7,
+            0b11 => 16,
+            _ => 0,
+        }
+    }
 }
 
 /// Effective behavior of `cbo.inval` under current privilege and `menvcfg`/`senvcfg`.
@@ -269,6 +283,8 @@ pub const MISA_C_BIT: u64 = 1 << 2;
 pub const MISA_D_BIT: u64 = 1 << 3;
 /// `misa` bit for the F extension (contract D3).
 pub const MISA_F_BIT: u64 = 1 << 5;
+/// `misa` bit for the V extension (RVV 1.0).
+pub const MISA_V_BIT: u64 = 1 << 21;
 /// `misa` bit for non-standard/custom extensions (`X`, bit 23, ADR-0005 §2.1.7).
 pub const MISA_X_BIT: u64 = 1 << 23;
 
@@ -574,6 +590,8 @@ pub struct CsrFile {
     max_paging_mode: crate::isa::MaxPagingMode,
     /// Configured PMP entry count (`Disabled` = 0 read-only-zero, `Sixteen` = 16 entries at G=0).
     pmp_entries: crate::isa::PmpEntries,
+    /// True when Pointer Masking (`Smnpm`/`Ssnpm`/`Supm`) is enabled on `menvcfg`/`senvcfg`.
+    pointer_masking: bool,
     /// Monotonic counter bumped on effective PMP CSR or capability changes.
     pmp_epoch: u64,
     /// Latched when a routed CSR bank write signals `invalidate_fast_cache`.
@@ -603,6 +621,7 @@ impl CsrFile {
             installed_isa: None,
             max_paging_mode: crate::isa::MaxPagingMode::Sv39,
             pmp_entries: crate::isa::PmpEntries::Disabled,
+            pointer_masking: false,
             pmp_epoch: 0,
             pending_fast_cache_invalidation: false,
         }
@@ -752,12 +771,34 @@ impl CsrFile {
     /// FP profiles add `misa.F`/`misa.D` and make `mstatus.FS`/`SD` live
     /// (contract D3/D6). `misa` remains read-only; the profile never changes at
     /// run time.
+    /// Convenience wrapper using `isa`'s default paging/pointer-masking capabilities
+    /// (retained for unit tests and Stage 6 mutation controls; `RiscvCore` uses
+    /// [`Self::set_isa_with_capabilities`]).
+    #[allow(dead_code)]
     pub(crate) fn set_isa(&mut self, isa: crate::isa::IsaProfile) {
+        let isa_changed = self.installed_isa != Some(isa);
+        let pointer_masking = if isa_changed {
+            isa.default_pointer_masking()
+        } else {
+            self.pointer_masking
+        };
+        self.set_isa_with_capabilities(isa, isa.default_max_paging_mode(), pointer_masking);
+    }
+
+    /// Install the Machine-selected ISA profile together with its authoritative
+    /// orthogonal capabilities (`max_paging` and `pointer_masking`), so live/imported
+    /// `satp` and `PMM` fields are sanitized against the actual target capabilities
+    /// without prematurely clobbering `PMM` or skipping epoch invalidation.
+    pub(crate) fn set_isa_with_capabilities(
+        &mut self,
+        isa: crate::isa::IsaProfile,
+        max_paging: crate::isa::MaxPagingMode,
+        pointer_masking: bool,
+    ) {
         self.installed_isa = Some(isa);
         self.epc_ialign32 = !isa.allows_compressed();
         self.fp_enabled = isa.has_fp();
         self.rva23_scalar = isa.has_rva23_scalar();
-        self.max_paging_mode = isa.default_max_paging_mode();
         self.csrs.misa = self.composed_misa.unwrap_or_else(|| isa.misa_value());
         // A profile installed on live state (a fresh Hart, or a test helper
         // that rebuilds the profile) must not keep `FS`/`SD` bits the new
@@ -765,10 +806,11 @@ impl CsrFile {
         let status = self.csrs.mstatus;
         self.csrs.mstatus = self.legal_mstatus(status, status);
         if !self.rva23_scalar {
-            self.csrs.menvcfg &= envcfg::MENVCFG_WRITABLE;
-            self.csrs.senvcfg &= envcfg::SENVCFG_WRITABLE;
+            self.csrs.menvcfg &= envcfg::MENVCFG_WRITABLE | envcfg::PMM;
+            self.csrs.senvcfg &= envcfg::SENVCFG_WRITABLE | envcfg::PMM;
         }
-        self.sanitize_satp_for_max_paging();
+        self.set_max_paging_mode(max_paging);
+        self.set_pointer_masking(pointer_masking);
     }
 
     /// Returns `true` when the selected profile has architectural floating-point state.
@@ -848,6 +890,47 @@ impl CsrFile {
     #[inline]
     pub(crate) const fn pmp_epoch(&self) -> u64 {
         self.pmp_epoch
+    }
+
+    /// True when Pointer Masking (`Smnpm`/`Ssnpm`/`Supm`) is enabled.
+    #[inline]
+    pub const fn pointer_masking(&self) -> bool {
+        self.pointer_masking
+    }
+
+    /// Configures the Pointer Masking capability (`Smnpm`/`Ssnpm`/`Supm`).
+    ///
+    /// Disabling clears `menvcfg.PMM` and `senvcfg.PMM` to `0` and bumps
+    /// `translation_epoch`; any capability change bumps `translation_epoch`
+    /// and latches fast-cache invalidation.
+    pub fn set_pointer_masking(&mut self, enabled: bool) {
+        let pmm_nonzero = !enabled
+            && ((self.csrs.menvcfg & envcfg::PMM) != 0 || (self.csrs.senvcfg & envcfg::PMM) != 0);
+        if !enabled {
+            self.csrs.menvcfg &= !envcfg::PMM;
+            self.csrs.senvcfg &= !envcfg::PMM;
+        }
+        if self.pointer_masking != enabled || pmm_nonzero {
+            self.pointer_masking = enabled;
+            self.translation_epoch = self.translation_epoch.wrapping_add(1);
+            self.pending_fast_cache_invalidation = true;
+        }
+    }
+
+    /// Effective pointer-masking `PMLEN` (`0`, `7`, or `16`) for explicit data
+    /// accesses at `data_priv` (Pointer Masking Spec §17.1.2.6 disables pointer
+    /// masking whenever `mstatus.MXR = 1`, including in Bare mode).
+    #[inline]
+    pub(crate) fn effective_data_pmlen(&self, data_priv: PrivilegeMode) -> u8 {
+        if !self.pointer_masking || (self.csrs.mstatus & mstatus::MXR) != 0 {
+            return 0;
+        }
+        let pmm = match data_priv {
+            PrivilegeMode::Machine => return 0,
+            PrivilegeMode::Supervisor => (self.csrs.menvcfg & envcfg::PMM) >> envcfg::PMM_SHIFT,
+            PrivilegeMode::User => (self.csrs.senvcfg & envcfg::PMM) >> envcfg::PMM_SHIFT,
+        };
+        envcfg::pmm_to_pmlen(pmm)
     }
 
     /// `mstatus` fields software can change in the selected profile.
@@ -1027,27 +1110,41 @@ impl CsrFile {
                 }
             }
             machine::MENVCFG => {
-                let mask = if self.rva23_scalar {
+                let mut mask = if self.rva23_scalar {
                     envcfg::MENVCFG_WRITABLE | envcfg::CBO_MASK | envcfg::PBMTE
                 } else {
                     envcfg::MENVCFG_WRITABLE
                 };
+                if self.pointer_masking {
+                    mask |= envcfg::PMM;
+                }
                 let mut next = value & mask;
                 // CBIE = 0b10 is reserved (WARL); legalize to 0b00.
                 if ((next & envcfg::CBIE) >> envcfg::CBIE_SHIFT) == 0b10 {
                     next &= !envcfg::CBIE;
                 }
+                // PMM = 0b01 is reserved (WARL): retain prior PMM field (matches Sail 0.17.1).
+                if self.pointer_masking && ((value & envcfg::PMM) >> envcfg::PMM_SHIFT) == 0b01 {
+                    next = (next & !envcfg::PMM) | (old & envcfg::PMM);
+                }
                 (addr, next)
             }
             supervisor::SENVCFG => {
-                let mask = if self.rva23_scalar {
+                let mut mask = if self.rva23_scalar {
                     envcfg::SENVCFG_WRITABLE | envcfg::CBO_MASK
                 } else {
                     envcfg::SENVCFG_WRITABLE
                 };
+                if self.pointer_masking {
+                    mask |= envcfg::PMM;
+                }
                 let mut next = value & mask;
                 if ((next & envcfg::CBIE) >> envcfg::CBIE_SHIFT) == 0b10 {
                     next &= !envcfg::CBIE;
+                }
+                // PMM = 0b01 is reserved (WARL): retain prior PMM field (matches Sail 0.17.1).
+                if self.pointer_masking && ((value & envcfg::PMM) >> envcfg::PMM_SHIFT) == 0b01 {
+                    next = (next & !envcfg::PMM) | (old & envcfg::PMM);
                 }
                 (addr, next)
             }
@@ -1390,16 +1487,22 @@ impl CsrFile {
     /// Records translation/fast-cache invalidation epochs triggered by a standard CSR write.
     fn record_csr_write_side_effects(&mut self, target: u16, legal: u64) {
         let pmp_changed = self.is_pmp_csr(target) && self.csrs.get(target) != Some(legal);
+        let pmm_changed = (target == machine::MENVCFG
+            && (self.csrs.menvcfg ^ legal) & envcfg::PMM != 0)
+            || (target == supervisor::SENVCFG && (self.csrs.senvcfg ^ legal) & envcfg::PMM != 0);
         if target == supervisor::SATP
             || (target == machine::MSTATUS
                 && (self.csrs.mstatus ^ legal) & mstatus::TRANSLATION_CONTROL_MASK != 0)
             || (target == machine::MENVCFG && (self.csrs.menvcfg ^ legal) & envcfg::PBMTE != 0)
             || pmp_changed
+            || pmm_changed
         {
             self.translation_epoch = self.translation_epoch.wrapping_add(1);
         }
         if pmp_changed {
             self.pmp_epoch = self.pmp_epoch.wrapping_add(1);
+        }
+        if pmp_changed || pmm_changed {
             self.pending_fast_cache_invalidation = true;
         }
     }

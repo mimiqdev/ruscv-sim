@@ -74,7 +74,7 @@ struct Args {
 enum Commands {
     /// Run a RISC-V ELF program
     #[command(
-        after_help = "Additional opt-in ISA profiles accepted by --isa: `rva23-scalar` (RVA23 non-vector scalar extensions)."
+        after_help = "Additional opt-in ISA profiles accepted by --isa: `rva23-scalar` (RVA23 non-vector scalar extensions), `rva23u64` (RVA23U64 full profile: rva23-scalar + RVV 1.0 VLEN=128 + Zvbb + Zvfhmin + Supm + Sv57)."
     )]
     Run {
         /// Path to the ELF file to execute
@@ -186,17 +186,17 @@ enum Commands {
         rvv: bool,
 
         /// Set RVV `VLEN` in bits (power of two in `128..=65536`, default `128`).
-        /// Requires `--rvv`.
+        /// Requires `--rvv` or `--isa rva23u64`.
         #[arg(long, value_name = "BITS")]
         vlen: Option<u32>,
 
         /// Enable the ratified `Zvbb` 1.0 (Vector Basic Bit-Manipulation) sub-extension.
-        /// Requires `--rvv`.
+        /// Requires `--rvv` or `--isa rva23u64` (included by default in `rva23u64`).
         #[arg(long)]
         zvbb: bool,
 
         /// Enable the ratified `Zvfhmin` 1.0 (Vector Minimal Half-Precision FP) sub-extension.
-        /// Requires `--rvv`.
+        /// Requires `--rvv` or `--isa rva23u64` (included by default in `rva23u64`).
         #[arg(long)]
         zvfhmin: bool,
 
@@ -210,7 +210,7 @@ enum Commands {
         signature_granularity: Option<usize>,
 
         /// Maximum virtual-memory paging mode in `satp.MODE`: `sv39`, `sv48`, or `sv57`
-        /// (defaults to `sv57` for `rva23-scalar`, `sv39` for legacy profiles)
+        /// (defaults to `sv57` for `rva23-scalar` and `rva23u64`, `sv39` for legacy profiles)
         #[arg(long = "max-paging", value_name = "MODE")]
         max_paging: Option<MaxPagingModeArg>,
 
@@ -218,6 +218,17 @@ enum Commands {
         /// granularity `G = 0`; default `0`).
         #[arg(long = "pmp-entries", value_name = "COUNT", default_value = "0")]
         pmp_entries: PmpEntriesArg,
+
+        /// Enable or disable Pointer Masking (`Smnpm`/`Ssnpm`/`Supm`). Defaults to
+        /// `isa.default_pointer_masking()` (`true` for `rva23u64`, `false` otherwise).
+        #[arg(
+            long = "pointer-masking",
+            value_name = "BOOL",
+            require_equals = true,
+            num_args = 0..=1,
+            default_missing_value = "true"
+        )]
+        pointer_masking: Option<PointerMaskingArg>,
     },
 }
 
@@ -250,7 +261,7 @@ impl std::str::FromStr for IsaProfileArg {
     fn from_str(name: &str) -> Result<Self, Self::Err> {
         IsaProfile::parse(name).map(Self).ok_or_else(|| {
             format!(
-                "invalid ISA profile '{name}': expected rv64ima, rv64imac, rv64imafd, rv64imafdc or rva23-scalar"
+                "invalid ISA profile '{name}': expected rv64ima, rv64imac, rv64imafd, rv64imafdc, rva23-scalar or rva23u64"
             )
         })
     }
@@ -279,6 +290,23 @@ impl std::str::FromStr for PmpEntriesArg {
         PmpEntries::parse(name)
             .map(Self)
             .ok_or_else(|| format!("invalid PMP entry count '{name}': expected 0 or 16"))
+    }
+}
+
+/// Approved `--pointer-masking` boolean values.
+#[derive(Debug, Clone, Copy)]
+struct PointerMaskingArg(bool);
+
+impl std::str::FromStr for PointerMaskingArg {
+    type Err = String;
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        match name {
+            "true" | "on" | "1" => Ok(Self(true)),
+            "false" | "off" | "0" => Ok(Self(false)),
+            other => Err(format!(
+                "invalid --pointer-masking value '{other}': expected true/false (or on/off)"
+            )),
+        }
     }
 }
 
@@ -318,6 +346,7 @@ fn main() {
             signature_granularity,
             max_paging,
             pmp_entries,
+            pointer_masking,
         } => {
             if disk_ro && disk.is_none() {
                 eprintln!("error: --disk-ro requires --disk");
@@ -339,16 +368,17 @@ fn main() {
                 eprintln!("error: --load-addr requires --raw");
                 std::process::exit(2);
             }
-            if vlen.is_some() && !rvv {
-                eprintln!("error: --vlen requires --rvv");
+            let has_rvv = rvv || isa.0.has_rva23_vector();
+            if vlen.is_some() && !has_rvv {
+                eprintln!("error: --vlen requires --rvv (or --isa rva23u64)");
                 std::process::exit(2);
             }
-            if zvbb && !rvv {
-                eprintln!("error: --zvbb requires --rvv");
+            if zvbb && !has_rvv {
+                eprintln!("error: --zvbb requires --rvv (or --isa rva23u64)");
                 std::process::exit(2);
             }
-            if zvfhmin && !rvv {
-                eprintln!("error: --zvfhmin requires --rvv");
+            if zvfhmin && !has_rvv {
+                eprintln!("error: --zvfhmin requires --rvv (or --isa rva23u64)");
                 std::process::exit(2);
             }
             if signature_granularity.is_some() && signature.is_none() {
@@ -426,6 +456,7 @@ fn main() {
                     isa: isa.0,
                     max_paging: max_paging.map(|m| m.0),
                     pmp_entries: pmp_entries.0,
+                    pointer_masking: pointer_masking.map(|p| p.0),
                     rvv,
                     vlen: effective_vlen,
                     rvv_features: RvvFeatures { zvbb, zvfhmin },
@@ -484,6 +515,7 @@ struct RunOptions {
     isa: IsaProfile,
     max_paging: Option<MaxPagingMode>,
     pmp_entries: PmpEntries,
+    pointer_masking: Option<bool>,
     rvv: bool,
     vlen: u32,
     rvv_features: RvvFeatures,
@@ -526,8 +558,10 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
     if options.transport == TransportArg::Native
         && !has_boot_options
         && !options.rvv
+        && options.vlen == RVV_DEFAULT_VLEN
         && options.max_paging.is_none()
         && !options.pmp_entries.is_enabled()
+        && options.pointer_masking.is_none()
     {
         return match options.rbb_port {
             Some(port) => load_and_run_file_with_debug_isa(
@@ -555,7 +589,14 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
     config.isa = options.isa;
     config.max_paging_mode = options.max_paging;
     config.pmp_entries = options.pmp_entries;
-    if options.rvv {
+    config.pointer_masking = options.pointer_masking;
+    if options.isa.has_rva23_vector() {
+        if options.vlen != RVV_DEFAULT_VLEN {
+            config = config
+                .with_rvv_with_features(options.vlen, RvvFeatures::RVA23)
+                .map_err(|e| format!("Invalid RVV configuration: {e}"))?;
+        }
+    } else if options.rvv {
         config = config
             .with_rvv_with_features(options.vlen, options.rvv_features)
             .map_err(|e| format!("Invalid RVV configuration: {e}"))?;

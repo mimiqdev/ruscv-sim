@@ -111,6 +111,10 @@ impl OwnedMachine {
     pub(crate) fn pmp_entries(&self) -> crate::isa::PmpEntries {
         self.domain().core.pmp_entries()
     }
+    #[cfg(test)]
+    pub(crate) fn pointer_masking(&self) -> bool {
+        self.domain().core.pointer_masking()
+    }
     pub(crate) fn read_csr(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
         self.domain().core.read_csr(addr)
     }

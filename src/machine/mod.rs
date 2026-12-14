@@ -150,6 +150,10 @@ pub struct MachineConfig {
     /// Configured hardware Physical Memory Protection (PMP) entry count (`Disabled` = 0,
     /// `Sixteen` = 16 entries at granularity `G = 0`). Defaults to `Disabled`.
     pub pmp_entries: PmpEntries,
+    /// Optional override for Pointer Masking (`Smnpm`/`Ssnpm`/`Supm`). When `None`,
+    /// defaults to [`IsaProfile::default_pointer_masking`] (`true` for `Rva23U64`,
+    /// `false` for all other profiles).
+    pub pointer_masking: Option<bool>,
 }
 impl MachineConfig {
     pub fn new(platform: PlatformKind) -> Self {
@@ -175,6 +179,7 @@ impl MachineConfig {
             allow_unbounded_native_extensions: false,
             max_paging_mode: None,
             pmp_entries: PmpEntries::Disabled,
+            pointer_masking: None,
         }
     }
 
@@ -190,6 +195,12 @@ impl MachineConfig {
         self
     }
 
+    /// Explicitly enables or disables Pointer Masking (`Smnpm`/`Ssnpm`/`Supm`).
+    pub fn with_pointer_masking(mut self, enabled: bool) -> Self {
+        self.pointer_masking = Some(enabled);
+        self
+    }
+
     /// Returns the effective maximum paging mode for this configuration.
     pub const fn effective_max_paging_mode(&self) -> MaxPagingMode {
         match self.max_paging_mode {
@@ -198,10 +209,26 @@ impl MachineConfig {
         }
     }
 
+    /// Returns the effective Pointer Masking capability for this configuration.
+    pub const fn effective_pointer_masking(&self) -> bool {
+        match self.pointer_masking {
+            Some(enabled) => enabled,
+            None => self.isa.default_pointer_masking(),
+        }
+    }
+
     /// Enables the ratified RISC-V Vector 1.0 (`V`) extension with the given
     /// `vlen` in bits (power of two in `128..=65536`).
+    ///
+    /// When `self.isa` is `Rva23U64`, mandatory `Zvbb` and `Zvfhmin` features
+    /// are preserved while overriding `VLEN`.
     pub fn with_rvv(mut self, vlen: u32) -> Result<Self, crate::ext::ExtensionConfigError> {
-        self.extensions.push(crate::ext::rvv_extension(vlen)?);
+        let ext = if self.isa.has_rva23_vector() {
+            crate::ext::rvv_rva23_extension(vlen)?
+        } else {
+            crate::ext::rvv_extension(vlen)?
+        };
+        self.extensions.push(ext);
         Ok(self)
     }
 
@@ -628,6 +655,7 @@ impl Installed {
         core.set_max_paging_mode_unchecked(effective_max_paging);
         core.set_pmp_entries(config.pmp_entries);
         core.install_composed_registry(config.isa, registry);
+        core.set_pointer_masking(config.effective_pointer_masking());
         core.set_ram_window(image.base_addr(), platform.ram_size());
         core.set_ram_tohost_window(
             platform
@@ -2013,3 +2041,6 @@ impl Drop for DebugSessionGuard {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod supm_tests;

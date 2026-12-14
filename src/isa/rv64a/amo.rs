@@ -41,7 +41,7 @@ pub(crate) fn exec_amo_rmw(
     let rs2 = instr.rs2.ok_or(ExecuteError::InvalidOperation)? as usize;
     let rd = instr.rd.ok_or(ExecuteError::InvalidOperation)? as usize;
 
-    let addr = state.regs[rs1];
+    let addr = state.mask_data_address(state.regs[rs1]);
     let operand = state.regs[rs2].to_le_bytes();
 
     let (old, new) = match width {

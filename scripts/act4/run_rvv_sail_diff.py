@@ -25,7 +25,7 @@ from provision import REPO_ROOT, load_pins, provision_all  # noqa: E402
 
 GUESTS_DIR = SCRIPTS_DIR / "rvv_diff_tests"
 SUPPORTED_VLENS = (128, 256)
-GCC_MARCH = "rv64gcv_zba_zbb_zbs_zicond_zfa_zfhmin_zvbb_zvfhmin"
+GCC_MARCH = "rv64gcv_zba_zbb_zbs_zicond_zfa_zfhmin_zicbom_zicboz_zvbb_zvfhmin"
 GCC_MABI = "lp64d"
 DEFAULT_MAX_CYCLES = 2_000_000
 DEFAULT_HOST_TIMEOUT_S = 60
@@ -40,7 +40,7 @@ def vlen_to_exp(vlen: int) -> int:
 
 
 def derive_rvv_sail_config(template_text: str, vlen: int) -> dict:
-    """Derive a Sail 0.17.1 config matching `ruscv-sim --isa rva23-scalar --rvv --vlen <N> --zvbb --zvfhmin`."""
+    """Derive a Sail 0.17.1 config matching `ruscv-sim --isa rva23u64 --vlen <N>`."""
     vlen_exp = vlen_to_exp(vlen)
     overrides = {
         "memory": {
@@ -65,6 +65,8 @@ def derive_rvv_sail_config(template_text: str, vlen: int) -> dict:
             "Zicond": {"supported": True},
             "Zfa": {"supported": True},
             "Zfhmin": {"supported": True},
+            "Zicbom": {"supported": True},
+            "Zicboz": {"supported": True},
             "Zvbb": {"supported": True},
             "Zvfhmin": {"supported": True},
             "Zicclsm": {"supported": True},
@@ -73,7 +75,20 @@ def derive_rvv_sail_config(template_text: str, vlen: int) -> dict:
             "S": {"supported": True},
             "Svbare": {"supported": True},
             "Sv39": {"supported": True},
+            "Sv48": {"supported": True},
+            "Sv57": {"supported": True},
             "Svadu": {"supported": True},
+            "Svpbmt": {"supported": True},
+            "Smnpm": {
+                "supported": True,
+                "supported_pmlen_7": True,
+                "supported_pmlen_16": True,
+            },
+            "Ssnpm": {
+                "supported": True,
+                "supported_pmlen_7": True,
+                "supported_pmlen_16": True,
+            },
             "V": {
                 "support_level": "Full",
                 "vlen_exp": vlen_exp,
@@ -326,12 +341,9 @@ def run_dut_guest(
         "run",
         str(elf_path.resolve()),
         "--isa",
-        "rva23-scalar",
-        "--rvv",
+        "rva23u64",
         "--vlen",
         str(vlen),
-        "--zvbb",
-        "--zvfhmin",
         "--max-cycles",
         str(max_cycles),
         "--signature",
@@ -390,10 +402,11 @@ def evaluate_rvv_report(
     return {
         "schema_version": 1,
         "suite": f"rvv-sail-vlen{vlen}",
-        "isa_profile": "rva23-scalar",
+        "isa_profile": "rva23u64",
         "rvv": True,
         "zvbb": True,
         "zvfhmin": True,
+        "pointer_masking": True,
         "vlen": vlen,
         "sail_version": sail_version,
         "gcc_version": gcc_version,
