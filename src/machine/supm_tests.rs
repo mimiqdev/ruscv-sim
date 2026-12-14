@@ -154,6 +154,84 @@ fn set_hart_state_syncs_pointer_masking_and_clears_pmm_when_disabled() {
 }
 
 #[test]
+fn set_hart_state_cross_isa_preserves_or_clears_pmm_with_epoch_bump() {
+    let image =
+        Arc::new(LoadImage::from_raw_binary(BASE, BASE, &elf::nop().to_le_bytes()).unwrap());
+
+    // Source state originates from Rva23U64 with non-zero PMM in both menvcfg and senvcfg.
+    let mut src_cfg = MachineConfig::new(PlatformKind::Native);
+    src_cfg.isa = IsaProfile::Rva23U64;
+    let src_machine = Machine::new(src_cfg);
+    src_machine.install(image.clone()).unwrap();
+    let mut imported = src_machine.inspect().unwrap().hart;
+    imported
+        .csr
+        .write_as_machine(machine::MENVCFG, 3u64 << envcfg::PMM_SHIFT)
+        .unwrap();
+    imported
+        .csr
+        .write_as_machine(supervisor::SENVCFG, 2u64 << envcfg::PMM_SHIFT)
+        .unwrap();
+    let prev_epoch = imported.csr.translation_epoch();
+
+    // Case A: cross-ISA import onto Rva23Scalar with orthogonal pointer_masking = true
+    // MUST preserve imported PMM bits instead of wiping them via Rva23Scalar's default.
+    let mut dst_enabled_cfg = MachineConfig::new(PlatformKind::Native).with_pointer_masking(true);
+    dst_enabled_cfg.isa = IsaProfile::Rva23Scalar;
+    let dst_enabled = Machine::new(dst_enabled_cfg);
+    dst_enabled.install(image.clone()).unwrap();
+    dst_enabled.set_hart_state(imported.clone()).unwrap();
+
+    let after_enabled = dst_enabled.inspect().unwrap().hart;
+    assert!(after_enabled.csr.pointer_masking());
+    assert_eq!(
+        after_enabled.csr.read_as_machine(machine::MENVCFG).unwrap() & envcfg::PMM,
+        3u64 << envcfg::PMM_SHIFT,
+        "cross-ISA import onto pointer_masking=true must preserve menvcfg.PMM"
+    );
+    assert_eq!(
+        after_enabled
+            .csr
+            .read_as_machine(supervisor::SENVCFG)
+            .unwrap()
+            & envcfg::PMM,
+        2u64 << envcfg::PMM_SHIFT,
+        "cross-ISA import onto pointer_masking=true must preserve senvcfg.PMM"
+    );
+
+    // Case B: cross-ISA import onto Rva23Scalar with pointer_masking = false
+    // MUST clear PMM AND bump translation_epoch (> prev_epoch).
+    let mut dst_disabled_cfg = MachineConfig::new(PlatformKind::Native);
+    dst_disabled_cfg.isa = IsaProfile::Rva23Scalar;
+    let dst_disabled = Machine::new(dst_disabled_cfg);
+    dst_disabled.install(image).unwrap();
+    dst_disabled.set_hart_state(imported).unwrap();
+
+    let after_disabled = dst_disabled.inspect().unwrap().hart;
+    assert!(!after_disabled.csr.pointer_masking());
+    assert_eq!(
+        after_disabled
+            .csr
+            .read_as_machine(machine::MENVCFG)
+            .unwrap()
+            & envcfg::PMM,
+        0
+    );
+    assert_eq!(
+        after_disabled
+            .csr
+            .read_as_machine(supervisor::SENVCFG)
+            .unwrap()
+            & envcfg::PMM,
+        0
+    );
+    assert!(
+        after_disabled.csr.translation_epoch() > prev_epoch,
+        "cross-ISA PMM downgrade must bump translation_epoch"
+    );
+}
+
+#[test]
 fn fast_batch_vs_single_step_parity_across_bare_mprv_sv39_and_sv48() {
     #[derive(Clone, Copy)]
     enum Scenario {

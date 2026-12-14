@@ -771,16 +771,31 @@ impl CsrFile {
     /// FP profiles add `misa.F`/`misa.D` and make `mstatus.FS`/`SD` live
     /// (contract D3/D6). `misa` remains read-only; the profile never changes at
     /// run time.
+    #[cfg(test)]
     pub(crate) fn set_isa(&mut self, isa: crate::isa::IsaProfile) {
         let isa_changed = self.installed_isa != Some(isa);
+        let pointer_masking = if isa_changed {
+            isa.default_pointer_masking()
+        } else {
+            self.pointer_masking
+        };
+        self.set_isa_with_capabilities(isa, isa.default_max_paging_mode(), pointer_masking);
+    }
+
+    /// Install the Machine-selected ISA profile together with its authoritative
+    /// orthogonal capabilities (`max_paging` and `pointer_masking`), so live/imported
+    /// `satp` and `PMM` fields are sanitized against the actual target capabilities
+    /// without prematurely clobbering `PMM` or skipping epoch invalidation.
+    pub(crate) fn set_isa_with_capabilities(
+        &mut self,
+        isa: crate::isa::IsaProfile,
+        max_paging: crate::isa::MaxPagingMode,
+        pointer_masking: bool,
+    ) {
         self.installed_isa = Some(isa);
         self.epc_ialign32 = !isa.allows_compressed();
         self.fp_enabled = isa.has_fp();
         self.rva23_scalar = isa.has_rva23_scalar();
-        self.max_paging_mode = isa.default_max_paging_mode();
-        if isa_changed {
-            self.pointer_masking = isa.default_pointer_masking();
-        }
         self.csrs.misa = self.composed_misa.unwrap_or_else(|| isa.misa_value());
         // A profile installed on live state (a fresh Hart, or a test helper
         // that rebuilds the profile) must not keep `FS`/`SD` bits the new
@@ -791,11 +806,8 @@ impl CsrFile {
             self.csrs.menvcfg &= envcfg::MENVCFG_WRITABLE | envcfg::PMM;
             self.csrs.senvcfg &= envcfg::SENVCFG_WRITABLE | envcfg::PMM;
         }
-        if !self.pointer_masking {
-            self.csrs.menvcfg &= !envcfg::PMM;
-            self.csrs.senvcfg &= !envcfg::PMM;
-        }
-        self.sanitize_satp_for_max_paging();
+        self.set_max_paging_mode(max_paging);
+        self.set_pointer_masking(pointer_masking);
     }
 
     /// Returns `true` when the selected profile has architectural floating-point state.

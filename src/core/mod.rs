@@ -807,10 +807,10 @@ impl RiscvCore {
         self.state
             .csr
             .set_extension_layout(composed_misa, has_vector_vs, xs_bits);
-        self.state.csr.set_isa(isa);
-        self.state.csr.set_max_paging_mode(self.max_paging_mode);
+        self.state
+            .csr
+            .set_isa_with_capabilities(isa, self.max_paging_mode, self.pointer_masking);
         self.state.csr.set_pmp_entries(self.pmp_entries);
-        self.state.csr.set_pointer_masking(self.pointer_masking);
         self.invalidate_fast_cache();
         self.invalidate_tlb();
     }
@@ -877,7 +877,11 @@ impl RiscvCore {
             self.state
                 .csr
                 .set_extension_layout(expected_misa, expected_vs, expected_xs);
-            self.state.csr.set_isa(self.isa);
+            self.state.csr.set_isa_with_capabilities(
+                self.isa,
+                self.max_paging_mode,
+                self.pointer_masking,
+            );
         } else if self.state.csr.xs_bits() != expected_xs {
             self.state.csr.set_xs_bits(expected_xs);
         }
@@ -1117,9 +1121,11 @@ impl RiscvCore {
                 if reg.isa() == isa {
                     self.isa = isa;
                     self.debug.compressed = isa.allows_compressed();
-                    self.state.csr.set_isa(isa);
-                    self.state.csr.set_max_paging_mode(self.max_paging_mode);
-                    self.state.csr.set_pointer_masking(self.pointer_masking);
+                    self.state.csr.set_isa_with_capabilities(
+                        isa,
+                        self.max_paging_mode,
+                        self.pointer_masking,
+                    );
                     self.invalidate_fast_cache();
                     return Ok(());
                 }
@@ -3451,10 +3457,12 @@ impl RiscvCore {
         self.state
             .csr
             .set_extension_layout(composed_misa, has_vector_vs, xs_bits);
-        self.state.csr.set_isa(self.isa);
-        self.state.csr.set_max_paging_mode(self.max_paging_mode);
+        self.state.csr.set_isa_with_capabilities(
+            self.isa,
+            self.max_paging_mode,
+            self.pointer_masking,
+        );
         self.state.csr.set_pmp_entries(self.pmp_entries);
-        self.state.csr.set_pointer_masking(self.pointer_masking);
         self.observed_before_ext = None;
         self.base_addr = base_addr;
         self.wfi_wait = false;

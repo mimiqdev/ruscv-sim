@@ -1446,14 +1446,15 @@ impl RiscvCore {
         if self.physical_permission_checker.is_some() {
             return FastBatchOutcome::ZERO;
         }
-        if self.state.csr.take_fast_cache_invalidation() {
-            self.invalidate_fast_cache();
-        }
-        // Sync CSR privilege mirror once at batch entry.
+        // Sync CSR privilege mirror and extension/capability metadata first so any
+        // capability downgrade invalidation latched by sync takes effect immediately.
         if self.state.csr.get_privilege() != self.state.privilege {
             self.state.csr.set_privilege(self.state.privilege);
         }
         self.sync_csr_extension_metadata();
+        if self.state.csr.take_fast_cache_invalidation() {
+            self.invalidate_fast_cache();
+        }
 
         let fetch_priv = self.translation_privilege(AccessKind::Fetch);
         let data_priv = self.translation_privilege(AccessKind::Load);
