@@ -751,23 +751,13 @@ impl RiscvCore {
         }
         if enabled {
             if let Some(reg) = &self.extensions {
-                let caller_exts = reg.caller_extensions().to_vec();
-                let route = reg.route();
-                let built = crate::ext::ExtensionRegistry::build_with_capabilities(
+                crate::ext::oracle::validate_extensions_with_capabilities(
                     self.isa,
                     self.max_paging_mode,
                     true,
-                    route,
-                    caller_exts,
+                    reg.route(),
+                    reg.extensions(),
                 )?;
-                let installed = if built.is_empty() {
-                    None
-                } else {
-                    Some(Arc::new(built))
-                };
-                self.svinval = true;
-                self.install_composed_registry(self.isa, installed);
-                return Ok(());
             }
         }
         self.set_svinval_unchecked(enabled);

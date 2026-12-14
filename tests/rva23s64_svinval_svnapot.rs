@@ -897,4 +897,28 @@ fn svinval_encoding_oracle_rejects_shadowing_claims_on_machine_and_core_transiti
     core.set_svinval(true)
         .expect("adjacent legal claims must remain accepted");
     assert!(core.svinval());
+
+    // 4. Enabling Svinval on a live Rva23U64 core preserves live RVV extension state
+    //    (does NOT reinitialize ext_states via install_composed_registry).
+    let mem_rvv: Arc<Mutex<dyn ruscv_sim::memory::MemoryInterface + Send + Sync>> =
+        Arc::new(Mutex::new(SimpleMemory::new(0x1000)));
+    let mut rvv_core = RiscvCore::new(mem_rvv.clone(), mem_rvv);
+    rvv_core
+        .compose_isa(IsaProfile::Rva23U64, Vec::new(), CompositionRoute::Bounded)
+        .unwrap();
+    rvv_core
+        .state_mut()
+        .csr
+        .write_as_machine(ruscv_sim::csr::machine::MSTATUS, 1 << 9) // VS = Initial
+        .unwrap();
+    // Write non-zero vstart (0x008) to verify live RVV extension state survives set_svinval(true).
+    rvv_core.write_csr_as_machine(0x008, 7).unwrap();
+    assert_eq!(rvv_core.read_csr_as_machine(0x008).unwrap(), 7);
+    rvv_core.set_svinval(true).unwrap();
+    assert!(rvv_core.svinval());
+    assert_eq!(
+        rvv_core.read_csr_as_machine(0x008).unwrap(),
+        7,
+        "set_svinval(true) must preserve live RVV extension state"
+    );
 }
