@@ -285,10 +285,6 @@ impl IsaExtension for RvvExtension {
             },
         })
     }
-
-    fn ratified_rvv_features(&self) -> Option<RvvFeatures> {
-        Some(self.features)
-    }
 }
 
 /// Returns a shared handle to a ratified RVV 1.0 module with the requested `vlen` (`128..=65536`).

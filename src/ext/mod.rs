@@ -1078,7 +1078,7 @@ pub trait ExtensionHost {
 }
 
 /// Pluggable ISA and/or CSR extension trait (ADR-0005).
-pub trait IsaExtension: Send + Sync + fmt::Debug {
+pub trait IsaExtension: Any + Send + Sync + fmt::Debug {
     /// Returns the immutable composition-time descriptor for this extension.
     fn descriptor(&self) -> &ExtensionDescriptor;
 
@@ -1148,14 +1148,6 @@ pub trait IsaExtension: Send + Sync + fmt::Debug {
         _ctx: CsrAccessContext,
     ) -> Result<CsrWriteOutcome, CsrError> {
         Err(CsrError::InvalidAddress(addr))
-    }
-
-    /// Internal capability marker for built-in ratified `RvvExtension` recipe
-    /// replacement (`Rva23U64` VLEN override). Returns `None` for all other
-    /// extensions so unrelated modules named `"rvv"` cannot strip the preset.
-    #[doc(hidden)]
-    fn ratified_rvv_features(&self) -> Option<RvvFeatures> {
-        None
     }
 }
 
@@ -1339,17 +1331,16 @@ impl ExtensionRegistry {
     ) -> Result<Self, ExtensionConfigError> {
         let mut extensions = isa.builtin_extensions();
         // When an ISA profile bundles a built-in RVV module (`Rva23U64`), only a
-        // caller-supplied ratified `RvvExtension` that preserves all mandatory
-        // RVA23 vector sub-extensions (`Zvbb` + `Zvfhmin`, e.g. `--vlen 256`)
-        // replaces the default built-in `rvv@1.0`. Unrelated extensions named
-        // `"rvv"` or incomplete RVV modules without `Zvbb`/`Zvfhmin` are NOT
-        // permitted to strip the preset and fail validation transactionally.
-        if isa.has_rva23_vector()
-            && caller_extensions
-                .iter()
-                .any(|ext| ext.ratified_rvv_features() == Some(RvvFeatures::RVA23))
-        {
-            extensions.retain(|ext| ext.ratified_rvv_features().is_none());
+        // concrete ratified `RvvExtension` (verified via unforgeable `Any` downcast)
+        // that preserves all mandatory RVA23 vector sub-extensions (`Zvbb` + `Zvfhmin`,
+        // e.g. `--vlen 256`) replaces the default built-in `rvv@1.0`.
+        let is_ratified_rva23_rvv = |ext: &Arc<dyn IsaExtension>| {
+            (ext.as_ref() as &dyn Any)
+                .downcast_ref::<rvv::RvvExtension>()
+                .is_some_and(|rvv| rvv.features() == RvvFeatures::RVA23)
+        };
+        if isa.has_rva23_vector() && caller_extensions.iter().any(is_ratified_rva23_rvv) {
+            extensions.retain(|ext| !is_ratified_rva23_rvv(ext));
         }
         let builtin_count = extensions.len();
         extensions.extend(caller_extensions);
