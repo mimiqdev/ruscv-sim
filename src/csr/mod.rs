@@ -771,7 +771,10 @@ impl CsrFile {
     /// FP profiles add `misa.F`/`misa.D` and make `mstatus.FS`/`SD` live
     /// (contract D3/D6). `misa` remains read-only; the profile never changes at
     /// run time.
-    #[cfg(test)]
+    /// Convenience wrapper using `isa`'s default paging/pointer-masking capabilities
+    /// (retained for unit tests and Stage 6 mutation controls; `RiscvCore` uses
+    /// [`Self::set_isa_with_capabilities`]).
+    #[allow(dead_code)]
     pub(crate) fn set_isa(&mut self, isa: crate::isa::IsaProfile) {
         let isa_changed = self.installed_isa != Some(isa);
         let pointer_masking = if isa_changed {
