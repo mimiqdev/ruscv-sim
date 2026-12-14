@@ -1329,6 +1329,17 @@ impl ExtensionRegistry {
         route: CompositionRoute,
         caller_extensions: Vec<Arc<dyn IsaExtension>>,
     ) -> Result<Self, ExtensionConfigError> {
+        Self::build_with_capabilities(isa, max_paging, false, route, caller_extensions)
+    }
+
+    /// Builds and validates an [`ExtensionRegistry`] for `(isa, max_paging, svinval, route)`.
+    pub fn build_with_capabilities(
+        isa: IsaProfile,
+        max_paging: crate::isa::MaxPagingMode,
+        svinval: bool,
+        route: CompositionRoute,
+        caller_extensions: Vec<Arc<dyn IsaExtension>>,
+    ) -> Result<Self, ExtensionConfigError> {
         let mut extensions = isa.builtin_extensions();
         // When an ISA profile bundles a built-in RVV module (`Rva23U64`), only a
         // concrete ratified `RvvExtension` (verified via unforgeable `Any` downcast)
@@ -1344,7 +1355,13 @@ impl ExtensionRegistry {
         }
         let builtin_count = extensions.len();
         extensions.extend(caller_extensions);
-        oracle::validate_extensions_with_paging(isa, max_paging, route, &extensions)?;
+        oracle::validate_extensions_with_capabilities(
+            isa,
+            max_paging,
+            svinval,
+            route,
+            &extensions,
+        )?;
 
         let mut csr_map = Box::new([None; 4096]);
         let mut claims_16 = Vec::new();

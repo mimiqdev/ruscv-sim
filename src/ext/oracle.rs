@@ -279,6 +279,13 @@ const BASE_RV64IMA_32: &[(u32, u32)] = &[
     (0xF800_607F, 0xE000_202F), // AMOMAXU.{W,D}
 ];
 
+/// Exact-encoding `(mask, match_bits)` patterns occupied by `Svinval` 1.0 when enabled.
+const BASE_SVINVAL_32: &[(u32, u32)] = &[
+    (0xFE00_7FFF, 0x1600_0073), // SINVAL.VMA (funct7=0b0001011, funct3=0, rd=0)
+    (0xFFFF_FFFF, 0x1800_0073), // SFENCE.W.INVAL
+    (0xFFFF_FFFF, 0x1810_0073), // SFENCE.INVAL.IR
+];
+
 /// Exact-encoding `(mask, match_bits)` patterns occupied by RV64F + RV64D (`isa.has_fp()`).
 const BASE_FD_32: &[(u32, u32)] = &[
     // LOAD-FP: FLW (funct3=2), FLD (funct3=3)
@@ -326,6 +333,16 @@ const BASE_FD_32: &[(u32, u32)] = &[
 /// Checks whether a 16-bit or 32-bit encoding claim overlaps ANY exact encoding occupied by `isa`.
 /// Returns an example colliding instruction word if a collision exists.
 pub fn find_base_encoding_collision(isa: IsaProfile, claim: EncodingClaim) -> Option<u32> {
+    find_base_encoding_collision_with_svinval(isa, false, claim)
+}
+
+/// Checks whether `claim` collides with any instruction decoded by the primary
+/// base/FP/compressed/Svinval decoder for `(isa, svinval)`.
+pub fn find_base_encoding_collision_with_svinval(
+    isa: IsaProfile,
+    svinval: bool,
+    claim: EncodingClaim,
+) -> Option<u32> {
     match claim.length {
         InstructionLength::Len16 => {
             if !isa.allows_compressed() {
@@ -359,6 +376,13 @@ pub fn find_base_encoding_collision(isa: IsaProfile, claim: EncodingClaim) -> Op
                     }
                 }
             }
+            if svinval {
+                for &(m, v) in BASE_SVINVAL_32 {
+                    if let Some(ex) = pattern_overlap_example(claim.mask, claim.match_bits, m, v) {
+                        return Some(ex);
+                    }
+                }
+            }
             None
         }
     }
@@ -381,9 +405,22 @@ pub(crate) fn validate_extensions(
 }
 
 /// Validates a list of extensions against ADR-0005 §2.1.4–2.1.6 rules for `(isa, max_paging)`.
+#[allow(dead_code)]
 pub(crate) fn validate_extensions_with_paging(
     isa: IsaProfile,
     max_paging: MaxPagingMode,
+    route: CompositionRoute,
+    extensions: &[Arc<dyn IsaExtension>],
+) -> Result<(), ExtensionConfigError> {
+    validate_extensions_with_capabilities(isa, max_paging, false, route, extensions)
+}
+
+/// Validates a list of extensions against ADR-0005 §2.1.4–2.1.6 rules for
+/// `(isa, max_paging, svinval)`.
+pub(crate) fn validate_extensions_with_capabilities(
+    isa: IsaProfile,
+    max_paging: MaxPagingMode,
+    svinval: bool,
     route: CompositionRoute,
     extensions: &[Arc<dyn IsaExtension>],
 ) -> Result<(), ExtensionConfigError> {
@@ -579,7 +616,9 @@ pub(crate) fn validate_extensions_with_paging(
             }
 
             // Check against authoritative base-profile exact-encoding oracle.
-            if let Some(example_word) = find_base_encoding_collision(isa, claim) {
+            if let Some(example_word) =
+                find_base_encoding_collision_with_svinval(isa, svinval, claim)
+            {
                 return Err(ExtensionConfigError::BaseEncodingCollision {
                     ext: ext_label,
                     claim_index: claim_idx,

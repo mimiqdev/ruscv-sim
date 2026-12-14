@@ -76,6 +76,7 @@ fn setup_core(
         .with_max_paging_mode(max_paging)
         .expect("set max paging")
         .with_svinval(svinval)
+        .expect("set svinval")
         .with_svnapot(svnapot);
     core.reset(PROG_PA, RAM_BASE);
     core.set_ram_window(RAM_BASE, RAM_SIZE);
@@ -84,7 +85,7 @@ fn setup_core(
     core.attach_native_ram_handle(ram.clone());
     core.compose_isa_with_paging(isa, max_paging, Vec::new(), CompositionRoute::Bounded)
         .expect("compose isa");
-    core.set_svinval(svinval);
+    core.set_svinval(svinval).expect("set svinval");
     core.set_svnapot(svnapot);
     (core, ram)
 }
@@ -490,21 +491,7 @@ fn software_tlb_svnapot_64k_admit_lookup_invalidate_and_epoch_toggle() {
         )
         .is_none());
 
-    // Verify SFENCE.VMA at another offset in the 64 KiB window also evicts it.
-    assert!(tlb.admit(
-        DATA_VA,
-        0,
-        PrivilegeMode::Supervisor,
-        false,
-        false,
-        AccessKind::Store,
-        napot_pte,
-        16,
-        &[],
-    ));
-    let _ = sfence_vma(0, 0);
-
-    // Re-admit and verify toggling svnapot_enabled=false via sync_epochs invalidates.
+    // Verify toggling svnapot_enabled=false via sync_epochs invalidates.
     assert!(tlb.admit(
         DATA_VA,
         0,
@@ -527,6 +514,119 @@ fn software_tlb_svnapot_64k_admit_lookup_invalidate_and_epoch_toggle() {
             AccessKind::Store
         )
         .is_none());
+}
+
+#[test]
+fn sfence_vma_and_sinval_vma_evict_warm_svnapot_64k_entry_without_pte_writes() {
+    for use_sinval in [false, true] {
+        const L1_PPN: u64 = 0x80011;
+        const L0_PPN: u64 = 0x80012;
+        let (mut core, ram) = setup_core(IsaProfile::Rva23Scalar, MaxPagingMode::Sv39, true, true);
+        let napot_ppn = (DATA_PA >> 12) | 0b1000;
+        let napot_pte =
+            (1u64 << 63) | (napot_ppn << 10) | flags::R | flags::W | flags::A | flags::D | flags::V;
+
+        // Identity 1 GiB superpage for code at RAM_BASE, plus 64 KiB NAPOT at DATA_VA.
+        write_pte(
+            &ram,
+            ROOT_PPN,
+            (RAM_BASE >> 30) & 0x1FF,
+            ((RAM_BASE >> 12) << 10)
+                | flags::R
+                | flags::W
+                | flags::X
+                | flags::A
+                | flags::D
+                | flags::V,
+        );
+        write_pte(
+            &ram,
+            ROOT_PPN,
+            (DATA_VA >> 30) & 0x1FF,
+            (L1_PPN << 10) | flags::V,
+        );
+        write_pte(
+            &ram,
+            L1_PPN,
+            (DATA_VA >> 21) & 0x1FF,
+            (L0_PPN << 10) | flags::V,
+        );
+        let base_vpn0 = (DATA_VA >> 12) & 0x1FF;
+        for i in 0..16u64 {
+            write_pte(&ram, L0_PPN, base_vpn0 + i, napot_pte);
+        }
+        ram.lock()
+            .unwrap()
+            .write_dword(DATA_PA - RAM_BASE, 0xABCD_1234_5678_EF01)
+            .unwrap();
+
+        // Program:
+        //   0x00: ld x5, 0(x6)               # load DATA_VA (warms 64 KiB entry)
+        //   0x04: sfence.vma x7, x0  OR  sinval.vma x7, x0   # x7 = DATA_VA + 0x7000 (another subpage)
+        let fence_insn = if use_sinval {
+            sinval_vma(7, 0)
+        } else {
+            sfence_vma(7, 0)
+        };
+        ram.lock()
+            .unwrap()
+            .write_word(PROG_PA - RAM_BASE, ld(5, 6, 0))
+            .unwrap();
+        ram.lock()
+            .unwrap()
+            .write_word(PROG_PA + 4 - RAM_BASE, fence_insn)
+            .unwrap();
+
+        core.state_mut()
+            .csr
+            .write(supervisor::SATP, (SATP_MODE_SV39 << 60) | ROOT_PPN)
+            .unwrap();
+        core.state_mut().privilege = PrivilegeMode::Supervisor;
+        core.state_mut()
+            .csr
+            .set_privilege(PrivilegeMode::Supervisor);
+        core.state_mut().regs[6] = DATA_VA;
+        core.state_mut().regs[7] = DATA_VA + 0x7000;
+
+        // 1. Warm the 64 KiB NAPOT entry on first load.
+        core.state_mut().pc = PROG_PA;
+        assert!(matches!(
+            core.step_outcome(),
+            StepOutcome::InstructionRetired(_)
+        ));
+        assert_eq!(core.state().regs[5], 0xABCD_1234_5678_EF01);
+        let stats_warm = core.software_tlb_stats().unwrap();
+
+        // 2. Second load hits TLB (0 new misses).
+        core.state_mut().pc = PROG_PA;
+        assert!(matches!(
+            core.step_outcome(),
+            StepOutcome::InstructionRetired(_)
+        ));
+        let stats_hit = core.software_tlb_stats().unwrap();
+        assert_eq!(stats_hit.misses, stats_warm.misses);
+        assert!(stats_hit.hits > stats_warm.hits);
+
+        // 3. Execute SFENCE.VMA / SINVAL.VMA targeting another constituent page (DATA_VA + 0x7000)
+        //    WITHOUT touching any PTEs in RAM.
+        core.state_mut().pc = PROG_PA + 4;
+        assert!(matches!(
+            core.step_outcome(),
+            StepOutcome::InstructionRetired(_)
+        ));
+
+        // 4. Reload DATA_VA: must MISS in SoftwareTlb because the 64 KiB entry was evicted!
+        core.state_mut().pc = PROG_PA;
+        assert!(matches!(
+            core.step_outcome(),
+            StepOutcome::InstructionRetired(_)
+        ));
+        let stats_after = core.software_tlb_stats().unwrap();
+        assert!(
+            stats_after.misses > stats_hit.misses,
+            "use_sinval={use_sinval}: expected 64 KiB NAPOT TLB entry to be evicted by fence on constituent subpage"
+        );
+    }
 }
 
 #[test]

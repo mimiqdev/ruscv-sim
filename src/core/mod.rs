@@ -733,19 +733,55 @@ impl RiscvCore {
         self.svinval
     }
 
-    /// Builder helper enabling or disabling `Svinval` 1.0.
-    pub fn with_svinval(mut self, enabled: bool) -> Self {
-        self.set_svinval(enabled);
-        self
+    /// Builder helper enabling or disabling `Svinval` 1.0, transactionally
+    /// re-validating any installed extension registry against Svinval's
+    /// primary-decoder encodings (ADR-0005 §2.1.4).
+    pub fn with_svinval(mut self, enabled: bool) -> Result<Self, crate::ext::ExtensionConfigError> {
+        self.set_svinval(enabled)?;
+        Ok(self)
     }
 
-    /// Configures `Svinval` 1.0, synchronizing `CsrFile` and flushing the fast-path
-    /// block cache when the capability changes.
-    pub fn set_svinval(&mut self, enabled: bool) {
+    /// Configures `Svinval` 1.0, transactionally re-validating any installed
+    /// extension registry against Svinval's primary-decoder encodings before
+    /// mutating state, and flushing translation/fast-path caches on change.
+    pub fn set_svinval(&mut self, enabled: bool) -> Result<(), crate::ext::ExtensionConfigError> {
+        if self.svinval == enabled {
+            self.state.csr.set_svinval(enabled);
+            return Ok(());
+        }
+        if enabled {
+            if let Some(reg) = &self.extensions {
+                let caller_exts = reg.caller_extensions().to_vec();
+                let route = reg.route();
+                let built = crate::ext::ExtensionRegistry::build_with_capabilities(
+                    self.isa,
+                    self.max_paging_mode,
+                    true,
+                    route,
+                    caller_exts,
+                )?;
+                let installed = if built.is_empty() {
+                    None
+                } else {
+                    Some(Arc::new(built))
+                };
+                self.svinval = true;
+                self.install_composed_registry(self.isa, installed);
+                return Ok(());
+            }
+        }
+        self.set_svinval_unchecked(enabled);
+        Ok(())
+    }
+
+    /// Pre-validated internal setter used during `Machine` construction where
+    /// `ExtensionRegistry::build_with_capabilities` has already validated `enabled`.
+    pub(crate) fn set_svinval_unchecked(&mut self, enabled: bool) {
         if self.svinval != enabled {
             self.svinval = enabled;
             self.state.csr.set_svinval(enabled);
             self.invalidate_fast_cache();
+            self.invalidate_tlb();
         } else {
             self.state.csr.set_svinval(enabled);
         }
@@ -820,9 +856,10 @@ impl RiscvCore {
         caller_extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
         route: crate::ext::CompositionRoute,
     ) -> Result<(), crate::ext::ExtensionConfigError> {
-        let built = crate::ext::ExtensionRegistry::build_with_paging(
+        let built = crate::ext::ExtensionRegistry::build_with_capabilities(
             isa,
             max_paging,
+            self.svinval,
             route,
             caller_extensions,
         )?;

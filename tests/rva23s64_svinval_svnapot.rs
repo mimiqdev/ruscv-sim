@@ -754,3 +754,147 @@ fn cli_svinval_and_svnapot_flags() {
         String::from_utf8_lossy(&out_svnapot_on.stderr)
     );
 }
+
+#[test]
+fn svinval_encoding_oracle_rejects_shadowing_claims_on_machine_and_core_transitions() {
+    use ruscv_sim::ext::oracle::find_base_encoding_collision_with_svinval;
+    use ruscv_sim::ext::{
+        CompositionRoute, ContextStatusClass, EncodingClaim, ExtensionClass, ExtensionConfigError,
+        ExtensionDescriptor, ExtensionExecError, ExtensionExecOutcome, ExtensionHost, ExtensionId,
+        ExtensionInstruction, ExtensionRegistry, IsaExtension, TransactionBudget,
+    };
+    use ruscv_sim::machine::{Machine, MachineError};
+    use ruscv_sim::memory::SimpleMemory;
+    use ruscv_sim::RiscvCore;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug)]
+    struct ConflictExt {
+        desc: ExtensionDescriptor,
+    }
+    impl IsaExtension for ConflictExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.desc
+        }
+        fn execute(
+            &self,
+            _inst: ExtensionInstruction,
+            _host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            unreachable!()
+        }
+    }
+
+    let make_ext = |name: &str, claims: Vec<EncodingClaim>| -> Arc<dyn IsaExtension> {
+        Arc::new(ConflictExt {
+            desc: ExtensionDescriptor {
+                id: ExtensionId::new(name, "0.1.0"),
+                class: ExtensionClass::StandardOrDraft {
+                    spec_name: "DraftSvinvalCollision".into(),
+                    spec_version: "0.1".into(),
+                    ratified: false,
+                    misa_bit: None,
+                },
+                encodings: claims,
+                csrs: Vec::new(),
+                has_state: false,
+                context_status: ContextStatusClass::None,
+                program_buffer_eligible: true,
+                budget: TransactionBudget::ZERO,
+            },
+        })
+    };
+
+    let exact_sinval = EncodingClaim::new_32(0xFE00_7FFF, 0x1600_0073);
+    let masked_sinval = EncodingClaim::new_32(0xFE00_707F, 0x1600_0073); // overlaps rd==0
+    let exact_sfence_w = EncodingClaim::new_32(u32::MAX, 0x1800_0073);
+    let exact_sfence_ir = EncodingClaim::new_32(u32::MAX, 0x1810_0073);
+    let adjacent_legal_rs2_2 = EncodingClaim::new_32(u32::MAX, 0x1820_0073);
+    let adjacent_legal_rd1 = EncodingClaim::new_32(0xFE00_7FFF, 0x1600_00F3); // rd=1 on funct7=0x0B
+
+    // 1. Oracle reports collisions iff svinval == true; adjacent encodings remain free.
+    for claim in [exact_sinval, masked_sinval, exact_sfence_w, exact_sfence_ir] {
+        assert!(
+            find_base_encoding_collision_with_svinval(IsaProfile::Rv64ima, false, claim).is_none()
+        );
+        assert!(
+            find_base_encoding_collision_with_svinval(IsaProfile::Rv64ima, true, claim).is_some()
+        );
+    }
+    for legal in [adjacent_legal_rs2_2, adjacent_legal_rd1] {
+        assert!(
+            find_base_encoding_collision_with_svinval(IsaProfile::Rv64ima, true, legal).is_none()
+        );
+    }
+
+    // 2. ExtensionRegistry::build_with_capabilities & Machine::install reject conflicting claims when svinval=true.
+    for claim in [exact_sinval, masked_sinval, exact_sfence_w, exact_sfence_ir] {
+        let ext = make_ext("conflict-svinval", vec![claim]);
+        let err = ExtensionRegistry::build_with_capabilities(
+            IsaProfile::Rv64imafdc,
+            MaxPagingMode::Sv39,
+            true,
+            CompositionRoute::Bounded,
+            vec![ext.clone()],
+        )
+        .expect_err("svinval=true must reject colliding claim");
+        assert!(matches!(
+            err,
+            ExtensionConfigError::BaseEncodingCollision { .. }
+        ));
+
+        let mut cfg = MachineConfig::new(PlatformKind::Native).with_svinval(true);
+        cfg.extensions.push(ext);
+        let machine = Machine::new(cfg);
+        let image = Arc::new(
+            LoadImage::from_raw_binary(BASE, BASE, &0x0000_0013u32.to_le_bytes()).unwrap(),
+        );
+        let install_err = machine
+            .install(image)
+            .expect_err("Machine::install must reject colliding claim when svinval=true");
+        assert!(matches!(
+            install_err,
+            MachineError::Extension(ExtensionConfigError::BaseEncodingCollision { .. })
+        ));
+    }
+
+    // 3. RiscvCore::set_svinval(true) transactionally rejects previously-installed conflicting claims
+    //    and rolls back svinval to false, while allowing adjacent legal claims.
+    let mem: Arc<Mutex<dyn ruscv_sim::memory::MemoryInterface + Send + Sync>> =
+        Arc::new(Mutex::new(SimpleMemory::new(0x1000)));
+    let mut core = RiscvCore::new(mem.clone(), mem);
+    core.compose_isa(
+        IsaProfile::Rv64imafdc,
+        vec![make_ext("pre-installed-sinval", vec![exact_sinval])],
+        CompositionRoute::Bounded,
+    )
+    .expect("allowed while svinval=false");
+    assert!(!core.svinval());
+
+    let err = core
+        .set_svinval(true)
+        .expect_err("set_svinval(true) must reject colliding pre-installed extension");
+    assert!(matches!(
+        err,
+        ExtensionConfigError::BaseEncodingCollision { .. }
+    ));
+    assert!(
+        !core.svinval(),
+        "failed set_svinval(true) must roll back cleanly"
+    );
+    assert!(!core.state().csr.svinval());
+
+    // Adjacent legal claims succeed under set_svinval(true).
+    core.compose_isa(
+        IsaProfile::Rv64imafdc,
+        vec![make_ext(
+            "adjacent-legal",
+            vec![adjacent_legal_rs2_2, adjacent_legal_rd1],
+        )],
+        CompositionRoute::Bounded,
+    )
+    .unwrap();
+    core.set_svinval(true)
+        .expect("adjacent legal claims must remain accepted");
+    assert!(core.svinval());
+}

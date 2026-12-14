@@ -654,12 +654,15 @@ impl Installed {
         {
             None
         } else {
-            Some(Arc::new(crate::ext::ExtensionRegistry::build_with_paging(
-                config.isa,
-                effective_max_paging,
-                route,
-                config.extensions.clone(),
-            )?))
+            Some(Arc::new(
+                crate::ext::ExtensionRegistry::build_with_capabilities(
+                    config.isa,
+                    effective_max_paging,
+                    config.svinval,
+                    route,
+                    config.extensions.clone(),
+                )?,
+            ))
         };
         let platform = Platform::build_with_extensions(config, &image, registry.as_deref())?;
         let mut core = RiscvCore::new_with_physical_access(
@@ -674,7 +677,7 @@ impl Installed {
         core.set_pmp_entries(config.pmp_entries);
         core.install_composed_registry(config.isa, registry);
         core.set_pointer_masking(config.effective_pointer_masking());
-        core.set_svinval(config.svinval);
+        core.set_svinval_unchecked(config.svinval);
         core.set_svnapot(config.svnapot);
         core.set_ram_window(image.base_addr(), platform.ram_size());
         core.set_ram_tohost_window(
