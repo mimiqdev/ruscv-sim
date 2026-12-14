@@ -105,6 +105,8 @@ class PinsAndSelectionsTests(unittest.TestCase):
             "sv48",
             "sv57",
             "pmp",
+            "svinval",
+            "svnapot",
         }
         self.assertEqual(set(selections.keys()), expected)
 
@@ -120,6 +122,54 @@ class PinsAndSelectionsTests(unittest.TestCase):
             bad = dict(selections["pmp"], pmp_entries=invalid)
             with self.assertRaises(ValueError):
                 validate_selection(bad)
+
+    def test_validate_selection_rejects_bad_svinval_and_svnapot(self) -> None:
+        selections = load_selections()
+        for key in ("svinval", "svnapot"):
+            for invalid in (1, 0, "true", []):
+                bad = dict(selections["svinval"], **{key: invalid})
+                with self.assertRaises(ValueError):
+                    validate_selection(bad)
+
+    def test_svinval_and_svnapot_cli_flags(self) -> None:
+        selections = load_selections()
+        self.assertTrue(selections["svinval"]["svinval"])
+        self.assertFalse(selections["svinval"].get("svnapot", False))
+        self.assertTrue(selections["svnapot"]["svnapot"])
+        self.assertFalse(selections["svnapot"].get("svinval", False))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sim_bin = Path(tmp) / "ruscv-sim"
+            elf_path = Path(tmp) / "test.elf"
+            sim_bin.write_bytes(b"")
+            elf_path.write_bytes(b"")
+            mock_proc = subprocess.CompletedProcess([], 0, _cli_stdout(), "")
+            with mock.patch("accounting.subprocess.run", return_value=mock_proc):
+                res_none = run_sim_elf(
+                    sim_bin, elf_path, isa_profile="rva23-scalar", max_cycles=100, timeout_s=10
+                )
+                res_svinval = run_sim_elf(
+                    sim_bin,
+                    elf_path,
+                    isa_profile="rva23-scalar",
+                    svinval=True,
+                    max_cycles=100,
+                    timeout_s=10,
+                )
+                res_svnapot = run_sim_elf(
+                    sim_bin,
+                    elf_path,
+                    isa_profile="rva23-scalar",
+                    svnapot=True,
+                    max_cycles=100,
+                    timeout_s=10,
+                )
+            self.assertNotIn("--svinval", res_none["command"])
+            self.assertNotIn("--svnapot", res_none["command"])
+            self.assertIn("--svinval", res_svinval["command"])
+            self.assertNotIn("--svnapot", res_svinval["command"])
+            self.assertIn("--svnapot", res_svnapot["command"])
+            self.assertNotIn("--svinval", res_svnapot["command"])
 
     def test_pmp_selection_config_and_cli_args(self) -> None:
         selections = load_selections()

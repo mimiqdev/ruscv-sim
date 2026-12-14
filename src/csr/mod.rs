@@ -592,6 +592,10 @@ pub struct CsrFile {
     pmp_entries: crate::isa::PmpEntries,
     /// True when Pointer Masking (`Smnpm`/`Ssnpm`/`Supm`) is enabled on `menvcfg`/`senvcfg`.
     pointer_masking: bool,
+    /// True when `Svinval` (`sinval.vma`, `sfence.w.inval`, `sfence.inval.ir`) is enabled.
+    svinval: bool,
+    /// True when `Svnapot` (64 KiB contiguous NAPOT leaf PTEs) is enabled.
+    svnapot: bool,
     /// Monotonic counter bumped on effective PMP CSR or capability changes.
     pmp_epoch: u64,
     /// Latched when a routed CSR bank write signals `invalidate_fast_cache`.
@@ -622,6 +626,8 @@ impl CsrFile {
             max_paging_mode: crate::isa::MaxPagingMode::Sv39,
             pmp_entries: crate::isa::PmpEntries::Disabled,
             pointer_masking: false,
+            svinval: false,
+            svnapot: false,
             pmp_epoch: 0,
             pending_fast_cache_invalidation: false,
         }
@@ -912,6 +918,36 @@ impl CsrFile {
         }
         if self.pointer_masking != enabled || pmm_nonzero {
             self.pointer_masking = enabled;
+            self.translation_epoch = self.translation_epoch.wrapping_add(1);
+            self.pending_fast_cache_invalidation = true;
+        }
+    }
+
+    /// True when `Svinval` (`sinval.vma`, `sfence.w.inval`, `sfence.inval.ir`) is enabled.
+    #[inline]
+    pub const fn svinval(&self) -> bool {
+        self.svinval
+    }
+
+    /// Configures `Svinval` capability (`sinval.vma`, `sfence.w.inval`, `sfence.inval.ir`).
+    pub fn set_svinval(&mut self, enabled: bool) {
+        if self.svinval != enabled {
+            self.svinval = enabled;
+            self.pending_fast_cache_invalidation = true;
+        }
+    }
+
+    /// True when `Svnapot` (64 KiB contiguous NAPOT leaf PTEs) is enabled.
+    #[inline]
+    pub const fn svnapot(&self) -> bool {
+        self.svnapot
+    }
+
+    /// Configures `Svnapot` capability, bumping `translation_epoch` and latching
+    /// fast-cache invalidation when the capability changes.
+    pub fn set_svnapot(&mut self, enabled: bool) {
+        if self.svnapot != enabled {
+            self.svnapot = enabled;
             self.translation_epoch = self.translation_epoch.wrapping_add(1);
             self.pending_fast_cache_invalidation = true;
         }

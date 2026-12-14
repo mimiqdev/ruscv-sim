@@ -473,6 +473,10 @@ pub struct RiscvCore {
     pmp_entries: crate::isa::PmpEntries,
     /// True when Pointer Masking (`Smnpm`/`Ssnpm`/`Supm`) is enabled.
     pointer_masking: bool,
+    /// True when `Svinval` (`sinval.vma`, `sfence.w.inval`, `sfence.inval.ir`) is enabled.
+    svinval: bool,
+    /// True when `Svnapot` (64 KiB contiguous NAPOT leaf PTEs) is enabled.
+    svnapot: bool,
     /// Per-Hart extension state owned by the Hart (not `CsrFile`) so base CSR,
     /// AMO, FP, and trap `CoreState::clone()` calls never copy extension state.
     ext_states: Vec<Box<dyn crate::ext::ExtensionState>>,
@@ -535,6 +539,8 @@ impl RiscvCore {
             max_paging_mode: crate::isa::MaxPagingMode::Sv39,
             pmp_entries: crate::isa::PmpEntries::Disabled,
             pointer_masking: false,
+            svinval: false,
+            svnapot: false,
             ext_states: Vec::new(),
             observed_before_ext: None,
             extensions: None,
@@ -557,6 +563,7 @@ impl RiscvCore {
         let satp = self.state.csr.satp();
         let mstatus_ctrl = self.state.csr.mstatus() & mstatus::TRANSLATION_CONTROL_MASK;
         let svpbmt_enabled = self.state.csr.svpbmt_enabled();
+        let svnapot_enabled = self.state.csr.svnapot();
         self.native_ram_tlb = Some(translation::NativeRamTlbBinding {
             write_gen: ram_write_gen,
             ram_base,
@@ -568,6 +575,7 @@ impl RiscvCore {
             satp,
             mstatus_ctrl,
             svpbmt_enabled,
+            svnapot_enabled,
         )));
     }
 
@@ -720,6 +728,53 @@ impl RiscvCore {
         }
     }
 
+    /// True when `Svinval` (`sinval.vma`, `sfence.w.inval`, `sfence.inval.ir`) is enabled.
+    pub const fn svinval(&self) -> bool {
+        self.svinval
+    }
+
+    /// Builder helper enabling or disabling `Svinval` 1.0.
+    pub fn with_svinval(mut self, enabled: bool) -> Self {
+        self.set_svinval(enabled);
+        self
+    }
+
+    /// Configures `Svinval` 1.0, synchronizing `CsrFile` and flushing the fast-path
+    /// block cache when the capability changes.
+    pub fn set_svinval(&mut self, enabled: bool) {
+        if self.svinval != enabled {
+            self.svinval = enabled;
+            self.state.csr.set_svinval(enabled);
+            self.invalidate_fast_cache();
+        } else {
+            self.state.csr.set_svinval(enabled);
+        }
+    }
+
+    /// True when `Svnapot` (64 KiB contiguous NAPOT leaf PTEs) is enabled.
+    pub const fn svnapot(&self) -> bool {
+        self.svnapot
+    }
+
+    /// Builder helper enabling or disabling `Svnapot` 1.0.
+    pub fn with_svnapot(mut self, enabled: bool) -> Self {
+        self.set_svnapot(enabled);
+        self
+    }
+
+    /// Configures `Svnapot` 1.0, synchronizing `CsrFile` and flushing translation
+    /// and fast-path caches when the capability changes.
+    pub fn set_svnapot(&mut self, enabled: bool) {
+        if self.svnapot != enabled {
+            self.svnapot = enabled;
+            self.state.csr.set_svnapot(enabled);
+            self.invalidate_fast_cache();
+            self.invalidate_tlb();
+        } else {
+            self.state.csr.set_svnapot(enabled);
+        }
+    }
+
     /// Pre-validated internal setter used during `Machine` construction where
     /// `ExtensionRegistry::build_with_paging` has already validated `mode`.
     pub(crate) fn set_max_paging_mode_unchecked(&mut self, mode: crate::isa::MaxPagingMode) {
@@ -811,6 +866,8 @@ impl RiscvCore {
             .csr
             .set_isa_with_capabilities(isa, self.max_paging_mode, self.pointer_masking);
         self.state.csr.set_pmp_entries(self.pmp_entries);
+        self.state.csr.set_svinval(self.svinval);
+        self.state.csr.set_svnapot(self.svnapot);
         self.invalidate_fast_cache();
         self.invalidate_tlb();
     }
@@ -888,6 +945,8 @@ impl RiscvCore {
         self.state.csr.set_max_paging_mode(self.max_paging_mode);
         self.state.csr.set_pmp_entries(self.pmp_entries);
         self.state.csr.set_pointer_masking(self.pointer_masking);
+        self.state.csr.set_svinval(self.svinval);
+        self.state.csr.set_svnapot(self.svnapot);
     }
 
     pub(crate) fn csr_access_context(
@@ -2341,7 +2400,9 @@ impl RiscvCore {
             SingleStepTlbInvalidation::None => {}
             SingleStepTlbInvalidation::All => self.invalidate_tlb(),
             SingleStepTlbInvalidation::SfenceVma => {
-                if Self::is_sfence_vma(plan.instruction) {
+                if Self::is_sfence_vma(plan.instruction)
+                    || (self.svinval && Self::is_sinval_vma(plan.instruction))
+                {
                     let rs1 = ((plan.instruction >> 15) & 0x1F) as usize;
                     let rs2 = ((plan.instruction >> 20) & 0x1F) as usize;
                     let vaddr = self.state.regs[rs1];
@@ -2432,6 +2493,7 @@ impl RiscvCore {
             .is_some_and(|access| access.addr == machine::MCYCLE && access.wrote);
         let is_fence_i = ctx.decoded.opcode == Opcode::MiscMem
             && ctx.decoded.funct3 == Some(crate::decode::Funct3::Sll);
+        let is_sinval_vma = self.svinval && Self::is_sinval_vma(ctx.instruction);
 
         self.finalize_single_step_retirement(SingleStepRetirePlan {
             pc_before: ctx.pc_before,
@@ -2440,7 +2502,7 @@ impl RiscvCore {
             gpr_destinations: Self::gpr_destination_mask(transition.destination),
             explicit_minstret_write,
             explicit_mcycle_write,
-            invalidate_fast_cache: is_fence_i,
+            invalidate_fast_cache: is_fence_i || is_sinval_vma,
             tlb_invalidation: SingleStepTlbInvalidation::SfenceVma,
             is_lr: Self::is_load_reserved(ctx.decoded),
             allow_wfi_wait: true,
@@ -3290,6 +3352,16 @@ impl RiscvCore {
         raw & 0xFE00_7FFF == 0x1200_0073
     }
 
+    /// SINVAL.VMA (`Svinval` 1.0): SYSTEM, funct3 = 0, funct7 = 0b0001011, rd = 0.
+    fn is_sinval_vma(raw: u32) -> bool {
+        raw & 0xFE00_7FFF == 0x1600_0073
+    }
+
+    /// SFENCE.W.INVAL (`0x1800_0073`) and SFENCE.INVAL.IR (`0x1810_0073`) (`Svinval` 1.0).
+    fn is_svinval_fence(raw: u32) -> bool {
+        matches!(raw, 0x1800_0073 | 0x1810_0073)
+    }
+
     fn is_illegal_encoding(&self, instruction: &DecodedInstruction) -> bool {
         let funct3 = instruction.funct3.map(|value| value as u8);
         let funct7 = instruction.funct7;
@@ -3350,7 +3422,10 @@ impl RiscvCore {
                         | 0x1020_0073 // SRET
                         | 0x3020_0073 // MRET
                         | 0x1050_0073 // WFI
-                    ) || Self::is_sfence_vma(instruction.raw))
+                    ) || Self::is_sfence_vma(instruction.raw)
+                        || (self.svinval
+                            && (Self::is_sinval_vma(instruction.raw)
+                                || Self::is_svinval_fence(instruction.raw))))
                 }
                 Some(1 | 2 | 3 | 5 | 6 | 7) => false,
                 _ => true,
@@ -3463,6 +3538,8 @@ impl RiscvCore {
             self.pointer_masking,
         );
         self.state.csr.set_pmp_entries(self.pmp_entries);
+        self.state.csr.set_svinval(self.svinval);
+        self.state.csr.set_svnapot(self.svnapot);
         self.observed_before_ext = None;
         self.base_addr = base_addr;
         self.wfi_wait = false;
@@ -3736,6 +3813,10 @@ mod ext_decouple_tests;
 #[cfg(test)]
 #[path = "supm_tests.rs"]
 mod supm_tests;
+
+#[cfg(test)]
+#[path = "svinval_svnapot_tests.rs"]
+mod svinval_svnapot_tests;
 
 pub(super) enum ExtStoreTracking {
     /// All spans lay inside native RAM and were precisely tracked against TLB and block cache.

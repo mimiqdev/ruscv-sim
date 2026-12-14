@@ -69,10 +69,12 @@ pub fn exec_system_with_csr_access(
                 0x0000_0073 | 0x0010_0073 | 0x3020_0073 | 0x1020_0073 | 0x1050_0073
             );
             let sfence = instr.raw & 0xfe00_7fff == 0x1200_0073;
-            // Everything else here is reserved (e.g. SFENCE.VMA with rd != 0,
-            // HFENCE.* without H).  Trapping matches Spike and Sail; the
-            // specification leaves reserved encodings unspecified.
-            if !fixed && !sfence {
+            let svinval_fixed =
+                state.csr.svinval() && matches!(instr.raw, 0x1800_0073 | 0x1810_0073);
+            let sinval_vma = state.csr.svinval() && (instr.raw & 0xfe00_7fff == 0x1600_0073);
+            // Everything else here is reserved (e.g. SFENCE.VMA/SINVAL.VMA with rd != 0,
+            // Svinval instructions when svinval=false, HFENCE.* without H).
+            if !fixed && !sfence && !svinval_fixed && !sinval_vma {
                 return Err(ExecuteError::IllegalInstruction);
             }
             match imm {
@@ -103,9 +105,18 @@ pub fn exec_system_with_csr_access(
                         _ => Ok(None),
                     }
                 }
-                imm if imm >> 5 == 0b000_1001 => {
-                    // SFENCE.VMA.  Illegal in U, and in S when TVM = 1.
-                    // The Hart applies software-TLB invalidation upon retirement.
+                0x180 | 0x181 => {
+                    // SFENCE.W.INVAL / SFENCE.INVAL.IR (Svinval 1.0): illegal in U,
+                    // legal in M and S regardless of mstatus.TVM.
+                    match state.privilege {
+                        PrivilegeMode::User => Err(ExecuteError::IllegalInstruction),
+                        _ => Ok(None),
+                    }
+                }
+                imm if imm >> 5 == 0b000_1001 || imm >> 5 == 0b000_1011 => {
+                    // SFENCE.VMA / SINVAL.VMA: illegal in U, and in S when TVM = 1.
+                    // The Hart applies software-TLB (and for SINVAL.VMA, fast-cache)
+                    // invalidation upon retirement.
                     match state.privilege {
                         PrivilegeMode::User => Err(ExecuteError::IllegalInstruction),
                         PrivilegeMode::Supervisor if state.csr.mstatus() & mstatus::TVM != 0 => {

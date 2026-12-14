@@ -2912,7 +2912,7 @@ fn software_tlb_svpbmt_upper_bits_and_epoch_invalidation() {
         (3u64 << 61) | (0x8_0012u64 << 10) | flags::V | flags::R | flags::A,
     );
 
-    let mut tlb_off = SoftwareTlb::with_epochs(0, 0, 0, 0, false);
+    let mut tlb_off = SoftwareTlb::with_epochs(0, 0, 0, 0, false, false);
     assert!(!tlb_off.admit(
         0x1000,
         0,
@@ -2936,7 +2936,7 @@ fn software_tlb_svpbmt_upper_bits_and_epoch_invalidation() {
         &[],
     ));
 
-    let mut tlb_on = SoftwareTlb::with_epochs(0, 0, 0, 0, true);
+    let mut tlb_on = SoftwareTlb::with_epochs(0, 0, 0, 0, true, false);
     assert!(tlb_on.admit(
         0x1000,
         0,
@@ -2999,7 +2999,7 @@ fn software_tlb_svpbmt_upper_bits_and_epoch_invalidation() {
 
     // Flipping svpbmt_enabled to false alone (with csr_epoch held at 0) must
     // invalidate cached PBMT entries.
-    tlb_on.sync_epochs(0, 0, 0, 0, false);
+    tlb_on.sync_epochs(0, 0, 0, 0, false, false);
     assert!(tlb_on
         .lookup(
             0x1234,
