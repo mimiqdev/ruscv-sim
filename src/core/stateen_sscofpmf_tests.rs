@@ -114,6 +114,15 @@ impl IsaExtension for StdCsrClaimExt {
         Ok(st.tag)
     }
 
+    fn read_csr(
+        &self,
+        state: &mut dyn ExtensionState,
+        addr: u16,
+        ctx: CsrAccessContext,
+    ) -> Result<u64, crate::csr::CsrError> {
+        self.inspect_csr(state, addr, ctx)
+    }
+
     fn write_csr(
         &self,
         state: &mut dyn ExtensionState,
@@ -502,4 +511,421 @@ fn fast_batch_bails_when_hpm_active_or_base_inhibited_and_matches_single_step() 
         ss_core.read_csr(supervisor::SCOUNTOVF).unwrap()
     );
     let _ = stateen::SE0;
+}
+
+fn encode_csrrw(rd: u32, csr: u16, rs1: u32) -> u32 {
+    ((csr as u32) << 20) | (rs1 << 15) | (0b001 << 12) | (rd << 7) | 0x73
+}
+
+fn encode_csrrs(rd: u32, csr: u16, rs1: u32) -> u32 {
+    ((csr as u32) << 20) | (rs1 << 15) | (0b010 << 12) | (rd << 7) | 0x73
+}
+
+fn encode_csrrsi(rd: u32, csr: u16, uimm: u32) -> u32 {
+    ((csr as u32) << 20) | ((uimm & 0x1F) << 15) | (0b110 << 12) | (rd << 7) | 0x73
+}
+
+fn encode_csrrci(rd: u32, csr: u16, uimm: u32) -> u32 {
+    ((csr as u32) << 20) | ((uimm & 0x1F) << 15) | (0b111 << 12) | (rd << 7) | 0x73
+}
+
+#[test]
+fn mcountinhibit_transition_takes_effect_after_writing_instruction() {
+    let (mut core, mem) = new_test_core(IsaProfile::Rv64imafdc);
+    core.set_sscofpmf(true).unwrap();
+
+    // Sequence tests both IR (bit 2, minstret) and CY (bit 0, mcycle) across
+    // csrsi/csrci and csrw (rd=x0) transitions.
+    let program = [
+        // 1. Stop via csrsi mcountinhibit, 5 (CY=1, IR=1): writing instruction STILL increments!
+        encode_csrrsi(0, machine::MCOUNTINHIBIT, 5),
+        nop(), // inhibited -> no increment
+        // 2. Restart via csrci mcountinhibit, 5 (CY=0, IR=0): writing instruction stays inhibited!
+        encode_csrrci(0, machine::MCOUNTINHIBIT, 5),
+        nop(), // uninhibited -> increments
+        // 3. Stop via csrw (rd=x0) mcountinhibit, x1 (x1 = 5): writing instruction STILL increments!
+        encode_csrrw(0, machine::MCOUNTINHIBIT, 1),
+        nop(), // inhibited -> no increment
+        // 4. Restart via csrw (rd=x0) mcountinhibit, x0: writing instruction stays inhibited!
+        encode_csrrw(0, machine::MCOUNTINHIBIT, 0),
+        nop(), // uninhibited -> increments
+    ];
+    {
+        let mut m = mem.lock().unwrap();
+        for (i, &w) in program.iter().enumerate() {
+            m.write_word(PROG_PA - RAM_BASE + (i as u64) * 4, w)
+                .unwrap();
+        }
+    }
+    core.state_mut().regs[1] = 5;
+
+    // Reset counters to 0 before step 0.
+    core.write_csr(machine::MCYCLE, 0).unwrap();
+    core.write_csr(machine::MINSTRET, 0).unwrap();
+
+    // 1a. csrsi mcountinhibit, 5: pre-inhibit=0 -> increments to (1, 1).
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.read_csr(machine::MINSTRET).unwrap(), 1);
+    assert_eq!(core.read_csr(machine::MCYCLE).unwrap(), 1);
+
+    // 1b. nop while inhibited -> stays (1, 1).
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.read_csr(machine::MINSTRET).unwrap(), 1);
+    assert_eq!(core.read_csr(machine::MCYCLE).unwrap(), 1);
+
+    // Reset counters to 0, then 2a. csrci mcountinhibit, 5: pre-inhibit=5 -> stays (0, 0).
+    core.write_csr(machine::MCYCLE, 0).unwrap();
+    core.write_csr(machine::MINSTRET, 0).unwrap();
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.read_csr(machine::MINSTRET).unwrap(), 0);
+    assert_eq!(core.read_csr(machine::MCYCLE).unwrap(), 0);
+
+    // 2b. nop after restart -> increments to (1, 1).
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.read_csr(machine::MINSTRET).unwrap(), 1);
+    assert_eq!(core.read_csr(machine::MCYCLE).unwrap(), 1);
+
+    // Reset counters to 0, then 3a. csrw x0, mcountinhibit, x1: pre-inhibit=0 -> increments to (1, 1).
+    core.write_csr(machine::MCYCLE, 0).unwrap();
+    core.write_csr(machine::MINSTRET, 0).unwrap();
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.read_csr(machine::MINSTRET).unwrap(), 1);
+    assert_eq!(core.read_csr(machine::MCYCLE).unwrap(), 1);
+
+    // 3b. nop while inhibited -> stays (1, 1).
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.read_csr(machine::MINSTRET).unwrap(), 1);
+    assert_eq!(core.read_csr(machine::MCYCLE).unwrap(), 1);
+
+    // Reset counters to 0, then 4a. csrw x0, mcountinhibit, x0: pre-inhibit=5 -> stays (0, 0).
+    core.write_csr(machine::MCYCLE, 0).unwrap();
+    core.write_csr(machine::MINSTRET, 0).unwrap();
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.read_csr(machine::MINSTRET).unwrap(), 0);
+    assert_eq!(core.read_csr(machine::MCYCLE).unwrap(), 0);
+
+    // 4b. nop after restart -> increments to (1, 1).
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.read_csr(machine::MINSTRET).unwrap(), 1);
+    assert_eq!(core.read_csr(machine::MCYCLE).unwrap(), 1);
+}
+
+#[derive(Debug)]
+struct TrackedCustomExt {
+    desc: ExtensionDescriptor,
+    csr_callbacks: Arc<std::sync::atomic::AtomicUsize>,
+    exec_callbacks: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl IsaExtension for TrackedCustomExt {
+    fn descriptor(&self) -> &ExtensionDescriptor {
+        &self.desc
+    }
+    fn init_state(&self) -> Box<dyn ExtensionState> {
+        Box::new(LiveDummyState { tag: 0xDEAD_BEEF })
+    }
+    fn inspect_csr(
+        &self,
+        state: &dyn ExtensionState,
+        _addr: u16,
+        _ctx: CsrAccessContext,
+    ) -> Result<u64, crate::csr::CsrError> {
+        Ok(state.as_any().downcast_ref::<LiveDummyState>().unwrap().tag)
+    }
+    fn read_csr(
+        &self,
+        state: &mut dyn ExtensionState,
+        _addr: u16,
+        _ctx: CsrAccessContext,
+    ) -> Result<u64, crate::csr::CsrError> {
+        self.csr_callbacks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(state.as_any().downcast_ref::<LiveDummyState>().unwrap().tag)
+    }
+    fn write_csr(
+        &self,
+        state: &mut dyn ExtensionState,
+        _addr: u16,
+        value: u64,
+        _ctx: CsrAccessContext,
+    ) -> Result<CsrWriteOutcome, crate::csr::CsrError> {
+        self.csr_callbacks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        state
+            .as_any_mut()
+            .downcast_mut::<LiveDummyState>()
+            .unwrap()
+            .tag = value;
+        Ok(CsrWriteOutcome {
+            new_value: value,
+            side_effects: crate::csr::CsrSideEffects::default(),
+        })
+    }
+    fn execute(
+        &self,
+        _instr: crate::ext::ExtensionInstruction,
+        host: &mut dyn crate::ext::ExtensionHost,
+    ) -> Result<crate::ext::ExtensionExecOutcome, crate::ext::ExtensionExecError> {
+        self.exec_callbacks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let s = host
+            .state_mut()
+            .as_any_mut()
+            .downcast_mut::<LiveDummyState>()
+            .unwrap();
+        s.tag = s.tag.wrapping_add(1);
+        let next_tag = s.tag;
+        host.write_gpr(10, next_tag);
+        Ok(crate::ext::ExtensionExecOutcome::default())
+    }
+}
+
+#[test]
+fn mstateen0_c_gates_custom_extension_csrs_and_instructions() {
+    use crate::csr::CsrError;
+    use crate::ext::EncodingClaim;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const CUSTOM_CSR: u16 = 0x800; // unprivileged custom RW CSR
+    const CUSTOM_INSTR: u32 = 0x0000_000B; // custom-0 opcode 0x0B
+
+    let csr_hits = Arc::new(AtomicUsize::new(0));
+    let exec_hits = Arc::new(AtomicUsize::new(0));
+    let ext = Arc::new(TrackedCustomExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("custom.stateen", "1.0"),
+            class: ExtensionClass::Custom,
+            encodings: vec![EncodingClaim::new_32(0xFFFF_FFFF, CUSTOM_INSTR)],
+            csrs: vec![CsrRange::single(CUSTOM_CSR)],
+            has_state: true,
+            context_status: ContextStatusClass::UserCustomXs,
+            program_buffer_eligible: false,
+            budget: TransactionBudget::ZERO,
+        },
+        csr_callbacks: csr_hits.clone(),
+        exec_callbacks: exec_hits.clone(),
+    });
+
+    let (mut core, mem) = new_test_core(IsaProfile::Rv64imafdc);
+    core.compose_isa(IsaProfile::Rv64imafdc, vec![ext], CompositionRoute::Bounded)
+        .unwrap();
+    core.set_ssstateen(true).unwrap();
+
+    // Place `csrw 0x800, x1` at PROG_PA and `CUSTOM_INSTR` at PROG_PA + 4.
+    {
+        let mut m = mem.lock().unwrap();
+        m.write_word(PROG_PA - RAM_BASE, encode_csrrw(0, CUSTOM_CSR, 1))
+            .unwrap();
+        m.write_word(PROG_PA - RAM_BASE + 4, CUSTOM_INSTR).unwrap();
+    }
+    core.write_csr(machine::MTVEC, 0x8000_2000).unwrap();
+    core.state_mut().regs[1] = 0x1234;
+
+    // 1. With mstateen0 = 0 (C = 0), U-mode and S-mode BOTH trap with IllegalInstruction,
+    //    leaving state untouched and invoking ZERO callbacks.
+    for priv_mode in [PrivilegeMode::User, PrivilegeMode::Supervisor] {
+        // Custom CSR write via guest instruction
+        core.state_mut().privilege = priv_mode;
+        core.state_mut().pc = PROG_PA;
+        core.sync_csr_extension_metadata();
+        let out = core.step_outcome();
+        assert!(matches!(
+            out,
+            StepOutcome::TrapEntered(TrapEntered {
+                cause: Trap::Exception(ExceptionCause::IllegalInstruction),
+                ..
+            })
+        ));
+        assert_eq!(csr_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(core.read_csr_as_machine(CUSTOM_CSR).unwrap(), 0xDEAD_BEEF);
+
+        // Custom instruction via guest execution
+        core.state_mut().privilege = priv_mode;
+        core.state_mut().pc = PROG_PA + 4;
+        core.sync_csr_extension_metadata();
+        let out = core.step_outcome();
+        assert!(matches!(
+            out,
+            StepOutcome::TrapEntered(TrapEntered {
+                cause: Trap::Exception(ExceptionCause::IllegalInstruction),
+                ..
+            })
+        ));
+        assert_eq!(exec_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(core.read_csr_as_machine(CUSTOM_CSR).unwrap(), 0xDEAD_BEEF);
+
+        // Direct Rust API read_csr/write_csr must also enforce the gate.
+        core.state_mut().privilege = priv_mode;
+        core.sync_csr_extension_metadata();
+        assert_eq!(
+            core.read_csr(CUSTOM_CSR),
+            Err(CsrError::PrivilegeViolation(CUSTOM_CSR))
+        );
+        assert_eq!(
+            core.write_csr(CUSTOM_CSR, 0x9999),
+            Err(CsrError::PrivilegeViolation(CUSTOM_CSR))
+        );
+    }
+
+    // 2. M-mode always succeeds even with mstateen0.C == 0.
+    core.state_mut().privilege = PrivilegeMode::Machine;
+    core.state_mut().pc = PROG_PA;
+    core.sync_csr_extension_metadata();
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(csr_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(core.read_csr_as_machine(CUSTOM_CSR).unwrap(), 0x1234);
+
+    // 3. Enable mstateen0.C = 1 (and SE0 = 1), keep sstateen0.C = 0:
+    //    S-mode succeeds, U-mode STILL traps!
+    core.write_csr(machine::MSTATEEN0, stateen::SE0 | stateen::C)
+        .unwrap();
+    assert_eq!(
+        core.read_csr(machine::MSTATEEN0).unwrap(),
+        stateen::SE0 | stateen::C
+    );
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().regs[1] = 0x5678;
+    core.state_mut().pc = PROG_PA;
+    core.sync_csr_extension_metadata();
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.read_csr_as_machine(CUSTOM_CSR).unwrap(), 0x5678);
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.read_csr_as_machine(CUSTOM_CSR).unwrap(), 0x5679);
+
+    // U-mode still blocked while sstateen0.C == 0.
+    let prev_csr = csr_hits.load(Ordering::SeqCst);
+    let prev_exec = exec_hits.load(Ordering::SeqCst);
+    core.state_mut().privilege = PrivilegeMode::User;
+    core.state_mut().pc = PROG_PA;
+    core.sync_csr_extension_metadata();
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::TrapEntered(TrapEntered {
+            cause: Trap::Exception(ExceptionCause::IllegalInstruction),
+            ..
+        })
+    ));
+    assert_eq!(csr_hits.load(Ordering::SeqCst), prev_csr);
+    core.state_mut().privilege = PrivilegeMode::User;
+    core.state_mut().pc = PROG_PA + 4;
+    core.sync_csr_extension_metadata();
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::TrapEntered(TrapEntered {
+            cause: Trap::Exception(ExceptionCause::IllegalInstruction),
+            ..
+        })
+    ));
+    assert_eq!(exec_hits.load(Ordering::SeqCst), prev_exec);
+
+    // 4. S-mode sets sstateen0.C = 1 -> U-mode now succeeds!
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.sync_csr_extension_metadata();
+    core.write_csr(supervisor::SSTATEEN0, stateen::C).unwrap();
+    assert_eq!(core.read_csr(supervisor::SSTATEEN0).unwrap(), stateen::C);
+    core.state_mut().privilege = PrivilegeMode::User;
+    core.state_mut().regs[1] = 0xABCD;
+    core.state_mut().pc = PROG_PA;
+    core.sync_csr_extension_metadata();
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.read_csr_as_machine(CUSTOM_CSR).unwrap(), 0xABCD);
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.read_csr_as_machine(CUSTOM_CSR).unwrap(), 0xABCE);
+
+    // 5. Removing custom extensions sanitizes mstateen0.C / sstateen0.C back to 0.
+    core.state_mut().privilege = PrivilegeMode::Machine;
+    core.sync_csr_extension_metadata();
+    core.compose_isa(IsaProfile::Rv64imafdc, vec![], CompositionRoute::Bounded)
+        .unwrap();
+    assert_eq!(core.read_csr(machine::MSTATEEN0).unwrap(), stateen::SE0);
+    assert_eq!(core.read_csr(supervisor::SSTATEEN0).unwrap(), 0);
+}
+
+#[test]
+fn draft_csr_owner_accessible_when_builtin_capability_disabled() {
+    let draft_mstateen0 = Arc::new(StdCsrClaimExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("draft.stateen.owner", "0.1"),
+            class: ExtensionClass::StandardOrDraft {
+                spec_name: "Smstateen".to_string(),
+                spec_version: "0.9".to_string(),
+                ratified: false,
+                misa_bit: None,
+            },
+            encodings: Vec::new(),
+            csrs: vec![CsrRange::single(machine::MSTATEEN0)],
+            has_state: true,
+            context_status: ContextStatusClass::None,
+            program_buffer_eligible: false,
+            budget: TransactionBudget::ZERO,
+        },
+    });
+    let (mut core, mem) = new_test_core(IsaProfile::Rv64imafdc);
+    assert!(!core.ssstateen());
+    core.compose_isa(
+        IsaProfile::Rv64imafdc,
+        vec![draft_mstateen0],
+        CompositionRoute::Bounded,
+    )
+    .unwrap();
+
+    // Architectural M-mode read_csr and guest CSRR dispatch cleanly to the draft owner.
+    assert_eq!(core.read_csr(machine::MSTATEEN0).unwrap(), 0);
+    {
+        let mut m = mem.lock().unwrap();
+        m.write_word(PROG_PA - RAM_BASE, encode_csrrs(10, machine::MSTATEEN0, 0))
+            .unwrap();
+    }
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.state().regs[10], 0);
+
+    // S-mode still gets PrivilegeViolation on the M-mode CSR address.
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.sync_csr_extension_metadata();
+    assert_eq!(
+        core.read_csr(machine::MSTATEEN0),
+        Err(crate::csr::CsrError::PrivilegeViolation(machine::MSTATEEN0))
+    );
 }

@@ -1596,6 +1596,11 @@ impl ExtensionRegistry {
         misa
     }
 
+    /// True when at least one `ExtensionClass::Custom` extension is registered (`misa.X == 1`).
+    pub const fn has_custom_extensions(&self) -> bool {
+        self.has_custom
+    }
+
     /// True when at least one registered extension participates in `mstatus.XS`.
     pub const fn has_xs_extensions(&self) -> bool {
         self.has_xs_extensions

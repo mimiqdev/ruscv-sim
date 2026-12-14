@@ -1894,7 +1894,7 @@ impl Machine {
         let core = &mut domain.as_mut().ok_or(MachineError::NoImage)?.core;
         core.clear_reservation();
         *core.state_mut() = state;
-        core.sync_csr_extension_metadata();
+        core.sync_and_sanitize_csr_metadata();
         core.invalidate_fast_cache();
         core.invalidate_tlb();
         Ok(())

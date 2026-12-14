@@ -208,15 +208,20 @@ pub mod unprivileged {
 
 /// `mstateen0..3` / `sstateen0..3` field masks (`Smstateen` / `Ssstateen` 1.0).
 pub mod stateen {
+    /// `C` (bit 0): gates lower-privilege access to custom extension state.
+    pub const C: u64 = 1 << 0;
     /// `ENVCFG` (bit 62): gates S-mode access to `senvcfg` (bit 62 of `mstateen0`).
     pub const ENVCFG: u64 = 1 << 62;
     /// `SE0` (bit 63): gates S-mode access to `sstateen0..3`.
     pub const SE0: u64 = 1 << 63;
-    /// Writable bits of `mstateen0` on this non-H RV64 core (matches Sail 0.17.1).
+    /// Base writable bits of `mstateen0` on this non-H RV64 core (matches Sail 0.17.1
+    /// when no custom extension is installed; bit `C` becomes writable when a custom
+    /// extension is composed on the Hart).
     pub const MSTATEEN0_WRITABLE: u64 = ENVCFG | SE0;
     /// Writable bits of `mstateen1..3` on this non-H core (read-only zero without H).
     pub const MSTATEEN_HIGH_WRITABLE: u64 = 0;
-    /// Writable bits of `sstateen0` on this non-H, non-Zfinx/Zcmt/C core.
+    /// Base writable bits of `sstateen0` on this non-H, non-Zfinx/Zcmt core (bit `C`
+    /// becomes writable when a custom extension is composed on the Hart and `mstateen0.C == 1`).
     pub const SSTATEEN0_WRITABLE: u64 = 0;
 }
 
@@ -681,6 +686,8 @@ pub struct CsrFile {
     composed_misa: Option<u64>,
     /// True when a ratified `VectorVs` extension is installed on the Hart.
     has_vector_vs: bool,
+    /// True when at least one `ExtensionClass::Custom` extension is installed on the Hart.
+    has_custom_extension: bool,
     /// Cached 2-bit `mstatus.XS` aggregate (`0=Off`, `1=Initial`, `2=Clean`, `3=Dirty`),
     /// kept synchronized by the Hart from `RiscvCore::ext_states`.
     xs_bits: u8,
@@ -725,6 +732,7 @@ impl CsrFile {
             translation_epoch: 0,
             composed_misa: None,
             has_vector_vs: false,
+            has_custom_extension: false,
             xs_bits: 0,
             installed_isa: None,
             max_paging_mode: crate::isa::MaxPagingMode::Sv39,
@@ -759,20 +767,25 @@ impl CsrFile {
         self.sync_xs_sd();
     }
 
-    /// Installs extension CSR metadata (`composed_misa`, `has_vector_vs`, and cached
-    /// 2-bit `xs_bits`) from the Hart without holding any extension registry or state.
+    /// Installs extension CSR metadata (`composed_misa`, `has_vector_vs`,
+    /// `has_custom_extension`, and cached 2-bit `xs_bits`) from the Hart without
+    /// holding any extension registry or state.
     pub(crate) fn set_extension_layout(
         &mut self,
         composed_misa: Option<u64>,
         has_vector_vs: bool,
+        has_custom_extension: bool,
         xs_bits: u8,
     ) {
         self.composed_misa = composed_misa;
         self.has_vector_vs = has_vector_vs;
+        self.has_custom_extension = has_custom_extension;
         self.xs_bits = xs_bits & 0b11;
         if let Some(misa) = composed_misa {
             self.csrs.misa = misa;
         }
+        self.csrs.mstateen[0] &= self.mstateen0_writable_mask();
+        self.csrs.sstateen[0] &= self.sstateen0_writable_mask() & self.csrs.mstateen[0];
         self.pending_fast_cache_invalidation = false;
         self.sync_xs_sd();
     }
@@ -783,11 +796,13 @@ impl CsrFile {
         &self,
         composed_misa: Option<u64>,
         has_vector_vs: bool,
+        has_custom_extension: bool,
         isa: crate::isa::IsaProfile,
     ) -> bool {
         self.installed_isa == Some(isa)
             && self.composed_misa == composed_misa
             && self.has_vector_vs == has_vector_vs
+            && self.has_custom_extension == has_custom_extension
     }
 
     /// Cached 2-bit `mstatus.XS` status (`0=Off`, `1=Initial`, `2=Clean`, `3=Dirty`).
@@ -1067,16 +1082,50 @@ impl CsrFile {
         self.ssstateen
     }
 
+    #[inline]
+    const fn mstateen0_writable_mask(&self) -> u64 {
+        if self.has_custom_extension {
+            stateen::MSTATEEN0_WRITABLE | stateen::C
+        } else {
+            stateen::MSTATEEN0_WRITABLE
+        }
+    }
+
+    #[inline]
+    const fn sstateen0_writable_mask(&self) -> u64 {
+        if self.has_custom_extension {
+            stateen::SSTATEEN0_WRITABLE | stateen::C
+        } else {
+            stateen::SSTATEEN0_WRITABLE
+        }
+    }
+
+    /// True when `ExtensionClass::Custom` state is accessible at `privilege`
+    /// under `Smstateen`/`Ssstateen` 1.0 (`mstateen0.C` / `sstateen0.C`).
+    #[inline]
+    pub(crate) const fn custom_state_enabled_at(&self, privilege: PrivilegeMode) -> bool {
+        if !self.ssstateen {
+            return true;
+        }
+        match privilege {
+            PrivilegeMode::Machine => true,
+            PrivilegeMode::Supervisor => (self.csrs.mstateen[0] & stateen::C) != 0,
+            PrivilegeMode::User => {
+                (self.csrs.mstateen[0] & self.csrs.sstateen[0] & stateen::C) != 0
+            }
+        }
+    }
+
     /// Configures `Smstateen`/`Ssstateen` 1.0, sanitizing stateen CSRs against
     /// the target capability (clearing all stateen state when disabled, or
     /// re-legalizing imported values when enabled).
     pub fn set_ssstateen(&mut self, enabled: bool) {
         if enabled {
-            self.csrs.mstateen[0] &= stateen::MSTATEEN0_WRITABLE;
+            self.csrs.mstateen[0] &= self.mstateen0_writable_mask();
             self.csrs.mstateen[1] = 0;
             self.csrs.mstateen[2] = 0;
             self.csrs.mstateen[3] = 0;
-            self.csrs.sstateen[0] &= stateen::SSTATEEN0_WRITABLE & self.csrs.mstateen[0];
+            self.csrs.sstateen[0] &= self.sstateen0_writable_mask() & self.csrs.mstateen[0];
             self.csrs.sstateen[1] = 0;
             self.csrs.sstateen[2] = 0;
             self.csrs.sstateen[3] = 0;
@@ -1141,9 +1190,8 @@ impl CsrFile {
         }
     }
 
-    #[cfg(test)]
     #[inline]
-    pub(crate) fn mcountinhibit(&self) -> u64 {
+    pub(crate) const fn mcountinhibit(&self) -> u64 {
         self.csrs.mcountinhibit
     }
 
@@ -1389,7 +1437,7 @@ impl CsrFile {
                 .ssstateen
                 .then(|| self.csrs.mstateen[(addr - machine::MSTATEEN0) as usize]),
             supervisor::SSTATEEN0 => self.ssstateen.then(|| {
-                self.csrs.sstateen[0] & self.csrs.mstateen[0] & stateen::SSTATEEN0_WRITABLE
+                self.csrs.sstateen[0] & self.csrs.mstateen[0] & self.sstateen0_writable_mask()
             }),
             supervisor::SSTATEEN1..=supervisor::SSTATEEN3 => self.ssstateen.then_some(0),
             _ if self.is_read_only_zero(addr) => Some(0),
@@ -1427,13 +1475,13 @@ impl CsrFile {
             }
             machine::MCOUNTINHIBIT => (addr, value & MCOUNTINHIBIT_MASK),
             machine::MHPMEVENT3..=machine::MHPMEVENT31 => (addr, value & mhpmevent::WRITABLE),
-            machine::MSTATEEN0 => (addr, value & stateen::MSTATEEN0_WRITABLE),
+            machine::MSTATEEN0 => (addr, value & self.mstateen0_writable_mask()),
             machine::MSTATEEN1..=machine::MSTATEEN3 => {
                 (addr, value & stateen::MSTATEEN_HIGH_WRITABLE)
             }
             supervisor::SSTATEEN0 => (
                 addr,
-                value & stateen::SSTATEEN0_WRITABLE & self.csrs.mstateen[0],
+                value & self.sstateen0_writable_mask() & self.csrs.mstateen[0],
             ),
             supervisor::SSTATEEN1..=supervisor::SSTATEEN3 => (addr, 0),
             machine::MIE => (addr, value & (sup_int_mask | MACHINE_LINE_BITS)),
@@ -1627,21 +1675,6 @@ impl CsrFile {
     ) -> Result<(), CsrError> {
         // Hypervisor/VS CSR space (addr[9:8] == 0b10) is unavailable until H-mode is implemented.
         if ((addr >> 8) & 0b11) == 0b10 {
-            return Err(CsrError::InvalidAddress(addr));
-        }
-        // Capability-gated standard CSRs are unimplemented when their extension is disabled.
-        if !self.ssstateen
-            && matches!(
-                addr,
-                machine::MSTATEEN0..=machine::MSTATEEN3 | supervisor::SSTATEEN0..=supervisor::SSTATEEN3
-            )
-        {
-            return Err(CsrError::InvalidAddress(addr));
-        }
-        if !self.sscofpmf
-            && (addr == supervisor::SCOUNTOVF
-                || (unprivileged::HPMCOUNTER3..=unprivileged::HPMCOUNTER31).contains(&addr))
-        {
             return Err(CsrError::InvalidAddress(addr));
         }
         let required = Self::get_required_privilege(addr);
@@ -2013,10 +2046,12 @@ impl CsrFile {
         self.csrs.minstret
     }
 
-    /// Increment `mcycle` for one completed Hart turn.
+    /// Increment `mcycle` for one completed Hart turn using the supplied
+    /// pre-instruction `mcountinhibit` mask (writes to `mcountinhibit` take
+    /// effect starting with the following instruction).
     #[inline]
-    pub(crate) fn increment_mcycle(&mut self) -> u64 {
-        if self.sscofpmf && (self.csrs.mcountinhibit & 1) != 0 {
+    pub(crate) fn increment_mcycle_with_inhibit(&mut self, inhibit_mask: u64) -> u64 {
+        if self.sscofpmf && (inhibit_mask & 1) != 0 {
             return self.csrs.mcycle;
         }
         let old_value = self.csrs.mcycle;
@@ -2033,11 +2068,18 @@ impl CsrFile {
         new_value
     }
 
-    /// Increment the single authoritative `minstret` storage for one retired
-    /// instruction.
+    /// Increment `mcycle` for one completed Hart turn (trap entry or non-terminal slice).
     #[inline]
-    pub(crate) fn increment_minstret(&mut self) -> u64 {
-        if self.sscofpmf && (self.csrs.mcountinhibit & (1 << 2)) != 0 {
+    pub(crate) fn increment_mcycle(&mut self) -> u64 {
+        let inhibit = self.csrs.mcountinhibit;
+        self.increment_mcycle_with_inhibit(inhibit)
+    }
+
+    /// Increment the single authoritative `minstret` storage for one retired
+    /// instruction using the supplied pre-instruction `mcountinhibit` mask.
+    #[inline]
+    pub(crate) fn increment_minstret_with_inhibit(&mut self, inhibit_mask: u64) -> u64 {
+        if self.sscofpmf && (inhibit_mask & (1 << 2)) != 0 {
             return self.csrs.minstret;
         }
         let old_value = self.csrs.minstret;

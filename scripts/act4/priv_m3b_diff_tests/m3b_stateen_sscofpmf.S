@@ -290,6 +290,29 @@ s_delegated_lcofi:
     SIG_U64 s5                  /* 0x8000_0000_0000_000D */
     SIG_U64 s4                  /* total M-mode irqs = 4 */
 
+    /* 2h. mcountinhibit transition timing (writes take effect after retiring). */
+    csrw    mcountinhibit, zero
+    csrw    minstret, zero
+    csrsi   mcountinhibit, 4    /* IR 0->1: writing instruction still increments minstret (1) */
+    csrr    t0, minstret
+    SIG_U64 t0                  /* 1 */
+
+    csrw    minstret, zero
+    csrci   mcountinhibit, 4    /* IR 1->0: writing instruction stays inhibited (0) */
+    csrr    t1, minstret
+    SIG_U64 t1                  /* 0 */
+
+    li      t2, 4
+    csrw    minstret, zero
+    csrw    mcountinhibit, t2   /* CSRRW x0 stop: writing instruction still increments (1) */
+    csrr    t0, minstret
+    SIG_U64 t0                  /* 1 */
+
+    csrw    minstret, zero
+    csrw    mcountinhibit, zero /* CSRRW x0 restart: writing instruction stays inhibited (0) */
+    csrr    t1, minstret
+    SIG_U64 t1                  /* 0 */
+
     PRIV_DIFF_HALT_PASS
 
-PRIV_DIFF_HANDLERS_AND_DATA
+PRIV_DIFF_HANDLERS_AND_DATA 64

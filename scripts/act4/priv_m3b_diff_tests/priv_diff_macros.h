@@ -91,7 +91,7 @@
 
 .macro PRIV_DIFF_HALT_PASS
     la      t0, end_signature
-    bgtu    s0, t0, 2f
+    bne     s0, t0, 2f
     li      x1, 1
     la      t0, tohost
 1:
@@ -107,7 +107,7 @@
     j       3b
 .endm
 
-.macro PRIV_DIFF_HANDLERS_AND_DATA
+.macro PRIV_DIFF_HANDLERS_AND_DATA sig_words=64
     .balign 4
 priv_m_trap_handler:
     csrr    t5, mcause
@@ -171,7 +171,7 @@ priv_s_trap_handler:
     .balign 8
     .globl begin_signature
 begin_signature:
-    .fill 96, 8, 0
+    .fill \sig_words, 8, 0
     .globl end_signature
 end_signature:
 

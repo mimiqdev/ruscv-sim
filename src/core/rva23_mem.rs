@@ -116,6 +116,7 @@ impl RiscvCore {
             gpr_destinations: Self::gpr_destination_mask(gpr_destination),
             explicit_minstret_write: false,
             explicit_mcycle_write: false,
+            pre_mcountinhibit: self.state.csr.mcountinhibit(),
             invalidate_fast_cache: false,
             tlb_invalidation: SingleStepTlbInvalidation::None,
             is_lr: false,

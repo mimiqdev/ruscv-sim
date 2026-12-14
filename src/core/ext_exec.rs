@@ -1660,9 +1660,13 @@ impl RiscvCore {
         };
         let desc = ext.descriptor();
 
-        // Centralized `mstatus.VS == Off` gate for VectorVs modules before any callback or side
-        // effect — applies in both guest and Debug Mode program-buffer execution (ADR-0005 §2.2.5).
-        if desc.tracks_vs() && !self.state.csr.vector_state_enabled() {
+        // Centralized `mstatus.VS == Off` gate for VectorVs modules and `mstateen0.C`/`sstateen0.C`
+        // gate for Custom extensions before any callback or side effect (ADR-0005 §2.2.5, Smstateen 1.0).
+        if (desc.tracks_vs() && !self.state.csr.vector_state_enabled())
+            || (self.debug_word.is_none()
+                && matches!(desc.class, crate::ext::ExtensionClass::Custom)
+                && !self.state.csr.custom_state_enabled_at(self.state.privilege))
+        {
             let illegal_tval = if instruction_length == 2 {
                 u64::from(instruction)
             } else {
@@ -2186,6 +2190,7 @@ impl RiscvCore {
                     gpr_destinations,
                     explicit_minstret_write: false,
                     explicit_mcycle_write: false,
+                    pre_mcountinhibit: self.state.csr.mcountinhibit(),
                     invalidate_fast_cache,
                     tlb_invalidation: if invalidate_tlb {
                         SingleStepTlbInvalidation::All

@@ -990,17 +990,18 @@ impl RiscvCore {
         self.ext_states = installed
             .as_ref()
             .map_or_else(Vec::new, |reg| reg.init_states());
-        let (composed_misa, has_vector_vs, xs_bits) = match &self.extensions {
+        let (composed_misa, has_vector_vs, has_custom, xs_bits) = match &self.extensions {
             Some(reg) => (
                 Some(reg.composed_misa()),
                 reg.has_vector_vs(),
+                reg.has_custom_extensions(),
                 self.compute_xs_bits(),
             ),
-            None => (None, false, 0),
+            None => (None, false, false, 0),
         };
         self.state
             .csr
-            .set_extension_layout(composed_misa, has_vector_vs, xs_bits);
+            .set_extension_layout(composed_misa, has_vector_vs, has_custom, xs_bits);
         self.state
             .csr
             .set_isa_with_capabilities(isa, self.max_paging_mode, self.pointer_masking);
@@ -1058,6 +1059,16 @@ impl RiscvCore {
     }
 
     pub(crate) fn sync_csr_extension_metadata(&mut self) {
+        self.sync_csr_extension_metadata_inner(false);
+    }
+
+    /// Synchronizes extension layout and unconditionally sanitizes capability-gated
+    /// CSR state (used on `Machine::set_hart_state` state import).
+    pub(crate) fn sync_and_sanitize_csr_metadata(&mut self) {
+        self.sync_csr_extension_metadata_inner(true);
+    }
+
+    fn sync_csr_extension_metadata_inner(&mut self, force_sanitize: bool) {
         if self.state.csr.get_privilege() != self.state.privilege {
             self.state.csr.set_privilege(self.state.privilege);
         }
@@ -1066,15 +1077,23 @@ impl RiscvCore {
             .extensions
             .as_ref()
             .is_some_and(|reg| reg.has_vector_vs());
+        let expected_custom = self
+            .extensions
+            .as_ref()
+            .is_some_and(|reg| reg.has_custom_extensions());
         let expected_xs = self.compute_xs_bits();
-        if !self
-            .state
-            .csr
-            .extension_layout_matches(expected_misa, expected_vs, self.isa)
-        {
-            self.state
-                .csr
-                .set_extension_layout(expected_misa, expected_vs, expected_xs);
+        if !self.state.csr.extension_layout_matches(
+            expected_misa,
+            expected_vs,
+            expected_custom,
+            self.isa,
+        ) {
+            self.state.csr.set_extension_layout(
+                expected_misa,
+                expected_vs,
+                expected_custom,
+                expected_xs,
+            );
             self.state.csr.set_isa_with_capabilities(
                 self.isa,
                 self.max_paging_mode,
@@ -1083,13 +1102,27 @@ impl RiscvCore {
         } else if self.state.csr.xs_bits() != expected_xs {
             self.state.csr.set_xs_bits(expected_xs);
         }
-        self.state.csr.set_max_paging_mode(self.max_paging_mode);
-        self.state.csr.set_pmp_entries(self.pmp_entries);
-        self.state.csr.set_pointer_masking(self.pointer_masking);
-        self.state.csr.set_svinval(self.svinval);
-        self.state.csr.set_svnapot(self.svnapot);
-        self.state.csr.set_ssstateen(self.ssstateen);
-        self.state.csr.set_sscofpmf(self.sscofpmf);
+        if force_sanitize || self.state.csr.max_paging_mode() != self.max_paging_mode {
+            self.state.csr.set_max_paging_mode(self.max_paging_mode);
+        }
+        if force_sanitize || self.state.csr.pmp_entries() != self.pmp_entries {
+            self.state.csr.set_pmp_entries(self.pmp_entries);
+        }
+        if force_sanitize || self.state.csr.pointer_masking() != self.pointer_masking {
+            self.state.csr.set_pointer_masking(self.pointer_masking);
+        }
+        if force_sanitize || self.state.csr.svinval() != self.svinval {
+            self.state.csr.set_svinval(self.svinval);
+        }
+        if force_sanitize || self.state.csr.svnapot() != self.svnapot {
+            self.state.csr.set_svnapot(self.svnapot);
+        }
+        if force_sanitize || self.state.csr.ssstateen() != self.ssstateen {
+            self.state.csr.set_ssstateen(self.ssstateen);
+        }
+        if force_sanitize || self.state.csr.sscofpmf() != self.sscofpmf {
+            self.state.csr.set_sscofpmf(self.sscofpmf);
+        }
     }
 
     pub(crate) fn csr_access_context(
@@ -1155,6 +1188,13 @@ impl RiscvCore {
             Err(crate::csr::CsrError::InvalidAddress(_)) => {
                 if let Some(reg) = extensions {
                     if let Some(owner) = reg.lookup_csr_owner(addr) {
+                        let owner_desc = reg.extensions()[owner].descriptor();
+                        if !is_debug_abstract
+                            && matches!(owner_desc.class, crate::ext::ExtensionClass::Custom)
+                            && !csr.custom_state_enabled_at(state.privilege)
+                        {
+                            return Err(crate::csr::CsrError::PrivilegeViolation(addr));
+                        }
                         let ctx = crate::ext::CsrAccessContext {
                             privilege: if is_debug_abstract {
                                 PrivilegeMode::Machine
@@ -1282,6 +1322,12 @@ impl RiscvCore {
                     return Err(crate::csr::CsrError::InvalidAddress(addr));
                 };
                 let owner_desc = reg.extensions()[owner].descriptor();
+                if !is_debug_abstract
+                    && matches!(owner_desc.class, crate::ext::ExtensionClass::Custom)
+                    && !self.state.csr.custom_state_enabled_at(self.state.privilege)
+                {
+                    return Err(crate::csr::CsrError::PrivilegeViolation(addr));
+                }
                 let ctx = self.csr_access_context(is_debug_abstract);
                 let (in_place_undo, snap) = self.begin_ext_state_tx(owner);
                 let outcome = match reg.extensions()[owner].write_csr(
@@ -2523,10 +2569,14 @@ impl RiscvCore {
             let minstret = if plan.explicit_minstret_write || debugging {
                 target_state.csr.minstret_value()
             } else {
-                target_state.csr.increment_minstret()
+                target_state
+                    .csr
+                    .increment_minstret_with_inhibit(plan.pre_mcountinhibit)
             };
             if !plan.explicit_mcycle_write && !debugging {
-                target_state.csr.increment_mcycle();
+                target_state
+                    .csr
+                    .increment_mcycle_with_inhibit(plan.pre_mcountinhibit);
             }
             if !debugging
                 && plan.instruction_length == 4
@@ -2668,6 +2718,7 @@ impl RiscvCore {
             gpr_destinations: Self::gpr_destination_mask(transition.destination),
             explicit_minstret_write,
             explicit_mcycle_write,
+            pre_mcountinhibit: ctx.pre_mcountinhibit,
             invalidate_fast_cache: is_fence_i || is_sinval_vma,
             tlb_invalidation: SingleStepTlbInvalidation::SfenceVma,
             is_lr: Self::is_load_reserved(ctx.decoded),
@@ -2683,6 +2734,7 @@ impl RiscvCore {
 
     fn execute_instruction(&mut self) -> StepOutcome {
         let pc_before = self.state.pc;
+        let pre_mcountinhibit = self.state.csr.mcountinhibit();
         self.state.branch_taken = false;
         self.current_instruction_length = 4;
 
@@ -2920,6 +2972,7 @@ impl RiscvCore {
             pre_store_gen,
             translated_data_pa,
             data_access,
+            pre_mcountinhibit,
         };
         self.commit_retire(retire_ctx, transition, staged)
     }
@@ -3005,6 +3058,9 @@ impl RiscvCore {
         let owner_desc = registry.extensions()[owner].descriptor();
         if (self.debug_word.is_some() && !owner_desc.program_buffer_eligible)
             || (owner_desc.tracks_vs() && !self.state.csr.vector_state_enabled())
+            || (self.debug_word.is_none()
+                && matches!(owner_desc.class, crate::ext::ExtensionClass::Custom)
+                && !self.state.csr.custom_state_enabled_at(self.state.privilege))
         {
             return self.enter_trap(
                 Trap::Exception(ExceptionCause::IllegalInstruction),
@@ -3117,6 +3173,7 @@ impl RiscvCore {
             },
             explicit_minstret_write: false,
             explicit_mcycle_write: false,
+            pre_mcountinhibit: self.state.csr.mcountinhibit(),
             invalidate_fast_cache: false,
             tlb_invalidation: SingleStepTlbInvalidation::None,
             is_lr: false,
@@ -3687,17 +3744,18 @@ impl RiscvCore {
             .extensions
             .as_ref()
             .map_or_else(Vec::new, |reg| reg.init_states());
-        let (composed_misa, has_vector_vs, xs_bits) = match &self.extensions {
+        let (composed_misa, has_vector_vs, has_custom, xs_bits) = match &self.extensions {
             Some(reg) => (
                 Some(reg.composed_misa()),
                 reg.has_vector_vs(),
+                reg.has_custom_extensions(),
                 self.compute_xs_bits(),
             ),
-            None => (None, false, 0),
+            None => (None, false, false, 0),
         };
         self.state
             .csr
-            .set_extension_layout(composed_misa, has_vector_vs, xs_bits);
+            .set_extension_layout(composed_misa, has_vector_vs, has_custom, xs_bits);
         self.state.csr.set_isa_with_capabilities(
             self.isa,
             self.max_paging_mode,
@@ -3943,6 +4001,7 @@ struct RetireContext<'a> {
     pre_store_gen: Option<u64>,
     translated_data_pa: Option<u64>,
     data_access: Option<(bool, u64, u64)>,
+    pre_mcountinhibit: u64,
 }
 
 pub(super) enum SingleStepTlbInvalidation {
@@ -3958,6 +4017,7 @@ pub(super) struct SingleStepRetirePlan {
     pub(super) gpr_destinations: u32,
     pub(super) explicit_minstret_write: bool,
     pub(super) explicit_mcycle_write: bool,
+    pub(super) pre_mcountinhibit: u64,
     pub(super) invalidate_fast_cache: bool,
     pub(super) tlb_invalidation: SingleStepTlbInvalidation,
     pub(super) is_lr: bool,
