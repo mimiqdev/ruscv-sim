@@ -2096,6 +2096,16 @@ impl CsrFile {
         new_value
     }
 
+    /// Increment the single authoritative `minstret` storage for one retired
+    /// instruction using the current `mcountinhibit` mask (retained for Stage 6
+    /// mutation patch compatibility).
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn increment_minstret(&mut self) -> u64 {
+        let inhibit = self.csrs.mcountinhibit;
+        self.increment_minstret_with_inhibit(inhibit)
+    }
+
     /// Advance `mcycle` and `minstret` by `delta` retired instructions in a
     /// fast-path batch (no observation subscriber active).
     #[inline]
