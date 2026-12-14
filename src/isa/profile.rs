@@ -28,13 +28,17 @@ pub enum IsaProfile {
     /// `Zicboz`, `Zicbop`/`Zic64b`, `Zimop`, `Zcmop`, `Zawrs`, `Zihintpause`,
     /// `Zihintntl`, `Zicclsm`), IALIGN=16, `misa` `0x800000000014112D`.
     Rva23Scalar,
+    /// Full `RVA23U64` preset recipe: `Rva23Scalar` plus `RVV 1.0 (VLEN=128)` +
+    /// `Zvbb` + `Zvfhmin` + `Supm` (`pointer_masking = true`) + `Sv57`,
+    /// IALIGN=16, `misa` `0x800000000034112D`.
+    Rva23U64,
 }
 
 impl IsaProfile {
     /// Built-in extension modules enabled by default for this profile's composition recipe
     /// (ADR-0005 §2.1.1). `Rva23Scalar` mounts all 11 migrated ratified RVA23 scalar modules:
     /// `Zba`, `Zbb`, `Zbs`, `Zcb`, `Zcmop`, `Zfa`, `Zfhmin`, `Zicbom`/`Zicboz`, `Zicond`,
-    /// `Zimop`, and `Zawrs`.
+    /// `Zimop`, and `Zawrs`. `Rva23U64` adds `RVV 1.0 (VLEN=128)` + `Zvbb` + `Zvfhmin`.
     pub fn builtin_extensions(self) -> Vec<Arc<dyn crate::ext::IsaExtension>> {
         match self {
             Self::Rva23Scalar => vec![
@@ -49,6 +53,21 @@ impl IsaProfile {
                 crate::ext::zicond_extension(),
                 crate::ext::zimop_extension(),
                 crate::ext::zawrs_extension(),
+            ],
+            Self::Rva23U64 => vec![
+                crate::ext::zba_extension(),
+                crate::ext::zbb_extension(),
+                crate::ext::zbs_extension(),
+                crate::ext::zcb_extension(),
+                crate::ext::zcmop_extension(),
+                crate::ext::zfa_extension(),
+                crate::ext::zfhmin_extension(),
+                crate::ext::zicbom_extension(),
+                crate::ext::zicond_extension(),
+                crate::ext::zimop_extension(),
+                crate::ext::zawrs_extension(),
+                crate::ext::rvv_rva23_extension(crate::ext::rvv::RVV_DEFAULT_VLEN)
+                    .expect("default RVV VLEN=128 is valid"),
             ],
             _ => Vec::new(),
         }
@@ -68,6 +87,13 @@ impl IsaProfile {
                     | crate::csr::MISA_D_BIT
                     | crate::csr::MISA_C_BIT
             }
+            Self::Rva23U64 => {
+                crate::csr::MISA_VALUE
+                    | crate::csr::MISA_F_BIT
+                    | crate::csr::MISA_D_BIT
+                    | crate::csr::MISA_C_BIT
+                    | crate::csr::MISA_V_BIT
+            }
         }
     }
 
@@ -81,9 +107,12 @@ impl IsaProfile {
         }
     }
 
-    /// True for the IALIGN=16 profiles (`rv64imac`, `rv64imafdc`, `rva23-scalar`).
+    /// True for the IALIGN=16 profiles (`rv64imac`, `rv64imafdc`, `rva23-scalar`, `rva23u64`).
     pub fn allows_compressed(self) -> bool {
-        matches!(self, Self::Rv64imac | Self::Rv64imafdc | Self::Rva23Scalar)
+        matches!(
+            self,
+            Self::Rv64imac | Self::Rv64imafdc | Self::Rva23Scalar | Self::Rva23U64
+        )
     }
 
     /// True for the profiles with the F extension (contract D2/D3).
@@ -91,12 +120,18 @@ impl IsaProfile {
     /// This is an explicit capability check, not an inference from
     /// compression.
     pub fn has_f(self) -> bool {
-        matches!(self, Self::Rv64imafd | Self::Rv64imafdc | Self::Rva23Scalar)
+        matches!(
+            self,
+            Self::Rv64imafd | Self::Rv64imafdc | Self::Rva23Scalar | Self::Rva23U64
+        )
     }
 
     /// True for the profiles with the D extension (contract D2/D3).
     pub fn has_d(self) -> bool {
-        matches!(self, Self::Rv64imafd | Self::Rv64imafdc | Self::Rva23Scalar)
+        matches!(
+            self,
+            Self::Rv64imafd | Self::Rv64imafdc | Self::Rva23Scalar | Self::Rva23U64
+        )
     }
 
     /// True for the profiles with architectural floating-point state (D5/D6).
@@ -116,17 +151,27 @@ impl IsaProfile {
 
     /// True when the RVA23 non-vector mandatory scalar extensions are enabled.
     pub fn has_rva23_scalar(self) -> bool {
-        self == Self::Rva23Scalar
+        matches!(self, Self::Rva23Scalar | Self::Rva23U64)
+    }
+
+    /// True when the profile bundles built-in RVA23 vector extensions (`RVV 1.0` + `Zvbb` + `Zvfhmin`).
+    pub const fn has_rva23_vector(self) -> bool {
+        matches!(self, Self::Rva23U64)
     }
 
     /// Default maximum hardware virtual-memory paging mode for this profile.
     pub const fn default_max_paging_mode(self) -> MaxPagingMode {
         match self {
-            Self::Rva23Scalar => MaxPagingMode::Sv57,
+            Self::Rva23Scalar | Self::Rva23U64 => MaxPagingMode::Sv57,
             Self::Rv64ima | Self::Rv64imac | Self::Rv64imafd | Self::Rv64imafdc => {
                 MaxPagingMode::Sv39
             }
         }
+    }
+
+    /// Default Pointer Masking (`Smnpm`/`Ssnpm`/`Supm`) enablement for this profile.
+    pub const fn default_pointer_masking(self) -> bool {
+        matches!(self, Self::Rva23U64)
     }
 
     /// Parse the approved CLI/facade profile name (contract D3).
@@ -137,6 +182,7 @@ impl IsaProfile {
             "rv64imafd" => Some(Self::Rv64imafd),
             "rv64imafdc" => Some(Self::Rv64imafdc),
             "rva23-scalar" => Some(Self::Rva23Scalar),
+            "rva23u64" => Some(Self::Rva23U64),
             _ => None,
         }
     }
@@ -149,6 +195,7 @@ impl IsaProfile {
             Self::Rv64imafd => "rv64imafd",
             Self::Rv64imafdc => "rv64imafdc",
             Self::Rva23Scalar => "rva23-scalar",
+            Self::Rva23U64 => "rva23u64",
         }
     }
 }

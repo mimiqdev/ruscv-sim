@@ -95,7 +95,7 @@ pub fn exec_lr(
     let rs1 = instr.rs1.ok_or(ExecuteError::InvalidOperation)? as usize;
     let rd = instr.rd.ok_or(ExecuteError::InvalidOperation)? as usize;
 
-    let addr = state.regs[rs1];
+    let addr = state.mask_data_address(state.regs[rs1]);
     let value = mem.read_dword(addr).map_err(ExecuteError::MemoryError)?;
 
     // A successful LR replaces any prior reservation (one per Hart).
@@ -120,7 +120,7 @@ pub fn exec_lr_w(
     let rs1 = instr.rs1.ok_or(ExecuteError::InvalidOperation)? as usize;
     let rd = instr.rd.ok_or(ExecuteError::InvalidOperation)? as usize;
 
-    let addr = state.regs[rs1];
+    let addr = state.mask_data_address(state.regs[rs1]);
     let value = mem.read_word(addr).map_err(ExecuteError::MemoryError)?;
 
     state.reservation = Some(ReservationSet::new(addr, PhysicalWidth::Word, None));
@@ -148,7 +148,7 @@ fn exec_sc_typed(
     let rs2 = instr.rs2.ok_or(ExecuteError::InvalidOperation)? as usize;
     let rd = instr.rd.ok_or(ExecuteError::InvalidOperation)? as usize;
 
-    let addr = state.regs[rs1];
+    let addr = state.mask_data_address(state.regs[rs1]);
     let value = state.regs[rs2];
 
     // The typed adapter carries no committed-write bookkeeping, so its

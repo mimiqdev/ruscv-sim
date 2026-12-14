@@ -18,7 +18,9 @@ pub fn exec_load(
         return Err(ExecuteError::InvalidOperation);
     };
 
-    let addr = state.regs[rs1 as usize].wrapping_add(((imm as i32) << 20 >> 20) as i64 as u64);
+    let addr = state.mask_data_address(
+        state.regs[rs1 as usize].wrapping_add(((imm as i32) << 20 >> 20) as i64 as u64),
+    );
     let value = match funct3 as u8 {
         0b000 => mem.read_byte_sext(addr)?,
         0b001 => mem.read_half_sext(addr)?,

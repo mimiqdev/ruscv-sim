@@ -70,10 +70,14 @@ class RvvSailDiffConfigTests(unittest.TestCase):
         self.assertFalse(cfg128["extensions"]["V"]["vstart"]["zero_required"]["scalar_move"])
         self.assertEqual(cfg128["memory"]["misaligned"]["exceptions"]["vector"], {"None": None})
         self.assertTrue(cfg128["extensions"]["Sv39"]["supported"])
+        self.assertTrue(cfg128["extensions"]["Sv48"]["supported"])
+        self.assertTrue(cfg128["extensions"]["Sv57"]["supported"])
+        self.assertTrue(cfg128["extensions"]["Smnpm"]["supported"])
+        self.assertTrue(cfg128["extensions"]["Ssnpm"]["supported"])
         self.assertTrue(cfg128["extensions"]["Zvbb"]["supported"])
         self.assertTrue(cfg128["extensions"]["Zvfhmin"]["supported"])
 
-    def test_discover_guests_finds_all_five_layers(self) -> None:
+    def test_discover_guests_finds_all_six_layers(self) -> None:
         names = [p.name for p in discover_guests()]
         self.assertEqual(
             names,
@@ -83,6 +87,7 @@ class RvvSailDiffConfigTests(unittest.TestCase):
                 "rvv_v3_int_fixed_mask_perm.S",
                 "rvv_v4_fp.S",
                 "rvv_v5_zvbb_zvfhmin.S",
+                "rvv_v6_rva23u64_supm.S",
             ],
         )
 

@@ -674,9 +674,13 @@ impl<'a> HartExtensionHost<'a> {
             )
         };
 
+        let vaddr = self.core.state.mask_data_address(vaddr);
         let n0 = len.min(4096 - (vaddr & 0xFFF) as usize);
         let n1 = len - n0;
-        let va1 = vaddr.wrapping_add(n0 as u64);
+        let va1 = self
+            .core
+            .state
+            .mask_data_address(vaddr.wrapping_add(n0 as u64));
 
         let pa0 = self.translate_data(vaddr, n0, kind)?;
         let pa1 = if n1 > 0 {
@@ -1281,6 +1285,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
     fn load(&mut self, vaddr: u64, width: PhysicalWidth) -> Result<[u8; 8], ExtensionExecError> {
         self.deny_memory_if_blocked()?;
         self.check_can_issue_access()?;
+        let vaddr = self.core.state.mask_data_address(vaddr);
         if !vaddr.is_multiple_of(width.bytes() as u64) {
             return Err(self.latch_trap(ExceptionCause::LoadAddressMisaligned, vaddr));
         }
@@ -1311,7 +1316,8 @@ impl ExtensionHost for HartExtensionHost<'_> {
     fn load_misaligned_halfword(&mut self, vaddr: u64) -> Result<u16, ExtensionExecError> {
         self.deny_memory_if_blocked()?;
         self.check_can_issue_access()?;
-        let va1 = vaddr.wrapping_add(1);
+        let vaddr = self.core.state.mask_data_address(vaddr);
+        let va1 = self.core.state.mask_data_address(vaddr.wrapping_add(1));
         let pa0 = self.translate_data(vaddr, 1, translation::AccessKind::Load)?;
         let pa1 = self.translate_data(va1, 1, translation::AccessKind::Load)?;
         // Zicclsm misaligned scalar loads are defined only over regular reversible RAM
@@ -1377,6 +1383,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
     ) -> Result<(), ExtensionExecError> {
         self.deny_memory_if_blocked()?;
         self.check_can_issue_access()?;
+        let vaddr = self.core.state.mask_data_address(vaddr);
         let n = width.bytes();
         if bytes.len() < n {
             return Err(self.latch_failure(format!(
@@ -1445,11 +1452,12 @@ impl ExtensionHost for HartExtensionHost<'_> {
         // (preserves Sv39 PTE A/D updates on late fault while guaranteeing zero MMIO side effects).
         let mut translated = Vec::with_capacity(chunks.len());
         for chunk in chunks {
-            if !chunk.vaddr.is_multiple_of(chunk.width.bytes() as u64) {
-                return Err(self.latch_trap(ExceptionCause::StoreAddressMisaligned, chunk.vaddr));
+            let chunk_vaddr = self.core.state.mask_data_address(chunk.vaddr);
+            if !chunk_vaddr.is_multiple_of(chunk.width.bytes() as u64) {
+                return Err(self.latch_trap(ExceptionCause::StoreAddressMisaligned, chunk_vaddr));
             }
             let paddr = self.translate_data(
-                chunk.vaddr,
+                chunk_vaddr,
                 chunk.width.bytes(),
                 translation::AccessKind::Store,
             )?;
@@ -1457,18 +1465,18 @@ impl ExtensionHost for HartExtensionHost<'_> {
                 paddr,
                 chunk.width,
                 ExceptionCause::StoreAccessFault,
-                chunk.vaddr,
+                chunk_vaddr,
             )?;
             self.require_reversible_target(
-                chunk.vaddr,
+                chunk_vaddr,
                 paddr,
                 chunk.width,
                 ExceptionCause::StoreAccessFault,
             )?;
             if self.is_resumable_atomicity() {
-                self.require_no_ram_tohost_overlap(chunk.vaddr, paddr, chunk.width)?;
+                self.require_no_ram_tohost_overlap(chunk_vaddr, paddr, chunk.width)?;
             }
-            translated.push((chunk, paddr));
+            translated.push((chunk, chunk_vaddr, paddr));
         }
 
         // Preserve program order: flush any earlier deferred RAM `host.store` calls first.
@@ -1478,9 +1486,9 @@ impl ExtensionHost for HartExtensionHost<'_> {
 
         // Phase 2: snapshot original bytes before mutating backing storage.
         let mut snapshots = Vec::with_capacity(chunks.len());
-        for &(chunk, paddr) in &translated {
+        for &(chunk, chunk_vaddr, paddr) in &translated {
             match self.raw_read(
-                chunk.vaddr,
+                chunk_vaddr,
                 paddr,
                 chunk.width,
                 false,
@@ -1498,15 +1506,15 @@ impl ExtensionHost for HartExtensionHost<'_> {
         // Phase 3: write chunks with atomic rollback on late TargetRejected.
         let mut local_effects = Vec::with_capacity(chunks.len());
         let mut tracker = CommittedWriteTracker::<16>::begin(self.core);
-        for (i, &(chunk, paddr)) in translated.iter().enumerate() {
-            match self.raw_write(chunk.vaddr, paddr, chunk.width, &chunk.bytes) {
+        for (i, &(chunk, chunk_vaddr, paddr)) in translated.iter().enumerate() {
+            match self.raw_write(chunk_vaddr, paddr, chunk.width, &chunk.bytes) {
                 Ok((issued, padded)) => {
                     self.wrote_ram = true;
                     tracker.push(paddr, chunk.width);
                     self.committed_rollbacks
-                        .push((chunk.vaddr, paddr, chunk.width, snapshots[i]));
+                        .push((chunk_vaddr, paddr, chunk.width, snapshots[i]));
                     local_effects.push(MemoryEffect {
-                        guest_address: chunk.vaddr,
+                        guest_address: chunk_vaddr,
                         issued_address: Some(issued),
                         width: chunk.width,
                         read: None,

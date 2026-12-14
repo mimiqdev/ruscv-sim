@@ -9,7 +9,7 @@ A Rust RV64 RISC-V instruction-set simulator and virtual prototype platform prov
 
 ## Capabilities
 
-- **ISA profiles**: Default `rv64imafdc` (RV64GC, `IALIGN=16`, `misa = 0x800000000014112D`), plus `rv64ima`, `rv64imac`, `rv64imafd`, and opt-in `rva23-scalar` (`Zba`, `Zbb`, `Zbs`, `Zicond`, `Zcb`, `Zfa`, `Zfhmin`, `Zicbom`, `Zicboz`, `Zicbop`/`Zic64b`, `Zimop`, `Zcmop`, `Zawrs`, `Zihintpause`, `Zihintntl`, `Zicclsm`).
+- **ISA profiles**: Default `rv64imafdc` (RV64GC, `IALIGN=16`, `misa = 0x800000000014112D`), plus `rv64ima`, `rv64imac`, `rv64imafd`, opt-in `rva23-scalar` (`Zba`, `Zbb`, `Zbs`, `Zicond`, `Zcb`, `Zfa`, `Zfhmin`, `Zicbom`, `Zicboz`, `Zicbop`/`Zic64b`, `Zimop`, `Zcmop`, `Zawrs`, `Zihintpause`, `Zihintntl`, `Zicclsm`), and full `rva23u64` (`rva23-scalar` + `RVV 1.0 VLEN=128` + `Zvbb` + `Zvfhmin` + `Supm` pointer masking + `Sv57`).
 - **Privileged & virtual memory**: M/S/U modes, writable `medeleg`/`mideleg`, S-mode trap/interrupt delegation, `Zicntr` counter gating, `Sstc` (`menvcfg.STCE`, `stimecmp`), and Sv39 paging with atomic hardware A/D updates and an unobserved software TLB.
 - **Execution engine**: Cycle-accurate single-step core plus a 4096-slot PA-tagged basic-block fast-path cache for unobserved native RAM execution (RV64I/M/F/D/Zca/Zcd and RVA23 scalar); traps, MMIO, CSRs, debug mode, and commit logging fall back cleanly to exact single-step.
 - **Native platform & OS boot**: CLINT (`0x0200_0000`), PLIC 1.0.0 (`0x0C00_0000`, sources `1..=31`), NS16550A UART (`0x1000_0000`, PLIC 10, `--console`), VirtIO-MMIO v2 `virtio-blk` (`0x1000_1000`, PLIC 8, `--disk`/`--disk-ro`), SiFive Test Finisher syscon (`0x0010_0000`), HTIF (`0x4000_8000` + `fromhost`), and raw binary + DTB/kernel/initrd loading with `a0`/`a1` boot handoff.
@@ -44,6 +44,9 @@ cargo run --release -- run path/to/program.elf --max-cycles 100000
 # Run with RVA23 scalar extensions and Spike-compatible commit log
 cargo run --release -- run program.elf --isa rva23-scalar --log-commits commits.log
 
+# Run with the complete RVA23U64 preset (rva23-scalar + RVV 1.0 VLEN=128 + Zvbb + Zvfhmin + Supm + Sv57)
+cargo run --release -- run rva23_program.elf --isa rva23u64
+
 # Run with the ratified RISC-V Vector 1.0 (RVV) extension (default VLEN=128)
 cargo run --release -- run rvv_program.elf --rvv
 cargo run --release -- run rvv_program.elf --rvv --vlen 256 --zvbb --zvfhmin --transport tlm
@@ -64,13 +67,14 @@ cargo run --release -- run program.elf --rbb-port 9824 --halted
 | `-t, --tohost <ADDR>` | Override HTIF `tohost` exit probe address (e.g. `0x40008000`) |
 | `-v, --verbose` | Enable verbose logging |
 | `--log-commits <FILE>` | Write Spike-compatible commit log (includes FPR/`fflags`/`frm` on FP profiles) |
-| `--isa <PROFILE>` | Select ISA profile: `rv64imafdc` (default), `rv64ima`, `rv64imac`, `rv64imafd`, or `rva23-scalar` |
-| `--max-paging <MODE>` | Override maximum `satp.MODE`: `sv39`, `sv48`, or `sv57` (defaults to `sv57` for `rva23-scalar`, `sv39` otherwise) |
+| `--isa <PROFILE>` | Select ISA profile: `rv64imafdc` (default), `rv64ima`, `rv64imac`, `rv64imafd`, `rva23-scalar`, or `rva23u64` |
+| `--max-paging <MODE>` | Override maximum `satp.MODE`: `sv39`, `sv48`, or `sv57` (defaults to `sv57` for `rva23-scalar` and `rva23u64`, `sv39` otherwise) |
 | `--pmp-entries <COUNT>` | Number of hardware PMP entries: `0` (default, read-only zero) or `16` (granularity `G = 0`) |
+| `--pointer-masking[=<BOOL>]` | Enable/disable Pointer Masking (`Smnpm`/`Ssnpm`/`Supm`: `true`/`false`, `on`/`off`; defaults to `true` for `rva23u64`, `false` otherwise) |
 | `--rvv` | Enable the ratified RISC-V Vector 1.0 (`V`) extension (default `VLEN = 128`) |
-| `--vlen <BITS>` | Set RVV `VLEN` in bits (power of two in `128..=65536`, default `128`; requires `--rvv`) |
-| `--zvbb` | Enable the ratified `Zvbb` 1.0 (Vector Basic Bit-Manipulation) sub-extension (requires `--rvv`) |
-| `--zvfhmin` | Enable the ratified `Zvfhmin` 1.0 (Vector Minimal Half-Precision FP) sub-extension (requires `--rvv`) |
+| `--vlen <BITS>` | Set RVV `VLEN` in bits (power of two in `128..=65536`, default `128`; requires `--rvv` or `--isa rva23u64`) |
+| `--zvbb` | Enable the ratified `Zvbb` 1.0 (Vector Basic Bit-Manipulation) sub-extension (requires `--rvv` or `--isa rva23u64`) |
+| `--zvfhmin` | Enable the ratified `Zvfhmin` 1.0 (Vector Minimal Half-Precision FP) sub-extension (requires `--rvv` or `--isa rva23u64`) |
 | `--signature <FILE>` | Write Sail-compatible memory signature hex dump to `<FILE>` |
 | `--signature-granularity <BYTES>` | Signature word granularity in bytes (`1`, `2`, `4`, `8`, or `16`; default `8`; requires `--signature`) |
 | `--transport <KIND>` | Guest RAM transport: `native` (default) or `tlm` (in-tree zero-delay blocking TLM target) |

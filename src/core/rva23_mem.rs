@@ -158,6 +158,7 @@ impl RiscvCore {
             return illegal(self);
         }
 
+        let va = self.state.mask_data_address(va);
         let block_va = va & !63u64;
         let block_pa =
             self.translate_cbo_address(va, block_va, require_write, pc_before, Some(instruction))?;
@@ -364,7 +365,9 @@ impl RiscvCore {
 
         let first_len = width.min(4096 - (va & 0xFFF) as usize);
         let second_len = width - first_len;
-        let va1 = va.wrapping_add(first_len as u64);
+        let va1 = self
+            .state
+            .mask_data_address(va.wrapping_add(first_len as u64));
 
         let pa0 = match self.translate_address(va, first_len, kind, pc_before, Some(instruction)) {
             Ok(pa) => pa,

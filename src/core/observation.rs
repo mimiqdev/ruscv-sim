@@ -317,7 +317,7 @@ pub(crate) fn typed_atomic(
     let issued_address = effects.first().and_then(|effect| effect.issued_address);
     let read = effects.iter().find_map(|effect| effect.read);
     let write = effects.iter().find_map(|effect| effect.write);
-    let address = before.regs[decoded.rs1];
+    let address = before.mask_data_address(before.regs[decoded.rs1]);
     effects.clear();
     effects.push(MemoryEffect {
         guest_address: address,

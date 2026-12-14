@@ -127,10 +127,32 @@ impl RiscVSimulator {
         pmp_entries: PmpEntries,
         extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
     ) -> Result<Self, ExecutorError> {
+        Self::new_with_full_capabilities(
+            mem_size,
+            isa,
+            max_paging_mode,
+            pmp_entries,
+            None,
+            extensions,
+        )
+    }
+
+    /// Creates a flat simulator with explicit [`IsaProfile`], optional [`MaxPagingMode`]
+    /// override, [`PmpEntries`] capability, optional `pointer_masking` override, and
+    /// validated pluggable ISA/CSR extensions.
+    pub fn new_with_full_capabilities(
+        mem_size: usize,
+        isa: IsaProfile,
+        max_paging_mode: Option<MaxPagingMode>,
+        pmp_entries: PmpEntries,
+        pointer_masking: Option<bool>,
+        extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
+    ) -> Result<Self, ExecutorError> {
         let mut config = MachineConfig::new(PlatformKind::Flat);
         config.isa = isa;
         config.max_paging_mode = max_paging_mode;
         config.pmp_entries = pmp_entries;
+        config.pointer_masking = pointer_masking;
         config.extensions = extensions;
         let machine = OwnedMachine::new(config, Arc::new(LoadImage::blank(mem_size)))
             .map_err(|err| ExecutorError::ExecutionError(err.to_string()))?;
@@ -153,6 +175,11 @@ impl RiscVSimulator {
     /// Returns the configured PMP entry count on the underlying Machine.
     pub fn pmp_entries(&self) -> PmpEntries {
         self.machine.state().csr.pmp_entries()
+    }
+
+    /// Returns whether Pointer Masking (`Smnpm`/`Ssnpm`/`Supm`) is enabled on the underlying Machine.
+    pub fn pointer_masking(&self) -> bool {
+        self.machine.state().csr.pointer_masking()
     }
 
     /// Flat storage offset polled by [`RiscVSimulator::run`] for the exit signal.

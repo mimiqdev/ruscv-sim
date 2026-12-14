@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
-VALID_ISA_PROFILES = frozenset({"rv64ima", "rv64imac", "rv64imafd", "rv64imafdc", "rva23-scalar"})
+VALID_ISA_PROFILES = frozenset({"rv64ima", "rv64imac", "rv64imafd", "rv64imafdc", "rva23-scalar", "rva23u64"})
 VALID_MAX_PAGING_MODES = frozenset({"sv39", "sv48", "sv57"})
 VALID_PMP_ENTRIES = frozenset({0, 16})
 

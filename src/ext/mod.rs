@@ -1330,6 +1330,16 @@ impl ExtensionRegistry {
         caller_extensions: Vec<Arc<dyn IsaExtension>>,
     ) -> Result<Self, ExtensionConfigError> {
         let mut extensions = isa.builtin_extensions();
+        // When an ISA profile bundles a built-in RVV module (`Rva23U64`), a caller-supplied
+        // `rvv` module (for example, `--vlen 256`) cleanly replaces the default built-in
+        // `rvv@1.0` instead of causing an `EncodingConflict` / `DuplicateVectorVsExtension`.
+        if isa.has_rva23_vector()
+            && caller_extensions
+                .iter()
+                .any(|ext| ext.descriptor().id.name == "rvv")
+        {
+            extensions.retain(|ext| ext.descriptor().id.name != "rvv");
+        }
         let builtin_count = extensions.len();
         extensions.extend(caller_extensions);
         oracle::validate_extensions_with_paging(isa, max_paging, route, &extensions)?;

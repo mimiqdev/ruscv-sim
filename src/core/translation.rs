@@ -163,6 +163,23 @@ impl PagingMode {
     }
 }
 
+/// Applies ratified pointer masking (`Smnpm`/`Ssnpm`/`Supm`) to an explicit data
+/// virtual address: zero-extends bits `[63 - pmlen : 0]` when `paged == false` (`Bare`),
+/// or sign-extends bit `63 - pmlen` into `[63 : 64 - pmlen]` when `paged == true`
+/// (`Sv39`/`Sv48`/`Sv57`).
+#[inline]
+pub(crate) const fn apply_pointer_mask(addr: u64, pmlen: u8, paged: bool) -> u64 {
+    if pmlen == 0 {
+        return addr;
+    }
+    if paged {
+        (((addr as i64) << pmlen) >> pmlen) as u64
+    } else {
+        let keep_bits = 64 - (pmlen as u32);
+        addr & ((1u64 << keep_bits) - 1)
+    }
+}
+
 /// Fault raised when a [`PhysicalPermissionChecker`] denies a physical access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PhysicalPermissionFault {

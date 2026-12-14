@@ -209,7 +209,7 @@ pub(crate) fn execute_amo_port(
     adapter: &mut PhysicalAtomicAdapter<'_>,
 ) -> Result<bool, ExecuteError> {
     let decoded = decode_amo(instr)?;
-    let ea = state.regs[decoded.rs1];
+    let ea = state.mask_data_address(state.regs[decoded.rs1]);
     let width = decoded.width;
     let span_width = width.physical_width();
 

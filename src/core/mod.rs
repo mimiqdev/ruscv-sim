@@ -253,6 +253,43 @@ impl Default for CoreState {
 }
 
 impl CoreState {
+    /// Effective privilege for explicit data accesses (`mstatus.MPRV=1` in M-mode adopts `MPP`).
+    #[inline]
+    pub(crate) fn effective_data_privilege(&self) -> PrivilegeMode {
+        let status = self.csr.mstatus();
+        if self.privilege == PrivilegeMode::Machine && (status & mstatus::MPRV) != 0 {
+            match (status >> mstatus::MPP_SHIFT) & 0b11 {
+                0 => PrivilegeMode::User,
+                1 => PrivilegeMode::Supervisor,
+                _ => PrivilegeMode::Machine,
+            }
+        } else {
+            self.privilege
+        }
+    }
+
+    /// Applies ratified pointer masking (`Smnpm`/`Ssnpm`/`Supm`) to an explicit data
+    /// virtual address according to the effective data privilege and its active
+    /// translation mode (`Bare` zero-extends; paged `Sv39`/`Sv48`/`Sv57` sign-extends).
+    #[inline]
+    pub(crate) fn mask_data_address(&self, addr: u64) -> u64 {
+        if !self.csr.pointer_masking() {
+            return addr;
+        }
+        let data_priv = self.effective_data_privilege();
+        let pmlen = self.csr.effective_data_pmlen(data_priv);
+        if pmlen == 0 {
+            return addr;
+        }
+        let paged = data_priv != PrivilegeMode::Machine
+            && translation::PagingMode::from_satp_capped(
+                self.csr.satp(),
+                self.csr.max_paging_mode(),
+            )
+            .is_paged();
+        translation::apply_pointer_mask(addr, pmlen, paged)
+    }
+
     /// The selected profile has architectural floating-point state.
     fn fp_state_enabled(&self) -> bool {
         self.csr.has_fp()
@@ -434,6 +471,8 @@ pub struct RiscvCore {
     max_paging_mode: crate::isa::MaxPagingMode,
     /// Configured PMP entry count (`Disabled` = 0 read-only-zero, `Sixteen` = 16 entries at G=0).
     pmp_entries: crate::isa::PmpEntries,
+    /// True when Pointer Masking (`Smnpm`/`Ssnpm`/`Supm`) is enabled.
+    pointer_masking: bool,
     /// Per-Hart extension state owned by the Hart (not `CsrFile`) so base CSR,
     /// AMO, FP, and trap `CoreState::clone()` calls never copy extension state.
     ext_states: Vec<Box<dyn crate::ext::ExtensionState>>,
@@ -495,6 +534,7 @@ impl RiscvCore {
             physical_permission_checker: None,
             max_paging_mode: crate::isa::MaxPagingMode::Sv39,
             pmp_entries: crate::isa::PmpEntries::Disabled,
+            pointer_masking: false,
             ext_states: Vec::new(),
             observed_before_ext: None,
             extensions: None,
@@ -656,6 +696,30 @@ impl RiscvCore {
         }
     }
 
+    /// True when Pointer Masking (`Smnpm`/`Ssnpm`/`Supm`) is enabled on this Hart.
+    pub const fn pointer_masking(&self) -> bool {
+        self.pointer_masking
+    }
+
+    /// Builder helper enabling or disabling Pointer Masking (`Smnpm`/`Ssnpm`/`Supm`).
+    pub fn with_pointer_masking(mut self, enabled: bool) -> Self {
+        self.set_pointer_masking(enabled);
+        self
+    }
+
+    /// Configures Pointer Masking (`Smnpm`/`Ssnpm`/`Supm`), synchronizing `CsrFile`
+    /// and flushing translation/fast-path caches when the capability changes.
+    pub fn set_pointer_masking(&mut self, enabled: bool) {
+        if self.pointer_masking != enabled {
+            self.pointer_masking = enabled;
+            self.state.csr.set_pointer_masking(enabled);
+            self.invalidate_fast_cache();
+            self.invalidate_tlb();
+        } else {
+            self.state.csr.set_pointer_masking(enabled);
+        }
+    }
+
     /// Pre-validated internal setter used during `Machine` construction where
     /// `ExtensionRegistry::build_with_paging` has already validated `mode`.
     pub(crate) fn set_max_paging_mode_unchecked(&mut self, mode: crate::isa::MaxPagingMode) {
@@ -713,6 +777,9 @@ impl RiscvCore {
             Some(Arc::new(built))
         };
         self.max_paging_mode = max_paging;
+        if isa != self.isa {
+            self.pointer_masking = isa.default_pointer_masking();
+        }
         self.install_composed_registry(isa, installed);
         Ok(())
     }
@@ -743,6 +810,7 @@ impl RiscvCore {
         self.state.csr.set_isa(isa);
         self.state.csr.set_max_paging_mode(self.max_paging_mode);
         self.state.csr.set_pmp_entries(self.pmp_entries);
+        self.state.csr.set_pointer_masking(self.pointer_masking);
         self.invalidate_fast_cache();
         self.invalidate_tlb();
     }
@@ -815,6 +883,7 @@ impl RiscvCore {
         }
         self.state.csr.set_max_paging_mode(self.max_paging_mode);
         self.state.csr.set_pmp_entries(self.pmp_entries);
+        self.state.csr.set_pointer_masking(self.pointer_masking);
     }
 
     pub(crate) fn csr_access_context(
@@ -1050,6 +1119,7 @@ impl RiscvCore {
                     self.debug.compressed = isa.allows_compressed();
                     self.state.csr.set_isa(isa);
                     self.state.csr.set_max_paging_mode(self.max_paging_mode);
+                    self.state.csr.set_pointer_masking(self.pointer_masking);
                     self.invalidate_fast_cache();
                     return Ok(());
                 }
@@ -3123,6 +3193,7 @@ impl RiscvCore {
             let imm = Self::sign_extend_12(instruction.imm?);
             state.regs[rs1].wrapping_add(imm)
         };
+        let address = state.mask_data_address(address);
         let width = match instruction.opcode {
             Opcode::Load => match instruction.funct3? as u8 {
                 0 | 4 => 1,
@@ -3383,6 +3454,7 @@ impl RiscvCore {
         self.state.csr.set_isa(self.isa);
         self.state.csr.set_max_paging_mode(self.max_paging_mode);
         self.state.csr.set_pmp_entries(self.pmp_entries);
+        self.state.csr.set_pointer_masking(self.pointer_masking);
         self.observed_before_ext = None;
         self.base_addr = base_addr;
         self.wfi_wait = false;
@@ -3652,6 +3724,10 @@ mod retire_tests;
 #[cfg(test)]
 #[path = "ext_decouple_tests.rs"]
 mod ext_decouple_tests;
+
+#[cfg(test)]
+#[path = "supm_tests.rs"]
+mod supm_tests;
 
 pub(super) enum ExtStoreTracking {
     /// All spans lay inside native RAM and were precisely tracked against TLB and block cache.

@@ -1459,6 +1459,7 @@ impl RiscvCore {
         let data_priv = self.translation_privilege(AccessKind::Load);
         let fetch_translated = self.translation_active(fetch_priv);
         let data_translated = self.translation_active(data_priv);
+        let data_pmlen = self.state.csr.effective_data_pmlen(data_priv);
         let fp_enabled =
             self.state.csr.has_fp() && (self.state.csr.mstatus() & mstatus::FS != mstatus::FS_OFF);
         let use_fp_loop = fp_enabled
@@ -1466,6 +1467,60 @@ impl RiscvCore {
                 .fast_cache
                 .as_deref()
                 .is_some_and(|cache| cache.fp_hint);
+
+        if data_pmlen != 0 {
+            return match (fetch_translated, data_translated, use_fp_loop) {
+                (false, false, false) => self.run_fast_batch_masked::<false, false, false, _>(
+                    ctx,
+                    max_steps,
+                    fetch_priv,
+                    data_priv,
+                    data_pmlen,
+                    record_write,
+                ),
+                (false, false, true) => self.run_fast_batch_masked::<false, false, true, _>(
+                    ctx,
+                    max_steps,
+                    fetch_priv,
+                    data_priv,
+                    data_pmlen,
+                    record_write,
+                ),
+                (true, true, false) => self.run_fast_batch_masked::<true, true, false, _>(
+                    ctx,
+                    max_steps,
+                    fetch_priv,
+                    data_priv,
+                    data_pmlen,
+                    record_write,
+                ),
+                (true, true, true) => self.run_fast_batch_masked::<true, true, true, _>(
+                    ctx,
+                    max_steps,
+                    fetch_priv,
+                    data_priv,
+                    data_pmlen,
+                    record_write,
+                ),
+                (false, true, false) => self.run_fast_batch_masked::<false, true, false, _>(
+                    ctx,
+                    max_steps,
+                    fetch_priv,
+                    data_priv,
+                    data_pmlen,
+                    record_write,
+                ),
+                (false, true, true) => self.run_fast_batch_masked::<false, true, true, _>(
+                    ctx,
+                    max_steps,
+                    fetch_priv,
+                    data_priv,
+                    data_pmlen,
+                    record_write,
+                ),
+                (true, false, _) => FastBatchOutcome::ZERO,
+            };
+        }
 
         match (fetch_translated, data_translated, use_fp_loop) {
             (false, false, false) => {
@@ -1537,11 +1592,12 @@ impl RiscvCore {
         data_priv: PrivilegeMode,
         record_write: F,
     ) -> FastBatchOutcome {
-        self.run_fast_batch_impl::<false, false, false, _>(
+        self.run_fast_batch_impl::<false, false, false, false, _>(
             ctx,
             max_steps,
             fetch_priv,
             data_priv,
+            0,
             record_write,
         )
     }
@@ -1555,11 +1611,12 @@ impl RiscvCore {
         data_priv: PrivilegeMode,
         record_write: F,
     ) -> FastBatchOutcome {
-        self.run_fast_batch_impl::<false, false, true, _>(
+        self.run_fast_batch_impl::<false, false, true, false, _>(
             ctx,
             max_steps,
             fetch_priv,
             data_priv,
+            0,
             record_write,
         )
     }
@@ -1578,17 +1635,18 @@ impl RiscvCore {
         data_priv: PrivilegeMode,
         record_write: F,
     ) -> FastBatchOutcome {
-        self.run_fast_batch_impl::<FETCH_TRANSLATED, DATA_TRANSLATED, FP_CAPABLE, _>(
+        self.run_fast_batch_impl::<FETCH_TRANSLATED, DATA_TRANSLATED, FP_CAPABLE, false, _>(
             ctx,
             max_steps,
             fetch_priv,
             data_priv,
+            0,
             record_write,
         )
     }
 
-    #[inline(always)]
-    fn run_fast_batch_impl<
+    #[inline(never)]
+    fn run_fast_batch_masked<
         const FETCH_TRANSLATED: bool,
         const DATA_TRANSLATED: bool,
         const FP_CAPABLE: bool,
@@ -1599,6 +1657,33 @@ impl RiscvCore {
         max_steps: u64,
         fetch_priv: PrivilegeMode,
         data_priv: PrivilegeMode,
+        data_pmlen: u8,
+        record_write: F,
+    ) -> FastBatchOutcome {
+        self.run_fast_batch_impl::<FETCH_TRANSLATED, DATA_TRANSLATED, FP_CAPABLE, true, _>(
+            ctx,
+            max_steps,
+            fetch_priv,
+            data_priv,
+            data_pmlen,
+            record_write,
+        )
+    }
+
+    #[inline(always)]
+    fn run_fast_batch_impl<
+        const FETCH_TRANSLATED: bool,
+        const DATA_TRANSLATED: bool,
+        const FP_CAPABLE: bool,
+        const DATA_MASKED: bool,
+        F: FnMut(u64, usize),
+    >(
+        &mut self,
+        ctx: FastRamSlice<'_>,
+        max_steps: u64,
+        fetch_priv: PrivilegeMode,
+        data_priv: PrivilegeMode,
+        data_pmlen: u8,
         mut record_write: F,
     ) -> FastBatchOutcome {
         let FastRamSlice {
@@ -1761,7 +1846,17 @@ impl RiscvCore {
             // path while page-straddling accesses bail to single-step.
             macro_rules! load_ram_off {
                 ($idx:expr, $op:expr, $align_mask:expr, $ram_max:expr) => {{
-                    let vaddr = regs[($op.rs1 & 31) as usize].wrapping_add($op.imm as i64 as u64);
+                    let raw_vaddr =
+                        regs[($op.rs1 & 31) as usize].wrapping_add($op.imm as i64 as u64);
+                    let vaddr = if DATA_MASKED {
+                        super::translation::apply_pointer_mask(
+                            raw_vaddr,
+                            data_pmlen,
+                            DATA_TRANSLATED,
+                        )
+                    } else {
+                        raw_vaddr
+                    };
                     if DATA_TRANSLATED {
                         if (vaddr & $align_mask) != 0
                             && (!allow_misaligned
@@ -1831,7 +1926,17 @@ impl RiscvCore {
                     }
                 }};
                 ($idx:expr, $op:expr, $ram_max:expr) => {{
-                    let vaddr = regs[($op.rs1 & 31) as usize].wrapping_add($op.imm as i64 as u64);
+                    let raw_vaddr =
+                        regs[($op.rs1 & 31) as usize].wrapping_add($op.imm as i64 as u64);
+                    let vaddr = if DATA_MASKED {
+                        super::translation::apply_pointer_mask(
+                            raw_vaddr,
+                            data_pmlen,
+                            DATA_TRANSLATED,
+                        )
+                    } else {
+                        raw_vaddr
+                    };
                     if DATA_TRANSLATED {
                         let rel0 = vaddr.wrapping_sub(load_mini[0].va_base);
                         if rel0 < load_mini[0].span_len {
@@ -1896,7 +2001,17 @@ impl RiscvCore {
             // stay on the fast path while page-straddling stores bail out.
             macro_rules! store_ram_off {
                 ($idx:expr, $op:expr, $align_mask:expr, $ram_max:expr) => {{
-                    let vaddr = regs[($op.rs1 & 31) as usize].wrapping_add($op.imm as i64 as u64);
+                    let raw_vaddr =
+                        regs[($op.rs1 & 31) as usize].wrapping_add($op.imm as i64 as u64);
+                    let vaddr = if DATA_MASKED {
+                        super::translation::apply_pointer_mask(
+                            raw_vaddr,
+                            data_pmlen,
+                            DATA_TRANSLATED,
+                        )
+                    } else {
+                        raw_vaddr
+                    };
                     if DATA_TRANSLATED {
                         if (vaddr & $align_mask) != 0
                             && (!allow_misaligned
@@ -1966,7 +2081,17 @@ impl RiscvCore {
                     }
                 }};
                 ($idx:expr, $op:expr, $ram_max:expr) => {{
-                    let vaddr = regs[($op.rs1 & 31) as usize].wrapping_add($op.imm as i64 as u64);
+                    let raw_vaddr =
+                        regs[($op.rs1 & 31) as usize].wrapping_add($op.imm as i64 as u64);
+                    let vaddr = if DATA_MASKED {
+                        super::translation::apply_pointer_mask(
+                            raw_vaddr,
+                            data_pmlen,
+                            DATA_TRANSLATED,
+                        )
+                    } else {
+                        raw_vaddr
+                    };
                     if DATA_TRANSLATED {
                         let rel0 = vaddr.wrapping_sub(store_mini[0].va_base);
                         if rel0 < store_mini[0].span_len {

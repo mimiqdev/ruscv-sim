@@ -18,7 +18,9 @@ pub fn exec_store(
         return Err(ExecuteError::InvalidOperation);
     };
 
-    let addr = state.regs[rs1 as usize].wrapping_add(((imm as i32) << 20 >> 20) as i64 as u64);
+    let addr = state.mask_data_address(
+        state.regs[rs1 as usize].wrapping_add(((imm as i32) << 20 >> 20) as i64 as u64),
+    );
     let value = state.regs[rs2 as usize];
     match funct3 as u8 {
         0b000 => mem.write_byte(addr, value as u8)?,
