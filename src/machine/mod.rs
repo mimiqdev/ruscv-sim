@@ -154,6 +154,10 @@ pub struct MachineConfig {
     /// defaults to [`IsaProfile::default_pointer_masking`] (`true` for `Rva23U64`,
     /// `false` for all other profiles).
     pub pointer_masking: Option<bool>,
+    /// Enables `Svinval` 1.0 (`sinval.vma`, `sfence.w.inval`, `sfence.inval.ir`). Defaults to `false`.
+    pub svinval: bool,
+    /// Enables `Svnapot` 1.0 (64 KiB contiguous NAPOT leaf PTEs). Defaults to `false`.
+    pub svnapot: bool,
 }
 impl MachineConfig {
     pub fn new(platform: PlatformKind) -> Self {
@@ -180,6 +184,8 @@ impl MachineConfig {
             max_paging_mode: None,
             pmp_entries: PmpEntries::Disabled,
             pointer_masking: None,
+            svinval: false,
+            svnapot: false,
         }
     }
 
@@ -198,6 +204,18 @@ impl MachineConfig {
     /// Explicitly enables or disables Pointer Masking (`Smnpm`/`Ssnpm`/`Supm`).
     pub fn with_pointer_masking(mut self, enabled: bool) -> Self {
         self.pointer_masking = Some(enabled);
+        self
+    }
+
+    /// Explicitly enables or disables `Svinval` 1.0 (`sinval.vma`, `sfence.w.inval`, `sfence.inval.ir`).
+    pub fn with_svinval(mut self, enabled: bool) -> Self {
+        self.svinval = enabled;
+        self
+    }
+
+    /// Explicitly enables or disables `Svnapot` 1.0 (64 KiB contiguous NAPOT leaf PTEs).
+    pub fn with_svnapot(mut self, enabled: bool) -> Self {
+        self.svnapot = enabled;
         self
     }
 
@@ -636,12 +654,15 @@ impl Installed {
         {
             None
         } else {
-            Some(Arc::new(crate::ext::ExtensionRegistry::build_with_paging(
-                config.isa,
-                effective_max_paging,
-                route,
-                config.extensions.clone(),
-            )?))
+            Some(Arc::new(
+                crate::ext::ExtensionRegistry::build_with_capabilities(
+                    config.isa,
+                    effective_max_paging,
+                    config.svinval,
+                    route,
+                    config.extensions.clone(),
+                )?,
+            ))
         };
         let platform = Platform::build_with_extensions(config, &image, registry.as_deref())?;
         let mut core = RiscvCore::new_with_physical_access(
@@ -656,6 +677,8 @@ impl Installed {
         core.set_pmp_entries(config.pmp_entries);
         core.install_composed_registry(config.isa, registry);
         core.set_pointer_masking(config.effective_pointer_masking());
+        core.set_svinval_unchecked(config.svinval);
+        core.set_svnapot(config.svnapot);
         core.set_ram_window(image.base_addr(), platform.ram_size());
         core.set_ram_tohost_window(
             platform
@@ -2044,3 +2067,6 @@ mod tests;
 
 #[cfg(test)]
 mod supm_tests;
+
+#[cfg(test)]
+mod svinval_svnapot_tests;

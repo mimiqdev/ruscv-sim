@@ -229,6 +229,16 @@ enum Commands {
             default_missing_value = "true"
         )]
         pointer_masking: Option<PointerMaskingArg>,
+
+        /// Enable `Svinval` 1.0 fine-grained address-translation invalidation
+        /// (`sinval.vma`, `sfence.w.inval`, `sfence.inval.ir`). Defaults to `false`.
+        #[arg(long)]
+        svinval: bool,
+
+        /// Enable `Svnapot` 1.0 64 KiB contiguous NAPOT leaf page-table entries
+        /// (`N = 1`, `ppn[3:0] = 0b1000` at level 0). Defaults to `false`.
+        #[arg(long)]
+        svnapot: bool,
     },
 }
 
@@ -347,6 +357,8 @@ fn main() {
             max_paging,
             pmp_entries,
             pointer_masking,
+            svinval,
+            svnapot,
         } => {
             if disk_ro && disk.is_none() {
                 eprintln!("error: --disk-ro requires --disk");
@@ -457,6 +469,8 @@ fn main() {
                     max_paging: max_paging.map(|m| m.0),
                     pmp_entries: pmp_entries.0,
                     pointer_masking: pointer_masking.map(|p| p.0),
+                    svinval,
+                    svnapot,
                     rvv,
                     vlen: effective_vlen,
                     rvv_features: RvvFeatures { zvbb, zvfhmin },
@@ -516,6 +530,8 @@ struct RunOptions {
     max_paging: Option<MaxPagingMode>,
     pmp_entries: PmpEntries,
     pointer_masking: Option<bool>,
+    svinval: bool,
+    svnapot: bool,
     rvv: bool,
     vlen: u32,
     rvv_features: RvvFeatures,
@@ -562,6 +578,8 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
         && options.max_paging.is_none()
         && !options.pmp_entries.is_enabled()
         && options.pointer_masking.is_none()
+        && !options.svinval
+        && !options.svnapot
     {
         return match options.rbb_port {
             Some(port) => load_and_run_file_with_debug_isa(
@@ -590,6 +608,8 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
     config.max_paging_mode = options.max_paging;
     config.pmp_entries = options.pmp_entries;
     config.pointer_masking = options.pointer_masking;
+    config.svinval = options.svinval;
+    config.svnapot = options.svnapot;
     if options.isa.has_rva23_vector() {
         if options.vlen != RVV_DEFAULT_VLEN {
             config = config

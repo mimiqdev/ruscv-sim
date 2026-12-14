@@ -174,6 +174,16 @@ impl IsaProfile {
         matches!(self, Self::Rva23U64)
     }
 
+    /// Default `Svinval` (`sinval.vma`, `sfence.w.inval`, `sfence.inval.ir`) enablement.
+    pub const fn default_svinval(self) -> bool {
+        false
+    }
+
+    /// Default `Svnapot` (64 KiB contiguous NAPOT PTE) enablement.
+    pub const fn default_svnapot(self) -> bool {
+        false
+    }
+
     /// Parse the approved CLI/facade profile name (contract D3).
     pub fn parse(name: &str) -> Option<Self> {
         match name {

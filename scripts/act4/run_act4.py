@@ -140,6 +140,8 @@ def run_selection(
 
     results: list[dict] = []
     rel_elfs = [str(p.relative_to(elfs_dir)) for p in elf_paths]
+    svinval = bool(selection.get("svinval", False))
+    svnapot = bool(selection.get("svnapot", False))
     for elf_path, rel_elf in zip(elf_paths, rel_elfs):
         outcome = run_sim_elf(
             sim_path,
@@ -147,6 +149,8 @@ def run_selection(
             isa_profile=selection["isa_profile"],
             max_paging=selection.get("max_paging"),
             pmp_entries=selection.get("pmp_entries"),
+            svinval=svinval,
+            svnapot=svnapot,
             max_cycles=selection["max_cycles"],
             timeout_s=selection["host_timeout_s"],
             diag_prefix=evidence_dir / "cli" / rel_elf,
@@ -167,6 +171,8 @@ def run_selection(
                 isa_profile=selection["isa_profile"],
                 max_paging=selection.get("max_paging"),
                 pmp_entries=selection.get("pmp_entries"),
+                svinval=svinval,
+                svnapot=svnapot,
                 max_cycles=selection["max_cycles"],
                 timeout_s=selection["host_timeout_s"],
                 diag_prefix=evidence_dir / "corrupt_control",

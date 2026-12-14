@@ -148,11 +148,39 @@ impl RiscVSimulator {
         pointer_masking: Option<bool>,
         extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
     ) -> Result<Self, ExecutorError> {
+        Self::new_with_privileged_capabilities(
+            mem_size,
+            isa,
+            max_paging_mode,
+            pmp_entries,
+            pointer_masking,
+            false,
+            false,
+            extensions,
+        )
+    }
+
+    /// Creates a flat simulator with explicit [`IsaProfile`], optional [`MaxPagingMode`]
+    /// override, [`PmpEntries`] capability, optional `pointer_masking` override,
+    /// `Svinval`/`Svnapot` capabilities, and validated pluggable ISA/CSR extensions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_privileged_capabilities(
+        mem_size: usize,
+        isa: IsaProfile,
+        max_paging_mode: Option<MaxPagingMode>,
+        pmp_entries: PmpEntries,
+        pointer_masking: Option<bool>,
+        svinval: bool,
+        svnapot: bool,
+        extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
+    ) -> Result<Self, ExecutorError> {
         let mut config = MachineConfig::new(PlatformKind::Flat);
         config.isa = isa;
         config.max_paging_mode = max_paging_mode;
         config.pmp_entries = pmp_entries;
         config.pointer_masking = pointer_masking;
+        config.svinval = svinval;
+        config.svnapot = svnapot;
         config.extensions = extensions;
         let machine = OwnedMachine::new(config, Arc::new(LoadImage::blank(mem_size)))
             .map_err(|err| ExecutorError::ExecutionError(err.to_string()))?;
@@ -180,6 +208,16 @@ impl RiscVSimulator {
     /// Returns whether Pointer Masking (`Smnpm`/`Ssnpm`/`Supm`) is enabled on the underlying Machine.
     pub fn pointer_masking(&self) -> bool {
         self.machine.state().csr.pointer_masking()
+    }
+
+    /// Returns whether `Svinval` 1.0 (`sinval.vma`, `sfence.w.inval`, `sfence.inval.ir`) is enabled.
+    pub fn svinval(&self) -> bool {
+        self.machine.state().csr.svinval()
+    }
+
+    /// Returns whether `Svnapot` 1.0 (64 KiB contiguous NAPOT leaf PTEs) is enabled.
+    pub fn svnapot(&self) -> bool {
+        self.machine.state().csr.svnapot()
     }
 
     /// Flat storage offset polled by [`RiscVSimulator::run`] for the exit signal.

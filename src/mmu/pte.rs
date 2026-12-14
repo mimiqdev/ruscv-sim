@@ -60,8 +60,18 @@ pub mod flags {
     pub const PBMT_MASK: u64 = 0b11 << PBMT_SHIFT;
     /// Reserved Svpbmt PBMT encoding (`0b11`)
     pub const PBMT_RESERVED: u64 = 0b11;
+    /// Svnapot NAPOT encoding bit (bit 63)
+    pub const N: u64 = 1 << 63;
+    /// Low 4 bits of PPN (`ppn[3:0]`), encoding Svnapot granule size
+    pub const NAPOT_PPN_MASK: u64 = 0xF;
+    /// Svnapot 64 KiB (16 × 4 KiB pages) `ppn[3:0]` encoding (`0b1000`)
+    pub const NAPOT_64K_PPN_LOW: u64 = 0b1000;
+    /// Page shift for Svnapot 64 KiB contiguous pages (`1 << 16 = 65536`)
+    pub const NAPOT_64K_PAGE_SHIFT: u8 = 16;
     /// Upper PTE bits `[63:54]` excluding Svpbmt PBMT `[62:61]` (N bit 63 and bits 60:54)
     pub const UPPER_RESERVED_NON_PBMT_MASK: u64 = (0x3FFu64 << 54) & !PBMT_MASK;
+    /// Upper PTE bits `[60:54]` reserved regardless of `Svpbmt` or `Svnapot`
+    pub const UPPER_RESERVED_NON_PBMT_NON_N_MASK: u64 = UPPER_RESERVED_NON_PBMT_MASK & !N;
 }
 
 /// Page permissions
@@ -345,28 +355,78 @@ impl PageTableEntry {
         !(self.0 & flags::W != 0 && self.0 & flags::R == 0)
     }
 
-    /// Validates leaf PTE upper bits `[63:54]`: requires all zeros unless
-    /// `svpbmt_enabled` is true, in which case `PBMT` (bits `[62:61]`) may be
-    /// `0`, `1`, or `2` (`3` and all other bits `[63, 60:54]` remain reserved).
-    pub(crate) const fn valid_leaf_upper_bits(&self, svpbmt_enabled: bool) -> bool {
-        if svpbmt_enabled {
-            (self.0 & flags::UPPER_RESERVED_NON_PBMT_MASK) == 0
-                && ((self.0 & flags::PBMT_MASK) >> flags::PBMT_SHIFT) != flags::PBMT_RESERVED
+    /// Check if the `Svnapot` `N` bit (bit 63) is set.
+    #[inline]
+    pub const fn is_napot(&self) -> bool {
+        (self.0 & flags::N) != 0
+    }
+
+    /// Check if `N = 1` and `ppn[3:0] == 0b1000` (ratified 64 KiB Svnapot encoding).
+    #[inline]
+    pub fn is_valid_napot_64k(&self) -> bool {
+        self.is_napot() && (self.ppn() & flags::NAPOT_PPN_MASK) == flags::NAPOT_64K_PPN_LOW
+    }
+
+    /// Effective leaf page shift (`16` for valid level-0 64 KiB `Svnapot`, else `12 + 9 * level`).
+    #[inline]
+    pub fn leaf_page_shift(&self, level: usize, svnapot_enabled: bool) -> u8 {
+        if svnapot_enabled && level == 0 && self.is_napot() {
+            flags::NAPOT_64K_PAGE_SHIFT
         } else {
-            (self.0 >> 54) == 0
+            12 + (level as u8) * 9
         }
     }
 
-    pub(crate) fn valid_at_level_with_svpbmt(&self, level: usize, svpbmt_enabled: bool) -> bool {
+    /// Builds the translated physical address for a verified leaf PTE at `page_shift`.
+    #[inline]
+    pub fn leaf_physical_address(&self, vaddr: u64, page_shift: u8) -> u64 {
+        let offset_mask = (1u64 << page_shift) - 1;
+        ((self.ppn() << 12) & !offset_mask) | (vaddr & offset_mask)
+    }
+
+    /// Validates leaf PTE upper bits `[63:54]` under `(svpbmt_enabled, svnapot_enabled)`.
+    pub(crate) const fn valid_leaf_upper_bits_with_capabilities(
+        &self,
+        svpbmt_enabled: bool,
+        svnapot_enabled: bool,
+    ) -> bool {
+        if (self.0 & flags::UPPER_RESERVED_NON_PBMT_NON_N_MASK) != 0 {
+            return false;
+        }
+        if !svnapot_enabled && self.is_napot() {
+            return false;
+        }
+        if svpbmt_enabled {
+            ((self.0 & flags::PBMT_MASK) >> flags::PBMT_SHIFT) != flags::PBMT_RESERVED
+        } else {
+            (self.0 & flags::PBMT_MASK) == 0
+        }
+    }
+
+    pub(crate) fn valid_at_level_with_capabilities(
+        &self,
+        level: usize,
+        svpbmt_enabled: bool,
+        svnapot_enabled: bool,
+    ) -> bool {
         self.is_valid()
             && self.has_valid_permissions()
             && level < 5
             && if self.is_leaf() {
-                self.valid_leaf_upper_bits(svpbmt_enabled)
-                    && self.ppn() & ((1u64 << (9 * level)) - 1) == 0
+                self.valid_leaf_upper_bits_with_capabilities(svpbmt_enabled, svnapot_enabled)
+                    && if self.is_napot() {
+                        svnapot_enabled && level == 0 && self.is_valid_napot_64k()
+                    } else {
+                        self.ppn() & ((1u64 << (9 * level)) - 1) == 0
+                    }
             } else {
                 (self.0 >> 54) == 0 && level != 0 && self.0 & (flags::D | flags::A | flags::U) == 0
             }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn valid_at_level_with_svpbmt(&self, level: usize, svpbmt_enabled: bool) -> bool {
+        self.valid_at_level_with_capabilities(level, svpbmt_enabled, false)
     }
 
     #[cfg(test)]
@@ -555,5 +615,55 @@ mod tests {
             );
         }
         assert!(!nonleaf_pbmt.valid_at_level_with_svpbmt(1, true));
+    }
+
+    #[test]
+    fn test_svnapot_pte_validation_and_address_building() {
+        // Valid 64 KiB NAPOT PTE: N = 1 (bit 63), ppn[3:0] = 0b1000, level 0.
+        let base_ppn = 0x8_0020u64;
+        let napot_ppn = base_ppn | flags::NAPOT_64K_PPN_LOW;
+        let napot_leaf =
+            PageTableEntry::from_raw(flags::N | (napot_ppn << 10) | flags::V | flags::R);
+
+        assert!(napot_leaf.is_napot());
+        assert!(napot_leaf.is_valid_napot_64k());
+        assert!(!napot_leaf.valid_at_level_with_capabilities(0, false, false));
+        assert!(napot_leaf.valid_at_level_with_capabilities(0, false, true));
+        assert!(!napot_leaf.valid_at_level_with_capabilities(1, false, true));
+        assert!(!napot_leaf.valid_at_level_with_capabilities(2, false, true));
+        assert_eq!(napot_leaf.leaf_page_shift(0, false), 12);
+        assert_eq!(napot_leaf.leaf_page_shift(0, true), 16);
+        assert_eq!(
+            napot_leaf.leaf_physical_address(0x1234_5678, 16),
+            (base_ppn << 12) | 0x5678
+        );
+
+        // Reserved ppn[3:0] != 0b1000 with N = 1 must fault.
+        for low in 0..16u64 {
+            if low == flags::NAPOT_64K_PPN_LOW {
+                continue;
+            }
+            let bad =
+                PageTableEntry::from_raw(flags::N | ((base_ppn | low) << 10) | flags::V | flags::R);
+            assert!(
+                !bad.valid_at_level_with_capabilities(0, false, true),
+                "ppn[3:0]={low:#x} with N=1 must be rejected"
+            );
+        }
+
+        // Non-leaf PTE with N = 1 must fault even when svnapot is enabled.
+        let nonleaf_napot = PageTableEntry::from_raw(flags::N | (napot_ppn << 10) | flags::V);
+        assert!(!nonleaf_napot.valid_at_level_with_capabilities(1, false, true));
+
+        // Combined Svnapot + Svpbmt: PBMT=1/2 allowed, PBMT=3 reserved.
+        let napot_pbmt_nc = PageTableEntry::from_raw(
+            flags::N | (1u64 << 61) | (napot_ppn << 10) | flags::V | flags::R,
+        );
+        let napot_pbmt_res = PageTableEntry::from_raw(
+            flags::N | (3u64 << 61) | (napot_ppn << 10) | flags::V | flags::R,
+        );
+        assert!(!napot_pbmt_nc.valid_at_level_with_capabilities(0, false, true));
+        assert!(napot_pbmt_nc.valid_at_level_with_capabilities(0, true, true));
+        assert!(!napot_pbmt_res.valid_at_level_with_capabilities(0, true, true));
     }
 }

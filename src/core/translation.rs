@@ -120,6 +120,7 @@ impl PagingMode {
         12 + (level as u32) * 9
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) const fn page_size(self, level: usize) -> u64 {
         1u64 << self.level_shift(level)
@@ -151,6 +152,7 @@ impl PagingMode {
         (table_ppn << 12) + (vpn * 8)
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn build_physical_address(
         self,
@@ -408,13 +410,15 @@ pub(crate) struct SoftwareTlb {
     mstatus_ctrl: u64,
     /// Last synchronized `Svpbmt` active state (`Rva23Scalar && menvcfg.PBMTE`).
     svpbmt_enabled: bool,
+    /// Last synchronized `Svnapot` capability state.
+    svnapot_enabled: bool,
     stats: SoftwareTlbStats,
 }
 
 impl SoftwareTlb {
     #[allow(dead_code)] // Convenience constructor for tests and future callers.
     pub(crate) fn new() -> Self {
-        Self::with_epochs(0, 0, 0, 0, false)
+        Self::with_epochs(0, 0, 0, 0, false, false)
     }
 
     pub(crate) fn with_epochs(
@@ -423,6 +427,7 @@ impl SoftwareTlb {
         satp: u64,
         mstatus_ctrl: u64,
         svpbmt_enabled: bool,
+        svnapot_enabled: bool,
     ) -> Self {
         Self {
             entries_4k: [TlbSlot::EMPTY; TLB_4K_SLOTS],
@@ -438,6 +443,7 @@ impl SoftwareTlb {
             satp,
             mstatus_ctrl,
             svpbmt_enabled,
+            svnapot_enabled,
             stats: SoftwareTlbStats::default(),
         }
     }
@@ -476,12 +482,14 @@ impl SoftwareTlb {
         satp: u64,
         mstatus_ctrl: u64,
         svpbmt_enabled: bool,
+        svnapot_enabled: bool,
     ) -> bool {
         self.ram_write_gen == ram_write_gen
             && self.csr_epoch == csr_epoch
             && self.satp == satp
             && self.mstatus_ctrl == mstatus_ctrl
             && self.svpbmt_enabled == svpbmt_enabled
+            && self.svnapot_enabled == svnapot_enabled
     }
 
     /// Synchronizes the TLB against the current RAM write generation and
@@ -495,14 +503,23 @@ impl SoftwareTlb {
         satp: u64,
         mstatus_ctrl: u64,
         svpbmt_enabled: bool,
+        svnapot_enabled: bool,
     ) {
-        if !self.is_synced_with(ram_write_gen, csr_epoch, satp, mstatus_ctrl, svpbmt_enabled) {
+        if !self.is_synced_with(
+            ram_write_gen,
+            csr_epoch,
+            satp,
+            mstatus_ctrl,
+            svpbmt_enabled,
+            svnapot_enabled,
+        ) {
             self.invalidate_all();
             self.ram_write_gen = ram_write_gen;
             self.csr_epoch = csr_epoch;
             self.satp = satp;
             self.mstatus_ctrl = mstatus_ctrl;
             self.svpbmt_enabled = svpbmt_enabled;
+            self.svnapot_enabled = svnapot_enabled;
         }
     }
 
@@ -599,19 +616,27 @@ impl SoftwareTlb {
         if privilege == PrivilegeMode::Machine {
             return false;
         }
-        if !matches!(page_shift, 12 | 21 | 30 | 39 | 48) {
+        if !matches!(page_shift, 12 | 16 | 21 | 30 | 39 | 48) {
             return false;
         }
         if !pte.is_valid_leaf()
             || !pte.has_valid_permissions()
-            || !pte.valid_leaf_upper_bits(self.svpbmt_enabled)
+            || !pte.valid_leaf_upper_bits_with_capabilities(
+                self.svpbmt_enabled,
+                self.svnapot_enabled && page_shift == flags::NAPOT_64K_PAGE_SHIFT,
+            )
         {
             return false;
         }
         let low_ppn_mask = (1u64 << (page_shift - 12)) - 1;
-        if pte.ppn() & low_ppn_mask != 0 {
+        if page_shift == flags::NAPOT_64K_PAGE_SHIFT {
+            if !self.svnapot_enabled || !pte.is_valid_napot_64k() {
+                return false;
+            }
+        } else if pte.is_napot() || (pte.ppn() & low_ppn_mask != 0) {
             return false;
         }
+        let base_ppn = pte.ppn() & !low_ppn_mask;
         if !pte.is_accessed() {
             return false;
         }
@@ -639,7 +664,7 @@ impl SoftwareTlb {
                 access_kind,
             },
             value: SoftwareTlbValue {
-                ppn: pte.ppn(),
+                ppn: base_ppn,
                 page_shift,
                 perm: pte.permissions(),
             },
@@ -1147,7 +1172,15 @@ impl RiscvCore {
         let satp = self.state.csr.satp();
         let mstatus_ctrl = self.state.csr.mstatus() & mstatus::TRANSLATION_CONTROL_MASK;
         let svpbmt_enabled = self.state.csr.svpbmt_enabled();
-        tlb.sync_epochs(ram_write_gen, csr_epoch, satp, mstatus_ctrl, svpbmt_enabled);
+        let svnapot_enabled = self.state.csr.svnapot();
+        tlb.sync_epochs(
+            ram_write_gen,
+            csr_epoch,
+            satp,
+            mstatus_ctrl,
+            svpbmt_enabled,
+            svnapot_enabled,
+        );
     }
 
     /// Looks up `va` in the software TLB for `access` without triggering a
@@ -1193,12 +1226,14 @@ impl RiscvCore {
         let satp = self.state.csr.satp();
         let mstatus_ctrl = self.state.csr.mstatus() & mstatus::TRANSLATION_CONTROL_MASK;
         let svpbmt_enabled = self.state.csr.svpbmt_enabled();
+        let svnapot_enabled = self.state.csr.svnapot();
         if !self.software_tlb.as_deref()?.is_synced_with(
             live_ram_gen,
             csr_epoch,
             satp,
             mstatus_ctrl,
             svpbmt_enabled,
+            svnapot_enabled,
         ) {
             return None;
         }
@@ -1344,7 +1379,9 @@ impl RiscvCore {
                         let status = self.state.csr.mstatus();
                         let sum = status & mstatus::SUM != 0;
                         let mxr = status & mstatus::MXR != 0;
-                        let page_shift = mode.level_shift(result.level) as u8;
+                        let page_shift = result
+                            .pte
+                            .leaf_page_shift(result.level, self.state.csr.svnapot());
                         let mut pt_pages = [0u64; PagingMode::MAX_LEVELS];
                         for (slot, &pte_addr) in pt_pages
                             .iter_mut()
@@ -1547,6 +1584,7 @@ impl RiscvCore {
         };
         let status = self.state.csr.mstatus();
         let svpbmt_enabled = self.state.csr.svpbmt_enabled();
+        let svnapot_enabled = self.state.csr.svnapot();
         let satp = self.state.csr.architectural_value(supervisor::SATP);
         let mut table_ppn = satp & ((1 << 44) - 1);
         let mut level = levels - 1;
@@ -1561,7 +1599,7 @@ impl RiscvCore {
         };
         loop {
             let pte = PageTableEntry::from_raw(pte_value);
-            if !pte.valid_at_level_with_svpbmt(level, svpbmt_enabled) {
+            if !pte.valid_at_level_with_capabilities(level, svpbmt_enabled, svnapot_enabled) {
                 return Walk::PageFault;
             }
             if !pte.is_leaf() {
@@ -1587,6 +1625,8 @@ impl RiscvCore {
             if !leaf_permits(&pte, access, privilege, status) {
                 return Walk::PageFault;
             }
+            let page_shift = pte.leaf_page_shift(level, svnapot_enabled);
+            let paddr = pte.leaf_physical_address(address, page_shift);
             // Step 9: hardware sets A, and D for a store-class access.
             let updated = pte_value
                 | flags::A
@@ -1597,7 +1637,7 @@ impl RiscvCore {
                 };
             if updated == pte_value {
                 return Walk::Translated(WalkTranslation {
-                    paddr: mode.build_physical_address(&pte, address, level),
+                    paddr,
                     pte,
                     level,
                     ad_already_satisfied: true,
@@ -1608,7 +1648,7 @@ impl RiscvCore {
             let pte_addr = PagingMode::pte_address(table_ppn, mode.vpn(address, level));
             return match self.update_leaf_ad_checked(&mut *port, pte_addr, pte_value, updated) {
                 AdUpdate::Committed => Walk::Translated(WalkTranslation {
-                    paddr: mode.build_physical_address(&pte, address, level),
+                    paddr,
                     pte: PageTableEntry::from_raw(updated),
                     level,
                     ad_already_satisfied: false,

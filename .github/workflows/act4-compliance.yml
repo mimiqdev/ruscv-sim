@@ -24,6 +24,8 @@ on:
           - sv48
           - sv57
           - pmp
+          - svinval
+          - svnapot
           - rvv-sail-128
           - rvv-sail-256
 

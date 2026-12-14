@@ -115,6 +115,14 @@ impl OwnedMachine {
     pub(crate) fn pointer_masking(&self) -> bool {
         self.domain().core.pointer_masking()
     }
+    #[cfg(test)]
+    pub(crate) fn svinval(&self) -> bool {
+        self.domain().core.svinval()
+    }
+    #[cfg(test)]
+    pub(crate) fn svnapot(&self) -> bool {
+        self.domain().core.svnapot()
+    }
     pub(crate) fn read_csr(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
         self.domain().core.read_csr(addr)
     }
