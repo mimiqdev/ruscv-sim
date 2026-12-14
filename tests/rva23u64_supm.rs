@@ -1303,3 +1303,94 @@ fn cli_rva23u64_preset_vlen_override_and_pointer_masking_flag() {
         .unwrap();
     assert_eq!(out_bad.status.code(), Some(2));
 }
+
+#[test]
+fn rva23u64_rejects_unratified_or_incomplete_rvv_replacement_and_preserves_features_on_vlen_override(
+) {
+    use ruscv_sim::ext::{
+        ContextStatusClass, ExtensionClass, ExtensionConfigError, ExtensionDescriptor,
+        ExtensionExecError, ExtensionExecOutcome, ExtensionHost, ExtensionId, ExtensionInstruction,
+        ExtensionRegistry, IsaExtension, TransactionBudget,
+    };
+
+    #[derive(Debug)]
+    struct FakeRvvExt {
+        desc: ExtensionDescriptor,
+    }
+    impl IsaExtension for FakeRvvExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.desc
+        }
+        fn execute(
+            &self,
+            _inst: ExtensionInstruction,
+            _host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            unreachable!()
+        }
+    }
+
+    // 1. An empty custom extension named "rvv@other" MUST NOT strip Rva23U64's built-in RVV.
+    let fake_rvv: Arc<dyn IsaExtension> = Arc::new(FakeRvvExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("rvv", "other"),
+            class: ExtensionClass::Custom,
+            encodings: Vec::new(),
+            csrs: Vec::new(),
+            has_state: false,
+            context_status: ContextStatusClass::None,
+            program_buffer_eligible: false,
+            budget: TransactionBudget::ZERO,
+        },
+    });
+    let fake_res = ExtensionRegistry::build(
+        IsaProfile::Rva23U64,
+        CompositionRoute::Bounded,
+        vec![fake_rvv],
+    );
+    // Even if custom extension has 0 encodings, built-in RVV MUST remain installed (386 claims + VectorVs).
+    let fake_reg = fake_res.expect("non-conflicting custom extension leaves built-in RVV intact");
+    assert!(
+        fake_reg.has_vector_vs(),
+        "fake custom rvv@other must never strip built-in VectorVs owner"
+    );
+    let rvv_claims: usize = fake_reg
+        .extensions()
+        .iter()
+        .find(|e| e.descriptor().id == ExtensionId::new("rvv", "1.0"))
+        .expect("built-in rvv@1.0 must remain present")
+        .descriptor()
+        .encodings
+        .len();
+    assert_eq!(rvv_claims, 386);
+
+    // 2. Plain rvv_extension(256) (missing mandatory Zvbb/Zvfhmin) MUST be rejected transactionally!
+    let plain_rvv_256 = ruscv_sim::ext::rvv_extension(256).unwrap();
+    let plain_err = ExtensionRegistry::build(
+        IsaProfile::Rva23U64,
+        CompositionRoute::Bounded,
+        vec![plain_rvv_256],
+    )
+    .expect_err("plain RVV without Zvbb/Zvfhmin must not strip Rva23U64 mandatory features");
+    assert!(matches!(
+        plain_err,
+        ExtensionConfigError::DuplicateExtensionId(_)
+            | ExtensionConfigError::DuplicateVectorVsExtension { .. }
+            | ExtensionConfigError::EncodingConflict { .. }
+    ));
+
+    // 3. MachineConfig with isa = Rva23U64 + with_rvv(256) preserves mandatory Zvbb/Zvfhmin (386 claims).
+    let mut cfg = MachineConfig::new(PlatformKind::Native);
+    cfg.isa = IsaProfile::Rva23U64;
+    let cfg = cfg.with_rvv(256).unwrap();
+    let reg_256 = ExtensionRegistry::build(cfg.isa, CompositionRoute::Bounded, cfg.extensions)
+        .expect("Rva23U64 with_rvv(256) must preserve Zvbb/Zvfhmin and replace built-in VLEN=128");
+    assert!(reg_256.has_vector_vs());
+    let rvv_256_claims: usize = reg_256
+        .extensions()
+        .iter()
+        .filter(|e| e.descriptor().id == ExtensionId::new("rvv", "1.0"))
+        .map(|e| e.descriptor().encodings.len())
+        .sum();
+    assert_eq!(rvv_256_claims, 386);
+}

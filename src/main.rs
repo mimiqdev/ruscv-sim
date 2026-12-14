@@ -186,17 +186,17 @@ enum Commands {
         rvv: bool,
 
         /// Set RVV `VLEN` in bits (power of two in `128..=65536`, default `128`).
-        /// Requires `--rvv`.
+        /// Requires `--rvv` or `--isa rva23u64`.
         #[arg(long, value_name = "BITS")]
         vlen: Option<u32>,
 
         /// Enable the ratified `Zvbb` 1.0 (Vector Basic Bit-Manipulation) sub-extension.
-        /// Requires `--rvv`.
+        /// Requires `--rvv` or `--isa rva23u64` (included by default in `rva23u64`).
         #[arg(long)]
         zvbb: bool,
 
         /// Enable the ratified `Zvfhmin` 1.0 (Vector Minimal Half-Precision FP) sub-extension.
-        /// Requires `--rvv`.
+        /// Requires `--rvv` or `--isa rva23u64` (included by default in `rva23u64`).
         #[arg(long)]
         zvfhmin: bool,
 
@@ -210,7 +210,7 @@ enum Commands {
         signature_granularity: Option<usize>,
 
         /// Maximum virtual-memory paging mode in `satp.MODE`: `sv39`, `sv48`, or `sv57`
-        /// (defaults to `sv57` for `rva23-scalar`, `sv39` for legacy profiles)
+        /// (defaults to `sv57` for `rva23-scalar` and `rva23u64`, `sv39` for legacy profiles)
         #[arg(long = "max-paging", value_name = "MODE")]
         max_paging: Option<MaxPagingModeArg>,
 

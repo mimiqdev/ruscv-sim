@@ -219,8 +219,16 @@ impl MachineConfig {
 
     /// Enables the ratified RISC-V Vector 1.0 (`V`) extension with the given
     /// `vlen` in bits (power of two in `128..=65536`).
+    ///
+    /// When `self.isa` is `Rva23U64`, mandatory `Zvbb` and `Zvfhmin` features
+    /// are preserved while overriding `VLEN`.
     pub fn with_rvv(mut self, vlen: u32) -> Result<Self, crate::ext::ExtensionConfigError> {
-        self.extensions.push(crate::ext::rvv_extension(vlen)?);
+        let ext = if self.isa.has_rva23_vector() {
+            crate::ext::rvv_rva23_extension(vlen)?
+        } else {
+            crate::ext::rvv_extension(vlen)?
+        };
+        self.extensions.push(ext);
         Ok(self)
     }
 

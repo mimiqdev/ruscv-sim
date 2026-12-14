@@ -118,6 +118,20 @@ rvtest_entry_point:
     csrc    mstatus, t0
     SIG_TRAP_INFO
 
+    /* 3b2. MXR=1 disables pointer masking (Pointer Masking Spec §17.1.2.6),
+     * even in Bare mode with MPRV=1, MPP=S, PMLEN=7: tagged RAM address must
+     * fault with original untagged mtval instead of loading RAM.
+     */
+    li      t0, (1 << 19) | (1 << 17) | (1 << 11)
+    csrs    mstatus, t0
+    la      t1, scratch_buf
+    li      t2, 0xFA00000000000000
+    or      t1, t1, t2
+    lw      t2, 0(t1)
+    li      t0, (1 << 19) | (1 << 17)
+    csrc    mstatus, t0
+    SIG_TRAP_INFO
+
     /* 3c. MPRV=1, MPP=U, Bare (PMLEN=16 -> top 16 bits zeroed) + RVV vector loads/stores */
     vsetivli t0, 4, e32, m1, ta, ma
     la      t1, rvv_src_32
@@ -248,7 +262,7 @@ umode_bare_test:
     li      t2, 0x55AA000000000000
     or      t1, t1, t2
 
-    la      t3, scratch_buf + 216
+    la      t3, scratch_buf + 208
     li      t4, 0xFFFFFFFF00000000
     or      t3, t3, t4                /* 0xFFFF_FFFF_8000_... */
     li      t4, 0x0000FFFFFFFFFFFF

@@ -1149,6 +1149,14 @@ pub trait IsaExtension: Send + Sync + fmt::Debug {
     ) -> Result<CsrWriteOutcome, CsrError> {
         Err(CsrError::InvalidAddress(addr))
     }
+
+    /// Internal capability marker for built-in ratified `RvvExtension` recipe
+    /// replacement (`Rva23U64` VLEN override). Returns `None` for all other
+    /// extensions so unrelated modules named `"rvv"` cannot strip the preset.
+    #[doc(hidden)]
+    fn ratified_rvv_features(&self) -> Option<RvvFeatures> {
+        None
+    }
 }
 
 /// Deterministic composition-time validation error (ADR-0005 §2.1.4–2.1.6).
@@ -1330,15 +1338,18 @@ impl ExtensionRegistry {
         caller_extensions: Vec<Arc<dyn IsaExtension>>,
     ) -> Result<Self, ExtensionConfigError> {
         let mut extensions = isa.builtin_extensions();
-        // When an ISA profile bundles a built-in RVV module (`Rva23U64`), a caller-supplied
-        // `rvv` module (for example, `--vlen 256`) cleanly replaces the default built-in
-        // `rvv@1.0` instead of causing an `EncodingConflict` / `DuplicateVectorVsExtension`.
+        // When an ISA profile bundles a built-in RVV module (`Rva23U64`), only a
+        // caller-supplied ratified `RvvExtension` that preserves all mandatory
+        // RVA23 vector sub-extensions (`Zvbb` + `Zvfhmin`, e.g. `--vlen 256`)
+        // replaces the default built-in `rvv@1.0`. Unrelated extensions named
+        // `"rvv"` or incomplete RVV modules without `Zvbb`/`Zvfhmin` are NOT
+        // permitted to strip the preset and fail validation transactionally.
         if isa.has_rva23_vector()
             && caller_extensions
                 .iter()
-                .any(|ext| ext.descriptor().id.name == "rvv")
+                .any(|ext| ext.ratified_rvv_features() == Some(RvvFeatures::RVA23))
         {
-            extensions.retain(|ext| ext.descriptor().id.name != "rvv");
+            extensions.retain(|ext| ext.ratified_rvv_features().is_none());
         }
         let builtin_count = extensions.len();
         extensions.extend(caller_extensions);

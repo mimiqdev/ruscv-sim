@@ -382,3 +382,114 @@ fn core_reset_clears_pmm_while_preserving_capability() {
         0
     );
 }
+
+#[test]
+fn mxr_disables_pointer_masking_in_bare_and_paged_modes() {
+    let (mut core, ram) = setup_core(IsaProfile::Rva23U64, MaxPagingMode::Sv39, true);
+    ram.lock()
+        .unwrap()
+        .write_dword(DATA_PA - RAM_BASE, 0x1122_3344_5566_7788)
+        .unwrap();
+    // Program: 0x00: ld x7, 0(x6)
+    let ld_x7_x6 = (6u32 << 15) | (0b011 << 12) | (7u32 << 7) | 0x03;
+    ram.lock()
+        .unwrap()
+        .write_word(PROG_PA - RAM_BASE, ld_x7_x6)
+        .unwrap();
+
+    // Configure S-mode PMLEN=7, U-mode PMLEN=16.
+    core.state_mut()
+        .csr
+        .write(machine::MENVCFG, 2u64 << envcfg::PMM_SHIFT)
+        .unwrap();
+    core.state_mut()
+        .csr
+        .write(supervisor::SENVCFG, 3u64 << envcfg::PMM_SHIFT)
+        .unwrap();
+
+    // Without MXR: effective_data_pmlen is 7 (S) / 16 (U), and Bare tagged RAM load succeeds.
+    assert_eq!(
+        core.state()
+            .csr
+            .effective_data_pmlen(PrivilegeMode::Supervisor),
+        7
+    );
+    assert_eq!(
+        core.state().csr.effective_data_pmlen(PrivilegeMode::User),
+        16
+    );
+    let tagged_bare = 0xFA00_0000_0000_0000 | DATA_PA;
+    core.state_mut()
+        .csr
+        .write(machine::MSTATUS, mstatus::MPRV | (1 << 11)) // MPRV=1, MPP=S, MXR=0
+        .unwrap();
+    core.state_mut().regs[6] = tagged_bare;
+    core.state_mut().regs[7] = 0;
+    core.state_mut().pc = PROG_PA;
+    assert!(matches!(
+        core.step_transition(false).outcome,
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.state().regs[7], 0x1122_3344_5566_7788);
+
+    // With MXR=1: effective_data_pmlen is 0 even in Bare mode; tagged RAM load MUST fault
+    // with the original untagged address in mtval (Pointer Masking Spec §17.1.2.6).
+    core.state_mut()
+        .csr
+        .write(machine::MSTATUS, mstatus::MXR | mstatus::MPRV | (1 << 11))
+        .unwrap();
+    assert_eq!(
+        core.state()
+            .csr
+            .effective_data_pmlen(PrivilegeMode::Supervisor),
+        0
+    );
+    assert_eq!(
+        core.state().csr.effective_data_pmlen(PrivilegeMode::User),
+        0
+    );
+    core.state_mut().regs[6] = tagged_bare;
+    core.state_mut().regs[7] = 0;
+    core.state_mut().pc = PROG_PA;
+    let outcome = core.step_transition(false).outcome;
+    assert!(
+        matches!(
+            outcome,
+            StepOutcome::TrapEntered(ref t)
+                if t.cause == Trap::Exception(ExceptionCause::LoadAccessFault)
+                    && t.mtval == tagged_bare
+        ),
+        "expected LoadAccessFault with untagged mtval under MXR=1 Bare, got {outcome:?}"
+    );
+
+    // Paged Sv39 with MXR=1: tagged non-canonical VA MUST raise LoadPageFault with untagged mtval.
+    let root_pt = ROOT_PPN * 0x1000;
+    let pte_1g =
+        ((RAM_BASE >> 12) << 10) | flags::R | flags::W | flags::X | flags::A | flags::D | flags::V;
+    ram.lock()
+        .unwrap()
+        .write_dword(root_pt + ((RAM_BASE >> 30) & 0x1FF) * 8 - RAM_BASE, pte_1g)
+        .unwrap();
+    core.state_mut()
+        .csr
+        .write(supervisor::SATP, (SATP_MODE_SV39 << 60) | ROOT_PPN)
+        .unwrap();
+    core.state_mut()
+        .csr
+        .write(machine::MSTATUS, mstatus::MXR | mstatus::MPRV | (1 << 11))
+        .unwrap();
+    core.state_mut().privilege = PrivilegeMode::Machine;
+    core.state_mut().csr.set_privilege(PrivilegeMode::Machine);
+    core.state_mut().regs[6] = tagged_bare;
+    core.state_mut().pc = PROG_PA;
+    let paged_outcome = core.step_transition(false).outcome;
+    assert!(
+        matches!(
+            paged_outcome,
+            StepOutcome::TrapEntered(ref t)
+                if t.cause == Trap::Exception(ExceptionCause::LoadPageFault)
+                    && t.mtval == tagged_bare
+        ),
+        "expected LoadPageFault with untagged mtval under MXR=1 Sv39, got {paged_outcome:?}"
+    );
+}

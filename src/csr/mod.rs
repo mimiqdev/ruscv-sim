@@ -918,10 +918,11 @@ impl CsrFile {
     }
 
     /// Effective pointer-masking `PMLEN` (`0`, `7`, or `16`) for explicit data
-    /// accesses at `data_priv`.
+    /// accesses at `data_priv` (Pointer Masking Spec §17.1.2.6 disables pointer
+    /// masking whenever `mstatus.MXR = 1`, including in Bare mode).
     #[inline]
     pub(crate) fn effective_data_pmlen(&self, data_priv: PrivilegeMode) -> u8 {
-        if !self.pointer_masking {
+        if !self.pointer_masking || (self.csrs.mstatus & mstatus::MXR) != 0 {
             return 0;
         }
         let pmm = match data_priv {
