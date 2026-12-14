@@ -20,7 +20,10 @@ pub mod zicbom;
 pub mod zicond;
 pub mod zimop;
 
-pub use rvv::{rvv_extension, rvv_extension_128, RvvExtension, RvvState};
+pub use rvv::{
+    rvv_extension, rvv_extension_128, rvv_extension_with_features, rvv_rva23_extension,
+    RvvExtension, RvvFeatures, RvvState,
+};
 pub use zawrs::{zawrs_extension, ZawrsExtension};
 pub use zba::{zba_extension, ZbaExtension};
 pub use zbb::{zbb_extension, ZbbExtension};

@@ -574,6 +574,7 @@ fn validate_and_decode(
     raw: u32,
     host: &dyn ExtensionHost,
     state: &RvvState,
+    zvfhmin: bool,
 ) -> Result<DecodedFp, ExtensionExecError> {
     if (raw & 0x7F) != OPCODE_OP_V {
         return Err(ExtensionExecError::illegal_instruction());
@@ -777,6 +778,7 @@ fn validate_and_decode(
                 | CvtKind::WidenRtzXF => {
                     let sew_ok = match kind {
                         CvtKind::WidenFXu | CvtKind::WidenFX => matches!(sew_bits, 16 | 32),
+                        CvtKind::WidenFF if zvfhmin => matches!(sew_bits, 16 | 32),
                         _ => sew_bits == 32,
                     };
                     if !sew_ok || lmul_8 > 32 {
@@ -808,6 +810,7 @@ fn validate_and_decode(
                         | CvtKind::NarrowRtzXF => {
                             matches!(sew_bits, 16 | 32)
                         }
+                        CvtKind::NarrowFF if zvfhmin => matches!(sew_bits, 16 | 32),
                         _ => sew_bits == 32,
                     };
                     if !sew_ok || lmul_8 > 32 {
@@ -863,6 +866,7 @@ fn validate_and_decode(
 pub(super) fn execute_fp(
     raw: u32,
     host: &mut dyn ExtensionHost,
+    zvfhmin: bool,
 ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
     let dec = {
         let state = host
@@ -872,7 +876,7 @@ pub(super) fn execute_fp(
             .ok_or_else(|| {
                 ExtensionExecError::SimulatorFailure("missing RvvState for RVV".into())
             })?;
-        validate_and_decode(raw, host, state)?
+        validate_and_decode(raw, host, state, zvfhmin)?
     };
 
     let scalar_raw = if dec.is_scalar_src1 {
@@ -1379,7 +1383,14 @@ fn eval_cvt(kind: CvtKind, a: u64, sew: u16, rm: Rounding) -> (u64, FpFlags) {
                 double::from_i32(a as i32, Rounding::Rne)
             }
         }
-        CvtKind::WidenFF => double::from_single(a as u32),
+        CvtKind::WidenFF => {
+            if sew == 16 {
+                let (r, f) = crate::fpu::arith::rva23_fp::f16_to_f32(a as u16);
+                (u64::from(r), f)
+            } else {
+                double::from_single(a as u32)
+            }
+        }
         CvtKind::WidenRtzXuF => single::to_ui64(a as u32, Rounding::Rtz),
         CvtKind::WidenRtzXF => single::to_i64(a as u32, Rounding::Rtz),
         CvtKind::NarrowXuF => {
@@ -1409,8 +1420,13 @@ fn eval_cvt(kind: CvtKind, a: u64, sew: u16, rm: Rounding) -> (u64, FpFlags) {
             (u64::from(r), f)
         }
         CvtKind::NarrowFF => {
-            let (r, f) = single::from_double(a, rm);
-            (u64::from(r), f)
+            if sew == 16 {
+                let (r, f) = crate::fpu::arith::rva23_fp::f32_to_f16(a as u32, rm);
+                (u64::from(r), f)
+            } else {
+                let (r, f) = single::from_double(a, rm);
+                (u64::from(r), f)
+            }
         }
         CvtKind::NarrowRodFF => {
             let (r, f) = f64_to_f32_rod(a);
