@@ -206,6 +206,7 @@ impl TlmRamAdapter {
     }
 
     /// Wraps one shared blocking target with a composition- and paging-derived turn completion bound.
+    #[allow(dead_code)]
     pub(crate) fn with_tick_period_and_composition_with_paging(
         target: Arc<dyn BlockingTarget>,
         period: TickPeriod,
@@ -215,11 +216,30 @@ impl TlmRamAdapter {
         max_paging: crate::isa::MaxPagingMode,
         extensions: Option<&crate::ext::ExtensionRegistry>,
     ) -> Result<Self, DelayConversionError> {
-        let bound = TurnCompletionBound::new_for_composition_with_paging(
+        Self::with_tick_period_and_composition_with_paging_and_hypervisor(
+            target, period, direct_mem, quantum, isa, max_paging, false, extensions,
+        )
+    }
+
+    /// Wraps one shared blocking target with a composition-, paging-, and
+    /// hypervisor-derived turn completion bound.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_tick_period_and_composition_with_paging_and_hypervisor(
+        target: Arc<dyn BlockingTarget>,
+        period: TickPeriod,
+        direct_mem: bool,
+        quantum: bool,
+        isa: crate::isa::IsaProfile,
+        max_paging: crate::isa::MaxPagingMode,
+        hypervisor: bool,
+        extensions: Option<&crate::ext::ExtensionRegistry>,
+    ) -> Result<Self, DelayConversionError> {
+        let bound = TurnCompletionBound::new_for_composition_with_paging_and_hypervisor(
             target.declared_max_delay(),
             period,
             isa,
             max_paging,
+            hypervisor,
             extensions,
         )?;
         let mut adapter = Self::with_tick_period(target, period, direct_mem, quantum)?;

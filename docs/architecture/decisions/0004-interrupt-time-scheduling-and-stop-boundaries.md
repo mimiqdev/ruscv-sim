@@ -1527,6 +1527,26 @@ The RVA23 Privileged Foundation Phase A contract (`Sv48`/`Sv57`) was approved on
    - **Bounded resumable RVV 1.0 (`ElementResumable` / `FaultOnlyFirst`):** One straddling fetch (`2 × (w + 1)`) plus at most `2` reused element sub-span walks (`2 × w`) plus up to `32` element coalesced bus transactions (`11` snapshots + `11` writes + `10` rollbacks) (`4 × w + 34`): **`54`** (`Sv39`), **`58`** (`Sv48`), **`62`** (`Sv57`).
 3. **Capability-derived invariant:** Every `TurnCompletionBound`, `TransactionBudget`, `ext::oracle` budget check, and extension data-side transaction check derives its limit from `(isa, max_paging_mode, composition)`, so configuring `Sv39` yields identical `18` / `33` / `54` numbers and configuring `Sv48` or `Sv57` never hits false turn-budget exhaustion or underestimates TLM worst-case completion horizons.
 
+## 17.3 Amendment (2026-12-16): Hypervisor two-stage paging walk budgets (`H` M4-B)
+
+When `hypervisor == true` (`H` enabled), a virtualized (`V=1`), `MPRV=1 && MPV=1`, or `hlv.*`/`hlvx.*`/`hsv.*` memory translation composes VS-stage (`vsatp`) with G-stage (`hgatp`). With `w1 = max_paging_mode.max_walk_transactions()` (`5` / `6` / `7` for `Sv39` / `Sv48` / `Sv57`), one two-stage walk issues at most:
+
+- `(w1 - 2) × (w1 + 1)` physical transactions to read the VS-stage levels through G-stage (including implicit G-stage `A`-bit updates), plus
+- `w1 + 2` transactions for an implicit VS-stage PTE `A`/`D` update (translated via G-stage `Store` walk including implicit G-stage `D`-bit update), plus
+- `w1` transactions for the final GPA-to-HPA G-stage translation,
+
+which equals **`w_2stage = w1 × (w1 + 1)`** (`30` for `Sv39`/`Sv39x4`, `42` for `Sv48`/`Sv48x4`, `56` for `Sv57`/`Sv57x4`).
+
+The existing parameterized §7.2 formulas apply unchanged with `w = max_paging_mode.max_walk_transactions_for_hypervisor(hypervisor)`:
+
+| Mode | `w` (H=false / H=true) | Fetch (`2×(w+1)`) | Baseline (`3×(w+1)`) | `Rva23Scalar` (`4×w+13`) | `RVV / Resumable` (`4×w+34`) |
+|---|---|---|---|---|---|
+| `Sv39` | `5` / `30` | `12` / `62` | `18` / `93` | `33` / `133` | `54` / `154` |
+| `Sv48` | `6` / `42` | `14` / `86` | `21` / `129` | `37` / `181` | `58` / `202` |
+| `Sv57` | `7` / `56` | `16` / `114` | `24` / `171` | `41` / `237` | `62` / `258` |
+
+When `hypervisor == false`, every bound preserves its exact prior value unchanged.
+
 ## 18. Source and test map
 
 The current repository evidence that motivates this contract includes:

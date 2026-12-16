@@ -66,8 +66,14 @@ pub enum ExceptionCause {
     LoadPageFault = 13,
     /// 15 - Store/AMO page fault
     StorePageFault = 15,
+    /// 20 - Instruction guest-page fault (H extension)
+    InstructionGuestPageFault = 20,
+    /// 21 - Load guest-page fault (H extension)
+    LoadGuestPageFault = 21,
     /// 22 - Virtual instruction exception (H extension)
     VirtualInstruction = 22,
+    /// 23 - Store/AMO guest-page fault (H extension)
+    StoreGuestPageFault = 23,
 }
 
 impl ExceptionCause {
@@ -90,7 +96,10 @@ impl ExceptionCause {
             12 => Self::InstructionPageFault,
             13 => Self::LoadPageFault,
             15 => Self::StorePageFault,
+            20 => Self::InstructionGuestPageFault,
+            21 => Self::LoadGuestPageFault,
             22 => Self::VirtualInstruction,
+            23 => Self::StoreGuestPageFault,
             _ => return None,
         })
     }
@@ -111,6 +120,14 @@ impl ExceptionCause {
         )
     }
 
+    /// Check if this is a guest-page fault (H extension causes 20, 21, 23).
+    pub fn is_guest_page_fault(self) -> bool {
+        matches!(
+            self,
+            Self::InstructionGuestPageFault | Self::LoadGuestPageFault | Self::StoreGuestPageFault
+        )
+    }
+
     /// Check if this is an ECALL exception
     pub fn is_ecall(self) -> bool {
         matches!(
@@ -127,12 +144,13 @@ impl ExceptionCause {
             Self::InstructionAddressMisaligned
                 | Self::InstructionAccessFault
                 | Self::InstructionPageFault
+                | Self::InstructionGuestPageFault
         ) || self.is_data_gva()
     }
 
     /// Whether this synchronous exception is a data address/access/page fault
     /// that supplies a virtual data address in `xtval` (and therefore sets
-    /// `GVA` under `MPRV=1 && MPP!=M && MPV=1` as well as `V=1`).
+    /// `GVA` under `MPRV=1 && MPP!=M && MPV=1` or `hlv.*`/`hsv.*` as well as `V=1`).
     pub fn is_data_gva(self) -> bool {
         matches!(
             self,
@@ -142,6 +160,8 @@ impl ExceptionCause {
                 | Self::StoreAccessFault
                 | Self::LoadPageFault
                 | Self::StorePageFault
+                | Self::LoadGuestPageFault
+                | Self::StoreGuestPageFault
         )
     }
 
@@ -319,6 +339,19 @@ pub enum TrapEntryError {
     Csr(#[from] crate::csr::CsrError),
 }
 
+/// Hypervisor secondary trap diagnostic state (`mtval2`/`htval`, `mtinst`/`htinst`,
+/// and `GVA` override for `hlv.*`/`hlvx.*`/`hsv.*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TrapExtra {
+    /// Guest physical address shifted right by 2 (`gpa >> 2`) on guest-page faults.
+    pub tval2: u64,
+    /// Transformed instruction value (`0x3000`/`0x3020` for implicit VS-stage PTE walk
+    /// G-stage faults; `0` otherwise).
+    pub tinst: u64,
+    /// Forces `GVA=1` for data faults originating from `hlv.*`/`hlvx.*`/`hsv.*` while `V=0`.
+    pub force_gva: bool,
+}
+
 /// Trap handler
 #[derive(Debug)]
 pub struct TrapHandler {
@@ -359,6 +392,19 @@ impl TrapHandler {
         trap: Trap,
         epc: u64,
         tval: u64,
+        state: &mut CoreState,
+    ) -> Result<u64, TrapEntryError> {
+        self.handle_trap_checked_with_extra(trap, epc, tval, TrapExtra::default(), state)
+    }
+
+    /// Apply trap entry with explicit hypervisor `tval2`/`tinst` diagnostics and
+    /// `GVA` override (`hlv.*`/`hlvx.*`/`hsv.*`), reporting any CSR failure.
+    pub fn handle_trap_checked_with_extra(
+        &mut self,
+        trap: Trap,
+        epc: u64,
+        tval: u64,
+        extra: TrapExtra,
         state: &mut CoreState,
     ) -> Result<u64, TrapEntryError> {
         state.sync_csr_mode();
@@ -408,7 +454,9 @@ impl TrapHandler {
         let is_gva = hypervisor
             && matches!(
                 trap,
-                Trap::Exception(cause) if (prev_v && cause.writes_gva()) || (data_v && cause.is_data_gva())
+                Trap::Exception(cause)
+                    if (prev_v && cause.writes_gva())
+                        || ((data_v || extra.force_gva) && cause.is_data_gva())
             );
 
         match (target_mode, target_virtualized) {
@@ -421,8 +469,8 @@ impl TrapHandler {
                 state.csr.write(machine::MCAUSE, cause_value)?;
                 state.csr.write(machine::MTVAL, trap_value)?;
                 if hypervisor {
-                    state.csr.write(machine::MTVAL2, 0)?;
-                    state.csr.write(machine::MTINST, 0)?;
+                    state.csr.write(machine::MTVAL2, extra.tval2)?;
+                    state.csr.write(machine::MTINST, extra.tinst)?;
                 }
 
                 // MPIE receives the source MIE, MIE is cleared, and MPP records
@@ -460,8 +508,8 @@ impl TrapHandler {
                 state.csr.write(supervisor::SCAUSE, cause_value)?;
                 state.csr.write(supervisor::STVAL, trap_value)?;
                 if hypervisor {
-                    state.csr.write(hypervisor::HTVAL, 0)?;
-                    state.csr.write(hypervisor::HTINST, 0)?;
+                    state.csr.write(hypervisor::HTVAL, extra.tval2)?;
+                    state.csr.write(hypervisor::HTINST, extra.tinst)?;
                     let cur_hstatus = state.csr.read(hypervisor::HSTATUS)?;
                     let mut next_hstatus = cur_hstatus & !(hstatus::SPV | hstatus::GVA);
                     if prev_v {
@@ -627,6 +675,105 @@ mod tests {
         assert!(ExceptionCause::LoadPageFault.is_page_fault());
         assert!(ExceptionCause::StorePageFault.is_page_fault());
         assert!(!ExceptionCause::IllegalInstruction.is_page_fault());
+        assert!(ExceptionCause::InstructionGuestPageFault.is_guest_page_fault());
+        assert!(ExceptionCause::LoadGuestPageFault.is_guest_page_fault());
+        assert!(ExceptionCause::StoreGuestPageFault.is_guest_page_fault());
+        assert!(!ExceptionCause::LoadPageFault.is_guest_page_fault());
+        assert_eq!(
+            ExceptionCause::from_code(20),
+            Some(ExceptionCause::InstructionGuestPageFault)
+        );
+        assert_eq!(
+            ExceptionCause::from_code(21),
+            Some(ExceptionCause::LoadGuestPageFault)
+        );
+        assert_eq!(
+            ExceptionCause::from_code(23),
+            Some(ExceptionCause::StoreGuestPageFault)
+        );
+        assert!(ExceptionCause::InstructionGuestPageFault.writes_gva());
+        assert!(ExceptionCause::LoadGuestPageFault.is_data_gva());
+        assert!(ExceptionCause::StoreGuestPageFault.is_data_gva());
+    }
+
+    #[test]
+    fn guest_page_fault_populates_htval_mtval2_htinst_mtinst_and_gva() {
+        use crate::csr::{hypervisor, mstatus};
+        let mut handler = TrapHandler::new();
+        let mut state = CoreState::default();
+        state.csr.set_hypervisor(true);
+        state
+            .csr
+            .write(
+                machine::MEDELEG,
+                1 << ExceptionCause::LoadGuestPageFault.code(),
+            )
+            .unwrap();
+        state.csr.write(supervisor::STVEC, 0x8000_0000).unwrap();
+        state.privilege = PrivilegeMode::Supervisor;
+        state.virtualized = true;
+        state.sync_csr_mode();
+
+        let extra = TrapExtra {
+            tval2: 0x0012_3456_7000 >> 2,
+            tinst: 0x3000,
+            force_gva: false,
+        };
+        let pc = handler
+            .handle_trap_checked_with_extra(
+                Trap::Exception(ExceptionCause::LoadGuestPageFault),
+                0x1000,
+                0xCAFE_0008,
+                extra,
+                &mut state,
+            )
+            .unwrap();
+        assert_eq!(pc, 0x8000_0000);
+        assert!(!state.virtualized);
+        assert_eq!(state.privilege, PrivilegeMode::Supervisor);
+        assert_eq!(
+            state.csr.read(supervisor::SCAUSE).unwrap(),
+            ExceptionCause::LoadGuestPageFault.code()
+        );
+        assert_eq!(state.csr.read(supervisor::STVAL).unwrap(), 0xCAFE_0008);
+        assert_eq!(
+            state.csr.read(hypervisor::HTVAL).unwrap(),
+            0x0012_3456_7000 >> 2
+        );
+        assert_eq!(state.csr.read(hypervisor::HTINST).unwrap(), 0x3000);
+        assert_ne!(
+            state.csr.read(hypervisor::HSTATUS).unwrap() & crate::csr::hstatus::GVA,
+            0
+        );
+
+        // Machine-handled guest page fault (e.g. from V=0 via hlv with medeleg[21]=0)
+        let mut mstate = CoreState::default();
+        mstate.csr.set_hypervisor(true);
+        mstate.csr.write(machine::MTVEC, 0x9000_0000).unwrap();
+        mstate.privilege = PrivilegeMode::User;
+        mstate.virtualized = false;
+        mstate.sync_csr_mode();
+        let m_extra = TrapExtra {
+            tval2: 0x0045_6789_A000 >> 2,
+            tinst: 0x3020,
+            force_gva: true,
+        };
+        handler
+            .handle_trap_checked_with_extra(
+                Trap::Exception(ExceptionCause::StoreGuestPageFault),
+                0x2000,
+                0xDEAD_0004,
+                m_extra,
+                &mut mstate,
+            )
+            .unwrap();
+        assert_eq!(
+            mstate.csr.read(machine::MTVAL2).unwrap(),
+            0x0045_6789_A000 >> 2
+        );
+        assert_eq!(mstate.csr.read(machine::MTINST).unwrap(), 0x3020);
+        assert_ne!(mstate.csr.read(machine::MSTATUS).unwrap() & mstatus::GVA, 0);
+        assert_eq!(mstate.csr.read(machine::MSTATUS).unwrap() & mstatus::MPV, 0);
     }
 
     #[test]

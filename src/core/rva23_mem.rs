@@ -1,7 +1,8 @@
 //! RVA23 scalar memory extensions (`Zicbom`/`Zicboz`, `Zicclsm`) on [`RiscvCore`].
 
 use super::observation::MemoryEffect;
-use super::trap::{ExceptionCause, Trap};
+use super::translation::TranslationContext;
+use super::trap::{ExceptionCause, Trap, TrapExtra};
 use super::{
     translation, RiscvCore, SimulatorFailureKind, SingleStepRetirePlan, SingleStepTlbInvalidation,
     StepOutcome,
@@ -11,6 +12,20 @@ use crate::fpu::Fpr;
 use crate::isa::rva23::CboOp;
 use crate::memory::{contains_range, MemoryError};
 use crate::physical::{PhysicalAccessError, PhysicalRequest, PhysicalWidth};
+
+#[derive(Clone, Copy)]
+pub(super) enum MisalignedTarget {
+    IntLoad { rd: u8, width: usize, signed: bool },
+    IntStore { rs2: u8 },
+    FpLoad { rd: u8, funct3: u8 },
+    FpStore { rs2: u8, funct3: u8 },
+}
+
+impl MisalignedTarget {
+    fn is_store(self) -> bool {
+        matches!(self, Self::IntStore { .. } | Self::FpStore { .. })
+    }
+}
 
 impl RiscvCore {
     fn largest_aligned_width(issued: u64, rem: usize) -> PhysicalWidth {
@@ -25,18 +40,23 @@ impl RiscvCore {
         }
     }
 
-    fn map_physical_error(
+    pub(super) fn map_physical_error_with_extra(
         &mut self,
         err: PhysicalAccessError,
         fault: ExceptionCause,
         pc_before: u64,
         tval: u64,
+        extra: TrapExtra,
         instruction: u32,
     ) -> StepOutcome {
         match err {
-            PhysicalAccessError::TargetRejected(_) => {
-                self.enter_trap(Trap::Exception(fault), pc_before, tval, Some(instruction))
-            }
+            PhysicalAccessError::TargetRejected(_) => self.enter_trap_with_extra(
+                Trap::Exception(fault),
+                pc_before,
+                tval,
+                extra,
+                Some(instruction),
+            ),
             PhysicalAccessError::BackendFailure(failure) => self.simulator_failure(
                 pc_before,
                 SimulatorFailureKind::HostBackend,
@@ -53,6 +73,48 @@ impl RiscvCore {
         }
     }
 
+    fn map_physical_error(
+        &mut self,
+        err: PhysicalAccessError,
+        fault: ExceptionCause,
+        pc_before: u64,
+        tval: u64,
+        instruction: u32,
+    ) -> StepOutcome {
+        self.map_physical_error_with_extra(
+            err,
+            fault,
+            pc_before,
+            tval,
+            TrapExtra::default(),
+            instruction,
+        )
+    }
+
+    pub(super) fn map_memory_error_with_extra(
+        &mut self,
+        err: MemoryError,
+        fault: ExceptionCause,
+        pc_before: u64,
+        tval: u64,
+        extra: TrapExtra,
+        instruction: u32,
+    ) -> StepOutcome {
+        match err {
+            MemoryError::Backend(msg) | MemoryError::Protocol(msg) => {
+                self.simulator_failure(pc_before, SimulatorFailureKind::HostBackend, msg)
+            }
+            MemoryError::Unknown(msg) => self.unresolved_physical_failure(pc_before, msg),
+            _ => self.enter_trap_with_extra(
+                Trap::Exception(fault),
+                pc_before,
+                tval,
+                extra,
+                Some(instruction),
+            ),
+        }
+    }
+
     fn map_memory_error(
         &mut self,
         err: MemoryError,
@@ -61,21 +123,23 @@ impl RiscvCore {
         tval: u64,
         instruction: u32,
     ) -> StepOutcome {
-        match err {
-            MemoryError::Backend(msg) | MemoryError::Protocol(msg) => {
-                self.simulator_failure(pc_before, SimulatorFailureKind::HostBackend, msg)
-            }
-            MemoryError::Unknown(msg) => self.unresolved_physical_failure(pc_before, msg),
-            _ => self.enter_trap(Trap::Exception(fault), pc_before, tval, Some(instruction)),
-        }
+        self.map_memory_error_with_extra(
+            err,
+            fault,
+            pc_before,
+            tval,
+            TrapExtra::default(),
+            instruction,
+        )
     }
 
-    fn check_ram_span(
+    pub(super) fn check_ram_span_with_extra(
         &mut self,
         window: (u64, usize),
         span: (u64, u64, usize),
         fault: ExceptionCause,
         pc_before: u64,
+        extra: TrapExtra,
         instruction: u32,
     ) -> Result<(), StepOutcome> {
         let (ram_base, ram_size) = window;
@@ -86,15 +150,16 @@ impl RiscvCore {
         let bad_off = (0..len)
             .find(|&o| !contains_range(ram_base, ram_size, pa.wrapping_add(o as u64), 1))
             .unwrap_or(0);
-        Err(self.enter_trap(
+        Err(self.enter_trap_with_extra(
             Trap::Exception(fault),
             pc_before,
             va.wrapping_add(bad_off as u64),
+            extra,
             Some(instruction),
         ))
     }
 
-    fn begin_rva23_observation(&mut self) {
+    pub(super) fn begin_rva23_observation(&mut self) {
         if self.observation_demand {
             self.state.csr.begin_observation(true);
             self.state.csr.begin_fp_csr_observation(true);
@@ -102,7 +167,7 @@ impl RiscvCore {
         }
     }
 
-    fn finish_rva23_retire(
+    pub(super) fn finish_rva23_retire(
         &mut self,
         pc_before: u64,
         instruction: u32,
@@ -353,6 +418,86 @@ impl RiscvCore {
         instruction: u32,
         instruction_length: u8,
     ) -> StepOutcome {
+        let funct3 = decoded.funct3.map(|f| f as u8).unwrap_or(0);
+        let target = if is_store {
+            let rs2 = decoded.rs2.unwrap_or(0);
+            match decoded.opcode {
+                Opcode::Store => MisalignedTarget::IntStore { rs2 },
+                Opcode::StoreFp => {
+                    if !matches!(funct3, 1..=3) {
+                        return self.enter_trap(
+                            Trap::Exception(ExceptionCause::IllegalInstruction),
+                            pc_before,
+                            self.illegal_word_tval(instruction),
+                            Some(instruction),
+                        );
+                    }
+                    MisalignedTarget::FpStore { rs2, funct3 }
+                }
+                _ => unreachable!("misaligned scalar checked above"),
+            }
+        } else {
+            let rd = decoded.rd.unwrap_or(0);
+            match decoded.opcode {
+                Opcode::Load => {
+                    let signed = matches!(funct3, 1 | 2);
+                    if !matches!(funct3, 1 | 2 | 3 | 5 | 6) {
+                        return self.enter_trap(
+                            Trap::Exception(ExceptionCause::IllegalInstruction),
+                            pc_before,
+                            self.illegal_word_tval(instruction),
+                            Some(instruction),
+                        );
+                    }
+                    MisalignedTarget::IntLoad { rd, width, signed }
+                }
+                Opcode::LoadFp => {
+                    if !matches!(funct3, 1..=3) {
+                        return self.enter_trap(
+                            Trap::Exception(ExceptionCause::IllegalInstruction),
+                            pc_before,
+                            self.illegal_word_tval(instruction),
+                            Some(instruction),
+                        );
+                    }
+                    MisalignedTarget::FpLoad { rd, funct3 }
+                }
+                _ => unreachable!("misaligned scalar checked above"),
+            }
+        };
+        let kind = if is_store {
+            translation::AccessKind::Store
+        } else {
+            translation::AccessKind::Load
+        };
+        let ctx = self.standard_translation_context(kind);
+        self.execute_misaligned_with_context(
+            ctx,
+            false,
+            target,
+            va,
+            width,
+            pc_before,
+            instruction,
+            instruction_length,
+        )
+    }
+
+    /// Executes one `Zicclsm` misaligned load/store (scalar or hypervisor
+    /// `hlv.*`/`hlvx.*`/`hsv.*`) under explicit `TranslationContext`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn execute_misaligned_with_context(
+        &mut self,
+        ctx: TranslationContext,
+        mask_as_hlv: bool,
+        target: MisalignedTarget,
+        va: u64,
+        width: usize,
+        pc_before: u64,
+        instruction: u32,
+        instruction_length: u8,
+    ) -> StepOutcome {
+        let is_store = target.is_store();
         let (access_fault, kind) = if is_store {
             (
                 ExceptionCause::StoreAccessFault,
@@ -364,19 +509,43 @@ impl RiscvCore {
                 translation::AccessKind::Load,
             )
         };
+        let extra = TrapExtra {
+            tval2: 0,
+            tinst: 0,
+            force_gva: ctx.force_gva,
+        };
 
         let first_len = width.min(4096 - (va & 0xFFF) as usize);
         let second_len = width - first_len;
-        let va1 = self
-            .state
-            .mask_data_address(va.wrapping_add(first_len as u64));
+        let va1_raw = va.wrapping_add(first_len as u64);
+        let va1 = if mask_as_hlv {
+            self.state.mask_hypervisor_data_address(va1_raw)
+        } else {
+            self.state.mask_data_address(va1_raw)
+        };
 
-        let pa0 = match self.translate_address(va, first_len, kind, pc_before, Some(instruction)) {
+        let pa0 = match self.translate_address_with_context(
+            ctx,
+            va,
+            first_len,
+            kind,
+            translation::PhysicalCheckMode::Standard,
+            pc_before,
+            Some(instruction),
+        ) {
             Ok(pa) => pa,
             Err(outcome) => return outcome,
         };
         let pa1 = if second_len > 0 {
-            match self.translate_address(va1, second_len, kind, pc_before, Some(instruction)) {
+            match self.translate_address_with_context(
+                ctx,
+                va1,
+                second_len,
+                kind,
+                translation::PhysicalCheckMode::Standard,
+                pc_before,
+                Some(instruction),
+            ) {
                 Ok(pa) => Some(pa),
                 Err(outcome) => return outcome,
             }
@@ -385,21 +554,23 @@ impl RiscvCore {
         };
 
         if let Some(window) = self.ram_window.or(self.physical_storage_alignment) {
-            if let Err(outcome) = self.check_ram_span(
+            if let Err(outcome) = self.check_ram_span_with_extra(
                 window,
                 (va, pa0, first_len),
                 access_fault,
                 pc_before,
+                extra,
                 instruction,
             ) {
                 return outcome;
             }
             if let Some(pa1) = pa1 {
-                if let Err(outcome) = self.check_ram_span(
+                if let Err(outcome) = self.check_ram_span_with_extra(
                     window,
                     (va1, pa1, second_len),
                     access_fault,
                     pc_before,
+                    extra,
                     instruction,
                 ) {
                     return outcome;
@@ -412,24 +583,23 @@ impl RiscvCore {
         let mut buf = [0u8; 8];
 
         if is_store {
-            let rs2 = decoded.rs2.unwrap_or(0) as usize;
-            let funct3 = decoded.funct3.map(|f| f as u8).unwrap_or(0);
-            match decoded.opcode {
-                Opcode::Store => buf.copy_from_slice(&self.state.regs[rs2].to_le_bytes()),
-                Opcode::StoreFp => match funct3 {
-                    1 => buf[..2].copy_from_slice(&self.state.fpr.read_raw_u16(rs2).to_le_bytes()),
-                    2 => buf[..4].copy_from_slice(&self.state.fpr.read_raw_u32(rs2).to_le_bytes()),
-                    3 => buf.copy_from_slice(&self.state.fpr.read(rs2).bits().to_le_bytes()),
-                    _ => {
-                        return self.enter_trap(
-                            Trap::Exception(ExceptionCause::IllegalInstruction),
-                            pc_before,
-                            self.illegal_word_tval(instruction),
-                            Some(instruction),
-                        );
+            match target {
+                MisalignedTarget::IntStore { rs2, .. } => {
+                    buf.copy_from_slice(&self.state.regs[rs2 as usize].to_le_bytes());
+                }
+                MisalignedTarget::FpStore { rs2, funct3 } => match funct3 {
+                    1 => buf[..2]
+                        .copy_from_slice(&self.state.fpr.read_raw_u16(rs2 as usize).to_le_bytes()),
+                    2 => buf[..4]
+                        .copy_from_slice(&self.state.fpr.read_raw_u32(rs2 as usize).to_le_bytes()),
+                    3 => {
+                        buf.copy_from_slice(&self.state.fpr.read(rs2 as usize).bits().to_le_bytes())
                     }
+                    _ => unreachable!(),
                 },
-                _ => unreachable!("misaligned scalar checked above"),
+                MisalignedTarget::IntLoad { .. } | MisalignedTarget::FpLoad { .. } => {
+                    unreachable!()
+                }
             }
 
             let pre_store_gen = self.begin_hart_store_tlb_tracking(Some((true, va, width as u64)));
@@ -447,10 +617,11 @@ impl RiscvCore {
                         let Some(issued) =
                             span_pa.wrapping_add(off as u64).checked_sub(self.base_addr)
                         else {
-                            return self.enter_trap(
+                            return self.enter_trap_with_extra(
                                 Trap::Exception(access_fault),
                                 pc_before,
                                 chunk_va,
+                                extra,
                                 Some(instruction),
                             );
                         };
@@ -513,11 +684,12 @@ impl RiscvCore {
                                 orig[idx][..wbytes].copy_from_slice(bytes);
                             }
                             Err(err) => {
-                                return self.map_physical_error(
+                                return self.map_physical_error_with_extra(
                                     err,
                                     access_fault,
                                     pc_before,
                                     chunk_va,
+                                    extra,
                                     instruction,
                                 );
                             }
@@ -608,30 +780,33 @@ impl RiscvCore {
                                             );
                                         }
                                         Err(err) => {
-                                            return self.map_physical_error(
+                                            return self.map_physical_error_with_extra(
                                                 err,
                                                 access_fault,
                                                 pc_before,
                                                 chunk_va,
+                                                extra,
                                                 instruction,
                                             );
                                         }
                                     }
                                 }
                             }
-                            return self.enter_trap(
+                            return self.enter_trap_with_extra(
                                 Trap::Exception(access_fault),
                                 pc_before,
                                 chunk_va,
+                                extra,
                                 Some(instruction),
                             );
                         }
                         Err(err) => {
-                            return self.map_physical_error(
+                            return self.map_physical_error_with_extra(
                                 err,
                                 access_fault,
                                 pc_before,
                                 chunk_va,
+                                extra,
                                 instruction,
                             );
                         }
@@ -661,20 +836,22 @@ impl RiscvCore {
                             span_pa.wrapping_add(off as u64).checked_sub(self.base_addr)
                         else {
                             drop(mem);
-                            return self.enter_trap(
+                            return self.enter_trap_with_extra(
                                 Trap::Exception(access_fault),
                                 pc_before,
                                 chunk_va,
+                                extra,
                                 Some(instruction),
                             );
                         };
                         if let Err(err) = mem.write_byte(issued, buf[buf_pos]) {
                             drop(mem);
-                            return self.map_memory_error(
+                            return self.map_memory_error_with_extra(
                                 err,
                                 access_fault,
                                 pc_before,
                                 chunk_va,
+                                extra,
                                 instruction,
                             );
                         }
@@ -710,10 +887,11 @@ impl RiscvCore {
                     let chunk_va = span_va.wrapping_add(off as u64);
                     let Some(issued) = span_pa.wrapping_add(off as u64).checked_sub(self.base_addr)
                     else {
-                        return self.enter_trap(
+                        return self.enter_trap_with_extra(
                             Trap::Exception(access_fault),
                             pc_before,
                             chunk_va,
+                            extra,
                             Some(instruction),
                         );
                     };
@@ -764,11 +942,12 @@ impl RiscvCore {
                             }
                         }
                         Err(err) => {
-                            return self.map_physical_error(
+                            return self.map_physical_error_with_extra(
                                 err,
                                 access_fault,
                                 pc_before,
                                 chunk_va,
+                                extra,
                                 instruction,
                             );
                         }
@@ -793,10 +972,11 @@ impl RiscvCore {
                     let Some(issued) = span_pa.wrapping_add(off as u64).checked_sub(self.base_addr)
                     else {
                         drop(mem);
-                        return self.enter_trap(
+                        return self.enter_trap_with_extra(
                             Trap::Exception(access_fault),
                             pc_before,
                             chunk_va,
+                            extra,
                             Some(instruction),
                         );
                     };
@@ -804,11 +984,12 @@ impl RiscvCore {
                         Ok(byte) => buf[buf_pos] = byte,
                         Err(err) => {
                             drop(mem);
-                            return self.map_memory_error(
+                            return self.map_memory_error_with_extra(
                                 err,
                                 access_fault,
                                 pc_before,
                                 chunk_va,
+                                extra,
                                 instruction,
                             );
                         }
@@ -818,38 +999,23 @@ impl RiscvCore {
             }
         }
 
-        let rd = decoded.rd.unwrap_or(0);
-        let funct3 = decoded.funct3.map(|f| f as u8).unwrap_or(0);
-        let destination = match decoded.opcode {
-            Opcode::Load => {
-                let value = match funct3 {
-                    1 => i16::from_le_bytes([buf[0], buf[1]]) as i64 as u64,
-                    5 => u16::from_le_bytes([buf[0], buf[1]]) as u64,
-                    2 => i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as i64 as u64,
-                    6 => u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64,
-                    3 => u64::from_le_bytes(buf),
-                    _ => {
-                        return self.enter_trap(
-                            Trap::Exception(ExceptionCause::IllegalInstruction),
-                            pc_before,
-                            self.illegal_word_tval(instruction),
-                            Some(instruction),
-                        );
-                    }
+        let destination = match target {
+            MisalignedTarget::IntLoad { rd, width, signed } => {
+                let value = match (width, signed) {
+                    (2, true) => i16::from_le_bytes([buf[0], buf[1]]) as i64 as u64,
+                    (2, false) => u16::from_le_bytes([buf[0], buf[1]]) as u64,
+                    (4, true) => i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as i64 as u64,
+                    (4, false) => u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64,
+                    (8, _) => u64::from_le_bytes(buf),
+                    _ => unreachable!(),
                 };
                 self.begin_rva23_observation();
-                self.state.regs[rd as usize] = value;
+                if rd != 0 {
+                    self.state.regs[rd as usize] = value;
+                }
                 Some(rd)
             }
-            Opcode::LoadFp => {
-                if !matches!(funct3, 1..=3) {
-                    return self.enter_trap(
-                        Trap::Exception(ExceptionCause::IllegalInstruction),
-                        pc_before,
-                        self.illegal_word_tval(instruction),
-                        Some(instruction),
-                    );
-                }
+            MisalignedTarget::FpLoad { rd, funct3 } => {
                 self.begin_rva23_observation();
                 match funct3 {
                     1 => self
@@ -869,7 +1035,7 @@ impl RiscvCore {
                 self.state.mark_fs_dirty();
                 None
             }
-            _ => unreachable!("misaligned scalar checked above"),
+            MisalignedTarget::IntStore { .. } | MisalignedTarget::FpStore { .. } => unreachable!(),
         };
 
         self.finish_rva23_retire(pc_before, instruction, instruction_length, destination)

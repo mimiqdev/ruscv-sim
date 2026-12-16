@@ -263,9 +263,21 @@ impl MaxPagingMode {
         }
     }
 
-    /// Worst-case physical transactions per single page-table walk under ADR-0004 (`levels + 2`).
+    /// Worst-case physical transactions per single-stage page-table walk under ADR-0004 (`levels + 2`).
     pub const fn max_walk_transactions(self) -> u64 {
         self.levels() + 2
+    }
+
+    /// Worst-case physical transactions per page-table walk under `(self, hypervisor)`:
+    /// single-stage `w1 = levels + 2` when `hypervisor == false`, or two-stage
+    /// `w1 * (w1 + 1)` when `hypervisor == true` (`levels*(w1+1) + (w1+2) + w1`).
+    pub const fn max_walk_transactions_for_hypervisor(self, hypervisor: bool) -> u64 {
+        let w1 = self.max_walk_transactions();
+        if hypervisor {
+            w1 * (w1 + 1)
+        } else {
+            w1
+        }
     }
 }
 

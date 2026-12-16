@@ -283,9 +283,20 @@ impl TransactionBudget {
         self,
         max_paging: crate::isa::MaxPagingMode,
     ) -> Option<u64> {
+        self.data_side_transactions_for_paging_and_hypervisor(max_paging, false)
+    }
+
+    /// Worst-case data-side physical transactions for `(max_paging, hypervisor)`:
+    /// `max_data_translations * max_paging.max_walk_transactions_for_hypervisor(hypervisor)
+    /// + max_data_transactions`.
+    pub const fn data_side_transactions_for_paging_and_hypervisor(
+        self,
+        max_paging: crate::isa::MaxPagingMode,
+        hypervisor: bool,
+    ) -> Option<u64> {
         match self
             .max_data_translations
-            .checked_mul(max_paging.max_walk_transactions())
+            .checked_mul(max_paging.max_walk_transactions_for_hypervisor(hypervisor))
         {
             Some(walks) => walks.checked_add(self.max_data_transactions),
             None => None,

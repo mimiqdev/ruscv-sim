@@ -417,11 +417,12 @@ fn mprv_mpv_uses_vsatp_vsstatus_excludes_fast_path_and_sets_gva() {
     )
     .unwrap();
 
-    // Fast batch and software TLB must both be excluded when MPRV+MPV is active.
+    // Fast batch must remain excluded when MPRV+MPV is active, while VMID/V-tagged
+    // SoftwareTlb may now operate safely.
     assert!(core.state().effective_data_virtualized());
     assert!(!core.effective_virtualized(crate::core::translation::AccessKind::Fetch));
     assert!(!core.can_run_fast_batch());
-    assert!(!core.software_tlb_enabled());
+    assert!(core.software_tlb_enabled());
 
     // 1. Load in M-mode with MPRV=1, MPV=1, MPP=S must walk vsatp (not Bare satp) and fault with
     //    mcause=13 (LoadPageFault), mstatus.GVA=1, mstatus.MPV=0.

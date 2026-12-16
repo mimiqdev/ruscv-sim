@@ -28,10 +28,13 @@
 
 use super::{
     hart_issued_paddr, ExceptionCause, PrivilegeMode, RiscvCore, SimulatorFailureKind, StepOutcome,
-    Trap,
+    Trap, TrapExtra,
 };
 use crate::core::observation::{AtomicEffect, MemoryEffect};
-use crate::csr::{mstatus, supervisor, SATP_MODE_SV39, SATP_MODE_SV48, SATP_MODE_SV57};
+use crate::csr::{
+    mstatus, HGATP_MODE_SV39X4, HGATP_MODE_SV48X4, HGATP_MODE_SV57X4, HGATP_PPN_ALIGN_MASK,
+    HGATP_VMID_MASK, SATP_MODE_SV39, SATP_MODE_SV48, SATP_MODE_SV57,
+};
 use crate::mmu::pte::{flags, PagePermissions, PageTableEntry};
 use crate::physical::{
     AtomicAccessError, AtomicOrdering, AtomicRequest, AtomicReservationContext, ConditionalStatus,
@@ -143,6 +146,7 @@ impl PagingMode {
     }
 
     #[inline]
+    #[cfg(test)]
     pub(crate) const fn max_walk_reads(self) -> usize {
         self.levels()
     }
@@ -162,6 +166,94 @@ impl PagingMode {
     ) -> u64 {
         let offset_mask = self.page_size(level) - 1;
         ((pte.ppn() << 12) & !offset_mask) | (vaddr & offset_mask)
+    }
+}
+
+/// G-stage virtual-memory paging geometry (`hgatp`: `Bare`, `Sv39x4`, `Sv48x4`, `Sv57x4`).
+///
+/// Per RISC-V Privileged ISA §18.5, G-stage extends the root table by 4x (16 KiB,
+/// 2048 8-byte PTEs, 11-bit root VPN index, `hgatp.PPN[1:0] == 0`) and extends
+/// guest-physical addresses by 2 bits (`41`, `50`, or `59` bits) with **zero-extension**
+/// (upper GPA bits must be zero).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GStageMode {
+    Bare,
+    Sv39x4,
+    Sv48x4,
+    Sv57x4,
+}
+
+impl GStageMode {
+    /// Decodes `hgatp.MODE` gated by `max_paging` (`Sv39` -> `Sv39x4`,
+    /// `Sv48` -> `Sv39x4`/`Sv48x4`, `Sv57` -> `Sv39x4`/`Sv48x4`/`Sv57x4`).
+    #[inline]
+    pub(crate) const fn from_hgatp_capped(
+        hgatp: u64,
+        max_paging: crate::isa::MaxPagingMode,
+    ) -> Self {
+        match (hgatp >> 60, max_paging) {
+            (HGATP_MODE_SV39X4, _) => Self::Sv39x4,
+            (
+                HGATP_MODE_SV48X4,
+                crate::isa::MaxPagingMode::Sv48 | crate::isa::MaxPagingMode::Sv57,
+            ) => Self::Sv48x4,
+            (HGATP_MODE_SV57X4, crate::isa::MaxPagingMode::Sv57) => Self::Sv57x4,
+            _ => Self::Bare,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_paged(self) -> bool {
+        !matches!(self, Self::Bare)
+    }
+
+    #[inline]
+    pub(crate) const fn levels(self) -> usize {
+        match self {
+            Self::Bare => 0,
+            Self::Sv39x4 => 3,
+            Self::Sv48x4 => 4,
+            Self::Sv57x4 => 5,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn gpa_bits(self) -> u32 {
+        match self {
+            Self::Bare => 64,
+            Self::Sv39x4 => 41,
+            Self::Sv48x4 => 50,
+            Self::Sv57x4 => 59,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_valid_gpa(self, gpa: u64) -> bool {
+        match self {
+            Self::Bare => true,
+            _ => (gpa >> self.gpa_bits()) == 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn level_shift(self, level: usize) -> u32 {
+        assert!(level < self.levels(), "invalid G-stage page table level");
+        12 + (level as u32) * 9
+    }
+
+    #[inline]
+    pub(crate) const fn vpn(self, gpa: u64, level: usize) -> u64 {
+        let mask = if level + 1 == self.levels() {
+            0x7FF
+        } else {
+            0x1FF
+        };
+        (gpa >> self.level_shift(level)) & mask
+    }
+
+    #[inline]
+    pub(crate) const fn root_table_paddr(hgatp: u64) -> u64 {
+        (hgatp & HGATP_PPN_ALIGN_MASK) << 12
     }
 }
 
@@ -272,6 +364,14 @@ impl AccessKind {
         }
     }
 
+    fn guest_page_fault(self) -> ExceptionCause {
+        match self {
+            Self::Fetch => ExceptionCause::InstructionGuestPageFault,
+            Self::Load => ExceptionCause::LoadGuestPageFault,
+            Self::Store => ExceptionCause::StoreGuestPageFault,
+        }
+    }
+
     fn access_fault(self) -> ExceptionCause {
         match self {
             Self::Fetch => ExceptionCause::InstructionAccessFault,
@@ -281,19 +381,24 @@ impl AccessKind {
     }
 }
 
-/// Lookup key for the Hart-owned software TLB (dev-plan D2).
+/// Lookup key for the Hart-owned software TLB (dev-plan D2, M4-B).
 ///
-/// Keyed by `(vpn, asid, priv, sum, mxr, access_kind)`. `vpn` retains all
-/// upper bits (`va >> 12`, with the low `page_shift - 12` bits cleared for
-/// superpages) so non-canonical addresses can never alias a cached entry and
-/// future Sv48/Sv57 paging modes reuse the exact same representation.
+/// Keyed by `(vpn, asid, vmid, virtualized, hgatp_root, privilege, sum, mxr, g_mxr, is_hlvx, access_kind)`.
+/// `vpn` retains all upper bits (`va >> 12`, with the low `page_shift - 12` bits cleared for
+/// superpages) so non-canonical addresses can never alias a cached entry, host `V=0` and guest
+/// `V=1` (per-VMID) never alias, and `hlvx.*` never aliases normal loads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SoftwareTlbKey {
     pub(crate) vpn: u64,
     pub(crate) asid: u16,
+    pub(crate) vmid: u16,
+    pub(crate) virtualized: bool,
+    pub(crate) hgatp_root: u64,
     pub(crate) privilege: PrivilegeMode,
     pub(crate) sum: bool,
     pub(crate) mxr: bool,
+    pub(crate) g_mxr: bool,
+    pub(crate) is_hlvx: bool,
     pub(crate) access_kind: AccessKind,
 }
 
@@ -338,10 +443,39 @@ pub(crate) struct SoftwareTlbStats {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct GpaTracking {
+    gpa_vpn: u64,
+    g_page_shift: u8,
+    vs_pt_gpa_vpns: [u64; PagingMode::MAX_LEVELS],
+    vs_pt_gpa_count: u8,
+}
+
+impl GpaTracking {
+    const NONE: Self = Self {
+        gpa_vpn: 0,
+        g_page_shift: 0,
+        vs_pt_gpa_vpns: [0; PagingMode::MAX_LEVELS],
+        vs_pt_gpa_count: 0,
+    };
+
+    #[inline]
+    fn matches_gpa(self, gpa: u64) -> bool {
+        let target_vpn = gpa >> 12;
+        if self.g_page_shift != 0
+            && (target_vpn & superpage_vpn_mask(self.g_page_shift)) == self.gpa_vpn
+        {
+            return true;
+        }
+        self.vs_pt_gpa_vpns[..self.vs_pt_gpa_count as usize].contains(&target_vpn)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 struct TlbSlot {
     valid: bool,
     key: SoftwareTlbKey,
     value: SoftwareTlbValue,
+    gpa_tracking: GpaTracking,
 }
 
 impl TlbSlot {
@@ -350,9 +484,14 @@ impl TlbSlot {
         key: SoftwareTlbKey {
             vpn: 0,
             asid: 0,
+            vmid: 0,
+            virtualized: false,
+            hgatp_root: 0,
             privilege: PrivilegeMode::User,
             sum: false,
             mxr: false,
+            g_mxr: false,
+            is_hlvx: false,
             access_kind: AccessKind::Fetch,
         },
         value: SoftwareTlbValue {
@@ -360,6 +499,7 @@ impl TlbSlot {
             page_shift: 12,
             perm: PagePermissions::none(),
         },
+        gpa_tracking: GpaTracking::NONE,
     };
 }
 
@@ -402,16 +542,26 @@ pub(crate) struct SoftwareTlb {
     pt_pages_overflow: bool,
     /// Last synchronized `SimpleMemory::write_generation`.
     ram_write_gen: u64,
-    /// Last synchronized `CsrFile::translation_epoch`.
+    /// Last synchronized `CsrFile::translation_epoch` (for legacy 6-arg sync API).
+    #[cfg(test)]
     csr_epoch: u64,
-    /// Last synchronized `satp` value.
+    /// Last synchronized `satp` value (for legacy 6-arg sync API).
+    #[cfg(test)]
     satp: u64,
     /// Last synchronized `mstatus & mstatus::TRANSLATION_CONTROL_MASK`.
+    #[cfg(test)]
     mstatus_ctrl: u64,
-    /// Last synchronized `Svpbmt` active state (`Rva23Scalar && menvcfg.PBMTE`).
+    /// Last synchronized host/G-stage `Svpbmt` active state (`rva23 && menvcfg.PBMTE`).
     svpbmt_enabled: bool,
+    /// Last synchronized VS-stage `Svpbmt` active state (`rva23 && menvcfg.PBMTE && henvcfg.PBMTE`).
+    svpbmt_guest_enabled: bool,
     /// Last synchronized `Svnapot` capability state.
     svnapot_enabled: bool,
+    /// Per-scope CSR epochs from `CsrFile::tlb_epochs()`.
+    tlb_global_epoch: u64,
+    tlb_host_epoch: u64,
+    tlb_vs_epoch: u64,
+    tlb_hgatp_epoch: u64,
     stats: SoftwareTlbStats,
 }
 
@@ -423,9 +573,9 @@ impl SoftwareTlb {
 
     pub(crate) fn with_epochs(
         ram_write_gen: u64,
-        csr_epoch: u64,
-        satp: u64,
-        mstatus_ctrl: u64,
+        #[allow(unused_variables)] csr_epoch: u64,
+        #[allow(unused_variables)] satp: u64,
+        #[allow(unused_variables)] mstatus_ctrl: u64,
         svpbmt_enabled: bool,
         svnapot_enabled: bool,
     ) -> Self {
@@ -439,11 +589,19 @@ impl SoftwareTlb {
             pt_pages: Vec::new(),
             pt_pages_overflow: false,
             ram_write_gen,
+            #[cfg(test)]
             csr_epoch,
+            #[cfg(test)]
             satp,
+            #[cfg(test)]
             mstatus_ctrl,
             svpbmt_enabled,
+            svpbmt_guest_enabled: svpbmt_enabled,
             svnapot_enabled,
+            tlb_global_epoch: 0,
+            tlb_host_epoch: 0,
+            tlb_vs_epoch: 0,
+            tlb_hgatp_epoch: 0,
             stats: SoftwareTlbStats::default(),
         }
     }
@@ -474,6 +632,7 @@ impl SoftwareTlb {
 
     /// True when the TLB's tracked RAM write generation and CSR translation
     /// epochs already match the supplied current values.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_synced_with(
         &self,
@@ -492,9 +651,34 @@ impl SoftwareTlb {
             && self.svnapot_enabled == svnapot_enabled
     }
 
+    /// True when all per-scope epochs match the Hart's current `CsrFile::tlb_epochs()`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn is_synced_with_all(
+        &self,
+        ram_write_gen: u64,
+        global_epoch: u64,
+        host_epoch: u64,
+        vs_epoch: u64,
+        hgatp_epoch: u64,
+        svpbmt_host: bool,
+        svpbmt_guest: bool,
+        svnapot_enabled: bool,
+    ) -> bool {
+        self.ram_write_gen == ram_write_gen
+            && self.tlb_global_epoch == global_epoch
+            && self.tlb_host_epoch == host_epoch
+            && self.tlb_vs_epoch == vs_epoch
+            && self.tlb_hgatp_epoch == hgatp_epoch
+            && self.svpbmt_enabled == svpbmt_host
+            && self.svpbmt_guest_enabled == svpbmt_guest
+            && self.svnapot_enabled == svnapot_enabled
+    }
+
     /// Synchronizes the TLB against the current RAM write generation and
     /// translation-control CSR state, invalidating all entries if any
     /// tracked epoch or control value changed.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn sync_epochs(
         &mut self,
@@ -519,11 +703,67 @@ impl SoftwareTlb {
             self.satp = satp;
             self.mstatus_ctrl = mstatus_ctrl;
             self.svpbmt_enabled = svpbmt_enabled;
+            self.svpbmt_guest_enabled = svpbmt_enabled;
             self.svnapot_enabled = svnapot_enabled;
         }
     }
 
-    /// Looks up `(va, asid, privilege, sum, mxr, access_kind)`.
+    /// Synchronizes per-scope epochs without flushing unrelated `V` or `VMID` entries.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_all_epochs(
+        &mut self,
+        ram_write_gen: u64,
+        global_epoch: u64,
+        host_epoch: u64,
+        vs_epoch: u64,
+        vs_vmid: u16,
+        hgatp_epoch: u64,
+        hgatp_vmid: u16,
+        svpbmt_host: bool,
+        svpbmt_guest: bool,
+        svnapot_enabled: bool,
+    ) {
+        if self.ram_write_gen != ram_write_gen
+            || self.tlb_global_epoch != global_epoch
+            || self.svpbmt_enabled != svpbmt_host
+            || self.svpbmt_guest_enabled != svpbmt_guest
+            || self.svnapot_enabled != svnapot_enabled
+        {
+            self.invalidate_all();
+            self.ram_write_gen = ram_write_gen;
+            self.tlb_global_epoch = global_epoch;
+            self.tlb_host_epoch = host_epoch;
+            self.tlb_vs_epoch = vs_epoch;
+            self.tlb_hgatp_epoch = hgatp_epoch;
+            self.svpbmt_enabled = svpbmt_host;
+            self.svpbmt_guest_enabled = svpbmt_guest;
+            self.svnapot_enabled = svnapot_enabled;
+            return;
+        }
+        if self.tlb_host_epoch != host_epoch {
+            self.invalidate_host();
+            self.tlb_host_epoch = host_epoch;
+        }
+        if self.tlb_vs_epoch != vs_epoch {
+            if vs_epoch == self.tlb_vs_epoch.wrapping_add(1) {
+                self.invalidate_vmid(vs_vmid);
+            } else {
+                self.invalidate_all_virtualized();
+            }
+            self.tlb_vs_epoch = vs_epoch;
+        }
+        if self.tlb_hgatp_epoch != hgatp_epoch {
+            if hgatp_epoch == self.tlb_hgatp_epoch.wrapping_add(1) {
+                self.invalidate_vmid(hgatp_vmid);
+            } else {
+                self.invalidate_all_virtualized();
+            }
+            self.tlb_hgatp_epoch = hgatp_epoch;
+        }
+    }
+
+    /// Looks up `(va, asid, privilege, sum, mxr, access_kind)` in non-virtualized (`V=0`) mode.
     ///
     /// Conservative Global (`G`) policy: cached entries always require an exact
     /// `asid` match (including entries whose leaf PTE had `G=1`), and
@@ -541,13 +781,50 @@ impl SoftwareTlb {
         mxr: bool,
         access_kind: AccessKind,
     ) -> Option<SoftwareTlbLookup> {
+        self.lookup_in_mode(
+            va,
+            asid,
+            0,
+            false,
+            0,
+            privilege,
+            sum,
+            mxr,
+            false,
+            false,
+            access_kind,
+        )
+    }
+
+    /// Looks up an entry tagged with `(virtualized, vmid, hgatp_root, asid, privilege, sum, mxr, g_mxr, is_hlvx, access_kind)`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lookup_in_mode(
+        &mut self,
+        va: u64,
+        asid: u16,
+        vmid: u16,
+        virtualized: bool,
+        hgatp_root: u64,
+        privilege: PrivilegeMode,
+        sum: bool,
+        mxr: bool,
+        g_mxr: bool,
+        is_hlvx: bool,
+        access_kind: AccessKind,
+    ) -> Option<SoftwareTlbLookup> {
         let vpn = va >> 12;
         let key = SoftwareTlbKey {
             vpn,
             asid,
+            vmid,
+            virtualized,
+            hgatp_root,
             privilege,
             sum,
             mxr,
+            g_mxr,
+            is_hlvx,
             access_kind,
         };
         let set = Self::set_index(vpn, access_kind);
@@ -571,9 +848,14 @@ impl SoftwareTlb {
                     continue;
                 }
                 if slot.key.asid == asid
+                    && slot.key.vmid == vmid
+                    && slot.key.virtualized == virtualized
+                    && slot.key.hgatp_root == hgatp_root
                     && slot.key.privilege == privilege
                     && slot.key.sum == sum
                     && slot.key.mxr == mxr
+                    && slot.key.g_mxr == g_mxr
+                    && slot.key.is_hlvx == is_hlvx
                     && slot.key.access_kind == access_kind
                     && (vpn & superpage_vpn_mask(slot.value.page_shift)) == slot.key.vpn
                 {
@@ -591,15 +873,8 @@ impl SoftwareTlb {
         None
     }
 
-    /// Admits a verified leaf PTE into the software TLB iff:
-    /// - `privilege` is below Machine mode;
-    /// - `page_shift` is a valid Sv39/Sv48/Sv57 page shift (`12, 21, 30, 39, 48`);
-    /// - `pte` is a valid leaf with aligned superpage PPN bits;
-    /// - architectural A/D bits are already satisfied (`A=1` for fetch/load,
-    ///   `A=1 && D=1` for store);
-    /// - leaf permissions permit `(access_kind, privilege, sum, mxr)`.
-    ///
-    /// Returns `true` when the entry was admitted.
+    /// Admits a verified single-stage leaf PTE into the software TLB in `V=0` mode.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn admit(
         &mut self,
@@ -647,31 +922,87 @@ impl SoftwareTlb {
         if !leaf_permits(&pte, access_kind, privilege, status) {
             return false;
         }
-
-        for &pt_ppn in walk_pt_pages {
-            self.record_pt_page(pt_ppn);
-        }
-
-        let vpn = (va >> 12) & superpage_vpn_mask(page_shift);
-        let slot = TlbSlot {
-            valid: true,
-            key: SoftwareTlbKey {
-                vpn,
+        self.insert_slot(
+            va,
+            SoftwareTlbKey {
+                vpn: (va >> 12) & superpage_vpn_mask(page_shift),
                 asid,
+                vmid: 0,
+                virtualized: false,
+                hgatp_root: 0,
                 privilege,
                 sum,
                 mxr,
+                g_mxr: false,
+                is_hlvx: false,
                 access_kind,
             },
-            value: SoftwareTlbValue {
+            SoftwareTlbValue {
                 ppn: base_ppn,
                 page_shift,
                 perm: pte.permissions(),
             },
+            GpaTracking::NONE,
+            walk_pt_pages,
+        );
+        true
+    }
+
+    /// Admits an already-verified (single-stage or two-stage) translation into the TLB.
+    #[allow(clippy::too_many_arguments)]
+    fn admit_resolved(
+        &mut self,
+        va: u64,
+        key_template: SoftwareTlbKey,
+        base_ppn: u64,
+        page_shift: u8,
+        perm: PagePermissions,
+        gpa_tracking: GpaTracking,
+        walk_pt_pages: &[u64],
+    ) -> bool {
+        if key_template.privilege == PrivilegeMode::Machine
+            || !matches!(page_shift, 12 | 16 | 21 | 30 | 39 | 48)
+        {
+            return false;
+        }
+        self.insert_slot(
+            va,
+            SoftwareTlbKey {
+                vpn: (va >> 12) & superpage_vpn_mask(page_shift),
+                ..key_template
+            },
+            SoftwareTlbValue {
+                ppn: base_ppn,
+                page_shift,
+                perm,
+            },
+            gpa_tracking,
+            walk_pt_pages,
+        );
+        true
+    }
+
+    fn insert_slot(
+        &mut self,
+        _va: u64,
+        key: SoftwareTlbKey,
+        value: SoftwareTlbValue,
+        gpa_tracking: GpaTracking,
+        walk_pt_pages: &[u64],
+    ) {
+        for &pt_ppn in walk_pt_pages {
+            self.record_pt_page(pt_ppn);
+        }
+
+        let slot = TlbSlot {
+            valid: true,
+            key,
+            value,
+            gpa_tracking,
         };
 
-        if page_shift == 12 {
-            let set = Self::set_index(vpn, access_kind);
+        if value.page_shift == 12 {
+            let set = Self::set_index(key.vpn, key.access_kind);
             let base = set * TLB_4K_WAYS;
             for way in 0..TLB_4K_WAYS {
                 let existing = &mut self.entries_4k[base + way];
@@ -679,7 +1010,7 @@ impl SoftwareTlb {
                     *existing = slot;
                     self.set_lru_victim(set, 1 - way);
                     self.stats.admissions += 1;
-                    return true;
+                    return;
                 }
             }
             let victim = self.lru_victim(set);
@@ -691,7 +1022,7 @@ impl SoftwareTlb {
                 if self.superpages[idx].valid && self.superpages[idx].key == slot.key {
                     self.superpages[idx] = slot;
                     self.stats.admissions += 1;
-                    return true;
+                    return;
                 }
                 if !self.superpages[idx].valid && empty_idx.is_none() {
                     empty_idx = Some(idx);
@@ -709,7 +1040,6 @@ impl SoftwareTlb {
             }
         }
         self.stats.admissions += 1;
-        true
     }
 
     #[inline]
@@ -897,20 +1227,15 @@ impl SoftwareTlb {
         self.stats.invalidations += 1;
     }
 
-    /// Invalidates all entries belonging to `asid` (`SFENCE.VMA x0, rs2`).
-    ///
-    /// Conservatively evicts matching entries even when their leaf PTE had
-    /// `G=1` (architecturally permitted over-fencing; under `ASIDLEN = 0`,
-    /// every entry carries `asid = 0`).
-    pub(crate) fn invalidate_asid(&mut self, asid: u16) {
+    fn invalidate_matching(&mut self, mut pred: impl FnMut(&TlbSlot) -> bool) {
         for slot in &mut self.entries_4k {
-            if slot.valid && slot.key.asid == asid {
+            if slot.valid && pred(slot) {
                 slot.valid = false;
             }
         }
         let mut any_super = false;
         for slot in &mut self.superpages[..self.superpage_count] {
-            if slot.valid && slot.key.asid == asid {
+            if slot.valid && pred(slot) {
                 slot.valid = false;
             } else if slot.valid {
                 any_super = true;
@@ -923,46 +1248,13 @@ impl SoftwareTlb {
         self.stats.invalidations += 1;
     }
 
-    /// Invalidates all entries covering virtual address `va` across all ASIDs
-    /// (`SFENCE.VMA rs1, x0`).
-    pub(crate) fn invalidate_va(&mut self, va: u64) {
+    fn invalidate_va_matching(&mut self, va: u64, mut pred: impl FnMut(&TlbSlot) -> bool) {
         let vpn = va >> 12;
         for kind in [AccessKind::Fetch, AccessKind::Load, AccessKind::Store] {
             let base = Self::set_index(vpn, kind) * TLB_4K_WAYS;
             for way in 0..TLB_4K_WAYS {
                 let slot = &mut self.entries_4k[base + way];
-                if slot.valid && slot.key.vpn == vpn {
-                    slot.valid = false;
-                }
-            }
-        }
-        let mut any_super = false;
-        for slot in &mut self.superpages[..self.superpage_count] {
-            if slot.valid && (vpn & superpage_vpn_mask(slot.value.page_shift)) == slot.key.vpn {
-                slot.valid = false;
-            } else if slot.valid {
-                any_super = true;
-            }
-        }
-        if !any_super {
-            self.superpage_count = 0;
-            self.superpage_next = 0;
-        }
-        self.stats.invalidations += 1;
-    }
-
-    /// Invalidates all entries covering virtual address `va` in `asid`
-    /// (`SFENCE.VMA rs1, rs2`).
-    ///
-    /// Conservatively evicts matching entries regardless of the leaf PTE `G`
-    /// bit (architecturally permitted over-fencing).
-    pub(crate) fn invalidate_va_asid(&mut self, va: u64, asid: u16) {
-        let vpn = va >> 12;
-        for kind in [AccessKind::Fetch, AccessKind::Load, AccessKind::Store] {
-            let base = Self::set_index(vpn, kind) * TLB_4K_WAYS;
-            for way in 0..TLB_4K_WAYS {
-                let slot = &mut self.entries_4k[base + way];
-                if slot.valid && slot.key.vpn == vpn && slot.key.asid == asid {
+                if slot.valid && slot.key.vpn == vpn && pred(slot) {
                     slot.valid = false;
                 }
             }
@@ -970,8 +1262,8 @@ impl SoftwareTlb {
         let mut any_super = false;
         for slot in &mut self.superpages[..self.superpage_count] {
             if slot.valid
-                && slot.key.asid == asid
                 && (vpn & superpage_vpn_mask(slot.value.page_shift)) == slot.key.vpn
+                && pred(slot)
             {
                 slot.valid = false;
             } else if slot.valid {
@@ -985,29 +1277,100 @@ impl SoftwareTlb {
         self.stats.invalidations += 1;
     }
 
+    /// Invalidates all non-virtualized (`V=0`) entries.
+    pub(crate) fn invalidate_host(&mut self) {
+        self.invalidate_matching(|slot| !slot.key.virtualized);
+    }
+
+    /// Invalidates all entries belonging to `asid` in `V=0` (`SFENCE.VMA x0, rs2` when `V=0`).
+    pub(crate) fn invalidate_asid(&mut self, asid: u16) {
+        self.invalidate_matching(|slot| !slot.key.virtualized && slot.key.asid == asid);
+    }
+
+    /// Invalidates all `V=0` entries covering virtual address `va` (`SFENCE.VMA rs1, x0` when `V=0`).
+    pub(crate) fn invalidate_va(&mut self, va: u64) {
+        self.invalidate_va_matching(va, |slot| !slot.key.virtualized);
+    }
+
+    /// Invalidates all `V=0` entries covering `(va, asid)` (`SFENCE.VMA rs1, rs2` when `V=0`).
+    pub(crate) fn invalidate_va_asid(&mut self, va: u64, asid: u16) {
+        self.invalidate_va_matching(va, |slot| !slot.key.virtualized && slot.key.asid == asid);
+    }
+
+    /// Invalidates all virtualized (`V=1`) entries across all VMIDs (`HFENCE.GVMA x0, x0`).
+    pub(crate) fn invalidate_all_virtualized(&mut self) {
+        self.invalidate_matching(|slot| slot.key.virtualized);
+    }
+
+    /// Invalidates all `V=1` entries belonging to `vmid` (`HFENCE.GVMA x0, rs2`, `HFENCE.VVMA x0, x0`).
+    pub(crate) fn invalidate_vmid(&mut self, vmid: u16) {
+        self.invalidate_matching(|slot| slot.key.virtualized && slot.key.vmid == vmid);
+    }
+
+    /// Invalidates all `V=1` entries in `vmid` matching `asid` (`HFENCE.VVMA x0, rs2`, `V=1 SFENCE.VMA x0, rs2`).
+    pub(crate) fn invalidate_vmid_asid(&mut self, vmid: u16, asid: u16) {
+        self.invalidate_matching(|slot| {
+            slot.key.virtualized && slot.key.vmid == vmid && slot.key.asid == asid
+        });
+    }
+
+    /// Invalidates all `V=1` entries in `vmid` covering `va` (`HFENCE.VVMA rs1, x0`, `V=1 SFENCE.VMA rs1, x0`).
+    pub(crate) fn invalidate_vmid_va(&mut self, vmid: u16, va: u64) {
+        self.invalidate_va_matching(va, |slot| slot.key.virtualized && slot.key.vmid == vmid);
+    }
+
+    /// Invalidates all `V=1` entries in `vmid` covering `(va, asid)` (`HFENCE.VVMA rs1, rs2`, `V=1 SFENCE.VMA rs1, rs2`).
+    pub(crate) fn invalidate_vmid_va_asid(&mut self, vmid: u16, va: u64, asid: u16) {
+        self.invalidate_va_matching(va, |slot| {
+            slot.key.virtualized && slot.key.vmid == vmid && slot.key.asid == asid
+        });
+    }
+
+    /// Invalidates all `V=1` entries whose G-stage translation or VS-stage PT pages cover `gpa` (`HFENCE.GVMA rs1, x0`).
+    pub(crate) fn invalidate_gpa(&mut self, gpa: u64) {
+        self.invalidate_matching(|slot| slot.key.virtualized && slot.gpa_tracking.matches_gpa(gpa));
+    }
+
+    /// Invalidates all `V=1` entries in `vmid` whose G-stage translation or VS-stage PT pages cover `gpa` (`HFENCE.GVMA rs1, rs2`).
+    pub(crate) fn invalidate_gpa_vmid(&mut self, gpa: u64, vmid: u16) {
+        self.invalidate_matching(|slot| {
+            slot.key.virtualized && slot.key.vmid == vmid && slot.gpa_tracking.matches_gpa(gpa)
+        });
+    }
+
     #[cfg(test)]
     pub(crate) fn stats(&self) -> SoftwareTlbStats {
         self.stats
     }
 }
 
-/// Verified translation result from a standard Sv39 page-table walk.
+/// Maximum physical page-table HPAs visited during a single two-stage walk
+/// (`Sv57` on `Sv57x4`: 5 VS steps × 6 + 5 final G-stage = 35).
+const MAX_WALK_PT_HPAS: usize = 36;
+
+/// Verified translation result from a single- or two-stage page-table walk.
 struct WalkTranslation {
     paddr: u64,
-    pte: PageTableEntry,
-    level: usize,
-    /// True when the leaf PTE already had its architectural A/D bits set
-    /// before step 9 (no atomic A/D update was performed).
+    perm: PagePermissions,
+    page_shift: u8,
+    /// True when all visited leaf PTEs already had their architectural A/D bits
+    /// satisfied (no atomic A/D update was performed in either stage).
     ad_already_satisfied: bool,
-    /// Guest-physical 8-byte PTE addresses visited during this walk (root..leaf).
-    pte_addrs: [u64; PagingMode::MAX_LEVELS],
+    /// Physical 8-byte PTE HPAs visited during this walk (VS + G stages).
+    pte_addrs: [u64; MAX_WALK_PT_HPAS],
     pte_count: usize,
+    /// G-stage GPA tracking metadata for exact `hfence.gvma` / `hinval.gvma`.
+    gpa_tracking: GpaTracking,
 }
 
 /// One walk's outcome before Hart-level classification.
 enum Walk {
-    Translated(WalkTranslation),
+    Translated(Box<WalkTranslation>),
     PageFault,
+    GuestPageFault {
+        faulting_gpa: u64,
+        tinst: u64,
+    },
     /// The target rejected a walk read or the A/D write-back.
     AccessFault,
     /// A simulator-side failure that must never become a guest trap.
@@ -1016,17 +1379,35 @@ enum Walk {
     Unresolved(String),
 }
 
+#[derive(Clone, Copy)]
+struct GStageWalkParams {
+    g_mode: GStageMode,
+    hgatp: u64,
+    mstatus_bits: u64,
+    g_svpbmt: bool,
+    svnapot: bool,
+}
+
 /// The step-9 atomic conditional update of one leaf PTE.
 enum AdUpdate {
     Committed,
     Fault(Walk),
 }
 
+/// Effective translation context for one fetch, data access, or `hlv`/`hsv`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TranslationContext {
+    pub(super) effective_v: bool,
+    pub(super) privilege: PrivilegeMode,
+    pub(super) is_hlvx: bool,
+    pub(super) force_gva: bool,
+}
+
 /// Translation failure returned without mutating architectural trap state, so
 /// callers that must perform atomic rollback before entering a guest trap can
 /// defer `enter_trap` until rollback succeeds.
 pub(super) enum DeferredTranslationError {
-    Trap(ExceptionCause, u64),
+    Trap(ExceptionCause, u64, TrapExtra),
     Failure(SimulatorFailureKind, String),
     Unresolved(String),
 }
@@ -1150,6 +1531,26 @@ impl RiscvCore {
         }
     }
 
+    /// Active G-stage paging geometry (`hgatp` gated by `self.max_paging_mode`).
+    #[inline]
+    pub(crate) fn gstage_mode(&self) -> GStageMode {
+        if self.state.csr.hypervisor() {
+            GStageMode::from_hgatp_capped(self.state.csr.hgatp(), self.max_paging_mode)
+        } else {
+            GStageMode::Bare
+        }
+    }
+
+    #[inline]
+    pub(super) fn standard_translation_context(&self, access: AccessKind) -> TranslationContext {
+        TranslationContext {
+            effective_v: self.effective_virtualized(access),
+            privilege: self.translation_privilege(access),
+            is_hlvx: false,
+            force_gva: false,
+        }
+    }
+
     /// True when paged translation applies at the effective privilege. Bare
     /// mode (`satp` MODE 0) and M-mode effective privilege keep the
     /// untranslated guest address (D2, D9).
@@ -1157,24 +1558,12 @@ impl RiscvCore {
         self.paging_mode(privilege).is_paged()
     }
 
-    /// True when paged translation applies for `(access, privilege)`.
-    pub(crate) fn translation_active_for(
-        &self,
-        access: AccessKind,
-        privilege: PrivilegeMode,
-    ) -> bool {
-        self.paging_mode_with_v(self.effective_virtualized(access), privilege)
-            .is_paged()
-    }
-
     /// True when the Hart may consult and populate its software TLB:
     /// native RAM route attached, observation disabled (`observe == false`),
-    /// non-virtualized (`!effective_data_virtualized()`), and not halted in
-    /// Debug Mode or executing a program-buffer instruction (dev-plan D2).
+    /// and not halted in Debug Mode or executing a program-buffer instruction.
     #[inline]
     pub(crate) fn software_tlb_enabled(&self) -> bool {
         self.native_ram_tlb.is_some()
-            && !self.state.effective_data_virtualized()
             && !self.observation_demand
             && !self.debug.halted
             && self.debug_word.is_none()
@@ -1201,17 +1590,21 @@ impl RiscvCore {
         let Some(tlb) = self.software_tlb.as_deref_mut() else {
             return;
         };
-        let csr_epoch = self.state.csr.translation_epoch();
-        let satp = self.state.csr.satp();
-        let mstatus_ctrl = self.state.csr.mstatus() & mstatus::TRANSLATION_CONTROL_MASK;
-        let svpbmt_enabled = self.state.csr.svpbmt_enabled();
+        let (global_epoch, host_epoch, vs_epoch, vs_vmid, hgatp_epoch, hgatp_vmid) =
+            self.state.csr.tlb_epochs();
+        let svpbmt_host = self.state.csr.svpbmt_host_enabled();
+        let svpbmt_guest = self.state.csr.svpbmt_enabled_for_virtualized(true);
         let svnapot_enabled = self.state.csr.svnapot();
-        tlb.sync_epochs(
+        tlb.sync_all_epochs(
             ram_write_gen,
-            csr_epoch,
-            satp,
-            mstatus_ctrl,
-            svpbmt_enabled,
+            global_epoch,
+            host_epoch,
+            vs_epoch,
+            vs_vmid,
+            hgatp_epoch,
+            hgatp_vmid,
+            svpbmt_host,
+            svpbmt_guest,
             svnapot_enabled,
         );
     }
@@ -1228,12 +1621,16 @@ impl RiscvCore {
         if !self.software_tlb_enabled() {
             return None;
         }
-        let privilege = self.translation_privilege(access);
-        if !self.translation_active_for(access, privilege) {
+        let ctx = self.standard_translation_context(access);
+        let vs_paged = self
+            .paging_mode_with_v(ctx.effective_v, ctx.privilege)
+            .is_paged();
+        let g_paged = ctx.effective_v && self.gstage_mode().is_paged();
+        if !vs_paged && !g_paged {
             return None;
         }
         self.sync_software_tlb();
-        self.lookup_software_tlb_synced_at(va, access, privilege)
+        self.lookup_software_tlb_synced_at(va, access, ctx)
     }
 
     /// Checked fast-path TLB lookup for U3 callers that synchronized epochs at
@@ -1255,26 +1652,73 @@ impl RiscvCore {
             .as_ref()?
             .write_gen
             .load(Ordering::Acquire);
-        let csr_epoch = self.state.csr.translation_epoch();
-        let satp = self.state.csr.satp();
-        let mstatus_ctrl = self.state.csr.mstatus() & mstatus::TRANSLATION_CONTROL_MASK;
-        let svpbmt_enabled = self.state.csr.svpbmt_enabled();
+        let (global_epoch, host_epoch, vs_epoch, _, hgatp_epoch, _) = self.state.csr.tlb_epochs();
+        let svpbmt_host = self.state.csr.svpbmt_host_enabled();
+        let svpbmt_guest = self.state.csr.svpbmt_enabled_for_virtualized(true);
         let svnapot_enabled = self.state.csr.svnapot();
-        if !self.software_tlb.as_deref()?.is_synced_with(
+        if !self.software_tlb.as_deref()?.is_synced_with_all(
             live_ram_gen,
-            csr_epoch,
-            satp,
-            mstatus_ctrl,
-            svpbmt_enabled,
+            global_epoch,
+            host_epoch,
+            vs_epoch,
+            hgatp_epoch,
+            svpbmt_host,
+            svpbmt_guest,
             svnapot_enabled,
         ) {
             return None;
         }
-        let privilege = self.translation_privilege(access);
-        if !self.translation_active_for(access, privilege) {
+        let ctx = self.standard_translation_context(access);
+        let vs_paged = self
+            .paging_mode_with_v(ctx.effective_v, ctx.privilege)
+            .is_paged();
+        let g_paged = ctx.effective_v && self.gstage_mode().is_paged();
+        if !vs_paged && !g_paged {
             return None;
         }
-        self.lookup_software_tlb_synced_at(va, access, privilege)
+        self.lookup_software_tlb_synced_at(va, access, ctx)
+    }
+
+    #[inline]
+    fn tlb_key_template(&self, ctx: TranslationContext, access: AccessKind) -> SoftwareTlbKey {
+        if ctx.effective_v {
+            let vsatp = self.state.csr.vsatp();
+            let asid = ((vsatp >> 44) & 0xFFFF) as u16;
+            let vmid = self.state.csr.hgatp_vmid();
+            let hgatp_root = self.state.csr.hgatp() & !HGATP_VMID_MASK;
+            let vsstatus = self.state.csr.vsstatus();
+            let mstatus = self.state.csr.mstatus();
+            SoftwareTlbKey {
+                vpn: 0,
+                asid,
+                vmid,
+                virtualized: true,
+                hgatp_root,
+                privilege: ctx.privilege,
+                sum: (vsstatus & mstatus::SUM) != 0,
+                mxr: ((vsstatus | mstatus) & mstatus::MXR) != 0,
+                g_mxr: (mstatus & mstatus::MXR) != 0,
+                is_hlvx: ctx.is_hlvx,
+                access_kind: access,
+            }
+        } else {
+            let satp = self.state.csr.satp();
+            let asid = ((satp >> 44) & 0xFFFF) as u16;
+            let mstatus = self.state.csr.mstatus();
+            SoftwareTlbKey {
+                vpn: 0,
+                asid,
+                vmid: 0,
+                virtualized: false,
+                hgatp_root: 0,
+                privilege: ctx.privilege,
+                sum: (mstatus & mstatus::SUM) != 0,
+                mxr: (mstatus & mstatus::MXR) != 0,
+                g_mxr: false,
+                is_hlvx: false,
+                access_kind: access,
+            }
+        }
     }
 
     #[inline]
@@ -1282,20 +1726,23 @@ impl RiscvCore {
         &mut self,
         va: u64,
         access: AccessKind,
-        privilege: PrivilegeMode,
+        ctx: TranslationContext,
     ) -> Option<SoftwareTlbLookup> {
+        let key = self.tlb_key_template(ctx, access);
         let tlb = self.software_tlb.as_deref_mut()?;
-        let satp = self.state.csr.satp();
-        let asid = ((satp >> 44) & 0xFFFF) as u16;
-        let status = if self.state.virtualized {
-            self.state.csr.architectural_value(supervisor::SSTATUS)
-                | (self.state.csr.mstatus() & mstatus::MXR)
-        } else {
-            self.state.csr.mstatus()
-        };
-        let sum = status & mstatus::SUM != 0;
-        let mxr = status & mstatus::MXR != 0;
-        tlb.lookup(va, asid, privilege, sum, mxr, access)
+        tlb.lookup_in_mode(
+            va,
+            key.asid,
+            key.vmid,
+            key.virtualized,
+            key.hgatp_root,
+            key.privilege,
+            key.sum,
+            key.mxr,
+            key.g_mxr,
+            key.is_hlvx,
+            key.access_kind,
+        )
     }
 
     /// Invalidates all entries in the Hart's software TLB.
@@ -1306,7 +1753,7 @@ impl RiscvCore {
         }
     }
 
-    /// Invalidates software TLB entries matching `asid` (`SFENCE.VMA x0, rs2`).
+    /// Invalidates `V=0` software TLB entries matching `asid` (`SFENCE.VMA x0, rs2`).
     #[inline]
     pub(crate) fn invalidate_tlb_asid(&mut self, asid: u16) {
         if let Some(tlb) = self.software_tlb.as_deref_mut() {
@@ -1314,7 +1761,7 @@ impl RiscvCore {
         }
     }
 
-    /// Invalidates software TLB entries covering `va` across all ASIDs
+    /// Invalidates `V=0` software TLB entries covering `va` across all ASIDs
     /// (`SFENCE.VMA rs1, x0`).
     #[inline]
     pub(crate) fn invalidate_tlb_va(&mut self, va: u64) {
@@ -1323,12 +1770,76 @@ impl RiscvCore {
         }
     }
 
-    /// Invalidates software TLB entries covering `va` in `asid`
+    /// Invalidates `V=0` software TLB entries covering `va` in `asid`
     /// (`SFENCE.VMA rs1, rs2`).
     #[inline]
     pub(crate) fn invalidate_tlb_va_asid(&mut self, va: u64, asid: u16) {
         if let Some(tlb) = self.software_tlb.as_deref_mut() {
             tlb.invalidate_va_asid(va, asid);
+        }
+    }
+
+    /// Invalidates `V=0` software TLB entries (`SFENCE.VMA x0, x0` when `V=0`).
+    #[inline]
+    pub(crate) fn invalidate_tlb_host(&mut self) {
+        if let Some(tlb) = self.software_tlb.as_deref_mut() {
+            tlb.invalidate_host();
+        }
+    }
+
+    /// Invalidates all virtualized (`V=1`) entries across all VMIDs (`HFENCE.GVMA x0, x0`).
+    #[inline]
+    pub(crate) fn invalidate_tlb_all_virtualized(&mut self) {
+        if let Some(tlb) = self.software_tlb.as_deref_mut() {
+            tlb.invalidate_all_virtualized();
+        }
+    }
+
+    /// Invalidates all `V=1` entries for `vmid` (`HFENCE.GVMA x0, rs2`, `HFENCE.VVMA x0, x0`).
+    #[inline]
+    pub(crate) fn invalidate_tlb_vmid(&mut self, vmid: u16) {
+        if let Some(tlb) = self.software_tlb.as_deref_mut() {
+            tlb.invalidate_vmid(vmid);
+        }
+    }
+
+    /// Invalidates `V=1` entries in `vmid` matching `asid` (`HFENCE.VVMA x0, rs2`).
+    #[inline]
+    pub(crate) fn invalidate_tlb_vmid_asid(&mut self, vmid: u16, asid: u16) {
+        if let Some(tlb) = self.software_tlb.as_deref_mut() {
+            tlb.invalidate_vmid_asid(vmid, asid);
+        }
+    }
+
+    /// Invalidates `V=1` entries in `vmid` covering `va` (`HFENCE.VVMA rs1, x0`).
+    #[inline]
+    pub(crate) fn invalidate_tlb_vmid_va(&mut self, vmid: u16, va: u64) {
+        if let Some(tlb) = self.software_tlb.as_deref_mut() {
+            tlb.invalidate_vmid_va(vmid, va);
+        }
+    }
+
+    /// Invalidates `V=1` entries in `vmid` covering `(va, asid)` (`HFENCE.VVMA rs1, rs2`).
+    #[inline]
+    pub(crate) fn invalidate_tlb_vmid_va_asid(&mut self, vmid: u16, va: u64, asid: u16) {
+        if let Some(tlb) = self.software_tlb.as_deref_mut() {
+            tlb.invalidate_vmid_va_asid(vmid, va, asid);
+        }
+    }
+
+    /// Invalidates `V=1` entries covering `gpa` across all VMIDs (`HFENCE.GVMA rs1, x0`).
+    #[inline]
+    pub(crate) fn invalidate_tlb_gpa(&mut self, gpa: u64) {
+        if let Some(tlb) = self.software_tlb.as_deref_mut() {
+            tlb.invalidate_gpa(gpa);
+        }
+    }
+
+    /// Invalidates `V=1` entries in `vmid` covering `gpa` (`HFENCE.GVMA rs1, rs2`).
+    #[inline]
+    pub(crate) fn invalidate_tlb_gpa_vmid(&mut self, gpa: u64, vmid: u16) {
+        if let Some(tlb) = self.software_tlb.as_deref_mut() {
+            tlb.invalidate_gpa_vmid(gpa, vmid);
         }
     }
 
@@ -1365,14 +1876,14 @@ impl RiscvCore {
 
     fn translate_paged(
         &mut self,
-        mode: PagingMode,
+        ctx: TranslationContext,
+        modes: (PagingMode, GStageMode),
         address: u64,
         len: usize,
         access: AccessKind,
-        privilege: PrivilegeMode,
         check_mode: PhysicalCheckMode,
     ) -> Result<u64, DeferredTranslationError> {
-        let effective_v = self.effective_virtualized(access);
+        let (vs_mode, g_mode) = modes;
         let use_tlb = self.software_tlb_enabled();
         let walk_start_ram_gen = if use_tlb {
             let ram_gen = self
@@ -1380,13 +1891,18 @@ impl RiscvCore {
                 .as_ref()
                 .map_or(0, |binding| binding.write_gen.load(Ordering::Acquire));
             self.sync_software_tlb_with_ram_gen(ram_gen);
-            if let Some(hit) = self.lookup_software_tlb_synced_at(address, access, privilege) {
+            if let Some(hit) = self.lookup_software_tlb_synced_at(address, access, ctx) {
                 if let Err(fault) =
-                    self.check_physical_with_mode(hit.paddr, len, access, privilege, check_mode)
+                    self.check_physical_with_mode(hit.paddr, len, access, ctx.privilege, check_mode)
                 {
                     return Err(DeferredTranslationError::Trap(
                         access.access_fault(),
                         physical_fault_tval(address, hit.paddr, len, fault),
+                        TrapExtra {
+                            tval2: 0,
+                            tinst: 0,
+                            force_gva: ctx.force_gva,
+                        },
                     ));
                 }
                 return Ok(hit.paddr);
@@ -1395,14 +1911,23 @@ impl RiscvCore {
         } else {
             0
         };
-        match self.walk(mode, effective_v, address, access, privilege) {
+        match self.walk_two_stage(ctx, vs_mode, g_mode, address, access) {
             Walk::Translated(result) => {
-                if let Err(fault) =
-                    self.check_physical_with_mode(result.paddr, len, access, privilege, check_mode)
-                {
+                if let Err(fault) = self.check_physical_with_mode(
+                    result.paddr,
+                    len,
+                    access,
+                    ctx.privilege,
+                    check_mode,
+                ) {
                     return Err(DeferredTranslationError::Trap(
                         access.access_fault(),
                         physical_fault_tval(address, result.paddr, len, fault),
+                        TrapExtra {
+                            tval2: 0,
+                            tinst: 0,
+                            force_gva: ctx.force_gva,
+                        },
                     ));
                 }
                 if use_tlb && result.ad_already_satisfied {
@@ -1413,20 +1938,10 @@ impl RiscvCore {
                                 .all(|&pte_addr| binding.contains_span(pte_addr, 8))
                     });
                     if can_admit {
-                        let satp = self.state.csr.satp();
-                        let asid = ((satp >> 44) & 0xFFFF) as u16;
-                        let status = if self.state.virtualized {
-                            self.state.csr.architectural_value(supervisor::SSTATUS)
-                                | (self.state.csr.mstatus() & mstatus::MXR)
-                        } else {
-                            self.state.csr.mstatus()
-                        };
-                        let sum = status & mstatus::SUM != 0;
-                        let mxr = status & mstatus::MXR != 0;
-                        let page_shift = result
-                            .pte
-                            .leaf_page_shift(result.level, self.state.csr.svnapot());
-                        let mut pt_pages = [0u64; PagingMode::MAX_LEVELS];
+                        let key_template = self.tlb_key_template(ctx, access);
+                        let low_ppn_mask = (1u64 << (result.page_shift - 12)) - 1;
+                        let base_ppn = (result.paddr >> 12) & !low_ppn_mask;
+                        let mut pt_pages = [0u64; MAX_WALK_PT_HPAS];
                         for (slot, &pte_addr) in pt_pages
                             .iter_mut()
                             .zip(&result.pte_addrs[..result.pte_count])
@@ -1434,15 +1949,13 @@ impl RiscvCore {
                             *slot = pte_addr >> 12;
                         }
                         if let Some(tlb) = self.software_tlb.as_deref_mut() {
-                            tlb.admit(
+                            tlb.admit_resolved(
                                 address,
-                                asid,
-                                privilege,
-                                sum,
-                                mxr,
-                                access,
-                                result.pte,
-                                page_shift,
+                                key_template,
+                                base_ppn,
+                                result.page_shift,
+                                result.perm,
+                                result.gpa_tracking,
                                 &pt_pages[..result.pte_count],
                             );
                         }
@@ -1450,10 +1963,35 @@ impl RiscvCore {
                 }
                 Ok(result.paddr)
             }
-            Walk::PageFault => Err(DeferredTranslationError::Trap(access.page_fault(), address)),
+            Walk::PageFault => Err(DeferredTranslationError::Trap(
+                access.page_fault(),
+                address,
+                TrapExtra {
+                    tval2: 0,
+                    tinst: 0,
+                    force_gva: ctx.force_gva,
+                },
+            )),
+            Walk::GuestPageFault {
+                faulting_gpa,
+                tinst,
+            } => Err(DeferredTranslationError::Trap(
+                access.guest_page_fault(),
+                address,
+                TrapExtra {
+                    tval2: faulting_gpa >> 2,
+                    tinst,
+                    force_gva: ctx.force_gva,
+                },
+            )),
             Walk::AccessFault => Err(DeferredTranslationError::Trap(
                 access.access_fault(),
                 address,
+                TrapExtra {
+                    tval2: 0,
+                    tinst: 0,
+                    force_gva: ctx.force_gva,
+                },
             )),
             Walk::Failure(kind, message) => Err(DeferredTranslationError::Failure(kind, message)),
             Walk::Unresolved(message) => Err(DeferredTranslationError::Unresolved(message)),
@@ -1469,31 +2007,47 @@ impl RiscvCore {
         len: usize,
         access: AccessKind,
     ) -> Result<u64, DeferredTranslationError> {
-        self.translate_address_deferred_with_mode(address, len, access, PhysicalCheckMode::Standard)
+        let ctx = self.standard_translation_context(access);
+        self.translate_address_deferred_with_context(
+            ctx,
+            address,
+            len,
+            access,
+            PhysicalCheckMode::Standard,
+        )
     }
 
-    fn translate_address_deferred_with_mode(
+    fn translate_address_deferred_with_context(
         &mut self,
+        ctx: TranslationContext,
         address: u64,
         len: usize,
         access: AccessKind,
         check_mode: PhysicalCheckMode,
     ) -> Result<u64, DeferredTranslationError> {
-        let privilege = self.translation_privilege(access);
-        let effective_v = self.effective_virtualized(access);
-        let mode = self.paging_mode_with_v(effective_v, privilege);
-        if !mode.is_paged() {
+        let vs_mode = self.paging_mode_with_v(ctx.effective_v, ctx.privilege);
+        let g_mode = if ctx.effective_v {
+            self.gstage_mode()
+        } else {
+            GStageMode::Bare
+        };
+        if !vs_mode.is_paged() && !g_mode.is_paged() {
             if let Err(fault) =
-                self.check_physical_with_mode(address, len, access, privilege, check_mode)
+                self.check_physical_with_mode(address, len, access, ctx.privilege, check_mode)
             {
                 return Err(DeferredTranslationError::Trap(
                     access.access_fault(),
                     physical_fault_tval(address, address, len, fault),
+                    TrapExtra {
+                        tval2: 0,
+                        tinst: 0,
+                        force_gva: ctx.force_gva,
+                    },
                 ));
             }
             return Ok(address);
         }
-        self.translate_paged(mode, address, len, access, privilege, check_mode)
+        self.translate_paged(ctx, (vs_mode, g_mode), address, len, access, check_mode)
     }
 
     /// Translates one virtual address, or completes the architectural failure
@@ -1507,7 +2061,9 @@ impl RiscvCore {
         faulting_pc: u64,
         instruction: Option<u32>,
     ) -> Result<u64, StepOutcome> {
-        self.translate_address_with_mode(
+        let ctx = self.standard_translation_context(access);
+        self.translate_address_with_context(
+            ctx,
             address,
             len,
             access,
@@ -1526,11 +2082,38 @@ impl RiscvCore {
         faulting_pc: u64,
         instruction: Option<u32>,
     ) -> Result<u64, StepOutcome> {
-        self.translate_address_deferred_with_mode(address, len, access, check_mode)
+        let ctx = self.standard_translation_context(access);
+        self.translate_address_with_context(
+            ctx,
+            address,
+            len,
+            access,
+            check_mode,
+            faulting_pc,
+            instruction,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn translate_address_with_context(
+        &mut self,
+        ctx: TranslationContext,
+        address: u64,
+        len: usize,
+        access: AccessKind,
+        check_mode: PhysicalCheckMode,
+        faulting_pc: u64,
+        instruction: Option<u32>,
+    ) -> Result<u64, StepOutcome> {
+        self.translate_address_deferred_with_context(ctx, address, len, access, check_mode)
             .map_err(|err| match err {
-                DeferredTranslationError::Trap(cause, tval) => {
-                    self.enter_trap(Trap::Exception(cause), faulting_pc, tval, instruction)
-                }
+                DeferredTranslationError::Trap(cause, tval, extra) => self.enter_trap_with_extra(
+                    Trap::Exception(cause),
+                    faulting_pc,
+                    tval,
+                    extra,
+                    instruction,
+                ),
                 DeferredTranslationError::Failure(kind, message) => {
                     self.simulator_failure(faulting_pc, kind, message)
                 }
@@ -1557,33 +2140,32 @@ impl RiscvCore {
         } else {
             (AccessKind::Load, PhysicalCheckMode::ReadOrWrite)
         };
-        let privilege = self.translation_privilege(access);
-        let effective_v = self.effective_virtualized(access);
-        let mode = self.paging_mode_with_v(effective_v, privilege);
-        if !mode.is_paged() {
-            if self
-                .check_physical_with_mode(block_va, CBO_BLOCK_LEN, access, privilege, check_mode)
-                .is_err()
-            {
-                return Err(self.enter_trap(
-                    Trap::Exception(ExceptionCause::StoreAccessFault),
-                    faulting_pc,
-                    va,
-                    instruction,
-                ));
-            }
-            return Ok(block_va);
-        }
-        match self.translate_paged(mode, block_va, CBO_BLOCK_LEN, access, privilege, check_mode) {
+        let ctx = self.standard_translation_context(access);
+        match self.translate_address_deferred_with_context(
+            ctx,
+            block_va,
+            CBO_BLOCK_LEN,
+            access,
+            check_mode,
+        ) {
             Ok(paddr) => Ok(paddr),
-            Err(DeferredTranslationError::Trap(cause, _)) => {
+            Err(DeferredTranslationError::Trap(cause, _, extra)) => {
                 let cbo_cause = match cause {
                     ExceptionCause::LoadPageFault | ExceptionCause::StorePageFault => {
                         ExceptionCause::StorePageFault
                     }
+                    ExceptionCause::LoadGuestPageFault | ExceptionCause::StoreGuestPageFault => {
+                        ExceptionCause::StoreGuestPageFault
+                    }
                     _ => ExceptionCause::StoreAccessFault,
                 };
-                Err(self.enter_trap(Trap::Exception(cbo_cause), faulting_pc, va, instruction))
+                Err(self.enter_trap_with_extra(
+                    Trap::Exception(cbo_cause),
+                    faulting_pc,
+                    va,
+                    extra,
+                    instruction,
+                ))
             }
             Err(DeferredTranslationError::Failure(kind, message)) => {
                 Err(self.simulator_failure(faulting_pc, kind, message))
@@ -1594,30 +2176,132 @@ impl RiscvCore {
         }
     }
 
-    fn walk(
+    fn walk_gstage(
+        &self,
+        port: &mut (dyn PhysicalDataAccess + Send),
+        params: GStageWalkParams,
+        gpa: u64,
+        access: AccessKind,
+        is_hlvx: bool,
+    ) -> Result<GStageWalkOk, Walk> {
+        let g_mode = params.g_mode;
+        let hgatp = params.hgatp;
+        let mstatus_bits = params.mstatus_bits;
+        let g_svpbmt = params.g_svpbmt;
+        let svnapot = params.svnapot;
+        if !g_mode.is_valid_gpa(gpa) {
+            return Err(Walk::GuestPageFault {
+                faulting_gpa: gpa,
+                tinst: 0,
+            });
+        }
+        let levels = g_mode.levels();
+        if levels == 0 || levels > PagingMode::MAX_LEVELS {
+            return Err(Walk::Failure(
+                SimulatorFailureKind::Invariant,
+                format!("unsupported G-stage paging walk depth {levels}"),
+            ));
+        }
+        let mut table_paddr = GStageMode::root_table_paddr(hgatp);
+        let mut level = levels - 1;
+        let mut pte_addrs = [0u64; PagingMode::MAX_LEVELS];
+        let mut pte_count = 0usize;
+        let first_pte_addr = table_paddr + g_mode.vpn(gpa, level) * 8;
+        pte_addrs[pte_count] = first_pte_addr;
+        pte_count += 1;
+        let mut pte_value = self.walk_read_checked(port, first_pte_addr)?;
+        let mut pte_addr = first_pte_addr;
+        loop {
+            let pte = PageTableEntry::from_raw(pte_value);
+            if !pte.valid_at_level_with_capabilities(level, g_svpbmt, svnapot) {
+                return Err(Walk::GuestPageFault {
+                    faulting_gpa: gpa,
+                    tinst: 0,
+                });
+            }
+            if !pte.is_leaf() {
+                if level == 0 {
+                    return Err(Walk::GuestPageFault {
+                        faulting_gpa: gpa,
+                        tinst: 0,
+                    });
+                }
+                table_paddr = pte.ppn() << 12;
+                level -= 1;
+                pte_addr = table_paddr + g_mode.vpn(gpa, level) * 8;
+                if pte_count < levels {
+                    pte_addrs[pte_count] = pte_addr;
+                    pte_count += 1;
+                }
+                pte_value = self.walk_read_checked(port, pte_addr)?;
+                continue;
+            }
+            let access_type = match access {
+                AccessKind::Fetch => crate::mmu::AccessType::InstructionFetch,
+                AccessKind::Load => crate::mmu::AccessType::Read,
+                AccessKind::Store => crate::mmu::AccessType::Write,
+            };
+            if !crate::mmu::pte::gstage_leaf_permits(
+                pte.permissions(),
+                access_type,
+                mstatus_bits,
+                is_hlvx,
+            ) {
+                return Err(Walk::GuestPageFault {
+                    faulting_gpa: gpa,
+                    tinst: 0,
+                });
+            }
+            let page_shift = pte.leaf_page_shift(level, svnapot);
+            let hpa = pte.leaf_physical_address(gpa, page_shift);
+            let updated = pte_value
+                | flags::A
+                | if access == AccessKind::Store {
+                    flags::D
+                } else {
+                    0
+                };
+            if updated == pte_value {
+                return Ok(GStageWalkOk {
+                    hpa,
+                    page_shift,
+                    perm: pte.permissions(),
+                    ad_already_satisfied: true,
+                    pte_addrs,
+                    pte_count,
+                });
+            }
+            match self.update_leaf_ad_checked(port, pte_addr, pte_value, updated) {
+                AdUpdate::Committed => {
+                    return Ok(GStageWalkOk {
+                        hpa,
+                        page_shift,
+                        perm: pte.permissions(),
+                        ad_already_satisfied: false,
+                        pte_addrs,
+                        pte_count,
+                    });
+                }
+                AdUpdate::Fault(walk) => return Err(walk),
+            }
+        }
+    }
+
+    fn walk_two_stage(
         &mut self,
-        mode: PagingMode,
-        effective_v: bool,
+        ctx: TranslationContext,
+        vs_mode: PagingMode,
+        g_mode: GStageMode,
         address: u64,
         access: AccessKind,
-        privilege: PrivilegeMode,
     ) -> Walk {
-        // Step 1: canonicity is a property of the virtual address and is
-        // checked before any walk read (D3).
-        if !mode.is_canonical(address) {
+        if vs_mode.is_paged() && !vs_mode.is_canonical(address) {
             return Walk::PageFault;
-        }
-        let levels = mode.levels();
-        if levels == 0 || levels > PagingMode::MAX_LEVELS {
-            return Walk::Failure(
-                SimulatorFailureKind::Invariant,
-                format!("unsupported paging walk depth {levels}"),
-            );
         }
         let Some(port) = self.data_access.clone() else {
             return Walk::Failure(
                 SimulatorFailureKind::HostBackend,
-                "Sv39 translation requires the physical data port".into(),
+                "address translation requires the physical data port".into(),
             );
         };
         let mut port = match port.lock() {
@@ -1629,56 +2313,126 @@ impl RiscvCore {
                 )
             }
         };
-        let status = if effective_v {
-            self.state.csr.vsstatus() | (self.state.csr.mstatus() & mstatus::MXR)
-        } else {
-            self.state.csr.mstatus()
+
+        let mstatus_bits = self.state.csr.mstatus();
+        let g_params = GStageWalkParams {
+            g_mode,
+            hgatp: self.state.csr.hgatp(),
+            mstatus_bits,
+            g_svpbmt: self.state.csr.svpbmt_host_enabled(),
+            svnapot: self.state.csr.svnapot(),
         };
-        let svpbmt_enabled = self.state.csr.svpbmt_enabled_for_virtualized(effective_v);
-        let svnapot_enabled = self.state.csr.svnapot();
-        let satp = self.state.csr.satp_for_virtualized(effective_v);
+        let svnapot = g_params.svnapot;
+
+        if !vs_mode.is_paged() {
+            return match self.walk_gstage(&mut *port, g_params, address, access, ctx.is_hlvx) {
+                Ok(g) => {
+                    let mut pte_addrs = [0u64; MAX_WALK_PT_HPAS];
+                    pte_addrs[..g.pte_count].copy_from_slice(&g.pte_addrs[..g.pte_count]);
+                    Walk::Translated(Box::new(WalkTranslation {
+                        paddr: g.hpa,
+                        perm: g.perm,
+                        page_shift: g.page_shift,
+                        ad_already_satisfied: g.ad_already_satisfied,
+                        pte_addrs,
+                        pte_count: g.pte_count,
+                        gpa_tracking: GpaTracking {
+                            gpa_vpn: (address >> 12) & superpage_vpn_mask(g.page_shift),
+                            g_page_shift: g.page_shift,
+                            vs_pt_gpa_vpns: [0; PagingMode::MAX_LEVELS],
+                            vs_pt_gpa_count: 0,
+                        },
+                    }))
+                }
+                Err(walk) => walk,
+            };
+        }
+
+        let levels = vs_mode.levels();
+        if levels == 0 || levels > PagingMode::MAX_LEVELS {
+            return Walk::Failure(
+                SimulatorFailureKind::Invariant,
+                format!("unsupported paging walk depth {levels}"),
+            );
+        }
+        let vs_status = if ctx.effective_v {
+            self.state.csr.vsstatus() | (mstatus_bits & mstatus::MXR)
+        } else {
+            mstatus_bits
+        };
+        let vs_svpbmt = self
+            .state
+            .csr
+            .svpbmt_enabled_for_virtualized(ctx.effective_v);
+        let satp = self.state.csr.satp_for_virtualized(ctx.effective_v);
         let mut table_ppn = satp & ((1 << 44) - 1);
         let mut level = levels - 1;
-        let mut pte_addrs = [0u64; PagingMode::MAX_LEVELS];
-        let mut pte_count = 0usize;
-        let first_pte_addr = PagingMode::pte_address(table_ppn, mode.vpn(address, level));
-        pte_addrs[pte_count] = first_pte_addr;
-        pte_count += 1;
-        let mut pte_value = match self.walk_read_checked(&mut *port, first_pte_addr) {
-            Ok(value) => value,
-            Err(walk) => return walk,
+        let mut all_pte_addrs = [0u64; MAX_WALK_PT_HPAS];
+        let mut all_pte_count = 0usize;
+        let mut vs_pt_gpa_vpns = [0u64; PagingMode::MAX_LEVELS];
+        let mut vs_pt_gpa_count = 0usize;
+        let mut g_ad_all_satisfied = true;
+
+        let push_pt_hpas = |all: &mut [u64; MAX_WALK_PT_HPAS], count: &mut usize, addrs: &[u64]| {
+            for &addr in addrs {
+                if *count < MAX_WALK_PT_HPAS {
+                    all[*count] = addr;
+                    *count += 1;
+                }
+            }
         };
+
         loop {
+            let pte_gpa = PagingMode::pte_address(table_ppn, vs_mode.vpn(address, level));
+            if vs_pt_gpa_count < PagingMode::MAX_LEVELS {
+                vs_pt_gpa_vpns[vs_pt_gpa_count] = pte_gpa >> 12;
+                vs_pt_gpa_count += 1;
+            }
+            let pte_hpa = if g_mode.is_paged() {
+                match self.walk_gstage(&mut *port, g_params, pte_gpa, AccessKind::Load, false) {
+                    Ok(g) => {
+                        g_ad_all_satisfied &= g.ad_already_satisfied;
+                        push_pt_hpas(
+                            &mut all_pte_addrs,
+                            &mut all_pte_count,
+                            &g.pte_addrs[..g.pte_count],
+                        );
+                        g.hpa
+                    }
+                    Err(Walk::GuestPageFault { .. }) => {
+                        return Walk::GuestPageFault {
+                            faulting_gpa: pte_gpa,
+                            tinst: 0x3000,
+                        };
+                    }
+                    Err(walk) => return walk,
+                }
+            } else {
+                pte_gpa
+            };
+            push_pt_hpas(&mut all_pte_addrs, &mut all_pte_count, &[pte_hpa]);
+            let pte_value = match self.walk_read_checked(&mut *port, pte_hpa) {
+                Ok(value) => value,
+                Err(walk) => return walk,
+            };
             let pte = PageTableEntry::from_raw(pte_value);
-            if !pte.valid_at_level_with_capabilities(level, svpbmt_enabled, svnapot_enabled) {
+            if !pte.valid_at_level_with_capabilities(level, vs_svpbmt, svnapot) {
                 return Walk::PageFault;
             }
             if !pte.is_leaf() {
-                // A non-leaf pointer at level 0 is a page fault; the walker
-                // must end on a leaf (D3).
                 if level == 0 {
                     return Walk::PageFault;
                 }
                 table_ppn = pte.ppn();
                 level -= 1;
-                let next_pte_addr = PagingMode::pte_address(table_ppn, mode.vpn(address, level));
-                if pte_count < mode.max_walk_reads() {
-                    pte_addrs[pte_count] = next_pte_addr;
-                    pte_count += 1;
-                }
-                pte_value = match self.walk_read_checked(&mut *port, next_pte_addr) {
-                    Ok(value) => value,
-                    Err(walk) => return walk,
-                };
                 continue;
             }
-            // Leaf: permission checks (steps 6 and 8).
-            if !leaf_permits(&pte, access, privilege, status) {
+            if !leaf_permits_with_hlvx(&pte, access, ctx.privilege, vs_status, ctx.is_hlvx) {
                 return Walk::PageFault;
             }
-            let page_shift = pte.leaf_page_shift(level, svnapot_enabled);
-            let paddr = pte.leaf_physical_address(address, page_shift);
-            // Step 9: hardware sets A, and D for a store-class access.
+            let vs_page_shift = pte.leaf_page_shift(level, svnapot);
+            let final_gpa = pte.leaf_physical_address(address, vs_page_shift);
+
             let updated = pte_value
                 | flags::A
                 | if access == AccessKind::Store {
@@ -1686,27 +2440,67 @@ impl RiscvCore {
                 } else {
                     0
                 };
-            if updated == pte_value {
-                return Walk::Translated(WalkTranslation {
-                    paddr,
-                    pte,
-                    level,
-                    ad_already_satisfied: true,
-                    pte_addrs,
-                    pte_count,
-                });
+            let vs_ad_already_satisfied = if updated == pte_value {
+                true
+            } else {
+                let write_pte_hpa = if g_mode.is_paged() {
+                    match self.walk_gstage(&mut *port, g_params, pte_gpa, AccessKind::Store, false)
+                    {
+                        Ok(g) => g.hpa,
+                        Err(Walk::GuestPageFault { .. }) => {
+                            return Walk::GuestPageFault {
+                                faulting_gpa: pte_gpa,
+                                tinst: 0x3020,
+                            };
+                        }
+                        Err(walk) => return walk,
+                    }
+                } else {
+                    pte_hpa
+                };
+                match self.update_leaf_ad_checked(&mut *port, write_pte_hpa, pte_value, updated) {
+                    AdUpdate::Committed => false,
+                    AdUpdate::Fault(walk) => return walk,
+                }
+            };
+
+            if !g_mode.is_paged() {
+                return Walk::Translated(Box::new(WalkTranslation {
+                    paddr: final_gpa,
+                    perm: pte.permissions(),
+                    page_shift: vs_page_shift,
+                    ad_already_satisfied: vs_ad_already_satisfied,
+                    pte_addrs: all_pte_addrs,
+                    pte_count: all_pte_count,
+                    gpa_tracking: GpaTracking::NONE,
+                }));
             }
-            let pte_addr = PagingMode::pte_address(table_ppn, mode.vpn(address, level));
-            return match self.update_leaf_ad_checked(&mut *port, pte_addr, pte_value, updated) {
-                AdUpdate::Committed => Walk::Translated(WalkTranslation {
-                    paddr,
-                    pte: PageTableEntry::from_raw(updated),
-                    level,
-                    ad_already_satisfied: false,
-                    pte_addrs,
-                    pte_count,
-                }),
-                AdUpdate::Fault(walk) => walk,
+
+            return match self.walk_gstage(&mut *port, g_params, final_gpa, access, ctx.is_hlvx) {
+                Ok(g) => {
+                    push_pt_hpas(
+                        &mut all_pte_addrs,
+                        &mut all_pte_count,
+                        &g.pte_addrs[..g.pte_count],
+                    );
+                    Walk::Translated(Box::new(WalkTranslation {
+                        paddr: g.hpa,
+                        perm: pte.permissions(),
+                        page_shift: vs_page_shift.min(g.page_shift),
+                        ad_already_satisfied: vs_ad_already_satisfied
+                            && g_ad_all_satisfied
+                            && g.ad_already_satisfied,
+                        pte_addrs: all_pte_addrs,
+                        pte_count: all_pte_count,
+                        gpa_tracking: GpaTracking {
+                            gpa_vpn: (final_gpa >> 12) & superpage_vpn_mask(g.page_shift),
+                            g_page_shift: g.page_shift,
+                            vs_pt_gpa_vpns,
+                            vs_pt_gpa_count: vs_pt_gpa_count as u8,
+                        },
+                    }))
+                }
+                Err(walk) => walk,
             };
         }
     }
@@ -1970,6 +2764,28 @@ fn classify_ad_update(error: AtomicAccessError) -> Walk {
             Walk::Unresolved(format!("Sv39 A/D update: {unknown}"))
         }
     }
+}
+
+struct GStageWalkOk {
+    hpa: u64,
+    page_shift: u8,
+    perm: PagePermissions,
+    ad_already_satisfied: bool,
+    pte_addrs: [u64; PagingMode::MAX_LEVELS],
+    pte_count: usize,
+}
+
+fn leaf_permits_with_hlvx(
+    pte: &PageTableEntry,
+    access: AccessKind,
+    privilege: PrivilegeMode,
+    status: u64,
+    is_hlvx: bool,
+) -> bool {
+    if is_hlvx && access == AccessKind::Load {
+        return crate::mmu::pte::leaf_permits_hlvx(pte.permissions(), privilege, status);
+    }
+    leaf_permits(pte, access, privilege, status)
 }
 
 /// Steps 6 and 8 of the Sv39 walk. The component walker and TLB use the same

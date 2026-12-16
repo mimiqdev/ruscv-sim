@@ -15,13 +15,15 @@ mod translation;
 pub(crate) use translation::SoftwareTlbStats;
 pub use translation::{PhysicalPermissionChecker, PhysicalPermissionFault};
 pub mod trap;
-use crate::csr::{machine, mstatus, CsrFile};
+use crate::csr::{hstatus, machine, mstatus, CsrFile};
 use crate::decode::{DecodeError, DecodedInstruction, InstructionDecoder, Opcode};
 use crate::execute::{ExecuteError, Executor};
 use crate::fpu::{Fcsr, Fpr, FpuRegisterFile};
 use crate::isa::rv64a::ReservationSet;
 use crate::memory::{MemoryError, MemoryInterface, SimpleMemory};
-use crate::physical::{PhysicalAccess, PhysicalAccessKind, PhysicalDataAccess, PhysicalWidth};
+use crate::physical::{
+    PhysicalAccess, PhysicalAccessKind, PhysicalDataAccess, PhysicalRequest, PhysicalWidth,
+};
 use adapters::{hart_issued_paddr, NoMemory};
 pub use adapters::{
     LegacyTypedMemoryAdapter, MemoryAdapter, PhysicalAtomicAdapter, PhysicalMemoryAdapter,
@@ -29,10 +31,11 @@ pub use adapters::{
 };
 use anyhow::Result;
 pub use debug_mode::DebugCause;
-use observation::{ControlFacts, FpCsrAlias, HartTransition, MemoryJournal};
+use observation::{ControlFacts, FpCsrAlias, HartTransition, MemoryEffect, MemoryJournal};
 use observed_memory::ObservedMemory;
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
+use trap::TrapExtra;
 pub use trap::{
     ExceptionCause, InterruptCause, Trap, TrapContext, TrapDelegation, TrapEntryError, TrapHandler,
 };
@@ -304,6 +307,25 @@ impl CoreState {
         (status & mstatus::MPRV) != 0 && mpp != 0b11 && (status & mstatus::MPV) != 0
     }
 
+    #[inline]
+    fn is_effective_paged_in_mode(&self, priv_mode: PrivilegeMode, virtualized: bool) -> bool {
+        if priv_mode == PrivilegeMode::Machine {
+            return false;
+        }
+        let stage1 = translation::PagingMode::from_satp_capped(
+            self.csr.satp_for_virtualized(virtualized),
+            self.csr.max_paging_mode(),
+        )
+        .is_paged();
+        let stage2 = virtualized
+            && translation::GStageMode::from_hgatp_capped(
+                self.csr.hgatp(),
+                self.csr.max_paging_mode(),
+            )
+            .is_paged();
+        stage1 || stage2
+    }
+
     /// Applies ratified pointer masking (`Smnpm`/`Ssnpm`/`Supm`) to an explicit data
     /// virtual address according to the effective data privilege and its active
     /// translation mode (`Bare` zero-extends; paged `Sv39`/`Sv48`/`Sv57` sign-extends).
@@ -318,12 +340,28 @@ impl CoreState {
         if pmlen == 0 {
             return addr;
         }
-        let paged = data_priv != PrivilegeMode::Machine
-            && translation::PagingMode::from_satp_capped(
-                self.csr.satp_for_virtualized(data_v),
-                self.csr.max_paging_mode(),
-            )
-            .is_paged();
+        let paged = self.is_effective_paged_in_mode(data_priv, data_v);
+        translation::apply_pointer_mask(addr, pmlen, paged)
+    }
+
+    /// Applies pointer masking for `hlv.*`/`hlvx.*`/`hsv.*` according to
+    /// `hstatus.HUPMM` (in U-mode with `HU=1`) or `henvcfg.PMM`/`senvcfg.PMM`
+    /// selected by `hstatus.SPVP` (in M/HS-mode).
+    #[inline]
+    pub(crate) fn mask_hypervisor_data_address(&self, addr: u64) -> u64 {
+        if !self.csr.pointer_masking() {
+            return addr;
+        }
+        let pmlen = self.csr.effective_hlv_pmlen(self.privilege);
+        if pmlen == 0 {
+            return addr;
+        }
+        let spvp_priv = if (self.csr.hstatus() & hstatus::SPVP) != 0 {
+            PrivilegeMode::Supervisor
+        } else {
+            PrivilegeMode::User
+        };
+        let paged = self.is_effective_paged_in_mode(spvp_priv, true);
         translation::apply_pointer_mask(addr, pmlen, paged)
     }
 
@@ -621,6 +659,7 @@ impl RiscvCore {
             svpbmt_enabled,
             svnapot_enabled,
         )));
+        self.sync_software_tlb();
     }
 
     /// Attaches the native `SimpleMemory` backing handle so superseded or
@@ -3142,20 +3181,55 @@ impl RiscvCore {
         match plan.tlb_invalidation {
             SingleStepTlbInvalidation::None => {}
             SingleStepTlbInvalidation::All => self.invalidate_tlb(),
-            SingleStepTlbInvalidation::SfenceVma => {
-                if Self::is_sfence_vma(plan.instruction)
-                    || (self.svinval && Self::is_sinval_vma(plan.instruction))
-                {
-                    let rs1 = ((plan.instruction >> 15) & 0x1F) as usize;
-                    let rs2 = ((plan.instruction >> 20) & 0x1F) as usize;
+            SingleStepTlbInvalidation::Fence => {
+                let raw = plan.instruction;
+                let rs1 = ((raw >> 15) & 0x1F) as usize;
+                let rs2 = ((raw >> 20) & 0x1F) as usize;
+                let is_sfence_or_sinval =
+                    Self::is_sfence_vma(raw) || (self.svinval && Self::is_sinval_vma(raw));
+                let is_hfence_vvma = self.state.csr.hypervisor()
+                    && (Self::is_hfence_vvma(raw) || (self.svinval && Self::is_hinval_vvma(raw)));
+                let is_hfence_gvma = self.state.csr.hypervisor()
+                    && (Self::is_hfence_gvma(raw) || (self.svinval && Self::is_hinval_gvma(raw)));
+                if is_sfence_or_sinval {
                     let vaddr = self.state.regs[rs1];
                     let asid =
                         (self.state.regs[rs2] & crate::csr::SATP_ASID_IMPLEMENTED_MASK) as u16;
+                    if self.state.csr.hypervisor() && self.state.virtualized {
+                        let vmid = self.state.csr.hgatp_vmid();
+                        match (rs1 != 0, rs2 != 0) {
+                            (false, false) => self.invalidate_tlb_vmid(vmid),
+                            (false, true) => self.invalidate_tlb_vmid_asid(vmid, asid),
+                            (true, false) => self.invalidate_tlb_vmid_va(vmid, vaddr),
+                            (true, true) => self.invalidate_tlb_vmid_va_asid(vmid, vaddr, asid),
+                        }
+                    } else {
+                        match (rs1 != 0, rs2 != 0) {
+                            (false, false) => self.invalidate_tlb_host(),
+                            (false, true) => self.invalidate_tlb_asid(asid),
+                            (true, false) => self.invalidate_tlb_va(vaddr),
+                            (true, true) => self.invalidate_tlb_va_asid(vaddr, asid),
+                        }
+                    }
+                } else if is_hfence_vvma {
+                    let vaddr = self.state.regs[rs1];
+                    let asid =
+                        (self.state.regs[rs2] & crate::csr::SATP_ASID_IMPLEMENTED_MASK) as u16;
+                    let vmid = self.state.csr.hgatp_vmid();
                     match (rs1 != 0, rs2 != 0) {
-                        (false, false) => self.invalidate_tlb(),
-                        (false, true) => self.invalidate_tlb_asid(asid),
-                        (true, false) => self.invalidate_tlb_va(vaddr),
-                        (true, true) => self.invalidate_tlb_va_asid(vaddr, asid),
+                        (false, false) => self.invalidate_tlb_vmid(vmid),
+                        (false, true) => self.invalidate_tlb_vmid_asid(vmid, asid),
+                        (true, false) => self.invalidate_tlb_vmid_va(vmid, vaddr),
+                        (true, true) => self.invalidate_tlb_vmid_va_asid(vmid, vaddr, asid),
+                    }
+                } else if is_hfence_gvma {
+                    let gpa = self.state.regs[rs1].wrapping_shl(2);
+                    let vmid = (self.state.regs[rs2] & (crate::csr::HGATP_VMID_MASK >> 44)) as u16;
+                    match (rs1 != 0, rs2 != 0) {
+                        (false, false) => self.invalidate_tlb_all_virtualized(),
+                        (false, true) => self.invalidate_tlb_vmid(vmid),
+                        (true, false) => self.invalidate_tlb_gpa(gpa),
+                        (true, true) => self.invalidate_tlb_gpa_vmid(gpa, vmid),
                     }
                 }
             }
@@ -3236,7 +3310,11 @@ impl RiscvCore {
             .is_some_and(|access| access.addr == machine::MCYCLE && access.wrote);
         let is_fence_i = ctx.decoded.opcode == Opcode::MiscMem
             && ctx.decoded.funct3 == Some(crate::decode::Funct3::Sll);
-        let is_sinval_vma = self.svinval && Self::is_sinval_vma(ctx.instruction);
+        let is_sinval_or_hinval = self.svinval
+            && (Self::is_sinval_vma(ctx.instruction)
+                || (self.state.csr.hypervisor()
+                    && (Self::is_hinval_vvma(ctx.instruction)
+                        || Self::is_hinval_gvma(ctx.instruction))));
 
         self.finalize_single_step_retirement(SingleStepRetirePlan {
             pc_before: ctx.pc_before,
@@ -3246,8 +3324,8 @@ impl RiscvCore {
             explicit_minstret_write,
             explicit_mcycle_write,
             pre_mcountinhibit: ctx.pre_mcountinhibit,
-            invalidate_fast_cache: is_fence_i || is_sinval_vma,
-            tlb_invalidation: SingleStepTlbInvalidation::SfenceVma,
+            invalidate_fast_cache: is_fence_i || is_sinval_or_hinval,
+            tlb_invalidation: SingleStepTlbInvalidation::Fence,
             is_lr: Self::is_load_reserved(ctx.decoded),
             allow_wfi_wait: true,
             staged,
@@ -3417,6 +3495,9 @@ impl RiscvCore {
 
         if decoded.opcode == Opcode::System {
             let funct3 = ((decoded.raw >> 12) & 0b111) as u8;
+            if funct3 == 0b100 && self.state.csr.hypervisor() {
+                return self.execute_hypervisor_mem(pc_before, instruction, instruction_length);
+            }
             if matches!(funct3, 0b001..=0b011 | 0b101..=0b111) {
                 if let Some(imm) = decoded.imm {
                     let csr_addr = (imm & 0xFFF) as u16;
@@ -3792,6 +3873,17 @@ impl RiscvCore {
         tval: u64,
         instruction: Option<u32>,
     ) -> StepOutcome {
+        self.enter_trap_with_extra(trap, faulting_pc, tval, TrapExtra::default(), instruction)
+    }
+
+    pub(super) fn enter_trap_with_extra(
+        &mut self,
+        trap: Trap,
+        faulting_pc: u64,
+        tval: u64,
+        extra: TrapExtra,
+        instruction: Option<u32>,
+    ) -> StepOutcome {
         if self.debug_word.is_some() {
             // Program-buffer exception: no guest trap CSRs, PC or counters change.
             return StepOutcome::TrapEntered(TrapEntered {
@@ -3816,20 +3908,22 @@ impl RiscvCore {
             Trap::Exception(cause) => cause.mtval(tval),
             Trap::Interrupt(_) => 0,
         };
-        let vector_pc =
-            match self
-                .trap_handler
-                .handle_trap_checked(trap, faulting_pc, mtval, &mut staged)
-            {
-                Ok(vector_pc) => vector_pc,
-                Err(error) => {
-                    return self.simulator_failure(
-                        faulting_pc,
-                        SimulatorFailureKind::Invariant,
-                        error.to_string(),
-                    )
-                }
-            };
+        let vector_pc = match self.trap_handler.handle_trap_checked_with_extra(
+            trap,
+            faulting_pc,
+            mtval,
+            extra,
+            &mut staged,
+        ) {
+            Ok(vector_pc) => vector_pc,
+            Err(error) => {
+                return self.simulator_failure(
+                    faulting_pc,
+                    SimulatorFailureKind::Invariant,
+                    error.to_string(),
+                )
+            }
+        };
         staged.csr.increment_mcycle();
         let handler_privilege = staged.privilege;
         let invalidate_fast_from_csr = staged.csr.take_fast_cache_invalidation();
@@ -4161,6 +4255,490 @@ impl RiscvCore {
         matches!(raw, 0x1800_0073 | 0x1810_0073)
     }
 
+    /// HFENCE.VVMA (`0x2200_0073`, mask `0xFE00_7FFF`, H extension).
+    fn is_hfence_vvma(raw: u32) -> bool {
+        raw & 0xFE00_7FFF == 0x2200_0073
+    }
+
+    /// HFENCE.GVMA (`0x6200_0073`, mask `0xFE00_7FFF`, H extension).
+    fn is_hfence_gvma(raw: u32) -> bool {
+        raw & 0xFE00_7FFF == 0x6200_0073
+    }
+
+    /// HINVAL.VVMA (`0x2600_0073`, mask `0xFE00_7FFF`, H + Svinval).
+    fn is_hinval_vvma(raw: u32) -> bool {
+        raw & 0xFE00_7FFF == 0x2600_0073
+    }
+
+    /// HINVAL.GVMA (`0x6600_0073`, mask `0xFE00_7FFF`, H + Svinval).
+    fn is_hinval_gvma(raw: u32) -> bool {
+        raw & 0xFE00_7FFF == 0x6600_0073
+    }
+
+    /// Decodes one of the 13 RV64 hypervisor virtual-machine load/store encodings.
+    fn decode_hypervisor_mem(raw: u32) -> Option<HypervisorMemOp> {
+        if raw & 0x0000_707F != 0x0000_4073 {
+            return None;
+        }
+        let funct7 = (raw >> 25) & 0x7F;
+        let rs2 = ((raw >> 20) & 0x1F) as u8;
+        let rs1 = ((raw >> 15) & 0x1F) as u8;
+        let rd = ((raw >> 7) & 0x1F) as u8;
+        match funct7 {
+            0x30 => match rs2 {
+                0 => Some(HypervisorMemOp::Load {
+                    rs1,
+                    rd,
+                    width: 1,
+                    signed: true,
+                    is_hlvx: false,
+                }),
+                1 => Some(HypervisorMemOp::Load {
+                    rs1,
+                    rd,
+                    width: 1,
+                    signed: false,
+                    is_hlvx: false,
+                }),
+                _ => None,
+            },
+            0x32 => match rs2 {
+                0 => Some(HypervisorMemOp::Load {
+                    rs1,
+                    rd,
+                    width: 2,
+                    signed: true,
+                    is_hlvx: false,
+                }),
+                1 => Some(HypervisorMemOp::Load {
+                    rs1,
+                    rd,
+                    width: 2,
+                    signed: false,
+                    is_hlvx: false,
+                }),
+                3 => Some(HypervisorMemOp::Load {
+                    rs1,
+                    rd,
+                    width: 2,
+                    signed: false,
+                    is_hlvx: true,
+                }),
+                _ => None,
+            },
+            0x34 => match rs2 {
+                0 => Some(HypervisorMemOp::Load {
+                    rs1,
+                    rd,
+                    width: 4,
+                    signed: true,
+                    is_hlvx: false,
+                }),
+                1 => Some(HypervisorMemOp::Load {
+                    rs1,
+                    rd,
+                    width: 4,
+                    signed: false,
+                    is_hlvx: false,
+                }),
+                3 => Some(HypervisorMemOp::Load {
+                    rs1,
+                    rd,
+                    width: 4,
+                    signed: false,
+                    is_hlvx: true,
+                }),
+                _ => None,
+            },
+            0x36 if rs2 == 0 => Some(HypervisorMemOp::Load {
+                rs1,
+                rd,
+                width: 8,
+                signed: false,
+                is_hlvx: false,
+            }),
+            0x31 if rd == 0 => Some(HypervisorMemOp::Store { rs1, rs2, width: 1 }),
+            0x33 if rd == 0 => Some(HypervisorMemOp::Store { rs1, rs2, width: 2 }),
+            0x35 if rd == 0 => Some(HypervisorMemOp::Store { rs1, rs2, width: 4 }),
+            0x37 if rd == 0 => Some(HypervisorMemOp::Store { rs1, rs2, width: 8 }),
+            _ => None,
+        }
+    }
+
+    fn execute_hypervisor_mem(
+        &mut self,
+        pc_before: u64,
+        instruction: u32,
+        instruction_length: u8,
+    ) -> StepOutcome {
+        let Some(op) = Self::decode_hypervisor_mem(instruction) else {
+            return self.enter_trap(
+                Trap::Exception(ExceptionCause::IllegalInstruction),
+                pc_before,
+                self.illegal_word_tval(instruction),
+                Some(instruction),
+            );
+        };
+        if self.state.privilege != PrivilegeMode::Machine && self.state.virtualized {
+            return self.enter_trap(
+                Trap::Exception(ExceptionCause::VirtualInstruction),
+                pc_before,
+                self.illegal_word_tval(instruction),
+                Some(instruction),
+            );
+        }
+        if self.state.privilege == PrivilegeMode::User
+            && (self.state.csr.hstatus() & hstatus::HU) == 0
+        {
+            return self.enter_trap(
+                Trap::Exception(ExceptionCause::IllegalInstruction),
+                pc_before,
+                self.illegal_word_tval(instruction),
+                Some(instruction),
+            );
+        }
+
+        let (rs1, is_store, width, is_hlvx) = match op {
+            HypervisorMemOp::Load {
+                rs1,
+                width,
+                is_hlvx,
+                ..
+            } => (rs1, false, width, is_hlvx),
+            HypervisorMemOp::Store { rs1, width, .. } => (rs1, true, width, false),
+        };
+        let va = self
+            .state
+            .mask_hypervisor_data_address(self.state.regs[rs1 as usize]);
+        let spvp_priv = if (self.state.csr.hstatus() & hstatus::SPVP) != 0 {
+            PrivilegeMode::Supervisor
+        } else {
+            PrivilegeMode::User
+        };
+        let ctx = translation::TranslationContext {
+            effective_v: true,
+            privilege: spvp_priv,
+            is_hlvx,
+            force_gva: true,
+        };
+        let extra = TrapExtra {
+            tval2: 0,
+            tinst: 0,
+            force_gva: true,
+        };
+        let access_fault = if is_store {
+            ExceptionCause::StoreAccessFault
+        } else {
+            ExceptionCause::LoadAccessFault
+        };
+
+        if !va.is_multiple_of(width as u64) {
+            if self.isa.has_rva23_scalar() {
+                let target = match op {
+                    HypervisorMemOp::Load {
+                        rd, width, signed, ..
+                    } => rva23_mem::MisalignedTarget::IntLoad { rd, width, signed },
+                    HypervisorMemOp::Store { rs2, .. } => {
+                        rva23_mem::MisalignedTarget::IntStore { rs2 }
+                    }
+                };
+                return self.execute_misaligned_with_context(
+                    ctx,
+                    true,
+                    target,
+                    va,
+                    width,
+                    pc_before,
+                    instruction,
+                    instruction_length,
+                );
+            }
+            return self.enter_trap_with_extra(
+                Trap::Exception(if is_store {
+                    ExceptionCause::StoreAddressMisaligned
+                } else {
+                    ExceptionCause::LoadAddressMisaligned
+                }),
+                pc_before,
+                va,
+                extra,
+                Some(instruction),
+            );
+        }
+
+        let access_kind = if is_store {
+            translation::AccessKind::Store
+        } else {
+            translation::AccessKind::Load
+        };
+        let pa = match self.translate_address_with_context(
+            ctx,
+            va,
+            width,
+            access_kind,
+            translation::PhysicalCheckMode::Standard,
+            pc_before,
+            Some(instruction),
+        ) {
+            Ok(pa) => pa,
+            Err(outcome) => return outcome,
+        };
+
+        if let Some(window) = self.ram_window.or(self.physical_storage_alignment) {
+            if let Err(outcome) = self.check_ram_span_with_extra(
+                window,
+                (va, pa, width),
+                access_fault,
+                pc_before,
+                extra,
+                instruction,
+            ) {
+                return outcome;
+            }
+        }
+
+        let Some(issued) = pa.checked_sub(self.base_addr) else {
+            return self.enter_trap_with_extra(
+                Trap::Exception(access_fault),
+                pc_before,
+                va,
+                extra,
+                Some(instruction),
+            );
+        };
+        let phys_w = match width {
+            1 => PhysicalWidth::Byte,
+            2 => PhysicalWidth::Halfword,
+            4 => PhysicalWidth::Word,
+            8 => PhysicalWidth::Doubleword,
+            _ => unreachable!(),
+        };
+
+        match op {
+            HypervisorMemOp::Store { rs2, width, .. } => {
+                let val_bytes = self.state.regs[rs2 as usize].to_le_bytes();
+                let slice = &val_bytes[..width];
+                let pre_store_gen =
+                    self.begin_hart_store_tlb_tracking(Some((true, va, width as u64)));
+                let mut committed_port_store = false;
+
+                if let Some(access) = self.data_access.clone() {
+                    let Ok(mut port) = access.lock() else {
+                        return self.simulator_failure(
+                            pc_before,
+                            SimulatorFailureKind::HostBackend,
+                            "failed to lock physical data access",
+                        );
+                    };
+                    let request = match PhysicalRequest::data_write(issued, phys_w, slice) {
+                        Ok(req) => req,
+                        Err(err) => {
+                            return self.simulator_failure(
+                                pc_before,
+                                SimulatorFailureKind::Invariant,
+                                format!("malformed hsv write request: {err}"),
+                            );
+                        }
+                    };
+                    match port.access(request) {
+                        Ok(resp) if resp.is_write_acknowledgement() => {
+                            committed_port_store = true;
+                        }
+                        Ok(_) => {
+                            return self.simulator_failure(
+                                pc_before,
+                                SimulatorFailureKind::HostBackend,
+                                "hsv store returned non-acknowledgement response",
+                            );
+                        }
+                        Err(err) => {
+                            return self.map_physical_error_with_extra(
+                                err,
+                                access_fault,
+                                pc_before,
+                                va,
+                                extra,
+                                instruction,
+                            );
+                        }
+                    }
+                } else {
+                    let data_mem = self.data_mem.clone();
+                    let Ok(mut mem) = data_mem.lock() else {
+                        return self.simulator_failure(
+                            pc_before,
+                            SimulatorFailureKind::HostBackend,
+                            "failed to lock data memory",
+                        );
+                    };
+                    let res = match width {
+                        1 => mem.write_byte(issued, slice[0]),
+                        2 => mem.write_half(issued, u16::from_le_bytes([slice[0], slice[1]])),
+                        4 => mem.write_word(
+                            issued,
+                            u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]),
+                        ),
+                        8 => mem.write_dword(issued, u64::from_le_bytes(val_bytes)),
+                        _ => unreachable!(),
+                    };
+                    if let Err(err) = res {
+                        drop(mem);
+                        return self.map_memory_error_with_extra(
+                            err,
+                            access_fault,
+                            pc_before,
+                            va,
+                            extra,
+                            instruction,
+                        );
+                    }
+                }
+
+                if let Some(journal) = &self.memory_journal {
+                    let mut wbuf = [0u8; 8];
+                    wbuf[..width].copy_from_slice(slice);
+                    journal.borrow_mut().push(MemoryEffect {
+                        guest_address: va,
+                        issued_address: Some(issued),
+                        width: phys_w,
+                        read: None,
+                        write: Some(wbuf),
+                        atomic: None,
+                        implicit: false,
+                    });
+                }
+
+                self.finish_hart_store_tlb_tracking(
+                    pre_store_gen,
+                    Some(pa),
+                    Some((true, va, width as u64)),
+                    committed_port_store,
+                );
+                self.begin_rva23_observation();
+                self.finish_rva23_retire(pc_before, instruction, instruction_length, None)
+            }
+            HypervisorMemOp::Load {
+                rd, width, signed, ..
+            } => {
+                let mut buf = [0u8; 8];
+                if let Some(access) = self.data_access.clone() {
+                    let Ok(mut port) = access.lock() else {
+                        return self.simulator_failure(
+                            pc_before,
+                            SimulatorFailureKind::HostBackend,
+                            "failed to lock physical data access",
+                        );
+                    };
+                    let request = match PhysicalRequest::data_read(issued, phys_w) {
+                        Ok(req) => req,
+                        Err(err) => {
+                            return self.simulator_failure(
+                                pc_before,
+                                SimulatorFailureKind::Invariant,
+                                format!("malformed hlv read request: {err}"),
+                            );
+                        }
+                    };
+                    match port.access(request) {
+                        Ok(resp) => {
+                            let Some(bytes) = resp.read_bytes() else {
+                                return self.simulator_failure(
+                                    pc_before,
+                                    SimulatorFailureKind::HostBackend,
+                                    "hlv read returned no read completion",
+                                );
+                            };
+                            if bytes.len() != width {
+                                return self.simulator_failure(
+                                    pc_before,
+                                    SimulatorFailureKind::HostBackend,
+                                    format!(
+                                        "hlv read returned {} bytes, expected {width}",
+                                        bytes.len()
+                                    ),
+                                );
+                            }
+                            buf[..width].copy_from_slice(bytes);
+                        }
+                        Err(err) => {
+                            return self.map_physical_error_with_extra(
+                                err,
+                                access_fault,
+                                pc_before,
+                                va,
+                                extra,
+                                instruction,
+                            );
+                        }
+                    }
+                } else {
+                    let data_mem = self.data_mem.clone();
+                    let Ok(mem) = data_mem.lock() else {
+                        return self.simulator_failure(
+                            pc_before,
+                            SimulatorFailureKind::HostBackend,
+                            "failed to lock data memory",
+                        );
+                    };
+                    let res: Result<(), MemoryError> = match width {
+                        1 => mem.read_byte(issued).map(|v| buf[0] = v),
+                        2 => mem
+                            .read_half(issued)
+                            .map(|v| buf[..2].copy_from_slice(&v.to_le_bytes())),
+                        4 => mem
+                            .read_word(issued)
+                            .map(|v| buf[..4].copy_from_slice(&v.to_le_bytes())),
+                        8 => mem
+                            .read_dword(issued)
+                            .map(|v| buf.copy_from_slice(&v.to_le_bytes())),
+                        _ => unreachable!(),
+                    };
+                    if let Err(err) = res {
+                        drop(mem);
+                        return self.map_memory_error_with_extra(
+                            err,
+                            access_fault,
+                            pc_before,
+                            va,
+                            extra,
+                            instruction,
+                        );
+                    }
+                }
+
+                if let Some(journal) = &self.memory_journal {
+                    let mut rbuf = [0u8; 8];
+                    rbuf[..width].copy_from_slice(&buf[..width]);
+                    journal.borrow_mut().push(MemoryEffect {
+                        guest_address: va,
+                        issued_address: Some(issued),
+                        width: phys_w,
+                        read: Some(rbuf),
+                        write: None,
+                        atomic: None,
+                        implicit: false,
+                    });
+                }
+
+                let value = match (width, signed) {
+                    (1, true) => buf[0] as i8 as i64 as u64,
+                    (1, false) => buf[0] as u64,
+                    (2, true) => i16::from_le_bytes([buf[0], buf[1]]) as i64 as u64,
+                    (2, false) => u16::from_le_bytes([buf[0], buf[1]]) as u64,
+                    (4, true) => i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as i64 as u64,
+                    (4, false) => u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64,
+                    (8, _) => u64::from_le_bytes(buf),
+                    _ => unreachable!(),
+                };
+                self.begin_rva23_observation();
+                if rd != 0 {
+                    self.state.regs[rd as usize] = value;
+                }
+                self.finish_rva23_retire(pc_before, instruction, instruction_length, Some(rd))
+            }
+        }
+    }
+
     fn is_illegal_encoding(&self, instruction: &DecodedInstruction) -> bool {
         let funct3 = instruction.funct3.map(|value| value as u8);
         let funct7 = instruction.funct7;
@@ -4224,7 +4802,17 @@ impl RiscvCore {
                     ) || Self::is_sfence_vma(instruction.raw)
                         || (self.svinval
                             && (Self::is_sinval_vma(instruction.raw)
-                                || Self::is_svinval_fence(instruction.raw))))
+                                || Self::is_svinval_fence(instruction.raw)))
+                        || (self.state.csr.hypervisor()
+                            && (Self::is_hfence_vvma(instruction.raw)
+                                || Self::is_hfence_gvma(instruction.raw)
+                                || (self.svinval
+                                    && (Self::is_hinval_vvma(instruction.raw)
+                                        || Self::is_hinval_gvma(instruction.raw))))))
+                }
+                Some(4) => {
+                    !(self.state.csr.hypervisor()
+                        && Self::decode_hypervisor_mem(instruction.raw).is_some())
                 }
                 Some(1 | 2 | 3 | 5 | 6 | 7) => false,
                 _ => true,
@@ -4587,10 +5175,26 @@ struct RetireContext<'a> {
     pre_mcountinhibit: u64,
 }
 
+#[derive(Clone, Copy)]
+enum HypervisorMemOp {
+    Load {
+        rs1: u8,
+        rd: u8,
+        width: usize,
+        signed: bool,
+        is_hlvx: bool,
+    },
+    Store {
+        rs1: u8,
+        rs2: u8,
+        width: usize,
+    },
+}
+
 pub(super) enum SingleStepTlbInvalidation {
     None,
     All,
-    SfenceVma,
+    Fence,
 }
 
 pub(super) struct SingleStepRetirePlan {
@@ -4628,6 +5232,10 @@ mod supm_tests;
 #[cfg(test)]
 #[path = "svinval_svnapot_tests.rs"]
 mod svinval_svnapot_tests;
+
+#[cfg(test)]
+#[path = "hypervisor_m4b_tests.rs"]
+mod hypervisor_m4b_tests;
 
 #[cfg(test)]
 #[path = "stateen_sscofpmf_tests.rs"]

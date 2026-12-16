@@ -253,7 +253,7 @@ impl Platform {
                     .map_err(|error| MachineError::Placement(error.to_string()))?;
                 RamSlot::native(Arc::new(Mutex::new(mem)), image.base_addr(), ram_size)
             }
-            Transport::Tlm(target) => RamSlot::tlm_for_composition_with_paging(
+            Transport::Tlm(target) => RamSlot::tlm_for_composition_with_paging_and_hypervisor(
                 target.clone(),
                 image.base_addr(),
                 ram_size,
@@ -264,6 +264,7 @@ impl Platform {
                 config.quantum != 0,
                 config.isa,
                 config.effective_max_paging_mode(),
+                config.hypervisor,
                 extensions,
             )
             .map_err(|error| {

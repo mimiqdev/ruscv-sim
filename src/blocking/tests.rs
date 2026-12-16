@@ -1206,4 +1206,35 @@ fn turn_completion_bound_scales_across_sv39_sv48_and_sv57() {
     .unwrap();
     assert_eq!(sv48_rvv.transactions(), 58);
     assert_eq!(sv57_rvv.transactions(), 62);
+
+    let h_sv39_scalar = TurnCompletionBound::new_for_composition_with_paging_and_hypervisor(
+        delay,
+        period,
+        IsaProfile::Rva23Scalar,
+        MaxPagingMode::Sv39,
+        true,
+        None,
+    )
+    .unwrap();
+    let h_sv48_rvv = TurnCompletionBound::new_for_composition_with_paging_and_hypervisor(
+        delay,
+        period,
+        IsaProfile::Rva23U64,
+        MaxPagingMode::Sv48,
+        true,
+        Some(&rvv_reg),
+    )
+    .unwrap();
+    let h_sv57_rvv = TurnCompletionBound::new_for_composition_with_paging_and_hypervisor(
+        delay,
+        period,
+        IsaProfile::Rva23U64,
+        MaxPagingMode::Sv57,
+        true,
+        Some(&rvv_reg),
+    )
+    .unwrap();
+    assert_eq!(h_sv39_scalar.transactions(), 133);
+    assert_eq!(h_sv48_rvv.transactions(), 202);
+    assert_eq!(h_sv57_rvv.transactions(), 258);
 }

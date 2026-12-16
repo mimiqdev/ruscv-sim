@@ -193,6 +193,56 @@ pub fn leaf_permits(
     }
 }
 
+/// VS/S-stage leaf permission check for `hlvx.{hu,wu}`.
+///
+/// Per Privileged Spec §18.3.2 and Sail `0.17.1`, `hlvx` behaves as an explicit
+/// load for `U`/`SUM` checks (S-mode with `SUM=1` may access `U=1` pages), while
+/// requiring `X=1` execute permission and ignoring `MXR`.
+pub fn leaf_permits_hlvx(
+    perms: PagePermissions,
+    privilege: crate::core::PrivilegeMode,
+    status_value: u64,
+) -> bool {
+    use crate::core::PrivilegeMode;
+    use crate::csr::mstatus;
+
+    let user_ok = match privilege {
+        PrivilegeMode::User => perms.user,
+        PrivilegeMode::Supervisor => !perms.user || (status_value & mstatus::SUM != 0),
+        PrivilegeMode::Machine => true,
+    };
+    user_ok && perms.execute
+}
+
+/// G-stage leaf permission check (`hgatp` translation, Privileged Spec §18.5.2).
+///
+/// Every G-stage translation requires `U=1` regardless of effective privilege,
+/// ignores `SUM`, applies `mstatus.MXR` (never `vsstatus.MXR`) to loads and
+/// implicit VS-stage PTE reads, and requires `X=1` (ignoring `MXR`) for fetches
+/// and `hlvx.*`.
+pub fn gstage_leaf_permits(
+    perms: PagePermissions,
+    access: super::AccessType,
+    mstatus_value: u64,
+    is_hlvx: bool,
+) -> bool {
+    use crate::csr::mstatus;
+
+    if !perms.user {
+        return false;
+    }
+    if is_hlvx || access == super::AccessType::InstructionFetch {
+        return perms.execute;
+    }
+    match access {
+        super::AccessType::InstructionFetch => perms.execute,
+        super::AccessType::Read => {
+            perms.read || ((mstatus_value & mstatus::MXR != 0) && perms.execute)
+        }
+        super::AccessType::Write => perms.write,
+    }
+}
+
 impl PageTableEntry {
     const PPN0_SHIFT: u32 = 10;
     const PPN1_SHIFT: u32 = 19;

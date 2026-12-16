@@ -5,6 +5,7 @@ use super::oracle::{
     is_custom_csr_address, worst_case_fetch_transactions,
 };
 use super::*;
+use crate::isa::MaxPagingMode;
 use crate::machine::IsaProfile;
 
 #[derive(Debug)]
@@ -1867,4 +1868,162 @@ fn atomic_extension_rollback_in_vs_mode_restores_vsstatus_fs_and_sd() {
         mstatus::FS_INITIAL,
         "vsstatus must remain FS=Initial, SD=0 after VS-mode extension trap rollback"
     );
+}
+
+#[test]
+fn base_oracle_rejects_hypervisor_and_hypervisor_svinval_encodings_when_enabled() {
+    let h_claims = [
+        ("hfence.vvma", 0xFE00_7FFF, 0x2200_0073),
+        ("hfence.gvma", 0xFE00_7FFF, 0x6200_0073),
+        ("hlv.b", 0xFFF0_707F, 0x6000_4073),
+        ("hlv.bu", 0xFFF0_707F, 0x6010_4073),
+        ("hlv.h", 0xFFF0_707F, 0x6400_4073),
+        ("hlv.hu", 0xFFF0_707F, 0x6410_4073),
+        ("hlvx.hu", 0xFFF0_707F, 0x6430_4073),
+        ("hlv.w", 0xFFF0_707F, 0x6800_4073),
+        ("hlv.wu", 0xFFF0_707F, 0x6810_4073),
+        ("hlvx.wu", 0xFFF0_707F, 0x6830_4073),
+        ("hlv.d", 0xFFF0_707F, 0x6C00_4073),
+        ("hsv.b", 0xFE00_7FFF, 0x6200_4073),
+        ("hsv.h", 0xFE00_7FFF, 0x6600_4073),
+        ("hsv.w", 0xFE00_7FFF, 0x6A00_4073),
+        ("hsv.d", 0xFE00_7FFF, 0x6E00_4073),
+    ];
+    for (name, mask, match_bits) in h_claims {
+        let claim = EncodingClaim::new_32(mask, match_bits);
+        assert!(
+            oracle::find_base_encoding_collision_with_capabilities(
+                IsaProfile::Rva23Scalar,
+                false,
+                false,
+                claim,
+            )
+            .is_none(),
+            "{name} must be free when hypervisor == false"
+        );
+        assert!(
+            oracle::find_base_encoding_collision_with_capabilities(
+                IsaProfile::Rva23Scalar,
+                false,
+                true,
+                claim,
+            )
+            .is_some(),
+            "{name} must collide when hypervisor == true"
+        );
+    }
+
+    let hinval_claims = [
+        ("hinval.vvma", 0xFE00_7FFF, 0x2600_0073),
+        ("hinval.gvma", 0xFE00_7FFF, 0x6600_0073),
+    ];
+    for (name, mask, match_bits) in hinval_claims {
+        let claim = EncodingClaim::new_32(mask, match_bits);
+        for (svinval, hyp, expected_hit) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, true),
+        ] {
+            let hit = oracle::find_base_encoding_collision_with_capabilities(
+                IsaProfile::Rva23Scalar,
+                svinval,
+                hyp,
+                claim,
+            )
+            .is_some();
+            assert_eq!(hit, expected_hit, "{name} svinval={svinval} hyp={hyp}");
+        }
+    }
+}
+
+#[test]
+fn adr0004_two_stage_paging_bounds_scale_for_hypervisor_and_preserve_non_h() {
+    assert_eq!(
+        MaxPagingMode::Sv39.max_walk_transactions_for_hypervisor(false),
+        5
+    );
+    assert_eq!(
+        MaxPagingMode::Sv48.max_walk_transactions_for_hypervisor(false),
+        6
+    );
+    assert_eq!(
+        MaxPagingMode::Sv57.max_walk_transactions_for_hypervisor(false),
+        7
+    );
+
+    assert_eq!(
+        MaxPagingMode::Sv39.max_walk_transactions_for_hypervisor(true),
+        30
+    );
+    assert_eq!(
+        MaxPagingMode::Sv48.max_walk_transactions_for_hypervisor(true),
+        42
+    );
+    assert_eq!(
+        MaxPagingMode::Sv57.max_walk_transactions_for_hypervisor(true),
+        56
+    );
+
+    let cases = [
+        (MaxPagingMode::Sv39, 62u64, 93u64, 133u64, 154u64),
+        (MaxPagingMode::Sv48, 86u64, 129u64, 181u64, 202u64),
+        (MaxPagingMode::Sv57, 114u64, 171u64, 237u64, 258u64),
+    ];
+    for (mode, exp_fetch, exp_base, exp_scalar, exp_rvv) in cases {
+        assert_eq!(
+            oracle::worst_case_fetch_transactions_for_paging_and_hypervisor(
+                IsaProfile::Rv64imac,
+                mode,
+                true,
+            ),
+            exp_fetch
+        );
+        assert_eq!(
+            oracle::bounded_turn_transaction_limit_with_resumable_and_paging_and_hypervisor(
+                IsaProfile::Rv64imac,
+                mode,
+                true,
+                false,
+            ),
+            exp_base
+        );
+        assert_eq!(
+            oracle::bounded_turn_transaction_limit_with_resumable_and_paging_and_hypervisor(
+                IsaProfile::Rva23Scalar,
+                mode,
+                true,
+                false,
+            ),
+            exp_scalar
+        );
+        assert_eq!(
+            oracle::bounded_turn_transaction_limit_with_resumable_and_paging_and_hypervisor(
+                IsaProfile::Rva23U64,
+                mode,
+                true,
+                true,
+            ),
+            exp_rvv
+        );
+    }
+
+    // RVV still composes cleanly with hypervisor enabled under Sv39/Sv48/Sv57.
+    for mode in [
+        MaxPagingMode::Sv39,
+        MaxPagingMode::Sv48,
+        MaxPagingMode::Sv57,
+    ] {
+        ExtensionRegistry::build_with_all_capabilities(
+            IsaProfile::Rva23U64,
+            mode,
+            true,
+            true,
+            true,
+            true,
+            CompositionRoute::Bounded,
+            vec![],
+        )
+        .expect("Rva23U64 + H must fit exact two-stage bound");
+    }
 }

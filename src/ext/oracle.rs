@@ -18,7 +18,16 @@ const CUSTOM_OPCODES: [u8; 4] = [0x0B, 0x2B, 0x5B, 0x7B];
 
 /// Worst-case instruction fetch transactions per turn for `(isa, max_paging)` (ADR-0004 / ADR-0005).
 pub fn worst_case_fetch_transactions_for_paging(isa: IsaProfile, max_paging: MaxPagingMode) -> u64 {
-    let per_walk_plus_fetch = max_paging.max_walk_transactions() + 1;
+    worst_case_fetch_transactions_for_paging_and_hypervisor(isa, max_paging, false)
+}
+
+/// Worst-case instruction fetch transactions per turn for `(isa, max_paging, hypervisor)`.
+pub fn worst_case_fetch_transactions_for_paging_and_hypervisor(
+    isa: IsaProfile,
+    max_paging: MaxPagingMode,
+    hypervisor: bool,
+) -> u64 {
+    let per_walk_plus_fetch = max_paging.max_walk_transactions_for_hypervisor(hypervisor) + 1;
     if isa.allows_compressed() {
         2 * per_walk_plus_fetch
     } else {
@@ -63,8 +72,26 @@ pub fn bounded_turn_transaction_limit_for_composition_with_paging(
     max_paging: MaxPagingMode,
     extensions: Option<&super::ExtensionRegistry>,
 ) -> u64 {
+    bounded_turn_transaction_limit_for_composition_with_paging_and_hypervisor(
+        isa, max_paging, false, extensions,
+    )
+}
+
+/// Bounded per-turn guest physical-transaction limit for
+/// `(isa, max_paging, hypervisor, extensions)` (ADR-0004 two-stage H-extension amendment).
+pub fn bounded_turn_transaction_limit_for_composition_with_paging_and_hypervisor(
+    isa: IsaProfile,
+    max_paging: MaxPagingMode,
+    hypervisor: bool,
+    extensions: Option<&super::ExtensionRegistry>,
+) -> u64 {
     let has_resumable = extensions.is_some_and(super::ExtensionRegistry::has_resumable_claims);
-    bounded_turn_transaction_limit_with_resumable_and_paging(isa, max_paging, has_resumable)
+    bounded_turn_transaction_limit_with_resumable_and_paging_and_hypervisor(
+        isa,
+        max_paging,
+        hypervisor,
+        has_resumable,
+    )
 }
 
 /// Bounded per-turn guest physical-transaction limit given `isa` and whether an
@@ -84,15 +111,37 @@ pub fn bounded_turn_transaction_limit_with_resumable_and_paging(
     max_paging: MaxPagingMode,
     has_resumable: bool,
 ) -> u64 {
-    let w = max_paging.max_walk_transactions();
+    bounded_turn_transaction_limit_with_resumable_and_paging_and_hypervisor(
+        isa,
+        max_paging,
+        false,
+        has_resumable,
+    )
+}
+
+/// Bounded per-turn guest physical-transaction limit given
+/// `(isa, max_paging, hypervisor, has_resumable)` per ADR-0004.
+pub fn bounded_turn_transaction_limit_with_resumable_and_paging_and_hypervisor(
+    isa: IsaProfile,
+    max_paging: MaxPagingMode,
+    hypervisor: bool,
+    has_resumable: bool,
+) -> u64 {
+    let w = max_paging.max_walk_transactions_for_hypervisor(hypervisor);
     if has_resumable || isa.has_rva23_vector() {
-        debug_assert_eq!(4 * 5 + 34, RVV_BOUNDED_MAX_GUEST_TRANSACTIONS_PER_TURN);
+        if !hypervisor && max_paging == MaxPagingMode::Sv39 {
+            debug_assert_eq!(4 * 5 + 34, RVV_BOUNDED_MAX_GUEST_TRANSACTIONS_PER_TURN);
+        }
         4 * w + 34
     } else if isa.has_rva23_scalar() {
-        debug_assert_eq!(4 * 5 + 13, RVA23_SCALAR_MAX_GUEST_TRANSACTIONS_PER_TURN);
+        if !hypervisor && max_paging == MaxPagingMode::Sv39 {
+            debug_assert_eq!(4 * 5 + 13, RVA23_SCALAR_MAX_GUEST_TRANSACTIONS_PER_TURN);
+        }
         4 * w + 13
     } else {
-        debug_assert_eq!(3 * (5 + 1), MAX_GUEST_TRANSACTIONS_PER_TURN);
+        if !hypervisor && max_paging == MaxPagingMode::Sv39 {
+            debug_assert_eq!(3 * (5 + 1), MAX_GUEST_TRANSACTIONS_PER_TURN);
+        }
         3 * (w + 1)
     }
 }
@@ -404,6 +453,32 @@ const BASE_FD_32: &[(u32, u32)] = &[
     (0xFDF0_707F, 0xF000_0053),
 ];
 
+/// 32-bit Hypervisor instruction encodings reserved whenever `hypervisor == true`
+/// (`hfence.vvma`, `hfence.gvma`, and all 13 `hlv.*`/`hlvx.*`/`hsv.*` encodings).
+const BASE_HYPERVISOR_32: &[(u32, u32)] = &[
+    (0xFE00_7FFF, 0x2200_0073), // HFENCE.VVMA
+    (0xFE00_7FFF, 0x6200_0073), // HFENCE.GVMA
+    (0xFFF0_707F, 0x6000_4073), // HLV.B
+    (0xFFF0_707F, 0x6010_4073), // HLV.BU
+    (0xFFF0_707F, 0x6400_4073), // HLV.H
+    (0xFFF0_707F, 0x6410_4073), // HLV.HU
+    (0xFFF0_707F, 0x6430_4073), // HLVX.HU
+    (0xFFF0_707F, 0x6800_4073), // HLV.W
+    (0xFFF0_707F, 0x6810_4073), // HLV.WU
+    (0xFFF0_707F, 0x6830_4073), // HLVX.WU
+    (0xFFF0_707F, 0x6C00_4073), // HLV.D
+    (0xFE00_7FFF, 0x6200_4073), // HSV.B
+    (0xFE00_7FFF, 0x6600_4073), // HSV.H
+    (0xFE00_7FFF, 0x6A00_4073), // HSV.W
+    (0xFE00_7FFF, 0x6E00_4073), // HSV.D
+];
+
+/// 32-bit Hypervisor+Svinval instruction encodings reserved whenever `hypervisor && svinval`.
+const BASE_HYPERVISOR_SVINVAL_32: &[(u32, u32)] = &[
+    (0xFE00_7FFF, 0x2600_0073), // HINVAL.VVMA
+    (0xFE00_7FFF, 0x6600_0073), // HINVAL.GVMA
+];
+
 /// Checks whether a 16-bit or 32-bit encoding claim overlaps ANY exact encoding occupied by `isa`.
 /// Returns an example colliding instruction word if a collision exists.
 pub fn find_base_encoding_collision(isa: IsaProfile, claim: EncodingClaim) -> Option<u32> {
@@ -415,6 +490,17 @@ pub fn find_base_encoding_collision(isa: IsaProfile, claim: EncodingClaim) -> Op
 pub fn find_base_encoding_collision_with_svinval(
     isa: IsaProfile,
     svinval: bool,
+    claim: EncodingClaim,
+) -> Option<u32> {
+    find_base_encoding_collision_with_capabilities(isa, svinval, false, claim)
+}
+
+/// Checks whether `claim` collides with any instruction decoded by the primary
+/// base/FP/compressed/Svinval/Hypervisor decoder for `(isa, svinval, hypervisor)`.
+pub fn find_base_encoding_collision_with_capabilities(
+    isa: IsaProfile,
+    svinval: bool,
+    hypervisor: bool,
     claim: EncodingClaim,
 ) -> Option<u32> {
     match claim.length {
@@ -454,6 +540,22 @@ pub fn find_base_encoding_collision_with_svinval(
                 for &(m, v) in BASE_SVINVAL_32 {
                     if let Some(ex) = pattern_overlap_example(claim.mask, claim.match_bits, m, v) {
                         return Some(ex);
+                    }
+                }
+            }
+            if hypervisor {
+                for &(m, v) in BASE_HYPERVISOR_32 {
+                    if let Some(ex) = pattern_overlap_example(claim.mask, claim.match_bits, m, v) {
+                        return Some(ex);
+                    }
+                }
+                if svinval {
+                    for &(m, v) in BASE_HYPERVISOR_SVINVAL_32 {
+                        if let Some(ex) =
+                            pattern_overlap_example(claim.mask, claim.match_bits, m, v)
+                        {
+                            return Some(ex);
+                        }
                     }
                 }
             }
@@ -540,7 +642,8 @@ pub(crate) fn validate_extensions_with_all_capabilities(
     let mut vector_vs_owner: Option<String> = None;
     let mut all_claims: Vec<(String, usize, EncodingClaim)> = Vec::new();
 
-    let fetch_tx = worst_case_fetch_transactions_for_paging(isa, max_paging);
+    let fetch_tx =
+        worst_case_fetch_transactions_for_paging_and_hypervisor(isa, max_paging, hypervisor);
 
     for ext in extensions {
         let desc = ext.descriptor();
@@ -727,7 +830,7 @@ pub(crate) fn validate_extensions_with_all_capabilities(
 
             // Check against authoritative base-profile exact-encoding oracle.
             if let Some(example_word) =
-                find_base_encoding_collision_with_svinval(isa, svinval, claim)
+                find_base_encoding_collision_with_capabilities(isa, svinval, hypervisor, claim)
             {
                 return Err(ExtensionConfigError::BaseEncodingCollision {
                     ext: ext_label,
@@ -821,15 +924,16 @@ pub(crate) fn validate_extensions_with_all_capabilities(
         }
 
         // 3. Validate per-turn (or per-element for resumable vector ops) physical transaction
-        // budget (ADR-0004 2026-12-10 / 2026-12-13 amendments, ADR-0005 §2.1.5).
-        let turn_limit = bounded_turn_transaction_limit_with_resumable_and_paging(
+        // budget (ADR-0004 2026-12-10 / 2026-12-13 / two-stage amendments, ADR-0005 §2.1.5).
+        let turn_limit = bounded_turn_transaction_limit_with_resumable_and_paging_and_hypervisor(
             isa,
             max_paging,
+            hypervisor,
             ext_has_resumable,
         );
         let total = desc
             .budget
-            .data_side_transactions_for_paging(max_paging)
+            .data_side_transactions_for_paging_and_hypervisor(max_paging, hypervisor)
             .and_then(|d| fetch_tx.checked_add(d));
         if route == CompositionRoute::Bounded {
             match total {
