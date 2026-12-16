@@ -643,9 +643,6 @@ fn hfence_and_hinval_privilege_tvm_and_software_tlb_vmid_v_isolation() {
     assert_eq!(core.state().regs[5], 0xCCCC_0001);
 
     // 2. Host sfence.vma (V=0) must flush host entry WITHOUT dropping VMID 1 / VMID 2 TLB entries!
-    //    Write new values behind host & VMID 1 via raw RAM write (bypassing hart tracking? No, use new backing write + sync).
-    //    Actually test V=0 TLB stats misses vs hits!
-    let hits_before = core.software_tlb.as_ref().unwrap().stats().hits;
     core.state_mut().privilege = PrivilegeMode::Supervisor;
     core.state_mut().virtualized = false;
     core.state_mut().sync_csr_mode();
@@ -654,7 +651,9 @@ fn hfence_and_hinval_privilege_tvm_and_software_tlb_vmid_v_isolation() {
         core.step_outcome(),
         StepOutcome::InstructionRetired(_)
     ));
-    // Re-switch to V=1 VMID 2: reading VA 0x1_0000 MUST STILL HIT TLB (fetch + data = 2 hits)!
+    // Snapshot TLB counters AFTER host sfence.vma retires so the fence's own fetch cannot mask guest misses.
+    let stats_after_sfence = core.software_tlb.as_ref().unwrap().stats();
+    // Re-switch to V=1 VMID 2: reading VA 0x1_0000 MUST STILL HIT TLB (fetch + data = 2 hits, 0 misses)!
     core.state_mut().virtualized = true;
     core.state_mut().sync_csr_mode();
     core.state_mut().pc = BASE;
@@ -663,10 +662,11 @@ fn hfence_and_hinval_privilege_tvm_and_software_tlb_vmid_v_isolation() {
         StepOutcome::InstructionRetired(_)
     ));
     assert_eq!(core.state().regs[5], 0xCCCC_0001);
-    assert!(core.software_tlb.as_ref().unwrap().stats().hits >= hits_before + 2);
+    let stats_after_guest_hit = core.software_tlb.as_ref().unwrap().stats();
+    assert!(stats_after_guest_hit.hits >= stats_after_sfence.hits + 2);
+    assert_eq!(stats_after_guest_hit.misses, stats_after_sfence.misses);
 
-    // 3. Test hfence.gvma rs1 != 0 targeting a VS-stage PT page GPA (0x3_2000) in VMID 2!
-    let misses_before_gpa = core.software_tlb.as_ref().unwrap().stats().misses;
+    // 3. Test hinval.gvma rs1 != 0 targeting a VS-stage PT page GPA (0x3_2000) in VMID 2!
     core.state_mut().privilege = PrivilegeMode::Supervisor;
     core.state_mut().virtualized = false;
     core.state_mut().sync_csr_mode();
@@ -677,6 +677,8 @@ fn hfence_and_hinval_privilege_tvm_and_software_tlb_vmid_v_isolation() {
         core.step_outcome(),
         StepOutcome::InstructionRetired(_)
     ));
+    // Snapshot misses AFTER hinval.gvma retires so only the subsequent guest access is measured.
+    let misses_after_hinval = core.software_tlb.as_ref().unwrap().stats().misses;
     // Data load in VMID 2 at VA 0x1_0000 must now miss because its VS PT GPA 0x3_2000 was flushed!
     core.state_mut().virtualized = true;
     core.state_mut().sync_csr_mode();
@@ -685,7 +687,7 @@ fn hfence_and_hinval_privilege_tvm_and_software_tlb_vmid_v_isolation() {
         core.step_outcome(),
         StepOutcome::InstructionRetired(_)
     ));
-    assert!(core.software_tlb.as_ref().unwrap().stats().misses > misses_before_gpa);
+    assert!(core.software_tlb.as_ref().unwrap().stats().misses > misses_after_hinval);
 
     // 4. Test privilege & TVM checks on hfence/hinval:
     //    - In V=1 -> VirtualInstruction (22) for all 4
