@@ -4501,6 +4501,21 @@ impl RiscvCore {
             Err(outcome) => return outcome,
         };
 
+        if is_hlvx {
+            if let Some(window) = self.ram_window {
+                if let Err(outcome) = self.check_ram_span_with_extra(
+                    window,
+                    (va, pa, width),
+                    access_fault,
+                    pc_before,
+                    extra,
+                    instruction,
+                ) {
+                    return outcome;
+                }
+            }
+        }
+
         let phys_w = match width {
             1 => PhysicalWidth::Byte,
             2 => PhysicalWidth::Halfword,

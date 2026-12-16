@@ -217,8 +217,9 @@ pub fn leaf_permits_hlvx(
 /// G-stage leaf permission check (`hgatp` translation, Privileged Spec §18.5.2).
 ///
 /// Every G-stage translation requires `U=1` regardless of effective privilege,
-/// ignores `SUM`, applies `mstatus.MXR` (never `vsstatus.MXR`) to loads and
-/// implicit VS-stage PTE reads, and requires `X=1` (ignoring `MXR`) for fetches
+/// ignores `SUM`, applies `mstatus.MXR` (never `vsstatus.MXR`) to explicit
+/// G-stage data loads (implicit VS-stage PTE walks clear `mstatus.MXR` before
+/// calling this predicate), and requires `X=1` (ignoring `MXR`) for fetches
 /// and `hlvx.*`.
 pub fn gstage_leaf_permits(
     perms: PagePermissions,

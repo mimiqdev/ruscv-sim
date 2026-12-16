@@ -829,6 +829,9 @@ fn public_elf_hlv_hsv_clint_mmio_and_cbo_zero_gpf_mtval2_native_and_tlm() {
     const CBO_ZERO_A1: u32 = 0x0045_a00f; // cbo.zero (a1)
     let hlv_d =
         |rd: u32, rs1: u32| -> u32 { (0x36u32 << 25) | (rs1 << 15) | (4 << 12) | (rd << 7) | 0x73 };
+    let hlvx_wu = |rd: u32, rs1: u32| -> u32 {
+        (0x34u32 << 25) | (3 << 20) | (rs1 << 15) | (4 << 12) | (rd << 7) | 0x73
+    };
     let hsv_d = |rs2: u32, rs1: u32| -> u32 {
         (0x37u32 << 25) | (rs2 << 20) | (rs1 << 15) | (4 << 12) | 0x73
     };
@@ -837,13 +840,14 @@ fn public_elf_hlv_hsv_clint_mmio_and_cbo_zero_gpf_mtval2_native_and_tlm() {
     let j_main_idx = code.len();
     code.push(0);
 
-    // M-mode trap handler: record mcause/mtval/mtval2/mtinst into x20..x23,
+    // M-mode trap handler: record mcause/mtval/mtval2/mtinst/mstatus into x20..x24,
     // clear MPRV|MPV in mstatus, advance mepc += 4, return via mret.
     let trap_pc = BASE + (code.len() * 4) as u64;
     code.push(csrr(20, machine::MCAUSE));
     code.push(csrr(21, machine::MTVAL));
     code.push(csrr(22, machine::MTVAL2));
     code.push(csrr(23, machine::MTINST));
+    code.push(csrr(25, machine::MSTATUS));
     code.push(csrr(24, machine::MEPC));
     code.push(addi(24, 24, 4));
     code.push(csrw(machine::MEPC, 24));
@@ -868,8 +872,29 @@ fn public_elf_hlv_hsv_clint_mmio_and_cbo_zero_gpf_mtval2_native_and_tlm() {
     push_li64(&mut code, 5, hstatus::SPVP);
     code.push(csrw(hypervisor::HSTATUS, 5));
 
-    // 1. Aligned HLV.D + HSV.D on CLINT mtimecmp MMIO (0x0200_4000).
+    // 1a. HLVX.WU on non-executable CLINT MMIO (0x0200_4000) MUST trap LoadAccessFault (5)
+    //     with mtval = 0x0200_4000 and mstatus.GVA = 1.
     push_li64(&mut code, 10, CLINT_MTIMECMP);
+    code.push(addi(20, 0, -1));
+    code.push(hlvx_wu(5, 10));
+    code.push(addi(6, 0, 5));
+    let ok_hlvx_cause = code.len();
+    code.push(beq(20, 6, 0));
+    push_halt_tohost(&mut code, 21);
+    patch_branch_here(&mut code, ok_hlvx_cause, beq);
+    let ok_hlvx_tval = code.len();
+    code.push(beq(21, 10, 0));
+    push_halt_tohost(&mut code, 23);
+    patch_branch_here(&mut code, ok_hlvx_tval, beq);
+    // Check mstatus.GVA (bit 38) is set in captured x25.
+    push_li64(&mut code, 6, mstatus::GVA);
+    code.push((25u32 << 15) | (6u32 << 20) | (7u32 << 12) | (7u32 << 7) | 0x33); // and x7, x25, x6
+    let ok_hlvx_gva = code.len();
+    code.push(beq(7, 6, 0));
+    push_halt_tohost(&mut code, 25);
+    patch_branch_here(&mut code, ok_hlvx_gva, beq);
+
+    // 1b. Aligned HLV.D + HSV.D on CLINT mtimecmp MMIO (0x0200_4000) still succeed.
     code.push(addi(20, 0, -1));
     code.push(hlv_d(5, 10));
     // Verify no trap (x20 == -1) and value == -1 (default mtimecmp).
