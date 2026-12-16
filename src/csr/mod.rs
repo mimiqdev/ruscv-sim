@@ -1066,8 +1066,14 @@ impl CsrFile {
     /// True when `mstatus.FS != Off` (and `vsstatus.FS != Off` when `V == 1`).
     #[inline]
     pub(crate) fn fp_state_not_off(&self) -> bool {
-        (self.csrs.mstatus & mstatus::FS) != mstatus::FS_OFF
-            && (!self.virtualized || (self.csrs.vsstatus & mstatus::FS) != mstatus::FS_OFF)
+        (self.csrs.mstatus & mstatus::FS) != mstatus::FS_OFF && self.vs_fp_state_not_off()
+    }
+
+    /// True when `V == 0` or `vsstatus.FS != Off` (the virtual-supervisor half of
+    /// the dual FP-state gate; `mstatus.FS` is checked separately in `fp_encoding_is_legal`).
+    #[inline]
+    pub(crate) fn vs_fp_state_not_off(&self) -> bool {
+        !self.virtualized || (self.csrs.vsstatus & mstatus::FS) != mstatus::FS_OFF
     }
 
     /// Transitions Hart-owned `mstatus.FS` (and `vsstatus.FS` when `V == 1`) to `Dirty`.

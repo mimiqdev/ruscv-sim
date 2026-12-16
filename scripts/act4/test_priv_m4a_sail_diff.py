@@ -88,6 +88,43 @@ class PrivM4ASailDiffTests(unittest.TestCase):
             m4a.run_command(["echo", "ok"], timeout_s=42)
             self.assertEqual(sub_run.call_args.kwargs["timeout"], 42)
 
+    def test_evaluate_negative_control_rejects_noprogress_and_accepts_guest_fail(self) -> None:
+        fake_sig = Path("/nonexistent/sig")
+        ok, reason = m4a.evaluate_negative_control(
+            {
+                "classification": "guest-fail",
+                "reason": "guest-fail",
+                "execution_result": {"status": "FAILED", "cycles": 12, "error": None},
+            },
+            fake_sig,
+            fake_sig,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(reason, "guest-fail")
+
+        ok_np, reason_np = m4a.evaluate_negative_control(
+            {
+                "classification": "simulator-error",
+                "reason": "simulator-error:NoProgress",
+                "execution_result": {"status": "FAILED", "cycles": 1455, "error": "NoProgress"},
+            },
+            fake_sig,
+            fake_sig,
+        )
+        self.assertFalse(ok_np)
+        self.assertIn("NoProgress", reason_np)
+
+        ok_err, _ = m4a.evaluate_negative_control(
+            {
+                "classification": "simulator-error",
+                "reason": "simulator-stderr",
+                "execution_result": None,
+            },
+            fake_sig,
+            fake_sig,
+        )
+        self.assertFalse(ok_err)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -219,6 +219,41 @@ def compare_signatures(sail_sig: Path, ruscv_sig: Path) -> tuple[bool, int | Non
     return True, None
 
 
+def evaluate_negative_control(
+    neg_outcome: dict,
+    sail_sig: Path,
+    neg_sig: Path,
+    max_cycles: int = DEFAULT_MAX_CYCLES,
+) -> tuple[bool, str]:
+    """Validate that a negative-control run terminates as a clean guest failure
+    or signature divergence, rejecting `NoProgress` and all simulator errors."""
+    classification = neg_outcome.get("classification")
+    reason = neg_outcome.get("reason")
+    neg_exec = neg_outcome.get("execution_result") or {}
+    cycles = neg_exec.get("cycles")
+    if classification == "simulator-error" or neg_exec.get("error"):
+        return (
+            False,
+            f"simulator error during negative control: classification={classification} "
+            f"reason={reason} exec={neg_exec}",
+        )
+    if cycles is None or cycles >= max_cycles:
+        return (
+            False,
+            f"negative control did not finish within cycle budget: cycles={cycles}",
+        )
+    if classification == "guest-fail":
+        return True, "guest-fail"
+    if classification == "guest-pass":
+        if neg_sig.is_file() and not compare_signatures(sail_sig, neg_sig)[0]:
+            return True, "signature-mismatch"
+        return False, "negative control without --hypervisor unexpectedly matched Sail H"
+    return (
+        False,
+        f"unexpected negative-control classification={classification} reason={reason}",
+    )
+
+
 def run_m4a_diff(
     workdir: Path | None,
     sim_bin: Path,
@@ -274,8 +309,8 @@ def run_m4a_diff(
             f"ruscv={r_lines[first_diff] if first_diff < len(r_lines) else '<EOF>'}"
         )
 
-    # Negative control: omitting --hypervisor must terminate explicitly (not via host timeout
-    # or max-cycles exhaustion) and diverge/fail cleanly.
+    # Negative control: omitting --hypervisor must terminate as a clean guest-fail
+    # (or signature mismatch), never via NoProgress / simulator-error / timeout.
     neg_res = run_ruscv_signature(sim_bin, elf, neg_sig, hypervisor=False)
     neg_check_res = neg_res
     if neg_res.stderr.strip() == "Error: --signature requested, but no signature data was produced":
@@ -288,22 +323,12 @@ def run_m4a_diff(
         max_cycles=DEFAULT_MAX_CYCLES,
     )
     neg_exec = neg_outcome.get("execution_result") or {}
-    neg_terminated_cleanly = (
-        neg_outcome["reason"] not in {"host-timeout", "cycle-timeout", "simulator-stderr", "missing-or-duplicate-result-block"}
-        and neg_exec.get("status") in {"SUCCESS", "FAILED"}
-        and (neg_exec.get("cycles") or 0) < DEFAULT_MAX_CYCLES
+    neg_ok, neg_reason = evaluate_negative_control(
+        neg_outcome, sail_sig, neg_sig, max_cycles=DEFAULT_MAX_CYCLES
     )
-    if not neg_terminated_cleanly:
-        raise AssertionError(
-            "negative control without --hypervisor did not terminate cleanly: "
-            f"classification={neg_outcome['classification']} reason={neg_outcome['reason']} "
-            f"exec={neg_exec}"
-        )
-    neg_diverged = neg_res.returncode != 0 or (
-        neg_sig.is_file() and not compare_signatures(sail_sig, neg_sig)[0]
-    )
-    if not neg_diverged:
-        raise AssertionError("negative control without --hypervisor unexpectedly matched Sail H")
+    if not neg_ok:
+        raise AssertionError(neg_reason)
+    neg_diverged = True
 
     sail_version = run_command([str(sail_bin), "--version"]).stdout.strip()
     gcc_version = run_command([str(gcc_bin), "--version"]).stdout.splitlines()[0].strip()

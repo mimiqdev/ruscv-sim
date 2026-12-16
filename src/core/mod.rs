@@ -3897,7 +3897,7 @@ impl RiscvCore {
             crate::decode::FpFormat::Double if self.isa.has_d() => {}
             _ => return false,
         }
-        !fp.op.requires_rva23_scalar() && self.state.csr.fp_state_not_off()
+        !fp.op.requires_rva23_scalar() && self.state.csr.vs_fp_state_not_off()
     }
 
     /// True when `instruction` is an FP encoding owned by the active base profile,

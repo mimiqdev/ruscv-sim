@@ -89,6 +89,17 @@ _start:
     .globl rvtest_entry_point
 rvtest_entry_point:
     PRIV_DIFF_INIT
+    /* Fail cleanly via tohost when H extension is absent (negative control). */
+    csrr    t0, CSR_MISA
+    andi    t0, t0, (1 << 7)
+    bnez    t0, 1f
+    li      x1, 3
+    la      t0, tohost
+0:
+    sw      x1, 0(t0)
+    sw      x0, 4(t0)
+    j       0b
+1:
     la      a0, m_trap_log
     la      a1, hs_trap_log
     li      s8, 0
