@@ -1342,7 +1342,14 @@ impl RiscvCore {
                 csr.check_privilege_at_mode(state.privilege, state.virtualized, addr, false)?;
             }
         }
+        let effective_v = !is_debug_abstract
+            && csr.hypervisor()
+            && state.privilege != PrivilegeMode::Machine
+            && state.virtualized;
         if state.fp_state_enabled() && crate::csr::is_fp_csr(addr) {
+            if !is_debug_abstract && !csr.fp_state_not_off_in_mode(effective_v) {
+                return Err(crate::csr::CsrError::FpStateDisabled(addr));
+            }
             return state
                 .fp_csr_value(addr)
                 .ok_or(crate::csr::CsrError::InvalidAddress(addr));
@@ -1388,6 +1395,12 @@ impl RiscvCore {
                                 state.virtualized,
                                 addr,
                             )?;
+                        }
+                        if effective_v
+                            && owner_desc.tracks_vs()
+                            && !csr.vector_state_enabled_in_mode(true)
+                        {
+                            return Err(crate::csr::CsrError::PrivilegeViolation(addr));
                         }
                         let ctx = crate::ext::CsrAccessContext {
                             privilege: if is_debug_abstract {
@@ -1470,6 +1483,27 @@ impl RiscvCore {
             self.ext_states[owner] = prev;
         } else if in_place_undo {
             self.ext_states[owner].rollback_undo();
+        }
+    }
+
+    pub(crate) fn record_observed_ext_csr_deltas(&mut self) {
+        if !self.observation_demand {
+            return;
+        }
+        let Some((ext_index, ref before_state)) = self.observed_before_ext else {
+            return;
+        };
+        let Some(after_state) = self.ext_states.get(ext_index) else {
+            return;
+        };
+        let mut ext_csrs = Vec::new();
+        let mut ignored_vrf = Vec::new();
+        after_state.observe_delta(before_state.as_ref(), &mut ext_csrs, &mut ignored_vrf);
+        if !ext_csrs.is_empty() {
+            self.state.csr.ensure_observation(true);
+            for access in ext_csrs {
+                self.state.csr.record_observed_write_if_absent(access);
+            }
         }
     }
 
@@ -3447,6 +3481,15 @@ impl RiscvCore {
             }
         }
         if let Some(outcome) = outcome {
+            if self.observation_demand {
+                self.state.csr.record_observed_write(crate::csr::CsrAccess {
+                    addr: csr_addr,
+                    old_value: old_val,
+                    new_value: outcome.new_value,
+                    wrote: true,
+                });
+                self.record_observed_ext_csr_deltas();
+            }
             if owner_desc.tracks_vs() {
                 self.state.csr.mark_vs_dirty();
             }
@@ -3455,14 +3498,6 @@ impl RiscvCore {
                 owner_desc.tracks_xs(),
                 owner_desc.tracks_vs(),
             );
-            if self.observation_demand {
-                self.state.csr.record_observed_write(crate::csr::CsrAccess {
-                    addr: csr_addr,
-                    old_value: old_val,
-                    new_value: outcome.new_value,
-                    wrote: true,
-                });
-            }
         }
         if owner_desc.tracks_xs() {
             self.sync_extension_xs();

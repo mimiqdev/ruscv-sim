@@ -2138,6 +2138,7 @@ impl RiscvCore {
             journal.borrow_mut().extend(staged_effects);
         }
 
+        self.record_observed_ext_csr_deltas();
         self.state.csr.apply_side_effects_for(
             exec_outcome.side_effects,
             desc.tracks_xs(),
@@ -2261,6 +2262,7 @@ impl RiscvCore {
                     needs_full_flush,
                     vs_dirty,
                 } => {
+                    self.record_observed_ext_csr_deltas();
                     if vs_dirty && self.state.csr.vector_state_enabled() {
                         if self.observation_demand {
                             self.state.csr.ensure_observation(true);

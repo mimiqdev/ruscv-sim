@@ -335,7 +335,7 @@ def run_m4a_diff(
     # Invalidate any prior report before provisioning, binary validation, config
     # generation, or compilation so an early failure never leaves stale success evidence.
     (resolve_workdir(workdir) / "diff_m4a" / "report.json").unlink(missing_ok=True)
-    load_pins()
+    pins = load_pins()
     paths = provision_all(workdir, allow_network=not skip_provision)
     root = paths["workdir"]
     out_dir = root / "diff_m4a"
@@ -349,6 +349,13 @@ def run_m4a_diff(
         raise FileNotFoundError(f"missing GCC binary at {gcc_bin}")
     if not sim_bin.exists():
         raise FileNotFoundError(f"missing ruscv-sim binary at {sim_bin}")
+
+    expected_sail_version = str(pins["sail"]["version"]).strip()
+    sail_version = run_command([str(sail_bin), "--version"]).stdout.strip()
+    if sail_version != expected_sail_version:
+        raise RuntimeError(
+            f"Sail version mismatch: expected pinned {expected_sail_version!r}, got {sail_version!r}"
+        )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     tmpl = run_command([str(sail_bin), "--print-default-config"]).stdout
@@ -490,7 +497,6 @@ def run_m4a_diff(
     if not hupmm_neg_ok:
         raise AssertionError(f"HUPMM negative control failed: {hupmm_neg_reason}")
 
-    sail_version = run_command([str(sail_bin), "--version"]).stdout.strip()
     gcc_version = run_command([str(gcc_bin), "--version"]).stdout.splitlines()[0].strip()
     words = len(sail_sig.read_text(encoding="utf-8").splitlines())
     hupmm_words = len(hupmm_sail_sig.read_text(encoding="utf-8").splitlines())

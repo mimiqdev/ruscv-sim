@@ -1617,6 +1617,17 @@ fn vs_mode_vsetvli_and_nop_observations_record_vsstatus_and_virtualization() {
         hs_vle_t.effects.csr[hs_vsstatus_idx].new_value & (mstatus::VS | mstatus::SD),
         mstatus::VS_DIRTY | mstatus::SD
     );
+    let hs_vstart_idx = hs_vle_t
+        .effects
+        .csr
+        .iter()
+        .position(|c| c.addr == crate::ext::rvv::CSR_VSTART)
+        .expect("VSTART partial-progress write must be recorded");
+    assert!(
+        hs_vstart_idx < hs_mstatus_idx && hs_vstart_idx < hs_sepc_idx,
+        "VSTART must precede dirty status and trap-entry CSRs; got {:?}",
+        hs_vle_t.effects.csr
+    );
 
     // 5f. Partial `vle8.v` load access fault from VS trapping to M (`medeleg[5]=0`):
     //     implicit MSTATUS and VSSTATUS dirty transitions must precede MEPC and trap-entry MSTATUS.
@@ -1699,6 +1710,118 @@ fn vs_mode_vsetvli_and_nop_observations_record_vsstatus_and_virtualization() {
         m_vle_t.effects.csr[m_vsstatus_idx].new_value & (mstatus::VS | mstatus::SD),
         mstatus::VS_DIRTY | mstatus::SD
     );
+    let m_vstart_idx = m_vle_t
+        .effects
+        .csr
+        .iter()
+        .position(|c| c.addr == crate::ext::rvv::CSR_VSTART)
+        .expect("VSTART partial-progress write must be recorded");
+    assert!(
+        m_vstart_idx < m_mstatus_indices[0] && m_vstart_idx < m_mepc_idx,
+        "VSTART must precede dirty status and M-mode trap-entry CSRs; got {:?}",
+        m_vle_t.effects.csr
+    );
+
+    // 5g. VS-mode `vsetvli` and `csrrwi x0, vxsat, 1` must record extension CSR writes
+    //     in execution order: extension CSR -> implicit MSTATUS/VSSTATUS dirty -> MINSTRET -> MCYCLE,
+    //     and `csrrwi x0, vxsat, 1` must preserve `old_value: None` (suppressed read for rd=x0).
+    let csrrwi_x0_vxsat_1 = (0x009u32 << 20) | (1u32 << 15) | (0b101u32 << 12) | 0x73;
+    mem3.lock()
+        .unwrap()
+        .write_word(0x10, csrrwi_x0_vxsat_1)
+        .unwrap();
+    obs_core
+        .write_csr_as_machine(
+            machine::MSTATUS,
+            (obs_core.state().csr.mstatus() & !mstatus::VS) | mstatus::VS_INITIAL,
+        )
+        .unwrap();
+    obs_core
+        .write_csr_as_machine(
+            virtualization::VSSTATUS,
+            (obs_core.state().csr.vsstatus() & !mstatus::VS) | mstatus::VS_INITIAL,
+        )
+        .unwrap();
+    obs_core.state_mut().privilege = PrivilegeMode::Supervisor;
+    obs_core.state_mut().virtualized = true;
+    obs_core.state_mut().sync_csr_mode();
+    obs_core.state_mut().regs[7] = 6;
+    obs_core.state_mut().pc = 0xC; // vsetvli x0, x7, e8, m1
+    let vset_order_tr = obs_core.step_transition(true);
+    let Some(Observation::Commit(vset_order_c)) = vset_order_tr.observation else {
+        panic!("expected Commit for VS vsetvli");
+    };
+    let vset_addrs: Vec<u16> = vset_order_c.effects.csr.iter().map(|c| c.addr).collect();
+    let vset_vstart = vset_addrs
+        .iter()
+        .position(|&a| a == crate::ext::rvv::CSR_VSTART)
+        .expect("vsetvli clears vstart=2->0");
+    let vset_vl = vset_addrs
+        .iter()
+        .position(|&a| a == crate::ext::rvv::CSR_VL)
+        .expect("vsetvli updates vl=4->6");
+    let vset_mstatus = vset_addrs
+        .iter()
+        .position(|&a| a == machine::MSTATUS)
+        .expect("vsetvli dirties MSTATUS");
+    let vset_vsstatus = vset_addrs
+        .iter()
+        .position(|&a| a == virtualization::VSSTATUS)
+        .expect("vsetvli dirties VSSTATUS");
+    let vset_minstret = vset_addrs
+        .iter()
+        .position(|&a| a == machine::MINSTRET)
+        .expect("vsetvli increments MINSTRET");
+    let vset_mcycle = vset_addrs
+        .iter()
+        .position(|&a| a == machine::MCYCLE)
+        .expect("vsetvli increments MCYCLE");
+    assert!(
+        vset_vstart < vset_mstatus
+            && vset_vl < vset_mstatus
+            && vset_mstatus < vset_vsstatus
+            && vset_vsstatus < vset_minstret
+            && vset_minstret < vset_mcycle,
+        "vsetvli CSR order violated: {vset_addrs:?}"
+    );
+
+    obs_core
+        .write_csr_as_machine(
+            machine::MSTATUS,
+            (obs_core.state().csr.mstatus() & !mstatus::VS) | mstatus::VS_INITIAL,
+        )
+        .unwrap();
+    obs_core
+        .write_csr_as_machine(
+            virtualization::VSSTATUS,
+            (obs_core.state().csr.vsstatus() & !mstatus::VS) | mstatus::VS_INITIAL,
+        )
+        .unwrap();
+    obs_core.state_mut().privilege = PrivilegeMode::Supervisor;
+    obs_core.state_mut().virtualized = true;
+    obs_core.state_mut().sync_csr_mode();
+    obs_core.state_mut().pc = 0x10; // csrrwi x0, vxsat, 1
+    let vxsat_tr = obs_core.step_transition(true);
+    let Some(Observation::Commit(vxsat_c)) = vxsat_tr.observation else {
+        panic!("expected Commit for csrrwi x0, vxsat, 1");
+    };
+    let vxsat_addrs: Vec<u16> = vxsat_c.effects.csr.iter().map(|c| c.addr).collect();
+    assert_eq!(
+        vxsat_addrs,
+        vec![
+            crate::ext::rvv::CSR_VXSAT,
+            machine::MSTATUS,
+            virtualization::VSSTATUS,
+            machine::MINSTRET,
+            machine::MCYCLE,
+        ],
+        "csrrwi x0, vxsat, 1 must record VXSAT -> MSTATUS -> VSSTATUS -> MINSTRET -> MCYCLE"
+    );
+    assert_eq!(
+        vxsat_c.effects.csr[0].old_value, None,
+        "csrrwi with rd=x0 must preserve suppressed CSR read (old_value: None)"
+    );
+    assert_eq!(vxsat_c.effects.csr[0].new_value, 1);
 }
 
 #[test]
@@ -1718,7 +1841,16 @@ fn public_write_csr_enforces_dual_fs_vs_gates_and_propagates_dirty_in_vs_mode() 
     core.state_mut().virtualized = true;
     core.state_mut().sync_csr_mode();
 
-    // Public write_csr must reject both fcsr (0x003) and vxsat (0x009) without mutating state.
+    // Public read_csr and write_csr must both reject fcsr (0x003) and vxsat (0x009)
+    // when guest FS/VS is Off, without mutating state.
+    assert_eq!(
+        core.read_csr(0x003),
+        Err(crate::csr::CsrError::FpStateDisabled(0x003))
+    );
+    assert_eq!(
+        core.read_csr(0x009),
+        Err(crate::csr::CsrError::PrivilegeViolation(0x009))
+    );
     assert_eq!(
         core.write_csr(0x003, 1),
         Err(crate::csr::CsrError::FpStateDisabled(0x003))
@@ -1733,6 +1865,7 @@ fn public_write_csr_enforces_dual_fs_vs_gates_and_propagates_dirty_in_vs_mode() 
     // Machine-mode abstract access still bypasses guest gates and does not dirty guest status.
     core.write_csr_as_machine(0x003, 2).unwrap();
     assert_eq!(core.read_csr_as_machine(0x003).unwrap(), 2);
+    assert_eq!(core.read_csr_as_machine(0x009).unwrap(), 0);
     assert_eq!(core.state().csr.vsstatus() & (mstatus::FS | mstatus::SD), 0);
 
     // With both host and guest FS/VS = Initial, public write_csr succeeds and dirties both status CSRs.

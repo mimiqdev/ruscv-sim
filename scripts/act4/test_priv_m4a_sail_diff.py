@@ -239,8 +239,56 @@ class PrivM4ASailDiffTests(unittest.TestCase):
                 ),
                 stderr="",
             )
+            def fake_run_command(cmd: list[str], **_kwargs: object) -> mock.Mock:
+                if "--version" in cmd:
+                    return mock.Mock(returncode=0, stdout="0.17.1\n", stderr="")
+                return mock.Mock(returncode=0, stdout="{}", stderr="")
+
             with (
-                mock.patch.object(m4a, "load_pins"),
+                mock.patch.object(
+                    m4a, "load_pins", return_value={"sail": {"version": "0.17.1"}}
+                ),
+                mock.patch.object(
+                    m4a,
+                    "provision_all",
+                    return_value={
+                        "workdir": root,
+                        "sail_bin": sail_bin.parent,
+                        "gcc_bin": gcc_bin.parent,
+                    },
+                ),
+                mock.patch.object(m4a, "run_command", side_effect=fake_run_command),
+                mock.patch.object(m4a, "derive_priv_m4a_sail_config", return_value={}),
+                mock.patch.object(m4a, "compile_guest"),
+                mock.patch.object(m4a, "run_sail_signature", side_effect=fake_sail),
+                mock.patch.object(m4a, "run_ruscv_signature", return_value=fake_ok),
+            ):
+                with self.assertRaises(AssertionError):
+                    m4a.run_m4a_diff(root, sim_bin, skip_provision=True)
+            self.assertFalse(stale_report.exists())
+
+    def test_sail_version_mismatch_fails_before_compile_without_report(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "diff_m4a"
+            out_dir.mkdir(parents=True)
+            stale_report = out_dir / "report.json"
+            stale_report.write_text('{"exact_match": true}', encoding="utf-8")
+            sail_bin = root / "tools/sail/bin/sail_riscv_sim"
+            gcc_bin = root / "tools/gcc/bin/riscv64-unknown-elf-gcc"
+            sail_bin.parent.mkdir(parents=True)
+            gcc_bin.parent.mkdir(parents=True)
+            sail_bin.write_text("", encoding="utf-8")
+            gcc_bin.write_text("", encoding="utf-8")
+            sim_bin = root / "sim"
+            sim_bin.write_text("", encoding="utf-8")
+            compile_mock = mock.Mock()
+            with (
+                mock.patch.object(
+                    m4a, "load_pins", return_value={"sail": {"version": "0.17.1"}}
+                ),
                 mock.patch.object(
                     m4a,
                     "provision_all",
@@ -253,15 +301,14 @@ class PrivM4ASailDiffTests(unittest.TestCase):
                 mock.patch.object(
                     m4a,
                     "run_command",
-                    return_value=mock.Mock(returncode=0, stdout="{}", stderr=""),
+                    return_value=mock.Mock(returncode=0, stdout="0.17.0\n", stderr=""),
                 ),
-                mock.patch.object(m4a, "derive_priv_m4a_sail_config", return_value={}),
-                mock.patch.object(m4a, "compile_guest"),
-                mock.patch.object(m4a, "run_sail_signature", side_effect=fake_sail),
-                mock.patch.object(m4a, "run_ruscv_signature", return_value=fake_ok),
+                mock.patch.object(m4a, "compile_guest", compile_mock),
             ):
-                with self.assertRaises(AssertionError):
+                with self.assertRaises(RuntimeError) as ctx:
                     m4a.run_m4a_diff(root, sim_bin, skip_provision=True)
+            self.assertIn("Sail version mismatch", str(ctx.exception))
+            compile_mock.assert_not_called()
             self.assertFalse(stale_report.exists())
 
     def test_early_missing_sim_removes_stale_report(self) -> None:
