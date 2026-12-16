@@ -318,7 +318,9 @@ def evaluate_negative_control(
         valid_ref, ref_err = _validate_signature_file(sail_sig, expected_words=expected_words)
         if not valid_ref:
             return False, f"invalid reference signature: {ref_err}"
-        if not compare_signatures(sail_sig, neg_sig, expected_words=expected_words)[0]:
+        ref_words = [line.lower() for line in sail_sig.read_text(encoding="utf-8").splitlines()]
+        neg_words = [line.lower() for line in neg_sig.read_text(encoding="utf-8").splitlines()]
+        if ref_words != neg_words:
             return True, "signature-mismatch"
         return False, "negative control without --hypervisor unexpectedly matched Sail H"
     return (

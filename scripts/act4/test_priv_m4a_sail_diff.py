@@ -194,6 +194,12 @@ class PrivM4ASailDiffTests(unittest.TestCase):
             self.assertTrue(ok)
             self.assertEqual(reason, "signature-mismatch")
 
+            # Formatting-only differences (uppercase hex or CRLF) must NOT count as divergence.
+            ref.write_bytes(b"00000000000000ab\n00000000000000cd\n")
+            neg.write_bytes(b"00000000000000AB\r\n00000000000000CD\r\n")
+            ok, _ = m4a.evaluate_negative_control(guest_pass, ref, neg, expected_words=2)
+            self.assertFalse(ok)
+
     def test_compare_signatures_rejects_missing_file_after_unlink(self) -> None:
         import tempfile
 

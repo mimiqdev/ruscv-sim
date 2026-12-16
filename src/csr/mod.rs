@@ -1126,6 +1126,24 @@ impl CsrFile {
         self.mark_fs_dirty_in_mode(self.virtualized);
     }
 
+    /// True when custom extension state (`XS`) is visible to VS/VU-mode under `Smstateen`/`Ssstateen`.
+    #[inline]
+    pub(crate) fn guest_custom_xs_visible(&self) -> bool {
+        !self.ssstateen
+            || ((self.csrs.mstateen[0] & stateen::C) != 0
+                && (self.csrs.hstateen[0] & stateen::C) != 0)
+    }
+
+    /// Guest-visible `XS` summary bits for `vsstatus.XS` / `vsstatus.SD`.
+    #[inline]
+    pub(crate) fn guest_xs_bits(&self) -> u8 {
+        if self.guest_custom_xs_visible() {
+            self.xs_bits
+        } else {
+            0
+        }
+    }
+
     /// Re-synthesizes read-only `mstatus.XS`/`SD` (and `vsstatus.XS`/`SD` when `hypervisor`).
     pub(crate) fn sync_xs_sd(&mut self) {
         let status = self.csrs.mstatus;
@@ -1534,6 +1552,9 @@ impl CsrFile {
                 self.ssstateen = false;
                 self.pending_fast_cache_invalidation = true;
             }
+        }
+        if self.hypervisor {
+            self.sync_xs_sd();
         }
     }
 
@@ -2288,10 +2309,11 @@ impl CsrFile {
 
     fn legal_vsstatus(&self, _old: u64, value: u64) -> u64 {
         let next = value & self.writable_sstatus();
-        let xs_bits = u64::from(self.xs_bits & 0b11) << mstatus::XS_SHIFT;
+        let guest_xs = self.guest_xs_bits();
+        let xs_bits = u64::from(guest_xs & 0b11) << mstatus::XS_SHIFT;
         next | mstatus::UXL_2
             | xs_bits
-            | Self::sd_field(self.fp_enabled, self.has_vector_vs(), next, self.xs_bits)
+            | Self::sd_field(self.fp_enabled, self.has_vector_vs(), next, guest_xs)
     }
 
     /// Legalize a write of `value` through `addr` in `virtualized` context.
@@ -3235,10 +3257,13 @@ impl CsrFile {
             .view_at_mode(self.privilege, v, addr)
             .ok_or(CsrError::InvalidAddress(addr))?;
         let resolved = self.resolve_csr_addr(v, addr);
+        let mut resync_vsstatus_xs = false;
         if !self.is_read_only_zero(resolved) {
             let (target, legal) = self.legalize_mode(v, addr, value);
             self.record_csr_write_side_effects(target, legal);
             self.csrs.set(target, legal);
+            resync_vsstatus_xs =
+                self.hypervisor && matches!(target, machine::MSTATEEN0 | hypervisor::HSTATEEN0);
         }
         let new_value = self.view_at_mode(self.privilege, v, addr).unwrap_or(0);
         if let Some(writes) = &mut self.observed_writes {
@@ -3248,6 +3273,9 @@ impl CsrFile {
                 new_value,
                 wrote: true,
             });
+        }
+        if resync_vsstatus_xs {
+            self.sync_xs_sd();
         }
         Ok(new_value)
     }

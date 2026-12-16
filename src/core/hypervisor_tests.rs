@@ -1905,3 +1905,232 @@ fn public_write_csr_enforces_dual_fs_vs_gates_and_propagates_dirty_in_vs_mode() 
         mstatus::VS_DIRTY | mstatus::SD
     );
 }
+
+#[test]
+fn guest_vsstatus_xs_and_sd_respect_stateen_c_gates_and_read_side_effect_order() {
+    use crate::core::observation::{Observation, VectorRegisterWrite};
+    use crate::ext::{CsrAccessContext, CsrWriteOutcome, ExtensionStatus};
+    use crate::memory::MemoryInterface;
+
+    const CUSTOM_U_CSR: u16 = 0x800;
+
+    #[derive(Clone, Debug)]
+    struct SideEffectCsrState {
+        val: u64,
+    }
+
+    impl ExtensionState for SideEffectCsrState {
+        fn clone_box(&self) -> Box<dyn ExtensionState> {
+            Box::new(self.clone())
+        }
+
+        fn xs_status(&self) -> ExtensionStatus {
+            if self.val == 0 {
+                ExtensionStatus::Initial
+            } else {
+                ExtensionStatus::Dirty
+            }
+        }
+
+        fn observe_delta(
+            &self,
+            before: &dyn ExtensionState,
+            csr_writes: &mut Vec<crate::csr::CsrAccess>,
+            _vrf_writes: &mut Vec<VectorRegisterWrite>,
+        ) {
+            let Some(before) = before.as_any().downcast_ref::<SideEffectCsrState>() else {
+                return;
+            };
+            if before.val != self.val && !csr_writes.iter().any(|c| c.addr == CUSTOM_U_CSR) {
+                csr_writes.push(crate::csr::CsrAccess {
+                    addr: CUSTOM_U_CSR,
+                    old_value: Some(before.val),
+                    new_value: self.val,
+                    wrote: true,
+                });
+            }
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    #[derive(Debug)]
+    struct SideEffectCsrExt {
+        desc: ExtensionDescriptor,
+    }
+
+    impl IsaExtension for SideEffectCsrExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.desc
+        }
+
+        fn init_state(&self) -> Box<dyn ExtensionState> {
+            Box::new(SideEffectCsrState { val: 0 })
+        }
+
+        fn inspect_csr(
+            &self,
+            state: &dyn ExtensionState,
+            addr: u16,
+            _ctx: CsrAccessContext,
+        ) -> Result<u64, crate::csr::CsrError> {
+            if addr == CUSTOM_U_CSR {
+                Ok(state
+                    .as_any()
+                    .downcast_ref::<SideEffectCsrState>()
+                    .unwrap()
+                    .val)
+            } else {
+                Err(crate::csr::CsrError::InvalidAddress(addr))
+            }
+        }
+
+        fn read_csr(
+            &self,
+            state: &mut dyn ExtensionState,
+            addr: u16,
+            _ctx: CsrAccessContext,
+        ) -> Result<u64, crate::csr::CsrError> {
+            if addr == CUSTOM_U_CSR {
+                let st = state
+                    .as_any_mut()
+                    .downcast_mut::<SideEffectCsrState>()
+                    .unwrap();
+                let old = st.val;
+                st.val = st.val.wrapping_add(1);
+                Ok(old)
+            } else {
+                Err(crate::csr::CsrError::InvalidAddress(addr))
+            }
+        }
+
+        fn write_csr(
+            &self,
+            state: &mut dyn ExtensionState,
+            addr: u16,
+            value: u64,
+            _ctx: CsrAccessContext,
+        ) -> Result<CsrWriteOutcome, crate::csr::CsrError> {
+            if addr == CUSTOM_U_CSR {
+                let st = state
+                    .as_any_mut()
+                    .downcast_mut::<SideEffectCsrState>()
+                    .unwrap();
+                st.val = value;
+                Ok(CsrWriteOutcome {
+                    new_value: value,
+                    side_effects: crate::csr::CsrSideEffects {
+                        xs_status_changed: true,
+                        ..crate::csr::CsrSideEffects::default()
+                    },
+                })
+            } else {
+                Err(crate::csr::CsrError::InvalidAddress(addr))
+            }
+        }
+    }
+
+    let ext = Arc::new(SideEffectCsrExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("custom.stateen_xs", "1.0"),
+            class: ExtensionClass::Custom,
+            encodings: vec![],
+            csrs: vec![CsrRange::single(CUSTOM_U_CSR)],
+            has_state: true,
+            context_status: ContextStatusClass::UserCustomXs,
+            program_buffer_eligible: false,
+            budget: TransactionBudget::ZERO,
+        },
+    });
+
+    let mem = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    // 0x0: csrrs x5, 0x800, x0 (read-only Zicsr with read side effect)
+    let csrrs_x5_800_x0 = (u32::from(CUSTOM_U_CSR) << 20) | (0b010u32 << 12) | (5u32 << 7) | 0x73;
+    mem.lock()
+        .unwrap()
+        .write_word(0x0, csrrs_x5_800_x0)
+        .unwrap();
+
+    let mut core = RiscvCore::new(mem.clone(), mem);
+    core.set_ssstateen(true).unwrap();
+    core.set_hypervisor(true).unwrap();
+    core.set_extensions(vec![ext], CompositionRoute::Bounded)
+        .unwrap();
+    core.reset(0x0, 0x0);
+
+    // 1. mstateen0.C = 1, hstateen0.C = 0: HS mutates custom CSR -> mstatus.XS=Dirty/SD=1,
+    //    but guest vsstatus.XS and vsstatus.SD must stay 0 (host custom state is inaccessible to VS).
+    core.write_csr_as_machine(machine::MSTATEEN0, crate::csr::stateen::C)
+        .unwrap();
+    core.write_csr_as_machine(hypervisor::HSTATEEN0, 0).unwrap();
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().virtualized = false;
+    core.state_mut().sync_csr_mode();
+    core.write_csr(CUSTOM_U_CSR, 42).unwrap();
+    assert_eq!(
+        core.read_csr_as_machine(machine::MSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
+        mstatus::XS_DIRTY | mstatus::SD
+    );
+    assert_eq!(
+        core.read_csr_as_machine(virtualization::VSSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
+        0,
+        "vsstatus must not expose host custom XS/SD when hstateen0.C == 0"
+    );
+    core.state_mut().virtualized = true;
+    core.state_mut().sync_csr_mode();
+    assert_eq!(
+        core.read_csr(supervisor::SSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
+        0,
+        "VS sstatus read must not expose host custom XS/SD when hstateen0.C == 0"
+    );
+
+    // 2. Enabling hstateen0.C = 1 makes XS/SD visible to VS; clearing mstateen0.C = 0 hides it again.
+    core.write_csr_as_machine(hypervisor::HSTATEEN0, crate::csr::stateen::C)
+        .unwrap();
+    assert_eq!(
+        core.read_csr(supervisor::SSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
+        mstatus::XS_DIRTY | mstatus::SD
+    );
+    core.write_csr_as_machine(machine::MSTATEEN0, 0).unwrap();
+    assert_eq!(
+        core.read_csr(supervisor::SSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
+        0,
+        "VS sstatus must hide XS/SD when mstateen0.C == 0"
+    );
+
+    // 3. Re-enable both C gates, reset custom state to 0 (Initial), and execute `csrrs x5, 0x800, x0`
+    //    in VS mode: read-side-effecting CSR mutation must appear BEFORE MSTATUS/VSSTATUS/MINSTRET/MCYCLE.
+    core.write_csr_as_machine(machine::MSTATEEN0, crate::csr::stateen::C)
+        .unwrap();
+    core.write_csr_as_machine(hypervisor::HSTATEEN0, crate::csr::stateen::C)
+        .unwrap();
+    core.write_csr_as_machine(CUSTOM_U_CSR, 0).unwrap();
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().virtualized = true;
+    core.state_mut().sync_csr_mode();
+    core.state_mut().pc = 0x0;
+    let tr = core.step_transition(true);
+    let Some(Observation::Commit(c)) = tr.observation else {
+        panic!("expected Commit for read-side-effecting csrrs x5, 0x800, x0");
+    };
+    let addrs: Vec<u16> = c.effects.csr.iter().map(|w| w.addr).collect();
+    assert_eq!(
+        addrs,
+        vec![
+            CUSTOM_U_CSR,
+            machine::MSTATUS,
+            virtualization::VSSTATUS,
+            machine::MINSTRET,
+            machine::MCYCLE,
+        ],
+        "read-side-effecting custom CSR must be recorded before MSTATUS/VSSTATUS/MINSTRET/MCYCLE"
+    );
+    assert_eq!(c.effects.csr[0].old_value, Some(0));
+    assert_eq!(c.effects.csr[0].new_value, 1);
+}

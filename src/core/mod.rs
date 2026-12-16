@@ -1365,8 +1365,20 @@ impl RiscvCore {
                     || addr == crate::csr::supervisor::SSTATUS
                     || (csr.hypervisor() && addr == crate::csr::virtualization::VSSTATUS)
                 {
-                    let live_xs = Self::compute_xs_bits_from(extensions, ext_states);
-                    if live_xs != csr.xs_bits() {
+                    let is_vsstatus = csr.hypervisor()
+                        && (addr == crate::csr::virtualization::VSSTATUS
+                            || (effective_v && addr == crate::csr::supervisor::SSTATUS));
+                    let live_xs = if is_vsstatus && !csr.guest_custom_xs_visible() {
+                        0
+                    } else {
+                        Self::compute_xs_bits_from(extensions, ext_states)
+                    };
+                    let stored_xs = if is_vsstatus {
+                        csr.guest_xs_bits()
+                    } else {
+                        csr.xs_bits()
+                    };
+                    if live_xs != stored_xs {
                         val = (val & !crate::csr::mstatus::XS)
                             | (u64::from(live_xs) << crate::csr::mstatus::XS_SHIFT);
                         let fs_dirty =
@@ -1428,6 +1440,11 @@ impl RiscvCore {
     }
 
     /// Reads any architectural or extension CSR with current-privilege checks.
+    ///
+    /// Enforces privilege/delegation rules, `Smstateen`/`Ssstateen` custom gates,
+    /// `FS` gates on FP CSRs, and guest (`V=1`) `VS` gates on vector CSRs.
+    /// Non-virtualized (`V=0`) vector CSR inspection remains permitted for host/test
+    /// introspection (use `read_csr_as_machine` for unrestricted M-mode abstract reads).
     pub fn read_csr(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
         Self::read_csr_parts(
             &self.state,
@@ -3498,6 +3515,8 @@ impl RiscvCore {
                 owner_desc.tracks_xs(),
                 owner_desc.tracks_vs(),
             );
+        } else if self.observation_demand {
+            self.record_observed_ext_csr_deltas();
         }
         if owner_desc.tracks_xs() {
             self.sync_extension_xs();
