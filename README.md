@@ -75,7 +75,7 @@ cargo run --release -- run program.elf --rbb-port 9824 --halted
 | `--svnapot` | Enable `Svnapot` 1.0 64 KiB contiguous NAPOT leaf PTEs (`N = 1`, `ppn[3:0] = 0b1000` at level 0; default `false`) |
 | `--ssstateen` | Enable `Smstateen`/`Ssstateen` 1.0 state enable CSRs (`mstateen0..3`, `sstateen0..3`, `SE0`/`ENVCFG` gating; default `false`) |
 | `--sscofpmf` | Enable `Sscofpmf` 1.0 count overflow & privilege-mode filtering (`scountovf`, `mhpmevent3..31`, `LCOFI` interrupt 13; default `false`) |
-| `--hypervisor` | Enable `H` Hypervisor 1.0 virtualization state, `h*`/`vs*` CSRs, two-stage G-stage translation (`hgatp` `Sv39x4`/`Sv48x4`/`Sv57x4`), `hfence.*`/`hinval.*`/`hlv.*`/`hsv.*`, traps & delegation, and `V`-mode `xRET` (default `false`) |
+| `--hypervisor` | Enable `H` Hypervisor 1.0 virtualization state, `h*`/`vs*` CSRs, two-stage G-stage translation (`hgatp` `Sv39x4`/`Sv48x4`/`Sv57x4`), `hfence.*`/`hlv.*`/`hlvx.*`/`hsv.*` (`hinval.*` additionally requires `--svinval`), traps & delegation, and `V`-mode `xRET` (default `false`) |
 | `--rvv` | Enable the ratified RISC-V Vector 1.0 (`V`) extension (default `VLEN = 128`) |
 | `--vlen <BITS>` | Set RVV `VLEN` in bits (power of two in `128..=65536`, default `128`; requires `--rvv` or `--isa rva23u64`) |
 | `--zvbb` | Enable the ratified `Zvbb` 1.0 (Vector Basic Bit-Manipulation) sub-extension (requires `--rvv` or `--isa rva23u64`) |

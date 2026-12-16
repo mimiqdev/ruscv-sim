@@ -2166,7 +2166,7 @@ impl RiscvCore {
             check_mode,
         ) {
             Ok(paddr) => Ok(paddr),
-            Err(DeferredTranslationError::Trap(cause, _, extra)) => {
+            Err(DeferredTranslationError::Trap(cause, _, mut extra)) => {
                 let cbo_cause = match cause {
                     ExceptionCause::LoadPageFault | ExceptionCause::StorePageFault => {
                         ExceptionCause::StorePageFault
@@ -2176,6 +2176,12 @@ impl RiscvCore {
                     }
                     _ => ExceptionCause::StoreAccessFault,
                 };
+                if matches!(cbo_cause, ExceptionCause::StoreGuestPageFault) && extra.tinst == 0 {
+                    // Explicit G-stage fault: preserve the original byte offset of `va`
+                    // within the 64-byte cache block in `tval2` (`gpa >> 2`), while leaving
+                    // implicit VS-stage PTE walk faults (`tinst != 0`) untouched.
+                    extra.tval2 |= (va & 63) >> 2;
+                }
                 Err(self.enter_trap_with_extra(
                     Trap::Exception(cbo_cause),
                     faulting_pc,

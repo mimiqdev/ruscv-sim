@@ -4503,19 +4503,6 @@ impl RiscvCore {
             Err(outcome) => return outcome,
         };
 
-        if let Some(window) = self.ram_window.or(self.physical_storage_alignment) {
-            if let Err(outcome) = self.check_ram_span_with_extra(
-                window,
-                (va, pa, width),
-                access_fault,
-                pc_before,
-                extra,
-                instruction,
-            ) {
-                return outcome;
-            }
-        }
-
         let Some(issued) = pa.checked_sub(self.base_addr) else {
             return self.enter_trap_with_extra(
                 Trap::Exception(access_fault),

@@ -821,3 +821,152 @@ fn public_elf_vs_mode_two_stage_sv57x4_instruction_and_store_guest_page_faults()
     .unwrap();
     assert_eq!(res.exit_code, 0);
 }
+
+#[test]
+fn public_elf_hlv_hsv_clint_mmio_and_cbo_zero_gpf_mtval2_native_and_tlm() {
+    const G_ROOT: u64 = BASE + 0x1_0000;
+    const CLINT_MTIMECMP: u64 = 0x0200_4000;
+    const CBO_ZERO_A1: u32 = 0x0045_a00f; // cbo.zero (a1)
+    let hlv_d =
+        |rd: u32, rs1: u32| -> u32 { (0x36u32 << 25) | (rs1 << 15) | (4 << 12) | (rd << 7) | 0x73 };
+    let hsv_d = |rs2: u32, rs1: u32| -> u32 {
+        (0x37u32 << 25) | (rs2 << 20) | (rs1 << 15) | (4 << 12) | 0x73
+    };
+
+    let mut code = Vec::new();
+    let j_main_idx = code.len();
+    code.push(0);
+
+    // M-mode trap handler: record mcause/mtval/mtval2/mtinst into x20..x23,
+    // clear MPRV|MPV in mstatus, advance mepc += 4, return via mret.
+    let trap_pc = BASE + (code.len() * 4) as u64;
+    code.push(csrr(20, machine::MCAUSE));
+    code.push(csrr(21, machine::MTVAL));
+    code.push(csrr(22, machine::MTVAL2));
+    code.push(csrr(23, machine::MTINST));
+    code.push(csrr(24, machine::MEPC));
+    code.push(addi(24, 24, 4));
+    code.push(csrw(machine::MEPC, 24));
+    // Clear MPRV (bit 17), MPV (bit 39), and set MPP = M (3 << 11) so mret returns to M-mode.
+    push_li64(&mut code, 24, 3 << mstatus::MPP_SHIFT);
+    code.push(csrw(machine::MSTATUS, 24));
+    code.push(mret());
+
+    let main_idx = code.len();
+    code[j_main_idx] = jal(0, ((main_idx - j_main_idx) * 4) as i32);
+
+    push_li64(&mut code, 5, trap_pc);
+    code.push(csrw(machine::MTVEC, 5));
+    // Unrestricted PMP0 covering all physical addresses (RWX).
+    push_li64(&mut code, 5, u64::MAX);
+    code.push(csrw(machine::PMPADDR0, 5));
+    push_li64(&mut code, 5, 0x1F);
+    code.push(csrw(machine::PMPCFG0, 5));
+    // Both translation stages Bare, SPVP=1.
+    code.push(csrw(virtualization::VSATP, 0));
+    code.push(csrw(hypervisor::HGATP, 0));
+    push_li64(&mut code, 5, hstatus::SPVP);
+    code.push(csrw(hypervisor::HSTATUS, 5));
+
+    // 1. Aligned HLV.D + HSV.D on CLINT mtimecmp MMIO (0x0200_4000).
+    push_li64(&mut code, 10, CLINT_MTIMECMP);
+    code.push(addi(20, 0, -1));
+    code.push(hlv_d(5, 10));
+    // Verify no trap (x20 == -1) and value == -1 (default mtimecmp).
+    code.push(addi(6, 0, -1));
+    let ok1 = code.len();
+    code.push(beq(20, 6, 0));
+    push_halt_tohost(&mut code, 3);
+    patch_branch_here(&mut code, ok1, beq);
+    let ok2 = code.len();
+    code.push(beq(5, 6, 0));
+    push_halt_tohost(&mut code, 5);
+    patch_branch_here(&mut code, ok2, beq);
+
+    code.push(addi(6, 0, 42));
+    code.push(hsv_d(6, 10));
+    code.push(addi(7, 0, -1));
+    let ok3 = code.len();
+    code.push(beq(20, 7, 0));
+    push_halt_tohost(&mut code, 7);
+    patch_branch_here(&mut code, ok3, beq);
+
+    code.push(ld(8, 10, 0));
+    let ok4 = code.len();
+    code.push(beq(8, 6, 0));
+    push_halt_tohost(&mut code, 9);
+    patch_branch_here(&mut code, ok4, beq);
+
+    code.push(hlv_d(9, 10));
+    let ok5 = code.len();
+    code.push(beq(9, 6, 0));
+    push_halt_tohost(&mut code, 11);
+    patch_branch_here(&mut code, ok5, beq);
+
+    // 2. cbo.zero (a1) with nonzero cache-block offset 0x3c under vsatp=Bare + hgatp=Sv39x4 (unmapped):
+    //    must report mcause=23, mtval=0x1000_203c, mtval2=0x0400_080f, mtinst=0.
+    push_li64(&mut code, 5, 1 << 7); // CBZE
+    code.push(csrw(machine::MENVCFG, 5));
+    code.push(csrw(hypervisor::HENVCFG, 5));
+    push_li64(&mut code, 5, (8u64 << 60) | (G_ROOT >> 12));
+    code.push(csrw(hypervisor::HGATP, 5));
+    code.push(csrw(virtualization::VSATP, 0));
+    push_li64(&mut code, 11, 0x1000_203c); // a1
+    push_li64(
+        &mut code,
+        5,
+        mstatus::MPRV | mstatus::MPV | (1 << mstatus::MPP_SHIFT),
+    );
+    code.push(csrw(machine::MSTATUS, 5));
+    code.push(CBO_ZERO_A1);
+
+    code.push(addi(12, 0, 23));
+    let ok6 = code.len();
+    code.push(beq(20, 12, 0));
+    push_halt_tohost(&mut code, 13);
+    patch_branch_here(&mut code, ok6, beq);
+
+    push_li64(&mut code, 12, 0x1000_203c);
+    let ok7 = code.len();
+    code.push(beq(21, 12, 0));
+    push_halt_tohost(&mut code, 15);
+    patch_branch_here(&mut code, ok7, beq);
+
+    push_li64(&mut code, 12, 0x0400_080f);
+    let ok8 = code.len();
+    code.push(beq(22, 12, 0));
+    push_halt_tohost(&mut code, 17);
+    patch_branch_here(&mut code, ok8, beq);
+
+    let ok9 = code.len();
+    code.push(beq(23, 0, 0));
+    push_halt_tohost(&mut code, 19);
+    patch_branch_here(&mut code, ok9, beq);
+
+    push_halt_tohost(&mut code, 1);
+
+    let elf_bytes = elf::elf_with_placement(&code, 0, BASE, Some(TOHOST), 0x2_0000);
+    let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
+    for use_tlm in [false, true] {
+        let mut cfg = MachineConfig::new(PlatformKind::Native)
+            .with_hypervisor(true)
+            .with_max_paging_mode(MaxPagingMode::Sv39)
+            .with_pmp_entries(PmpEntries::Sixteen);
+        cfg.isa = IsaProfile::Rva23Scalar;
+        if use_tlm {
+            cfg.transport = Transport::tlm(Arc::new(ZeroDelayRam::new()));
+        }
+        let res = load_and_run_image_with_config_and_rx(
+            Arc::clone(&image),
+            cfg,
+            Some(100_000),
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.exit_code, 0, "failed with use_tlm={use_tlm}");
+    }
+}
