@@ -845,6 +845,20 @@ pub struct CsrSideEffects {
     pub vs_status_changed: bool,
 }
 
+/// Explicit capability overrides on a standalone [`CsrFile`], preserving override
+/// provenance across [`CsrFile::set_isa`] profile switches.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct CsrCapabilityOverrides {
+    max_paging: Option<crate::isa::MaxPagingMode>,
+    pmp_entries: Option<crate::isa::PmpEntries>,
+    pointer_masking: Option<bool>,
+    svinval: Option<bool>,
+    svnapot: Option<bool>,
+    ssstateen: Option<bool>,
+    sscofpmf: Option<bool>,
+    hypervisor: Option<bool>,
+}
+
 /// Control and Status Register File
 #[derive(Debug, Clone)]
 pub struct CsrFile {
@@ -923,6 +937,8 @@ pub struct CsrFile {
     sscofpmf: bool,
     /// True when `H` Hypervisor 1.0 (`V` state, `h*`/`vs*` CSRs) is enabled.
     hypervisor: bool,
+    /// Provenance of explicit capability overrides so `set_isa` preserves them.
+    capability_overrides: CsrCapabilityOverrides,
     /// Monotonic counter bumped on effective PMP CSR or capability changes.
     pmp_epoch: u64,
     /// Latched when a routed CSR bank write signals `invalidate_fast_cache`.
@@ -967,6 +983,7 @@ impl CsrFile {
             ssstateen: false,
             sscofpmf: false,
             hypervisor: false,
+            capability_overrides: CsrCapabilityOverrides::default(),
             pmp_epoch: 0,
             pending_fast_cache_invalidation: false,
         }
@@ -1273,42 +1290,33 @@ impl CsrFile {
     /// [`Self::set_isa_with_capabilities`]).
     #[allow(dead_code)]
     pub(crate) fn set_isa(&mut self, isa: crate::isa::IsaProfile) {
-        let isa_changed = self.installed_isa != Some(isa);
-        let prev = self
-            .installed_isa
-            .unwrap_or(crate::isa::IsaProfile::Rv64ima);
-        let pointer_masking =
-            if isa_changed && self.pointer_masking == prev.default_pointer_masking() {
-                isa.default_pointer_masking()
-            } else {
-                self.pointer_masking
-            };
-        let max_paging = if isa_changed && self.max_paging_mode == prev.default_max_paging_mode() {
-            isa.default_max_paging_mode()
-        } else {
-            self.max_paging_mode
-        };
-        if isa_changed {
-            if self.pmp_entries == prev.default_pmp_entries() {
-                self.set_pmp_entries(isa.default_pmp_entries());
-            }
-            if self.svinval == prev.default_svinval() {
-                self.set_svinval(isa.default_svinval());
-            }
-            if self.svnapot == prev.default_svnapot() {
-                self.set_svnapot(isa.default_svnapot());
-            }
-            if self.ssstateen == prev.default_ssstateen() {
-                self.set_ssstateen(isa.default_ssstateen());
-            }
-            if self.sscofpmf == prev.default_sscofpmf() {
-                self.set_sscofpmf(isa.default_sscofpmf());
-            }
-            if self.hypervisor == prev.default_hypervisor() {
-                self.set_hypervisor(isa.default_hypervisor());
-            }
-        }
+        let overrides = self.capability_overrides;
+        let max_paging = overrides
+            .max_paging
+            .unwrap_or_else(|| isa.default_max_paging_mode());
+        let pointer_masking = overrides
+            .pointer_masking
+            .unwrap_or_else(|| isa.default_pointer_masking());
+        let pmp_entries = overrides
+            .pmp_entries
+            .unwrap_or_else(|| isa.default_pmp_entries());
+        let svinval = overrides.svinval.unwrap_or_else(|| isa.default_svinval());
+        let svnapot = overrides.svnapot.unwrap_or_else(|| isa.default_svnapot());
+        let ssstateen = overrides
+            .ssstateen
+            .unwrap_or_else(|| isa.default_ssstateen());
+        let sscofpmf = overrides.sscofpmf.unwrap_or_else(|| isa.default_sscofpmf());
+        let hypervisor = overrides
+            .hypervisor
+            .unwrap_or_else(|| isa.default_hypervisor());
+        self.set_pmp_entries(pmp_entries);
+        self.set_svinval(svinval);
+        self.set_svnapot(svnapot);
+        self.set_ssstateen(ssstateen);
+        self.set_sscofpmf(sscofpmf);
+        self.set_hypervisor(hypervisor);
         self.set_isa_with_capabilities(isa, max_paging, pointer_masking);
+        self.capability_overrides = overrides;
     }
 
     /// Install the Machine-selected ISA profile together with its authoritative
@@ -1393,6 +1401,7 @@ impl CsrFile {
     /// Configures the maximum `satp.MODE` accepted by this CSR file, sanitizing
     /// `satp` back to `Bare` if its current `MODE` exceeds `mode`.
     pub fn set_max_paging_mode(&mut self, mode: crate::isa::MaxPagingMode) {
+        self.capability_overrides.max_paging = Some(mode);
         if self.max_paging_mode != mode {
             self.max_paging_mode = mode;
             self.translation_epoch = self.translation_epoch.wrapping_add(1);
@@ -1412,6 +1421,7 @@ impl CsrFile {
     /// Disabling PMP clears any stored `pmpcfg*`/`pmpaddr*` entries; changing the
     /// capability bumps `translation_epoch`/`pmp_epoch` and flags fast-cache invalidation.
     pub fn set_pmp_entries(&mut self, entries: crate::isa::PmpEntries) {
+        self.capability_overrides.pmp_entries = Some(entries);
         if self.pmp_entries != entries {
             self.pmp_entries = entries;
             if !entries.is_enabled() {
@@ -1450,6 +1460,7 @@ impl CsrFile {
     /// `translation_epoch`; any capability change bumps `translation_epoch`
     /// and latches fast-cache invalidation.
     pub fn set_pointer_masking(&mut self, enabled: bool) {
+        self.capability_overrides.pointer_masking = Some(enabled);
         let pmm_nonzero = !enabled
             && ((self.csrs.menvcfg & envcfg::PMM) != 0
                 || (self.csrs.senvcfg & envcfg::PMM) != 0
@@ -1477,6 +1488,7 @@ impl CsrFile {
 
     /// Configures `Svinval` capability (`sinval.vma`, `sfence.w.inval`, `sfence.inval.ir`).
     pub fn set_svinval(&mut self, enabled: bool) {
+        self.capability_overrides.svinval = Some(enabled);
         if self.svinval != enabled {
             self.svinval = enabled;
             self.pending_fast_cache_invalidation = true;
@@ -1492,6 +1504,7 @@ impl CsrFile {
     /// Configures `Svnapot` capability, bumping `translation_epoch` and latching
     /// fast-cache invalidation when the capability changes.
     pub fn set_svnapot(&mut self, enabled: bool) {
+        self.capability_overrides.svnapot = Some(enabled);
         if self.svnapot != enabled {
             self.svnapot = enabled;
             self.translation_epoch = self.translation_epoch.wrapping_add(1);
@@ -1588,6 +1601,7 @@ impl CsrFile {
     /// the target capability (clearing all stateen state when disabled, or
     /// re-legalizing imported values when enabled).
     pub fn set_ssstateen(&mut self, enabled: bool) {
+        self.capability_overrides.ssstateen = Some(enabled);
         if enabled {
             let high_mask = if self.hypervisor { stateen::SE_HIGH } else { 0 };
             self.csrs.mstateen[0] &= self.mstateen0_writable_mask();
@@ -1638,6 +1652,7 @@ impl CsrFile {
     /// `mhpmevent3..31`, bits `[31:3]` of `*counteren`, and bit 13 `LCOFI` in
     /// `mideleg`/`mie`/`mip` when disabled).
     pub fn set_sscofpmf(&mut self, enabled: bool) {
+        self.capability_overrides.sscofpmf = Some(enabled);
         if enabled {
             self.csrs.mcountinhibit &= MCOUNTINHIBIT_MASK;
             self.csrs.mcounteren &= COUNTEREN_MASK_SSCOFPMF;
@@ -1700,6 +1715,7 @@ impl CsrFile {
     /// all `h*`, `vs*`, and M-mode hypervisor CSRs (`mstatus.MPV`/`GVA`, `mtval2`,
     /// `mtinst`, `mideleg[2,6,10]`, `mstateen1..3`, `mhpmevent` `VSINH`/`VUINH`).
     pub fn set_hypervisor(&mut self, enabled: bool) {
+        self.capability_overrides.hypervisor = Some(enabled);
         let was_hypervisor = self.hypervisor;
         if enabled {
             self.hypervisor = true;

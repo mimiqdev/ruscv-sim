@@ -419,13 +419,60 @@ fn rva23s64_preset_capabilities_and_legacy_profiles_preserved() {
     .unwrap();
     assert!(fake_reg.has_vector_vs());
 
+    // Exact forged `rvv@1.0` custom extension must be rejected (cannot displace built-in RVV).
+    let forged_rvv_v1: Arc<dyn IsaExtension> = Arc::new(FakeRvvExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("rvv", "1.0"),
+            class: ExtensionClass::Custom,
+            encodings: vec![],
+            csrs: vec![],
+            has_state: false,
+            context_status: ContextStatusClass::None,
+            program_buffer_eligible: false,
+            budget: TransactionBudget::ZERO,
+        },
+    });
+    assert!(matches!(
+        ExtensionRegistry::build(
+            IsaProfile::Rva23S64,
+            CompositionRoute::Bounded,
+            vec![forged_rvv_v1],
+        ),
+        Err(ruscv_sim::ext::ExtensionConfigError::DuplicateExtensionId(
+            _
+        ))
+    ));
+
+    // Convenience constructors must honor Rva23S64's default capabilities (H, Svinval, Ssstateen, Sscofpmf).
+    assert!(ruscv_sim::ext::oracle::is_base_csr_occupied(
+        IsaProfile::Rva23S64,
+        0x600
+    ));
+    let default_s64_reg =
+        ExtensionRegistry::build(IsaProfile::Rva23S64, CompositionRoute::Bounded, vec![]).unwrap();
+    assert!(default_s64_reg.hypervisor());
+    assert_eq!(default_s64_reg.composed_misa(), 0x8000_0000_0034_11AD);
+
+    // `with_rvv_128()` must also preserve mandatory RVA23 vector features without DuplicateExtensionId.
+    let mut rvv128_cfg = MachineConfig::new(PlatformKind::Native);
+    rvv128_cfg.isa = IsaProfile::Rva23S64;
+    let rvv128_cfg = rvv128_cfg.with_rvv_128();
+    let reg_128 = ExtensionRegistry::build(
+        rvv128_cfg.isa,
+        CompositionRoute::Bounded,
+        rvv128_cfg.extensions,
+    )
+    .unwrap();
+    assert_eq!(reg_128.composed_misa(), 0x8000_0000_0034_11AD);
+
     let mut vlen_cfg = MachineConfig::new(PlatformKind::Native);
     vlen_cfg.isa = IsaProfile::Rva23S64;
     let vlen_cfg = vlen_cfg.with_rvv(256).unwrap();
     let reg_256 =
         ExtensionRegistry::build(vlen_cfg.isa, CompositionRoute::Bounded, vlen_cfg.extensions)
             .unwrap();
-    assert_eq!(reg_256.composed_misa(), 0x8000_0000_0034_112D);
+    assert!(reg_256.hypervisor());
+    assert_eq!(reg_256.composed_misa(), 0x8000_0000_0034_11AD);
     let claims: usize = reg_256
         .extensions()
         .iter()
@@ -433,6 +480,35 @@ fn rva23s64_preset_capabilities_and_legacy_profiles_preserved() {
         .map(|e| e.descriptor().encodings.len())
         .sum();
     assert_eq!(claims, 386);
+
+    // Profile switching must preserve explicit capability overrides even when an override
+    // coincides with an intermediate preset's default.
+    let mut core = ruscv_sim::core::RiscvCore::new_with_memory(0x10_0000);
+    core.set_hypervisor(true).unwrap();
+    core.set_isa_profile(IsaProfile::Rva23S64).unwrap();
+    assert!(core.hypervisor());
+    core.set_isa_profile(IsaProfile::Rva23U64).unwrap();
+    assert!(
+        core.hypervisor(),
+        "explicit set_hypervisor(true) must survive Rva23S64 -> Rva23U64 switch"
+    );
+
+    let mut core_off = ruscv_sim::core::RiscvCore::new_with_memory(0x10_0000);
+    core_off.set_hypervisor(false).unwrap();
+    core_off.set_isa_profile(IsaProfile::Rva23S64).unwrap();
+    assert!(
+        !core_off.hypervisor(),
+        "explicit set_hypervisor(false) must survive switch into Rva23S64"
+    );
+
+    let mut core_default = ruscv_sim::core::RiscvCore::new_with_memory(0x10_0000);
+    core_default.set_isa_profile(IsaProfile::Rva23S64).unwrap();
+    assert!(core_default.hypervisor());
+    core_default.set_isa_profile(IsaProfile::Rva23U64).unwrap();
+    assert!(
+        !core_default.hypervisor(),
+        "unoverridden capability must follow each preset's default"
+    );
 }
 
 fn build_rva23s64_full_elf() -> Vec<u8> {
@@ -595,11 +671,11 @@ fn build_rva23s64_full_elf() -> Vec<u8> {
     code.push(addi(6, 0, 16));
     push_fail_if_ne(&mut code, 5, 6);
     code.push(vsetvli(5, 0, 0x0D0)); // e32, m1, ta, ma, vl=VLMAX
-    push_li64(&mut code, 5, 0x8000_0001);
+    push_li64(&mut code, 5, 0x8000_0003); // non-palindromic: bit-reversed 32-bit is 0xC000_0001
     code.push(vmv_v_x(1, 5));
     code.push(vbrev_v(2, 1));
     code.push(vmv_x_s(6, 2));
-    push_li64(&mut code, 7, 0x8000_0001u64 as i32 as i64 as u64);
+    push_li64(&mut code, 7, 0xC000_0001u32 as i32 as i64 as u64);
     push_fail_if_ne(&mut code, 6, 7);
     // Zvfhmin: convert 1.0h (0x3C00) -> 1.0f (0x3F80_0000)
     code.push(vsetvli(5, 0, 0x0C8)); // e16, m1, ta, ma, vl=VLMAX
@@ -914,8 +990,14 @@ fn build_rva23s64_full_elf() -> Vec<u8> {
 
     // 5. Shtvala in VS-mode (traps to HS-mode because hedeleg[21,23]=0, medeleg[21,23]=1):
     // 5a. cbo.zero on unmapped_gpa + 0x24 -> StoreGuestPageFault (23), htval = (unmapped_gpa+0x24)>>2
+    //     Verify immediately before 5b overwrites HS trap registers s8/s9/s10!
     push_li64(&mut code, 5, unmapped_gpa + 0x24);
     code.push(cbo_zero(5));
+    code.push(addi(6, 0, 23));
+    push_fail_if_ne(&mut code, 26, 6);
+    push_li64(&mut code, 6, (unmapped_gpa + 0x24) >> 2);
+    push_fail_if_ne(&mut code, 24, 6);
+    push_fail_if_ne(&mut code, 25, 0);
     // 5b. Implicit VS-stage PTE walk read GPF at VA 0x8020_0008 -> LoadGuestPageFault (21), htval = unmapped_gpa>>2, htinst = 0x3000
     push_li64(&mut code, 5, BASE + 0x20_0008);
     code.push(ld(6, 5, 0));
@@ -1190,24 +1272,27 @@ fn rva23s64_cli_preset_and_capability_overrides() {
     patch_fail_branches(&mut code_vlen256, fail_256);
 
     // ELF checking all capability overrides off on --isa rva23s64:
-    // misa.H == 0, menvcfg.PMM == 0, Sv48 satp == 0 under sv39, and illegal-instruction traps on
-    // pmpaddr0 (--pmp-entries 0), mstateen0 (--ssstateen=false), mhpmevent3 (--sscofpmf=false),
-    // and sinval.vma (--svinval=false).
+    // misa.H == 0, menvcfg.PMM == 0, Sv48 satp == 0 under sv39, illegal-instruction traps on
+    // mstateen0 (--ssstateen=false) and sinval.vma (--svinval=false), read-only zero pmpaddr0/mhpmevent3,
+    // and LoadPageFault (13) on a 64 KiB NAPOT leaf PTE (--svnapot=false).
     let mut code_overrides: Vec<u32> = Vec::new();
     code_overrides.push(jal(0, 0)); // [0] -> patched to ovr_main
     let ovr_trap = code_overrides.len();
     code_overrides.push(csrr(28, machine::MCAUSE));
-    code_overrides.push(addi(29, 0, 2));
-    push_fail_if_ne(&mut code_overrides, 28, 29);
+    code_overrides.push(addi(23, 28, 0)); // record last mcause in x23
     code_overrides.push(addi(22, 22, 1));
     code_overrides.push(csrr(28, machine::MEPC));
     code_overrides.push(addi(28, 28, 4));
     code_overrides.push(csrw(machine::MEPC, 28));
+    // Clear MPRV so M-mode resumes untranslated after the NAPOT fault probe.
+    push_li64(&mut code_overrides, 29, 3 << mstatus::MPP_SHIFT);
+    code_overrides.push(csrw(machine::MSTATUS, 29));
     code_overrides.push(mret());
 
     let ovr_main = code_overrides.len();
     code_overrides[0] = jal(0, (ovr_main as i32) * 4);
     code_overrides.push(addi(22, 0, 0));
+    code_overrides.push(addi(23, 0, 0));
     push_li64(&mut code_overrides, 5, BASE + (ovr_trap as u64) * 4);
     code_overrides.push(csrw(machine::MTVEC, 5));
 
@@ -1226,7 +1311,7 @@ fn rva23s64_cli_preset_and_capability_overrides() {
     push_fail_if_ne(&mut code_overrides, 6, 0);
     // Probe disabled features:
     // - pmpaddr0 (--pmp-entries 0) and mhpmevent3 (--sscofpmf=false) are read-only zero.
-    // - mstateen0 (--ssstateen=false) and sinval.vma (--svinval=false) raise IllegalInstruction.
+    // - mstateen0 (--ssstateen=false) and sinval.vma (--svinval=false) raise IllegalInstruction (2).
     push_li64(&mut code_overrides, 5, 0x1234);
     code_overrides.push(csrw(machine::PMPADDR0, 5));
     code_overrides.push(csrr(6, machine::PMPADDR0));
@@ -1236,8 +1321,48 @@ fn rva23s64_cli_preset_and_capability_overrides() {
     code_overrides.push(csrr(6, machine::MHPMEVENT3));
     push_fail_if_ne(&mut code_overrides, 6, 0);
     code_overrides.push(csrr(6, machine::MSTATEEN0));
-    code_overrides.push(sinval_vma(0, 0));
     code_overrides.push(addi(7, 0, 2));
+    push_fail_if_ne(&mut code_overrides, 23, 7);
+    code_overrides.push(sinval_vma(0, 0));
+    push_fail_if_ne(&mut code_overrides, 23, 7);
+    push_fail_if_ne(&mut code_overrides, 22, 7);
+
+    // Probe --svnapot=false: install an Sv39 64 KiB NAPOT leaf PTE (N=1, ppn[3:0]=0b1000) at
+    // VA 0x8002_0000 and access via MPRV=1, MPP=S -> must raise LoadPageFault (13).
+    let ovr_l2 = BASE + 0x4000;
+    let ovr_l1 = BASE + 0x5000;
+    let ovr_l0 = BASE + 0x6000;
+    let ovr_napot_pa = BASE + 0x1_0000;
+    push_li64(&mut code_overrides, 5, ovr_l2 + 2 * 8);
+    push_li64(&mut code_overrides, 6, ((ovr_l1 >> 12) << 10) | flags::V);
+    code_overrides.push(sd(6, 5, 0));
+    push_li64(&mut code_overrides, 5, ovr_l1);
+    push_li64(&mut code_overrides, 6, ((ovr_l0 >> 12) << 10) | flags::V);
+    code_overrides.push(sd(6, 5, 0));
+    let napot_pte = (1u64 << 63)
+        | ((((ovr_napot_pa >> 12) & !0xFu64) | 0x8) << 10)
+        | flags::V
+        | flags::R
+        | flags::W
+        | flags::A
+        | flags::D;
+    push_li64(&mut code_overrides, 5, ovr_l0 + 0x20 * 8);
+    push_li64(&mut code_overrides, 6, napot_pte);
+    code_overrides.push(sd(6, 5, 0));
+    push_li64(&mut code_overrides, 5, (8u64 << 60) | (ovr_l2 >> 12));
+    code_overrides.push(csrw(supervisor::SATP, 5));
+    code_overrides.push(0x1200_0073); // sfence.vma x0, x0
+    push_li64(
+        &mut code_overrides,
+        5,
+        mstatus::MPRV | (1 << mstatus::MPP_SHIFT),
+    );
+    code_overrides.push(csrw(machine::MSTATUS, 5));
+    push_li64(&mut code_overrides, 5, BASE + 0x2_0000);
+    code_overrides.push(ld(6, 5, 0));
+    code_overrides.push(addi(7, 0, 13));
+    push_fail_if_ne(&mut code_overrides, 23, 7);
+    code_overrides.push(addi(7, 0, 3));
     push_fail_if_ne(&mut code_overrides, 22, 7);
     push_halt_tohost(&mut code_overrides, 1);
     let fail_ovr = code_overrides.len();
@@ -1256,7 +1381,7 @@ fn rva23s64_cli_preset_and_capability_overrides() {
     .unwrap();
     std::fs::write(
         &elf_ovr,
-        elf::elf_with_signature(&code_overrides, 0, BASE, Some(TOHOST), None, 0x10000),
+        elf::elf_with_signature(&code_overrides, 0, BASE, Some(TOHOST), None, 0x4_0000),
     )
     .unwrap();
 

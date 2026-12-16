@@ -351,8 +351,17 @@ impl MachineConfig {
 
     /// Enables the ratified RISC-V Vector 1.0 (`V`) extension with the default
     /// `VLEN = 128`.
+    ///
+    /// When `self.isa` already bundles mandatory RVA23 vector features (`Rva23U64` /
+    /// `Rva23S64`), mandatory `Zvbb` and `Zvfhmin` features are preserved instead of
+    /// colliding with the built-in module.
     pub fn with_rvv_128(mut self) -> Self {
-        self.extensions.push(crate::ext::rvv_extension_128());
+        let ext = if self.isa.has_rva23_vector() {
+            crate::ext::rvv_rva23_extension(128).expect("VLEN=128 is always valid")
+        } else {
+            crate::ext::rvv_extension_128()
+        };
+        self.extensions.push(ext);
         self
     }
 }

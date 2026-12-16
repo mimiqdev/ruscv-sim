@@ -170,7 +170,12 @@ pub const fn is_custom_csr_address(addr: u16) -> bool {
 /// Returns true iff `addr` is occupied by the selected base `IsaProfile` (or exclusively owned
 /// by the Debug Module `0x7B0..=0x7BF`).
 pub fn is_base_csr_occupied(isa: IsaProfile, addr: u16) -> bool {
-    is_base_csr_occupied_with_capabilities(isa, false, false, addr)
+    is_base_csr_occupied_with_capabilities(
+        isa,
+        isa.default_ssstateen(),
+        isa.default_sscofpmf(),
+        addr,
+    )
 }
 
 /// Returns true iff `addr` is occupied by `(isa, ssstateen, sscofpmf)` (or exclusively owned
@@ -181,7 +186,13 @@ pub fn is_base_csr_occupied_with_capabilities(
     sscofpmf: bool,
     addr: u16,
 ) -> bool {
-    is_base_csr_occupied_with_all_capabilities(isa, ssstateen, sscofpmf, false, addr)
+    is_base_csr_occupied_with_all_capabilities(
+        isa,
+        ssstateen,
+        sscofpmf,
+        isa.default_hypervisor(),
+        addr,
+    )
 }
 
 /// Returns true iff `addr` is occupied by `(isa, ssstateen, sscofpmf, hypervisor)` (or
@@ -588,7 +599,7 @@ pub(crate) fn validate_extensions_with_paging(
     route: CompositionRoute,
     extensions: &[Arc<dyn IsaExtension>],
 ) -> Result<(), ExtensionConfigError> {
-    validate_extensions_with_capabilities(isa, max_paging, false, route, extensions)
+    validate_extensions_with_capabilities(isa, max_paging, isa.default_svinval(), route, extensions)
 }
 
 /// Validates a list of extensions against ADR-0005 §2.1.4–2.1.6 rules for
@@ -602,7 +613,13 @@ pub(crate) fn validate_extensions_with_capabilities(
     extensions: &[Arc<dyn IsaExtension>],
 ) -> Result<(), ExtensionConfigError> {
     validate_extensions_with_privileged_capabilities(
-        isa, max_paging, svinval, false, false, route, extensions,
+        isa,
+        max_paging,
+        svinval,
+        isa.default_ssstateen(),
+        isa.default_sscofpmf(),
+        route,
+        extensions,
     )
 }
 
@@ -619,7 +636,14 @@ pub(crate) fn validate_extensions_with_privileged_capabilities(
     extensions: &[Arc<dyn IsaExtension>],
 ) -> Result<(), ExtensionConfigError> {
     validate_extensions_with_all_capabilities(
-        isa, max_paging, svinval, ssstateen, sscofpmf, false, route, extensions,
+        isa,
+        max_paging,
+        svinval,
+        ssstateen,
+        sscofpmf,
+        isa.default_hypervisor(),
+        route,
+        extensions,
     )
 }
 

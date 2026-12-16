@@ -3372,6 +3372,7 @@ fn lowering_max_paging_mode_sanitizes_satp_and_caps_paging_mode() {
     );
 
     // Switching ISA profile from Rva23Scalar (Sv57) down to Rv64imafdc (Sv39) also sanitizes satp.
+    let mut h = Harness::new(true);
     h.core.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
     h.core
         .state_mut()

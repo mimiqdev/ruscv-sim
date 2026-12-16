@@ -1554,19 +1554,22 @@ fn sha_profile_closure_audit_all_six_extensions() {
     core.write_csr_as_machine(virtualization::VSATP, 0).unwrap();
     core.write_csr_as_machine(hypervisor::HGATP, 0).unwrap();
 
-    // 3. Shvstvecd: vstvec supports Direct (0) and Vectored (1) and rejects reserved modes 2/3 via WARL.
-    core.write_csr_as_machine(virtualization::VSTVEC, 0x4000)
-        .unwrap();
-    assert_eq!(
-        core.read_csr_as_machine(virtualization::VSTVEC).unwrap(),
-        0x4000
-    );
-    core.write_csr_as_machine(virtualization::VSTVEC, 0x4001)
-        .unwrap();
-    assert_eq!(
-        core.read_csr_as_machine(virtualization::VSTVEC).unwrap(),
-        0x4001
-    );
+    // 3. Shvstvecd: vstvec supports every valid 4-byte-aligned Direct (0) and Vectored (1) base
+    //    (including non-page-aligned and high canonical addresses) and rejects reserved modes 2/3 via WARL.
+    for addr in [0x4000u64, 0x4004u64, 0xFFFF_FFFF_8000_1004u64] {
+        core.write_csr_as_machine(virtualization::VSTVEC, addr)
+            .unwrap();
+        assert_eq!(
+            core.read_csr_as_machine(virtualization::VSTVEC).unwrap(),
+            addr
+        );
+        core.write_csr_as_machine(virtualization::VSTVEC, addr | 1)
+            .unwrap();
+        assert_eq!(
+            core.read_csr_as_machine(virtualization::VSTVEC).unwrap(),
+            addr | 1
+        );
+    }
     core.write_csr_as_machine(virtualization::VSTVEC, 0x8002)
         .unwrap();
     assert_eq!(
@@ -1583,6 +1586,33 @@ fn sha_profile_closure_audit_all_six_extensions() {
         0x8000,
         "reserved mode 3 must preserve prior mode 0 while updating BASE"
     );
+    // Exercise actual Direct-mode trap dispatch to a 4-byte-aligned non-page-aligned `vstvec` base.
+    core.write_csr_as_machine(machine::PMPADDR0, u64::MAX)
+        .unwrap();
+    core.write_csr_as_machine(machine::PMPCFG0, 0x1F).unwrap();
+    let direct_handler_pc = BASE + 0x2004;
+    core.write_csr_as_machine(machine::MEDELEG, 1u64 << 2)
+        .unwrap();
+    core.write_csr_as_machine(hypervisor::HEDELEG, 1u64 << 2)
+        .unwrap();
+    core.write_csr_as_machine(virtualization::VSTVEC, direct_handler_pc)
+        .unwrap();
+    write_insn(&mem, BASE + 0x2000, 0xFFFF_FFFF); // illegal 32-bit instruction
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().virtualized = true;
+    core.state_mut().sync_csr_mode();
+    core.state_mut().pc = BASE + 0x2000;
+    assert!(matches!(core.step_outcome(), StepOutcome::TrapEntered(_)));
+    assert_eq!(core.state().pc, direct_handler_pc);
+    assert_eq!(
+        core.read_csr_as_machine(virtualization::VSCAUSE).unwrap(),
+        2
+    );
+    core.state_mut().privilege = PrivilegeMode::Machine;
+    core.state_mut().virtualized = false;
+    core.state_mut().sync_csr_mode();
+    core.write_csr_as_machine(machine::MEDELEG, 0).unwrap();
+    core.write_csr_as_machine(hypervisor::HEDELEG, 0).unwrap();
 
     // 4. Shtvala: cbo.zero guest-page fault delegated to HS-mode writes htval = gpa >> 2 (with va[5:2] offset).
     core.write_csr_as_machine(machine::PMPADDR0, u64::MAX)
