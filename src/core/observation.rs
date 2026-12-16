@@ -223,6 +223,13 @@ pub(crate) fn build(
         })
         .collect();
     let mut csr = after.csr.take_observed_writes();
+    // On a trap entry, `SSTATUS` is written in the handler's virtualization context
+    // (`after.virtualized`); on commit/progress, an instruction's `SSTATUS` write
+    // executes in `before.virtualized`.
+    let sstatus_is_vs = match outcome {
+        StepOutcome::TrapEntered(_) => after.virtualized,
+        _ => before.virtualized,
+    };
     let before_mstatus = before.csr.mstatus();
     let after_mstatus = after.csr.mstatus();
     if let Some(first_idx) = csr.iter().position(|c| c.addr == machine::MSTATUS) {
@@ -239,7 +246,11 @@ pub(crate) fn build(
                 );
             }
         }
-    } else if before_mstatus != after_mstatus {
+    } else if before_mstatus != after_mstatus
+        && !csr
+            .iter()
+            .any(|c| !sstatus_is_vs && c.addr == crate::csr::supervisor::SSTATUS)
+    {
         csr.push(CsrAccess {
             addr: machine::MSTATUS,
             old_value: Some(before_mstatus),
@@ -249,13 +260,6 @@ pub(crate) fn build(
     }
     let before_vsstatus = before.csr.vsstatus();
     let after_vsstatus = after.csr.vsstatus();
-    // On a trap entry, `SSTATUS` is written in the handler's virtualization context
-    // (`after.virtualized`); on commit/progress, an instruction's `SSTATUS` write
-    // executes in `before.virtualized`.
-    let sstatus_is_vs = match outcome {
-        StepOutcome::TrapEntered(_) => after.virtualized,
-        _ => before.virtualized,
-    };
     if let Some(first_idx) = csr.iter().position(|c| {
         c.addr == crate::csr::virtualization::VSSTATUS
             || (sstatus_is_vs && c.addr == crate::csr::supervisor::SSTATUS)

@@ -1531,4 +1531,244 @@ fn vs_mode_vsetvli_and_nop_observations_record_vsstatus_and_virtualization() {
             .any(|c| c.addr == virtualization::VSSTATUS),
         "VS->HS trap must not fabricate a VSSTATUS write when vsstatus did not change"
     );
+
+    // 5e. Partial `vle8.v` load access fault from VS delegated to HS (`medeleg[5]=1, hedeleg[5]=0`):
+    //     implicit MSTATUS and VSSTATUS dirty transitions must be recorded BEFORE trap-entry CSRs,
+    //     and the pre-trap MSTATUS write must not include post-trap SPP.
+    obs_core
+        .write_csr_as_machine(machine::MEDELEG, 1 << 5)
+        .unwrap();
+    obs_core
+        .write_csr_as_machine(hypervisor::HEDELEG, 0)
+        .unwrap();
+    obs_core
+        .write_csr_as_machine(crate::ext::rvv::CSR_VSTART, 0)
+        .unwrap();
+    obs_core
+        .write_csr_as_machine(
+            machine::MSTATUS,
+            (obs_core.state().csr.mstatus() & !(mstatus::VS | mstatus::SPP)) | mstatus::VS_INITIAL,
+        )
+        .unwrap();
+    obs_core
+        .write_csr_as_machine(
+            virtualization::VSSTATUS,
+            (obs_core.state().csr.vsstatus() & !mstatus::VS) | mstatus::VS_INITIAL,
+        )
+        .unwrap();
+    let mstatus_before_hs_vle = obs_core.state().csr.mstatus();
+    let vsstatus_before_hs_vle = obs_core.state().csr.vsstatus();
+    obs_core.state_mut().privilege = PrivilegeMode::Supervisor;
+    obs_core.state_mut().virtualized = true;
+    obs_core.state_mut().sync_csr_mode();
+    obs_core.state_mut().regs[6] = 0xFFFE;
+    obs_core.state_mut().pc = 0x8;
+    let hs_vle_tr = obs_core.step_transition(true);
+    let Some(Observation::Trap(hs_vle_t)) = hs_vle_tr.observation else {
+        panic!("expected Trap for VS->HS partial vle8.v fault");
+    };
+    assert!(hs_vle_t.faulting_virtualized);
+    assert!(!hs_vle_t.handler_virtualized);
+    assert_eq!(hs_vle_t.trap.handler_privilege, PrivilegeMode::Supervisor);
+    let hs_mstatus_idx = hs_vle_t
+        .effects
+        .csr
+        .iter()
+        .position(|c| c.addr == machine::MSTATUS)
+        .expect("MSTATUS dirty transition must be recorded");
+    let hs_vsstatus_idx = hs_vle_t
+        .effects
+        .csr
+        .iter()
+        .position(|c| c.addr == virtualization::VSSTATUS)
+        .expect("VSSTATUS dirty transition must be recorded");
+    let hs_sepc_idx = hs_vle_t
+        .effects
+        .csr
+        .iter()
+        .position(|c| c.addr == supervisor::SEPC)
+        .expect("SEPC trap write must be recorded");
+    let hs_sstatus_idx = hs_vle_t
+        .effects
+        .csr
+        .iter()
+        .position(|c| c.addr == supervisor::SSTATUS)
+        .expect("SSTATUS trap write must be recorded");
+    assert!(
+        hs_mstatus_idx < hs_sepc_idx && hs_vsstatus_idx < hs_sepc_idx,
+        "pre-trap MSTATUS/VSSTATUS dirty writes must precede trap-entry SEPC/SSTATUS; got {:?}",
+        hs_vle_t.effects.csr
+    );
+    assert!(hs_sepc_idx < hs_sstatus_idx);
+    assert_eq!(
+        hs_vle_t.effects.csr[hs_mstatus_idx].old_value,
+        Some(mstatus_before_hs_vle)
+    );
+    assert_eq!(
+        hs_vle_t.effects.csr[hs_mstatus_idx].new_value & (mstatus::VS | mstatus::SD | mstatus::SPP),
+        mstatus::VS_DIRTY | mstatus::SD,
+        "pre-trap MSTATUS dirty transition must not contain post-trap SPP"
+    );
+    assert_eq!(
+        hs_vle_t.effects.csr[hs_vsstatus_idx].old_value,
+        Some(vsstatus_before_hs_vle)
+    );
+    assert_eq!(
+        hs_vle_t.effects.csr[hs_vsstatus_idx].new_value & (mstatus::VS | mstatus::SD),
+        mstatus::VS_DIRTY | mstatus::SD
+    );
+
+    // 5f. Partial `vle8.v` load access fault from VS trapping to M (`medeleg[5]=0`):
+    //     implicit MSTATUS and VSSTATUS dirty transitions must precede MEPC and trap-entry MSTATUS.
+    obs_core.write_csr_as_machine(machine::MEDELEG, 0).unwrap();
+    obs_core
+        .write_csr_as_machine(machine::MTVEC, 0x2000)
+        .unwrap();
+    obs_core
+        .write_csr_as_machine(crate::ext::rvv::CSR_VSTART, 0)
+        .unwrap();
+    obs_core
+        .write_csr_as_machine(
+            machine::MSTATUS,
+            (obs_core.state().csr.mstatus() & !(mstatus::VS | mstatus::MPP | mstatus::MPV))
+                | mstatus::VS_INITIAL,
+        )
+        .unwrap();
+    obs_core
+        .write_csr_as_machine(
+            virtualization::VSSTATUS,
+            (obs_core.state().csr.vsstatus() & !mstatus::VS) | mstatus::VS_INITIAL,
+        )
+        .unwrap();
+    let mstatus_before_m_vle = obs_core.state().csr.mstatus();
+    let vsstatus_before_m_vle = obs_core.state().csr.vsstatus();
+    obs_core.state_mut().privilege = PrivilegeMode::Supervisor;
+    obs_core.state_mut().virtualized = true;
+    obs_core.state_mut().sync_csr_mode();
+    obs_core.state_mut().regs[6] = 0xFFFE;
+    obs_core.state_mut().pc = 0x8;
+    let m_vle_tr = obs_core.step_transition(true);
+    let Some(Observation::Trap(m_vle_t)) = m_vle_tr.observation else {
+        panic!("expected Trap for VS->M partial vle8.v fault");
+    };
+    assert!(m_vle_t.faulting_virtualized);
+    assert!(!m_vle_t.handler_virtualized);
+    assert_eq!(m_vle_t.trap.handler_privilege, PrivilegeMode::Machine);
+    let m_mstatus_indices: Vec<usize> = m_vle_t
+        .effects
+        .csr
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| (c.addr == machine::MSTATUS).then_some(i))
+        .collect();
+    let m_vsstatus_idx = m_vle_t
+        .effects
+        .csr
+        .iter()
+        .position(|c| c.addr == virtualization::VSSTATUS)
+        .expect("VSSTATUS dirty transition must be recorded");
+    let m_mepc_idx = m_vle_t
+        .effects
+        .csr
+        .iter()
+        .position(|c| c.addr == machine::MEPC)
+        .expect("MEPC trap write must be recorded");
+    assert_eq!(
+        m_mstatus_indices.len(),
+        2,
+        "VS->M partial vector fault must record pre-trap MSTATUS dirty then trap-entry MSTATUS; got {:?}",
+        m_vle_t.effects.csr
+    );
+    assert!(m_mstatus_indices[0] < m_mepc_idx && m_vsstatus_idx < m_mepc_idx);
+    assert!(m_mepc_idx < m_mstatus_indices[1]);
+    assert_eq!(
+        m_vle_t.effects.csr[m_mstatus_indices[0]].old_value,
+        Some(mstatus_before_m_vle)
+    );
+    assert_eq!(
+        m_vle_t.effects.csr[m_mstatus_indices[0]].new_value
+            & (mstatus::VS | mstatus::SD | mstatus::MPV),
+        mstatus::VS_DIRTY | mstatus::SD,
+        "pre-trap MSTATUS dirty transition must not contain post-trap MPV"
+    );
+    assert_eq!(
+        m_vle_t.effects.csr[m_vsstatus_idx].old_value,
+        Some(vsstatus_before_m_vle)
+    );
+    assert_eq!(
+        m_vle_t.effects.csr[m_vsstatus_idx].new_value & (mstatus::VS | mstatus::SD),
+        mstatus::VS_DIRTY | mstatus::SD
+    );
+}
+
+#[test]
+fn public_write_csr_enforces_dual_fs_vs_gates_and_propagates_dirty_in_vs_mode() {
+    let mem = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    let mut core = RiscvCore::new(mem.clone(), mem);
+    core.set_isa_profile(IsaProfile::Rva23U64).unwrap();
+    core.set_hypervisor(true).unwrap();
+    core.reset(0, 0);
+
+    // Host FS/VS = Initial, guest vsstatus.FS/VS = Off.
+    core.write_csr_as_machine(machine::MSTATUS, mstatus::FS_INITIAL | mstatus::VS_INITIAL)
+        .unwrap();
+    core.write_csr_as_machine(virtualization::VSSTATUS, 0)
+        .unwrap();
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().virtualized = true;
+    core.state_mut().sync_csr_mode();
+
+    // Public write_csr must reject both fcsr (0x003) and vxsat (0x009) without mutating state.
+    assert_eq!(
+        core.write_csr(0x003, 1),
+        Err(crate::csr::CsrError::FpStateDisabled(0x003))
+    );
+    assert_eq!(core.read_csr_as_machine(0x003).unwrap(), 0);
+    assert_eq!(
+        core.write_csr(0x009, 1),
+        Err(crate::csr::CsrError::PrivilegeViolation(0x009))
+    );
+    assert_eq!(core.read_csr_as_machine(0x009).unwrap(), 0);
+
+    // Machine-mode abstract access still bypasses guest gates and does not dirty guest status.
+    core.write_csr_as_machine(0x003, 2).unwrap();
+    assert_eq!(core.read_csr_as_machine(0x003).unwrap(), 2);
+    assert_eq!(core.state().csr.vsstatus() & (mstatus::FS | mstatus::SD), 0);
+
+    // With both host and guest FS/VS = Initial, public write_csr succeeds and dirties both status CSRs.
+    core.write_csr_as_machine(machine::MSTATUS, mstatus::FS_INITIAL | mstatus::VS_INITIAL)
+        .unwrap();
+    core.write_csr_as_machine(
+        virtualization::VSSTATUS,
+        mstatus::FS_INITIAL | mstatus::VS_INITIAL,
+    )
+    .unwrap();
+    core.write_csr(0x003, 1).unwrap();
+    assert_eq!(core.read_csr_as_machine(0x003).unwrap(), 1);
+    assert_eq!(
+        core.state().csr.mstatus() & (mstatus::FS | mstatus::SD),
+        mstatus::FS_DIRTY | mstatus::SD
+    );
+    assert_eq!(
+        core.state().csr.vsstatus() & (mstatus::FS | mstatus::SD),
+        mstatus::FS_DIRTY | mstatus::SD
+    );
+
+    core.write_csr_as_machine(machine::MSTATUS, mstatus::FS_INITIAL | mstatus::VS_INITIAL)
+        .unwrap();
+    core.write_csr_as_machine(
+        virtualization::VSSTATUS,
+        mstatus::FS_INITIAL | mstatus::VS_INITIAL,
+    )
+    .unwrap();
+    core.write_csr(0x009, 1).unwrap();
+    assert_eq!(core.read_csr_as_machine(0x009).unwrap(), 1);
+    assert_eq!(
+        core.state().csr.mstatus() & (mstatus::VS | mstatus::SD),
+        mstatus::VS_DIRTY | mstatus::SD
+    );
+    assert_eq!(
+        core.state().csr.vsstatus() & (mstatus::VS | mstatus::SD),
+        mstatus::VS_DIRTY | mstatus::SD
+    );
 }

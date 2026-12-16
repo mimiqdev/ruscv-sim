@@ -1522,8 +1522,20 @@ impl RiscvCore {
         if crate::csr::CsrPermission::from_address(addr) == crate::csr::CsrPermission::ReadOnly {
             return Err(crate::csr::CsrError::ReadOnly(addr));
         }
+        let effective_v = !is_debug_abstract
+            && self.state.csr.hypervisor()
+            && self.state.privilege != PrivilegeMode::Machine
+            && self.state.virtualized;
         if self.state.fp_state_enabled() && crate::csr::is_fp_csr(addr) {
-            self.state.set_fp_csr_value(addr, value);
+            if !is_debug_abstract {
+                if !self.state.csr.fp_state_not_off_in_mode(effective_v) {
+                    return Err(crate::csr::CsrError::FpStateDisabled(addr));
+                }
+                self.state.set_fp_csr_value(addr, value);
+                self.state.csr.mark_fs_dirty_in_mode(effective_v);
+            } else {
+                self.state.set_fp_csr_value(addr, value);
+            }
             return Ok(());
         }
         let write_result = if is_debug_abstract {
@@ -1546,14 +1558,19 @@ impl RiscvCore {
                     return Err(crate::csr::CsrError::InvalidAddress(addr));
                 };
                 let owner_desc = reg.extensions()[owner].descriptor();
-                if !is_debug_abstract
-                    && matches!(owner_desc.class, crate::ext::ExtensionClass::Custom)
-                {
-                    self.state.csr.check_custom_state_access(
-                        self.state.privilege,
-                        self.state.virtualized,
-                        addr,
-                    )?;
+                if !is_debug_abstract {
+                    if matches!(owner_desc.class, crate::ext::ExtensionClass::Custom) {
+                        self.state.csr.check_custom_state_access(
+                            self.state.privilege,
+                            self.state.virtualized,
+                            addr,
+                        )?;
+                    }
+                    if owner_desc.tracks_vs()
+                        && !self.state.csr.vector_state_enabled_in_mode(effective_v)
+                    {
+                        return Err(crate::csr::CsrError::PrivilegeViolation(addr));
+                    }
                 }
                 let ctx = self.csr_access_context(is_debug_abstract);
                 let (in_place_undo, snap) = self.begin_ext_state_tx(owner);
@@ -1572,7 +1589,9 @@ impl RiscvCore {
                         return Err(err);
                     }
                 };
-                let effective_v = !is_debug_abstract && self.state.csr.virtualized();
+                if !is_debug_abstract && owner_desc.tracks_vs() {
+                    self.state.csr.mark_vs_dirty_in_mode(effective_v);
+                }
                 self.state.csr.apply_side_effects_for_mode(
                     outcome.side_effects,
                     owner_desc.tracks_xs(),
@@ -2162,6 +2181,7 @@ impl RiscvCore {
         let before_pc = self.state.pc;
         let before_privilege = self.state.privilege;
         let minstret_before = self.state.csr.minstret_value();
+        self.state.csr.begin_observation(false);
         self.observation_demand = observe;
         self.observed_before_ext = None;
         self.memory_journal = observe.then(|| RefCell::new(Vec::new()));
@@ -3530,7 +3550,7 @@ impl RiscvCore {
         }
         let source_privilege = self.state.privilege;
         let mut staged = self.state.clone();
-        staged.csr.begin_observation(self.observation_demand);
+        staged.csr.ensure_observation(self.observation_demand);
         staged.csr.begin_fp_csr_observation(self.observation_demand);
         staged.fpr.begin_observation(self.observation_demand);
         staged.branch_taken = false;

@@ -1065,11 +1065,19 @@ impl CsrFile {
     /// to `Dirty` and updates `SD` (ADR-0005 §2.2.5).
     pub(crate) fn mark_vs_dirty_in_mode(&mut self, virtualized: bool) {
         if self.has_vector_vs {
-            let status = (self.csrs.mstatus & !mstatus::VS) | mstatus::VS_DIRTY;
-            self.csrs.mstatus = self.legal_mstatus(self.csrs.mstatus, status);
+            let status = self.csrs.mstatus;
+            let next_mstatus =
+                self.legal_mstatus(status, (status & !mstatus::VS) | mstatus::VS_DIRTY);
+            if next_mstatus != status {
+                self.set_mstatus(next_mstatus);
+            }
             if virtualized {
-                let vsstatus = (self.csrs.vsstatus & !mstatus::VS) | mstatus::VS_DIRTY;
-                self.csrs.vsstatus = self.legal_vsstatus(self.csrs.vsstatus, vsstatus);
+                let vsstatus = self.csrs.vsstatus;
+                let next_vsstatus =
+                    self.legal_vsstatus(vsstatus, (vsstatus & !mstatus::VS) | mstatus::VS_DIRTY);
+                if next_vsstatus != vsstatus {
+                    self.set_vsstatus(next_vsstatus);
+                }
             }
         }
     }
@@ -1078,6 +1086,13 @@ impl CsrFile {
     /// and updates `SD` (ADR-0005 §2.2.5).
     pub(crate) fn mark_vs_dirty(&mut self) {
         self.mark_vs_dirty_in_mode(self.virtualized);
+    }
+
+    /// True when `mstatus.FS != Off` (and `vsstatus.FS != Off` when `virtualized == true`).
+    #[inline]
+    pub(crate) fn fp_state_not_off_in_mode(&self, virtualized: bool) -> bool {
+        (self.csrs.mstatus & mstatus::FS) != mstatus::FS_OFF
+            && (!virtualized || (self.csrs.vsstatus & mstatus::FS) != mstatus::FS_OFF)
     }
 
     /// True when `mstatus.FS != Off` (and `vsstatus.FS != Off` when `V == 1`).
@@ -1093,25 +1108,37 @@ impl CsrFile {
         !self.virtualized || (self.csrs.vsstatus & mstatus::FS) != mstatus::FS_OFF
     }
 
-    /// Transitions Hart-owned `mstatus.FS` (and `vsstatus.FS` when `V == 1`) to `Dirty`.
-    pub(crate) fn mark_fs_dirty(&mut self) {
+    /// Transitions Hart-owned `mstatus.FS` (and `vsstatus.FS` when `virtualized == true`)
+    /// to `Dirty`.
+    pub(crate) fn mark_fs_dirty_in_mode(&mut self, virtualized: bool) {
         let status = self.csrs.mstatus;
         if (status & mstatus::FS) != mstatus::FS_DIRTY {
             self.set_mstatus(status | mstatus::FS_DIRTY);
         }
-        if self.virtualized && (self.csrs.vsstatus & mstatus::FS) != mstatus::FS_DIRTY {
+        if virtualized && (self.csrs.vsstatus & mstatus::FS) != mstatus::FS_DIRTY {
             let vs = self.csrs.vsstatus | mstatus::FS_DIRTY;
             self.set_vsstatus(vs);
         }
     }
 
+    /// Transitions Hart-owned `mstatus.FS` (and `vsstatus.FS` when `V == 1`) to `Dirty`.
+    pub(crate) fn mark_fs_dirty(&mut self) {
+        self.mark_fs_dirty_in_mode(self.virtualized);
+    }
+
     /// Re-synthesizes read-only `mstatus.XS`/`SD` (and `vsstatus.XS`/`SD` when `hypervisor`).
     pub(crate) fn sync_xs_sd(&mut self) {
         let status = self.csrs.mstatus;
-        self.csrs.mstatus = self.legal_mstatus(status, status);
+        let next_mstatus = self.legal_mstatus(status, status);
+        if next_mstatus != status {
+            self.set_mstatus(next_mstatus);
+        }
         if self.hypervisor {
             let vsstatus = self.csrs.vsstatus;
-            self.csrs.vsstatus = self.legal_vsstatus(vsstatus, vsstatus);
+            let next_vsstatus = self.legal_vsstatus(vsstatus, vsstatus);
+            if next_vsstatus != vsstatus {
+                self.set_vsstatus(next_vsstatus);
+            }
         }
     }
 
@@ -3227,6 +3254,16 @@ impl CsrFile {
 
     pub(crate) fn begin_observation(&mut self, enabled: bool) {
         self.observed_writes = enabled.then(Vec::new);
+    }
+
+    pub(crate) fn ensure_observation(&mut self, enabled: bool) {
+        if enabled {
+            if self.observed_writes.is_none() {
+                self.observed_writes = Some(Vec::new());
+            }
+        } else {
+            self.observed_writes = None;
+        }
     }
 
     pub(crate) fn record_observed_write(&mut self, access: CsrAccess) {

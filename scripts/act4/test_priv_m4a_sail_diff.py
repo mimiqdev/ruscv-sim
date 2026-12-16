@@ -264,6 +264,58 @@ class PrivM4ASailDiffTests(unittest.TestCase):
                     m4a.run_m4a_diff(root, sim_bin, skip_provision=True)
             self.assertFalse(stale_report.exists())
 
+    def test_early_missing_sim_removes_stale_report(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "diff_m4a"
+            out_dir.mkdir(parents=True)
+            stale_report = out_dir / "report.json"
+            stale_report.write_text('{"exact_match": true}', encoding="utf-8")
+            sail_bin = root / "tools/sail/bin/sail_riscv_sim"
+            gcc_bin = root / "tools/gcc/bin/riscv64-unknown-elf-gcc"
+            sail_bin.parent.mkdir(parents=True)
+            gcc_bin.parent.mkdir(parents=True)
+            sail_bin.write_text("", encoding="utf-8")
+            gcc_bin.write_text("", encoding="utf-8")
+            with (
+                mock.patch.object(m4a, "load_pins"),
+                mock.patch.object(
+                    m4a,
+                    "provision_all",
+                    return_value={
+                        "workdir": root,
+                        "sail_bin": sail_bin.parent,
+                        "gcc_bin": gcc_bin.parent,
+                    },
+                ),
+            ):
+                with self.assertRaises(FileNotFoundError):
+                    m4a.run_m4a_diff(root, root / "missing-sim", skip_provision=True)
+            self.assertFalse(stale_report.exists())
+
+    def test_compare_signatures_requires_byte_for_byte_equality(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            ref = d / "sail.sig"
+            sim = d / "ruscv.sig"
+            ref.write_bytes(b"00000000000000ab\n00000000000000cd\n")
+
+            # Identical bytes pass.
+            sim.write_bytes(b"00000000000000ab\n00000000000000cd\n")
+            self.assertEqual(m4a.compare_signatures(ref, sim, expected_words=2), (True, None))
+
+            # Uppercase hex is not byte-identical and must fail.
+            sim.write_bytes(b"00000000000000AB\n00000000000000cd\n")
+            self.assertEqual(m4a.compare_signatures(ref, sim, expected_words=2), (False, 0))
+
+            # CRLF line endings are not byte-identical and must fail.
+            sim.write_bytes(b"00000000000000ab\r\n00000000000000cd\r\n")
+            self.assertEqual(m4a.compare_signatures(ref, sim, expected_words=2), (False, 0))
+
 
 if __name__ == "__main__":
     unittest.main()

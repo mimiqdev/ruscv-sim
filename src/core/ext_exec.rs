@@ -2262,6 +2262,9 @@ impl RiscvCore {
                     vs_dirty,
                 } => {
                     if vs_dirty && self.state.csr.vector_state_enabled() {
+                        if self.observation_demand {
+                            self.state.csr.ensure_observation(true);
+                        }
                         self.state.csr.mark_vs_dirty();
                         self.state.csr.sync_xs_sd();
                     }

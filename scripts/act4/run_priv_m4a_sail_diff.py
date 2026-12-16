@@ -238,8 +238,15 @@ def compare_signatures(
 ) -> tuple[bool, int | None]:
     if not sail_sig.is_file() or not ruscv_sig.is_file():
         return False, 0
-    sail_lines = sail_sig.read_text(encoding="utf-8").splitlines()
-    ruscv_lines = ruscv_sig.read_text(encoding="utf-8").splitlines()
+    sail_bytes = sail_sig.read_bytes()
+    ruscv_bytes = ruscv_sig.read_bytes()
+    try:
+        sail_text = sail_bytes.decode("utf-8")
+        ruscv_text = ruscv_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return False, 0
+    sail_lines = sail_text.splitlines()
+    ruscv_lines = ruscv_text.splitlines()
     if not sail_lines or not ruscv_lines:
         return False, 0
     if expected_words is not None and (
@@ -249,8 +256,17 @@ def compare_signatures(
     for idx in range(max(len(sail_lines), len(ruscv_lines))):
         a = sail_lines[idx] if idx < len(sail_lines) else "<EOF>"
         b = ruscv_lines[idx] if idx < len(ruscv_lines) else "<EOF>"
-        if not _is_hex_word64(a) or not _is_hex_word64(b) or a.lower() != b.lower():
+        if not _is_hex_word64(a) or not _is_hex_word64(b) or a != b:
             return False, idx
+    if sail_bytes != ruscv_bytes:
+        sail_raw_lines = sail_bytes.splitlines(keepends=True)
+        ruscv_raw_lines = ruscv_bytes.splitlines(keepends=True)
+        for idx in range(max(len(sail_raw_lines), len(ruscv_raw_lines))):
+            ra = sail_raw_lines[idx] if idx < len(sail_raw_lines) else b""
+            rb = ruscv_raw_lines[idx] if idx < len(ruscv_raw_lines) else b""
+            if ra != rb:
+                return False, idx
+        return False, 0
     return True, None
 
 
@@ -316,9 +332,15 @@ def run_m4a_diff(
     sim_bin: Path,
     skip_provision: bool = False,
 ) -> dict:
+    # Invalidate any prior report before provisioning, binary validation, config
+    # generation, or compilation so an early failure never leaves stale success evidence.
+    (resolve_workdir(workdir) / "diff_m4a" / "report.json").unlink(missing_ok=True)
     load_pins()
     paths = provision_all(workdir, allow_network=not skip_provision)
     root = paths["workdir"]
+    out_dir = root / "diff_m4a"
+    report_path = out_dir / "report.json"
+    report_path.unlink(missing_ok=True)
     sail_bin = paths["sail_bin"] / "sail_riscv_sim"
     gcc_bin = paths["gcc_bin"] / "riscv64-unknown-elf-gcc"
     if not sail_bin.exists():
@@ -328,7 +350,6 @@ def run_m4a_diff(
     if not sim_bin.exists():
         raise FileNotFoundError(f"missing ruscv-sim binary at {sim_bin}")
 
-    out_dir = root / "diff_m4a"
     out_dir.mkdir(parents=True, exist_ok=True)
     tmpl = run_command([str(sail_bin), "--print-default-config"]).stdout
     cfg_path = out_dir / "sail_m4a.json"
@@ -342,8 +363,6 @@ def run_m4a_diff(
     ruscv_sig = out_dir / "ruscv.sig"
     neg_sig = out_dir / "ruscv_no_h.sig"
 
-    report_path = out_dir / "report.json"
-    report_path.unlink(missing_ok=True)
     sail_sig.unlink(missing_ok=True)
     ruscv_sig.unlink(missing_ok=True)
     neg_sig.unlink(missing_ok=True)

@@ -441,8 +441,19 @@ fn csr_helpers_use_live_privilege_non_debug_ctx_resync_xs_and_support_fp_csrs() 
         .expect("install custom XS extension");
     core.reset(0, 0);
 
-    // P2-1: Architectural FP CSRs (`fflags`, `frm`, `fcsr`) work via `read_csr*`/`write_csr*`.
+    // P2-1: Architectural FP CSRs (`fflags`, `frm`, `fcsr`) work via `read_csr*`/`write_csr*`,
+    // enforcing `mstatus.FS != Off` on non-debug `write_csr` and dirtying `FS` on write.
+    assert_eq!(
+        core.write_csr(0x002, 0b011),
+        Err(CsrError::FpStateDisabled(0x002))
+    );
+    core.write_csr(machine::MSTATUS, mstatus::FS_INITIAL)
+        .unwrap();
     core.write_csr(0x002, 0b011).unwrap();
+    assert_eq!(
+        core.read_csr(machine::MSTATUS).unwrap() & (mstatus::FS | mstatus::SD),
+        mstatus::FS_DIRTY | mstatus::SD
+    );
     assert_eq!(core.read_csr(0x002).unwrap(), 0b011);
     assert_eq!(core.read_csr_as_machine(0x003).unwrap(), 0b011 << 5);
     core.write_csr_as_machine(0x001, 0b1_0101).unwrap();
@@ -478,6 +489,7 @@ fn csr_helpers_use_live_privilege_non_debug_ctx_resync_xs_and_support_fp_csrs() 
     // P1-2: Restoring an earlier `CoreState` snapshot (`XS = Initial`) while extension state
     // has since transitioned to `Dirty` must resync `mstatus.XS`/`SD` before executing a turn.
     core.state_mut().privilege = PrivilegeMode::Machine;
+    core.write_csr(machine::MSTATUS, 0).unwrap();
     let snap = core.state().clone();
     assert_eq!(
         snap.csr.read_as_machine(machine::MSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
