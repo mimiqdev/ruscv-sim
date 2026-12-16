@@ -1087,11 +1087,12 @@ impl RiscvCore {
         caller_extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
         route: crate::ext::CompositionRoute,
     ) -> Result<(), crate::ext::ExtensionConfigError> {
-        let max_paging = if isa != self.isa {
-            isa.default_max_paging_mode()
-        } else {
-            self.max_paging_mode
-        };
+        let max_paging =
+            if isa != self.isa && self.max_paging_mode == self.isa.default_max_paging_mode() {
+                isa.default_max_paging_mode()
+            } else {
+                self.max_paging_mode
+            };
         self.compose_isa_with_paging(isa, max_paging, caller_extensions, route)
     }
 
@@ -1103,13 +1104,51 @@ impl RiscvCore {
         caller_extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
         route: crate::ext::CompositionRoute,
     ) -> Result<(), crate::ext::ExtensionConfigError> {
+        let isa_changed = isa != self.isa;
+        let prev = self.isa;
+        let pmp_entries = if isa_changed && self.pmp_entries == prev.default_pmp_entries() {
+            isa.default_pmp_entries()
+        } else {
+            self.pmp_entries
+        };
+        let pointer_masking =
+            if isa_changed && self.pointer_masking == prev.default_pointer_masking() {
+                isa.default_pointer_masking()
+            } else {
+                self.pointer_masking
+            };
+        let svinval = if isa_changed && self.svinval == prev.default_svinval() {
+            isa.default_svinval()
+        } else {
+            self.svinval
+        };
+        let svnapot = if isa_changed && self.svnapot == prev.default_svnapot() {
+            isa.default_svnapot()
+        } else {
+            self.svnapot
+        };
+        let ssstateen = if isa_changed && self.ssstateen == prev.default_ssstateen() {
+            isa.default_ssstateen()
+        } else {
+            self.ssstateen
+        };
+        let sscofpmf = if isa_changed && self.sscofpmf == prev.default_sscofpmf() {
+            isa.default_sscofpmf()
+        } else {
+            self.sscofpmf
+        };
+        let hypervisor = if isa_changed && self.hypervisor == prev.default_hypervisor() {
+            isa.default_hypervisor()
+        } else {
+            self.hypervisor
+        };
         let built = crate::ext::ExtensionRegistry::build_with_all_capabilities(
             isa,
             max_paging,
-            self.svinval,
-            self.ssstateen,
-            self.sscofpmf,
-            self.hypervisor,
+            svinval,
+            ssstateen,
+            sscofpmf,
+            hypervisor,
             route,
             caller_extensions,
         )?;
@@ -1119,9 +1158,13 @@ impl RiscvCore {
             Some(Arc::new(built))
         };
         self.max_paging_mode = max_paging;
-        if isa != self.isa {
-            self.pointer_masking = isa.default_pointer_masking();
-        }
+        self.pmp_entries = pmp_entries;
+        self.pointer_masking = pointer_masking;
+        self.svinval = svinval;
+        self.svnapot = svnapot;
+        self.ssstateen = ssstateen;
+        self.sscofpmf = sscofpmf;
+        self.hypervisor = hypervisor;
         self.install_composed_registry(isa, installed);
         Ok(())
     }
@@ -1134,6 +1177,13 @@ impl RiscvCore {
     ) {
         self.isa = isa;
         self.debug.compressed = isa.allows_compressed();
+        self.debug.hypervisor = self.hypervisor;
+        if !self.hypervisor {
+            self.state.virtualized = false;
+            self.debug.ebreakvs = false;
+            self.debug.ebreakvu = false;
+            self.debug.v = false;
+        }
         self.extensions = installed.clone();
         self.ext_states = installed
             .as_ref()
@@ -1887,11 +1937,12 @@ impl RiscvCore {
             }
             None => (Vec::new(), crate::ext::CompositionRoute::Bounded),
         };
-        let max_paging = if isa != self.isa {
-            isa.default_max_paging_mode()
-        } else {
-            self.max_paging_mode
-        };
+        let max_paging =
+            if isa != self.isa && self.max_paging_mode == self.isa.default_max_paging_mode() {
+                isa.default_max_paging_mode()
+            } else {
+                self.max_paging_mode
+            };
         self.compose_isa_with_paging(isa, max_paging, caller_exts, route)
     }
 

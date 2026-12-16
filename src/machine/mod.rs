@@ -145,25 +145,37 @@ pub struct MachineConfig {
     pub allow_unbounded_native_extensions: bool,
     /// Optional override for the highest hardware paging mode permitted in `satp.MODE`.
     /// When `None`, defaults to [`IsaProfile::default_max_paging_mode`] (`Sv57` for
-    /// `Rva23Scalar`, `Sv39` for legacy profiles).
+    /// `Rva23Scalar`, `Rva23U64`, and `Rva23S64`; `Sv39` for legacy profiles).
     pub max_paging_mode: Option<MaxPagingMode>,
-    /// Configured hardware Physical Memory Protection (PMP) entry count (`Disabled` = 0,
-    /// `Sixteen` = 16 entries at granularity `G = 0`). Defaults to `Disabled`.
-    pub pmp_entries: PmpEntries,
+    /// Optional override for the configured hardware Physical Memory Protection (PMP)
+    /// entry count (`Disabled` = 0, `Sixteen` = 16 entries at granularity `G = 0`).
+    /// When `None`, defaults to [`IsaProfile::default_pmp_entries`] (`Sixteen` for
+    /// `Rva23S64`, `Disabled` for all other profiles).
+    pub pmp_entries: Option<PmpEntries>,
     /// Optional override for Pointer Masking (`Smnpm`/`Ssnpm`/`Supm`). When `None`,
-    /// defaults to [`IsaProfile::default_pointer_masking`] (`true` for `Rva23U64`,
-    /// `false` for all other profiles).
+    /// defaults to [`IsaProfile::default_pointer_masking`] (`true` for `Rva23U64`
+    /// and `Rva23S64`, `false` for all other profiles).
     pub pointer_masking: Option<bool>,
-    /// Enables `Svinval` 1.0 (`sinval.vma`, `sfence.w.inval`, `sfence.inval.ir`). Defaults to `false`.
-    pub svinval: bool,
-    /// Enables `Svnapot` 1.0 (64 KiB contiguous NAPOT leaf PTEs). Defaults to `false`.
-    pub svnapot: bool,
-    /// Enables `Smstateen`/`Ssstateen` 1.0 (`mstateen0..3`, `sstateen0..3`). Defaults to `false`.
-    pub ssstateen: bool,
-    /// Enables `Sscofpmf` 1.0 (`scountovf`, `mhpmevent*` `OF`/`xINH`, `LCOFI`). Defaults to `false`.
-    pub sscofpmf: bool,
-    /// Enables `H` (Hypervisor 1.0) virtualization state, `h*`/`vs*` CSRs, and traps. Defaults to `false`.
-    pub hypervisor: bool,
+    /// Optional override for `Svinval` 1.0 (`sinval.vma`, `sfence.w.inval`,
+    /// `sfence.inval.ir`). When `None`, defaults to [`IsaProfile::default_svinval`]
+    /// (`true` for `Rva23S64`, `false` otherwise).
+    pub svinval: Option<bool>,
+    /// Optional override for `Svnapot` 1.0 (64 KiB contiguous NAPOT leaf PTEs).
+    /// When `None`, defaults to [`IsaProfile::default_svnapot`] (`true` for
+    /// `Rva23S64`, `false` otherwise).
+    pub svnapot: Option<bool>,
+    /// Optional override for `Smstateen`/`Ssstateen` 1.0 (`mstateen0..3`, `sstateen0..3`).
+    /// When `None`, defaults to [`IsaProfile::default_ssstateen`] (`true` for
+    /// `Rva23S64`, `false` otherwise).
+    pub ssstateen: Option<bool>,
+    /// Optional override for `Sscofpmf` 1.0 (`scountovf`, `mhpmevent*` `OF`/`xINH`,
+    /// `LCOFI`). When `None`, defaults to [`IsaProfile::default_sscofpmf`] (`true` for
+    /// `Rva23S64`, `false` otherwise).
+    pub sscofpmf: Option<bool>,
+    /// Optional override for `H` (Hypervisor 1.0) virtualization state, `h*`/`vs*`
+    /// CSRs, and traps. When `None`, defaults to [`IsaProfile::default_hypervisor`]
+    /// (`true` for `Rva23S64`, `false` otherwise).
+    pub hypervisor: Option<bool>,
 }
 impl MachineConfig {
     pub fn new(platform: PlatformKind) -> Self {
@@ -188,13 +200,13 @@ impl MachineConfig {
             extensions: Vec::new(),
             allow_unbounded_native_extensions: false,
             max_paging_mode: None,
-            pmp_entries: PmpEntries::Disabled,
+            pmp_entries: None,
             pointer_masking: None,
-            svinval: false,
-            svnapot: false,
-            ssstateen: false,
-            sscofpmf: false,
-            hypervisor: false,
+            svinval: None,
+            svnapot: None,
+            ssstateen: None,
+            sscofpmf: None,
+            hypervisor: None,
         }
     }
 
@@ -206,7 +218,7 @@ impl MachineConfig {
 
     /// Sets the hardware PMP entry count (`Disabled` = 0, `Sixteen` = 16 at `G = 0`).
     pub fn with_pmp_entries(mut self, entries: PmpEntries) -> Self {
-        self.pmp_entries = entries;
+        self.pmp_entries = Some(entries);
         self
     }
 
@@ -218,31 +230,31 @@ impl MachineConfig {
 
     /// Explicitly enables or disables `Svinval` 1.0 (`sinval.vma`, `sfence.w.inval`, `sfence.inval.ir`).
     pub fn with_svinval(mut self, enabled: bool) -> Self {
-        self.svinval = enabled;
+        self.svinval = Some(enabled);
         self
     }
 
     /// Explicitly enables or disables `Svnapot` 1.0 (64 KiB contiguous NAPOT leaf PTEs).
     pub fn with_svnapot(mut self, enabled: bool) -> Self {
-        self.svnapot = enabled;
+        self.svnapot = Some(enabled);
         self
     }
 
     /// Explicitly enables or disables `Smstateen`/`Ssstateen` 1.0 (`mstateen0..3`, `sstateen0..3`).
     pub fn with_ssstateen(mut self, enabled: bool) -> Self {
-        self.ssstateen = enabled;
+        self.ssstateen = Some(enabled);
         self
     }
 
     /// Explicitly enables or disables `Sscofpmf` 1.0 (`scountovf`, `mhpmevent*` `OF`/`xINH`, `LCOFI`).
     pub fn with_sscofpmf(mut self, enabled: bool) -> Self {
-        self.sscofpmf = enabled;
+        self.sscofpmf = Some(enabled);
         self
     }
 
     /// Explicitly enables or disables `H` (Hypervisor 1.0).
     pub fn with_hypervisor(mut self, enabled: bool) -> Self {
-        self.hypervisor = enabled;
+        self.hypervisor = Some(enabled);
         self
     }
 
@@ -254,11 +266,59 @@ impl MachineConfig {
         }
     }
 
+    /// Returns the effective PMP entry count for this configuration.
+    pub const fn effective_pmp_entries(&self) -> PmpEntries {
+        match self.pmp_entries {
+            Some(entries) => entries,
+            None => self.isa.default_pmp_entries(),
+        }
+    }
+
     /// Returns the effective Pointer Masking capability for this configuration.
     pub const fn effective_pointer_masking(&self) -> bool {
         match self.pointer_masking {
             Some(enabled) => enabled,
             None => self.isa.default_pointer_masking(),
+        }
+    }
+
+    /// Returns the effective `Svinval` capability for this configuration.
+    pub const fn effective_svinval(&self) -> bool {
+        match self.svinval {
+            Some(enabled) => enabled,
+            None => self.isa.default_svinval(),
+        }
+    }
+
+    /// Returns the effective `Svnapot` capability for this configuration.
+    pub const fn effective_svnapot(&self) -> bool {
+        match self.svnapot {
+            Some(enabled) => enabled,
+            None => self.isa.default_svnapot(),
+        }
+    }
+
+    /// Returns the effective `Smstateen`/`Ssstateen` capability for this configuration.
+    pub const fn effective_ssstateen(&self) -> bool {
+        match self.ssstateen {
+            Some(enabled) => enabled,
+            None => self.isa.default_ssstateen(),
+        }
+    }
+
+    /// Returns the effective `Sscofpmf` capability for this configuration.
+    pub const fn effective_sscofpmf(&self) -> bool {
+        match self.sscofpmf {
+            Some(enabled) => enabled,
+            None => self.isa.default_sscofpmf(),
+        }
+    }
+
+    /// Returns the effective `H` Hypervisor capability for this configuration.
+    pub const fn effective_hypervisor(&self) -> bool {
+        match self.hypervisor {
+            Some(enabled) => enabled,
+            None => self.isa.default_hypervisor(),
         }
     }
 
@@ -677,6 +737,13 @@ impl Installed {
             crate::ext::CompositionRoute::Bounded
         };
         let effective_max_paging = config.effective_max_paging_mode();
+        let effective_pmp_entries = config.effective_pmp_entries();
+        let effective_pointer_masking = config.effective_pointer_masking();
+        let effective_svinval = config.effective_svinval();
+        let effective_svnapot = config.effective_svnapot();
+        let effective_ssstateen = config.effective_ssstateen();
+        let effective_sscofpmf = config.effective_sscofpmf();
+        let effective_hypervisor = config.effective_hypervisor();
         let registry = if config.extensions.is_empty() && config.isa.builtin_extensions().is_empty()
         {
             None
@@ -685,10 +752,10 @@ impl Installed {
                 crate::ext::ExtensionRegistry::build_with_all_capabilities(
                     config.isa,
                     effective_max_paging,
-                    config.svinval,
-                    config.ssstateen,
-                    config.sscofpmf,
-                    config.hypervisor,
+                    effective_svinval,
+                    effective_ssstateen,
+                    effective_sscofpmf,
+                    effective_hypervisor,
                     route,
                     config.extensions.clone(),
                 )?,
@@ -704,14 +771,14 @@ impl Installed {
         // The Machine owns the ISA profile + extension recipe and composes them
         // transactionally at Hart construction (ADR-0003, ADR-0005 §2.1.2).
         core.set_max_paging_mode_unchecked(effective_max_paging);
-        core.set_pmp_entries(config.pmp_entries);
+        core.set_pmp_entries(effective_pmp_entries);
         core.install_composed_registry(config.isa, registry);
-        core.set_pointer_masking(config.effective_pointer_masking());
-        core.set_svinval_unchecked(config.svinval);
-        core.set_svnapot(config.svnapot);
-        core.set_ssstateen_unchecked(config.ssstateen);
-        core.set_sscofpmf_unchecked(config.sscofpmf);
-        core.set_hypervisor_unchecked(config.hypervisor);
+        core.set_pointer_masking(effective_pointer_masking);
+        core.set_svinval_unchecked(effective_svinval);
+        core.set_svnapot(effective_svnapot);
+        core.set_ssstateen_unchecked(effective_ssstateen);
+        core.set_sscofpmf_unchecked(effective_sscofpmf);
+        core.set_hypervisor_unchecked(effective_hypervisor);
         core.set_ram_window(image.base_addr(), platform.ram_size());
         core.set_ram_tohost_window(
             platform

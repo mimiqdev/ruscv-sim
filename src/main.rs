@@ -74,7 +74,7 @@ struct Args {
 enum Commands {
     /// Run a RISC-V ELF program
     #[command(
-        after_help = "Additional opt-in ISA profiles accepted by --isa: `rva23-scalar` (RVA23 non-vector scalar extensions), `rva23u64` (RVA23U64 full profile: rva23-scalar + RVV 1.0 VLEN=128 + Zvbb + Zvfhmin + Supm + Sv57)."
+        after_help = "Additional opt-in ISA profiles accepted by --isa: `rva23-scalar` (RVA23 non-vector scalar extensions), `rva23u64` (RVA23U64 full profile: rva23-scalar + RVV 1.0 VLEN=128 + Zvbb + Zvfhmin + Supm + Sv57), `rva23s64` (RVA23S64 full supervisor/hypervisor profile: rva23u64 + Sv57 + PMP(16) + Svinval + Svnapot + Smstateen/Ssstateen + Sscofpmf + H + Sha)."
     )]
     Run {
         /// Path to the ELF file to execute
@@ -186,17 +186,17 @@ enum Commands {
         rvv: bool,
 
         /// Set RVV `VLEN` in bits (power of two in `128..=65536`, default `128`).
-        /// Requires `--rvv` or `--isa rva23u64`.
+        /// Requires `--rvv`, `--isa rva23u64`, or `--isa rva23s64`.
         #[arg(long, value_name = "BITS")]
         vlen: Option<u32>,
 
         /// Enable the ratified `Zvbb` 1.0 (Vector Basic Bit-Manipulation) sub-extension.
-        /// Requires `--rvv` or `--isa rva23u64` (included by default in `rva23u64`).
+        /// Requires `--rvv`, `--isa rva23u64`, or `--isa rva23s64` (included by default in `rva23u64`/`rva23s64`).
         #[arg(long)]
         zvbb: bool,
 
         /// Enable the ratified `Zvfhmin` 1.0 (Vector Minimal Half-Precision FP) sub-extension.
-        /// Requires `--rvv` or `--isa rva23u64` (included by default in `rva23u64`).
+        /// Requires `--rvv`, `--isa rva23u64`, or `--isa rva23s64` (included by default in `rva23u64`/`rva23s64`).
         #[arg(long)]
         zvfhmin: bool,
 
@@ -210,17 +210,17 @@ enum Commands {
         signature_granularity: Option<usize>,
 
         /// Maximum virtual-memory paging mode in `satp.MODE`: `sv39`, `sv48`, or `sv57`
-        /// (defaults to `sv57` for `rva23-scalar` and `rva23u64`, `sv39` for legacy profiles)
+        /// (defaults to `sv57` for `rva23-scalar`, `rva23u64`, and `rva23s64`; `sv39` for legacy profiles)
         #[arg(long = "max-paging", value_name = "MODE")]
         max_paging: Option<MaxPagingModeArg>,
 
         /// Number of hardware Physical Memory Protection (PMP) entries (`0` or `16`,
-        /// granularity `G = 0`; default `0`).
-        #[arg(long = "pmp-entries", value_name = "COUNT", default_value = "0")]
-        pmp_entries: PmpEntriesArg,
+        /// granularity `G = 0`; defaults to `isa.default_pmp_entries()`, i.e. `16` for `rva23s64`, `0` otherwise).
+        #[arg(long = "pmp-entries", value_name = "COUNT")]
+        pmp_entries: Option<PmpEntriesArg>,
 
         /// Enable or disable Pointer Masking (`Smnpm`/`Ssnpm`/`Supm`). Defaults to
-        /// `isa.default_pointer_masking()` (`true` for `rva23u64`, `false` otherwise).
+        /// `isa.default_pointer_masking()` (`true` for `rva23u64` and `rva23s64`, `false` otherwise).
         #[arg(
             long = "pointer-masking",
             value_name = "BOOL",
@@ -230,32 +230,67 @@ enum Commands {
         )]
         pointer_masking: Option<PointerMaskingArg>,
 
-        /// Enable `Svinval` 1.0 fine-grained address-translation invalidation
-        /// (`sinval.vma`, `sfence.w.inval`, `sfence.inval.ir`). Defaults to `false`.
-        #[arg(long)]
-        svinval: bool,
+        /// Enable or disable `Svinval` 1.0 fine-grained address-translation invalidation
+        /// (`sinval.vma`, `sfence.w.inval`, `sfence.inval.ir`). Defaults to `isa.default_svinval()`
+        /// (`true` for `rva23s64`, `false` otherwise).
+        #[arg(
+            long,
+            value_name = "BOOL",
+            require_equals = true,
+            num_args = 0..=1,
+            default_missing_value = "true"
+        )]
+        svinval: Option<BoolFlagArg>,
 
-        /// Enable `Svnapot` 1.0 64 KiB contiguous NAPOT leaf page-table entries
-        /// (`N = 1`, `ppn[3:0] = 0b1000` at level 0). Defaults to `false`.
-        #[arg(long)]
-        svnapot: bool,
+        /// Enable or disable `Svnapot` 1.0 64 KiB contiguous NAPOT leaf page-table entries
+        /// (`N = 1`, `ppn[3:0] = 0b1000` at level 0). Defaults to `isa.default_svnapot()`
+        /// (`true` for `rva23s64`, `false` otherwise).
+        #[arg(
+            long,
+            value_name = "BOOL",
+            require_equals = true,
+            num_args = 0..=1,
+            default_missing_value = "true"
+        )]
+        svnapot: Option<BoolFlagArg>,
 
-        /// Enable `Smstateen`/`Ssstateen` 1.0 state-enable access control
-        /// (`mstateen0..3`, `sstateen0..3`, S-mode `senvcfg` gating). Defaults to `false`.
-        #[arg(long)]
-        ssstateen: bool,
+        /// Enable or disable `Smstateen`/`Ssstateen` 1.0 state-enable access control
+        /// (`mstateen0..3`, `sstateen0..3`, S-mode `senvcfg` gating). Defaults to
+        /// `isa.default_ssstateen()` (`true` for `rva23s64`, `false` otherwise).
+        #[arg(
+            long,
+            value_name = "BOOL",
+            require_equals = true,
+            num_args = 0..=1,
+            default_missing_value = "true"
+        )]
+        ssstateen: Option<BoolFlagArg>,
 
-        /// Enable `Sscofpmf` 1.0 count overflow and mode-based filtering
-        /// (`scountovf`, `mhpmevent3..31` `OF`/`xINH`, `LCOFI` interrupt 13). Defaults to `false`.
-        #[arg(long)]
-        sscofpmf: bool,
+        /// Enable or disable `Sscofpmf` 1.0 count overflow and mode-based filtering
+        /// (`scountovf`, `mhpmevent3..31` `OF`/`xINH`, `LCOFI` interrupt 13). Defaults to
+        /// `isa.default_sscofpmf()` (`true` for `rva23s64`, `false` otherwise).
+        #[arg(
+            long,
+            value_name = "BOOL",
+            require_equals = true,
+            num_args = 0..=1,
+            default_missing_value = "true"
+        )]
+        sscofpmf: Option<BoolFlagArg>,
 
-        /// Enable `H` (Hypervisor 1.0) virtualization state, `h*`/`vs*` CSRs,
+        /// Enable or disable `H` (Hypervisor 1.0 + `Sha`) virtualization state, `h*`/`vs*` CSRs,
         /// two-stage G-stage translation (`hgatp`), `hfence.*`/`hlv.*`/`hlvx.*`/`hsv.*`
-        /// (plus `hinval.*` when `--svinval` is also enabled), `hedeleg`/`hideleg` trap
-        /// routing, and virtual interrupts. Defaults to `false`.
-        #[arg(long)]
-        hypervisor: bool,
+        /// (plus `hinval.*` when `Svinval` is also enabled), `hedeleg`/`hideleg` trap
+        /// routing, and virtual interrupts. Defaults to `isa.default_hypervisor()`
+        /// (`true` for `rva23s64`, `false` otherwise).
+        #[arg(
+            long,
+            value_name = "BOOL",
+            require_equals = true,
+            num_args = 0..=1,
+            default_missing_value = "true"
+        )]
+        hypervisor: Option<BoolFlagArg>,
     },
 }
 
@@ -288,7 +323,7 @@ impl std::str::FromStr for IsaProfileArg {
     fn from_str(name: &str) -> Result<Self, Self::Err> {
         IsaProfile::parse(name).map(Self).ok_or_else(|| {
             format!(
-                "invalid ISA profile '{name}': expected rv64ima, rv64imac, rv64imafd, rv64imafdc, rva23-scalar or rva23u64"
+                "invalid ISA profile '{name}': expected rv64ima, rv64imac, rv64imafd, rv64imafdc, rva23-scalar, rva23u64 or rva23s64"
             )
         })
     }
@@ -327,13 +362,28 @@ struct PointerMaskingArg(bool);
 impl std::str::FromStr for PointerMaskingArg {
     type Err = String;
     fn from_str(name: &str) -> Result<Self, Self::Err> {
-        match name {
-            "true" | "on" | "1" => Ok(Self(true)),
-            "false" | "off" | "0" => Ok(Self(false)),
-            other => Err(format!(
-                "invalid --pointer-masking value '{other}': expected true/false (or on/off)"
-            )),
-        }
+        parse_bool_flag_value("--pointer-masking", name).map(Self)
+    }
+}
+
+/// Approved optional `=true`/`=false` boolean values for capability flags.
+#[derive(Debug, Clone, Copy)]
+struct BoolFlagArg(bool);
+
+impl std::str::FromStr for BoolFlagArg {
+    type Err = String;
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        parse_bool_flag_value("flag", name).map(Self)
+    }
+}
+
+fn parse_bool_flag_value(flag_label: &str, name: &str) -> Result<bool, String> {
+    match name {
+        "true" | "on" | "1" => Ok(true),
+        "false" | "off" | "0" => Ok(false),
+        other => Err(format!(
+            "invalid {flag_label} value '{other}': expected true/false (or on/off)"
+        )),
     }
 }
 
@@ -402,15 +452,15 @@ fn main() {
             }
             let has_rvv = rvv || isa.0.has_rva23_vector();
             if vlen.is_some() && !has_rvv {
-                eprintln!("error: --vlen requires --rvv (or --isa rva23u64)");
+                eprintln!("error: --vlen requires --rvv (or --isa rva23u64 / --isa rva23s64)");
                 std::process::exit(2);
             }
             if zvbb && !has_rvv {
-                eprintln!("error: --zvbb requires --rvv (or --isa rva23u64)");
+                eprintln!("error: --zvbb requires --rvv (or --isa rva23u64 / --isa rva23s64)");
                 std::process::exit(2);
             }
             if zvfhmin && !has_rvv {
-                eprintln!("error: --zvfhmin requires --rvv (or --isa rva23u64)");
+                eprintln!("error: --zvfhmin requires --rvv (or --isa rva23u64 / --isa rva23s64)");
                 std::process::exit(2);
             }
             if signature_granularity.is_some() && signature.is_none() {
@@ -487,13 +537,13 @@ fn main() {
                     halted,
                     isa: isa.0,
                     max_paging: max_paging.map(|m| m.0),
-                    pmp_entries: pmp_entries.0,
+                    pmp_entries: pmp_entries.map(|p| p.0),
                     pointer_masking: pointer_masking.map(|p| p.0),
-                    svinval,
-                    svnapot,
-                    ssstateen,
-                    sscofpmf,
-                    hypervisor,
+                    svinval: svinval.map(|v| v.0),
+                    svnapot: svnapot.map(|v| v.0),
+                    ssstateen: ssstateen.map(|v| v.0),
+                    sscofpmf: sscofpmf.map(|v| v.0),
+                    hypervisor: hypervisor.map(|v| v.0),
                     rvv,
                     vlen: effective_vlen,
                     rvv_features: RvvFeatures { zvbb, zvfhmin },
@@ -551,13 +601,13 @@ struct RunOptions {
     halted: bool,
     isa: IsaProfile,
     max_paging: Option<MaxPagingMode>,
-    pmp_entries: PmpEntries,
+    pmp_entries: Option<PmpEntries>,
     pointer_masking: Option<bool>,
-    svinval: bool,
-    svnapot: bool,
-    ssstateen: bool,
-    sscofpmf: bool,
-    hypervisor: bool,
+    svinval: Option<bool>,
+    svnapot: Option<bool>,
+    ssstateen: Option<bool>,
+    sscofpmf: Option<bool>,
+    hypervisor: Option<bool>,
     rvv: bool,
     vlen: u32,
     rvv_features: RvvFeatures,
@@ -602,13 +652,13 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
         && !options.rvv
         && options.vlen == RVV_DEFAULT_VLEN
         && options.max_paging.is_none()
-        && !options.pmp_entries.is_enabled()
+        && options.pmp_entries.is_none()
         && options.pointer_masking.is_none()
-        && !options.svinval
-        && !options.svnapot
-        && !options.ssstateen
-        && !options.sscofpmf
-        && !options.hypervisor
+        && options.svinval.is_none()
+        && options.svnapot.is_none()
+        && options.ssstateen.is_none()
+        && options.sscofpmf.is_none()
+        && options.hypervisor.is_none()
     {
         return match options.rbb_port {
             Some(port) => load_and_run_file_with_debug_isa(

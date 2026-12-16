@@ -32,6 +32,11 @@ pub enum IsaProfile {
     /// `Zvbb` + `Zvfhmin` + `Supm` (`pointer_masking = true`) + `Sv57`,
     /// IALIGN=16, `misa` `0x800000000034112D`.
     Rva23U64,
+    /// Full `RVA23S64` preset recipe: `Rva23U64` plus `Sv57`, `PMP(16)`,
+    /// `Supm` (`Smnpm`/`Ssnpm`/`Supm`), `Svinval`, `Svnapot`,
+    /// `Smstateen`/`Ssstateen`, `Sscofpmf`, and `H` (Hypervisor 1.0 + `Sha`),
+    /// IALIGN=16, `misa` `0x80000000003411AD`.
+    Rva23S64,
 }
 
 impl IsaProfile {
@@ -54,7 +59,7 @@ impl IsaProfile {
                 crate::ext::zimop_extension(),
                 crate::ext::zawrs_extension(),
             ],
-            Self::Rva23U64 => vec![
+            Self::Rva23U64 | Self::Rva23S64 => vec![
                 crate::ext::zba_extension(),
                 crate::ext::zbb_extension(),
                 crate::ext::zbs_extension(),
@@ -94,6 +99,14 @@ impl IsaProfile {
                     | crate::csr::MISA_C_BIT
                     | crate::csr::MISA_V_BIT
             }
+            Self::Rva23S64 => {
+                crate::csr::MISA_VALUE
+                    | crate::csr::MISA_F_BIT
+                    | crate::csr::MISA_D_BIT
+                    | crate::csr::MISA_C_BIT
+                    | crate::csr::MISA_V_BIT
+                    | crate::csr::MISA_H_BIT
+            }
         }
     }
 
@@ -107,11 +120,11 @@ impl IsaProfile {
         }
     }
 
-    /// True for the IALIGN=16 profiles (`rv64imac`, `rv64imafdc`, `rva23-scalar`, `rva23u64`).
+    /// True for the IALIGN=16 profiles (`rv64imac`, `rv64imafdc`, `rva23-scalar`, `rva23u64`, `rva23s64`).
     pub fn allows_compressed(self) -> bool {
         matches!(
             self,
-            Self::Rv64imac | Self::Rv64imafdc | Self::Rva23Scalar | Self::Rva23U64
+            Self::Rv64imac | Self::Rv64imafdc | Self::Rva23Scalar | Self::Rva23U64 | Self::Rva23S64
         )
     }
 
@@ -122,7 +135,11 @@ impl IsaProfile {
     pub fn has_f(self) -> bool {
         matches!(
             self,
-            Self::Rv64imafd | Self::Rv64imafdc | Self::Rva23Scalar | Self::Rva23U64
+            Self::Rv64imafd
+                | Self::Rv64imafdc
+                | Self::Rva23Scalar
+                | Self::Rva23U64
+                | Self::Rva23S64
         )
     }
 
@@ -130,7 +147,11 @@ impl IsaProfile {
     pub fn has_d(self) -> bool {
         matches!(
             self,
-            Self::Rv64imafd | Self::Rv64imafdc | Self::Rva23Scalar | Self::Rva23U64
+            Self::Rv64imafd
+                | Self::Rv64imafdc
+                | Self::Rva23Scalar
+                | Self::Rva23U64
+                | Self::Rva23S64
         )
     }
 
@@ -151,52 +172,65 @@ impl IsaProfile {
 
     /// True when the RVA23 non-vector mandatory scalar extensions are enabled.
     pub fn has_rva23_scalar(self) -> bool {
-        matches!(self, Self::Rva23Scalar | Self::Rva23U64)
+        matches!(self, Self::Rva23Scalar | Self::Rva23U64 | Self::Rva23S64)
     }
 
     /// True when the profile bundles built-in RVA23 vector extensions (`RVV 1.0` + `Zvbb` + `Zvfhmin`).
     pub const fn has_rva23_vector(self) -> bool {
-        matches!(self, Self::Rva23U64)
+        matches!(self, Self::Rva23U64 | Self::Rva23S64)
     }
 
     /// Default maximum hardware virtual-memory paging mode for this profile.
     pub const fn default_max_paging_mode(self) -> MaxPagingMode {
         match self {
-            Self::Rva23Scalar | Self::Rva23U64 => MaxPagingMode::Sv57,
+            Self::Rva23Scalar | Self::Rva23U64 | Self::Rva23S64 => MaxPagingMode::Sv57,
             Self::Rv64ima | Self::Rv64imac | Self::Rv64imafd | Self::Rv64imafdc => {
                 MaxPagingMode::Sv39
             }
         }
     }
 
+    /// Default hardware Physical Memory Protection (PMP) entry count for this profile.
+    pub const fn default_pmp_entries(self) -> PmpEntries {
+        match self {
+            Self::Rva23S64 => PmpEntries::Sixteen,
+            Self::Rv64ima
+            | Self::Rv64imac
+            | Self::Rv64imafd
+            | Self::Rv64imafdc
+            | Self::Rva23Scalar
+            | Self::Rva23U64 => PmpEntries::Disabled,
+        }
+    }
+
     /// Default Pointer Masking (`Smnpm`/`Ssnpm`/`Supm`) enablement for this profile.
     pub const fn default_pointer_masking(self) -> bool {
-        matches!(self, Self::Rva23U64)
+        matches!(self, Self::Rva23U64 | Self::Rva23S64)
     }
 
     /// Default `Svinval` (`sinval.vma`, `sfence.w.inval`, `sfence.inval.ir`) enablement.
     pub const fn default_svinval(self) -> bool {
-        false
+        matches!(self, Self::Rva23S64)
     }
 
     /// Default `Svnapot` (64 KiB contiguous NAPOT PTE) enablement.
     pub const fn default_svnapot(self) -> bool {
-        false
+        matches!(self, Self::Rva23S64)
     }
 
     /// Default `Smstateen`/`Ssstateen` 1.0 (`mstateen0..3`/`sstateen0..3`) enablement.
     pub const fn default_ssstateen(self) -> bool {
-        false
+        matches!(self, Self::Rva23S64)
     }
 
     /// Default `Sscofpmf` 1.0 (`scountovf`, `mhpmevent*` `OF`/`xINH`, `LCOFI`) enablement.
     pub const fn default_sscofpmf(self) -> bool {
-        false
+        matches!(self, Self::Rva23S64)
     }
 
     /// Default `H` Hypervisor 1.0 extension (`V` state, `h*`/`vs*` CSRs) enablement.
     pub const fn default_hypervisor(self) -> bool {
-        false
+        matches!(self, Self::Rva23S64)
     }
 
     /// Parse the approved CLI/facade profile name (contract D3).
@@ -208,6 +242,7 @@ impl IsaProfile {
             "rv64imafdc" => Some(Self::Rv64imafdc),
             "rva23-scalar" => Some(Self::Rva23Scalar),
             "rva23u64" => Some(Self::Rva23U64),
+            "rva23s64" => Some(Self::Rva23S64),
             _ => None,
         }
     }
@@ -221,6 +256,7 @@ impl IsaProfile {
             Self::Rv64imafdc => "rv64imafdc",
             Self::Rva23Scalar => "rva23-scalar",
             Self::Rva23U64 => "rva23u64",
+            Self::Rva23S64 => "rva23s64",
         }
     }
 }
@@ -332,5 +368,56 @@ impl TryFrom<u8> for PmpEntries {
 
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         Self::from_count(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rva23s64_declarative_defaults_and_legacy_profile_preservation() {
+        assert_eq!(IsaProfile::parse("rva23s64"), Some(IsaProfile::Rva23S64));
+        assert_eq!(IsaProfile::Rva23S64.name(), "rva23s64");
+        assert_eq!(IsaProfile::Rva23S64.misa_value(), 0x8000_0000_0034_11AD);
+        assert_eq!(IsaProfile::Rva23S64.ialign_bytes(), 2);
+        assert!(IsaProfile::Rva23S64.allows_compressed());
+        assert!(IsaProfile::Rva23S64.has_fp());
+        assert!(IsaProfile::Rva23S64.has_zcd());
+        assert!(IsaProfile::Rva23S64.has_rva23_scalar());
+        assert!(IsaProfile::Rva23S64.has_rva23_vector());
+        assert_eq!(
+            IsaProfile::Rva23S64.default_max_paging_mode(),
+            MaxPagingMode::Sv57
+        );
+        assert_eq!(
+            IsaProfile::Rva23S64.default_pmp_entries(),
+            PmpEntries::Sixteen
+        );
+        assert!(IsaProfile::Rva23S64.default_pointer_masking());
+        assert!(IsaProfile::Rva23S64.default_svinval());
+        assert!(IsaProfile::Rva23S64.default_svnapot());
+        assert!(IsaProfile::Rva23S64.default_ssstateen());
+        assert!(IsaProfile::Rva23S64.default_sscofpmf());
+        assert!(IsaProfile::Rva23S64.default_hypervisor());
+        assert_eq!(IsaProfile::Rva23S64.builtin_extensions().len(), 12);
+
+        for (isa, expected_paging, expected_pm) in [
+            (IsaProfile::Rv64ima, MaxPagingMode::Sv39, false),
+            (IsaProfile::Rv64imac, MaxPagingMode::Sv39, false),
+            (IsaProfile::Rv64imafd, MaxPagingMode::Sv39, false),
+            (IsaProfile::Rv64imafdc, MaxPagingMode::Sv39, false),
+            (IsaProfile::Rva23Scalar, MaxPagingMode::Sv57, false),
+            (IsaProfile::Rva23U64, MaxPagingMode::Sv57, true),
+        ] {
+            assert_eq!(isa.default_max_paging_mode(), expected_paging);
+            assert_eq!(isa.default_pmp_entries(), PmpEntries::Disabled);
+            assert_eq!(isa.default_pointer_masking(), expected_pm);
+            assert!(!isa.default_svinval());
+            assert!(!isa.default_svnapot());
+            assert!(!isa.default_ssstateen());
+            assert!(!isa.default_sscofpmf());
+            assert!(!isa.default_hypervisor());
+        }
     }
 }

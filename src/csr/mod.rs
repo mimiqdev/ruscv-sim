@@ -1274,12 +1274,41 @@ impl CsrFile {
     #[allow(dead_code)]
     pub(crate) fn set_isa(&mut self, isa: crate::isa::IsaProfile) {
         let isa_changed = self.installed_isa != Some(isa);
-        let pointer_masking = if isa_changed {
-            isa.default_pointer_masking()
+        let prev = self
+            .installed_isa
+            .unwrap_or(crate::isa::IsaProfile::Rv64ima);
+        let pointer_masking =
+            if isa_changed && self.pointer_masking == prev.default_pointer_masking() {
+                isa.default_pointer_masking()
+            } else {
+                self.pointer_masking
+            };
+        let max_paging = if isa_changed && self.max_paging_mode == prev.default_max_paging_mode() {
+            isa.default_max_paging_mode()
         } else {
-            self.pointer_masking
+            self.max_paging_mode
         };
-        self.set_isa_with_capabilities(isa, isa.default_max_paging_mode(), pointer_masking);
+        if isa_changed {
+            if self.pmp_entries == prev.default_pmp_entries() {
+                self.set_pmp_entries(isa.default_pmp_entries());
+            }
+            if self.svinval == prev.default_svinval() {
+                self.set_svinval(isa.default_svinval());
+            }
+            if self.svnapot == prev.default_svnapot() {
+                self.set_svnapot(isa.default_svnapot());
+            }
+            if self.ssstateen == prev.default_ssstateen() {
+                self.set_ssstateen(isa.default_ssstateen());
+            }
+            if self.sscofpmf == prev.default_sscofpmf() {
+                self.set_sscofpmf(isa.default_sscofpmf());
+            }
+            if self.hypervisor == prev.default_hypervisor() {
+                self.set_hypervisor(isa.default_hypervisor());
+            }
+        }
+        self.set_isa_with_capabilities(isa, max_paging, pointer_masking);
     }
 
     /// Install the Machine-selected ISA profile together with its authoritative

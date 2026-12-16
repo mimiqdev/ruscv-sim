@@ -264,7 +264,7 @@ impl Platform {
                 config.quantum != 0,
                 config.isa,
                 config.effective_max_paging_mode(),
-                config.hypervisor,
+                config.effective_hypervisor(),
                 extensions,
             )
             .map_err(|error| {

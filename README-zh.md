@@ -9,7 +9,7 @@ Rust 实现的 RV64 RISC-V 指令集模拟器与虚拟原型平台，提供公�
 
 ## 核心能力
 
-- **ISA Profile**：默认 `rv64imafdc`（RV64GC，`IALIGN=16`，`misa = 0x800000000014112D`）；可选 `rv64ima`、`rv64imac`、`rv64imafd`、opt-in 的 `rva23-scalar`（`Zba`、`Zbb`、`Zbs`、`Zicond`、`Zcb`、`Zfa`、`Zfhmin`、`Zicbom`、`Zicboz`、`Zicbop`/`Zic64b`、`Zimop`、`Zcmop`、`Zawrs`、`Zihintpause`、`Zihintntl`、`Zicclsm`）以及完整的 `rva23u64`（`rva23-scalar` + `RVV 1.0 VLEN=128` + `Zvbb` + `Zvfhmin` + `Supm` 指针掩码 + `Sv57`）。
+- **ISA Profile**：默认 `rv64imafdc`（RV64GC，`IALIGN=16`，`misa = 0x800000000014112D`）；可选 `rv64ima`、`rv64imac`、`rv64imafd`、opt-in 的 `rva23-scalar`（`Zba`、`Zbb`、`Zbs`、`Zicond`、`Zcb`、`Zfa`、`Zfhmin`、`Zicbom`、`Zicboz`、`Zicbop`/`Zic64b`、`Zimop`、`Zcmop`、`Zawrs`、`Zihintpause`、`Zihintntl`、`Zicclsm`）、`rva23u64`（`rva23-scalar` + `RVV 1.0 VLEN=128` + `Zvbb` + `Zvfhmin` + `Supm` 指针掩码 + `Sv57`）以及完整的 `rva23s64`（`rva23u64` + `Sv57` + `PMP(16)` + `Svinval` + `Svnapot` + `Smstateen`/`Ssstateen` + `Sscofpmf` + `H` 1.0 + `Sha`）。
 - **特权架构与虚拟内存**：M/S/U 三级特权、可写 `medeleg`/`mideleg`、S 模式异常与中断委派、`Zicntr` 计数器门控、`Sstc`（`menvcfg.STCE`、`stimecmp`），以及带硬件 A/D 原子更新与未观察软件 TLB 的 Sv39 分页。
 - **执行引擎**：精确单步核心 + 面向未观察原生 RAM 路径的 4096 槽 PA 标记基本块缓存（覆盖 RV64I/M/F/D/Zca/Zcd 与 RVA23 标量）；异常、MMIO、CSR、调试模式与 commit log 自动回落精确单步。
 - **原生平台与 OS 启动**：CLINT（`0x0200_0000`）、PLIC 1.0.0（`0x0C00_0000`，源 `1..=31`）、NS16550A UART（`0x1000_0000`，PLIC 10，`--console`）、VirtIO-MMIO v2 `virtio-blk`（`0x1000_1000`，PLIC 8，`--disk`/`--disk-ro`）、SiFive Test Finisher syscon（`0x0010_0000`）、HTIF（`0x4000_8000` + `fromhost`），以及原始二进制与 DTB/内核/initrd 装载和 `a0`/`a1` 启动交接。
@@ -47,6 +47,9 @@ cargo run --release -- run program.elf --isa rva23-scalar --log-commits commits.
 # 使用完整的 RVA23U64 预设（rva23-scalar + RVV 1.0 VLEN=128 + Zvbb + Zvfhmin + Supm + Sv57）
 cargo run --release -- run rva23_program.elf --isa rva23u64
 
+# 使用完整的 RVA23S64 预设（rva23u64 + PMP(16) + Svinval + Svnapot + Smstateen/Ssstateen + Sscofpmf + H + Sha）
+cargo run --release -- run rva23s64_guest.elf --isa rva23s64
+
 # 启动 OpenSBI + Linux，连接交互式串口与 VirtIO 块设备磁盘
 cargo run --release -- run fw_jump.bin --raw --ram-size 128M \
   --kernel Image --dtb virt.dtb --disk rootfs.img --console
@@ -63,13 +66,13 @@ cargo run --release -- run program.elf --rbb-port 9824 --halted
 | `-t, --tohost <ADDR>` | 覆盖 HTIF `tohost` 退出探测地址（如 `0x40008000`） |
 | `-v, --verbose` | 启用详细日志 |
 | `--log-commits <FILE>` | 输出 Spike 兼容 commit log（FP profile 下包含 FPR/`fflags`/`frm`） |
-| `--isa <PROFILE>` | 选择 ISA profile：`rv64imafdc`（默认）、`rv64ima`、`rv64imac`、`rv64imafd`、`rva23-scalar` 或 `rva23u64` |
-| `--pointer-masking[=<BOOL>]` | 启用或禁用指针掩码（`Smnpm`/`Ssnpm`/`Supm`：`true`/`false`、`on`/`off`；`rva23u64` 默认为 `true`，其余默认为 `false`） |
-| `--svinval` | 启用 `Svinval` 1.0 细粒度 TLB 失效指令（`sinval.vma`、`sfence.w.inval`、`sfence.inval.ir`；默认 `false`） |
-| `--svnapot` | 启用 `Svnapot` 1.0 64 KiB 连续 NAPOT 页表叶子项（`N = 1`、level 0 `ppn[3:0] = 0b1000`；默认 `false`） |
-| `--ssstateen` | 启用 `Smstateen`/`Ssstateen` 1.0 状态使能 CSR（`mstateen0..3`、`sstateen0..3`、`SE0`/`ENVCFG` 访问控制；默认 `false`） |
-| `--sscofpmf` | 启用 `Sscofpmf` 1.0 计数器溢出与特权级事件过滤（`scountovf`、`mhpmevent3..31`、本地溢出中断 `LCOFI`；默认 `false`） |
-| `--hypervisor` | 启用 `H` 1.0 虚拟化扩展状态（`V`）、`h*`/`vs*` CSR、两阶段 G-stage 地址翻译（`hgatp` `Sv39x4`/`Sv48x4`/`Sv57x4`）、`hfence.*`/`hlv.*`/`hlvx.*`/`hsv.*`（`hinval.*` 需同时启用 `--svinval`）、陷入与委托以及 `V` 模式 `xRET`（默认 `false`） |
+| `--isa <PROFILE>` | 选择 ISA profile：`rv64imafdc`（默认）、`rv64ima`、`rv64imac`、`rv64imafd`、`rva23-scalar`、`rva23u64` 或 `rva23s64` |
+| `--pointer-masking[=<BOOL>]` | 启用或禁用指针掩码（`Smnpm`/`Ssnpm`/`Supm`：`true`/`false`、`on`/`off`；`rva23u64` 与 `rva23s64` 默认为 `true`，其余默认为 `false`） |
+| `--svinval[=<BOOL>]` | 启用或禁用 `Svinval` 1.0 细粒度 TLB 失效指令（`sinval.vma`、`sfence.w.inval`、`sfence.inval.ir`；`rva23s64` 默认为 `true`，其余默认为 `false`） |
+| `--svnapot[=<BOOL>]` | 启用或禁用 `Svnapot` 1.0 64 KiB 连续 NAPOT 页表叶子项（`N = 1`、level 0 `ppn[3:0] = 0b1000`；`rva23s64` 默认为 `true`，其余默认为 `false`） |
+| `--ssstateen[=<BOOL>]` | 启用或禁用 `Smstateen`/`Ssstateen` 1.0 状态使能 CSR（`mstateen0..3`、`sstateen0..3`、`SE0`/`ENVCFG` 访问控制；`rva23s64` 默认为 `true`，其余默认为 `false`） |
+| `--sscofpmf[=<BOOL>]` | 启用或禁用 `Sscofpmf` 1.0 计数器溢出与特权级事件过滤（`scountovf`、`mhpmevent3..31`、本地溢出中断 `LCOFI`；`rva23s64` 默认为 `true`，其余默认为 `false`） |
+| `--hypervisor[=<BOOL>]` | 启用或禁用 `H` 1.0（含 `Sha`）虚拟化扩展状态（`V`）、`h*`/`vs*` CSR、两阶段 G-stage 地址翻译（`hgatp` `Sv39x4`/`Sv48x4`/`Sv57x4`）、`hfence.*`/`hlv.*`/`hlvx.*`/`hsv.*`（`hinval.*` 需同时启用 `Svinval`）、陷入与委托以及 `V` 模式 `xRET`（`rva23s64` 默认为 `true`，其余默认为 `false`） |
 | `--transport <KIND>` | Guest RAM 传输：`native`（默认）或 `tlm`（内置零延迟 blocking TLM target） |
 | `--dmi` | 启用 TLM Direct Memory Interface（需搭配 `--transport tlm`） |
 | `--quantum <TICKS>` | 启用以 Platform tick 为单位的时间解耦 quantum（需搭配 `--transport tlm`） |

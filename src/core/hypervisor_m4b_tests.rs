@@ -1479,3 +1479,286 @@ fn aligned_hlv_hlvx_hsv_enforce_physical_storage_alignment_without_backend_reque
         "aligned HLV/HLVX/HSV rejected by physical storage alignment must not reach backend"
     );
 }
+
+#[test]
+fn sha_profile_closure_audit_all_six_extensions() {
+    use crate::csr::{hstatus, hypervisor, machine, supervisor, virtualization, MISA_H_BIT};
+    use crate::isa::{MaxPagingMode, PmpEntries};
+    use crate::mmu::pte::flags;
+
+    let mem = Arc::new(Mutex::new(SimpleMemory::new(RAM_SIZE)));
+    let write_gen = mem.lock().unwrap().write_generation_counter();
+    let backend = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
+        NativeRamBackend::new(mem.clone(), 0, RAM_SIZE),
+    )));
+    let mut core =
+        RiscvCore::new_with_physical_ports(mem.clone(), mem.clone(), backend.clone(), backend);
+    core.compose_isa(IsaProfile::Rva23S64, Vec::new(), CompositionRoute::Bounded)
+        .unwrap();
+    core.enable_native_ram_tlb(write_gen, BASE, RAM_SIZE);
+    core.set_ram_window(BASE, RAM_SIZE);
+    core.reset(BASE, BASE);
+
+    // Reset state: satp/vsatp/hgatp start Bare, while full Rva23S64 capabilities are active.
+    assert!(core.hypervisor());
+    assert!(core.svinval());
+    assert!(core.svnapot());
+    assert!(core.ssstateen());
+    assert!(core.sscofpmf());
+    assert!(core.pointer_masking());
+    assert_eq!(core.pmp_entries(), PmpEntries::Sixteen);
+    assert_eq!(core.max_paging_mode(), MaxPagingMode::Sv57);
+    assert_eq!(core.read_csr_as_machine(supervisor::SATP).unwrap(), 0);
+    assert_eq!(core.read_csr_as_machine(virtualization::VSATP).unwrap(), 0);
+    assert_eq!(core.read_csr_as_machine(hypervisor::HGATP).unwrap(), 0);
+    assert_ne!(
+        core.read_csr_as_machine(machine::MISA).unwrap() & MISA_H_BIT,
+        0
+    );
+
+    // 1. Shcounterenw: hcounteren writable mask matches mcounteren & scounteren (0xFFFF_FFFF under Sscofpmf).
+    core.write_csr_as_machine(machine::MCOUNTEREN, u64::MAX)
+        .unwrap();
+    core.write_csr_as_machine(supervisor::SCOUNTEREN, u64::MAX)
+        .unwrap();
+    core.write_csr_as_machine(hypervisor::HCOUNTEREN, u64::MAX)
+        .unwrap();
+    assert_eq!(
+        core.read_csr_as_machine(machine::MCOUNTEREN).unwrap(),
+        0xFFFF_FFFF
+    );
+    assert_eq!(
+        core.read_csr_as_machine(supervisor::SCOUNTEREN).unwrap(),
+        0xFFFF_FFFF
+    );
+    assert_eq!(
+        core.read_csr_as_machine(hypervisor::HCOUNTEREN).unwrap(),
+        0xFFFF_FFFF
+    );
+
+    // 2. Shgatpa & Shvsatpa: vsatp supports Sv39/Sv48/Sv57 and hgatp supports Sv39x4/Sv48x4/Sv57x4.
+    for mode in [8u64, 9u64, 10u64] {
+        core.write_csr_as_machine(virtualization::VSATP, (mode << 60) | 0x10)
+            .unwrap();
+        assert_eq!(
+            core.read_csr_as_machine(virtualization::VSATP).unwrap() >> 60,
+            mode
+        );
+        core.write_csr_as_machine(hypervisor::HGATP, (mode << 60) | 0x10)
+            .unwrap();
+        assert_eq!(
+            core.read_csr_as_machine(hypervisor::HGATP).unwrap() >> 60,
+            mode
+        );
+    }
+    core.write_csr_as_machine(virtualization::VSATP, 0).unwrap();
+    core.write_csr_as_machine(hypervisor::HGATP, 0).unwrap();
+
+    // 3. Shvstvecd: vstvec supports Direct (0) and Vectored (1) and rejects reserved modes 2/3 via WARL.
+    core.write_csr_as_machine(virtualization::VSTVEC, 0x4000)
+        .unwrap();
+    assert_eq!(
+        core.read_csr_as_machine(virtualization::VSTVEC).unwrap(),
+        0x4000
+    );
+    core.write_csr_as_machine(virtualization::VSTVEC, 0x4001)
+        .unwrap();
+    assert_eq!(
+        core.read_csr_as_machine(virtualization::VSTVEC).unwrap(),
+        0x4001
+    );
+    core.write_csr_as_machine(virtualization::VSTVEC, 0x8002)
+        .unwrap();
+    assert_eq!(
+        core.read_csr_as_machine(virtualization::VSTVEC).unwrap(),
+        0x8001,
+        "reserved mode 2 must preserve prior mode 1 while updating BASE"
+    );
+    core.write_csr_as_machine(virtualization::VSTVEC, 0x8000)
+        .unwrap();
+    core.write_csr_as_machine(virtualization::VSTVEC, 0x8003)
+        .unwrap();
+    assert_eq!(
+        core.read_csr_as_machine(virtualization::VSTVEC).unwrap(),
+        0x8000,
+        "reserved mode 3 must preserve prior mode 0 while updating BASE"
+    );
+
+    // 4. Shtvala: cbo.zero guest-page fault delegated to HS-mode writes htval = gpa >> 2 (with va[5:2] offset).
+    core.write_csr_as_machine(machine::PMPADDR0, u64::MAX)
+        .unwrap();
+    core.write_csr_as_machine(machine::PMPCFG0, 0x1F).unwrap();
+    let g_root = BASE + 0x1_0000;
+    let g_l1 = BASE + 0x1_4000;
+    let g_l0 = BASE + 0x1_5000;
+    let code_gpa = BASE + 0x2000;
+    let unmapped_gpa = BASE + 0x8000;
+    {
+        let mut m = mem.lock().unwrap();
+        // G-stage Sv39x4 (BASE=0x8000_0000 -> VPN[2]=2): g_root[2] -> g_l1[0] -> g_l0[2] (code_gpa), g_l0[8] unmapped.
+        m.write_dword(g_root + 2 * 8 - BASE, ((g_l1 >> 12) << 10) | flags::V)
+            .unwrap();
+        m.write_dword(g_l1 - BASE, ((g_l0 >> 12) << 10) | flags::V)
+            .unwrap();
+        m.write_dword(
+            g_l0 + 2 * 8 - BASE,
+            ((code_gpa >> 12) << 10)
+                | flags::V
+                | flags::R
+                | flags::W
+                | flags::X
+                | flags::U
+                | flags::A
+                | flags::D,
+        )
+        .unwrap();
+        // cbo.zero (x1): rs1 = x1 (0x0040_200f with funct3=2, funct12=4, rd=0)
+        let cbo_zero_x1 = (0x004u32 << 20) | (1u32 << 15) | (0b010 << 12) | 0x0F;
+        m.write_word(code_gpa - BASE, cbo_zero_x1).unwrap();
+    }
+    core.write_csr_as_machine(machine::MEDELEG, 1 << 23)
+        .unwrap();
+    core.write_csr_as_machine(machine::MENVCFG, crate::csr::envcfg::CBZE)
+        .unwrap();
+    core.write_csr_as_machine(hypervisor::HENVCFG, crate::csr::envcfg::CBZE)
+        .unwrap();
+    core.write_csr_as_machine(supervisor::STVEC, BASE + 0x9000)
+        .unwrap();
+    core.write_csr_as_machine(hypervisor::HGATP, hgatp_val(8, 1, g_root))
+        .unwrap();
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().virtualized = true;
+    core.state_mut().pc = code_gpa;
+    core.state_mut().regs[1] = unmapped_gpa + 0x28;
+    core.state_mut().sync_csr_mode();
+    let outcome = core.step_outcome();
+    assert!(
+        matches!(outcome, StepOutcome::TrapEntered(_)),
+        "expected TrapEntered, got {outcome:?}, scause={:#x}, mcause={:#x}",
+        core.read_csr_as_machine(supervisor::SCAUSE).unwrap(),
+        core.read_csr_as_machine(machine::MCAUSE).unwrap(),
+    );
+    assert!(!core.state().virtualized);
+    assert_eq!(core.read_csr_as_machine(supervisor::SCAUSE).unwrap(), 23);
+    assert_eq!(
+        core.read_csr_as_machine(supervisor::STVAL).unwrap(),
+        unmapped_gpa + 0x28
+    );
+    assert_eq!(
+        core.read_csr_as_machine(hypervisor::HTVAL).unwrap(),
+        (unmapped_gpa + 0x28) >> 2
+    );
+    assert_ne!(
+        core.read_csr_as_machine(hypervisor::HSTATUS).unwrap() & hstatus::GVA,
+        0
+    );
+
+    // 5. Shvstvala: illegal instruction (32-bit + 16-bit), misaligned AMO, and page fault write vstval.
+    let vs_handler = BASE + 0xA000;
+    core.write_csr_as_machine(machine::MEDELEG, (1 << 2) | (1 << 6) | (1 << 13))
+        .unwrap();
+    core.write_csr_as_machine(hypervisor::HEDELEG, (1 << 2) | (1 << 6) | (1 << 13))
+        .unwrap();
+    core.write_csr_as_machine(hypervisor::HGATP, 0).unwrap();
+    core.write_csr_as_machine(virtualization::VSTVEC, vs_handler | 1)
+        .unwrap();
+
+    // 5a. 32-bit illegal instruction in VU-mode -> VS-mode writes vstval = instruction word.
+    {
+        let mut m = mem.lock().unwrap();
+        m.write_word(0x3000, 0xFFFF_FFFF).unwrap();
+        m.write_half(0x3004, 0x6101).unwrap(); // 16-bit reserved C.ADDI16SP nzimm=0
+        let amoadd_w_x2_x3_x1 = (3u32 << 20) | (1 << 15) | (0b010 << 12) | (2 << 7) | 0x2F;
+        m.write_word(0x3008, amoadd_w_x2_x3_x1).unwrap();
+    }
+    core.state_mut().privilege = PrivilegeMode::User;
+    core.state_mut().virtualized = true;
+    core.state_mut().pc = BASE + 0x3000;
+    core.state_mut().sync_csr_mode();
+    let outcome = core.step_outcome();
+    assert!(
+        matches!(outcome, StepOutcome::TrapEntered(_)),
+        "expected TrapEntered, got {outcome:?}, scause={:#x}, mcause={:#x}",
+        core.read_csr_as_machine(supervisor::SCAUSE).unwrap(),
+        core.read_csr_as_machine(machine::MCAUSE).unwrap(),
+    );
+    assert_eq!(core.state().pc, vs_handler);
+    assert!(core.state().virtualized);
+    assert_eq!(
+        core.read_csr_as_machine(virtualization::VSCAUSE).unwrap(),
+        2
+    );
+    assert_eq!(
+        core.read_csr_as_machine(virtualization::VSTVAL).unwrap(),
+        0xFFFF_FFFF
+    );
+
+    // 5b. 16-bit compressed illegal instruction in VU-mode -> VS-mode writes vstval = 16-bit parcel.
+    core.state_mut().privilege = PrivilegeMode::User;
+    core.state_mut().virtualized = true;
+    core.state_mut().pc = BASE + 0x3004;
+    core.state_mut().sync_csr_mode();
+    core.write_csr_as_machine(virtualization::VSTVAL, 0xDEAD_BEEF)
+        .unwrap();
+    let outcome = core.step_outcome();
+    assert!(
+        matches!(outcome, StepOutcome::TrapEntered(_)),
+        "expected TrapEntered, got {outcome:?}, scause={:#x}, mcause={:#x}",
+        core.read_csr_as_machine(supervisor::SCAUSE).unwrap(),
+        core.read_csr_as_machine(machine::MCAUSE).unwrap(),
+    );
+    assert_eq!(
+        core.read_csr_as_machine(virtualization::VSCAUSE).unwrap(),
+        2
+    );
+    assert_eq!(
+        core.read_csr_as_machine(virtualization::VSTVAL).unwrap(),
+        0x6101
+    );
+
+    // 5c. Misaligned AMO in VS-mode -> VS-mode writes vstval = misaligned address.
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().virtualized = true;
+    core.state_mut().pc = BASE + 0x3008;
+    core.state_mut().regs[1] = BASE + 0x4002;
+    core.state_mut().sync_csr_mode();
+    let outcome = core.step_outcome();
+    assert!(
+        matches!(outcome, StepOutcome::TrapEntered(_)),
+        "expected TrapEntered, got {outcome:?}, scause={:#x}, mcause={:#x}",
+        core.read_csr_as_machine(supervisor::SCAUSE).unwrap(),
+        core.read_csr_as_machine(machine::MCAUSE).unwrap(),
+    );
+    assert_eq!(
+        core.read_csr_as_machine(virtualization::VSCAUSE).unwrap(),
+        6
+    );
+    assert_eq!(
+        core.read_csr_as_machine(virtualization::VSTVAL).unwrap(),
+        BASE + 0x4002
+    );
+
+    // 5d. Shvstvecd Vectored mode (mode=1) for delegated VS interrupt (VSSI -> VS cause 1 -> BASE + 4).
+    core.write_csr_as_machine(machine::MIE, 1 << 2).unwrap();
+    core.write_csr_as_machine(hypervisor::HIDELEG, 1 << 2)
+        .unwrap();
+    core.write_csr_as_machine(hypervisor::HVIP, 1 << 2).unwrap();
+    core.write_csr_as_machine(virtualization::VSSTATUS, crate::csr::mstatus::SIE)
+        .unwrap();
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().virtualized = true;
+    core.state_mut().pc = BASE + 0x3010;
+    core.state_mut().sync_csr_mode();
+    let outcome = core.step_outcome();
+    assert!(
+        matches!(outcome, StepOutcome::TrapEntered(_)),
+        "expected TrapEntered, got {outcome:?}, scause={:#x}, mcause={:#x}",
+        core.read_csr_as_machine(supervisor::SCAUSE).unwrap(),
+        core.read_csr_as_machine(machine::MCAUSE).unwrap(),
+    );
+    assert_eq!(
+        core.read_csr_as_machine(virtualization::VSCAUSE).unwrap(),
+        (1u64 << 63) | 1
+    );
+    assert_eq!(core.state().pc, vs_handler + 4);
+}

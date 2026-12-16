@@ -1647,6 +1647,8 @@ impl ExtensionRegistry {
         }
         if self.hypervisor {
             misa |= crate::csr::MISA_H_BIT;
+        } else {
+            misa &= !crate::csr::MISA_H_BIT;
         }
         misa
     }
