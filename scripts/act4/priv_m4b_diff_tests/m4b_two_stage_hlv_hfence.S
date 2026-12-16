@@ -465,11 +465,36 @@ m4b_fail:
     SIG_U64 s5                 /* 33: 0x3000 */
 
     /* 3f. VS PTE walk A/D WRITE GPF (VA 0x1020_0000 -> pte_gpa 0x1000_5000) -> tinst = 0x3020 */
+    li      s2, -1
+    li      s4, 0
+    li      s5, 0
     li      a1, 0x10200000
     hlv.d   t1, (a1)
     SIG_U64 s2                 /* 34: 21 */
     SIG_U64 s4                 /* 35: 0x1000_5000 >> 2 */
     SIG_U64 s5                 /* 36: 0x3020 */
+
+    /* 3g. Implicit VS PTE read ignores mstatus.MXR: clear R/W on g_l0[8] (keep X|U|A|D), set mstatus.MXR=1 -> LoadGuestPageFault (21) with tinst=0x3000 */
+    la      s8, g_l0
+    ld      s9, 8*8(s8)        /* save original g_l0[8] (s8/s9 preserved across m4b_m_trap) */
+    li      t6, ~0x6           /* clear R (bit 1) and W (bit 2), keep V|X|U|A|D */
+    and     t6, s9, t6
+    sd      t6, 8*8(s8)
+    .word   0x62000073         /* hfence.gvma */
+    .word   0x22000073         /* hfence.vvma */
+    li      t0, (1 << 19)      /* mstatus.MXR */
+    csrs    mstatus, t0
+    li      s2, -1
+    li      s4, 0
+    li      s5, 0
+    li      a1, 0x10000000
+    hlv.d   t1, (a1)
+    SIG_U64 s2                 /* 37: 21 */
+    SIG_U64 s4                 /* 38: 0x1000_8000 >> 2 = 0x0400_2000 */
+    SIG_U64 s5                 /* 39: 0x3000 */
+    csrc    mstatus, t0
+    sd      s9, 8*8(s8)        /* restore g_l0[8] */
+    .word   0x62000073         /* hfence.gvma */
 
     /* === 4. U-mode hlv with HU=0 (Illegal=2) vs HU=1 + HUPMM=11 + SPVP=0 (succeeds!) === */
     li      t0, (1 << 8)       /* SPVP=1, HU=0 */
@@ -651,7 +676,7 @@ m4b_s_trap:
     li      s7, 0
     sret
 
-    PRIV_DIFF_HANDLERS_AND_DATA 54
+    PRIV_DIFF_HANDLERS_AND_DATA 57
 
     .section .data
     .balign 16384

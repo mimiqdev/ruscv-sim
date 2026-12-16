@@ -2407,6 +2407,11 @@ impl RiscvCore {
             }
         };
 
+        let g_params_implicit = GStageWalkParams {
+            mstatus_bits: g_params.mstatus_bits & !mstatus::MXR,
+            ..g_params
+        };
+
         loop {
             let pte_gpa = PagingMode::pte_address(table_ppn, vs_mode.vpn(address, level));
             if vs_pt_gpa_count < PagingMode::MAX_LEVELS {
@@ -2414,7 +2419,13 @@ impl RiscvCore {
                 vs_pt_gpa_count += 1;
             }
             let pte_hpa = if g_mode.is_paged() {
-                match self.walk_gstage(&mut *port, g_params, pte_gpa, AccessKind::Load, false) {
+                match self.walk_gstage(
+                    &mut *port,
+                    g_params_implicit,
+                    pte_gpa,
+                    AccessKind::Load,
+                    false,
+                ) {
                     Ok(g) => {
                         g_ad_all_satisfied &= g.ad_already_satisfied;
                         push_pt_hpas(
@@ -2469,8 +2480,13 @@ impl RiscvCore {
                 true
             } else {
                 let (write_pte_hpa, expected_pte_value) = if g_mode.is_paged() {
-                    match self.walk_gstage(&mut *port, g_params, pte_gpa, AccessKind::Store, false)
-                    {
+                    match self.walk_gstage(
+                        &mut *port,
+                        g_params_implicit,
+                        pte_gpa,
+                        AccessKind::Store,
+                        false,
+                    ) {
                         Ok(g) => {
                             let expected = match g.committed_ad_update {
                                 Some((g_pte_addr, new_val)) if g_pte_addr == g.hpa => new_val,

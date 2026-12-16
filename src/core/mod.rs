@@ -4501,21 +4501,29 @@ impl RiscvCore {
             Err(outcome) => return outcome,
         };
 
-        let Some(issued) = pa.checked_sub(self.base_addr) else {
-            return self.enter_trap_with_extra(
-                Trap::Exception(access_fault),
-                pc_before,
-                va,
-                extra,
-                Some(instruction),
-            );
-        };
         let phys_w = match width {
             1 => PhysicalWidth::Byte,
             2 => PhysicalWidth::Halfword,
             4 => PhysicalWidth::Word,
             8 => PhysicalWidth::Doubleword,
             _ => unreachable!(),
+        };
+        let issued = match adapters::hart_issued_paddr(
+            pa,
+            self.base_addr,
+            self.physical_storage_alignment,
+            phys_w,
+        ) {
+            Ok(issued) => issued,
+            Err(_) => {
+                return self.enter_trap_with_extra(
+                    Trap::Exception(access_fault),
+                    pc_before,
+                    va,
+                    extra,
+                    Some(instruction),
+                );
+            }
         };
 
         match op {

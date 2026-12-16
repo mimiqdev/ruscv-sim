@@ -21,7 +21,7 @@ from run_priv_m4a_sail_diff import (
     run_sail_signature,
 )
 
-EXPECTED_M4B_SIGNATURE_WORDS = 54
+EXPECTED_M4B_SIGNATURE_WORDS = 57
 
 
 def derive_priv_m4b_sail_config(template_text: str) -> dict:

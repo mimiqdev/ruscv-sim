@@ -1390,3 +1390,90 @@ fn bounded_extension_h_admission_matches_runtime_charging_and_revalidates_on_dis
     ));
     assert!(core.hypervisor());
 }
+
+#[test]
+fn aligned_hlv_hlvx_hsv_enforce_physical_storage_alignment_without_backend_request() {
+    use crate::physical::{
+        AtomicBackend, AtomicBackendResult, AtomicRequest, PhysicalAccessKind, PhysicalBackend,
+        PhysicalBackendResult, PhysicalRequest,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingBackend {
+        inner: NativeRamBackend,
+        data_requests: Arc<AtomicUsize>,
+    }
+    impl PhysicalBackend for CountingBackend {
+        fn transact(&mut self, request: &PhysicalRequest<'_>) -> PhysicalBackendResult {
+            if matches!(
+                request.descriptor().category,
+                PhysicalAccessKind::DataRead | PhysicalAccessKind::DataWrite
+            ) {
+                self.data_requests.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.transact(request)
+        }
+    }
+    impl AtomicBackend for CountingBackend {
+        fn transact_atomic(&mut self, request: &AtomicRequest<'_>) -> AtomicBackendResult {
+            self.inner.transact_atomic(request)
+        }
+    }
+
+    let mem = Arc::new(Mutex::new(SimpleMemory::new(RAM_SIZE)));
+    let data_requests = Arc::new(AtomicUsize::new(0));
+    let fetch_port = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
+        NativeRamBackend::new(mem.clone(), 0, RAM_SIZE),
+    )));
+    let data_port = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(CountingBackend {
+        inner: NativeRamBackend::new(mem.clone(), 0, RAM_SIZE),
+        data_requests: Arc::clone(&data_requests),
+    })));
+    let mut core =
+        RiscvCore::new_with_physical_ports(mem.clone(), mem.clone(), fetch_port, data_port);
+    core.compose_isa(
+        IsaProfile::Rva23Scalar,
+        Vec::new(),
+        CompositionRoute::Bounded,
+    )
+    .unwrap();
+    core.set_hypervisor(true).unwrap();
+    core.set_physical_storage_alignment(0x1001, 0x1000);
+    core.write_csr_as_machine(hypervisor::HSTATUS, crate::csr::hstatus::SPVP)
+        .unwrap();
+    core.write_csr_as_machine(hypervisor::HGATP, 0).unwrap();
+    core.write_csr_as_machine(virtualization::VSATP, 0).unwrap();
+    core.state_mut().privilege = PrivilegeMode::Machine;
+    core.state_mut().virtualized = false;
+    core.state_mut().sync_csr_mode();
+
+    let hlv_w = (0x34u32 << 25) | (1 << 15) | (4 << 12) | (2 << 7) | 0x73; // hlv.w x2, (x1)
+    let hlvx_wu = (0x34u32 << 25) | (3 << 20) | (1 << 15) | (4 << 12) | (2 << 7) | 0x73; // hlvx.wu x2, (x1)
+    let hsv_w = (0x35u32 << 25) | (2 << 20) | (1 << 15) | (4 << 12) | 0x73; // hsv.w x2, (x1)
+    mem.lock().unwrap().write_word(0, hlv_w).unwrap();
+    mem.lock().unwrap().write_word(4, hlvx_wu).unwrap();
+    mem.lock().unwrap().write_word(8, hsv_w).unwrap();
+
+    // Address 0x1004 is 4-byte aligned, but its storage offset inside [0x1001, 0x2001) is 3 (misaligned).
+    core.state_mut().regs[1] = 0x1004;
+    core.state_mut().regs[2] = 0x1234_5678;
+
+    for (pc, expected_cause) in [(0u64, 5u64), (4u64, 5u64), (8u64, 7u64)] {
+        core.state_mut().pc = pc;
+        assert!(matches!(core.step_outcome(), StepOutcome::TrapEntered(_)));
+        assert_eq!(
+            core.read_csr_as_machine(machine::MCAUSE).unwrap(),
+            expected_cause
+        );
+        assert_eq!(core.read_csr_as_machine(machine::MTVAL).unwrap(), 0x1004);
+        assert_ne!(
+            core.read_csr_as_machine(machine::MSTATUS).unwrap() & mstatus::GVA,
+            0
+        );
+    }
+    assert_eq!(
+        data_requests.load(Ordering::SeqCst),
+        0,
+        "aligned HLV/HLVX/HSV rejected by physical storage alignment must not reach backend"
+    );
+}
