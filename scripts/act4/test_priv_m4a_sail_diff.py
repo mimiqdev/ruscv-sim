@@ -82,6 +82,16 @@ class PrivM4ASailDiffTests(unittest.TestCase):
             without_h_cmd = run_cmd.call_args.args[0]
             self.assertNotIn("--hypervisor", without_h_cmd)
 
+            m4a.run_ruscv_signature(
+                Path("/tmp/sim"),
+                Path("/tmp/test.elf"),
+                Path("/tmp/out.sig"),
+                hypervisor=True,
+                pointer_masking=True,
+            )
+            with_pm_cmd = run_cmd.call_args.args[0]
+            self.assertIn("--pointer-masking=true", with_pm_cmd)
+
     def test_run_command_passes_explicit_timeout(self) -> None:
         with mock.patch("subprocess.run") as sub_run:
             sub_run.return_value = mock.Mock(returncode=0, stdout="", stderr="")

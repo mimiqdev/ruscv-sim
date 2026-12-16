@@ -649,3 +649,398 @@ fn draft_extension_owning_mtval2_executes_when_hypervisor_disabled() {
     assert!(core.set_hypervisor(true).is_err());
     assert!(!core.hypervisor());
 }
+
+#[test]
+fn debug_mode_dcsr_v_ebreakvs_ebreakvu_and_non_h_fixed_zero() {
+    use crate::memory::MemoryInterface;
+
+    const DCSR_V: u64 = 1 << 5;
+    const DCSR_EBREAKU: u64 = 1 << 12;
+    const DCSR_EBREAKS: u64 = 1 << 13;
+    const DCSR_EBREAKVU: u64 = 1 << 16;
+    const DCSR_EBREAKVS: u64 = 1 << 17;
+    const EBREAK_WORD: u32 = 0x0010_0073;
+    const NOP_WORD: u32 = 0x0000_0013;
+
+    // 4. When hypervisor == false, dcsr.v, ebreakvs, and ebreakvu remain fixed-zero.
+    let mem_no_h = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    mem_no_h.lock().unwrap().write_word(0x0, NOP_WORD).unwrap();
+    let mut no_h = RiscvCore::new(mem_no_h.clone(), mem_no_h);
+    no_h.reset(0x0, 0x0);
+    let written_no_h = no_h.write_dcsr(DCSR_V | DCSR_EBREAKVS | DCSR_EBREAKVU | 0b11);
+    assert_eq!(written_no_h & (DCSR_V | DCSR_EBREAKVS | DCSR_EBREAKVU), 0);
+    assert_eq!(no_h.dcsr() & (DCSR_V | DCSR_EBREAKVS | DCSR_EBREAKVU), 0);
+
+    // Hypervisor enabled: test dcsr.v capture/resume and ebreakvs/ebreakvu gating.
+    let mem = Arc::new(Mutex::new(SimpleMemory::new(0x10000)));
+    {
+        let mut guard = mem.lock().unwrap();
+        // 0x0: nop; 0x4: ebreak; 0x8: nop; 0xC: ebreak
+        guard.write_word(0x0, NOP_WORD).unwrap();
+        guard.write_word(0x4, EBREAK_WORD).unwrap();
+        guard.write_word(0x8, NOP_WORD).unwrap();
+        guard.write_word(0xC, EBREAK_WORD).unwrap();
+    }
+    let mut core = RiscvCore::new(mem.clone(), mem);
+    core.set_hypervisor(true).unwrap();
+    core.reset(0x0, 0x0);
+    core.write_csr_as_machine(machine::MTVEC, 0x2000).unwrap();
+
+    // 1. Halting in VS-mode captures dcsr.v == 1 and dcsr.prv == S.
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().virtualized = true;
+    core.state_mut()
+        .csr
+        .set_privilege(PrivilegeMode::Supervisor);
+    core.state_mut().csr.set_virtualized(true);
+    core.set_haltreq(true);
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::DebugHalted { .. }
+    ));
+    core.set_haltreq(false);
+    let dcsr = core.dcsr();
+    assert_eq!(dcsr & 0b11, PrivilegeMode::Supervisor as u64);
+    assert_ne!(dcsr & DCSR_V, 0, "halting in VS-mode must set dcsr.v = 1");
+
+    // 2. Writing dcsr.prv = S, dcsr.v = 0 and resuming transitions state & csr to V=0 (HS-mode).
+    core.write_dcsr((dcsr & !(DCSR_V | 0b11)) | (PrivilegeMode::Supervisor as u64));
+    assert!(core.debug_resume());
+    assert_eq!(core.state().privilege, PrivilegeMode::Supervisor);
+    assert!(!core.state().virtualized);
+    assert!(!core.state().csr.virtualized());
+
+    // Halt again in HS-mode (dcsr.v == 0), then set dcsr.v = 1 and resume into VS-mode.
+    core.set_haltreq(true);
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::DebugHalted { .. }
+    ));
+    core.set_haltreq(false);
+    assert_eq!(core.dcsr() & DCSR_V, 0);
+    core.write_dcsr((core.dcsr() & !0b11) | (PrivilegeMode::Supervisor as u64) | DCSR_V);
+    assert!(core.debug_resume());
+    assert_eq!(core.state().privilege, PrivilegeMode::Supervisor);
+    assert!(core.state().virtualized);
+    assert!(core.state().csr.virtualized());
+
+    // Resuming into M-mode with dcsr.v = 1 forces virtualized = false and clears dcsr.v.
+    core.set_haltreq(true);
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::DebugHalted { .. }
+    ));
+    core.set_haltreq(false);
+    core.write_dcsr(core.dcsr() | 0b11 | DCSR_V);
+    assert!(core.debug_resume());
+    assert_eq!(core.state().privilege, PrivilegeMode::Machine);
+    assert!(!core.state().virtualized);
+    assert!(!core.state().csr.virtualized());
+    assert_eq!(core.dcsr() & DCSR_V, 0);
+
+    // 3. VS-mode ebreak enters Debug Mode iff ebreakvs == 1 (not ebreaks).
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().virtualized = true;
+    core.state_mut()
+        .csr
+        .set_privilege(PrivilegeMode::Supervisor);
+    core.state_mut().csr.set_virtualized(true);
+    core.state_mut().pc = 0x4;
+    core.write_dcsr(DCSR_EBREAKS);
+    assert!(matches!(core.step_outcome(), StepOutcome::TrapEntered(_)));
+    assert!(!core.in_debug_mode());
+    assert_eq!(core.read_csr_as_machine(machine::MCAUSE).unwrap(), 3);
+
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().virtualized = true;
+    core.state_mut()
+        .csr
+        .set_privilege(PrivilegeMode::Supervisor);
+    core.state_mut().csr.set_virtualized(true);
+    core.state_mut().pc = 0x4;
+    core.write_dcsr(DCSR_EBREAKVS);
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::DebugHalted {
+            cause: crate::core::DebugCause::Ebreak,
+            ..
+        }
+    ));
+    assert_ne!(core.dcsr() & DCSR_V, 0);
+    assert_eq!(core.dcsr() & 0b11, PrivilegeMode::Supervisor as u64);
+    assert!(core.debug_resume());
+
+    // 3b. VU-mode ebreak enters Debug Mode iff ebreakvu == 1 (not ebreaku).
+    core.state_mut().privilege = PrivilegeMode::User;
+    core.state_mut().virtualized = true;
+    core.state_mut().csr.set_privilege(PrivilegeMode::User);
+    core.state_mut().csr.set_virtualized(true);
+    core.state_mut().pc = 0xC;
+    core.write_dcsr(DCSR_EBREAKU);
+    assert!(matches!(core.step_outcome(), StepOutcome::TrapEntered(_)));
+    assert!(!core.in_debug_mode());
+    assert_eq!(core.read_csr_as_machine(machine::MCAUSE).unwrap(), 3);
+
+    core.state_mut().privilege = PrivilegeMode::User;
+    core.state_mut().virtualized = true;
+    core.state_mut().csr.set_privilege(PrivilegeMode::User);
+    core.state_mut().csr.set_virtualized(true);
+    core.state_mut().pc = 0xC;
+    core.write_dcsr(DCSR_EBREAKVU);
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::DebugHalted {
+            cause: crate::core::DebugCause::Ebreak,
+            ..
+        }
+    ));
+    assert_ne!(core.dcsr() & DCSR_V, 0);
+    assert_eq!(core.dcsr() & 0b11, PrivilegeMode::User as u64);
+}
+
+#[test]
+fn vu_mode_supervisor_extension_csr_traps_virtual_instruction_unless_mstateen_or_absent() {
+    use crate::memory::MemoryInterface;
+
+    const CUSTOM_S_CSR: u16 = 0x5C0;
+    const ABSENT_S_CSR: u16 = 0x5C1;
+    let custom_ext = Arc::new(CustomDummyExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("custom.supcsr", "1.0"),
+            class: ExtensionClass::Custom,
+            encodings: Vec::new(),
+            csrs: vec![CsrRange::single(CUSTOM_S_CSR)],
+            has_state: true,
+            context_status: ContextStatusClass::None,
+            program_buffer_eligible: false,
+            budget: TransactionBudget::ZERO,
+        },
+    });
+
+    let mem = Arc::new(Mutex::new(SimpleMemory::new(0x10000)));
+    {
+        let mut guard = mem.lock().unwrap();
+        // 0x0: csrr x5, 0x5C0
+        guard
+            .write_word(
+                0x0,
+                (u32::from(CUSTOM_S_CSR) << 20) | (0b010 << 12) | (5 << 7) | 0x73,
+            )
+            .unwrap();
+        // 0x4: csrr x6, 0x5C1 (absent)
+        guard
+            .write_word(
+                0x4,
+                (u32::from(ABSENT_S_CSR) << 20) | (0b010 << 12) | (6 << 7) | 0x73,
+            )
+            .unwrap();
+    }
+
+    let mut core = RiscvCore::new(mem.clone(), mem);
+    core.set_ssstateen(true).unwrap();
+    core.set_hypervisor(true).unwrap();
+    core.compose_isa(
+        crate::IsaProfile::Rv64imafdc,
+        vec![custom_ext],
+        CompositionRoute::Bounded,
+    )
+    .unwrap();
+    core.reset(0x0, 0x0);
+    core.write_csr_as_machine(machine::MTVEC, 0x2000).unwrap();
+    core.write_csr_as_machine(machine::MSTATEEN0, crate::csr::stateen::C)
+        .unwrap();
+    core.write_csr_as_machine(hypervisor::HSTATEEN0, crate::csr::stateen::C)
+        .unwrap();
+    core.write_csr_as_machine(supervisor::SSTATEEN0, crate::csr::stateen::C)
+        .unwrap();
+
+    // 1. HS-mode read succeeds.
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().virtualized = false;
+    core.state_mut()
+        .csr
+        .set_privilege(PrivilegeMode::Supervisor);
+    core.state_mut().csr.set_virtualized(false);
+    core.state_mut().pc = 0x0;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.state().regs[5], 77);
+
+    // 2. VS-mode read succeeds.
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().virtualized = true;
+    core.state_mut()
+        .csr
+        .set_privilege(PrivilegeMode::Supervisor);
+    core.state_mut().csr.set_virtualized(true);
+    core.state_mut().pc = 0x0;
+    core.state_mut().regs[5] = 0;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.state().regs[5], 77);
+
+    // 3. VU-mode read of 0x5C0 raises VirtualInstruction (cause 22) and read_csr agrees.
+    core.state_mut().privilege = PrivilegeMode::User;
+    core.state_mut().virtualized = true;
+    core.state_mut().csr.set_privilege(PrivilegeMode::User);
+    core.state_mut().csr.set_virtualized(true);
+    core.state_mut().pc = 0x0;
+    assert_eq!(
+        core.read_csr(CUSTOM_S_CSR),
+        Err(crate::csr::CsrError::VirtualInstruction(CUSTOM_S_CSR))
+    );
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::TrapEntered(crate::core::TrapEntered {
+            cause: crate::core::Trap::Exception(crate::core::ExceptionCause::VirtualInstruction),
+            ..
+        })
+    ));
+    assert_eq!(core.read_csr_as_machine(machine::MCAUSE).unwrap(), 22);
+
+    // 4. VU-mode read of absent 0x5C1 raises IllegalInstruction (cause 2).
+    core.state_mut().privilege = PrivilegeMode::User;
+    core.state_mut().virtualized = true;
+    core.state_mut().csr.set_privilege(PrivilegeMode::User);
+    core.state_mut().csr.set_virtualized(true);
+    core.state_mut().pc = 0x4;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::TrapEntered(crate::core::TrapEntered {
+            cause: crate::core::Trap::Exception(crate::core::ExceptionCause::IllegalInstruction),
+            ..
+        })
+    ));
+    assert_eq!(core.read_csr_as_machine(machine::MCAUSE).unwrap(), 2);
+
+    // 5. VU-mode read of 0x5C0 denied by mstateen0.C == 0 raises IllegalInstruction (cause 2).
+    core.write_csr_as_machine(machine::MSTATEEN0, 0).unwrap();
+    core.state_mut().privilege = PrivilegeMode::User;
+    core.state_mut().virtualized = true;
+    core.state_mut().csr.set_privilege(PrivilegeMode::User);
+    core.state_mut().csr.set_virtualized(true);
+    core.state_mut().pc = 0x0;
+    assert_eq!(
+        core.read_csr(CUSTOM_S_CSR),
+        Err(crate::csr::CsrError::PrivilegeViolation(CUSTOM_S_CSR))
+    );
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::TrapEntered(crate::core::TrapEntered {
+            cause: crate::core::Trap::Exception(crate::core::ExceptionCause::IllegalInstruction),
+            ..
+        })
+    ));
+    assert_eq!(core.read_csr_as_machine(machine::MCAUSE).unwrap(), 2);
+}
+
+#[test]
+fn vs_mode_user_custom_xs_mutation_updates_both_mstatus_and_vsstatus_xs_and_sd() {
+    use crate::ext::EncodingClaim;
+    use crate::memory::MemoryInterface;
+
+    #[derive(Debug)]
+    struct XsMutateExt {
+        desc: ExtensionDescriptor,
+    }
+
+    impl IsaExtension for XsMutateExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.desc
+        }
+
+        fn init_state(&self) -> Box<dyn ExtensionState> {
+            Box::new(CustomDummyState { val: 0 })
+        }
+
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            host.state_mut()
+                .as_any_mut()
+                .downcast_mut::<CustomDummyState>()
+                .unwrap()
+                .val = 1;
+            Ok(ExtensionExecOutcome {
+                in_progress: false,
+                side_effects: crate::csr::CsrSideEffects {
+                    xs_status_changed: true,
+                    ..crate::csr::CsrSideEffects::default()
+                },
+            })
+        }
+    }
+
+    let ext = Arc::new(XsMutateExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("custom.vsxs", "1.0"),
+            class: ExtensionClass::Custom,
+            encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
+            csrs: vec![],
+            has_state: true,
+            context_status: ContextStatusClass::UserCustomXs,
+            program_buffer_eligible: false,
+            budget: TransactionBudget::ZERO,
+        },
+    });
+
+    let mem = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    mem.lock().unwrap().write_word(0x0, 0x0000_000B).unwrap();
+
+    let mut core = RiscvCore::new(mem.clone(), mem);
+    core.set_hypervisor(true).unwrap();
+    core.compose_isa(
+        crate::IsaProfile::Rv64imafdc,
+        vec![ext],
+        CompositionRoute::Bounded,
+    )
+    .unwrap();
+    core.reset(0x0, 0x0);
+
+    // Initially val == 0 -> XS == Initial, SD == 0 on both mstatus and vsstatus.
+    assert_eq!(
+        core.state().csr.mstatus() & (mstatus::XS | mstatus::SD),
+        mstatus::XS_INITIAL
+    );
+    assert_eq!(
+        core.state().csr.vsstatus() & (mstatus::XS | mstatus::SD),
+        mstatus::XS_INITIAL
+    );
+
+    // Execute the UserCustomXs instruction in VS-mode.
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().virtualized = true;
+    core.state_mut()
+        .csr
+        .set_privilege(PrivilegeMode::Supervisor);
+    core.state_mut().csr.set_virtualized(true);
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+
+    assert_eq!(
+        core.state().csr.mstatus() & (mstatus::XS | mstatus::SD),
+        mstatus::XS_DIRTY | mstatus::SD,
+        "mstatus must reflect XS=Dirty and SD=1"
+    );
+    assert_eq!(
+        core.state().csr.vsstatus() & (mstatus::XS | mstatus::SD),
+        mstatus::XS_DIRTY | mstatus::SD,
+        "vsstatus must reflect XS=Dirty and SD=1"
+    );
+    assert_eq!(
+        core.read_csr(supervisor::SSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
+        mstatus::XS_DIRTY | mstatus::SD
+    );
+    assert_eq!(
+        core.read_csr_as_machine(virtualization::VSSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
+        mstatus::XS_DIRTY | mstatus::SD
+    );
+}

@@ -589,6 +589,7 @@ hs_hpm_phase:
     and     t2, s3, t2
     SIG_U64 t2                /* GVA=1, MPV=0 */
     /* 10c. mstatus.SUM=0, vsstatus.SUM=1 -> ld succeeds and reads mprv_sentinel! */
+    li      s1, 0
     li      t0, (1 << 18)     /* vsstatus.SUM=1 */
     csrw    CSR_VSSTATUS, t0
     li      t0, (1 << 17) | MSTATUS_MPP_S
@@ -596,12 +597,24 @@ hs_hpm_phase:
     or      t0, t0, t1
     csrw    CSR_MSTATUS, t0
     la      t0, mprv_sentinel
+    li      t2, 0
     ld      t2, 0(t0)
-    SIG_U64 t2                /* 0x1122334455667788 */
     csrw    CSR_MSTATUS, zero
     csrw    CSR_VSATP, zero
+    bnez    s1, m4a_fail
+    li      t1, 0x1122334455667788
+    bne     t2, t1, m4a_fail
+    SIG_U64 t2                /* 0x1122334455667788 */
 
     PRIV_DIFF_HALT_PASS
+
+m4a_fail:
+    li      x1, 3
+    la      t0, tohost
+0:
+    sw      x1, 0(t0)
+    sw      x0, 4(t0)
+    j       0b
 
     .balign 4
 m4a_m_trap_handler:

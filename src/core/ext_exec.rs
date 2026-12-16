@@ -178,6 +178,7 @@ struct HartExtensionHost<'a> {
     old_branch_taken: bool,
     old_instruction_length: u8,
     old_mstatus: u64,
+    old_vsstatus: u64,
     old_fcsr: u32,
     saved_gprs: UndoRegStack<4>,
     saved_fpr_mask: u32,
@@ -1057,6 +1058,9 @@ impl<'a> HartExtensionHost<'a> {
         if self.core.state.csr.mstatus() != self.old_mstatus {
             self.core.state.csr.restore_mstatus_raw(self.old_mstatus);
         }
+        if self.core.state.csr.vsstatus() != self.old_vsstatus {
+            self.core.state.csr.restore_vsstatus_raw(self.old_vsstatus);
+        }
         if self.core.observation_demand {
             self.core.state.csr.begin_observation(false);
             self.core.state.csr.begin_fp_csr_observation(false);
@@ -1207,6 +1211,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
             || self.saved_fpr_mask != 0
             || self.core.state.fcsr.read() != self.old_fcsr
             || self.core.state.csr.mstatus() != self.old_mstatus
+            || self.core.state.csr.vsstatus() != self.old_vsstatus
             || self.core.state.pc != self.old_pc
             || self.core.state.branch_taken != self.old_branch_taken
             || self.ext_state_mutated
@@ -1730,6 +1735,7 @@ impl RiscvCore {
         let old_branch_taken = self.state.branch_taken;
         let old_instruction_length = self.state.instruction_length;
         let old_mstatus = self.state.csr.mstatus();
+        let old_vsstatus = self.state.csr.vsstatus();
         let old_fcsr = self.state.fcsr.read();
         let ext_state_in_place_undo = self.ext_states[matched.ext_index].supports_in_place_undo();
 
@@ -1778,6 +1784,7 @@ impl RiscvCore {
                 old_branch_taken,
                 old_instruction_length,
                 old_mstatus,
+                old_vsstatus,
                 old_fcsr,
                 saved_gprs: UndoRegStack::new(),
                 saved_fpr_mask: 0,

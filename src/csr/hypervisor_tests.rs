@@ -136,7 +136,7 @@ fn h_and_vs_csr_masks_aliasing_hgatp_henvcfg_hstateen_and_vstimecmp() {
     csr.write(machine::MEDELEG, u64::MAX).unwrap();
     assert_eq!(csr.read(machine::MEDELEG).unwrap(), MEDELEG_MASK_HYPERVISOR);
 
-    // hstatus: VSXL=2 RO, VGEIN=0 RO, VSBE=0 RO; GVA/SPV/SPVP/HU/VTVM/VTW/VTSR writable.
+    // hstatus: VSXL=2 RO, VGEIN=0 RO, VSBE=0 RO; GVA/SPV/SPVP/HU/VTVM/VTW/VTSR + HUPMM writable.
     csr.write(hypervisor::HSTATUS, u64::MAX).unwrap();
     let expected_hs = hstatus::VSXL_2
         | hstatus::GVA
@@ -145,7 +145,8 @@ fn h_and_vs_csr_masks_aliasing_hgatp_henvcfg_hstateen_and_vstimecmp() {
         | hstatus::HU
         | hstatus::VTVM
         | hstatus::VTW
-        | hstatus::VTSR;
+        | hstatus::VTSR
+        | hstatus::HUPMM;
     assert_eq!(csr.read(hypervisor::HSTATUS).unwrap(), expected_hs);
 
     // hedeleg RO-0 for 9, 10, 11, 20..=23.
@@ -464,4 +465,60 @@ fn explicit_vstimecmp_enforces_menvcfg_stce_and_mcounteren_tm() {
         csr.check_privilege_with_write(virtualization::VSTIMECMP, false),
         Err(CsrError::VirtualInstruction(virtualization::VSTIMECMP))
     );
+}
+
+#[test]
+fn hstatus_hupmm_follows_pointer_masking_capability_and_warl_rules() {
+    let mut csr = CsrFile::default();
+    csr.set_hypervisor(true);
+
+    // When pointer_masking == false, hstatus.HUPMM (bits 49:48) is RO-zero.
+    assert!(!csr.pointer_masking());
+    csr.write(hypervisor::HSTATUS, 0b11 << hstatus::HUPMM_SHIFT)
+        .unwrap();
+    assert_eq!(csr.read(hypervisor::HSTATUS).unwrap(), hstatus::VSXL_2);
+
+    // When pointer_masking == true, HUPMM accepts 0b00/0b10/0b11 and retains prior value on 0b01.
+    csr.set_pointer_masking(true);
+    csr.write(hypervisor::HSTATUS, 0b11 << hstatus::HUPMM_SHIFT)
+        .unwrap();
+    assert_eq!(
+        csr.read(hypervisor::HSTATUS).unwrap(),
+        0x0003_0002_0000_0000
+    );
+
+    // Reserved 0b01 retains 0b11.
+    csr.write(hypervisor::HSTATUS, 0b01 << hstatus::HUPMM_SHIFT)
+        .unwrap();
+    assert_eq!(
+        csr.read(hypervisor::HSTATUS).unwrap(),
+        0x0003_0002_0000_0000
+    );
+
+    // 0b10 writes PMLEN=7 encoding; 0b01 retains 0b10.
+    csr.write(hypervisor::HSTATUS, 0b10 << hstatus::HUPMM_SHIFT)
+        .unwrap();
+    assert_eq!(
+        csr.read(hypervisor::HSTATUS).unwrap(),
+        0x0002_0002_0000_0000
+    );
+    csr.write(hypervisor::HSTATUS, 0b01 << hstatus::HUPMM_SHIFT)
+        .unwrap();
+    assert_eq!(
+        csr.read(hypervisor::HSTATUS).unwrap(),
+        0x0002_0002_0000_0000
+    );
+
+    // 0b00 clears HUPMM; 0b01 retains 0b00.
+    csr.write(hypervisor::HSTATUS, 0).unwrap();
+    assert_eq!(csr.read(hypervisor::HSTATUS).unwrap(), hstatus::VSXL_2);
+    csr.write(hypervisor::HSTATUS, 0b01 << hstatus::HUPMM_SHIFT)
+        .unwrap();
+    assert_eq!(csr.read(hypervisor::HSTATUS).unwrap(), hstatus::VSXL_2);
+
+    // Disabling pointer_masking clears HUPMM back to zero.
+    csr.write(hypervisor::HSTATUS, 0b11 << hstatus::HUPMM_SHIFT)
+        .unwrap();
+    csr.set_pointer_masking(false);
+    assert_eq!(csr.read(hypervisor::HSTATUS).unwrap(), hstatus::VSXL_2);
 }

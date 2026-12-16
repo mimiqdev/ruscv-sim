@@ -119,6 +119,10 @@ fn auipc(rd: u8, imm20: u32) -> u32 {
     0x17 | ((rd as u32) << 7) | (imm20 << 12)
 }
 
+fn and(rd: u8, rs1: u8, rs2: u8) -> u32 {
+    (u32::from(rs2) << 20) | (u32::from(rs1) << 15) | (0b111 << 12) | (u32::from(rd) << 7) | 0x33
+}
+
 fn sub(rd: u8, rs1: u8, rs2: u8) -> u32 {
     (0b0100000 << 25)
         | (u32::from(rs2) << 20)
@@ -272,10 +276,13 @@ fn build_hypervisor_lifecycle_guest_elf() -> Vec<u8> {
     patch_branch(&mut code, m_ok_vi, m_vi_cont, beq);
     push_li64(&mut code, 14, mstatus::MPV | mstatus::GVA);
     code.push(csrr(15, machine::MSTATUS));
-    // (mstatus & (MPV | GVA)) == MPV
+    code.push(and(15, 15, 14));
     push_li64(&mut code, 16, mstatus::MPV);
-    code.push(sub(17, 15, 15)); // zero
-                                // mask with andi? Immediate too large; check (mstatus & MPV) != 0 and (mstatus & GVA) == 0 via shifts
+    let m_mpv_gva_ok = code.len();
+    code.push(beq(15, 16, 0));
+    push_halt_tohost(&mut code, 4); // fail code 4: expected MPV=1, GVA=0
+    let m_mpv_gva_cont = code.len();
+    patch_branch(&mut code, m_mpv_gva_ok, m_mpv_gva_cont, beq);
     code.push(addi(12, 12, 4));
     code.push(csrw(machine::MEPC, 12));
     code.push(mret());
@@ -734,6 +741,15 @@ fn public_elf_hs_sip_alias_interrupt_preemption_vstimecmp_and_mprv_mpv() {
     code.push(beq(20, 5, 0));
     push_halt_tohost(&mut code, 7);
     patch_branch_here(&mut code, p2b_ok2, beq);
+    code.push(addi(5, 0, 1));
+    let p2b_ok3 = code.len();
+    code.push(beq(25, 5, 0));
+    push_halt_tohost(&mut code, 7);
+    patch_branch_here(&mut code, p2b_ok3, beq);
+    let p2b_ok4 = code.len();
+    code.push(beq(21, 5, 0));
+    push_halt_tohost(&mut code, 7);
+    patch_branch_here(&mut code, p2b_ok4, beq);
     code.push(csrw(hypervisor::HVIP, 0));
     code.push(csrw(machine::MIE, 0));
 

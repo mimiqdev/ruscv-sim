@@ -979,8 +979,12 @@ impl RiscvCore {
     pub(crate) fn set_hypervisor_unchecked(&mut self, enabled: bool) {
         let changed = self.hypervisor != enabled;
         self.hypervisor = enabled;
+        self.debug.hypervisor = enabled;
         if !enabled {
             self.state.virtualized = false;
+            self.debug.ebreakvs = false;
+            self.debug.ebreakvu = false;
+            self.debug.v = false;
         }
         if let Some(reg) = self.extensions.as_ref() {
             if reg.hypervisor() != enabled {
@@ -1254,6 +1258,26 @@ impl RiscvCore {
         }
     }
 
+    fn check_ext_csr_access(
+        csr: &crate::csr::CsrFile,
+        privilege: PrivilegeMode,
+        virtualized: bool,
+        addr: u16,
+        is_write: bool,
+        is_custom: bool,
+    ) -> Result<(), crate::csr::CsrError> {
+        let v = csr.hypervisor() && privilege != PrivilegeMode::Machine && virtualized;
+        if v && is_write
+            && crate::csr::CsrPermission::from_address(addr) == crate::csr::CsrPermission::ReadOnly
+        {
+            return Err(crate::csr::CsrError::ReadOnly(addr));
+        }
+        if is_custom {
+            csr.check_custom_state_access(privilege, virtualized, addr)?;
+        }
+        csr.check_privilege_at_mode_with_ext(privilege, virtualized, addr, is_write, true)
+    }
+
     pub(crate) fn read_csr_parts(
         state: &CoreState,
         extensions: Option<&Arc<crate::ext::ExtensionRegistry>>,
@@ -1262,8 +1286,28 @@ impl RiscvCore {
         is_debug_abstract: bool,
     ) -> Result<u64, crate::csr::CsrError> {
         let csr = &state.csr;
+        let ext_owner = if !(state.fp_state_enabled() && crate::csr::is_fp_csr(addr)) {
+            extensions.and_then(|reg| reg.lookup_csr_owner(addr).map(|owner| (reg, owner)))
+        } else {
+            None
+        };
         if !is_debug_abstract {
-            csr.check_privilege_at_mode(state.privilege, state.virtualized, addr, false)?;
+            if let Some((reg, owner)) = ext_owner {
+                let is_custom = matches!(
+                    reg.extensions()[owner].descriptor().class,
+                    crate::ext::ExtensionClass::Custom
+                );
+                Self::check_ext_csr_access(
+                    csr,
+                    state.privilege,
+                    state.virtualized,
+                    addr,
+                    false,
+                    is_custom,
+                )?;
+            } else {
+                csr.check_privilege_at_mode(state.privilege, state.virtualized, addr, false)?;
+            }
         }
         if state.fp_state_enabled() && crate::csr::is_fp_csr(addr) {
             return state
@@ -1278,7 +1322,8 @@ impl RiscvCore {
         match raw_csr {
             Ok(mut val) => {
                 if addr == machine::MSTATUS
-                    || (addr == crate::csr::supervisor::SSTATUS && !state.virtualized)
+                    || addr == crate::csr::supervisor::SSTATUS
+                    || (csr.hypervisor() && addr == crate::csr::virtualization::VSSTATUS)
                 {
                     let live_xs = Self::compute_xs_bits_from(extensions, ext_states);
                     if live_xs != csr.xs_bits() {
@@ -1411,13 +1456,35 @@ impl RiscvCore {
         is_debug_abstract: bool,
     ) -> Result<(), crate::csr::CsrError> {
         self.sync_csr_extension_metadata();
+        let ext_owner = if !(self.state.fp_state_enabled() && crate::csr::is_fp_csr(addr)) {
+            self.extensions
+                .as_ref()
+                .and_then(|reg| reg.lookup_csr_owner(addr).map(|owner| (reg, owner)))
+        } else {
+            None
+        };
         if !is_debug_abstract {
-            self.state.csr.check_privilege_at_mode(
-                self.state.privilege,
-                self.state.virtualized,
-                addr,
-                true,
-            )?;
+            if let Some((reg, owner)) = ext_owner {
+                let is_custom = matches!(
+                    reg.extensions()[owner].descriptor().class,
+                    crate::ext::ExtensionClass::Custom
+                );
+                Self::check_ext_csr_access(
+                    &self.state.csr,
+                    self.state.privilege,
+                    self.state.virtualized,
+                    addr,
+                    true,
+                    is_custom,
+                )?;
+            } else {
+                self.state.csr.check_privilege_at_mode(
+                    self.state.privilege,
+                    self.state.virtualized,
+                    addr,
+                    true,
+                )?;
+            }
         }
         if crate::csr::CsrPermission::from_address(addr) == crate::csr::CsrPermission::ReadOnly {
             return Err(crate::csr::CsrError::ReadOnly(addr));
@@ -1727,8 +1794,10 @@ impl RiscvCore {
         if privilege != PrivilegeMode::Machine {
             let mstatus = self.state.csr.mstatus() & !crate::csr::mstatus::MPRV;
             self.state.csr.set_mstatus(mstatus);
+            self.state.virtualized = self.hypervisor && self.debug.v;
         } else {
             self.state.virtualized = false;
+            self.debug.v = false;
         }
         self.state.privilege = privilege;
         self.state.csr.set_privilege(privilege);
@@ -2183,6 +2252,7 @@ impl RiscvCore {
         self.debug.halted = true;
         self.debug.cause = Some(cause);
         self.debug.prv = self.state.privilege;
+        self.debug.v = self.hypervisor && self.state.virtualized;
         self.debug.dpc = debug_mode::legal_dpc(dpc, self.isa.allows_compressed());
         self.clear_reservation();
         self.wfi_wait = false;
@@ -3187,11 +3257,33 @@ impl RiscvCore {
             }
         };
 
-        if let Err(err) = self
-            .state
-            .csr
-            .check_privilege_with_write(csr_addr, perform_write)
-        {
+        let Some(registry) = self.extensions.as_ref().cloned() else {
+            return self.enter_trap(
+                Trap::Exception(ExceptionCause::IllegalInstruction),
+                pc_before,
+                u64::from(instruction),
+                Some(instruction),
+            );
+        };
+        let Some(owner) = registry.lookup_csr_owner(csr_addr) else {
+            return self.enter_trap(
+                Trap::Exception(ExceptionCause::IllegalInstruction),
+                pc_before,
+                u64::from(instruction),
+                Some(instruction),
+            );
+        };
+        let owner_desc = registry.extensions()[owner].descriptor();
+        let is_custom = self.debug_word.is_none()
+            && matches!(owner_desc.class, crate::ext::ExtensionClass::Custom);
+        if let Err(err) = Self::check_ext_csr_access(
+            &self.state.csr,
+            self.state.privilege,
+            self.state.virtualized,
+            csr_addr,
+            perform_write,
+            is_custom,
+        ) {
             let cause = match err {
                 crate::csr::CsrError::VirtualInstruction(_) => ExceptionCause::VirtualInstruction,
                 _ => ExceptionCause::IllegalInstruction,
@@ -3214,46 +3306,11 @@ impl RiscvCore {
                 Some(instruction),
             );
         }
-
-        let Some(registry) = self.extensions.as_ref().cloned() else {
-            return self.enter_trap(
-                Trap::Exception(ExceptionCause::IllegalInstruction),
-                pc_before,
-                u64::from(instruction),
-                Some(instruction),
-            );
-        };
-        let Some(owner) = registry.lookup_csr_owner(csr_addr) else {
-            return self.enter_trap(
-                Trap::Exception(ExceptionCause::IllegalInstruction),
-                pc_before,
-                u64::from(instruction),
-                Some(instruction),
-            );
-        };
-        let owner_desc = registry.extensions()[owner].descriptor();
-        let custom_err = if self.debug_word.is_none()
-            && matches!(owner_desc.class, crate::ext::ExtensionClass::Custom)
-        {
-            self.state
-                .csr
-                .check_custom_state_access(self.state.privilege, self.state.virtualized, csr_addr)
-                .err()
-        } else {
-            None
-        };
         if (self.debug_word.is_some() && !owner_desc.program_buffer_eligible)
             || (owner_desc.tracks_vs() && !self.state.csr.vector_state_enabled())
-            || custom_err.is_some()
         {
-            let cause = match custom_err {
-                Some(crate::csr::CsrError::VirtualInstruction(_)) => {
-                    ExceptionCause::VirtualInstruction
-                }
-                _ => ExceptionCause::IllegalInstruction,
-            };
             return self.enter_trap(
-                Trap::Exception(cause),
+                Trap::Exception(ExceptionCause::IllegalInstruction),
                 pc_before,
                 u64::from(instruction),
                 Some(instruction),
@@ -3500,7 +3557,10 @@ impl RiscvCore {
                 completed_turn: false,
             },
             ExecuteError::Ebreak => {
-                if self.debug.ebreak_redirects(self.state.privilege) {
+                if self
+                    .debug
+                    .ebreak_redirects(self.state.privilege, self.state.virtualized)
+                {
                     self.enter_debug(DebugCause::Ebreak, pc, false)
                 } else {
                     self.enter_trap(
@@ -3975,6 +4035,7 @@ impl RiscvCore {
         self.wfi_wait = false;
         self.debug = debug_mode::HartDebug {
             compressed: self.isa.allows_compressed(),
+            hypervisor: self.hypervisor,
             ..debug_mode::HartDebug::default()
         };
         self.trap_handler = TrapHandler::new();

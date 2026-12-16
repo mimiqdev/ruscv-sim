@@ -1781,3 +1781,90 @@ fn hypervisor_oracle_rejects_shadowed_csrs_and_sets_misa_h() {
         })
     ));
 }
+
+#[test]
+fn atomic_extension_rollback_in_vs_mode_restores_vsstatus_fs_and_sd() {
+    use crate::core::{PrivilegeMode, RiscvCore, StepOutcome};
+    use crate::csr::{machine, mstatus, virtualization};
+    use crate::memory::{MemoryInterface, SimpleMemory};
+    use std::sync::Mutex;
+
+    const BASE: u64 = 0x8000_0000;
+
+    #[derive(Debug)]
+    struct VsTrapFpExt {
+        desc: ExtensionDescriptor,
+    }
+
+    impl IsaExtension for VsTrapFpExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.desc
+        }
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            host.write_fpr(3, 0xCAFE_BABE);
+            host.accrue_fflags(0x1f);
+            Err(ExtensionExecError::Trap {
+                cause: ExceptionCause::IllegalInstruction,
+                tval: None,
+            })
+        }
+    }
+
+    let custom_ext = Arc::new(VsTrapFpExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("vs-trap-fp-rollback", "1.0"),
+            class: ExtensionClass::Custom,
+            encodings: vec![EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
+            csrs: vec![],
+            has_state: false,
+            context_status: ContextStatusClass::None,
+            program_buffer_eligible: false,
+            budget: TransactionBudget::ZERO,
+        },
+    });
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    let mut core = RiscvCore::new(ram.clone(), ram.clone());
+    core.set_hypervisor(true).unwrap();
+    core.compose_isa(
+        IsaProfile::Rv64imafdc,
+        vec![custom_ext],
+        CompositionRoute::Bounded,
+    )
+    .unwrap();
+    core.reset(BASE, BASE);
+    core.write_csr_as_machine(machine::MTVEC, BASE + 0x400)
+        .unwrap();
+    core.write_csr_as_machine(machine::MSTATUS, mstatus::FS_INITIAL)
+        .unwrap();
+    core.write_csr_as_machine(virtualization::VSSTATUS, mstatus::FS_INITIAL)
+        .unwrap();
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().virtualized = true;
+    core.state_mut()
+        .csr
+        .set_privilege(PrivilegeMode::Supervisor);
+    core.state_mut().csr.set_virtualized(true);
+    core.state_mut()
+        .fpr
+        .write(3, crate::fpu::Fpr::from_bits(0x1234_5678));
+    ram.lock().unwrap().write_word(0, 0x0000_000B).unwrap();
+
+    let tr = core.step_transition(true);
+    assert!(matches!(tr.outcome, StepOutcome::TrapEntered(_)));
+    assert_eq!(core.state().fpr.read(3).bits(), 0x1234_5678);
+    assert_eq!(core.state().fcsr.read(), 0);
+    assert_eq!(
+        core.state().csr.mstatus() & (mstatus::FS | mstatus::SD),
+        mstatus::FS_INITIAL,
+        "mstatus must remain FS=Initial, SD=0 after VS-mode extension trap rollback"
+    );
+    assert_eq!(
+        core.state().csr.vsstatus() & (mstatus::FS | mstatus::SD),
+        mstatus::FS_INITIAL,
+        "vsstatus must remain FS=Initial, SD=0 after VS-mode extension trap rollback"
+    );
+}

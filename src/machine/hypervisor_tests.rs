@@ -175,3 +175,221 @@ fn vstimecmp_with_htimedelta_wakes_wfi_at_exact_tick() {
         (1u64 << 63) | 5
     );
 }
+
+#[test]
+fn same_machine_set_hart_state_preserves_masked_henvcfg_hstateen_and_sstateen() {
+    use crate::csr::{envcfg, stateen};
+    use crate::ext::{
+        ContextStatusClass, CsrAccessContext, CsrRange, CsrWriteOutcome, ExtensionClass,
+        ExtensionDescriptor, ExtensionExecError, ExtensionExecOutcome, ExtensionHost, ExtensionId,
+        ExtensionInstruction, ExtensionState, IsaExtension, TransactionBudget,
+    };
+    use std::any::Any;
+
+    #[derive(Debug, Clone)]
+    struct DummyState;
+    impl ExtensionState for DummyState {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+        fn clone_box(&self) -> Box<dyn ExtensionState> {
+            Box::new(self.clone())
+        }
+    }
+
+    #[derive(Debug)]
+    struct CustomCsrExt(ExtensionDescriptor);
+    impl IsaExtension for CustomCsrExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.0
+        }
+        fn init_state(&self) -> Box<dyn ExtensionState> {
+            Box::new(DummyState)
+        }
+        fn inspect_csr(
+            &self,
+            _state: &dyn ExtensionState,
+            _addr: u16,
+            _ctx: CsrAccessContext,
+        ) -> Result<u64, crate::csr::CsrError> {
+            Ok(0)
+        }
+        fn write_csr(
+            &self,
+            _state: &mut dyn ExtensionState,
+            _addr: u16,
+            value: u64,
+            _ctx: CsrAccessContext,
+        ) -> Result<CsrWriteOutcome, crate::csr::CsrError> {
+            Ok(CsrWriteOutcome {
+                new_value: value,
+                side_effects: Default::default(),
+            })
+        }
+        fn execute(
+            &self,
+            _instruction: ExtensionInstruction,
+            _host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            Err(ExtensionExecError::illegal_instruction())
+        }
+    }
+
+    let custom_ext = Arc::new(CustomCsrExt(ExtensionDescriptor {
+        id: ExtensionId::new("custom.stateen_roundtrip", "1.0"),
+        class: ExtensionClass::Custom,
+        encodings: Vec::new(),
+        csrs: vec![CsrRange::single(0x800)],
+        has_state: false,
+        context_status: ContextStatusClass::None,
+        program_buffer_eligible: false,
+        budget: TransactionBudget::ZERO,
+    }));
+
+    let image =
+        Arc::new(LoadImage::from_raw_binary(0x8000_0000, 0x8000_0000, &[0x13, 0, 0, 0]).unwrap());
+    let mut cfg = MachineConfig::new(PlatformKind::Native)
+        .with_ssstateen(true)
+        .with_hypervisor(true);
+    cfg.isa = IsaProfile::Rva23Scalar;
+    cfg.extensions = vec![custom_ext];
+
+    let machine = Machine::new(cfg);
+    machine.install(image).unwrap();
+
+    // Enable menvcfg.{STCE,PBMTE} and mstateen0..3, then program henvcfg, hstateen0..3, sstateen0.
+    machine
+        .write_csr_as_machine(machine::MENVCFG, envcfg::STCE | envcfg::PBMTE)
+        .unwrap()
+        .unwrap();
+    machine
+        .write_csr_as_machine(hypervisor::HENVCFG, envcfg::STCE | envcfg::PBMTE)
+        .unwrap()
+        .unwrap();
+    machine
+        .write_csr_as_machine(
+            machine::MSTATEEN0,
+            stateen::SE0 | stateen::ENVCFG | stateen::C,
+        )
+        .unwrap()
+        .unwrap();
+    for addr in [machine::MSTATEEN1, machine::MSTATEEN2, machine::MSTATEEN3] {
+        machine
+            .write_csr_as_machine(addr, stateen::SE_HIGH)
+            .unwrap()
+            .unwrap();
+    }
+    machine
+        .write_csr_as_machine(
+            hypervisor::HSTATEEN0,
+            stateen::SE0 | stateen::ENVCFG | stateen::C,
+        )
+        .unwrap()
+        .unwrap();
+    for addr in [
+        hypervisor::HSTATEEN1,
+        hypervisor::HSTATEEN2,
+        hypervisor::HSTATEEN3,
+    ] {
+        machine
+            .write_csr_as_machine(addr, stateen::SE_HIGH)
+            .unwrap()
+            .unwrap();
+    }
+    machine
+        .write_csr_as_machine(supervisor::SSTATEEN0, stateen::C)
+        .unwrap()
+        .unwrap();
+
+    // Temporarily mask all of them at M-level (menvcfg = 0, mstateen0..3 = 0).
+    machine
+        .write_csr_as_machine(machine::MENVCFG, 0)
+        .unwrap()
+        .unwrap();
+    for addr in [
+        machine::MSTATEEN0,
+        machine::MSTATEEN1,
+        machine::MSTATEEN2,
+        machine::MSTATEEN3,
+    ] {
+        machine.write_csr_as_machine(addr, 0).unwrap().unwrap();
+    }
+    assert_eq!(
+        machine
+            .read_csr_as_machine(hypervisor::HENVCFG)
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        machine
+            .read_csr_as_machine(hypervisor::HSTATEEN0)
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        machine
+            .read_csr_as_machine(supervisor::SSTATEEN0)
+            .unwrap()
+            .unwrap(),
+        0
+    );
+
+    // Round-trip through inspect().hart -> set_hart_state().
+    let snap = machine.inspect().unwrap().hart;
+    machine.set_hart_state(snap).unwrap();
+
+    // Re-enable menvcfg and mstateen0..3: all masked backing bits must still be intact!
+    machine
+        .write_csr_as_machine(machine::MENVCFG, envcfg::STCE | envcfg::PBMTE)
+        .unwrap()
+        .unwrap();
+    machine
+        .write_csr_as_machine(
+            machine::MSTATEEN0,
+            stateen::SE0 | stateen::ENVCFG | stateen::C,
+        )
+        .unwrap()
+        .unwrap();
+    for addr in [machine::MSTATEEN1, machine::MSTATEEN2, machine::MSTATEEN3] {
+        machine
+            .write_csr_as_machine(addr, stateen::SE_HIGH)
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(
+        machine
+            .read_csr_as_machine(hypervisor::HENVCFG)
+            .unwrap()
+            .unwrap(),
+        envcfg::STCE | envcfg::PBMTE
+    );
+    assert_eq!(
+        machine
+            .read_csr_as_machine(hypervisor::HSTATEEN0)
+            .unwrap()
+            .unwrap(),
+        stateen::SE0 | stateen::ENVCFG | stateen::C
+    );
+    for addr in [
+        hypervisor::HSTATEEN1,
+        hypervisor::HSTATEEN2,
+        hypervisor::HSTATEEN3,
+    ] {
+        assert_eq!(
+            machine.read_csr_as_machine(addr).unwrap().unwrap(),
+            stateen::SE_HIGH
+        );
+    }
+    assert_eq!(
+        machine
+            .read_csr_as_machine(supervisor::SSTATEEN0)
+            .unwrap()
+            .unwrap(),
+        stateen::C
+    );
+}

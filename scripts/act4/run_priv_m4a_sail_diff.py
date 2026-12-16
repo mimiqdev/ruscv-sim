@@ -20,8 +20,8 @@ DEFAULT_HOST_TIMEOUT_S = 60
 DEFAULT_MAX_CYCLES = 500_000
 
 
-def derive_priv_m4a_sail_config(template_text: str) -> dict:
-    """Derive a Sail 0.17.1 config matching `ruscv-sim --isa rv64imafdc --pmp-entries 16 --ssstateen --sscofpmf --hypervisor`."""
+def derive_priv_m4a_sail_config(template_text: str, pointer_masking: bool = False) -> dict:
+    """Derive a Sail 0.17.1 config matching `ruscv-sim --isa rv64imafdc --pmp-entries 16 --ssstateen --sscofpmf --hypervisor` (plus optional `--pointer-masking=true`)."""
     overrides = {
         "base": {
             "xlen": 64,
@@ -124,6 +124,17 @@ def derive_priv_m4a_sail_config(template_text: str) -> dict:
             "Zifencei": {"supported": True},
         },
     }
+    if pointer_masking:
+        overrides["extensions"]["Smnpm"] = {
+            "supported": True,
+            "supported_pmlen_7": True,
+            "supported_pmlen_16": True,
+        }
+        overrides["extensions"]["Ssnpm"] = {
+            "supported": True,
+            "supported_pmlen_7": True,
+            "supported_pmlen_16": True,
+        }
 
     return derive_sail_config(template_text, overrides, pmp_entries=16)
 
@@ -187,6 +198,7 @@ def run_ruscv_signature(
     sig_path: Path | None,
     max_cycles: int = DEFAULT_MAX_CYCLES,
     hypervisor: bool = True,
+    pointer_masking: bool = False,
     timeout_s: int = DEFAULT_HOST_TIMEOUT_S,
 ) -> subprocess.CompletedProcess:
     cmd = [
@@ -200,6 +212,8 @@ def run_ruscv_signature(
         "--ssstateen",
         "--sscofpmf",
     ]
+    if pointer_masking:
+        cmd.append("--pointer-masking=true")
     if hypervisor:
         cmd.append("--hypervisor")
     cmd.extend(["--max-cycles", str(max_cycles)])
@@ -330,9 +344,64 @@ def run_m4a_diff(
         raise AssertionError(neg_reason)
     neg_diverged = True
 
+    # Secondary differential check: hstatus.HUPMM (bits 49:48) + henvcfg.PMM under --pointer-masking=true.
+    hupmm_cfg_path = out_dir / "sail_m4a_hupmm.json"
+    hupmm_cfg_path.write_text(
+        json.dumps(derive_priv_m4a_sail_config(tmpl, pointer_masking=True), indent=2),
+        encoding="utf-8",
+    )
+    hupmm_src = SCRIPT_DIR / "priv_m4a_diff_tests" / "m4a_hupmm.S"
+    hupmm_elf = out_dir / "m4a_hupmm.elf"
+    compile_guest(gcc_bin, hupmm_src, hupmm_elf)
+    hupmm_sail_sig = out_dir / "sail_hupmm.sig"
+    hupmm_ruscv_sig = out_dir / "ruscv_hupmm.sig"
+    hupmm_neg_sig = out_dir / "ruscv_hupmm_nopm.sig"
+    run_sail_signature(sail_bin, hupmm_cfg_path, hupmm_elf, hupmm_sail_sig)
+    hupmm_res = run_ruscv_signature(
+        sim_bin, hupmm_elf, hupmm_ruscv_sig, hypervisor=True, pointer_masking=True
+    )
+    hupmm_pos = classify_cli_output(
+        hupmm_res.stdout,
+        hupmm_res.stderr,
+        hupmm_res.returncode,
+        timed_out=False,
+        max_cycles=DEFAULT_MAX_CYCLES,
+    )
+    if hupmm_res.returncode != 0 or hupmm_pos["classification"] != "guest-pass":
+        raise RuntimeError(
+            f"ruscv-sim --hypervisor --pointer-masking=true failed "
+            f"(exit={hupmm_res.returncode}, classification={hupmm_pos['classification']}): "
+            f"{hupmm_res.stderr}"
+        )
+    hupmm_matched, hupmm_diff = compare_signatures(hupmm_sail_sig, hupmm_ruscv_sig)
+    if not hupmm_matched:
+        s_lines = hupmm_sail_sig.read_text(encoding="utf-8").splitlines()
+        r_lines = hupmm_ruscv_sig.read_text(encoding="utf-8").splitlines()
+        raise AssertionError(
+            f"Sail vs ruscv-sim HUPMM signature mismatch at line {hupmm_diff}: "
+            f"sail={s_lines[hupmm_diff] if hupmm_diff < len(s_lines) else '<EOF>'} "
+            f"ruscv={r_lines[hupmm_diff] if hupmm_diff < len(r_lines) else '<EOF>'}"
+        )
+    hupmm_neg_res = run_ruscv_signature(
+        sim_bin, hupmm_elf, hupmm_neg_sig, hypervisor=True, pointer_masking=False
+    )
+    hupmm_neg_outcome = classify_cli_output(
+        hupmm_neg_res.stdout,
+        hupmm_neg_res.stderr,
+        hupmm_neg_res.returncode,
+        timed_out=False,
+        max_cycles=DEFAULT_MAX_CYCLES,
+    )
+    hupmm_neg_ok, hupmm_neg_reason = evaluate_negative_control(
+        hupmm_neg_outcome, hupmm_sail_sig, hupmm_neg_sig, max_cycles=DEFAULT_MAX_CYCLES
+    )
+    if not hupmm_neg_ok:
+        raise AssertionError(f"HUPMM negative control failed: {hupmm_neg_reason}")
+
     sail_version = run_command([str(sail_bin), "--version"]).stdout.strip()
     gcc_version = run_command([str(gcc_bin), "--version"]).stdout.splitlines()[0].strip()
     words = len(sail_sig.read_text(encoding="utf-8").splitlines())
+    hupmm_words = len(hupmm_sail_sig.read_text(encoding="utf-8").splitlines())
     report = {
         "suite": "priv-m4a-sail",
         "isa_profile": "rv64imafdc",
@@ -344,6 +413,9 @@ def run_m4a_diff(
         "gcc_version": gcc_version,
         "signature_words": words,
         "exact_match": matched,
+        "hupmm_signature_words": hupmm_words,
+        "hupmm_exact_match": hupmm_matched,
+        "hupmm_negative_control": hupmm_neg_reason,
         "negative_control_diverged": neg_diverged,
         "negative_control_status": neg_exec.get("status"),
         "negative_control_error": neg_exec.get("error"),

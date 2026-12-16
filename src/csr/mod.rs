@@ -311,7 +311,11 @@ pub mod hstatus {
     pub const VTSR: u64 = 1 << 22;
     /// `VSXL = 2` (64-bit VS-mode, bits 33:32, RO).
     pub const VSXL_2: u64 = 0b10 << 32;
-    /// Writable `hstatus` fields when `GEILEN = 0`.
+    /// Hypervisor User-mode Pointer Masking Mode shift (`Ssnpm`, bits 49:48).
+    pub const HUPMM_SHIFT: u32 = 48;
+    /// Hypervisor User-mode Pointer Masking Mode (`Ssnpm`, bits 49:48).
+    pub const HUPMM: u64 = 0b11 << HUPMM_SHIFT;
+    /// Writable `hstatus` fields when `GEILEN = 0` and Pointer Masking is disabled.
     pub const WRITABLE: u64 = GVA | SPV | SPVP | HU | VTVM | VTW | VTSR;
     /// Reset value: `VSXL = 2`, all other fields zero.
     pub const RESET: u64 = VSXL_2;
@@ -997,12 +1001,12 @@ impl CsrFile {
             self.csrs.misa = self.effective_misa();
         }
         self.csrs.mstateen[0] &= self.mstateen0_writable_mask();
-        self.csrs.hstateen[0] &= self.mstateen0_writable_mask() & self.csrs.mstateen[0];
-        let mut sstateen0_mask = self.sstateen0_writable_mask() & self.csrs.mstateen[0];
-        if self.virtualized {
-            sstateen0_mask &= self.csrs.hstateen[0];
+        if self.hypervisor {
+            self.csrs.hstateen[0] &= self.mstateen0_writable_mask();
+        } else {
+            self.csrs.hstateen[0] = 0;
         }
-        self.csrs.sstateen[0] &= sstateen0_mask;
+        self.csrs.sstateen[0] &= self.sstateen0_writable_mask();
         self.pending_fast_cache_invalidation = false;
         self.sync_xs_sd();
     }
@@ -1088,10 +1092,14 @@ impl CsrFile {
         }
     }
 
-    /// Re-synthesizes read-only `mstatus.XS` and `mstatus.SD` into `self.csrs.mstatus`.
+    /// Re-synthesizes read-only `mstatus.XS`/`SD` (and `vsstatus.XS`/`SD` when `hypervisor`).
     pub(crate) fn sync_xs_sd(&mut self) {
         let status = self.csrs.mstatus;
         self.csrs.mstatus = self.legal_mstatus(status, status);
+        if self.hypervisor {
+            let vsstatus = self.csrs.vsstatus;
+            self.csrs.vsstatus = self.legal_vsstatus(vsstatus, vsstatus);
+        }
     }
 
     /// Applies structured side-effect flags returned by a routed CSR bank or extension
@@ -1299,11 +1307,13 @@ impl CsrFile {
         let pmm_nonzero = !enabled
             && ((self.csrs.menvcfg & envcfg::PMM) != 0
                 || (self.csrs.senvcfg & envcfg::PMM) != 0
-                || (self.csrs.henvcfg & envcfg::PMM) != 0);
+                || (self.csrs.henvcfg & envcfg::PMM) != 0
+                || (self.csrs.hstatus & hstatus::HUPMM) != 0);
         if !enabled {
             self.csrs.menvcfg &= !envcfg::PMM;
             self.csrs.senvcfg &= !envcfg::PMM;
             self.csrs.henvcfg &= !envcfg::PMM;
+            self.csrs.hstatus &= !hstatus::HUPMM;
         }
         if self.pointer_masking != enabled || pmm_nonzero {
             self.pointer_masking = enabled;
@@ -1435,18 +1445,14 @@ impl CsrFile {
             self.csrs.mstateen[2] &= high_mask;
             self.csrs.mstateen[3] &= high_mask;
             if self.hypervisor {
-                self.csrs.hstateen[0] &= self.mstateen0_writable_mask() & self.csrs.mstateen[0];
-                for i in 1..4 {
-                    self.csrs.hstateen[i] &= stateen::SE_HIGH & self.csrs.mstateen[i];
+                self.csrs.hstateen[0] &= self.mstateen0_writable_mask();
+                for reg in self.csrs.hstateen.iter_mut().skip(1) {
+                    *reg &= stateen::SE_HIGH;
                 }
             } else {
                 self.csrs.hstateen = [0; 4];
             }
-            let mut sstateen0_mask = self.sstateen0_writable_mask() & self.csrs.mstateen[0];
-            if self.virtualized {
-                sstateen0_mask &= self.csrs.hstateen[0];
-            }
-            self.csrs.sstateen[0] &= sstateen0_mask;
+            self.csrs.sstateen[0] &= self.sstateen0_writable_mask();
             self.csrs.sstateen[1] = 0;
             self.csrs.sstateen[2] = 0;
             self.csrs.sstateen[3] = 0;
@@ -1552,12 +1558,12 @@ impl CsrFile {
             self.csrs.medeleg &= self.writable_medeleg_mask();
             self.csrs.mideleg = (self.csrs.mideleg & self.writable_supervisor_interrupts())
                 | VIRTUAL_SUPERVISOR_INTERRUPTS;
-            self.csrs.hstatus = self.legal_hstatus(self.csrs.hstatus);
+            self.csrs.hstatus = self.legal_hstatus(0, self.csrs.hstatus);
             self.csrs.hedeleg &= HEDELEG_MASK;
             self.csrs.hideleg &= VIRTUAL_SUPERVISOR_INTERRUPTS;
             self.csrs.hcounteren &= self.writable_counteren_mask();
             self.csrs.hvip &= VIRTUAL_SUPERVISOR_INTERRUPTS;
-            self.csrs.henvcfg = self.legal_henvcfg(self.csrs.henvcfg, self.csrs.henvcfg);
+            self.csrs.henvcfg = self.sanitize_henvcfg(self.csrs.henvcfg);
             self.csrs.hgatp = self.legal_hgatp(self.csrs.hgatp, self.csrs.hgatp);
             self.csrs.vsstatus = self.legal_vsstatus(self.csrs.vsstatus, self.csrs.vsstatus);
             self.csrs.vstvec = self.legal_tvec(self.csrs.vstvec, self.csrs.vstvec);
@@ -2160,11 +2166,25 @@ impl CsrFile {
         mode | vmid | ppn
     }
 
-    fn legal_hstatus(&self, value: u64) -> u64 {
-        (value & hstatus::WRITABLE) | hstatus::RESET
+    fn legal_hstatus(&self, old: u64, value: u64) -> u64 {
+        let writable = if self.pointer_masking {
+            hstatus::WRITABLE | hstatus::HUPMM
+        } else {
+            hstatus::WRITABLE
+        };
+        let mut next = (value & writable) | hstatus::RESET;
+        if self.pointer_masking && ((value & hstatus::HUPMM) >> hstatus::HUPMM_SHIFT) == 0b01 {
+            let retained = if ((old & hstatus::HUPMM) >> hstatus::HUPMM_SHIFT) == 0b01 {
+                0
+            } else {
+                old & hstatus::HUPMM
+            };
+            next = (next & !hstatus::HUPMM) | retained;
+        }
+        next
     }
 
-    fn legal_henvcfg(&self, old: u64, value: u64) -> u64 {
+    fn henvcfg_capability_mask(&self) -> u64 {
         let mut mask = if self.rva23_scalar {
             envcfg::MENVCFG_WRITABLE | envcfg::CBO_MASK | envcfg::PBMTE
         } else {
@@ -2173,6 +2193,22 @@ impl CsrFile {
         if self.pointer_masking {
             mask |= envcfg::PMM;
         }
+        mask
+    }
+
+    fn sanitize_henvcfg(&self, value: u64) -> u64 {
+        let mut next = value & self.henvcfg_capability_mask();
+        if ((next & envcfg::CBIE) >> envcfg::CBIE_SHIFT) == 0b10 {
+            next &= !envcfg::CBIE;
+        }
+        if self.pointer_masking && ((next & envcfg::PMM) >> envcfg::PMM_SHIFT) == 0b01 {
+            next &= !envcfg::PMM;
+        }
+        next
+    }
+
+    fn legal_henvcfg(&self, old: u64, value: u64) -> u64 {
+        let mut mask = self.henvcfg_capability_mask();
         // henvcfg.PBMTE and henvcfg.STCE are read-only zero while the corresponding
         // menvcfg bit is zero (Privileged Spec §18.2.9).
         mask &=
@@ -2189,7 +2225,10 @@ impl CsrFile {
 
     fn legal_vsstatus(&self, _old: u64, value: u64) -> u64 {
         let next = value & self.writable_sstatus();
-        next | mstatus::UXL_2 | Self::sd_field(self.fp_enabled, self.has_vector_vs(), next, 0)
+        let xs_bits = u64::from(self.xs_bits & 0b11) << mstatus::XS_SHIFT;
+        next | mstatus::UXL_2
+            | xs_bits
+            | Self::sd_field(self.fp_enabled, self.has_vector_vs(), next, self.xs_bits)
     }
 
     /// Legalize a write of `value` through `addr` in `virtualized` context.
@@ -2220,7 +2259,7 @@ impl CsrFile {
             // Writable trap delegation (ADR-0004 2026-12-08 OS Boot amendment).
             machine::MEDELEG => (resolved, value & self.writable_medeleg_mask()),
             machine::MIDELEG => (resolved, self.legal_mideleg(value)),
-            hypervisor::HSTATUS => (hypervisor::HSTATUS, self.legal_hstatus(value)),
+            hypervisor::HSTATUS => (hypervisor::HSTATUS, self.legal_hstatus(old, value)),
             hypervisor::HEDELEG => (hypervisor::HEDELEG, value & HEDELEG_MASK),
             hypervisor::HIDELEG => (hypervisor::HIDELEG, value & VIRTUAL_SUPERVISOR_INTERRUPTS),
             hypervisor::HIE => {
@@ -2468,6 +2507,19 @@ impl CsrFile {
         addr: u16,
         is_write: bool,
     ) -> Result<(), CsrError> {
+        self.check_privilege_at_mode_with_ext(privilege, virtualized, addr, is_write, false)
+    }
+
+    /// Check if `(privilege, virtualized)` can access CSR `addr`, optionally treating
+    /// `addr` as an implemented extension CSR owned by `ExtensionRegistry`.
+    pub(crate) fn check_privilege_at_mode_with_ext(
+        &self,
+        privilege: PrivilegeMode,
+        virtualized: bool,
+        addr: u16,
+        is_write: bool,
+        is_implemented_ext_csr: bool,
+    ) -> Result<(), CsrError> {
         let v = self.hypervisor && privilege != PrivilegeMode::Machine && virtualized;
         // Hypervisor/VS CSR space (addr[9:8] == 0b10) exists only for implemented CSRs when H is enabled.
         if self.hypervisor
@@ -2536,7 +2588,7 @@ impl CsrFile {
         let required = Self::get_required_privilege(addr);
         if (privilege as u8) < (required as u8) {
             if v && required == PrivilegeMode::Supervisor {
-                if !self.is_implemented_s_csr(addr) {
+                if !self.is_implemented_s_csr(addr) && !is_implemented_ext_csr {
                     return Err(CsrError::InvalidAddress(addr));
                 }
                 if self.ssstateen {
@@ -2986,7 +3038,7 @@ impl CsrFile {
     /// Write `hstatus` as a Hart-owned transition (HS trap entry or `sret`).
     pub(crate) fn set_hstatus(&mut self, value: u64) {
         let old_value = self.csrs.hstatus;
-        let new_value = self.legal_hstatus(value);
+        let new_value = self.legal_hstatus(old_value, value);
         self.csrs.hstatus = new_value;
         if let Some(writes) = &mut self.observed_writes {
             writes.push(CsrAccess {
@@ -3003,6 +3055,13 @@ impl CsrFile {
     #[inline]
     pub(crate) fn restore_mstatus_raw(&mut self, value: u64) {
         self.csrs.mstatus = value;
+    }
+
+    /// Restores `vsstatus` directly during in-place extension rollback without
+    /// recording an observed CSR write or altering `translation_epoch`.
+    #[inline]
+    pub(crate) fn restore_vsstatus_raw(&mut self, value: u64) {
+        self.csrs.vsstatus = value;
     }
 
     /// Read base architectural CSR value (non-mutating inspection for standard CSRs).
