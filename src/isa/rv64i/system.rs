@@ -73,9 +73,14 @@ pub fn exec_system_with_csr_access(
             let svinval_fixed =
                 state.csr.svinval() && matches!(instr.raw, 0x1800_0073 | 0x1810_0073);
             let sinval_vma = state.csr.svinval() && (instr.raw & 0xfe00_7fff == 0x1600_0073);
-            // Everything else here is reserved (e.g. SFENCE.VMA/SINVAL.VMA with rd != 0,
+            let hfence = state.csr.hypervisor()
+                && matches!(instr.raw & 0xfe00_7fff, 0x2200_0073 | 0x6200_0073);
+            let hinval = state.csr.hypervisor()
+                && state.csr.svinval()
+                && matches!(instr.raw & 0xfe00_7fff, 0x2600_0073 | 0x6600_0073);
+            // Everything else here is reserved (e.g. SFENCE.VMA/SINVAL.VMA/HFENCE.*/HINVAL.* with rd != 0,
             // Svinval instructions when svinval=false, HFENCE.* without H).
-            if !fixed && !sfence && !svinval_fixed && !sinval_vma {
+            if !fixed && !sfence && !svinval_fixed && !sinval_vma && !hfence && !hinval {
                 return Err(ExecuteError::IllegalInstruction);
             }
             match imm {
@@ -145,6 +150,29 @@ pub fn exec_system_with_csr_access(
                         PrivilegeMode::Supervisor
                             if !state.virtualized && (state.csr.mstatus() & mstatus::TVM != 0) =>
                         {
+                            Err(ExecuteError::IllegalInstruction)
+                        }
+                        _ => Ok(None),
+                    }
+                }
+                imm if imm >> 5 == 0b001_0001 || imm >> 5 == 0b001_0011 => {
+                    // HFENCE.VVMA / HINVAL.VVMA:
+                    // - V=0: legal in M and HS (ignoring mstatus.TVM); illegal in U.
+                    // - V=1: VirtualInstruction in VS and VU.
+                    match state.privilege {
+                        _ if state.virtualized => Err(ExecuteError::VirtualInstruction),
+                        PrivilegeMode::User => Err(ExecuteError::IllegalInstruction),
+                        _ => Ok(None),
+                    }
+                }
+                imm if imm >> 5 == 0b011_0001 || imm >> 5 == 0b011_0011 => {
+                    // HFENCE.GVMA / HINVAL.GVMA:
+                    // - V=0: legal in M and HS (when mstatus.TVM=0); illegal in HS (TVM=1) and U.
+                    // - V=1: VirtualInstruction in VS and VU.
+                    match state.privilege {
+                        _ if state.virtualized => Err(ExecuteError::VirtualInstruction),
+                        PrivilegeMode::User => Err(ExecuteError::IllegalInstruction),
+                        PrivilegeMode::Supervisor if (state.csr.mstatus() & mstatus::TVM) != 0 => {
                             Err(ExecuteError::IllegalInstruction)
                         }
                         _ => Ok(None),

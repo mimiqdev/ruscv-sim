@@ -251,7 +251,9 @@ enum Commands {
         sscofpmf: bool,
 
         /// Enable `H` (Hypervisor 1.0) virtualization state, `h*`/`vs*` CSRs,
-        /// `hedeleg`/`hideleg` trap routing, and virtual interrupts. Defaults to `false`.
+        /// two-stage G-stage translation (`hgatp`), `hfence.*`/`hlv.*`/`hlvx.*`/`hsv.*`
+        /// (plus `hinval.*` when `--svinval` is also enabled), `hedeleg`/`hideleg` trap
+        /// routing, and virtual interrupts. Defaults to `false`.
         #[arg(long)]
         hypervisor: bool,
     },

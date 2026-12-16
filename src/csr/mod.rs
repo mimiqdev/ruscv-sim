@@ -879,8 +879,21 @@ pub struct CsrFile {
     /// Monotonic counter bumped on `satp` writes, on `mstatus`/`sstatus`
     /// writes that change any translation-control bit (`SUM`, `MXR`, `MPRV`,
     /// `MPP`), and on routed CSR writes that signal `translation_epoch_changed`.
-    /// Consumed by the Hart's software TLB for deterministic invalidation.
+    /// Consumed by external tests and control-plane epoch checks.
     translation_epoch: u64,
+    /// Monotonic counter bumped only on global TLB-affecting changes (PMP,
+    /// `menvcfg`/`henvcfg`/`senvcfg` `PBMTE`/`PMM`, `Svnapot`, `max_paging_mode`,
+    /// `hypervisor`, `reset`, and extension `translation_epoch_changed`).
+    tlb_global_epoch: u64,
+    /// Monotonic counter bumped on `satp` writes to deterministically
+    /// invalidate `V=0` (`satp`) entries without flushing `V=1` guest entries.
+    tlb_host_epoch: u64,
+    /// Monotonic counter bumped on `vsatp` writes along with the active `hgatp.VMID`.
+    tlb_vs_epoch: u64,
+    tlb_vs_vmid: u16,
+    /// Monotonic counter bumped on same-VMID `hgatp` writes along with that `VMID`.
+    tlb_hgatp_epoch: u64,
+    tlb_hgatp_vmid: u16,
     /// Composed `misa` value supplied by the Hart's extension registry, if any.
     composed_misa: Option<u64>,
     /// True when a ratified `VectorVs` extension is installed on the Hart.
@@ -934,6 +947,12 @@ impl CsrFile {
             fp_enabled: false,
             rva23_scalar: false,
             translation_epoch: 0,
+            tlb_global_epoch: 0,
+            tlb_host_epoch: 0,
+            tlb_vs_epoch: 0,
+            tlb_vs_vmid: 0,
+            tlb_hgatp_epoch: 0,
+            tlb_hgatp_vmid: 0,
             composed_misa: None,
             has_vector_vs: false,
             has_custom_extension: false,
@@ -977,6 +996,7 @@ impl CsrFile {
         self.time = 0;
         self.seip_external = false;
         self.translation_epoch = self.translation_epoch.wrapping_add(1);
+        self.tlb_global_epoch = self.tlb_global_epoch.wrapping_add(1);
         self.pmp_epoch = self.pmp_epoch.wrapping_add(1);
         self.pending_fast_cache_invalidation = true;
         self.observed_writes = None;
@@ -1184,6 +1204,7 @@ impl CsrFile {
     ) {
         if effects.translation_epoch_changed {
             self.translation_epoch = self.translation_epoch.wrapping_add(1);
+            self.tlb_global_epoch = self.tlb_global_epoch.wrapping_add(1);
         }
         if effects.invalidate_fast_cache {
             self.pending_fast_cache_invalidation = true;
@@ -1326,14 +1347,17 @@ impl CsrFile {
         if !self.satp_mode_supported(self.csrs.satp >> 60) {
             self.csrs.satp = 0;
             self.translation_epoch = self.translation_epoch.wrapping_add(1);
+            self.tlb_host_epoch = self.tlb_host_epoch.wrapping_add(1);
         }
         if !self.satp_mode_supported(self.csrs.vsatp >> 60) {
             self.csrs.vsatp = 0;
             self.translation_epoch = self.translation_epoch.wrapping_add(1);
+            self.tlb_global_epoch = self.tlb_global_epoch.wrapping_add(1);
         }
         if !self.satp_mode_supported(self.csrs.hgatp >> 60) {
             self.csrs.hgatp = 0;
             self.translation_epoch = self.translation_epoch.wrapping_add(1);
+            self.tlb_global_epoch = self.tlb_global_epoch.wrapping_add(1);
         }
     }
 
@@ -1343,6 +1367,7 @@ impl CsrFile {
         if self.max_paging_mode != mode {
             self.max_paging_mode = mode;
             self.translation_epoch = self.translation_epoch.wrapping_add(1);
+            self.tlb_global_epoch = self.tlb_global_epoch.wrapping_add(1);
         }
         self.sanitize_satp_for_max_paging();
     }
@@ -1364,6 +1389,7 @@ impl CsrFile {
                 self.csrs.pmp = PmpBank::default();
             }
             self.translation_epoch = self.translation_epoch.wrapping_add(1);
+            self.tlb_global_epoch = self.tlb_global_epoch.wrapping_add(1);
             self.pmp_epoch = self.pmp_epoch.wrapping_add(1);
             self.pending_fast_cache_invalidation = true;
         } else if !entries.is_enabled() {
@@ -1409,6 +1435,7 @@ impl CsrFile {
         if self.pointer_masking != enabled || pmm_nonzero {
             self.pointer_masking = enabled;
             self.translation_epoch = self.translation_epoch.wrapping_add(1);
+            self.tlb_global_epoch = self.tlb_global_epoch.wrapping_add(1);
             self.pending_fast_cache_invalidation = true;
         }
     }
@@ -1439,6 +1466,7 @@ impl CsrFile {
         if self.svnapot != enabled {
             self.svnapot = enabled;
             self.translation_epoch = self.translation_epoch.wrapping_add(1);
+            self.tlb_global_epoch = self.tlb_global_epoch.wrapping_add(1);
             self.pending_fast_cache_invalidation = true;
         }
     }
@@ -1669,6 +1697,7 @@ impl CsrFile {
             self.set_sscofpmf(self.sscofpmf);
             if !was_hypervisor {
                 self.translation_epoch = self.translation_epoch.wrapping_add(1);
+                self.tlb_global_epoch = self.tlb_global_epoch.wrapping_add(1);
                 self.pending_fast_cache_invalidation = true;
             }
         } else {
@@ -1739,6 +1768,7 @@ impl CsrFile {
             self.set_sscofpmf(self.sscofpmf);
             if was_hypervisor || had_state {
                 self.translation_epoch = self.translation_epoch.wrapping_add(1);
+                self.tlb_global_epoch = self.tlb_global_epoch.wrapping_add(1);
                 self.pending_fast_cache_invalidation = true;
             }
         }
@@ -1856,6 +1886,31 @@ impl CsrFile {
     #[inline]
     pub(crate) fn effective_data_pmlen(&self, data_priv: PrivilegeMode) -> u8 {
         self.effective_data_pmlen_in_mode(data_priv, self.virtualized)
+    }
+
+    /// Effective pointer-masking `PMLEN` (`0`, `7`, or `16`) for `hlv.*`/`hlvx.*`/`hsv.*`
+    /// executing at `current_priv` (Pointer Masking Spec §17.1.3 / Sail `0.17.1`:
+    /// `SPVP=1` accesses as VS and always uses `henvcfg.PMM`; `SPVP=0` accesses as VU and
+    /// uses `hstatus.HUPMM` in U-mode or `senvcfg.PMM` in M/HS-mode; disabled when
+    /// `mstatus.MXR == 1 || vsstatus.MXR == 1`).
+    #[inline]
+    pub(crate) fn effective_hlv_pmlen(&self, current_priv: PrivilegeMode) -> u8 {
+        if !self.pointer_masking
+            || (self.csrs.mstatus & mstatus::MXR) != 0
+            || (self.csrs.vsstatus & mstatus::MXR) != 0
+        {
+            return 0;
+        }
+        let spvp_priv = if (self.csrs.hstatus & hstatus::SPVP) != 0 {
+            PrivilegeMode::Supervisor
+        } else {
+            PrivilegeMode::User
+        };
+        if current_priv == PrivilegeMode::User && spvp_priv == PrivilegeMode::User {
+            let pmm = (self.csrs.hstatus & hstatus::HUPMM) >> hstatus::HUPMM_SHIFT;
+            return envcfg::pmm_to_pmlen(pmm);
+        }
+        self.effective_data_pmlen_in_mode(spvp_priv, true)
     }
 
     /// Effective pointer-masking `PMLEN` (`0`, `7`, or `16`) for explicit data
@@ -2871,12 +2926,18 @@ impl CsrFile {
         self.svpbmt_enabled_for_virtualized(self.virtualized)
     }
 
-    /// True when `Svpbmt` is active for the supplied effective virtualization state.
+    /// True when host/G-stage `Svpbmt` is active (`rva23_scalar && menvcfg.PBMTE == 1`),
+    /// independent of `henvcfg.PBMTE`.
+    #[inline]
+    pub(crate) fn svpbmt_host_enabled(&self) -> bool {
+        self.rva23_scalar && (self.csrs.menvcfg & envcfg::PBMTE) != 0
+    }
+
+    /// True when `Svpbmt` is active for the supplied effective virtualization state
+    /// (`VS`-stage checks `menvcfg.PBMTE && henvcfg.PBMTE`).
     #[inline]
     pub(crate) fn svpbmt_enabled_for_virtualized(&self, virtualized: bool) -> bool {
-        self.rva23_scalar
-            && (self.csrs.menvcfg & envcfg::PBMTE) != 0
-            && (!virtualized || (self.csrs.henvcfg & envcfg::PBMTE) != 0)
+        self.svpbmt_host_enabled() && (!virtualized || (self.csrs.henvcfg & envcfg::PBMTE) != 0)
     }
 
     /// True when VS-stage Sstc is enabled (`hypervisor && menvcfg.STCE == 1 && henvcfg.STCE == 1`).
@@ -3089,11 +3150,46 @@ impl CsrFile {
         }
     }
 
+    /// The `hgatp` register value.
+    #[inline]
+    pub(crate) fn hgatp(&self) -> u64 {
+        self.csrs.hgatp
+    }
+
+    /// The `vsatp` register value.
+    #[inline]
+    pub(crate) fn vsatp(&self) -> u64 {
+        self.csrs.vsatp
+    }
+
+    /// Active 14-bit `hgatp.VMID` (`0` when `H` is disabled).
+    #[inline]
+    pub(crate) fn hgatp_vmid(&self) -> u16 {
+        if self.hypervisor {
+            ((self.csrs.hgatp & HGATP_VMID_MASK) >> 44) as u16
+        } else {
+            0
+        }
+    }
+
     /// Monotonic translation-control CSR epoch, incremented on `satp` writes
     /// and on `mstatus`/`sstatus` changes to `SUM`, `MXR`, `MPRV`, or `MPP`.
     #[inline]
     pub(crate) fn translation_epoch(&self) -> u64 {
         self.translation_epoch
+    }
+
+    /// Per-scope software-TLB epochs `(global, host, vs, vs_vmid, hgatp, hgatp_vmid)`.
+    #[inline]
+    pub(crate) fn tlb_epochs(&self) -> (u64, u64, u64, u16, u64, u16) {
+        (
+            self.tlb_global_epoch,
+            self.tlb_host_epoch,
+            self.tlb_vs_epoch,
+            self.tlb_vs_vmid,
+            self.tlb_hgatp_epoch,
+            self.tlb_hgatp_vmid,
+        )
     }
 
     /// Write `mstatus` as a Hart-owned transition (trap entry or return),
@@ -3228,6 +3324,26 @@ impl CsrFile {
             && (self.csrs.menvcfg ^ legal) & envcfg::PMM != 0)
             || (target == supervisor::SENVCFG && (self.csrs.senvcfg ^ legal) & envcfg::PMM != 0)
             || (target == hypervisor::HENVCFG && (self.csrs.henvcfg ^ legal) & envcfg::PMM != 0);
+        if target == supervisor::SATP {
+            self.tlb_host_epoch = self.tlb_host_epoch.wrapping_add(1);
+        } else if target == virtualization::VSATP {
+            self.tlb_vs_epoch = self.tlb_vs_epoch.wrapping_add(1);
+            self.tlb_vs_vmid = self.hgatp_vmid();
+        } else if target == hypervisor::HGATP {
+            let old_vmid = ((self.csrs.hgatp & HGATP_VMID_MASK) >> 44) as u16;
+            let new_vmid = ((legal & HGATP_VMID_MASK) >> 44) as u16;
+            if old_vmid == new_vmid {
+                self.tlb_hgatp_epoch = self.tlb_hgatp_epoch.wrapping_add(1);
+                self.tlb_hgatp_vmid = new_vmid;
+            }
+        }
+        let global_changed = pmp_changed
+            || pmm_changed
+            || (target == machine::MENVCFG && (self.csrs.menvcfg ^ legal) & envcfg::PBMTE != 0)
+            || (target == hypervisor::HENVCFG && (self.csrs.henvcfg ^ legal) & envcfg::PBMTE != 0);
+        if global_changed {
+            self.tlb_global_epoch = self.tlb_global_epoch.wrapping_add(1);
+        }
         if target == supervisor::SATP
             || target == virtualization::VSATP
             || target == hypervisor::HGATP
@@ -3236,10 +3352,7 @@ impl CsrFile {
                     != 0)
             || (target == virtualization::VSSTATUS
                 && (self.csrs.vsstatus ^ legal) & (mstatus::SUM | mstatus::MXR) != 0)
-            || (target == machine::MENVCFG && (self.csrs.menvcfg ^ legal) & envcfg::PBMTE != 0)
-            || (target == hypervisor::HENVCFG && (self.csrs.henvcfg ^ legal) & envcfg::PBMTE != 0)
-            || pmp_changed
-            || pmm_changed
+            || global_changed
         {
             self.translation_epoch = self.translation_epoch.wrapping_add(1);
         }

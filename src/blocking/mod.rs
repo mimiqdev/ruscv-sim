@@ -445,9 +445,24 @@ impl TurnCompletionBound {
         max_paging: crate::isa::MaxPagingMode,
         extensions: Option<&crate::ext::ExtensionRegistry>,
     ) -> Result<Self, DelayConversionError> {
+        Self::new_for_composition_with_paging_and_hypervisor(
+            max_delay, period, isa, max_paging, false, extensions,
+        )
+    }
+
+    /// Builds the bound for one guest turn sized for
+    /// `(isa, max_paging, hypervisor, extensions)` per ADR-0004.
+    pub fn new_for_composition_with_paging_and_hypervisor(
+        max_delay: Femtoseconds,
+        period: TickPeriod,
+        isa: crate::isa::IsaProfile,
+        max_paging: crate::isa::MaxPagingMode,
+        hypervisor: bool,
+        extensions: Option<&crate::ext::ExtensionRegistry>,
+    ) -> Result<Self, DelayConversionError> {
         let transactions =
-            crate::ext::oracle::bounded_turn_transaction_limit_for_composition_with_paging(
-                isa, max_paging, extensions,
+            crate::ext::oracle::bounded_turn_transaction_limit_for_composition_with_paging_and_hypervisor(
+                isa, max_paging, hypervisor, extensions,
             );
         Self::with_transactions(max_delay, period, transactions)
     }

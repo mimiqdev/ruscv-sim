@@ -1,6 +1,6 @@
 use super::*;
 use crate::core::DebugExecOutcome;
-use crate::csr::machine;
+use crate::csr::{machine, supervisor};
 use crate::memory::{MemoryInterface, SimpleMemory};
 use crate::physical::{
     AtomicBackend, AtomicBackendResult, NativeRamBackend, PhysicalAccessKind, PhysicalBackend,

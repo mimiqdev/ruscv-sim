@@ -15,8 +15,8 @@ use super::{
     SingleStepRetirePlan, SingleStepTlbInvalidation, StepOutcome,
 };
 use crate::ext::oracle::{
-    bounded_turn_transaction_limit_for_composition_with_paging,
-    worst_case_fetch_transactions_for_paging,
+    bounded_turn_transaction_limit_for_composition_with_paging_and_hypervisor,
+    worst_case_fetch_transactions_for_paging_and_hypervisor,
 };
 use crate::ext::{
     CompositionRoute, ExecutionAtomicity, ExtensionExecError, ExtensionExecOutcome, ExtensionHost,
@@ -133,6 +133,7 @@ pub(crate) enum ExtNotRetiredReason {
     Trap {
         cause: ExceptionCause,
         tval: u64,
+        extra: super::TrapExtra,
         wrote_ram: bool,
         needs_full_flush: bool,
         vs_dirty: bool,
@@ -216,7 +217,7 @@ struct HartExtensionHost<'a> {
     /// Sticky Hart-level latches that override any handler return value.
     latched_unknown_completion: Option<String>,
     latched_simulator_failure: Option<(SimulatorFailureKind, String)>,
-    latched_trap: Option<(ExceptionCause, u64)>,
+    latched_trap: Option<(ExceptionCause, u64, super::TrapExtra)>,
     /// True once a Hart-mediated cache-block operation succeeded (retirement is deferred until
     /// `ext.execute` returns so pre-step `pc`/`minstret` are preserved on handler error and the
     /// caller's `instruction_length` is honored).
@@ -249,8 +250,17 @@ impl<'a> HartExtensionHost<'a> {
     }
 
     fn latch_trap(&mut self, cause: ExceptionCause, tval: u64) -> ExtensionExecError {
+        self.latch_trap_with_extra(cause, tval, super::TrapExtra::default())
+    }
+
+    fn latch_trap_with_extra(
+        &mut self,
+        cause: ExceptionCause,
+        tval: u64,
+        extra: super::TrapExtra,
+    ) -> ExtensionExecError {
         if self.latched_trap.is_none() {
-            self.latched_trap = Some((cause, tval));
+            self.latched_trap = Some((cause, tval, extra));
         }
         ExtensionExecError::Trap {
             cause,
@@ -286,7 +296,7 @@ impl<'a> HartExtensionHost<'a> {
 
     fn check_can_issue_access(&mut self) -> Result<(), ExtensionExecError> {
         self.check_not_latched()?;
-        if let Some((cause, tval)) = self.latched_trap {
+        if let Some((cause, tval, _)) = self.latched_trap {
             return Err(ExtensionExecError::Trap {
                 cause,
                 tval: Some(tval),
@@ -401,8 +411,8 @@ impl<'a> HartExtensionHost<'a> {
         self.charge_translation()?;
         match self.core.translate_address_deferred(vaddr, len, kind) {
             Ok(paddr) => Ok(paddr),
-            Err(translation::DeferredTranslationError::Trap(cause, tval)) => {
-                Err(self.latch_trap(cause, tval))
+            Err(translation::DeferredTranslationError::Trap(cause, tval, extra)) => {
+                Err(self.latch_trap_with_extra(cause, tval, extra))
             }
             Err(translation::DeferredTranslationError::Failure(kind, msg)) => {
                 Err(self.latch_failure_kind(kind, msg))
@@ -1565,7 +1575,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
                     .to_string(),
             ));
         }
-        if let Some((cause, tval)) = self.latched_trap {
+        if let Some((cause, tval, _)) = self.latched_trap {
             return Err(ExtensionExecError::Trap {
                 cause,
                 tval: Some(tval),
@@ -1621,7 +1631,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
         }
         self.element_data_translations_used = 0;
         self.element_data_transactions_used = 0;
-        self.latched_trap.take()
+        self.latched_trap.take().map(|(c, t, _)| (c, t))
     }
 
     fn remaining_turn_transactions(&self) -> Option<u64> {
@@ -1652,6 +1662,7 @@ impl RiscvCore {
             return ExtAttempt::NotRetired(ExtNotRetiredReason::Trap {
                 cause: ExceptionCause::IllegalInstruction,
                 tval: self.illegal_word_tval(instruction),
+                extra: super::TrapExtra::default(),
                 wrote_ram: false,
                 needs_full_flush: false,
                 vs_dirty: false,
@@ -1661,6 +1672,7 @@ impl RiscvCore {
             return ExtAttempt::NotRetired(ExtNotRetiredReason::Trap {
                 cause: ExceptionCause::IllegalInstruction,
                 tval: self.illegal_word_tval(instruction),
+                extra: super::TrapExtra::default(),
                 wrote_ram: false,
                 needs_full_flush: false,
                 vs_dirty: false,
@@ -1698,6 +1710,7 @@ impl RiscvCore {
             return ExtAttempt::NotRetired(ExtNotRetiredReason::Trap {
                 cause,
                 tval: illegal_tval,
+                extra: super::TrapExtra::default(),
                 wrote_ram: false,
                 needs_full_flush: false,
                 vs_dirty: false,
@@ -1715,6 +1728,7 @@ impl RiscvCore {
             return ExtAttempt::NotRetired(ExtNotRetiredReason::Trap {
                 cause: ExceptionCause::IllegalInstruction,
                 tval: self.illegal_word_tval(instruction),
+                extra: super::TrapExtra::default(),
                 wrote_ram: false,
                 needs_full_flush: false,
                 vs_dirty: false,
@@ -1722,19 +1736,29 @@ impl RiscvCore {
         }
 
         let max_paging = self.max_paging_mode;
-        let max_walk_transactions = max_paging.max_walk_transactions();
+        let configured_hypervisor = self.state.csr.hypervisor();
+        let walk_hypervisor = configured_hypervisor
+            && (self.state.csr.hgatp() >> 60) != 0
+            && (self.state.virtualized || self.state.effective_data_virtualized());
+        let max_walk_transactions =
+            max_paging.max_walk_transactions_for_hypervisor(walk_hypervisor);
         let declared_data_budget = desc
             .budget
-            .data_side_transactions_for_paging(max_paging)
+            .data_side_transactions_for_paging_and_hypervisor(max_paging, walk_hypervisor)
             .unwrap_or(u64::MAX);
         let bounded_turn_limit = (registry.route() == CompositionRoute::Bounded).then(|| {
-            bounded_turn_transaction_limit_for_composition_with_paging(
+            bounded_turn_transaction_limit_for_composition_with_paging_and_hypervisor(
                 self.isa,
                 max_paging,
+                configured_hypervisor,
                 Some(registry.as_ref()),
             )
         });
-        let fetch_tx_worst_case = worst_case_fetch_transactions_for_paging(self.isa, max_paging);
+        let fetch_tx_worst_case = worst_case_fetch_transactions_for_paging_and_hypervisor(
+            self.isa,
+            max_paging,
+            walk_hypervisor,
+        );
 
         let old_pc = self.state.pc;
         let old_branch_taken = self.state.branch_taken;
@@ -2061,8 +2085,8 @@ impl RiscvCore {
             vs_dirty,
         }) = exec_result
         {
-            let (final_cause, final_tval) = if let Some((lc, lt)) = latched_trap {
-                (lc, lt)
+            let (final_cause, final_tval, final_extra) = if let Some((lc, lt, le)) = latched_trap {
+                (lc, lt, le)
             } else {
                 let resolved_tval = match (cause, tval) {
                     (ExceptionCause::IllegalInstruction, None) => {
@@ -2075,22 +2099,24 @@ impl RiscvCore {
                     (_, Some(v)) => v,
                     (_, None) => 0,
                 };
-                (cause, resolved_tval)
+                (cause, resolved_tval, super::TrapExtra::default())
             };
             return ExtAttempt::NotRetired(ExtNotRetiredReason::Trap {
                 cause: final_cause,
                 tval: final_tval,
+                extra: final_extra,
                 wrote_ram,
                 needs_full_flush,
                 vs_dirty: desc.tracks_vs() && vs_dirty,
             });
         }
-        if let Some((cause, tval)) = latched_trap {
+        if let Some((cause, tval, extra)) = latched_trap {
             // Rollback has already succeeded; caller enters the guest trap cleanly so
             // `self.state` is never mutated into a trap handler on rollback failure.
             return ExtAttempt::NotRetired(ExtNotRetiredReason::Trap {
                 cause,
                 tval,
+                extra,
                 wrote_ram,
                 needs_full_flush,
                 vs_dirty: false,
@@ -2114,6 +2140,7 @@ impl RiscvCore {
                 return ExtAttempt::NotRetired(ExtNotRetiredReason::Trap {
                     cause,
                     tval: resolved_tval,
+                    extra: super::TrapExtra::default(),
                     wrote_ram,
                     needs_full_flush,
                     vs_dirty: false,
@@ -2263,6 +2290,7 @@ impl RiscvCore {
                 ExtNotRetiredReason::Trap {
                     cause,
                     tval,
+                    extra,
                     wrote_ram,
                     needs_full_flush,
                     vs_dirty,
@@ -2280,7 +2308,13 @@ impl RiscvCore {
                         self.invalidate_fast_cache();
                         self.invalidate_tlb();
                     }
-                    self.enter_trap(Trap::Exception(cause), pc_before, tval, Some(instruction))
+                    self.enter_trap_with_extra(
+                        Trap::Exception(cause),
+                        pc_before,
+                        tval,
+                        extra,
+                        Some(instruction),
+                    )
                 }
                 ExtNotRetiredReason::SimulatorFailure {
                     kind,
