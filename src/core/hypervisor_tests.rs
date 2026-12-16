@@ -3132,4 +3132,165 @@ fn snapshot_restore_nop_and_vfmv_fs_observations_and_stale_h_read_consistency() 
     );
     assert_eq!(vfmv_c.effects.csr[0].old_value, Some(2));
     assert_eq!(vfmv_c.effects.csr[0].new_value, 0);
+
+    // 4. Snapshot taken before enabling Ssstateen, then restored via state_mut() after
+    //    enabling Ssstateen (with H still enabled), must immediately enforce Ssstateen
+    //    on immutable read_csr (hiding custom CSR 0x800 and guest sstatus.XS/SD).
+    let mem3 = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    let ext3 = Arc::new(XsSnapExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("custom.snapstateen", "1.0"),
+            class: ExtensionClass::Custom,
+            encodings: vec![],
+            csrs: vec![CsrRange::single(CUSTOM_U_CSR)],
+            has_state: true,
+            context_status: ContextStatusClass::UserCustomXs,
+            program_buffer_eligible: false,
+            budget: TransactionBudget::ZERO,
+        },
+    });
+    let mut score = RiscvCore::new(mem3.clone(), mem3);
+    score.set_hypervisor(true).unwrap();
+    score
+        .set_extensions(vec![ext3], CompositionRoute::Bounded)
+        .unwrap();
+    score.reset(0x0, 0x0);
+    score.state_mut().privilege = PrivilegeMode::Supervisor;
+    score.state_mut().virtualized = true;
+    score.state_mut().sync_csr_mode();
+    score.write_csr(CUSTOM_U_CSR, 7).unwrap();
+    let pre_stateen_snap = score.state().clone();
+
+    score.set_ssstateen(true).unwrap();
+    *score.state_mut() = pre_stateen_snap;
+    assert_eq!(
+        score.read_csr(CUSTOM_U_CSR),
+        Err(crate::csr::CsrError::PrivilegeViolation(CUSTOM_U_CSR)),
+        "immutable read_csr must enforce current core ssstateen capability after stale snapshot restore"
+    );
+    assert_eq!(
+        score.read_csr(supervisor::SSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
+        0,
+        "immutable VS sstatus read must hide custom XS/SD when ssstateen is enabled with C=0"
+    );
+
+    // 5. Atomic extension rollback after mutating extension state + calling write_fpr (FP
+    //    checkpoint) + returning IllegalInstruction must NOT fabricate a rollback CSR write.
+    #[derive(Clone, Debug)]
+    struct RollbackCsrState {
+        val: u64,
+    }
+    impl ExtensionState for RollbackCsrState {
+        fn clone_box(&self) -> Box<dyn ExtensionState> {
+            Box::new(self.clone())
+        }
+        fn observe_delta(
+            &self,
+            before: &dyn ExtensionState,
+            csr_writes: &mut Vec<crate::csr::CsrAccess>,
+            _vrf_writes: &mut Vec<crate::core::observation::VectorRegisterWrite>,
+        ) {
+            let Some(before) = before.as_any().downcast_ref::<RollbackCsrState>() else {
+                return;
+            };
+            if before.val != self.val {
+                csr_writes.push(crate::csr::CsrAccess {
+                    addr: CUSTOM_U_CSR,
+                    old_value: Some(before.val),
+                    new_value: self.val,
+                    wrote: true,
+                });
+            }
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+    #[derive(Debug)]
+    struct RollbackAfterFprExt {
+        desc: ExtensionDescriptor,
+    }
+    impl IsaExtension for RollbackAfterFprExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.desc
+        }
+        fn init_state(&self) -> Box<dyn ExtensionState> {
+            Box::new(RollbackCsrState { val: 0 })
+        }
+        fn inspect_csr(
+            &self,
+            state: &dyn ExtensionState,
+            addr: u16,
+            _ctx: CsrAccessContext,
+        ) -> Result<u64, crate::csr::CsrError> {
+            if addr == CUSTOM_U_CSR {
+                Ok(state
+                    .as_any()
+                    .downcast_ref::<RollbackCsrState>()
+                    .unwrap()
+                    .val)
+            } else {
+                Err(crate::csr::CsrError::InvalidAddress(addr))
+            }
+        }
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            host.state_mut()
+                .as_any_mut()
+                .downcast_mut::<RollbackCsrState>()
+                .unwrap()
+                .val = 57;
+            host.write_fpr(4, 0x1234_5678);
+            Err(ExtensionExecError::Trap {
+                cause: crate::core::ExceptionCause::IllegalInstruction,
+                tval: Some(0x0000_000B),
+            })
+        }
+    }
+    let rb_ext = Arc::new(RollbackAfterFprExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("custom.rbfpr", "1.0"),
+            class: ExtensionClass::Custom,
+            encodings: vec![crate::ext::EncodingClaim::new_32(0x0000_707F, 0x0000_000B)],
+            csrs: vec![CsrRange::single(CUSTOM_U_CSR)],
+            has_state: true,
+            context_status: ContextStatusClass::None,
+            program_buffer_eligible: false,
+            budget: TransactionBudget::ZERO,
+        },
+    });
+    let mem4 = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    mem4.lock().unwrap().write_word(0x0, 0x0000_000B).unwrap();
+    let mut rb_core = RiscvCore::new(mem4.clone(), mem4);
+    rb_core.set_isa_profile(IsaProfile::Rv64imafd).unwrap();
+    rb_core.set_hypervisor(true).unwrap();
+    rb_core
+        .set_extensions(vec![rb_ext], CompositionRoute::Bounded)
+        .unwrap();
+    rb_core.reset(0x0, 0x0);
+    rb_core
+        .write_csr_as_machine(machine::MSTATUS, mstatus::FS_INITIAL)
+        .unwrap();
+    rb_core
+        .write_csr_as_machine(virtualization::VSSTATUS, mstatus::FS_INITIAL)
+        .unwrap();
+    rb_core.state_mut().privilege = PrivilegeMode::Supervisor;
+    rb_core.state_mut().virtualized = true;
+    rb_core.state_mut().sync_csr_mode();
+    let rb_tr = rb_core.step_transition(true);
+    let Some(Observation::Trap(rb_t)) = rb_tr.observation else {
+        panic!("expected Trap for rollback-after-write_fpr extension");
+    };
+    assert_eq!(rb_core.read_csr_as_machine(CUSTOM_U_CSR).unwrap(), 0);
+    assert!(
+        !rb_t.effects.csr.iter().any(|w| w.addr == CUSTOM_U_CSR),
+        "atomic extension rollback after write_fpr must not fabricate CSR writes; got {:?}",
+        rb_t.effects.csr
+    );
 }

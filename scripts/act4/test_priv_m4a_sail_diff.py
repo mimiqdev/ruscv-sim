@@ -455,6 +455,23 @@ class PrivM4ASailDiffTests(unittest.TestCase):
                 self.assertEqual(len(ruscv_calls), 2)
                 self.assertFalse((root / "diff_m4a" / "report.json").exists())
 
+    def test_compile_guest_unlinks_stale_elf_and_rejects_no_output(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            elf = d / "guest.elf"
+            elf.write_bytes(b"stale-elf-bytes")
+            with mock.patch.object(
+                m4a,
+                "run_command",
+                return_value=mock.Mock(returncode=0, stdout="", stderr=""),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    m4a.compile_guest(d / "gcc", d / "guest.S", elf)
+            self.assertIn("produced no output ELF", str(ctx.exception))
+            self.assertFalse(elf.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

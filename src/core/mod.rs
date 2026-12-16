@@ -1475,17 +1475,51 @@ impl RiscvCore {
         self.read_csr_synced(addr, true)
     }
 
+    fn csr_capabilities_match(&self, csr: &crate::csr::CsrFile) -> bool {
+        csr.hypervisor() == self.hypervisor
+            && csr.max_paging_mode() == self.max_paging_mode
+            && csr.pmp_entries() == self.pmp_entries
+            && csr.pointer_masking() == self.pointer_masking
+            && csr.svinval() == self.svinval
+            && csr.svnapot() == self.svnapot
+            && csr.ssstateen() == self.ssstateen
+            && csr.sscofpmf() == self.sscofpmf
+    }
+
     fn read_csr_synced(
         &self,
         addr: u16,
         is_debug_abstract: bool,
     ) -> Result<u64, crate::csr::CsrError> {
-        if self.state.csr.hypervisor() != self.hypervisor {
+        if !self.csr_capabilities_match(&self.state.csr) {
             let mut synced = self.state.clone();
-            synced.csr.set_hypervisor(self.hypervisor);
+            if synced.csr.hypervisor() != self.hypervisor {
+                synced.csr.set_hypervisor(self.hypervisor);
+            }
             if !self.hypervisor || synced.privilege == PrivilegeMode::Machine {
                 synced.virtualized = false;
                 synced.csr.set_virtualized(false);
+            }
+            if synced.csr.max_paging_mode() != self.max_paging_mode {
+                synced.csr.set_max_paging_mode(self.max_paging_mode);
+            }
+            if synced.csr.pmp_entries() != self.pmp_entries {
+                synced.csr.set_pmp_entries(self.pmp_entries);
+            }
+            if synced.csr.pointer_masking() != self.pointer_masking {
+                synced.csr.set_pointer_masking(self.pointer_masking);
+            }
+            if synced.csr.svinval() != self.svinval {
+                synced.csr.set_svinval(self.svinval);
+            }
+            if synced.csr.svnapot() != self.svnapot {
+                synced.csr.set_svnapot(self.svnapot);
+            }
+            if synced.csr.ssstateen() != self.ssstateen {
+                synced.csr.set_ssstateen(self.ssstateen);
+            }
+            if synced.csr.sscofpmf() != self.sscofpmf {
+                synced.csr.set_sscofpmf(self.sscofpmf);
             }
             return Self::read_csr_parts(
                 &synced,

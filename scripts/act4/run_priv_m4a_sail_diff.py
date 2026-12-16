@@ -171,6 +171,7 @@ def run_command(
 
 
 def compile_guest(gcc: Path, src: Path, elf: Path) -> None:
+    elf.unlink(missing_ok=True)
     link_ld = SCRIPT_DIR / "link.ld"
     run_command(
         [
@@ -187,6 +188,8 @@ def compile_guest(gcc: Path, src: Path, elf: Path) -> None:
             str(elf),
         ]
     )
+    if not elf.is_file() or elf.stat().st_size == 0:
+        raise RuntimeError(f"compiler produced no output ELF at {elf}")
 
 
 def run_sail_signature(sail_bin: Path, config_path: Path, elf: Path, sig_path: Path) -> None:

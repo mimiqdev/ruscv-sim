@@ -1075,6 +1075,8 @@ impl<'a> HartExtensionHost<'a> {
         } else if self.ext_state_in_place_undo {
             self.core.ext_states[self.ext_index].rollback_undo();
         }
+        self.core.observed_before_ext = None;
+        self.core.observed_ext_vrf = None;
     }
 
     fn commit_ext_state(&mut self) {
