@@ -293,7 +293,8 @@ fn build_hypervisor_lifecycle_guest_elf() -> Vec<u8> {
     code.push(csrr(24, supervisor::SCAUSE)); // scause
     code.push(csrr(25, hypervisor::HSTATUS)); // hstatus
     code.push(csrr(26, supervisor::SEPC));
-    // If scause == 8 (EcallU from VU): exit VU->HS test into M-mode via ecall (to M-trap? Wait: EcallS in HS goes to M if medeleg[9]==0!)
+    code.push(csrr(27, supervisor::STVAL)); // stval
+                                            // If scause == 8 (EcallU from VU): exit VU->HS test into M-mode via ecall (to M-trap? Wait: EcallS in HS goes to M if medeleg[9]==0!)
     code.push(addi(13, 0, 8));
     let hs_not_ecallu = code.len();
     code.push(bne(24, 13, 0));
@@ -405,23 +406,59 @@ fn build_hypervisor_lifecycle_guest_elf() -> Vec<u8> {
     let cont_time = code.len();
     patch_jal(&mut code, jmp_time_ok, 0, cont_time);
 
-    // 3. Access hstatus from VS-mode -> VirtualInstruction(22) to M-mode
+    // 3. Access hstatus from VS-mode -> VirtualInstruction(22) to M-mode (x21: 0 -> 1)
     code.push(csrr(1, hypervisor::HSTATUS));
-    // 4. wfi with hstatus.VTW=1 -> VirtualInstruction(22) to M-mode
-    code.push(wfi());
-    // 5. sfence.vma with hstatus.VTVM=1 & mstatus.TVM=1 -> VirtualInstruction(22) to M-mode
-    code.push(sfence_vma());
+    code.push(addi(2, 0, 1));
+    let vi1_ok = code.len();
+    code.push(beq(21, 2, 0));
+    push_halt_tohost(&mut code, 21);
+    let after_vi1 = code.len();
+    patch_branch(&mut code, vi1_ok, after_vi1, beq);
 
-    // 6. Unaligned load (BASE+1) -> delegated to HS-mode (scause == 4, hstatus.SPV=1, SPVP=1, GVA=1)
+    // 4. wfi with hstatus.VTW=1 -> VirtualInstruction(22) to M-mode (x21: 1 -> 2)
+    code.push(wfi());
+    code.push(addi(2, 0, 2));
+    let vi2_ok = code.len();
+    code.push(beq(21, 2, 0));
+    push_halt_tohost(&mut code, 23);
+    let after_vi2 = code.len();
+    patch_branch(&mut code, vi2_ok, after_vi2, beq);
+
+    // 5. sfence.vma with hstatus.VTVM=1 & mstatus.TVM=1 -> VirtualInstruction(22) to M-mode (x21: 2 -> 3)
+    code.push(sfence_vma());
+    code.push(addi(2, 0, 3));
+    let vi3_ok = code.len();
+    code.push(beq(21, 2, 0));
+    push_halt_tohost(&mut code, 25);
+    let after_vi3 = code.len();
+    patch_branch(&mut code, vi3_ok, after_vi3, beq);
+
+    // 6. Unaligned load (BASE+1) -> delegated to HS-mode (scause == 4, stval == BASE+1, hstatus.SPV=1, SPVP=1, GVA=1)
     push_li64(&mut code, 1, BASE + 1);
     code.push(lw(2, 1, 0));
-    // Verify HS trap handler ran (x22 == 1) and scause (x24) == 4 and hstatus (x25) had SPV|SPVP|GVA (0x1C0)
+    // Verify HS trap handler ran (x22 == 1), scause (x24) == 4, stval (x27) == BASE + 1,
+    // and hstatus (x25) had SPV|SPVP|GVA (0x1C0).
     code.push(addi(2, 0, 1));
     let hs_cnt_ok = code.len();
     code.push(beq(22, 2, 0));
     push_halt_tohost(&mut code, 15);
+    let chk_scause = code.len();
+    patch_branch(&mut code, hs_cnt_ok, chk_scause, beq);
+
+    code.push(addi(2, 0, 4));
+    let scause_ok = code.len();
+    code.push(beq(24, 2, 0));
+    push_halt_tohost(&mut code, 27);
+    let chk_stval = code.len();
+    patch_branch(&mut code, scause_ok, chk_stval, beq);
+
+    push_li64(&mut code, 2, BASE + 1);
+    let stval_ok = code.len();
+    code.push(beq(27, 2, 0));
+    push_halt_tohost(&mut code, 29);
     let chk_gva = code.len();
-    patch_branch(&mut code, hs_cnt_ok, chk_gva, beq);
+    patch_branch(&mut code, stval_ok, chk_gva, beq);
+
     code.push(andi(2, 25, 0x1C0));
     code.push(addi(3, 0, 0x1C0));
     let gva_ok = code.len();
