@@ -194,6 +194,11 @@ impl IsaProfile {
         false
     }
 
+    /// Default `H` Hypervisor 1.0 extension (`V` state, `h*`/`vs*` CSRs) enablement.
+    pub const fn default_hypervisor(self) -> bool {
+        false
+    }
+
     /// Parse the approved CLI/facade profile name (contract D3).
     pub fn parse(name: &str) -> Option<Self> {
         match name {

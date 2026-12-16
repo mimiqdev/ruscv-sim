@@ -215,6 +215,8 @@ pub struct CoreState {
     pub regs: [u64; 32],
     /// privilege mode
     pub privilege: PrivilegeMode,
+    /// Hypervisor virtualization state (`V` bit: `false` = M/HS/U, `true` = VS/VU).
+    pub virtualized: bool,
     /// CSR file
     pub csr: CsrFile,
     /// FPU register file (f0-f31)
@@ -242,6 +244,7 @@ impl Default for CoreState {
             pc: 0x0000_0000_0000_0000,
             regs: [0; 32],
             privilege: PrivilegeMode::Machine,
+            virtualized: false,
             csr: CsrFile::default(),
             fpr: FpuRegisterFile::new(),
             fcsr: Fcsr::new(),
@@ -268,6 +271,39 @@ impl CoreState {
         }
     }
 
+    /// Synchronizes `self.csr`'s mirrored privilege and virtualization flags from
+    /// `self.privilege` and `self.virtualized`. When `H` is disabled, preserves
+    /// any caller-supplied `self.csr` privilege (existing non-H component tests)
+    /// and clears virtualization; when `H` is enabled, updates privilege before
+    /// virtualization so `PrivilegeMode::Machine` always forces `V = false`.
+    pub fn sync_csr_mode(&mut self) {
+        if !self.csr.hypervisor() {
+            self.virtualized = false;
+            self.csr.set_virtualized(false);
+            return;
+        }
+        self.csr.set_privilege(self.privilege);
+        self.csr.set_virtualized(self.virtualized);
+        if self.privilege == PrivilegeMode::Machine {
+            self.virtualized = false;
+        }
+    }
+
+    /// True when the Hypervisor extension is enabled and explicit data accesses
+    /// execute under guest virtualization (`V == 1`, or M-mode `MPRV=1 && MPP!=M && MPV=1`).
+    #[inline]
+    pub(crate) fn effective_data_virtualized(&self) -> bool {
+        if !self.csr.hypervisor() {
+            return false;
+        }
+        if self.privilege != PrivilegeMode::Machine {
+            return self.virtualized;
+        }
+        let status = self.csr.mstatus();
+        let mpp = (status >> mstatus::MPP_SHIFT) & 0b11;
+        (status & mstatus::MPRV) != 0 && mpp != 0b11 && (status & mstatus::MPV) != 0
+    }
+
     /// Applies ratified pointer masking (`Smnpm`/`Ssnpm`/`Supm`) to an explicit data
     /// virtual address according to the effective data privilege and its active
     /// translation mode (`Bare` zero-extends; paged `Sv39`/`Sv48`/`Sv57` sign-extends).
@@ -277,13 +313,14 @@ impl CoreState {
             return addr;
         }
         let data_priv = self.effective_data_privilege();
-        let pmlen = self.csr.effective_data_pmlen(data_priv);
+        let data_v = self.effective_data_virtualized();
+        let pmlen = self.csr.effective_data_pmlen_in_mode(data_priv, data_v);
         if pmlen == 0 {
             return addr;
         }
         let paged = data_priv != PrivilegeMode::Machine
             && translation::PagingMode::from_satp_capped(
-                self.csr.satp(),
+                self.csr.satp_for_virtualized(data_v),
                 self.csr.max_paging_mode(),
             )
             .is_paged();
@@ -304,7 +341,7 @@ impl CoreState {
         if !self.fp_state_enabled() {
             return Err(CsrError::InvalidAddress(addr));
         }
-        if self.csr.mstatus() & crate::csr::mstatus::FS == crate::csr::mstatus::FS_OFF {
+        if !self.csr.fp_state_not_off() {
             return Err(CsrError::FpStateDisabled(addr));
         }
         Ok(())
@@ -378,13 +415,9 @@ impl CoreState {
         true
     }
 
-    /// Set `mstatus.FS` to Dirty as a Hart-owned transition (contract D6).
+    /// Set `mstatus.FS` (and `vsstatus.FS` when `V=1`) to Dirty as a Hart-owned transition (contract D6).
     pub(crate) fn mark_fs_dirty(&mut self) {
-        let mstatus = self.csr.mstatus();
-        if mstatus & crate::csr::mstatus::FS != crate::csr::mstatus::FS_DIRTY {
-            self.csr
-                .set_mstatus(mstatus | crate::csr::mstatus::FS_DIRTY);
-        }
+        self.csr.mark_fs_dirty();
     }
 }
 
@@ -481,12 +514,15 @@ pub struct RiscvCore {
     ssstateen: bool,
     /// True when `Sscofpmf` 1.0 (`scountovf`, `mhpmevent*` `OF`/`xINH`, `LCOFI`) is enabled.
     sscofpmf: bool,
+    /// True when `H` (Hypervisor 1.0) is enabled.
+    hypervisor: bool,
     /// Per-Hart extension state owned by the Hart (not `CsrFile`) so base CSR,
     /// AMO, FP, and trap `CoreState::clone()` calls never copy extension state.
     ext_states: Vec<Box<dyn crate::ext::ExtensionState>>,
     /// Pre-step snapshot of the single touched extension state during an observed
     /// turn (`step_transition(true)`), `None` on all unobserved or base turns.
     observed_before_ext: Option<(usize, Box<dyn crate::ext::ExtensionState>)>,
+    observed_ext_vrf: Option<Vec<observation::VectorRegisterWrite>>,
     /// Immutable validated pluggable ISA/CSR extension registry (ADR-0005).
     extensions: Option<Arc<crate::ext::ExtensionRegistry>>,
 }
@@ -547,8 +583,10 @@ impl RiscvCore {
             svnapot: false,
             ssstateen: false,
             sscofpmf: false,
+            hypervisor: false,
             ext_states: Vec::new(),
             observed_before_ext: None,
+            observed_ext_vrf: None,
             extensions: None,
         };
         let _ = core.set_isa_profile(crate::isa::IsaProfile::Rv64ima);
@@ -757,12 +795,13 @@ impl RiscvCore {
         }
         if enabled {
             if let Some(reg) = &self.extensions {
-                crate::ext::oracle::validate_extensions_with_privileged_capabilities(
+                crate::ext::oracle::validate_extensions_with_all_capabilities(
                     self.isa,
                     self.max_paging_mode,
                     true,
                     self.ssstateen,
                     self.sscofpmf,
+                    self.hypervisor,
                     reg.route(),
                     reg.extensions(),
                 )?;
@@ -834,12 +873,13 @@ impl RiscvCore {
         }
         if enabled {
             if let Some(reg) = &self.extensions {
-                crate::ext::oracle::validate_extensions_with_privileged_capabilities(
+                crate::ext::oracle::validate_extensions_with_all_capabilities(
                     self.isa,
                     self.max_paging_mode,
                     self.svinval,
                     true,
                     self.sscofpmf,
+                    self.hypervisor,
                     reg.route(),
                     reg.extensions(),
                 )?;
@@ -885,12 +925,13 @@ impl RiscvCore {
         }
         if enabled {
             if let Some(reg) = &self.extensions {
-                crate::ext::oracle::validate_extensions_with_privileged_capabilities(
+                crate::ext::oracle::validate_extensions_with_all_capabilities(
                     self.isa,
                     self.max_paging_mode,
                     self.svinval,
                     self.ssstateen,
                     true,
+                    self.hypervisor,
                     reg.route(),
                     reg.extensions(),
                 )?;
@@ -908,6 +949,79 @@ impl RiscvCore {
             self.invalidate_fast_cache();
         } else {
             self.state.csr.set_sscofpmf(enabled);
+        }
+    }
+
+    /// True when `H` (Hypervisor 1.0) is enabled.
+    pub const fn hypervisor(&self) -> bool {
+        self.hypervisor
+    }
+
+    /// Builder helper enabling or disabling `H` (Hypervisor 1.0), transactionally
+    /// re-validating any installed extension registry against H/VS CSR ownership.
+    pub fn with_hypervisor(
+        mut self,
+        enabled: bool,
+    ) -> Result<Self, crate::ext::ExtensionConfigError> {
+        self.set_hypervisor(enabled)?;
+        Ok(self)
+    }
+
+    /// Configures `H` (Hypervisor 1.0), validating any installed extension
+    /// registry in-place without resetting live `ext_states`.
+    pub fn set_hypervisor(
+        &mut self,
+        enabled: bool,
+    ) -> Result<(), crate::ext::ExtensionConfigError> {
+        if self.hypervisor == enabled {
+            self.set_hypervisor_unchecked(enabled);
+            return Ok(());
+        }
+        if enabled {
+            if let Some(reg) = &self.extensions {
+                crate::ext::oracle::validate_extensions_with_all_capabilities(
+                    self.isa,
+                    self.max_paging_mode,
+                    self.svinval,
+                    self.ssstateen,
+                    self.sscofpmf,
+                    true,
+                    reg.route(),
+                    reg.extensions(),
+                )?;
+            }
+        }
+        self.set_hypervisor_unchecked(enabled);
+        Ok(())
+    }
+
+    /// Pre-validated internal setter used during `Machine` construction.
+    pub(crate) fn set_hypervisor_unchecked(&mut self, enabled: bool) {
+        let changed = self.hypervisor != enabled;
+        self.hypervisor = enabled;
+        self.debug.hypervisor = enabled;
+        if !enabled {
+            self.state.virtualized = false;
+            self.debug.ebreakvs = false;
+            self.debug.ebreakvu = false;
+            self.debug.v = false;
+        }
+        if let Some(reg) = self.extensions.as_ref() {
+            if reg.hypervisor() != enabled {
+                let updated = Arc::new(reg.with_hypervisor_enabled(enabled));
+                self.state.csr.set_extension_layout(
+                    Some(updated.composed_misa()),
+                    updated.has_vector_vs(),
+                    updated.has_custom_extensions(),
+                    self.compute_xs_bits_split(),
+                );
+                self.extensions = Some(updated);
+            }
+        }
+        self.state.csr.set_hypervisor(enabled);
+        if changed {
+            self.invalidate_fast_cache();
+            self.invalidate_tlb();
         }
     }
 
@@ -956,12 +1070,13 @@ impl RiscvCore {
         caller_extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
         route: crate::ext::CompositionRoute,
     ) -> Result<(), crate::ext::ExtensionConfigError> {
-        let built = crate::ext::ExtensionRegistry::build_with_privileged_capabilities(
+        let built = crate::ext::ExtensionRegistry::build_with_all_capabilities(
             isa,
             max_paging,
             self.svinval,
             self.ssstateen,
             self.sscofpmf,
+            self.hypervisor,
             route,
             caller_extensions,
         )?;
@@ -992,12 +1107,16 @@ impl RiscvCore {
             .map_or_else(Vec::new, |reg| reg.init_states());
         let (composed_misa, has_vector_vs, has_custom, xs_bits) = match &self.extensions {
             Some(reg) => (
-                Some(reg.composed_misa()),
+                Some(if self.hypervisor {
+                    reg.composed_misa() | crate::csr::MISA_H_BIT
+                } else {
+                    reg.composed_misa() & !crate::csr::MISA_H_BIT
+                }),
                 reg.has_vector_vs(),
                 reg.has_custom_extensions(),
-                self.compute_xs_bits(),
+                self.compute_xs_bits_split(),
             ),
-            None => (None, false, false, 0),
+            None => (None, false, false, (0, 0)),
         };
         self.state
             .csr
@@ -1010,6 +1129,7 @@ impl RiscvCore {
         self.state.csr.set_svnapot(self.svnapot);
         self.state.csr.set_ssstateen(self.ssstateen);
         self.state.csr.set_sscofpmf(self.sscofpmf);
+        self.state.csr.set_hypervisor(self.hypervisor);
         self.invalidate_fast_cache();
         self.invalidate_tlb();
     }
@@ -1030,32 +1150,43 @@ impl RiscvCore {
         crate::ext::ExtensionStatus::from_bits(u64::from(self.compute_xs_bits()))
     }
 
-    fn compute_xs_bits_from(
+    fn compute_xs_bits_split_from(
         extensions: Option<&Arc<crate::ext::ExtensionRegistry>>,
         ext_states: &[Box<dyn crate::ext::ExtensionState>],
-    ) -> u8 {
+    ) -> (u8, u8) {
         let Some(reg) = extensions else {
-            return 0;
+            return (0, 0);
         };
         if !reg.has_xs_extensions() {
-            return 0;
+            return (0, 0);
         }
-        let mut agg = crate::ext::ExtensionStatus::Off;
+        let mut non_custom = crate::ext::ExtensionStatus::Off;
+        let mut custom = crate::ext::ExtensionStatus::Off;
         for (ext, state) in reg.extensions().iter().zip(ext_states.iter()) {
-            if ext.descriptor().tracks_xs() {
-                agg = agg.aggregate(state.xs_status());
+            let desc = ext.descriptor();
+            if desc.tracks_xs() {
+                if matches!(desc.class, crate::ext::ExtensionClass::Custom) {
+                    custom = custom.aggregate(state.xs_status());
+                } else {
+                    non_custom = non_custom.aggregate(state.xs_status());
+                }
             }
         }
-        agg as u8
+        (non_custom as u8, custom as u8)
+    }
+
+    pub(crate) fn compute_xs_bits_split(&self) -> (u8, u8) {
+        Self::compute_xs_bits_split_from(self.extensions.as_ref(), &self.ext_states)
     }
 
     pub(crate) fn compute_xs_bits(&self) -> u8 {
-        Self::compute_xs_bits_from(self.extensions.as_ref(), &self.ext_states)
+        let (non_custom, custom) = self.compute_xs_bits_split();
+        non_custom.max(custom)
     }
 
     pub(crate) fn sync_extension_xs(&mut self) {
-        let xs_bits = self.compute_xs_bits();
-        self.state.csr.set_xs_bits(xs_bits);
+        let (non_custom, custom) = self.compute_xs_bits_split();
+        self.state.csr.set_xs_bits_split(non_custom, custom);
     }
 
     pub(crate) fn sync_csr_extension_metadata(&mut self) {
@@ -1069,10 +1200,25 @@ impl RiscvCore {
     }
 
     fn sync_csr_extension_metadata_inner(&mut self, force_sanitize: bool) {
+        if force_sanitize || self.state.csr.hypervisor() != self.hypervisor {
+            self.state.csr.set_hypervisor(self.hypervisor);
+        }
+        if !self.hypervisor || self.state.privilege == PrivilegeMode::Machine {
+            self.state.virtualized = false;
+        }
         if self.state.csr.get_privilege() != self.state.privilege {
             self.state.csr.set_privilege(self.state.privilege);
         }
-        let expected_misa = self.extensions.as_ref().map(|reg| reg.composed_misa());
+        if self.state.csr.virtualized() != self.state.virtualized {
+            self.state.csr.set_virtualized(self.state.virtualized);
+        }
+        let expected_misa = self.extensions.as_ref().map(|reg| {
+            if self.hypervisor {
+                reg.composed_misa() | crate::csr::MISA_H_BIT
+            } else {
+                reg.composed_misa() & !crate::csr::MISA_H_BIT
+            }
+        });
         let expected_vs = self
             .extensions
             .as_ref()
@@ -1081,7 +1227,7 @@ impl RiscvCore {
             .extensions
             .as_ref()
             .is_some_and(|reg| reg.has_custom_extensions());
-        let expected_xs = self.compute_xs_bits();
+        let expected_xs = self.compute_xs_bits_split();
         if !self.state.csr.extension_layout_matches(
             expected_misa,
             expected_vs,
@@ -1099,8 +1245,10 @@ impl RiscvCore {
                 self.max_paging_mode,
                 self.pointer_masking,
             );
-        } else if self.state.csr.xs_bits() != expected_xs {
-            self.state.csr.set_xs_bits(expected_xs);
+        } else if self.state.csr.xs_bits_split() != expected_xs {
+            self.state
+                .csr
+                .set_xs_bits_split(expected_xs.0, expected_xs.1);
         }
         if force_sanitize || self.state.csr.max_paging_mode() != self.max_paging_mode {
             self.state.csr.set_max_paging_mode(self.max_paging_mode);
@@ -1143,6 +1291,41 @@ impl RiscvCore {
         }
     }
 
+    fn check_ext_csr_access(
+        csr: &crate::csr::CsrFile,
+        privilege: PrivilegeMode,
+        virtualized: bool,
+        addr: u16,
+        is_write: bool,
+        is_custom: bool,
+    ) -> Result<(), crate::csr::CsrError> {
+        let v = csr.hypervisor() && privilege != PrivilegeMode::Machine && virtualized;
+        if v && is_write
+            && crate::csr::CsrPermission::from_address(addr) == crate::csr::CsrPermission::ReadOnly
+        {
+            return Err(crate::csr::CsrError::ReadOnly(addr));
+        }
+        let required = crate::csr::CsrFile::get_required_privilege(addr);
+        // Machine-only CSRs (addr[9:8] == 0b11) are never HS-qualified; any non-M access
+        // must raise IllegalInstruction (cause 2) before checking HS-level state-enable bits.
+        if required == PrivilegeMode::Machine && privilege != PrivilegeMode::Machine {
+            return Err(crate::csr::CsrError::PrivilegeViolation(addr));
+        }
+        // In VU-mode, an implemented supervisor-level CSR (addr[9:8] == 0b01) is HS-qualified
+        // whenever M-mode allows custom state (`mstateen0.C == 1`), regardless of `sstateen0.C`
+        // (which does not restrict HS-mode).
+        if v && privilege == PrivilegeMode::User && required == PrivilegeMode::Supervisor {
+            if is_custom {
+                csr.check_custom_state_access(PrivilegeMode::Supervisor, false, addr)?;
+            }
+            return Err(crate::csr::CsrError::VirtualInstruction(addr));
+        }
+        if is_custom {
+            csr.check_custom_state_access(privilege, virtualized, addr)?;
+        }
+        csr.check_privilege_at_mode_with_ext(privilege, virtualized, addr, is_write, true)
+    }
+
     pub(crate) fn read_csr_parts(
         state: &CoreState,
         extensions: Option<&Arc<crate::ext::ExtensionRegistry>>,
@@ -1151,10 +1334,37 @@ impl RiscvCore {
         is_debug_abstract: bool,
     ) -> Result<u64, crate::csr::CsrError> {
         let csr = &state.csr;
+        let ext_owner = if !(state.fp_state_enabled() && crate::csr::is_fp_csr(addr)) {
+            extensions.and_then(|reg| reg.lookup_csr_owner(addr).map(|owner| (reg, owner)))
+        } else {
+            None
+        };
         if !is_debug_abstract {
-            csr.check_privilege_at(state.privilege, addr)?;
+            if let Some((reg, owner)) = ext_owner {
+                let is_custom = matches!(
+                    reg.extensions()[owner].descriptor().class,
+                    crate::ext::ExtensionClass::Custom
+                );
+                Self::check_ext_csr_access(
+                    csr,
+                    state.privilege,
+                    state.virtualized,
+                    addr,
+                    false,
+                    is_custom,
+                )?;
+            } else {
+                csr.check_privilege_at_mode(state.privilege, state.virtualized, addr, false)?;
+            }
         }
+        let effective_v = !is_debug_abstract
+            && csr.hypervisor()
+            && state.privilege != PrivilegeMode::Machine
+            && state.virtualized;
         if state.fp_state_enabled() && crate::csr::is_fp_csr(addr) {
+            if !is_debug_abstract && !csr.fp_state_not_off_in_mode(effective_v) {
+                return Err(crate::csr::CsrError::FpStateDisabled(addr));
+            }
             return state
                 .fp_csr_value(addr)
                 .ok_or(crate::csr::CsrError::InvalidAddress(addr));
@@ -1162,13 +1372,34 @@ impl RiscvCore {
         let raw_csr = if is_debug_abstract {
             csr.read_as_machine(addr)
         } else {
-            csr.read_at_unchecked(state.privilege, addr)
+            csr.read_at_unchecked_mode(state.privilege, state.virtualized, addr)
         };
         match raw_csr {
             Ok(mut val) => {
-                if matches!(addr, machine::MSTATUS | crate::csr::supervisor::SSTATUS) {
-                    let live_xs = Self::compute_xs_bits_from(extensions, ext_states);
-                    if live_xs != csr.xs_bits() {
+                if addr == machine::MSTATUS
+                    || addr == crate::csr::supervisor::SSTATUS
+                    || (csr.hypervisor() && addr == crate::csr::virtualization::VSSTATUS)
+                {
+                    let is_vsstatus = csr.hypervisor()
+                        && (addr == crate::csr::virtualization::VSSTATUS
+                            || (effective_v && addr == crate::csr::supervisor::SSTATUS));
+                    let (live_non_custom, live_custom) =
+                        Self::compute_xs_bits_split_from(extensions, ext_states);
+                    let live_xs = if is_vsstatus {
+                        if csr.guest_custom_xs_visible() {
+                            live_non_custom.max(live_custom)
+                        } else {
+                            live_non_custom
+                        }
+                    } else {
+                        live_non_custom.max(live_custom)
+                    };
+                    let stored_xs = if is_vsstatus {
+                        csr.guest_xs_bits()
+                    } else {
+                        csr.xs_bits()
+                    };
+                    if live_xs != stored_xs {
                         val = (val & !crate::csr::mstatus::XS)
                             | (u64::from(live_xs) << crate::csr::mstatus::XS_SHIFT);
                         let fs_dirty =
@@ -1191,7 +1422,16 @@ impl RiscvCore {
                         let owner_desc = reg.extensions()[owner].descriptor();
                         if !is_debug_abstract
                             && matches!(owner_desc.class, crate::ext::ExtensionClass::Custom)
-                            && !csr.custom_state_enabled_at(state.privilege)
+                        {
+                            csr.check_custom_state_access(
+                                state.privilege,
+                                state.virtualized,
+                                addr,
+                            )?;
+                        }
+                        if effective_v
+                            && owner_desc.tracks_vs()
+                            && !csr.vector_state_enabled_in_mode(true)
                         {
                             return Err(crate::csr::CsrError::PrivilegeViolation(addr));
                         }
@@ -1221,24 +1461,133 @@ impl RiscvCore {
     }
 
     /// Reads any architectural or extension CSR with current-privilege checks.
+    ///
+    /// Enforces privilege/delegation rules, `Smstateen`/`Ssstateen` custom gates,
+    /// `FS` gates on FP CSRs, and guest (`V=1`) `VS` gates on vector CSRs.
+    /// Non-virtualized (`V=0`) vector CSR inspection remains permitted for host/test
+    /// introspection (use `read_csr_as_machine` for unrestricted M-mode abstract reads).
     pub fn read_csr(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
-        Self::read_csr_parts(
-            &self.state,
-            self.extensions.as_ref(),
-            &self.ext_states,
-            addr,
-            false,
-        )
+        self.read_csr_synced(addr, false)
     }
 
     /// Reads any architectural or extension CSR as an M-mode abstract access.
     pub fn read_csr_as_machine(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
+        self.read_csr_synced(addr, true)
+    }
+
+    fn csr_capabilities_match(&self, csr: &crate::csr::CsrFile) -> bool {
+        let expected_misa = self.extensions.as_ref().map(|reg| {
+            if self.hypervisor {
+                reg.composed_misa() | crate::csr::MISA_H_BIT
+            } else {
+                reg.composed_misa() & !crate::csr::MISA_H_BIT
+            }
+        });
+        let expected_vs = self
+            .extensions
+            .as_ref()
+            .is_some_and(|reg| reg.has_vector_vs());
+        let expected_custom = self
+            .extensions
+            .as_ref()
+            .is_some_and(|reg| reg.has_custom_extensions());
+        csr.hypervisor() == self.hypervisor
+            && csr.extension_layout_matches(expected_misa, expected_vs, expected_custom, self.isa)
+            && csr.xs_bits_split() == self.compute_xs_bits_split()
+            && csr.max_paging_mode() == self.max_paging_mode
+            && csr.pmp_entries() == self.pmp_entries
+            && csr.pointer_masking() == self.pointer_masking
+            && csr.svinval() == self.svinval
+            && csr.svnapot() == self.svnapot
+            && csr.ssstateen() == self.ssstateen
+            && csr.sscofpmf() == self.sscofpmf
+    }
+
+    fn read_csr_synced(
+        &self,
+        addr: u16,
+        is_debug_abstract: bool,
+    ) -> Result<u64, crate::csr::CsrError> {
+        if !self.csr_capabilities_match(&self.state.csr) {
+            let mut synced = self.state.clone();
+            if synced.csr.hypervisor() != self.hypervisor {
+                synced.csr.set_hypervisor(self.hypervisor);
+            }
+            if !self.hypervisor || synced.privilege == PrivilegeMode::Machine {
+                synced.virtualized = false;
+                synced.csr.set_virtualized(false);
+            }
+            let expected_misa = self.extensions.as_ref().map(|reg| {
+                if self.hypervisor {
+                    reg.composed_misa() | crate::csr::MISA_H_BIT
+                } else {
+                    reg.composed_misa() & !crate::csr::MISA_H_BIT
+                }
+            });
+            let expected_vs = self
+                .extensions
+                .as_ref()
+                .is_some_and(|reg| reg.has_vector_vs());
+            let expected_custom = self
+                .extensions
+                .as_ref()
+                .is_some_and(|reg| reg.has_custom_extensions());
+            let expected_xs = self.compute_xs_bits_split();
+            if !synced.csr.extension_layout_matches(
+                expected_misa,
+                expected_vs,
+                expected_custom,
+                self.isa,
+            ) {
+                synced.csr.set_extension_layout(
+                    expected_misa,
+                    expected_vs,
+                    expected_custom,
+                    expected_xs,
+                );
+                synced.csr.set_isa_with_capabilities(
+                    self.isa,
+                    self.max_paging_mode,
+                    self.pointer_masking,
+                );
+            } else if synced.csr.xs_bits_split() != expected_xs {
+                synced.csr.set_xs_bits_split(expected_xs.0, expected_xs.1);
+            }
+            if synced.csr.max_paging_mode() != self.max_paging_mode {
+                synced.csr.set_max_paging_mode(self.max_paging_mode);
+            }
+            if synced.csr.pmp_entries() != self.pmp_entries {
+                synced.csr.set_pmp_entries(self.pmp_entries);
+            }
+            if synced.csr.pointer_masking() != self.pointer_masking {
+                synced.csr.set_pointer_masking(self.pointer_masking);
+            }
+            if synced.csr.svinval() != self.svinval {
+                synced.csr.set_svinval(self.svinval);
+            }
+            if synced.csr.svnapot() != self.svnapot {
+                synced.csr.set_svnapot(self.svnapot);
+            }
+            if synced.csr.ssstateen() != self.ssstateen {
+                synced.csr.set_ssstateen(self.ssstateen);
+            }
+            if synced.csr.sscofpmf() != self.sscofpmf {
+                synced.csr.set_sscofpmf(self.sscofpmf);
+            }
+            return Self::read_csr_parts(
+                &synced,
+                self.extensions.as_ref(),
+                &self.ext_states,
+                addr,
+                is_debug_abstract,
+            );
+        }
         Self::read_csr_parts(
             &self.state,
             self.extensions.as_ref(),
             &self.ext_states,
             addr,
-            true,
+            is_debug_abstract,
         )
     }
 
@@ -1279,6 +1628,71 @@ impl RiscvCore {
         }
     }
 
+    /// Flushes any extension CSR deltas that occurred so far in the current step
+    /// before a host-side CSR mutation (such as `mark_fs_dirty` from `write_fpr` or
+    /// `accrue_fflags`) so observation order matches execution order.
+    pub(crate) fn checkpoint_observed_ext_csr_deltas(&mut self) {
+        if !self.observation_demand {
+            return;
+        }
+        let Some((ext_index, ref before_state)) = self.observed_before_ext else {
+            return;
+        };
+        let Some(after_state) = self.ext_states.get(ext_index) else {
+            return;
+        };
+        let mut ext_csrs = Vec::new();
+        let mut ext_vrf = Vec::new();
+        after_state.observe_delta(before_state.as_ref(), &mut ext_csrs, &mut ext_vrf);
+        if ext_csrs.is_empty() && ext_vrf.is_empty() {
+            return;
+        }
+        if !ext_csrs.is_empty() {
+            self.state.csr.ensure_observation(true);
+            for access in ext_csrs {
+                self.state.csr.record_observed_write(access);
+            }
+        }
+        if !ext_vrf.is_empty() {
+            self.observed_ext_vrf
+                .get_or_insert_with(Vec::new)
+                .extend(ext_vrf);
+        }
+        self.observed_before_ext = Some((ext_index, self.ext_states[ext_index].clone_box()));
+    }
+
+    pub(crate) fn record_observed_ext_csr_deltas(&mut self) {
+        self.record_observed_ext_csr_deltas_skipping(None);
+    }
+
+    pub(crate) fn record_observed_ext_csr_deltas_skipping(&mut self, skip_addr: Option<u16>) {
+        if !self.observation_demand {
+            return;
+        }
+        let Some((ext_index, before_state)) = self.observed_before_ext.take() else {
+            return;
+        };
+        let Some(after_state) = self.ext_states.get(ext_index) else {
+            return;
+        };
+        let mut ext_csrs = Vec::new();
+        let mut ext_vrf = Vec::new();
+        after_state.observe_delta(before_state.as_ref(), &mut ext_csrs, &mut ext_vrf);
+        if !ext_csrs.is_empty() {
+            self.state.csr.ensure_observation(true);
+            for access in ext_csrs {
+                if Some(access.addr) != skip_addr {
+                    self.state.csr.record_observed_write(access);
+                }
+            }
+        }
+        if let Some(existing) = &mut self.observed_ext_vrf {
+            existing.extend(ext_vrf);
+        } else {
+            self.observed_ext_vrf = Some(ext_vrf);
+        }
+    }
+
     /// Writes any architectural or extension CSR as an M-mode abstract access.
     pub fn write_csr_as_machine(
         &mut self,
@@ -1295,19 +1709,61 @@ impl RiscvCore {
         is_debug_abstract: bool,
     ) -> Result<(), crate::csr::CsrError> {
         self.sync_csr_extension_metadata();
+        let ext_owner = if !(self.state.fp_state_enabled() && crate::csr::is_fp_csr(addr)) {
+            self.extensions
+                .as_ref()
+                .and_then(|reg| reg.lookup_csr_owner(addr).map(|owner| (reg, owner)))
+        } else {
+            None
+        };
         if !is_debug_abstract {
-            self.state
-                .csr
-                .check_privilege_at(self.state.privilege, addr)?;
+            if let Some((reg, owner)) = ext_owner {
+                let is_custom = matches!(
+                    reg.extensions()[owner].descriptor().class,
+                    crate::ext::ExtensionClass::Custom
+                );
+                Self::check_ext_csr_access(
+                    &self.state.csr,
+                    self.state.privilege,
+                    self.state.virtualized,
+                    addr,
+                    true,
+                    is_custom,
+                )?;
+            } else {
+                self.state.csr.check_privilege_at_mode(
+                    self.state.privilege,
+                    self.state.virtualized,
+                    addr,
+                    true,
+                )?;
+            }
         }
         if crate::csr::CsrPermission::from_address(addr) == crate::csr::CsrPermission::ReadOnly {
             return Err(crate::csr::CsrError::ReadOnly(addr));
         }
+        let effective_v = !is_debug_abstract
+            && self.state.csr.hypervisor()
+            && self.state.privilege != PrivilegeMode::Machine
+            && self.state.virtualized;
         if self.state.fp_state_enabled() && crate::csr::is_fp_csr(addr) {
-            self.state.set_fp_csr_value(addr, value);
+            if !is_debug_abstract {
+                if !self.state.csr.fp_state_not_off_in_mode(effective_v) {
+                    return Err(crate::csr::CsrError::FpStateDisabled(addr));
+                }
+                self.state.set_fp_csr_value(addr, value);
+                self.state.csr.mark_fs_dirty_in_mode(effective_v);
+            } else {
+                self.state.set_fp_csr_value(addr, value);
+            }
             return Ok(());
         }
-        match self.state.csr.write_as_machine(addr, value) {
+        let write_result = if is_debug_abstract {
+            self.state.csr.write_as_machine(addr, value)
+        } else {
+            self.state.csr.write(addr, value)
+        };
+        match write_result {
             Ok(()) => {
                 if self.state.csr.take_fast_cache_invalidation() {
                     self.invalidate_fast_cache();
@@ -1322,11 +1778,19 @@ impl RiscvCore {
                     return Err(crate::csr::CsrError::InvalidAddress(addr));
                 };
                 let owner_desc = reg.extensions()[owner].descriptor();
-                if !is_debug_abstract
-                    && matches!(owner_desc.class, crate::ext::ExtensionClass::Custom)
-                    && !self.state.csr.custom_state_enabled_at(self.state.privilege)
-                {
-                    return Err(crate::csr::CsrError::PrivilegeViolation(addr));
+                if !is_debug_abstract {
+                    if matches!(owner_desc.class, crate::ext::ExtensionClass::Custom) {
+                        self.state.csr.check_custom_state_access(
+                            self.state.privilege,
+                            self.state.virtualized,
+                            addr,
+                        )?;
+                    }
+                    if owner_desc.tracks_vs()
+                        && !self.state.csr.vector_state_enabled_in_mode(effective_v)
+                    {
+                        return Err(crate::csr::CsrError::PrivilegeViolation(addr));
+                    }
                 }
                 let ctx = self.csr_access_context(is_debug_abstract);
                 let (in_place_undo, snap) = self.begin_ext_state_tx(owner);
@@ -1345,10 +1809,14 @@ impl RiscvCore {
                         return Err(err);
                     }
                 };
-                self.state.csr.apply_side_effects_for(
+                if !is_debug_abstract && owner_desc.tracks_vs() {
+                    self.state.csr.mark_vs_dirty_in_mode(effective_v);
+                }
+                self.state.csr.apply_side_effects_for_mode(
                     outcome.side_effects,
                     owner_desc.tracks_xs(),
                     owner_desc.tracks_vs(),
+                    effective_v,
                 );
                 if owner_desc.tracks_xs() {
                     self.sync_extension_xs();
@@ -1600,9 +2068,14 @@ impl RiscvCore {
         if privilege != PrivilegeMode::Machine {
             let mstatus = self.state.csr.mstatus() & !crate::csr::mstatus::MPRV;
             self.state.csr.set_mstatus(mstatus);
+            self.state.virtualized = self.hypervisor && self.debug.v;
+        } else {
+            self.state.virtualized = false;
+            self.debug.v = false;
         }
         self.state.privilege = privilege;
         self.state.csr.set_privilege(privilege);
+        self.state.csr.set_virtualized(self.state.virtualized);
         self.debug.halted = false;
         true
     }
@@ -1810,6 +2283,7 @@ impl RiscvCore {
         }
         let saved_pc = self.state.pc;
         let saved_privilege = self.state.privilege;
+        let saved_virtualized = self.state.virtualized;
         let saved_wfi = self.wfi_wait;
         let saved_observation = self.observation_demand;
         self.sync_csr_extension_metadata();
@@ -1817,12 +2291,16 @@ impl RiscvCore {
         self.memory_journal = None;
         self.state.privilege = PrivilegeMode::Machine;
         self.state.csr.set_privilege(PrivilegeMode::Machine);
+        self.state.virtualized = false;
+        self.state.csr.set_virtualized(false);
         self.debug_word = Some(word);
         let outcome = self.execute_instruction();
         self.debug_word = None;
         self.state.pc = saved_pc;
         self.state.privilege = saved_privilege;
         self.state.csr.set_privilege(saved_privilege);
+        self.state.virtualized = saved_virtualized;
+        self.state.csr.set_virtualized(saved_virtualized);
         self.wfi_wait = saved_wfi;
         self.observation_demand = saved_observation;
         self.state.regs[0] = 0;
@@ -1915,12 +2393,19 @@ impl RiscvCore {
     /// facts. There is no observer callback during this call. Delivery is an
     /// outer operation on the returned immutable observation.
     pub fn step_transition(&mut self, observe: bool) -> HartTransition {
+        self.state.csr.begin_observation(false);
+        self.sync_csr_extension_metadata();
+        if !self.hypervisor || self.state.privilege == PrivilegeMode::Machine {
+            self.state.virtualized = false;
+            self.state.csr.set_virtualized(false);
+        }
         let before = observe.then(|| self.state.clone());
         let before_pc = self.state.pc;
         let before_privilege = self.state.privilege;
         let minstret_before = self.state.csr.minstret_value();
         self.observation_demand = observe;
         self.observed_before_ext = None;
+        self.observed_ext_vrf = None;
         self.memory_journal = observe.then(|| RefCell::new(Vec::new()));
         self.gpr_destinations = 0;
         let (outcome, instruction_attempted, stepped) = self.execute_turn();
@@ -1940,11 +2425,19 @@ impl RiscvCore {
         };
         let memory = self.memory_journal.take().map(RefCell::into_inner);
         let before_ext = self.observed_before_ext.take();
+        let precomputed_vrf = self.observed_ext_vrf.take();
         let observation = before.and_then(|before| {
+            let ext_obs = match (precomputed_vrf, before_ext.as_ref()) {
+                (Some(vrf), _) => Some(observation::ExtObservation::PrecomputedVrf(vrf)),
+                (None, Some((idx, st))) => {
+                    Some(observation::ExtObservation::Pending(*idx, st.as_ref()))
+                }
+                (None, None) => None,
+            };
             observation::build(
                 &before,
                 &mut self.state,
-                before_ext.as_ref().map(|(idx, st)| (*idx, st.as_ref())),
+                ext_obs,
                 &self.ext_states,
                 fact,
                 self.gpr_destinations,
@@ -1975,6 +2468,9 @@ impl RiscvCore {
         // the public state through `state_mut`.
         if self.state.csr.get_privilege() != self.state.privilege {
             self.state.csr.set_privilege(self.state.privilege);
+        }
+        if self.state.csr.virtualized() != self.state.virtualized {
+            self.state.csr.set_virtualized(self.state.virtualized);
         }
         self.sync_csr_extension_metadata();
 
@@ -2045,6 +2541,7 @@ impl RiscvCore {
         self.debug.halted = true;
         self.debug.cause = Some(cause);
         self.debug.prv = self.state.privilege;
+        self.debug.v = self.hypervisor && self.state.virtualized;
         self.debug.dpc = debug_mode::legal_dpc(dpc, self.isa.allows_compressed());
         self.clear_reservation();
         self.wfi_wait = false;
@@ -2069,7 +2566,7 @@ impl RiscvCore {
     }
 
     fn accepted_interrupt(&self) -> Option<InterruptCause> {
-        const M_PRIORITY: [(u64, InterruptCause); 7] = [
+        const PRIORITY: [(u64, InterruptCause); 10] = [
             (
                 1u64 << (InterruptCause::MachineExternal as u32),
                 InterruptCause::MachineExternal,
@@ -2095,22 +2592,16 @@ impl RiscvCore {
                 InterruptCause::SupervisorTimer,
             ),
             (
-                1u64 << (InterruptCause::LocalCounterOverflow as u32),
-                InterruptCause::LocalCounterOverflow,
-            ),
-        ];
-        const S_PRIORITY: [(u64, InterruptCause); 4] = [
-            (
-                1u64 << (InterruptCause::SupervisorExternal as u32),
-                InterruptCause::SupervisorExternal,
+                1u64 << (InterruptCause::VirtualSupervisorExternal as u32),
+                InterruptCause::VirtualSupervisorExternal,
             ),
             (
-                1u64 << (InterruptCause::SupervisorSoftware as u32),
-                InterruptCause::SupervisorSoftware,
+                1u64 << (InterruptCause::VirtualSupervisorSoftware as u32),
+                InterruptCause::VirtualSupervisorSoftware,
             ),
             (
-                1u64 << (InterruptCause::SupervisorTimer as u32),
-                InterruptCause::SupervisorTimer,
+                1u64 << (InterruptCause::VirtualSupervisorTimer as u32),
+                InterruptCause::VirtualSupervisorTimer,
             ),
             (
                 1u64 << (InterruptCause::LocalCounterOverflow as u32),
@@ -2127,25 +2618,58 @@ impl RiscvCore {
         if m_enabled {
             let m_pending = mip_mie & !mideleg;
             if m_pending != 0 {
-                if let Some((_, cause)) =
-                    M_PRIORITY.into_iter().find(|(bit, _)| m_pending & bit != 0)
+                if let Some((_, cause)) = PRIORITY.into_iter().find(|(bit, _)| m_pending & bit != 0)
                 {
                     return Some(cause);
                 }
             }
         }
-        let s_enabled = match self.state.privilege {
-            PrivilegeMode::Machine => false,
-            PrivilegeMode::Supervisor => (self.state.csr.mstatus() & crate::csr::mstatus::SIE) != 0,
-            PrivilegeMode::User => true,
+        if self.state.privilege == PrivilegeMode::Machine {
+            return None;
+        }
+        let hypervisor = self.state.csr.hypervisor();
+        let v = hypervisor && self.state.virtualized;
+        let hideleg = if hypervisor {
+            self.state.csr.hideleg()
+        } else {
+            0
         };
-        if s_enabled {
-            let s_pending = mip_mie & mideleg;
-            if s_pending != 0 {
-                return S_PRIORITY
+        // Per Privileged Spec §18.5.1, select by target privilege first (M -> HS -> VS),
+        // then interrupt priority within that target privilege. HS-level interrupts are
+        // always globally enabled while V=1, and include non-hideleg virtual interrupts.
+        let hs_enabled = v
+            || match self.state.privilege {
+                PrivilegeMode::Supervisor => {
+                    (self.state.csr.mstatus() & crate::csr::mstatus::SIE) != 0
+                }
+                PrivilegeMode::User => true,
+                PrivilegeMode::Machine => false,
+            };
+        if hs_enabled {
+            let hs_pending = mip_mie & mideleg & !hideleg;
+            if hs_pending != 0 {
+                return PRIORITY
                     .into_iter()
-                    .find(|(bit, _)| s_pending & bit != 0)
+                    .find(|(bit, _)| hs_pending & bit != 0)
                     .map(|(_, cause)| cause);
+            }
+        }
+        if v {
+            let vs_enabled = match self.state.privilege {
+                PrivilegeMode::Supervisor => {
+                    (self.state.csr.vsstatus() & crate::csr::mstatus::SIE) != 0
+                }
+                PrivilegeMode::User => true,
+                PrivilegeMode::Machine => false,
+            };
+            if vs_enabled {
+                let vs_pending = mip_mie & mideleg & hideleg;
+                if vs_pending != 0 {
+                    return PRIORITY
+                        .into_iter()
+                        .find(|(bit, _)| vs_pending & bit != 0)
+                        .map(|(_, cause)| cause);
+                }
             }
         }
         None
@@ -2551,6 +3075,7 @@ impl RiscvCore {
         mut plan: SingleStepRetirePlan,
     ) -> StepOutcome {
         let privilege = self.state.privilege;
+        let virtualized = self.state.virtualized;
         let debugging = self.debug_word.is_some();
 
         let (next_pc, next_privilege, minstret, invalidate_fast_from_csr) = {
@@ -2584,9 +3109,11 @@ impl RiscvCore {
                 && plan.instruction != 0x8330_000F
                 && !(self.isa.has_rva23_scalar() && plan.instruction == 0x0100_000F)
             {
-                target_state
-                    .csr
-                    .record_hpm_event(crate::csr::mhpmevent::EVENT_FENCE, privilege);
+                target_state.csr.record_hpm_event_in_mode(
+                    crate::csr::mhpmevent::EVENT_FENCE,
+                    privilege,
+                    virtualized,
+                );
             }
             let invalidate_fast_from_csr = target_state.csr.take_fast_cache_invalidation();
             (
@@ -3019,26 +3546,6 @@ impl RiscvCore {
             }
         };
 
-        if self.state.csr.check_privilege(csr_addr).is_err() {
-            return self.enter_trap(
-                Trap::Exception(ExceptionCause::IllegalInstruction),
-                pc_before,
-                u64::from(instruction),
-                Some(instruction),
-            );
-        }
-        if perform_write
-            && crate::csr::CsrPermission::from_address(csr_addr)
-                == crate::csr::CsrPermission::ReadOnly
-        {
-            return self.enter_trap(
-                Trap::Exception(ExceptionCause::IllegalInstruction),
-                pc_before,
-                u64::from(instruction),
-                Some(instruction),
-            );
-        }
-
         let Some(registry) = self.extensions.as_ref().cloned() else {
             return self.enter_trap(
                 Trap::Exception(ExceptionCause::IllegalInstruction),
@@ -3056,11 +3563,40 @@ impl RiscvCore {
             );
         };
         let owner_desc = registry.extensions()[owner].descriptor();
+        let is_custom = self.debug_word.is_none()
+            && matches!(owner_desc.class, crate::ext::ExtensionClass::Custom);
+        if let Err(err) = Self::check_ext_csr_access(
+            &self.state.csr,
+            self.state.privilege,
+            self.state.virtualized,
+            csr_addr,
+            perform_write,
+            is_custom,
+        ) {
+            let cause = match err {
+                crate::csr::CsrError::VirtualInstruction(_) => ExceptionCause::VirtualInstruction,
+                _ => ExceptionCause::IllegalInstruction,
+            };
+            return self.enter_trap(
+                Trap::Exception(cause),
+                pc_before,
+                u64::from(instruction),
+                Some(instruction),
+            );
+        }
+        if perform_write
+            && crate::csr::CsrPermission::from_address(csr_addr)
+                == crate::csr::CsrPermission::ReadOnly
+        {
+            return self.enter_trap(
+                Trap::Exception(ExceptionCause::IllegalInstruction),
+                pc_before,
+                u64::from(instruction),
+                Some(instruction),
+            );
+        }
         if (self.debug_word.is_some() && !owner_desc.program_buffer_eligible)
             || (owner_desc.tracks_vs() && !self.state.csr.vector_state_enabled())
-            || (self.debug_word.is_none()
-                && matches!(owner_desc.class, crate::ext::ExtensionClass::Custom)
-                && !self.state.csr.custom_state_enabled_at(self.state.privilege))
         {
             return self.enter_trap(
                 Trap::Exception(ExceptionCause::IllegalInstruction),
@@ -3086,6 +3622,7 @@ impl RiscvCore {
                 Err(_) => {
                     self.finish_ext_state_tx(owner, in_place_undo, snap, false);
                     self.observed_before_ext = None;
+                    self.observed_ext_vrf = None;
                     return self.enter_trap(
                         Trap::Exception(ExceptionCause::IllegalInstruction),
                         pc_before,
@@ -3097,6 +3634,19 @@ impl RiscvCore {
         } else {
             None
         };
+
+        let mut read_phase_csrs = Vec::new();
+        let mut read_phase_vrf = Vec::new();
+        if self.observation_demand && perform_read && perform_write {
+            if let Some((_, ref before_state)) = self.observed_before_ext {
+                self.ext_states[owner].observe_delta(
+                    before_state.as_ref(),
+                    &mut read_phase_csrs,
+                    &mut read_phase_vrf,
+                );
+                self.observed_before_ext = Some((owner, self.ext_states[owner].clone_box()));
+            }
+        }
 
         let outcome = if perform_write {
             let candidate = match funct3 {
@@ -3115,6 +3665,7 @@ impl RiscvCore {
                 Err(_) => {
                     self.finish_ext_state_tx(owner, in_place_undo, snap, false);
                     self.observed_before_ext = None;
+                    self.observed_ext_vrf = None;
                     return self.enter_trap(
                         Trap::Exception(ExceptionCause::IllegalInstruction),
                         pc_before,
@@ -3141,6 +3692,25 @@ impl RiscvCore {
             }
         }
         if let Some(outcome) = outcome {
+            if self.observation_demand {
+                for access in read_phase_csrs {
+                    self.state.csr.record_observed_write(access);
+                }
+                self.state.csr.record_observed_write(crate::csr::CsrAccess {
+                    addr: csr_addr,
+                    old_value: old_val,
+                    new_value: outcome.new_value,
+                    wrote: true,
+                });
+                self.record_observed_ext_csr_deltas_skipping(Some(csr_addr));
+                if !read_phase_vrf.is_empty() {
+                    let mut combined = read_phase_vrf;
+                    if let Some(write_vrf) = self.observed_ext_vrf.take() {
+                        combined.extend(write_vrf);
+                    }
+                    self.observed_ext_vrf = Some(combined);
+                }
+            }
             if owner_desc.tracks_vs() {
                 self.state.csr.mark_vs_dirty();
             }
@@ -3149,14 +3719,8 @@ impl RiscvCore {
                 owner_desc.tracks_xs(),
                 owner_desc.tracks_vs(),
             );
-            if self.observation_demand {
-                self.state.csr.record_observed_write(crate::csr::CsrAccess {
-                    addr: csr_addr,
-                    old_value: old_val,
-                    new_value: outcome.new_value,
-                    wrote: true,
-                });
-            }
+        } else if self.observation_demand {
+            self.record_observed_ext_csr_deltas();
         }
         if owner_desc.tracks_xs() {
             self.sync_extension_xs();
@@ -3244,7 +3808,7 @@ impl RiscvCore {
         }
         let source_privilege = self.state.privilege;
         let mut staged = self.state.clone();
-        staged.csr.begin_observation(self.observation_demand);
+        staged.csr.ensure_observation(self.observation_demand);
         staged.csr.begin_fp_csr_observation(self.observation_demand);
         staged.fpr.begin_observation(self.observation_demand);
         staged.branch_taken = false;
@@ -3297,6 +3861,7 @@ impl RiscvCore {
             ExecuteError::Ecall => self.enter_trap(
                 Trap::Exception(match self.state.privilege {
                     PrivilegeMode::User => ExceptionCause::EcallU,
+                    PrivilegeMode::Supervisor if self.state.virtualized => ExceptionCause::EcallVs,
                     PrivilegeMode::Supervisor => ExceptionCause::EcallS,
                     PrivilegeMode::Machine => ExceptionCause::EcallM,
                 }),
@@ -3309,7 +3874,10 @@ impl RiscvCore {
                 completed_turn: false,
             },
             ExecuteError::Ebreak => {
-                if self.debug.ebreak_redirects(self.state.privilege) {
+                if self
+                    .debug
+                    .ebreak_redirects(self.state.privilege, self.state.virtualized)
+                {
                     self.enter_debug(DebugCause::Ebreak, pc, false)
                 } else {
                     self.enter_trap(
@@ -3320,6 +3888,14 @@ impl RiscvCore {
                     )
                 }
             }
+            ExecuteError::VirtualInstruction
+            | ExecuteError::CsrError(crate::csr::CsrError::VirtualInstruction(_)) => self
+                .enter_trap(
+                    Trap::Exception(ExceptionCause::VirtualInstruction),
+                    pc,
+                    raw as u64,
+                    Some(raw),
+                ),
             ExecuteError::IllegalInstruction | ExecuteError::CsrError(_) => self.enter_trap(
                 Trap::Exception(ExceptionCause::IllegalInstruction),
                 pc,
@@ -3698,7 +4274,7 @@ impl RiscvCore {
             crate::decode::FpFormat::Double if self.isa.has_d() => {}
             _ => return false,
         }
-        !fp.op.requires_rva23_scalar()
+        !fp.op.requires_rva23_scalar() && self.state.csr.vs_fp_state_not_off()
     }
 
     /// True when `instruction` is an FP encoding owned by the active base profile,
@@ -3746,12 +4322,16 @@ impl RiscvCore {
             .map_or_else(Vec::new, |reg| reg.init_states());
         let (composed_misa, has_vector_vs, has_custom, xs_bits) = match &self.extensions {
             Some(reg) => (
-                Some(reg.composed_misa()),
+                Some(if self.hypervisor {
+                    reg.composed_misa() | crate::csr::MISA_H_BIT
+                } else {
+                    reg.composed_misa() & !crate::csr::MISA_H_BIT
+                }),
                 reg.has_vector_vs(),
                 reg.has_custom_extensions(),
-                self.compute_xs_bits(),
+                self.compute_xs_bits_split(),
             ),
-            None => (None, false, false, 0),
+            None => (None, false, false, (0, 0)),
         };
         self.state
             .csr
@@ -3766,11 +4346,14 @@ impl RiscvCore {
         self.state.csr.set_svnapot(self.svnapot);
         self.state.csr.set_ssstateen(self.ssstateen);
         self.state.csr.set_sscofpmf(self.sscofpmf);
+        self.state.csr.set_hypervisor(self.hypervisor);
         self.observed_before_ext = None;
+        self.observed_ext_vrf = None;
         self.base_addr = base_addr;
         self.wfi_wait = false;
         self.debug = debug_mode::HartDebug {
             compressed: self.isa.allows_compressed(),
+            hypervisor: self.hypervisor,
             ..debug_mode::HartDebug::default()
         };
         self.trap_handler = TrapHandler::new();
@@ -4049,6 +4632,10 @@ mod svinval_svnapot_tests;
 #[cfg(test)]
 #[path = "stateen_sscofpmf_tests.rs"]
 mod stateen_sscofpmf_tests;
+
+#[cfg(test)]
+#[path = "hypervisor_tests.rs"]
+mod hypervisor_tests;
 
 pub(super) enum ExtStoreTracking {
     /// All spans lay inside native RAM and were precisely tracked against TLB and block cache.

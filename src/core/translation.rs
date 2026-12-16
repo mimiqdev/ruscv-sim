@@ -1032,23 +1032,29 @@ pub(super) enum DeferredTranslationError {
 }
 
 impl RiscvCore {
+    /// Effective virtualization state for `access`: instruction fetch uses live
+    /// `V` (`hypervisor && privilege != Machine && virtualized`), while explicit
+    /// data accesses also adopt `MPRV=1 && MPP!=M && MPV=1` from M-mode.
+    #[inline]
+    pub(crate) fn effective_virtualized(&self, access: AccessKind) -> bool {
+        if access == AccessKind::Fetch {
+            self.state.csr.hypervisor()
+                && self.state.privilege != PrivilegeMode::Machine
+                && self.state.virtualized
+        } else {
+            self.state.effective_data_virtualized()
+        }
+    }
+
     /// Effective privilege for one access kind (privileged specification
     /// `mstatus` MPRV). Only an M-mode load or store adopts MPP; fetch never
     /// does, and below M the bit is unreachable because every transition out
     /// of M clears it.
     pub(crate) fn translation_privilege(&self, access: AccessKind) -> PrivilegeMode {
-        let status = self.state.csr.mstatus();
-        if access != AccessKind::Fetch
-            && self.state.privilege == PrivilegeMode::Machine
-            && status & mstatus::MPRV != 0
-        {
-            match (status >> mstatus::MPP_SHIFT) & 0b11 {
-                0 => PrivilegeMode::User,
-                1 => PrivilegeMode::Supervisor,
-                _ => PrivilegeMode::Machine,
-            }
-        } else {
+        if access == AccessKind::Fetch {
             self.state.privilege
+        } else {
+            self.state.effective_data_privilege()
         }
     }
 
@@ -1121,10 +1127,26 @@ impl RiscvCore {
     /// stay untranslated.
     #[inline]
     pub(crate) fn paging_mode(&self, privilege: PrivilegeMode) -> PagingMode {
+        let v = self.state.csr.hypervisor()
+            && self.state.privilege != PrivilegeMode::Machine
+            && self.state.virtualized;
+        self.paging_mode_with_v(v, privilege)
+    }
+
+    /// Active paging geometry for `(effective_v, privilege)`.
+    #[inline]
+    pub(crate) fn paging_mode_with_v(
+        &self,
+        effective_v: bool,
+        privilege: PrivilegeMode,
+    ) -> PagingMode {
         if privilege == PrivilegeMode::Machine {
             PagingMode::Bare
         } else {
-            PagingMode::from_satp_capped(self.state.csr.satp(), self.max_paging_mode)
+            PagingMode::from_satp_capped(
+                self.state.csr.satp_for_virtualized(effective_v),
+                self.max_paging_mode,
+            )
         }
     }
 
@@ -1135,13 +1157,24 @@ impl RiscvCore {
         self.paging_mode(privilege).is_paged()
     }
 
+    /// True when paged translation applies for `(access, privilege)`.
+    pub(crate) fn translation_active_for(
+        &self,
+        access: AccessKind,
+        privilege: PrivilegeMode,
+    ) -> bool {
+        self.paging_mode_with_v(self.effective_virtualized(access), privilege)
+            .is_paged()
+    }
+
     /// True when the Hart may consult and populate its software TLB:
     /// native RAM route attached, observation disabled (`observe == false`),
-    /// and not halted in Debug Mode or executing a program-buffer instruction
-    /// (dev-plan D2).
+    /// non-virtualized (`!effective_data_virtualized()`), and not halted in
+    /// Debug Mode or executing a program-buffer instruction (dev-plan D2).
     #[inline]
     pub(crate) fn software_tlb_enabled(&self) -> bool {
         self.native_ram_tlb.is_some()
+            && !self.state.effective_data_virtualized()
             && !self.observation_demand
             && !self.debug.halted
             && self.debug_word.is_none()
@@ -1196,7 +1229,7 @@ impl RiscvCore {
             return None;
         }
         let privilege = self.translation_privilege(access);
-        if !self.translation_active(privilege) {
+        if !self.translation_active_for(access, privilege) {
             return None;
         }
         self.sync_software_tlb();
@@ -1238,7 +1271,7 @@ impl RiscvCore {
             return None;
         }
         let privilege = self.translation_privilege(access);
-        if !self.translation_active(privilege) {
+        if !self.translation_active_for(access, privilege) {
             return None;
         }
         self.lookup_software_tlb_synced_at(va, access, privilege)
@@ -1254,7 +1287,12 @@ impl RiscvCore {
         let tlb = self.software_tlb.as_deref_mut()?;
         let satp = self.state.csr.satp();
         let asid = ((satp >> 44) & 0xFFFF) as u16;
-        let status = self.state.csr.mstatus();
+        let status = if self.state.virtualized {
+            self.state.csr.architectural_value(supervisor::SSTATUS)
+                | (self.state.csr.mstatus() & mstatus::MXR)
+        } else {
+            self.state.csr.mstatus()
+        };
         let sum = status & mstatus::SUM != 0;
         let mxr = status & mstatus::MXR != 0;
         tlb.lookup(va, asid, privilege, sum, mxr, access)
@@ -1334,6 +1372,7 @@ impl RiscvCore {
         privilege: PrivilegeMode,
         check_mode: PhysicalCheckMode,
     ) -> Result<u64, DeferredTranslationError> {
+        let effective_v = self.effective_virtualized(access);
         let use_tlb = self.software_tlb_enabled();
         let walk_start_ram_gen = if use_tlb {
             let ram_gen = self
@@ -1356,7 +1395,7 @@ impl RiscvCore {
         } else {
             0
         };
-        match self.walk(mode, address, access, privilege) {
+        match self.walk(mode, effective_v, address, access, privilege) {
             Walk::Translated(result) => {
                 if let Err(fault) =
                     self.check_physical_with_mode(result.paddr, len, access, privilege, check_mode)
@@ -1376,7 +1415,12 @@ impl RiscvCore {
                     if can_admit {
                         let satp = self.state.csr.satp();
                         let asid = ((satp >> 44) & 0xFFFF) as u16;
-                        let status = self.state.csr.mstatus();
+                        let status = if self.state.virtualized {
+                            self.state.csr.architectural_value(supervisor::SSTATUS)
+                                | (self.state.csr.mstatus() & mstatus::MXR)
+                        } else {
+                            self.state.csr.mstatus()
+                        };
                         let sum = status & mstatus::SUM != 0;
                         let mxr = status & mstatus::MXR != 0;
                         let page_shift = result
@@ -1436,7 +1480,8 @@ impl RiscvCore {
         check_mode: PhysicalCheckMode,
     ) -> Result<u64, DeferredTranslationError> {
         let privilege = self.translation_privilege(access);
-        let mode = self.paging_mode(privilege);
+        let effective_v = self.effective_virtualized(access);
+        let mode = self.paging_mode_with_v(effective_v, privilege);
         if !mode.is_paged() {
             if let Err(fault) =
                 self.check_physical_with_mode(address, len, access, privilege, check_mode)
@@ -1513,7 +1558,8 @@ impl RiscvCore {
             (AccessKind::Load, PhysicalCheckMode::ReadOrWrite)
         };
         let privilege = self.translation_privilege(access);
-        let mode = self.paging_mode(privilege);
+        let effective_v = self.effective_virtualized(access);
+        let mode = self.paging_mode_with_v(effective_v, privilege);
         if !mode.is_paged() {
             if self
                 .check_physical_with_mode(block_va, CBO_BLOCK_LEN, access, privilege, check_mode)
@@ -1551,6 +1597,7 @@ impl RiscvCore {
     fn walk(
         &mut self,
         mode: PagingMode,
+        effective_v: bool,
         address: u64,
         access: AccessKind,
         privilege: PrivilegeMode,
@@ -1582,10 +1629,14 @@ impl RiscvCore {
                 )
             }
         };
-        let status = self.state.csr.mstatus();
-        let svpbmt_enabled = self.state.csr.svpbmt_enabled();
+        let status = if effective_v {
+            self.state.csr.vsstatus() | (self.state.csr.mstatus() & mstatus::MXR)
+        } else {
+            self.state.csr.mstatus()
+        };
+        let svpbmt_enabled = self.state.csr.svpbmt_enabled_for_virtualized(effective_v);
         let svnapot_enabled = self.state.csr.svnapot();
-        let satp = self.state.csr.architectural_value(supervisor::SATP);
+        let satp = self.state.csr.satp_for_virtualized(effective_v);
         let mut table_ppn = satp & ((1 << 44) - 1);
         let mut level = levels - 1;
         let mut pte_addrs = [0u64; PagingMode::MAX_LEVELS];

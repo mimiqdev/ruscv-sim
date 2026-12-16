@@ -25,6 +25,8 @@ pub enum ExecuteError {
     InvalidOperation,
     #[error("Illegal instruction")]
     IllegalInstruction,
+    #[error("Virtual instruction")]
+    VirtualInstruction,
     #[error("ECALL exception")]
     Ecall,
     #[error("EBREAK exception")]

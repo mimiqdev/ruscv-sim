@@ -249,6 +249,11 @@ enum Commands {
         /// (`scountovf`, `mhpmevent3..31` `OF`/`xINH`, `LCOFI` interrupt 13). Defaults to `false`.
         #[arg(long)]
         sscofpmf: bool,
+
+        /// Enable `H` (Hypervisor 1.0) virtualization state, `h*`/`vs*` CSRs,
+        /// `hedeleg`/`hideleg` trap routing, and virtual interrupts. Defaults to `false`.
+        #[arg(long)]
+        hypervisor: bool,
     },
 }
 
@@ -371,6 +376,7 @@ fn main() {
             svnapot,
             ssstateen,
             sscofpmf,
+            hypervisor,
         } => {
             if disk_ro && disk.is_none() {
                 eprintln!("error: --disk-ro requires --disk");
@@ -485,6 +491,7 @@ fn main() {
                     svnapot,
                     ssstateen,
                     sscofpmf,
+                    hypervisor,
                     rvv,
                     vlen: effective_vlen,
                     rvv_features: RvvFeatures { zvbb, zvfhmin },
@@ -548,6 +555,7 @@ struct RunOptions {
     svnapot: bool,
     ssstateen: bool,
     sscofpmf: bool,
+    hypervisor: bool,
     rvv: bool,
     vlen: u32,
     rvv_features: RvvFeatures,
@@ -598,6 +606,7 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
         && !options.svnapot
         && !options.ssstateen
         && !options.sscofpmf
+        && !options.hypervisor
     {
         return match options.rbb_port {
             Some(port) => load_and_run_file_with_debug_isa(
@@ -630,6 +639,7 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
     config.svnapot = options.svnapot;
     config.ssstateen = options.ssstateen;
     config.sscofpmf = options.sscofpmf;
+    config.hypervisor = options.hypervisor;
     if options.isa.has_rva23_vector() {
         if options.vlen != RVV_DEFAULT_VLEN {
             config = config
@@ -1003,6 +1013,7 @@ mod tests {
         assert!(help.contains("--signature-granularity <BYTES>"), "{help}");
         assert!(help.contains("--ssstateen"), "{help}");
         assert!(help.contains("--sscofpmf"), "{help}");
+        assert!(help.contains("--hypervisor"), "{help}");
     }
 
     #[test]

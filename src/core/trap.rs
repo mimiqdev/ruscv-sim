@@ -21,10 +21,7 @@
 //! - Supervisor software/timer/external interrupts
 
 use crate::core::{CoreState, PrivilegeMode};
-use crate::csr::machine;
-use crate::csr::mstatus;
-use crate::csr::supervisor;
-use crate::csr::CsrFile;
+use crate::csr::{hstatus, hypervisor, machine, mstatus, supervisor, CsrFile};
 use thiserror::Error;
 
 /// RISC-V trap cause.
@@ -57,8 +54,10 @@ pub enum ExceptionCause {
     StoreAccessFault = 7,
     /// 8 - Environment call from U-mode
     EcallU = 8,
-    /// 9 - Environment call from S-mode
+    /// 9 - Environment call from S-mode / HS-mode
     EcallS = 9,
+    /// 10 - Environment call from VS-mode
+    EcallVs = 10,
     /// 11 - Environment call from M-mode
     EcallM = 11,
     /// 12 - Instruction page fault
@@ -67,6 +66,8 @@ pub enum ExceptionCause {
     LoadPageFault = 13,
     /// 15 - Store/AMO page fault
     StorePageFault = 15,
+    /// 22 - Virtual instruction exception (H extension)
+    VirtualInstruction = 22,
 }
 
 impl ExceptionCause {
@@ -84,10 +85,12 @@ impl ExceptionCause {
             7 => Self::StoreAccessFault,
             8 => Self::EcallU,
             9 => Self::EcallS,
+            10 => Self::EcallVs,
             11 => Self::EcallM,
             12 => Self::InstructionPageFault,
             13 => Self::LoadPageFault,
             15 => Self::StorePageFault,
+            22 => Self::VirtualInstruction,
             _ => return None,
         })
     }
@@ -110,7 +113,36 @@ impl ExceptionCause {
 
     /// Check if this is an ECALL exception
     pub fn is_ecall(self) -> bool {
-        matches!(self, Self::EcallU | Self::EcallS | Self::EcallM)
+        matches!(
+            self,
+            Self::EcallU | Self::EcallS | Self::EcallVs | Self::EcallM
+        )
+    }
+
+    /// Whether this synchronous exception supplies a virtual address in `xtval`
+    /// and therefore sets `mstatus.GVA`/`hstatus.GVA` when trapped from `V=1`.
+    pub fn writes_gva(self) -> bool {
+        matches!(
+            self,
+            Self::InstructionAddressMisaligned
+                | Self::InstructionAccessFault
+                | Self::InstructionPageFault
+        ) || self.is_data_gva()
+    }
+
+    /// Whether this synchronous exception is a data address/access/page fault
+    /// that supplies a virtual data address in `xtval` (and therefore sets
+    /// `GVA` under `MPRV=1 && MPP!=M && MPV=1` as well as `V=1`).
+    pub fn is_data_gva(self) -> bool {
+        matches!(
+            self,
+            Self::LoadAddressMisaligned
+                | Self::LoadAccessFault
+                | Self::StoreAddressMisaligned
+                | Self::StoreAccessFault
+                | Self::LoadPageFault
+                | Self::StorePageFault
+        )
     }
 
     /// Get exception code value for mcause.
@@ -126,7 +158,7 @@ impl ExceptionCause {
     /// RV64 width.
     pub const fn mtval(self, value: u64) -> u64 {
         match self {
-            Self::Breakpoint | Self::EcallU | Self::EcallS | Self::EcallM => 0,
+            Self::Breakpoint | Self::EcallU | Self::EcallS | Self::EcallVs | Self::EcallM => 0,
             _ => value,
         }
     }
@@ -149,18 +181,24 @@ pub enum InterruptCause {
     UserSoftware = 0,
     /// 1 - Supervisor software interrupt
     SupervisorSoftware = 1,
+    /// 2 - Virtual supervisor software interrupt (H extension)
+    VirtualSupervisorSoftware = 2,
     /// 3 - Machine software interrupt
     MachineSoftware = 3,
     /// 4 - User timer interrupt
     UserTimer = 4,
     /// 5 - Supervisor timer interrupt
     SupervisorTimer = 5,
+    /// 6 - Virtual supervisor timer interrupt (H extension)
+    VirtualSupervisorTimer = 6,
     /// 7 - Machine timer interrupt
     MachineTimer = 7,
     /// 8 - User external interrupt
     UserExternal = 8,
     /// 9 - Supervisor external interrupt
     SupervisorExternal = 9,
+    /// 10 - Virtual supervisor external interrupt (H extension)
+    VirtualSupervisorExternal = 10,
     /// 11 - Machine external interrupt
     MachineExternal = 11,
     /// 13 - Local counter overflow interrupt (Sscofpmf)
@@ -171,6 +209,18 @@ impl InterruptCause {
     /// Get interrupt code value for mcause (with bit 63 set in RV64).
     pub const fn code(self) -> u64 {
         (1u64 << 63) | (self as u64)
+    }
+
+    /// Translate an H-extension interrupt cause (`2/6/10`) to the corresponding
+    /// VS-mode `vscause` code (`1/5/9`).
+    pub const fn vs_code(self) -> u64 {
+        let translated = match self {
+            Self::VirtualSupervisorSoftware => Self::SupervisorSoftware as u64,
+            Self::VirtualSupervisorTimer => Self::SupervisorTimer as u64,
+            Self::VirtualSupervisorExternal => Self::SupervisorExternal as u64,
+            _ => self as u64,
+        };
+        (1u64 << 63) | translated
     }
 
     /// Check if this is a machine mode interrupt
@@ -186,6 +236,16 @@ impl InterruptCause {
         matches!(
             self,
             Self::SupervisorSoftware | Self::SupervisorTimer | Self::SupervisorExternal
+        )
+    }
+
+    /// Check if this is a virtual supervisor mode interrupt
+    pub fn is_virtual_supervisor_mode(self) -> bool {
+        matches!(
+            self,
+            Self::VirtualSupervisorSoftware
+                | Self::VirtualSupervisorTimer
+                | Self::VirtualSupervisorExternal
         )
     }
 }
@@ -301,31 +361,38 @@ impl TrapHandler {
         tval: u64,
         state: &mut CoreState,
     ) -> Result<u64, TrapEntryError> {
+        state.sync_csr_mode();
         let source_privilege = state.privilege;
+        let prev_v = state.virtualized;
+        let hypervisor = state.csr.hypervisor();
 
-        // Determine which mode handles this trap (Privileged Spec §3.1.8).
-        // Traps originating in M-mode are never delegated; traps from S/U-mode
-        // delegate to S-mode when the corresponding `medeleg`/`mideleg` bit is set.
-        let target_mode = match trap {
+        // Determine which mode handles this trap (Privileged Spec §3.1.8 & §18.5.3).
+        // Traps originating in M-mode are never delegated; traps from V=1 delegate
+        // through M-mode (medeleg/mideleg) and HS-mode (hedeleg/hideleg).
+        let (target_mode, target_virtualized) = match trap {
             Trap::Exception(cause) => {
-                let delegated = ((state.csr.medeleg() >> (cause as u32)) & 1) == 1
+                let m_delegated = ((state.csr.medeleg() >> (cause as u32)) & 1) == 1
                     || self.delegation.should_delegate_exception(cause);
-                if delegated
+                if m_delegated
                     && source_privilege != PrivilegeMode::Machine
                     && cause != ExceptionCause::EcallM
                 {
-                    PrivilegeMode::Supervisor
+                    let h_delegated =
+                        hypervisor && prev_v && ((state.csr.hedeleg() >> (cause as u32)) & 1) == 1;
+                    (PrivilegeMode::Supervisor, h_delegated)
                 } else {
-                    PrivilegeMode::Machine
+                    (PrivilegeMode::Machine, false)
                 }
             }
             Trap::Interrupt(cause) => {
-                let delegated = ((state.csr.mideleg() >> (cause as u32)) & 1) == 1
+                let m_delegated = ((state.csr.mideleg() >> (cause as u32)) & 1) == 1
                     || self.delegation.should_delegate_interrupt(cause);
-                if delegated && source_privilege != PrivilegeMode::Machine {
-                    PrivilegeMode::Supervisor
+                if m_delegated && source_privilege != PrivilegeMode::Machine {
+                    let h_delegated =
+                        hypervisor && prev_v && ((state.csr.hideleg() >> (cause as u32)) & 1) == 1;
+                    (PrivilegeMode::Supervisor, h_delegated)
                 } else {
-                    PrivilegeMode::Machine
+                    (PrivilegeMode::Machine, false)
                 }
             }
         };
@@ -335,23 +402,44 @@ impl TrapHandler {
         let cause_value = trap.cause_code();
         let trap_value = match trap {
             Trap::Exception(cause) => cause.mtval(tval),
-            Trap::Interrupt(_) => tval,
+            Trap::Interrupt(_) => 0,
         };
+        let data_v = state.effective_data_virtualized();
+        let is_gva = hypervisor
+            && matches!(
+                trap,
+                Trap::Exception(cause) if (prev_v && cause.writes_gva()) || (data_v && cause.is_data_gva())
+            );
 
-        match target_mode {
-            PrivilegeMode::Machine => {
+        match (target_mode, target_virtualized) {
+            (PrivilegeMode::Machine, _) => {
                 // Trap entry writes Machine CSRs regardless of source mode.
+                state.virtualized = false;
+                state.csr.set_virtualized(false);
                 state.csr.set_privilege(PrivilegeMode::Machine);
                 state.csr.write(machine::MEPC, epc)?;
                 state.csr.write(machine::MCAUSE, cause_value)?;
                 state.csr.write(machine::MTVAL, trap_value)?;
+                if hypervisor {
+                    state.csr.write(machine::MTVAL2, 0)?;
+                    state.csr.write(machine::MTINST, 0)?;
+                }
 
                 // MPIE receives the source MIE, MIE is cleared, and MPP records
                 // the privilege that was active at the fault boundary.
                 let mstatus = state.csr.read(machine::MSTATUS)?;
                 let mie = (mstatus >> 3) & 1;
-                let new_mstatus =
+                let mut new_mstatus =
                     (mstatus & !0x1888) | (mie << 7) | ((source_privilege as u64) << 11);
+                if hypervisor {
+                    new_mstatus &= !(mstatus::MPV | mstatus::GVA);
+                    if prev_v {
+                        new_mstatus |= mstatus::MPV;
+                    }
+                    if is_gva {
+                        new_mstatus |= mstatus::GVA;
+                    }
+                }
                 state.csr.write(machine::MSTATUS, new_mstatus)?;
 
                 state.privilege = PrivilegeMode::Machine;
@@ -364,11 +452,31 @@ impl TrapHandler {
                 state.pc = target_pc;
                 Ok(target_pc)
             }
-            PrivilegeMode::Supervisor => {
+            (PrivilegeMode::Supervisor, false) => {
+                state.virtualized = false;
+                state.csr.set_virtualized(false);
                 state.csr.set_privilege(PrivilegeMode::Supervisor);
                 state.csr.write(supervisor::SEPC, epc)?;
                 state.csr.write(supervisor::SCAUSE, cause_value)?;
                 state.csr.write(supervisor::STVAL, trap_value)?;
+                if hypervisor {
+                    state.csr.write(hypervisor::HTVAL, 0)?;
+                    state.csr.write(hypervisor::HTINST, 0)?;
+                    let cur_hstatus = state.csr.read(hypervisor::HSTATUS)?;
+                    let mut next_hstatus = cur_hstatus & !(hstatus::SPV | hstatus::GVA);
+                    if prev_v {
+                        next_hstatus |= hstatus::SPV;
+                        if source_privilege == PrivilegeMode::Supervisor {
+                            next_hstatus |= hstatus::SPVP;
+                        } else {
+                            next_hstatus &= !hstatus::SPVP;
+                        }
+                    }
+                    if is_gva {
+                        next_hstatus |= hstatus::GVA;
+                    }
+                    state.csr.write(hypervisor::HSTATUS, next_hstatus)?;
+                }
 
                 // SPIE receives SIE, SIE is cleared, and SPP records the
                 // interrupted privilege. The clear mask is SIE|SPIE|SPP.
@@ -385,9 +493,37 @@ impl TrapHandler {
                 state.pc = target_pc;
                 Ok(target_pc)
             }
-            PrivilegeMode::User => {
+            (PrivilegeMode::Supervisor, true) => {
+                state.privilege = PrivilegeMode::Supervisor;
+                state.csr.set_privilege(PrivilegeMode::Supervisor);
+                state.virtualized = true;
+                state.csr.set_virtualized(true);
+                let vs_cause = match trap {
+                    Trap::Exception(_) => cause_value,
+                    Trap::Interrupt(ic) => ic.vs_code(),
+                };
+                state.csr.write(supervisor::SEPC, epc)?;
+                state.csr.write(supervisor::SCAUSE, vs_cause)?;
+                state.csr.write(supervisor::STVAL, trap_value)?;
+
+                let vsstatus = state.csr.read(supervisor::SSTATUS)?;
+                state.csr.write(
+                    supervisor::SSTATUS,
+                    sstatus_on_trap_entry(vsstatus, source_privilege),
+                )?;
+
+                state.privilege = PrivilegeMode::Supervisor;
+                state.csr.set_privilege(PrivilegeMode::Supervisor);
+                let vstvec = state.csr.read(supervisor::STVEC)?;
+                let target_pc = self.vector_trap(vstvec, vs_cause);
+                state.pc = target_pc;
+                Ok(target_pc)
+            }
+            (PrivilegeMode::User, _) => {
                 // Retained only for the existing component API; configured
                 // traps are not targeted at User mode.
+                state.virtualized = false;
+                state.csr.set_virtualized(false);
                 state.csr.set_privilege(PrivilegeMode::User);
                 state.pc = epc;
                 Ok(epc)

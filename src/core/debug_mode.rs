@@ -32,25 +32,31 @@ impl DebugCause {
 /// Writable and read-only `dcsr` bits for one hart.
 ///
 /// Contract D5. `debugver` is 4. `ebreakm`, `ebreaks`, and `ebreaku` reset
-/// to 0. `stepie`, `ebreakvs`, `ebreakvu`, `v`, and `nmip` are fixed 0.
+/// to 0; `ebreakvs`, `ebreakvu`, and `v` are active when `hypervisor` is
+/// enabled and fixed 0 otherwise. `stepie` and `nmip` are fixed 0.
 /// `stopcount`, `stoptime`, and `mprven` are fixed 1. `cause` is read-only.
 /// `prv` stores 0, 1, or 3.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HartDebug {
     pub(crate) halted: bool,
     pub(crate) haltreq: bool,
+    pub(crate) ebreakvs: bool,
+    pub(crate) ebreakvu: bool,
     pub(crate) ebreakm: bool,
     pub(crate) ebreaks: bool,
     pub(crate) ebreaku: bool,
     pub(crate) step: bool,
     pub(crate) cause: Option<DebugCause>,
     pub(crate) prv: PrivilegeMode,
+    pub(crate) v: bool,
     pub(crate) dpc: u64,
     pub(crate) dscratch0: u64,
     pub(crate) dscratch1: u64,
     /// Selected profile has IALIGN=16 (`rv64imac`). `dpc` then clears only
     /// bit 0 on write (contract D5/D8).
     pub(crate) compressed: bool,
+    /// Hypervisor extension enabled on this hart (`dcsr.v`, `ebreakvs`, `ebreakvu`).
+    pub(crate) hypervisor: bool,
 }
 
 const DEBUGVER: u64 = 4 << 28;
@@ -67,7 +73,8 @@ const MPRVEN: u64 = 1 << 4;
 const NMIP: u64 = 1 << 3;
 const STEP: u64 = 1 << 2;
 const CAUSE_SHIFT: u32 = 6;
-const FIXED_ZERO: u64 = EBREAKVS | EBREAKVU | STEPIE | V | NMIP;
+const FIXED_ZERO_BASE: u64 = STEPIE | NMIP;
+const FIXED_ZERO_NO_H: u64 = EBREAKVS | EBREAKVU | V;
 
 /// Privileged §3.1.14: `dpc` follows the `xepc` IALIGN mask for the
 /// selected profile (contract D5). IALIGN=32 drops bits 1:0; IALIGN=16
@@ -96,29 +103,36 @@ impl Default for HartDebug {
         Self {
             halted: false,
             haltreq: false,
+            ebreakvs: false,
+            ebreakvu: false,
             ebreakm: false,
             ebreaks: false,
             ebreaku: false,
             step: false,
             cause: None,
             prv: PrivilegeMode::Machine,
+            v: false,
             dpc: 0,
             dscratch0: 0,
             dscratch1: 0,
             compressed: false,
+            hypervisor: false,
         }
     }
 }
 
 impl HartDebug {
-    /// True when the `ebreak` bit for `privilege` redirects into Debug Mode.
+    /// True when the `ebreak` bit for `(privilege, virtualized)` redirects into Debug Mode.
     ///
-    /// Debug 1.0 `dcsr.ebreakm`, `ebreaks`, and `ebreaku`. Contract D8.
-    pub(crate) fn ebreak_redirects(&self, privilege: PrivilegeMode) -> bool {
-        match privilege {
-            PrivilegeMode::Machine => self.ebreakm,
-            PrivilegeMode::Supervisor => self.ebreaks,
-            PrivilegeMode::User => self.ebreaku,
+    /// Debug 1.0 §§4.8–4.9: `dcsr.ebreakm`, `ebreaks`, `ebreaku`, `ebreakvs`, and `ebreakvu`.
+    pub(crate) fn ebreak_redirects(&self, privilege: PrivilegeMode, virtualized: bool) -> bool {
+        let v = self.hypervisor && privilege != PrivilegeMode::Machine && virtualized;
+        match (privilege, v) {
+            (PrivilegeMode::Machine, _) => self.ebreakm,
+            (PrivilegeMode::Supervisor, false) => self.ebreaks,
+            (PrivilegeMode::User, false) => self.ebreaku,
+            (PrivilegeMode::Supervisor, true) => self.ebreakvs,
+            (PrivilegeMode::User, true) => self.ebreakvu,
         }
     }
 
@@ -131,6 +145,17 @@ impl HartDebug {
     /// Assemble `dcsr`. Fixed bits are forced on every read.
     pub(crate) fn read_dcsr(&self) -> u64 {
         let mut value = DEBUGVER | STOPCOUNT | STOPTIME | MPRVEN;
+        if self.hypervisor {
+            if self.ebreakvs {
+                value |= EBREAKVS;
+            }
+            if self.ebreakvu {
+                value |= EBREAKVU;
+            }
+            if self.v {
+                value |= V;
+            }
+        }
         if self.ebreakm {
             value |= EBREAKM;
         }
@@ -144,7 +169,8 @@ impl HartDebug {
         if self.step {
             value |= STEP;
         }
-        (value | (self.prv as u64)) & !FIXED_ZERO
+        let fixed_zero = FIXED_ZERO_BASE | if self.hypervisor { 0 } else { FIXED_ZERO_NO_H };
+        (value | (self.prv as u64)) & !fixed_zero
     }
 
     /// Apply a debugger write. `cause` and every fixed bit stay put.
@@ -153,6 +179,15 @@ impl HartDebug {
     /// unsupported encoding may become any supported mode. This hart keeps
     /// the previous mode, the same rule `mstatus.MPP` uses.
     pub(crate) fn write_dcsr(&mut self, value: u64) {
+        if self.hypervisor {
+            self.ebreakvs = value & EBREAKVS != 0;
+            self.ebreakvu = value & EBREAKVU != 0;
+            self.v = value & V != 0;
+        } else {
+            self.ebreakvs = false;
+            self.ebreakvu = false;
+            self.v = false;
+        }
         self.ebreakm = value & EBREAKM != 0;
         self.ebreaks = value & EBREAKS != 0;
         self.ebreaku = value & EBREAKU != 0;

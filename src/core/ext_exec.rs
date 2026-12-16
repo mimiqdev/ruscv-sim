@@ -178,6 +178,7 @@ struct HartExtensionHost<'a> {
     old_branch_taken: bool,
     old_instruction_length: u8,
     old_mstatus: u64,
+    old_vsstatus: u64,
     old_fcsr: u32,
     saved_gprs: UndoRegStack<4>,
     saved_fpr_mask: u32,
@@ -1057,10 +1058,14 @@ impl<'a> HartExtensionHost<'a> {
         if self.core.state.csr.mstatus() != self.old_mstatus {
             self.core.state.csr.restore_mstatus_raw(self.old_mstatus);
         }
+        if self.core.state.csr.vsstatus() != self.old_vsstatus {
+            self.core.state.csr.restore_vsstatus_raw(self.old_vsstatus);
+        }
         if self.core.observation_demand {
             self.core.state.csr.begin_observation(false);
             self.core.state.csr.begin_fp_csr_observation(false);
             self.core.state.fpr.begin_observation(false);
+            self.core.observed_ext_vrf = None;
         }
     }
 
@@ -1070,6 +1075,8 @@ impl<'a> HartExtensionHost<'a> {
         } else if self.ext_state_in_place_undo {
             self.core.ext_states[self.ext_index].rollback_undo();
         }
+        self.core.observed_before_ext = None;
+        self.core.observed_ext_vrf = None;
     }
 
     fn commit_ext_state(&mut self) {
@@ -1111,9 +1118,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
     }
 
     fn fp_state_enabled(&self) -> bool {
-        self.core.state.csr.has_fp()
-            && (self.core.state.csr.mstatus() & crate::csr::mstatus::FS
-                != crate::csr::mstatus::FS_OFF)
+        self.core.state.csr.fp_state_not_off()
     }
 
     fn read_gpr(&self, index: u8) -> u64 {
@@ -1159,6 +1164,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
             .state
             .fpr
             .write(idx, crate::fpu::Fpr::from_bits(bits));
+        self.core.checkpoint_observed_ext_csr_deltas();
         self.core.state.mark_fs_dirty();
     }
 
@@ -1180,6 +1186,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
             .state
             .csr
             .observe_fp_csr_write(super::FpCsrAlias::Fflags, u64::from(next));
+        self.core.checkpoint_observed_ext_csr_deltas();
         self.core.state.mark_fs_dirty();
     }
 
@@ -1209,6 +1216,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
             || self.saved_fpr_mask != 0
             || self.core.state.fcsr.read() != self.old_fcsr
             || self.core.state.csr.mstatus() != self.old_mstatus
+            || self.core.state.csr.vsstatus() != self.old_vsstatus
             || self.core.state.pc != self.old_pc
             || self.core.state.branch_taken != self.old_branch_taken
             || self.ext_state_mutated
@@ -1660,20 +1668,35 @@ impl RiscvCore {
         };
         let desc = ext.descriptor();
 
-        // Centralized `mstatus.VS == Off` gate for VectorVs modules and `mstateen0.C`/`sstateen0.C`
-        // gate for Custom extensions before any callback or side effect (ADR-0005 §2.2.5, Smstateen 1.0).
-        if (desc.tracks_vs() && !self.state.csr.vector_state_enabled())
-            || (self.debug_word.is_none()
-                && matches!(desc.class, crate::ext::ExtensionClass::Custom)
-                && !self.state.csr.custom_state_enabled_at(self.state.privilege))
+        // Centralized `mstatus.VS == Off` gate for VectorVs modules and `mstateen0.C`/`hstateen0.C`/`sstateen0.C`
+        // gate for Custom extensions before any callback or side effect (ADR-0005 §2.2.5, Smstateen 1.0, H 1.0).
+        let trap_cause = if desc.tracks_vs() && !self.state.csr.vector_state_enabled() {
+            Some(ExceptionCause::IllegalInstruction)
+        } else if self.debug_word.is_none()
+            && matches!(desc.class, crate::ext::ExtensionClass::Custom)
         {
+            match self.state.csr.check_custom_state_access(
+                self.state.privilege,
+                self.state.virtualized,
+                0,
+            ) {
+                Ok(()) => None,
+                Err(crate::csr::CsrError::VirtualInstruction(_)) => {
+                    Some(ExceptionCause::VirtualInstruction)
+                }
+                Err(_) => Some(ExceptionCause::IllegalInstruction),
+            }
+        } else {
+            None
+        };
+        if let Some(cause) = trap_cause {
             let illegal_tval = if instruction_length == 2 {
                 u64::from(instruction)
             } else {
                 self.illegal_word_tval(instruction)
             };
             return ExtAttempt::NotRetired(ExtNotRetiredReason::Trap {
-                cause: ExceptionCause::IllegalInstruction,
+                cause,
                 tval: illegal_tval,
                 wrote_ram: false,
                 needs_full_flush: false,
@@ -1717,6 +1740,7 @@ impl RiscvCore {
         let old_branch_taken = self.state.branch_taken;
         let old_instruction_length = self.state.instruction_length;
         let old_mstatus = self.state.csr.mstatus();
+        let old_vsstatus = self.state.csr.vsstatus();
         let old_fcsr = self.state.fcsr.read();
         let ext_state_in_place_undo = self.ext_states[matched.ext_index].supports_in_place_undo();
 
@@ -1765,6 +1789,7 @@ impl RiscvCore {
                 old_branch_taken,
                 old_instruction_length,
                 old_mstatus,
+                old_vsstatus,
                 old_fcsr,
                 saved_gprs: UndoRegStack::new(),
                 saved_fpr_mask: 0,
@@ -2118,6 +2143,7 @@ impl RiscvCore {
             journal.borrow_mut().extend(staged_effects);
         }
 
+        self.record_observed_ext_csr_deltas();
         self.state.csr.apply_side_effects_for(
             exec_outcome.side_effects,
             desc.tracks_xs(),
@@ -2241,7 +2267,11 @@ impl RiscvCore {
                     needs_full_flush,
                     vs_dirty,
                 } => {
+                    self.record_observed_ext_csr_deltas();
                     if vs_dirty && self.state.csr.vector_state_enabled() {
+                        if self.observation_demand {
+                            self.state.csr.ensure_observation(true);
+                        }
                         self.state.csr.mark_vs_dirty();
                         self.state.csr.sync_xs_sd();
                     }

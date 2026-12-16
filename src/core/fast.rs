@@ -1091,6 +1091,9 @@ fn lower_decoded(instr: &DecodedInstruction, len: u8, pc_offset: u8) -> Option<F
 /// accesses in the current state.
 #[inline]
 pub(crate) fn translation_inactive(state: &CoreState) -> bool {
+    if state.effective_data_virtualized() {
+        return false;
+    }
     if state.csr.satp() >> 60 == 0 {
         return true;
     }
@@ -1395,6 +1398,8 @@ impl RiscvCore {
     pub(crate) fn can_run_fast_batch(&self) -> bool {
         self.unresolved_physical_access.is_none()
             && self.physical_permission_checker.is_none()
+            && !self.state.virtualized
+            && !self.state.effective_data_virtualized()
             && !self.observation_demand
             && !self.debug.halted
             && !self.debug.haltreq
