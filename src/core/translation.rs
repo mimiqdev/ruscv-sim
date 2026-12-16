@@ -2290,6 +2290,7 @@ impl RiscvCore {
                     page_shift,
                     perm: pte.permissions(),
                     ad_already_satisfied: true,
+                    committed_ad_update: None,
                     pte_addrs,
                     pte_count,
                 });
@@ -2301,6 +2302,7 @@ impl RiscvCore {
                         page_shift,
                         perm: pte.permissions(),
                         ad_already_satisfied: false,
+                        committed_ad_update: Some((pte_addr, updated)),
                         pte_addrs,
                         pte_count,
                     });
@@ -2466,10 +2468,16 @@ impl RiscvCore {
             let vs_ad_already_satisfied = if updated == pte_value {
                 true
             } else {
-                let write_pte_hpa = if g_mode.is_paged() {
+                let (write_pte_hpa, expected_pte_value) = if g_mode.is_paged() {
                     match self.walk_gstage(&mut *port, g_params, pte_gpa, AccessKind::Store, false)
                     {
-                        Ok(g) => g.hpa,
+                        Ok(g) => {
+                            let expected = match g.committed_ad_update {
+                                Some((g_pte_addr, new_val)) if g_pte_addr == g.hpa => new_val,
+                                _ => pte_value,
+                            };
+                            (g.hpa, expected)
+                        }
                         Err(Walk::GuestPageFault { .. }) => {
                             return Walk::GuestPageFault {
                                 faulting_gpa: pte_gpa,
@@ -2479,11 +2487,29 @@ impl RiscvCore {
                         Err(walk) => return walk,
                     }
                 } else {
-                    pte_hpa
+                    (pte_hpa, pte_value)
                 };
-                match self.update_leaf_ad_checked(&mut *port, write_pte_hpa, pte_value, updated) {
-                    AdUpdate::Committed => false,
-                    AdUpdate::Fault(walk) => return walk,
+                let final_updated = expected_pte_value
+                    | flags::A
+                    | if access == AccessKind::Store {
+                        flags::D
+                    } else {
+                        0
+                    };
+                if final_updated == expected_pte_value {
+                    // The aliased G-stage leaf A/D update at the exact same physical address
+                    // already committed every required A/D bit; no redundant LR/SC needed.
+                    false
+                } else {
+                    match self.update_leaf_ad_checked(
+                        &mut *port,
+                        write_pte_hpa,
+                        expected_pte_value,
+                        final_updated,
+                    ) {
+                        AdUpdate::Committed => false,
+                        AdUpdate::Fault(walk) => return walk,
+                    }
                 }
             };
 
@@ -2794,6 +2820,7 @@ struct GStageWalkOk {
     page_shift: u8,
     perm: PagePermissions,
     ad_already_satisfied: bool,
+    committed_ad_update: Option<(u64, u64)>,
     pte_addrs: [u64; PagingMode::MAX_LEVELS],
     pte_count: usize,
 }

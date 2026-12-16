@@ -1280,3 +1280,113 @@ fn umode_hlv_pointer_masking_selects_henvcfg_for_spvp1_and_hupmm_for_spvp0() {
     assert!(matches!(core.step_outcome(), StepOutcome::TrapEntered(_)));
     assert_eq!(core.read_csr_as_machine(machine::MCAUSE).unwrap(), 13);
 }
+
+#[test]
+fn bounded_extension_h_admission_matches_runtime_charging_and_revalidates_on_disable() {
+    use crate::ext::{
+        CacheBlockOp, ContextStatusClass, EncodingClaim, ExecutionAtomicity, ExtensionClass,
+        ExtensionConfigError, ExtensionDescriptor, ExtensionExecError, ExtensionExecOutcome,
+        ExtensionHost, ExtensionId, ExtensionInstruction, ExtensionState, InstructionKind,
+        IsaExtension, TransactionBudget,
+    };
+    use std::any::Any;
+
+    #[derive(Debug, Clone, Default)]
+    struct DummyState;
+    impl ExtensionState for DummyState {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+        fn clone_box(&self) -> Box<dyn ExtensionState> {
+            Box::new(self.clone())
+        }
+    }
+
+    #[derive(Debug)]
+    struct BoundedCboExt {
+        desc: ExtensionDescriptor,
+    }
+    impl BoundedCboExt {
+        fn new() -> Self {
+            Self {
+                desc: ExtensionDescriptor {
+                    id: ExtensionId::new("test.bounded_cbo", "0.1.0"),
+                    class: ExtensionClass::Custom,
+                    encodings: vec![EncodingClaim {
+                        length: crate::ext::InstructionLength::Len32,
+                        mask: 0x0000_007F,
+                        match_bits: 0x0000_000B, // custom-0
+                        kind: InstructionKind::RegisterCsrData,
+                        atomicity: ExecutionAtomicity::AtomicInstruction,
+                        may_access_memory: true,
+                    }],
+                    csrs: vec![],
+                    budget: TransactionBudget {
+                        max_data_transactions: 8,
+                        max_data_translations: 1,
+                    },
+                    has_state: false,
+                    context_status: ContextStatusClass::None,
+                    program_buffer_eligible: false,
+                },
+            }
+        }
+    }
+    impl IsaExtension for BoundedCboExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.desc
+        }
+
+        fn init_state(&self) -> Box<dyn ExtensionState> {
+            Box::new(DummyState)
+        }
+
+        fn execute(
+            &self,
+            _instr: ExtensionInstruction,
+            host: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            host.execute_cache_block_op(CacheBlockOp::Zero, BASE + 0x100)?;
+            Ok(ExtensionExecOutcome::default())
+        }
+    }
+
+    let (mut core, mem) = new_h_core_with_ram(IsaProfile::Rv64ima, RAM_SIZE);
+    core.set_max_paging_mode(MaxPagingMode::Sv39).unwrap();
+
+    // Under Rv64ima + Sv39 + H, bounded budget is 31 + 30 + 8 = 69 <= 93 -> admitted!
+    core.compose_isa(
+        IsaProfile::Rv64ima,
+        vec![Arc::new(BoundedCboExt::new())],
+        CompositionRoute::Bounded,
+    )
+    .unwrap();
+
+    // Seed non-zero bytes at BASE + 0x100 and execute the custom-0 instruction in M-mode Bare.
+    mem.lock()
+        .unwrap()
+        .write_dword(0x100, 0xDEAD_BEEF_CAFE_BABE)
+        .unwrap();
+    write_insn(&mem, BASE, 0x0000_000B);
+    core.state_mut().privilege = PrivilegeMode::Machine;
+    core.state_mut().virtualized = false;
+    core.state_mut().sync_csr_mode();
+    core.state_mut().pc = BASE;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(mem.lock().unwrap().read_dword(0x100).unwrap(), 0);
+
+    // Disabling H must revalidate the installed bounded registry and reject it (69 > 18 single-stage cap),
+    // leaving H enabled transactionally.
+    let err = core.set_hypervisor(false).unwrap_err();
+    assert!(matches!(
+        err,
+        ExtensionConfigError::TransactionBudgetExceeded { .. }
+    ));
+    assert!(core.hypervisor());
+}

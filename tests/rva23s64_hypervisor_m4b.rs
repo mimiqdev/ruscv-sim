@@ -970,3 +970,130 @@ fn public_elf_hlv_hsv_clint_mmio_and_cbo_zero_gpf_mtval2_native_and_tlm() {
         assert_eq!(res.exit_code, 0, "failed with use_tlm={use_tlm}");
     }
 }
+
+#[test]
+fn public_elf_aliased_vs_and_gstage_leaf_pte_ad_update_succeeds_native_and_tlm() {
+    // Regression test: when the VS-stage leaf PTE and G-stage leaf PTE alias the exact
+    // same physical address (G_L0[10] maps GPA 0xA000 -> G_L0 itself with V|R|W|U|A, D=0,
+    // and VS_L1[0] points to GPA 0xA000 so VS_L0[10] IS G_L0[10]), `hsv.d` must succeed
+    // (setting D=1 in the aliased leaf PTE and writing 42 to G_L0 + 0x7F8) instead of
+    // falsely reporting concurrent PTE modification.
+    const G_ROOT: u64 = BASE + 0x1_0000;
+    const G_L1: u64 = BASE + 0x1_4000;
+    const G_L0: u64 = BASE + 0x1_5000;
+    const VS_ROOT: u64 = BASE + 0x1_6000;
+    const VS_L1: u64 = BASE + 0x1_7000;
+    let hsv_d = |rs2: u32, rs1: u32| -> u32 {
+        (0x37u32 << 25) | (rs2 << 20) | (rs1 << 15) | (4 << 12) | 0x73
+    };
+    let hfence_vvma = 0x2200_0073u32;
+    let hfence_gvma = 0x6200_0073u32;
+
+    let mut code = Vec::new();
+    let pte_br = 0x01u64;
+    let pte_rwua_no_d = 0x57u64; // V|R|W|U|A (D=0!)
+    let pte_rwua_d = 0xD7u64; // V|R|W|U|A|D
+
+    // G-stage Sv39x4:
+    // - GPA 0x8000_0000..0xC000_0000 -> BASE (1 GiB identity leaf so final GPA G_L0+0x7F8 -> HPA G_L0+0x7F8)
+    // - GPA 0x0000_0000..0x0020_0000 -> G_L0
+    // - GPA 0x0000_A000 -> G_L0 itself (V|R|W|U|A, D=0) — aliased leaf PTE!
+    // - GPA 0x0000_6000 -> VS_ROOT (V|R|W|U|A|D)
+    // - GPA 0x0000_7000 -> VS_L1   (V|R|W|U|A|D)
+    push_write_pte(
+        &mut code,
+        5,
+        6,
+        G_ROOT + 2 * 8,
+        ((BASE >> 12) << 10) | pte_rwua_d,
+    );
+    push_write_pte(&mut code, 5, 6, G_ROOT, ((G_L1 >> 12) << 10) | pte_br);
+    push_write_pte(&mut code, 5, 6, G_L1, ((G_L0 >> 12) << 10) | pte_br);
+    push_write_pte(
+        &mut code,
+        5,
+        6,
+        G_L0 + 10 * 8,
+        ((G_L0 >> 12) << 10) | pte_rwua_no_d,
+    );
+    push_write_pte(
+        &mut code,
+        5,
+        6,
+        G_L0 + 6 * 8,
+        ((VS_ROOT >> 12) << 10) | pte_rwua_d,
+    );
+    push_write_pte(
+        &mut code,
+        5,
+        6,
+        G_L0 + 7 * 8,
+        ((VS_L1 >> 12) << 10) | pte_rwua_d,
+    );
+
+    // VS-stage Sv39:
+    // - VS_ROOT[0] -> GPA 0x7000 (VS_L1)
+    // - VS_L1[0]   -> GPA 0xA000 (G_L0 itself, so VS_L0[10] IS G_L0[10]!)
+    push_write_pte(&mut code, 5, 6, VS_ROOT, ((0x7000u64 >> 12) << 10) | pte_br);
+    push_write_pte(&mut code, 5, 6, VS_L1, ((0xA000u64 >> 12) << 10) | pte_br);
+
+    // Configure hgatp = Sv39x4 | G_ROOT, vsatp = Sv39 | 0x6000, hstatus = 0 (SPVP=0 -> VU).
+    push_li64(&mut code, 5, (8u64 << 60) | (G_ROOT >> 12));
+    code.push(csrw(hypervisor::HGATP, 5));
+    push_li64(&mut code, 5, (8u64 << 60) | (0x6000u64 >> 12));
+    code.push(csrw(virtualization::VSATP, 5));
+    code.push(csrw(hypervisor::HSTATUS, 0));
+    code.push(hfence_gvma);
+    code.push(hfence_vvma);
+
+    // Execute hsv.d x6(42), (x10=0xA7F8) -> translates VA 0xA7F8 via aliased G_L0[10]/VS_L0[10]!
+    push_li64(&mut code, 10, 0x0000_A7F8);
+    code.push(addi(6, 0, 42));
+    code.push(hsv_d(6, 10));
+
+    // Verify aliased leaf PTE at G_L0 + 10*8 now has D=1.
+    push_li64(&mut code, 11, G_L0 + 10 * 8);
+    code.push(ld(7, 11, 0));
+    push_li64(&mut code, 12, ((G_L0 >> 12) << 10) | pte_rwua_d);
+    let ok_pte = code.len();
+    code.push(beq(7, 12, 0));
+    push_halt_tohost(&mut code, 3);
+    patch_branch_here(&mut code, ok_pte, beq);
+
+    // Verify stored data at G_L0 + 0x7F8 equals 42.
+    push_li64(&mut code, 11, G_L0 + 0x7F8);
+    code.push(ld(8, 11, 0));
+    let ok_data = code.len();
+    code.push(beq(8, 6, 0));
+    push_halt_tohost(&mut code, 5);
+    patch_branch_here(&mut code, ok_data, beq);
+
+    push_halt_tohost(&mut code, 1);
+
+    let elf_bytes = elf::elf_with_placement(&code, 0, BASE, Some(TOHOST), 0x2_0000);
+    let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
+    for use_tlm in [false, true] {
+        let mut cfg = MachineConfig::new(PlatformKind::Native)
+            .with_hypervisor(true)
+            .with_max_paging_mode(MaxPagingMode::Sv39);
+        cfg.isa = IsaProfile::Rva23Scalar;
+        if use_tlm {
+            cfg.transport = Transport::tlm(Arc::new(ZeroDelayRam::new()));
+        }
+        let res = load_and_run_image_with_config_and_rx(
+            Arc::clone(&image),
+            cfg,
+            Some(100_000),
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            res.exit_code, 0,
+            "aliased PTE failed with use_tlm={use_tlm}"
+        );
+    }
+}

@@ -1012,19 +1012,17 @@ impl RiscvCore {
             self.set_hypervisor_unchecked(enabled);
             return Ok(());
         }
-        if enabled {
-            if let Some(reg) = &self.extensions {
-                crate::ext::oracle::validate_extensions_with_all_capabilities(
-                    self.isa,
-                    self.max_paging_mode,
-                    self.svinval,
-                    self.ssstateen,
-                    self.sscofpmf,
-                    true,
-                    reg.route(),
-                    reg.extensions(),
-                )?;
-            }
+        if let Some(reg) = &self.extensions {
+            crate::ext::oracle::validate_extensions_with_all_capabilities(
+                self.isa,
+                self.max_paging_mode,
+                self.svinval,
+                self.ssstateen,
+                self.sscofpmf,
+                enabled,
+                reg.route(),
+                reg.extensions(),
+            )?;
         }
         self.set_hypervisor_unchecked(enabled);
         Ok(())

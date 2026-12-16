@@ -1736,7 +1736,8 @@ impl RiscvCore {
         }
 
         let max_paging = self.max_paging_mode;
-        let walk_hypervisor = self.state.csr.hypervisor()
+        let configured_hypervisor = self.state.csr.hypervisor();
+        let walk_hypervisor = configured_hypervisor
             && (self.state.csr.hgatp() >> 60) != 0
             && (self.state.virtualized || self.state.effective_data_virtualized());
         let max_walk_transactions =
@@ -1749,7 +1750,7 @@ impl RiscvCore {
             bounded_turn_transaction_limit_for_composition_with_paging_and_hypervisor(
                 self.isa,
                 max_paging,
-                walk_hypervisor,
+                configured_hypervisor,
                 Some(registry.as_ref()),
             )
         });
