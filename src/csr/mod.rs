@@ -1763,9 +1763,9 @@ impl CsrFile {
             if overflowed && (ev & mhpmevent::OF) == 0 {
                 let new_ev = ev | mhpmevent::OF;
                 self.csrs.mhpmevent[i] = new_ev;
-                let old_mip = self.csrs.mip;
-                let new_mip = old_mip | LCOFI_BIT;
-                self.csrs.mip = new_mip;
+                let old_mip = self.mip();
+                self.csrs.mip |= LCOFI_BIT;
+                let new_mip = self.mip();
                 if let Some(writes) = &mut self.observed_writes {
                     writes.push(CsrAccess {
                         addr: machine::MHPMEVENT3 + i as u16,

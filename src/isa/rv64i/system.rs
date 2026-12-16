@@ -490,6 +490,7 @@ pub fn exec_sret(
     state: &mut CoreState,
     _mem: &mut dyn crate::memory::MemoryInterface,
 ) -> Result<u64, ExecuteError> {
+    state.sync_csr_mode();
     let status = state.csr.mstatus();
     match state.privilege {
         PrivilegeMode::User if state.virtualized => {

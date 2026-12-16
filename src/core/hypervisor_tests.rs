@@ -1293,4 +1293,47 @@ fn vs_mode_vsetvli_and_nop_observations_record_vsstatus_and_virtualization() {
     assert!(!hs_commit.virtualized);
     assert!(!hs_commit.next_virtualized);
     assert_ne!(vs_commit, hs_commit);
+
+    // 3. M-mode with stale virtualized=true normalizes before capturing observation snapshot.
+    observed_core.state_mut().pc = 0x4;
+    observed_core.state_mut().privilege = PrivilegeMode::Machine;
+    observed_core.state_mut().virtualized = true;
+    let m_nop = observed_core.step_transition(true);
+    let Some(Observation::Commit(m_commit)) = m_nop.observation else {
+        panic!("expected Commit observation for M-mode NOP");
+    };
+    assert!(!m_commit.virtualized);
+    assert!(!m_commit.next_virtualized);
+
+    // 4. Counter overflow observation includes pending virtual interrupts from hvip in MIP.
+    let mem2 = Arc::new(Mutex::new(SimpleMemory::new(0x10000)));
+    mem2.lock().unwrap().write_word(0x0, 0x0000_000F).unwrap(); // fence
+    let mut hpm_core = RiscvCore::new(mem2.clone(), mem2);
+    hpm_core.set_hypervisor(true).unwrap();
+    hpm_core.set_sscofpmf(true).unwrap();
+    hpm_core.reset(0x0, 0x0);
+    hpm_core
+        .write_csr_as_machine(hypervisor::HVIP, 0x444)
+        .unwrap();
+    hpm_core
+        .write_csr_as_machine(machine::MHPMEVENT3, crate::csr::mhpmevent::EVENT_FENCE)
+        .unwrap();
+    hpm_core
+        .write_csr_as_machine(machine::MHPMCOUNTER3, u64::MAX)
+        .unwrap();
+    hpm_core.state_mut().privilege = PrivilegeMode::User;
+    hpm_core.state_mut().virtualized = true;
+    hpm_core.state_mut().sync_csr_mode();
+    let hpm_tr = hpm_core.step_transition(true);
+    let Some(Observation::Commit(hpm_commit)) = hpm_tr.observation else {
+        panic!("expected Commit observation for HPM overflow fence");
+    };
+    let mip_obs = hpm_commit
+        .effects
+        .csr
+        .iter()
+        .find(|c| c.addr == machine::MIP)
+        .expect("CommitRecord must record MIP update on counter overflow");
+    assert_eq!(mip_obs.old_value, Some(0x444));
+    assert_eq!(mip_obs.new_value, 0x2444);
 }

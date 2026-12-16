@@ -915,6 +915,23 @@ fn public_component_apis_sync_virtualized_mode_for_system_and_trap_handler() {
     assert_eq!(state.pc, 0x2000);
     assert!(state.virtualized);
 
+    // 3b. Direct `exec_sret` helper must also synchronize virtualization and use vsepc/vsstatus.
+    let mut state_sret = CoreState::default();
+    state_sret.csr.set_hypervisor(true);
+    state_sret.csr.write(supervisor::SEPC, 0x1000).unwrap();
+    state_sret.csr.write(virtualization::VSEPC, 0x2000).unwrap();
+    state_sret
+        .csr
+        .write(virtualization::VSSTATUS, mstatus::SPP | mstatus::SPIE)
+        .unwrap();
+    state_sret.privilege = PrivilegeMode::Supervisor;
+    state_sret.virtualized = true;
+    let sret_pc =
+        ruscv_sim::isa::rv64i::system::exec_sret(&sret_instr, &mut state_sret, &mut mem).unwrap();
+    assert_eq!(sret_pc, 0x2000);
+    assert_eq!(state_sret.privilege, PrivilegeMode::Supervisor);
+    assert!(state_sret.virtualized);
+
     // 4. Delegated VU ECALL through TrapHandler::handle_trap_checked must enter vstvec (0x2000).
     let mut state2 = CoreState::default();
     state2.csr.set_hypervisor(true);

@@ -272,12 +272,21 @@ impl CoreState {
     }
 
     /// Synchronizes `self.csr`'s mirrored privilege and virtualization flags from
-    /// `self.privilege` and `self.virtualized` (sets privilege before virtualization
-    /// so `PrivilegeMode::Machine` always forces `V = false`).
+    /// `self.privilege` and `self.virtualized`. When `H` is disabled, preserves
+    /// any caller-supplied `self.csr` privilege (existing non-H component tests)
+    /// and clears virtualization; when `H` is enabled, updates privilege before
+    /// virtualization so `PrivilegeMode::Machine` always forces `V = false`.
     pub fn sync_csr_mode(&mut self) {
-        self.csr.set_privilege(self.privilege);
+        if !self.csr.hypervisor() {
+            self.virtualized = false;
+            self.csr.set_virtualized(false);
+            return;
+        }
+        if self.privilege != PrivilegeMode::Machine {
+            self.csr.set_privilege(self.privilege);
+        }
         self.csr.set_virtualized(self.virtualized);
-        if self.privilege == PrivilegeMode::Machine || !self.csr.hypervisor() {
+        if self.csr.get_privilege() == PrivilegeMode::Machine {
             self.virtualized = false;
         }
     }
@@ -2147,6 +2156,10 @@ impl RiscvCore {
     /// facts. There is no observer callback during this call. Delivery is an
     /// outer operation on the returned immutable observation.
     pub fn step_transition(&mut self, observe: bool) -> HartTransition {
+        if !self.hypervisor || self.state.privilege == PrivilegeMode::Machine {
+            self.state.virtualized = false;
+            self.state.csr.set_virtualized(false);
+        }
         let before = observe.then(|| self.state.clone());
         let before_pc = self.state.pc;
         let before_privilege = self.state.privilege;
