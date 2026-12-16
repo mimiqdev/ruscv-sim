@@ -406,7 +406,11 @@ def run_m4a_diff(
     # (or signature mismatch), never via NoProgress / simulator-error / timeout.
     neg_res = run_ruscv_signature(sim_bin, elf, neg_sig, hypervisor=False)
     neg_check_res = neg_res
-    if neg_res.stderr.strip() == "Error: --signature requested, but no signature data was produced":
+    if (
+        neg_res.returncode == 1
+        and neg_res.stderr.strip()
+        == "Error: --signature requested, but no signature data was produced"
+    ):
         neg_check_res = run_ruscv_signature(sim_bin, elf, None, hypervisor=False)
     neg_outcome = classify_cli_output(
         neg_check_res.stdout,

@@ -369,6 +369,92 @@ class PrivM4ASailDiffTests(unittest.TestCase):
             sim.write_bytes(b"00000000000000ab\r\n00000000000000cd\r\n")
             self.assertEqual(m4a.compare_signatures(ref, sim, expected_words=2), (False, 0))
 
+    def test_negative_control_retry_rejects_signal_and_non_one_exit_code(self) -> None:
+        import tempfile
+
+        for bad_rc in (-15, 2):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                sail_bin = root / "tools/sail/bin/sail_riscv_sim"
+                gcc_bin = root / "tools/gcc/bin/riscv64-unknown-elf-gcc"
+                sail_bin.parent.mkdir(parents=True)
+                gcc_bin.parent.mkdir(parents=True)
+                sail_bin.write_text("", encoding="utf-8")
+                gcc_bin.write_text("", encoding="utf-8")
+                sim_bin = root / "sim"
+                sim_bin.write_text("", encoding="utf-8")
+
+                def fake_run_command(cmd: list[str], **_kwargs: object) -> mock.Mock:
+                    if "--version" in cmd:
+                        return mock.Mock(returncode=0, stdout="0.17.1\n", stderr="")
+                    return mock.Mock(returncode=0, stdout="{}", stderr="")
+
+                def fake_sail(_sail: Path, _cfg: Path, _elf: Path, sig: Path) -> None:
+                    sig.write_text(
+                        "0000000000000001\n" * m4a.EXPECTED_M4A_SIGNATURE_WORDS,
+                        encoding="utf-8",
+                    )
+
+                ruscv_calls: list[tuple[bool, Path | None]] = []
+
+                def fake_ruscv(
+                    _sim: Path,
+                    _elf: Path,
+                    sig_path: Path | None,
+                    *,
+                    hypervisor: bool = True,
+                    **_kwargs: object,
+                ) -> mock.Mock:
+                    ruscv_calls.append((hypervisor, sig_path))
+                    if hypervisor:
+                        assert sig_path is not None
+                        sig_path.write_text(
+                            "0000000000000001\n" * m4a.EXPECTED_M4A_SIGNATURE_WORDS,
+                            encoding="utf-8",
+                        )
+                        return mock.Mock(
+                            returncode=0,
+                            stdout=(
+                                "========== Execution Result ==========\n"
+                                "Exit Code:  0\n"
+                                "Cycles:     10\n"
+                                "Final PC:   0x0000000080000000\n"
+                                "Status:     SUCCESS\n"
+                                "=====================================\n"
+                            ),
+                            stderr="",
+                        )
+                    return mock.Mock(
+                        returncode=bad_rc,
+                        stdout="",
+                        stderr="Error: --signature requested, but no signature data was produced\n",
+                    )
+
+                with (
+                    mock.patch.object(
+                        m4a, "load_pins", return_value={"sail": {"version": "0.17.1"}}
+                    ),
+                    mock.patch.object(
+                        m4a,
+                        "provision_all",
+                        return_value={
+                            "workdir": root,
+                            "sail_bin": sail_bin.parent,
+                            "gcc_bin": gcc_bin.parent,
+                        },
+                    ),
+                    mock.patch.object(m4a, "run_command", side_effect=fake_run_command),
+                    mock.patch.object(m4a, "derive_priv_m4a_sail_config", return_value={}),
+                    mock.patch.object(m4a, "compile_guest"),
+                    mock.patch.object(m4a, "run_sail_signature", side_effect=fake_sail),
+                    mock.patch.object(m4a, "run_ruscv_signature", side_effect=fake_ruscv),
+                ):
+                    with self.assertRaises(AssertionError):
+                        m4a.run_m4a_diff(root, sim_bin, skip_provision=True)
+                # Must NOT retry negative control when exit code != 1 (only 1 pos + 1 neg call).
+                self.assertEqual(len(ruscv_calls), 2)
+                self.assertFalse((root / "diff_m4a" / "report.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

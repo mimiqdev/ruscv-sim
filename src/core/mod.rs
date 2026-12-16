@@ -1013,7 +1013,7 @@ impl RiscvCore {
                     Some(updated.composed_misa()),
                     updated.has_vector_vs(),
                     updated.has_custom_extensions(),
-                    self.compute_xs_bits(),
+                    self.compute_xs_bits_split(),
                 );
                 self.extensions = Some(updated);
             }
@@ -1114,9 +1114,9 @@ impl RiscvCore {
                 }),
                 reg.has_vector_vs(),
                 reg.has_custom_extensions(),
-                self.compute_xs_bits(),
+                self.compute_xs_bits_split(),
             ),
-            None => (None, false, false, 0),
+            None => (None, false, false, (0, 0)),
         };
         self.state
             .csr
@@ -1150,32 +1150,43 @@ impl RiscvCore {
         crate::ext::ExtensionStatus::from_bits(u64::from(self.compute_xs_bits()))
     }
 
-    fn compute_xs_bits_from(
+    fn compute_xs_bits_split_from(
         extensions: Option<&Arc<crate::ext::ExtensionRegistry>>,
         ext_states: &[Box<dyn crate::ext::ExtensionState>],
-    ) -> u8 {
+    ) -> (u8, u8) {
         let Some(reg) = extensions else {
-            return 0;
+            return (0, 0);
         };
         if !reg.has_xs_extensions() {
-            return 0;
+            return (0, 0);
         }
-        let mut agg = crate::ext::ExtensionStatus::Off;
+        let mut non_custom = crate::ext::ExtensionStatus::Off;
+        let mut custom = crate::ext::ExtensionStatus::Off;
         for (ext, state) in reg.extensions().iter().zip(ext_states.iter()) {
-            if ext.descriptor().tracks_xs() {
-                agg = agg.aggregate(state.xs_status());
+            let desc = ext.descriptor();
+            if desc.tracks_xs() {
+                if matches!(desc.class, crate::ext::ExtensionClass::Custom) {
+                    custom = custom.aggregate(state.xs_status());
+                } else {
+                    non_custom = non_custom.aggregate(state.xs_status());
+                }
             }
         }
-        agg as u8
+        (non_custom as u8, custom as u8)
+    }
+
+    pub(crate) fn compute_xs_bits_split(&self) -> (u8, u8) {
+        Self::compute_xs_bits_split_from(self.extensions.as_ref(), &self.ext_states)
     }
 
     pub(crate) fn compute_xs_bits(&self) -> u8 {
-        Self::compute_xs_bits_from(self.extensions.as_ref(), &self.ext_states)
+        let (non_custom, custom) = self.compute_xs_bits_split();
+        non_custom.max(custom)
     }
 
     pub(crate) fn sync_extension_xs(&mut self) {
-        let xs_bits = self.compute_xs_bits();
-        self.state.csr.set_xs_bits(xs_bits);
+        let (non_custom, custom) = self.compute_xs_bits_split();
+        self.state.csr.set_xs_bits_split(non_custom, custom);
     }
 
     pub(crate) fn sync_csr_extension_metadata(&mut self) {
@@ -1216,7 +1227,7 @@ impl RiscvCore {
             .extensions
             .as_ref()
             .is_some_and(|reg| reg.has_custom_extensions());
-        let expected_xs = self.compute_xs_bits();
+        let expected_xs = self.compute_xs_bits_split();
         if !self.state.csr.extension_layout_matches(
             expected_misa,
             expected_vs,
@@ -1234,8 +1245,10 @@ impl RiscvCore {
                 self.max_paging_mode,
                 self.pointer_masking,
             );
-        } else if self.state.csr.xs_bits() != expected_xs {
-            self.state.csr.set_xs_bits(expected_xs);
+        } else if self.state.csr.xs_bits_split() != expected_xs {
+            self.state
+                .csr
+                .set_xs_bits_split(expected_xs.0, expected_xs.1);
         }
         if force_sanitize || self.state.csr.max_paging_mode() != self.max_paging_mode {
             self.state.csr.set_max_paging_mode(self.max_paging_mode);
@@ -1370,10 +1383,16 @@ impl RiscvCore {
                     let is_vsstatus = csr.hypervisor()
                         && (addr == crate::csr::virtualization::VSSTATUS
                             || (effective_v && addr == crate::csr::supervisor::SSTATUS));
-                    let live_xs = if is_vsstatus && !csr.guest_custom_xs_visible() {
-                        0
+                    let (live_non_custom, live_custom) =
+                        Self::compute_xs_bits_split_from(extensions, ext_states);
+                    let live_xs = if is_vsstatus {
+                        if csr.guest_custom_xs_visible() {
+                            live_non_custom.max(live_custom)
+                        } else {
+                            live_non_custom
+                        }
                     } else {
-                        Self::compute_xs_bits_from(extensions, ext_states)
+                        live_non_custom.max(live_custom)
                     };
                     let stored_xs = if is_vsstatus {
                         csr.guest_xs_bits()
@@ -4139,9 +4158,9 @@ impl RiscvCore {
                 }),
                 reg.has_vector_vs(),
                 reg.has_custom_extensions(),
-                self.compute_xs_bits(),
+                self.compute_xs_bits_split(),
             ),
-            None => (None, false, false, 0),
+            None => (None, false, false, (0, 0)),
         };
         self.state
             .csr

@@ -2258,3 +2258,231 @@ fn guest_vsstatus_xs_and_sd_respect_stateen_c_gates_and_read_side_effect_order()
         0
     );
 }
+
+#[test]
+fn draft_and_mixed_xs_extensions_preserve_guest_vsstatus_visibility_when_stateen_c_clear() {
+    use crate::core::observation::Observation;
+    use crate::ext::{CsrAccessContext, CsrWriteOutcome, ExtensionStatus};
+    use crate::memory::MemoryInterface;
+
+    const DRAFT_CSR: u16 = 0x001;
+    const CUSTOM_CSR: u16 = 0x800;
+
+    #[derive(Clone, Debug)]
+    struct SimpleXsState {
+        val: u64,
+    }
+
+    impl ExtensionState for SimpleXsState {
+        fn clone_box(&self) -> Box<dyn ExtensionState> {
+            Box::new(self.clone())
+        }
+
+        fn xs_status(&self) -> ExtensionStatus {
+            if self.val == 0 {
+                ExtensionStatus::Initial
+            } else {
+                ExtensionStatus::Dirty
+            }
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    #[derive(Debug)]
+    struct SimpleXsExt {
+        desc: ExtensionDescriptor,
+        csr_addr: u16,
+    }
+
+    impl IsaExtension for SimpleXsExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.desc
+        }
+
+        fn init_state(&self) -> Box<dyn ExtensionState> {
+            Box::new(SimpleXsState { val: 0 })
+        }
+
+        fn inspect_csr(
+            &self,
+            state: &dyn ExtensionState,
+            addr: u16,
+            _ctx: CsrAccessContext,
+        ) -> Result<u64, crate::csr::CsrError> {
+            if addr == self.csr_addr {
+                Ok(state.as_any().downcast_ref::<SimpleXsState>().unwrap().val)
+            } else {
+                Err(crate::csr::CsrError::InvalidAddress(addr))
+            }
+        }
+
+        fn write_csr(
+            &self,
+            state: &mut dyn ExtensionState,
+            addr: u16,
+            value: u64,
+            _ctx: CsrAccessContext,
+        ) -> Result<CsrWriteOutcome, crate::csr::CsrError> {
+            if addr == self.csr_addr {
+                let st = state.as_any_mut().downcast_mut::<SimpleXsState>().unwrap();
+                st.val = value;
+                Ok(CsrWriteOutcome {
+                    new_value: value,
+                    side_effects: crate::csr::CsrSideEffects {
+                        xs_status_changed: true,
+                        ..crate::csr::CsrSideEffects::default()
+                    },
+                })
+            } else {
+                Err(crate::csr::CsrError::InvalidAddress(addr))
+            }
+        }
+    }
+
+    let make_draft = || {
+        Arc::new(SimpleXsExt {
+            desc: ExtensionDescriptor {
+                id: ExtensionId::new("draft.xs", "1.0"),
+                class: ExtensionClass::StandardOrDraft {
+                    spec_name: "Zdraftxs".to_string(),
+                    spec_version: "0.1".to_string(),
+                    ratified: false,
+                    misa_bit: None,
+                },
+                encodings: vec![],
+                csrs: vec![CsrRange::single(DRAFT_CSR)],
+                has_state: true,
+                context_status: ContextStatusClass::UserCustomXs,
+                program_buffer_eligible: false,
+                budget: TransactionBudget::ZERO,
+            },
+            csr_addr: DRAFT_CSR,
+        })
+    };
+    let make_custom = || {
+        Arc::new(SimpleXsExt {
+            desc: ExtensionDescriptor {
+                id: ExtensionId::new("custom.xs", "1.0"),
+                class: ExtensionClass::Custom,
+                encodings: vec![],
+                csrs: vec![CsrRange::single(CUSTOM_CSR)],
+                has_state: true,
+                context_status: ContextStatusClass::UserCustomXs,
+                program_buffer_eligible: false,
+                budget: TransactionBudget::ZERO,
+            },
+            csr_addr: CUSTOM_CSR,
+        })
+    };
+
+    // 1. Draft-only: rv64ima + H + Ssstateen (mstateen0.C = 0, hstateen0.C = 0).
+    //    VS-mode `csrrwi x0, 0x001, 1` must retire, dirty both mstatus.XS and vsstatus.XS,
+    //    and record VSSTATUS in the commit observation.
+    let mem = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    let csrrwi_x0_draft_1 = (u32::from(DRAFT_CSR) << 20) | (1u32 << 15) | (0b101u32 << 12) | 0x73;
+    mem.lock()
+        .unwrap()
+        .write_word(0x0, csrrwi_x0_draft_1)
+        .unwrap();
+    let mut core = RiscvCore::new(mem.clone(), mem);
+    core.set_isa_profile(IsaProfile::Rv64ima).unwrap();
+    core.set_ssstateen(true).unwrap();
+    core.set_hypervisor(true).unwrap();
+    core.set_extensions(vec![make_draft()], CompositionRoute::Bounded)
+        .unwrap();
+    core.reset(0x0, 0x0);
+    core.write_csr_as_machine(machine::MSTATEEN0, 0).unwrap();
+    core.write_csr_as_machine(hypervisor::HSTATEEN0, 0).unwrap();
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().virtualized = true;
+    core.state_mut().sync_csr_mode();
+    let tr = core.step_transition(true);
+    let Some(Observation::Commit(c)) = tr.observation else {
+        panic!("expected Commit for VS csrrwi x0, 0x001, 1 on draft extension");
+    };
+    assert_eq!(core.read_csr(DRAFT_CSR).unwrap(), 1);
+    assert_eq!(
+        core.read_csr_as_machine(machine::MSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
+        mstatus::XS_DIRTY | mstatus::SD
+    );
+    assert_eq!(
+        core.read_csr_as_machine(virtualization::VSSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
+        mstatus::XS_DIRTY | mstatus::SD
+    );
+    assert_eq!(
+        core.read_csr(supervisor::SSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
+        mstatus::XS_DIRTY | mstatus::SD
+    );
+    let addrs: Vec<u16> = c.effects.csr.iter().map(|w| w.addr).collect();
+    assert_eq!(
+        addrs,
+        vec![
+            DRAFT_CSR,
+            machine::MSTATUS,
+            virtualization::VSSTATUS,
+            machine::MINSTRET,
+            machine::MCYCLE,
+        ]
+    );
+
+    // 2. Mixed (StandardOrDraft = Initial, Custom = Dirty) with mstateen0.C = 1, hstateen0.C = 0:
+    //    host mstatus shows Dirty+SD, while guest vsstatus/sstatus shows Initial (SD=0) without
+    //    leaking the inaccessible Dirty custom extension.
+    let mem2 = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    let mut mixed = RiscvCore::new(mem2.clone(), mem2);
+    mixed.set_isa_profile(IsaProfile::Rv64ima).unwrap();
+    mixed.set_ssstateen(true).unwrap();
+    mixed.set_hypervisor(true).unwrap();
+    mixed
+        .set_extensions(vec![make_draft(), make_custom()], CompositionRoute::Bounded)
+        .unwrap();
+    mixed.reset(0x0, 0x0);
+    mixed
+        .write_csr_as_machine(machine::MSTATEEN0, crate::csr::stateen::C)
+        .unwrap();
+    mixed
+        .write_csr_as_machine(hypervisor::HSTATEEN0, 0)
+        .unwrap();
+    mixed.state_mut().privilege = PrivilegeMode::Supervisor;
+    mixed.state_mut().virtualized = false;
+    mixed.state_mut().sync_csr_mode();
+    mixed.write_csr(CUSTOM_CSR, 99).unwrap();
+
+    assert_eq!(
+        mixed.read_csr_as_machine(machine::MSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
+        mstatus::XS_DIRTY | mstatus::SD
+    );
+    assert_eq!(
+        mixed.read_csr_as_machine(virtualization::VSSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
+        mstatus::XS_INITIAL
+    );
+    mixed.state_mut().virtualized = true;
+    mixed.state_mut().sync_csr_mode();
+    assert_eq!(
+        mixed.read_csr(supervisor::SSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
+        mstatus::XS_INITIAL
+    );
+
+    // Enabling hstateen0.C exposes the Dirty custom extension to guest; clearing hides it again.
+    mixed
+        .write_csr_as_machine(hypervisor::HSTATEEN0, crate::csr::stateen::C)
+        .unwrap();
+    assert_eq!(
+        mixed.read_csr(supervisor::SSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
+        mstatus::XS_DIRTY | mstatus::SD
+    );
+    mixed
+        .write_csr_as_machine(hypervisor::HSTATEEN0, 0)
+        .unwrap();
+    assert_eq!(
+        mixed.read_csr(supervisor::SSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
+        mstatus::XS_INITIAL
+    );
+}

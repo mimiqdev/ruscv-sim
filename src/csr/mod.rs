@@ -886,9 +886,11 @@ pub struct CsrFile {
     has_vector_vs: bool,
     /// True when at least one `ExtensionClass::Custom` extension is installed on the Hart.
     has_custom_extension: bool,
-    /// Cached 2-bit `mstatus.XS` aggregate (`0=Off`, `1=Initial`, `2=Clean`, `3=Dirty`),
-    /// kept synchronized by the Hart from `RiscvCore::ext_states`.
-    xs_bits: u8,
+    /// Cached 2-bit `mstatus.XS` aggregates (`0=Off`, `1=Initial`, `2=Clean`, `3=Dirty`)
+    /// split between non-custom (`StandardOrDraft`) and `Custom` extensions so guest
+    /// `vsstatus.XS`/`SD` only hides `Custom` state when `mstateen0.C`/`hstateen0.C` is 0.
+    xs_bits_non_custom: u8,
+    xs_bits_custom: u8,
     /// Installed ISA profile mirrored from the Hart for O(1) control-plane sync checks.
     installed_isa: Option<crate::isa::IsaProfile>,
     /// Maximum supported virtual-memory paging mode enforced by `satp.MODE` WARL.
@@ -934,7 +936,8 @@ impl CsrFile {
             composed_misa: None,
             has_vector_vs: false,
             has_custom_extension: false,
-            xs_bits: 0,
+            xs_bits_non_custom: 0,
+            xs_bits_custom: 0,
             installed_isa: None,
             max_paging_mode: crate::isa::MaxPagingMode::Sv39,
             pmp_entries: crate::isa::PmpEntries::Disabled,
@@ -991,12 +994,13 @@ impl CsrFile {
         composed_misa: Option<u64>,
         has_vector_vs: bool,
         has_custom_extension: bool,
-        xs_bits: u8,
+        xs_bits: (u8, u8),
     ) {
         self.composed_misa = composed_misa;
         self.has_vector_vs = has_vector_vs;
         self.has_custom_extension = has_custom_extension;
-        self.xs_bits = xs_bits & 0b11;
+        self.xs_bits_non_custom = xs_bits.0 & 0b11;
+        self.xs_bits_custom = xs_bits.1 & 0b11;
         if composed_misa.is_some() {
             self.csrs.misa = self.effective_misa();
         }
@@ -1029,13 +1033,20 @@ impl CsrFile {
     /// Cached 2-bit `mstatus.XS` status (`0=Off`, `1=Initial`, `2=Clean`, `3=Dirty`).
     #[inline]
     pub(crate) fn xs_bits(&self) -> u8 {
-        self.xs_bits
+        self.xs_bits_non_custom.max(self.xs_bits_custom)
     }
 
-    /// Updates the cached 2-bit `mstatus.XS` field and re-synthesizes `mstatus.XS`/`SD`.
+    /// Cached `(non_custom_xs, custom_xs)` 2-bit aggregates.
     #[inline]
-    pub(crate) fn set_xs_bits(&mut self, bits: u8) {
-        self.xs_bits = bits & 0b11;
+    pub(crate) fn xs_bits_split(&self) -> (u8, u8) {
+        (self.xs_bits_non_custom, self.xs_bits_custom)
+    }
+
+    /// Updates cached `(non_custom_xs, custom_xs)` aggregates and re-synthesizes `mstatus`/`vsstatus`.
+    #[inline]
+    pub(crate) fn set_xs_bits_split(&mut self, non_custom: u8, custom: u8) {
+        self.xs_bits_non_custom = non_custom & 0b11;
+        self.xs_bits_custom = custom & 0b11;
         self.sync_xs_sd();
     }
 
@@ -1138,9 +1149,9 @@ impl CsrFile {
     #[inline]
     pub(crate) fn guest_xs_bits(&self) -> u8 {
         if self.guest_custom_xs_visible() {
-            self.xs_bits
+            self.xs_bits_non_custom.max(self.xs_bits_custom)
         } else {
-            0
+            self.xs_bits_non_custom
         }
     }
 
@@ -2542,10 +2553,11 @@ impl CsrFile {
         if (value & mstatus::MPP) >> mstatus::MPP_SHIFT == 2 {
             next = (next & !mstatus::MPP) | (old & mstatus::MPP);
         }
-        let xs_bits = u64::from(self.xs_bits & 0b11) << mstatus::XS_SHIFT;
+        let host_xs = self.xs_bits();
+        let xs_bits = u64::from(host_xs & 0b11) << mstatus::XS_SHIFT;
         next | mstatus::XLEN_FIELDS
             | xs_bits
-            | Self::sd_field(self.fp_enabled, self.has_vector_vs(), next, self.xs_bits)
+            | Self::sd_field(self.fp_enabled, self.has_vector_vs(), next, host_xs)
     }
 
     /// The read-only `SD` bit implied by `FS`, Hart-owned `VS`, and synthesized `XS`.

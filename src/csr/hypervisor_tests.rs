@@ -252,7 +252,7 @@ fn h_and_vs_csr_masks_aliasing_hgatp_henvcfg_hstateen_and_vstimecmp() {
         .unwrap();
 
     // hstateen0 masked by mstateen0; sstateen0 in V=1 masked by mstateen0 & hstateen0.
-    csr.set_extension_layout(None, false, true, 0);
+    csr.set_extension_layout(None, false, true, (0, 0));
     csr.write(
         machine::MSTATEEN0,
         stateen::SE0 | stateen::ENVCFG | stateen::C,
