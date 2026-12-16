@@ -1525,6 +1525,10 @@ impl RiscvCore {
     }
 
     pub(crate) fn record_observed_ext_csr_deltas(&mut self) {
+        self.record_observed_ext_csr_deltas_skipping(None);
+    }
+
+    pub(crate) fn record_observed_ext_csr_deltas_skipping(&mut self, skip_addr: Option<u16>) {
         if !self.observation_demand {
             return;
         }
@@ -1540,7 +1544,9 @@ impl RiscvCore {
         if !ext_csrs.is_empty() {
             self.state.csr.ensure_observation(true);
             for access in ext_csrs {
-                self.state.csr.record_observed_write_if_absent(access);
+                if Some(access.addr) != skip_addr {
+                    self.state.csr.record_observed_write(access);
+                }
             }
         }
         self.observed_ext_vrf = Some(ext_vrf);
@@ -3554,7 +3560,7 @@ impl RiscvCore {
                     new_value: outcome.new_value,
                     wrote: true,
                 });
-                self.record_observed_ext_csr_deltas();
+                self.record_observed_ext_csr_deltas_skipping(Some(csr_addr));
                 if !read_phase_vrf.is_empty() {
                     let mut combined = read_phase_vrf;
                     if let Some(write_vrf) = self.observed_ext_vrf.take() {

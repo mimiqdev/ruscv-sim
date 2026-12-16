@@ -402,7 +402,7 @@ impl TrapHandler {
         let cause_value = trap.cause_code();
         let trap_value = match trap {
             Trap::Exception(cause) => cause.mtval(tval),
-            Trap::Interrupt(_) => tval,
+            Trap::Interrupt(_) => 0,
         };
         let data_v = state.effective_data_virtualized();
         let is_gva = hypervisor

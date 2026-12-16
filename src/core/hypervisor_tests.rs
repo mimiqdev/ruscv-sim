@@ -2602,6 +2602,9 @@ fn combined_read_write_ext_csr_orders_read_side_effect_before_explicit_write() {
                         return Err(crate::csr::CsrError::InvalidAddress(addr));
                     }
                     st.data = value;
+                    if value == 0x42 {
+                        st.reads += 10;
+                    }
                     Ok(CsrWriteOutcome {
                         new_value: value,
                         side_effects: crate::csr::CsrSideEffects::default(),
@@ -2652,7 +2655,8 @@ fn combined_read_write_ext_csr_orders_read_side_effect_before_explicit_write() {
     core.state_mut().sync_csr_mode();
     core.state_mut().regs[1] = 0x42;
 
-    // 1. Combined read+write records read-phase 0x801 BEFORE explicit 0x800 write.
+    // 1. Combined read+write records read-phase 0x801 (0->1), explicit 0x800 (0->0x42),
+    //    AND write-phase 0x801 (1->11) in exact execution order.
     let tr = core.step_transition(true);
     let Some(Observation::Commit(c)) = tr.observation else {
         panic!("expected Commit for csrrw x5, 0x800, x1");
@@ -2660,12 +2664,20 @@ fn combined_read_write_ext_csr_orders_read_side_effect_before_explicit_write() {
     let addrs: Vec<u16> = c.effects.csr.iter().map(|w| w.addr).collect();
     assert_eq!(
         addrs,
-        vec![CSR_READ_COUNT, CSR_DATA, machine::MINSTRET, machine::MCYCLE]
+        vec![
+            CSR_READ_COUNT,
+            CSR_DATA,
+            CSR_READ_COUNT,
+            machine::MINSTRET,
+            machine::MCYCLE
+        ]
     );
     assert_eq!(c.effects.csr[0].old_value, Some(0));
     assert_eq!(c.effects.csr[0].new_value, 1);
     assert_eq!(c.effects.csr[1].old_value, Some(0));
     assert_eq!(c.effects.csr[1].new_value, 0x42);
+    assert_eq!(c.effects.csr[2].old_value, Some(1));
+    assert_eq!(c.effects.csr[2].new_value, 11);
 
     // 2. Suppressed read (rd=x0) does NOT emit 0x801 and preserves old_value: None on 0x800.
     core.state_mut().regs[1] = 0x77;
@@ -2677,7 +2689,7 @@ fn combined_read_write_ext_csr_orders_read_side_effect_before_explicit_write() {
     assert_eq!(addrs2, vec![CSR_DATA, machine::MINSTRET, machine::MCYCLE]);
     assert_eq!(c2.effects.csr[0].old_value, None);
     assert_eq!(c2.effects.csr[0].new_value, 0x77);
-    assert_eq!(core.read_csr_as_machine(CSR_READ_COUNT).unwrap(), 1);
+    assert_eq!(core.read_csr_as_machine(CSR_READ_COUNT).unwrap(), 11);
 
     // 3. Failing write rolls back read-phase 0x801 increment and emits no extension CSR writes.
     core.state_mut().regs[1] = 0xDEAD;
@@ -2686,7 +2698,7 @@ fn combined_read_write_ext_csr_orders_read_side_effect_before_explicit_write() {
     let Some(Observation::Trap(t3)) = tr3.observation else {
         panic!("expected Trap when write_csr fails");
     };
-    assert_eq!(core.read_csr_as_machine(CSR_READ_COUNT).unwrap(), 1);
+    assert_eq!(core.read_csr_as_machine(CSR_READ_COUNT).unwrap(), 11);
     assert_eq!(core.read_csr_as_machine(CSR_DATA).unwrap(), 0x77);
     assert!(
         !t3.effects
@@ -2859,4 +2871,54 @@ fn guest_mode_sinval_vma_and_cbo_enforce_virtualization_gates_and_suppress_denie
         ));
     }
     assert_eq!(mem.lock().unwrap().read_dword(0x2000).unwrap(), 0);
+
+    // 5. Direct TrapHandler::handle_trap_checked normalizes interrupt tval to 0 for HS and VS delivery.
+    let mut handler = crate::core::TrapHandler::new();
+    let mut state = CoreState::default();
+    state.csr.set_hypervisor(true);
+    state
+        .csr
+        .write_as_machine(machine::MIDELEG, 1 << 2)
+        .unwrap();
+    state.csr.write_as_machine(hypervisor::HIDELEG, 0).unwrap();
+    state
+        .csr
+        .write_as_machine(supervisor::STVEC, 0x4000)
+        .unwrap();
+    state.privilege = PrivilegeMode::Supervisor;
+    state.virtualized = true;
+    state.sync_csr_mode();
+    handler
+        .handle_trap_checked(
+            crate::core::Trap::Interrupt(crate::core::InterruptCause::VirtualSupervisorSoftware),
+            0x100,
+            0xDEAD,
+            &mut state,
+        )
+        .unwrap();
+    assert_eq!(state.csr.read_as_machine(supervisor::STVAL).unwrap(), 0);
+
+    state
+        .csr
+        .write_as_machine(hypervisor::HIDELEG, 1 << 2)
+        .unwrap();
+    state
+        .csr
+        .write_as_machine(virtualization::VSTVEC, 0x5000)
+        .unwrap();
+    state.privilege = PrivilegeMode::Supervisor;
+    state.virtualized = true;
+    state.sync_csr_mode();
+    handler
+        .handle_trap_checked(
+            crate::core::Trap::Interrupt(crate::core::InterruptCause::VirtualSupervisorSoftware),
+            0x100,
+            0xDEAD,
+            &mut state,
+        )
+        .unwrap();
+    assert_eq!(
+        state.csr.read_as_machine(virtualization::VSTVAL).unwrap(),
+        0
+    );
 }

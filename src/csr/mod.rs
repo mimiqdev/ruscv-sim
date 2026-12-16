@@ -3324,14 +3324,6 @@ impl CsrFile {
         }
     }
 
-    pub(crate) fn record_observed_write_if_absent(&mut self, access: CsrAccess) {
-        if let Some(writes) = &mut self.observed_writes {
-            if !writes.iter().any(|c| c.addr == access.addr) {
-                writes.push(access);
-            }
-        }
-    }
-
     pub(crate) fn take_observed_writes(&mut self) -> Vec<CsrAccess> {
         self.observed_writes.take().unwrap_or_default()
     }
