@@ -240,7 +240,10 @@ def derive_sail_config(template_text: str, sail_overrides: dict, *, pmp_entries:
 
 def build_udb_config(selection: dict) -> dict:
     params = copy.deepcopy(DEFAULT_UDB_PARAMS)
-    pmp_entries = selection.get("pmp_entries") or 0
+    if selection.get("pmp_entries") is not None:
+        pmp_entries = selection["pmp_entries"]
+    else:
+        pmp_entries = 16 if selection.get("isa_profile") == "rva23s64" else 0
     params["NUM_PMP_ENTRIES"] = pmp_entries
     if pmp_entries > 0:
         params["NUM_USABLE_PMP_ENTRIES"] = pmp_entries

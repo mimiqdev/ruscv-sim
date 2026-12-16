@@ -72,7 +72,7 @@ cargo run --release -- run program.elf --rbb-port 9824 --halted
 | `--svnapot[=<BOOL>]` | 启用或禁用 `Svnapot` 1.0 64 KiB 连续 NAPOT 页表叶子项（`N = 1`、level 0 `ppn[3:0] = 0b1000`；`rva23s64` 默认为 `true`，其余默认为 `false`） |
 | `--ssstateen[=<BOOL>]` | 启用或禁用 `Smstateen`/`Ssstateen` 1.0 状态使能 CSR（`mstateen0..3`、`sstateen0..3`、`SE0`/`ENVCFG` 访问控制；`rva23s64` 默认为 `true`，其余默认为 `false`） |
 | `--sscofpmf[=<BOOL>]` | 启用或禁用 `Sscofpmf` 1.0 计数器溢出与特权级事件过滤（`scountovf`、`mhpmevent3..31`、本地溢出中断 `LCOFI`；`rva23s64` 默认为 `true`，其余默认为 `false`） |
-| `--hypervisor[=<BOOL>]` | 启用或禁用 `H` 1.0（含 `Sha`）虚拟化扩展状态（`V`）、`h*`/`vs*` CSR、两阶段 G-stage 地址翻译（`hgatp` `Sv39x4`/`Sv48x4`/`Sv57x4`）、`hfence.*`/`hlv.*`/`hlvx.*`/`hsv.*`（`hinval.*` 需同时启用 `Svinval`）、陷入与委托以及 `V` 模式 `xRET`（`rva23s64` 默认为 `true`，其余默认为 `false`） |
+| `--hypervisor[=<BOOL>]` | 启用或禁用 `H` 1.0 虚拟化扩展状态（`V`）、`h*`/`vs*` CSR、两阶段 G-stage 地址翻译（`hgatp` `Sv39x4`/`Sv48x4`/`Sv57x4`）、`hfence.*`/`hlv.*`/`hlvx.*`/`hsv.*`（`hinval.*` 需同时启用 `Svinval`；完整 `Sha` 另需 `--ssstateen`，`--isa rva23s64` 已默认一并开启）、陷入与委托以及 `V` 模式 `xRET`（`rva23s64` 默认为 `true`，其余默认为 `false`） |
 | `--transport <KIND>` | Guest RAM 传输：`native`（默认）或 `tlm`（内置零延迟 blocking TLM target） |
 | `--dmi` | 启用 TLM Direct Memory Interface（需搭配 `--transport tlm`） |
 | `--quantum <TICKS>` | 启用以 Platform tick 为单位的时间解耦 quantum（需搭配 `--transport tlm`） |

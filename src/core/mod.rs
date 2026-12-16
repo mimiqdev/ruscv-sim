@@ -1124,11 +1124,24 @@ impl RiscvCore {
             .capability_overrides
             .max_paging
             .unwrap_or_else(|| isa.default_max_paging_mode());
-        self.compose_isa_with_paging(isa, max_paging, caller_extensions, route)
+        self.compose_isa_with_resolved_paging(isa, max_paging, caller_extensions, route)
     }
 
-    /// Atomically composes `(isa recipe + max_paging + caller_extensions + route)` on this Hart.
+    /// Atomically composes `(isa recipe + max_paging + caller_extensions + route)` on this Hart,
+    /// recording `max_paging` as an explicit paging override upon successful validation.
     pub fn compose_isa_with_paging(
+        &mut self,
+        isa: crate::isa::IsaProfile,
+        max_paging: crate::isa::MaxPagingMode,
+        caller_extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
+        route: crate::ext::CompositionRoute,
+    ) -> Result<(), crate::ext::ExtensionConfigError> {
+        self.compose_isa_with_resolved_paging(isa, max_paging, caller_extensions, route)?;
+        self.capability_overrides.max_paging = Some(max_paging);
+        Ok(())
+    }
+
+    fn compose_isa_with_resolved_paging(
         &mut self,
         isa: crate::isa::IsaProfile,
         max_paging: crate::isa::MaxPagingMode,
@@ -1962,7 +1975,7 @@ impl RiscvCore {
             .capability_overrides
             .max_paging
             .unwrap_or_else(|| isa.default_max_paging_mode());
-        self.compose_isa_with_paging(isa, max_paging, caller_exts, route)
+        self.compose_isa_with_resolved_paging(isa, max_paging, caller_exts, route)
     }
 
     /// Composes and installs pluggable ISA/CSR extensions on this Hart (ADR-0005 §2.1).

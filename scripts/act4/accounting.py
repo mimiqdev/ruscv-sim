@@ -191,8 +191,12 @@ def run_sim_elf(
         command.extend(["--pmp-entries", str(pmp_entries)])
     if svinval:
         command.append("--svinval")
+    elif isa_profile == "rva23s64":
+        command.append("--svinval=false")
     if svnapot:
         command.append("--svnapot")
+    elif isa_profile == "rva23s64":
+        command.append("--svnapot=false")
     timed_out = False
     try:
         completed = subprocess.run(command, capture_output=True, text=True, timeout=timeout_s)

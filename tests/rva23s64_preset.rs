@@ -509,6 +509,54 @@ fn rva23s64_preset_capabilities_and_legacy_profiles_preserved() {
         !core_default.hypervisor(),
         "unoverridden capability must follow each preset's default"
     );
+
+    // Explicit `compose_isa_with_paging` must record paging override provenance across
+    // same-profile recomposition, prior paging setter replacement, and profile switches.
+    let mut core_paging = ruscv_sim::core::RiscvCore::new_with_memory(0x10_0000);
+    core_paging
+        .compose_isa_with_paging(
+            IsaProfile::Rva23S64,
+            MaxPagingMode::Sv48,
+            vec![],
+            CompositionRoute::Bounded,
+        )
+        .unwrap();
+    assert_eq!(core_paging.max_paging_mode(), MaxPagingMode::Sv48);
+    core_paging
+        .compose_isa(IsaProfile::Rva23S64, vec![], CompositionRoute::Bounded)
+        .unwrap();
+    assert_eq!(
+        core_paging.max_paging_mode(),
+        MaxPagingMode::Sv48,
+        "explicit compose_isa_with_paging(Sv48) must survive same-profile compose_isa"
+    );
+    core_paging.set_isa_profile(IsaProfile::Rva23U64).unwrap();
+    assert_eq!(
+        core_paging.max_paging_mode(),
+        MaxPagingMode::Sv48,
+        "explicit compose_isa_with_paging(Sv48) must survive profile switch to Rva23U64"
+    );
+
+    let mut core_paging_replace = ruscv_sim::core::RiscvCore::new_with_memory(0x10_0000);
+    core_paging_replace
+        .set_max_paging_mode(MaxPagingMode::Sv39)
+        .unwrap();
+    core_paging_replace
+        .compose_isa_with_paging(
+            IsaProfile::Rva23S64,
+            MaxPagingMode::Sv48,
+            vec![],
+            CompositionRoute::Bounded,
+        )
+        .unwrap();
+    core_paging_replace
+        .compose_isa(IsaProfile::Rva23S64, vec![], CompositionRoute::Bounded)
+        .unwrap();
+    assert_eq!(
+        core_paging_replace.max_paging_mode(),
+        MaxPagingMode::Sv48,
+        "compose_isa_with_paging(Sv48) must supersede prior set_max_paging_mode(Sv39)"
+    );
 }
 
 fn build_rva23s64_full_elf() -> Vec<u8> {

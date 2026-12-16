@@ -278,11 +278,12 @@ enum Commands {
         )]
         sscofpmf: Option<BoolFlagArg>,
 
-        /// Enable or disable `H` (Hypervisor 1.0 + `Sha`) virtualization state, `h*`/`vs*` CSRs,
+        /// Enable or disable `H` (Hypervisor 1.0) virtualization state, `h*`/`vs*` CSRs,
         /// two-stage G-stage translation (`hgatp`), `hfence.*`/`hlv.*`/`hlvx.*`/`hsv.*`
         /// (plus `hinval.*` when `Svinval` is also enabled), `hedeleg`/`hideleg` trap
-        /// routing, and virtual interrupts. Defaults to `isa.default_hypervisor()`
-        /// (`true` for `rva23s64`, `false` otherwise).
+        /// routing, and virtual interrupts. Full RVA23 `Sha` additionally requires
+        /// `Ssstateen` (`--ssstateen`, enabled by default under `--isa rva23s64`).
+        /// Defaults to `isa.default_hypervisor()` (`true` for `rva23s64`, `false` otherwise).
         #[arg(
             long,
             value_name = "BOOL",
