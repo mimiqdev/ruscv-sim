@@ -440,8 +440,9 @@ pub const MEDELEG_MASK: u64 = 0x0000_0000_0000_B3FF;
 /// Implemented writable bits of `medeleg` when `H` is enabled (adds causes `10`, `20..=23`).
 pub const MEDELEG_MASK_HYPERVISOR: u64 =
     MEDELEG_MASK | (1 << 10) | (1 << 20) | (1 << 21) | (1 << 22) | (1 << 23);
-/// Implemented writable bits of `hedeleg` (`0..=8`, `12`, `13`, `15`; bits `9..=11`, `20..=23` RO-0).
-pub const HEDELEG_MASK: u64 = 0x0000_0000_0000_B1FF;
+/// Implemented writable bits of `hedeleg` (`0..=8`, `12`, `13`, `15`, `18`, `19`;
+/// bits `9..=11`, `20..=23` RO-0 per Privileged §18.2.2 Table 29).
+pub const HEDELEG_MASK: u64 = 0x0000_0000_000C_B1FF;
 
 /// Implemented writable Zicntr bits of `mcounteren` and `scounteren`
 /// (`CY` bit 0, `TM` bit 1, `IR` bit 2).

@@ -149,11 +149,14 @@ fn h_and_vs_csr_masks_aliasing_hgatp_henvcfg_hstateen_and_vstimecmp() {
         | hstatus::HUPMM;
     assert_eq!(csr.read(hypervisor::HSTATUS).unwrap(), expected_hs);
 
-    // hedeleg RO-0 for 9, 10, 11, 20..=23.
+    // hedeleg writable for 0..=8, 12, 13, 15, 18 (software check), 19 (hardware error);
+    // RO-0 for 9, 10, 11, 20..=23 (Privileged §18.2.2 Table 29).
     csr.write(hypervisor::HEDELEG, u64::MAX).unwrap();
-    assert_eq!(csr.read(hypervisor::HEDELEG).unwrap(), HEDELEG_MASK);
+    let hedeleg_val = csr.read(hypervisor::HEDELEG).unwrap();
+    assert_eq!(hedeleg_val, 0x0000_0000_000C_B1FF);
+    assert_eq!(hedeleg_val & ((1 << 18) | (1 << 19)), (1 << 18) | (1 << 19));
     assert_eq!(
-        csr.read(hypervisor::HEDELEG).unwrap() & ((1 << 9) | (1 << 10) | (1 << 11) | (0xF << 20)),
+        hedeleg_val & ((1 << 9) | (1 << 10) | (1 << 11) | (0xF << 20)),
         0
     );
 

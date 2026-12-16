@@ -3293,4 +3293,69 @@ fn snapshot_restore_nop_and_vfmv_fs_observations_and_stale_h_read_consistency() 
         "atomic extension rollback after write_fpr must not fabricate CSR writes; got {:?}",
         rb_t.effects.csr
     );
+
+    // 6. VS-mode `SRET` into VU-mode must clear `mstatus.MPRV` and record the MSTATUS clear.
+    let mem5 = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    mem5.lock().unwrap().write_word(0x0, 0x1020_0073).unwrap(); // sret
+    let mut sret_core = RiscvCore::new(mem5.clone(), mem5);
+    sret_core.set_hypervisor(true).unwrap();
+    sret_core.reset(0x0, 0x0);
+    sret_core
+        .write_csr_as_machine(machine::MSTATUS, mstatus::MPRV)
+        .unwrap();
+    sret_core
+        .write_csr_as_machine(virtualization::VSEPC, 0x100)
+        .unwrap();
+    sret_core
+        .write_csr_as_machine(virtualization::VSSTATUS, 0)
+        .unwrap();
+    sret_core.state_mut().privilege = PrivilegeMode::Supervisor;
+    sret_core.state_mut().virtualized = true;
+    sret_core.state_mut().sync_csr_mode();
+    let sret_tr = sret_core.step_transition(true);
+    let Some(Observation::Commit(sret_c)) = sret_tr.observation else {
+        panic!("expected Commit for VS sret");
+    };
+    assert_eq!(sret_core.state().privilege, PrivilegeMode::User);
+    assert!(sret_core.state().virtualized);
+    assert_eq!(sret_core.state().csr.mstatus() & mstatus::MPRV, 0);
+    assert!(
+        sret_c
+            .effects
+            .csr
+            .iter()
+            .any(|w| w.addr == machine::MSTATUS && (w.new_value & mstatus::MPRV) == 0),
+        "VS sret clearing MPRV must record the MSTATUS transition"
+    );
+
+    // 7. Restoring an Rv64imafdc guest snapshot via state_mut() after switching core to Rv64ima
+    //    must immediately reconcile ISA/extension layout on immutable read_csr / read_csr_as_machine.
+    let mem6 = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    let mut isa_core = RiscvCore::new(mem6.clone(), mem6);
+    isa_core.set_isa_profile(IsaProfile::Rv64imafdc).unwrap();
+    isa_core.set_hypervisor(true).unwrap();
+    isa_core.reset(0x0, 0x0);
+    isa_core
+        .write_csr_as_machine(machine::MSTATUS, mstatus::FS_DIRTY)
+        .unwrap();
+    isa_core
+        .write_csr_as_machine(virtualization::VSSTATUS, mstatus::FS_DIRTY)
+        .unwrap();
+    isa_core.state_mut().privilege = PrivilegeMode::Supervisor;
+    isa_core.state_mut().virtualized = true;
+    isa_core.state_mut().sync_csr_mode();
+    let fp_snap = isa_core.state().clone();
+
+    isa_core.set_isa_profile(IsaProfile::Rv64ima).unwrap();
+    *isa_core.state_mut() = fp_snap;
+    assert_eq!(
+        isa_core.read_csr(supervisor::SSTATUS).unwrap() & (mstatus::FS | mstatus::SD),
+        0
+    );
+    assert_eq!(
+        isa_core.read_csr(0x003),
+        Err(crate::csr::CsrError::InvalidAddress(0x003))
+    );
+    let misa_after = isa_core.read_csr_as_machine(machine::MISA).unwrap();
+    assert_eq!(misa_after & ((1 << 5) | (1 << 3) | (1 << 2)), 0);
 }

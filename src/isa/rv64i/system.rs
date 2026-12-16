@@ -532,6 +532,9 @@ pub fn exec_sret(
         }
         next |= mstatus::SPIE;
         state.csr.set_vsstatus(next);
+        if (status & mstatus::MPRV) != 0 {
+            state.csr.set_mstatus(status & !mstatus::MPRV);
+        }
 
         state.privilege = return_privilege;
         state.csr.set_privilege(return_privilege);

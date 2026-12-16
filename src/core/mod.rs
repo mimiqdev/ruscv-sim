@@ -1476,7 +1476,24 @@ impl RiscvCore {
     }
 
     fn csr_capabilities_match(&self, csr: &crate::csr::CsrFile) -> bool {
+        let expected_misa = self.extensions.as_ref().map(|reg| {
+            if self.hypervisor {
+                reg.composed_misa() | crate::csr::MISA_H_BIT
+            } else {
+                reg.composed_misa() & !crate::csr::MISA_H_BIT
+            }
+        });
+        let expected_vs = self
+            .extensions
+            .as_ref()
+            .is_some_and(|reg| reg.has_vector_vs());
+        let expected_custom = self
+            .extensions
+            .as_ref()
+            .is_some_and(|reg| reg.has_custom_extensions());
         csr.hypervisor() == self.hypervisor
+            && csr.extension_layout_matches(expected_misa, expected_vs, expected_custom, self.isa)
+            && csr.xs_bits_split() == self.compute_xs_bits_split()
             && csr.max_paging_mode() == self.max_paging_mode
             && csr.pmp_entries() == self.pmp_entries
             && csr.pointer_masking() == self.pointer_masking
@@ -1499,6 +1516,42 @@ impl RiscvCore {
             if !self.hypervisor || synced.privilege == PrivilegeMode::Machine {
                 synced.virtualized = false;
                 synced.csr.set_virtualized(false);
+            }
+            let expected_misa = self.extensions.as_ref().map(|reg| {
+                if self.hypervisor {
+                    reg.composed_misa() | crate::csr::MISA_H_BIT
+                } else {
+                    reg.composed_misa() & !crate::csr::MISA_H_BIT
+                }
+            });
+            let expected_vs = self
+                .extensions
+                .as_ref()
+                .is_some_and(|reg| reg.has_vector_vs());
+            let expected_custom = self
+                .extensions
+                .as_ref()
+                .is_some_and(|reg| reg.has_custom_extensions());
+            let expected_xs = self.compute_xs_bits_split();
+            if !synced.csr.extension_layout_matches(
+                expected_misa,
+                expected_vs,
+                expected_custom,
+                self.isa,
+            ) {
+                synced.csr.set_extension_layout(
+                    expected_misa,
+                    expected_vs,
+                    expected_custom,
+                    expected_xs,
+                );
+                synced.csr.set_isa_with_capabilities(
+                    self.isa,
+                    self.max_paging_mode,
+                    self.pointer_masking,
+                );
+            } else if synced.csr.xs_bits_split() != expected_xs {
+                synced.csr.set_xs_bits_split(expected_xs.0, expected_xs.1);
             }
             if synced.csr.max_paging_mode() != self.max_paging_mode {
                 synced.csr.set_max_paging_mode(self.max_paging_mode);

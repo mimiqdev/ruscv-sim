@@ -128,9 +128,8 @@ rvtest_entry_point:
     SIG_CSR CSR_MEDELEG
     csrw    CSR_HSTATUS, t0
     SIG_CSR CSR_HSTATUS
-    /* Probe hedeleg across [63:20, 17:0] (bits 18-19 excluded: reserved in M4-A, Zicfilp in Sail 0.17.1). */
-    li      t1, ~((1 << 18) | (1 << 19))
-    csrw    CSR_HEDELEG, t1
+    /* Probe hedeleg across all 64 bits (including mandatory writable bits 18-19 per §18.2.2 Table 29). */
+    csrw    CSR_HEDELEG, t0
     SIG_CSR CSR_HEDELEG
     csrw    CSR_HIDELEG, t0
     SIG_CSR CSR_HIDELEG
