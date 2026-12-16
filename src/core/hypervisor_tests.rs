@@ -1491,4 +1491,44 @@ fn vs_mode_vsetvli_and_nop_observations_record_vsstatus_and_virtualization() {
         vle_status_writes[1].old_value,
         Some(vle_status_writes[0].new_value)
     );
+
+    // 5d. VS-to-HS trap (`ecall` from VS delegated to HS via medeleg[10], NOT hedeleg):
+    //     host SSTATUS is written in V=0 while vsstatus is unchanged — must NOT fabricate a
+    //     VSSTATUS write!
+    obs_core
+        .write_csr_as_machine(machine::MEDELEG, (1 << 10) | (1 << 5))
+        .unwrap();
+    obs_core
+        .write_csr_as_machine(hypervisor::HEDELEG, 0)
+        .unwrap();
+    obs_core
+        .write_csr_as_machine(supervisor::STVEC, 0x3000)
+        .unwrap();
+    obs_core
+        .write_csr_as_machine(supervisor::SSTATUS, 0)
+        .unwrap();
+    let vs_sie_only = (obs_core.state().csr.vsstatus() & !mstatus::VS) | mstatus::SIE;
+    obs_core
+        .write_csr_as_machine(virtualization::VSSTATUS, vs_sie_only)
+        .unwrap();
+    let vs_before_ecall = obs_core.state().csr.vsstatus();
+    obs_core.state_mut().privilege = PrivilegeMode::Supervisor;
+    obs_core.state_mut().virtualized = true;
+    obs_core.state_mut().sync_csr_mode();
+    obs_core.state_mut().pc = 0x4; // ecall -> EcallVs (cause 10 -> HS)
+    let vs_hs_tr = obs_core.step_transition(true);
+    let Some(Observation::Trap(vs_hs_t)) = vs_hs_tr.observation else {
+        panic!("expected Trap for VS->HS ecall");
+    };
+    assert!(vs_hs_t.faulting_virtualized);
+    assert!(!vs_hs_t.handler_virtualized);
+    assert_eq!(obs_core.state().csr.vsstatus(), vs_before_ecall);
+    assert!(
+        !vs_hs_t
+            .effects
+            .csr
+            .iter()
+            .any(|c| c.addr == virtualization::VSSTATUS),
+        "VS->HS trap must not fabricate a VSSTATUS write when vsstatus did not change"
+    );
 }

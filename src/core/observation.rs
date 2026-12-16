@@ -249,10 +249,16 @@ pub(crate) fn build(
     }
     let before_vsstatus = before.csr.vsstatus();
     let after_vsstatus = after.csr.vsstatus();
-    let v_context = before.virtualized || after.virtualized;
+    // On a trap entry, `SSTATUS` is written in the handler's virtualization context
+    // (`after.virtualized`); on commit/progress, an instruction's `SSTATUS` write
+    // executes in `before.virtualized`.
+    let sstatus_is_vs = match outcome {
+        StepOutcome::TrapEntered(_) => after.virtualized,
+        _ => before.virtualized,
+    };
     if let Some(first_idx) = csr.iter().position(|c| {
         c.addr == crate::csr::virtualization::VSSTATUS
-            || (v_context && c.addr == crate::csr::supervisor::SSTATUS)
+            || (sstatus_is_vs && c.addr == crate::csr::supervisor::SSTATUS)
     }) {
         if let Some(first_old) = csr[first_idx].old_value {
             if first_old != before_vsstatus {

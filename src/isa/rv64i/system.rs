@@ -404,13 +404,13 @@ pub fn exec_mret(
     state: &mut CoreState,
     _mem: &mut dyn crate::memory::MemoryInterface,
 ) -> Result<u64, ExecuteError> {
+    state.sync_csr_mode();
     // Privilege validation must precede all CSR reads and state changes.  In
     // particular, a lower-privilege MRET must not accidentally become a CSR
     // access failure or apply any return-side effects.
     if state.privilege != PrivilegeMode::Machine {
         return Err(ExecuteError::IllegalInstruction);
     }
-    state.sync_csr_mode();
 
     // Read all source state before staging the restoration.  The CSR file is
     // expected to carry the same current privilege as CoreState; no privilege

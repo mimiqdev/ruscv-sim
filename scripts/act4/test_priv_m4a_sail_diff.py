@@ -206,6 +206,64 @@ class PrivM4ASailDiffTests(unittest.TestCase):
             sim.unlink(missing_ok=True)
             self.assertEqual(m4a.compare_signatures(ref, sim, expected_words=1), (False, 0))
 
+    def test_failed_rerun_removes_stale_report_and_raises_assertion_error(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "diff_m4a"
+            out_dir.mkdir(parents=True)
+            stale_report = out_dir / "report.json"
+            stale_report.write_text('{"exact_match": true}', encoding="utf-8")
+            sail_bin = root / "tools/sail/bin/sail_riscv_sim"
+            gcc_bin = root / "tools/gcc/bin/riscv64-unknown-elf-gcc"
+            sail_bin.parent.mkdir(parents=True)
+            gcc_bin.parent.mkdir(parents=True)
+            sail_bin.write_text("", encoding="utf-8")
+            gcc_bin.write_text("", encoding="utf-8")
+            sim_bin = root / "sim"
+            sim_bin.write_text("", encoding="utf-8")
+
+            def fake_sail(_sail: Path, _cfg: Path, _elf: Path, sig: Path) -> None:
+                sig.write_text("0000000000000001\n" * m4a.EXPECTED_M4A_SIGNATURE_WORDS, encoding="utf-8")
+
+            fake_ok = mock.Mock(
+                returncode=0,
+                stdout=(
+                    "========== Execution Result ==========\n"
+                    "Exit Code:  0\n"
+                    "Cycles:     10\n"
+                    "Final PC:   0x0000000080000000\n"
+                    "Status:     SUCCESS\n"
+                    "=====================================\n"
+                ),
+                stderr="",
+            )
+            with (
+                mock.patch.object(m4a, "load_pins"),
+                mock.patch.object(
+                    m4a,
+                    "provision_all",
+                    return_value={
+                        "workdir": root,
+                        "sail_bin": sail_bin.parent,
+                        "gcc_bin": gcc_bin.parent,
+                    },
+                ),
+                mock.patch.object(
+                    m4a,
+                    "run_command",
+                    return_value=mock.Mock(returncode=0, stdout="{}", stderr=""),
+                ),
+                mock.patch.object(m4a, "derive_priv_m4a_sail_config", return_value={}),
+                mock.patch.object(m4a, "compile_guest"),
+                mock.patch.object(m4a, "run_sail_signature", side_effect=fake_sail),
+                mock.patch.object(m4a, "run_ruscv_signature", return_value=fake_ok),
+            ):
+                with self.assertRaises(AssertionError):
+                    m4a.run_m4a_diff(root, sim_bin, skip_provision=True)
+            self.assertFalse(stale_report.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

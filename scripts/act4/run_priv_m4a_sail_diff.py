@@ -342,6 +342,8 @@ def run_m4a_diff(
     ruscv_sig = out_dir / "ruscv.sig"
     neg_sig = out_dir / "ruscv_no_h.sig"
 
+    report_path = out_dir / "report.json"
+    report_path.unlink(missing_ok=True)
     sail_sig.unlink(missing_ok=True)
     ruscv_sig.unlink(missing_ok=True)
     neg_sig.unlink(missing_ok=True)
@@ -363,10 +365,11 @@ def run_m4a_diff(
         sail_sig, ruscv_sig, expected_words=EXPECTED_M4A_SIGNATURE_WORDS
     )
     if not matched:
-        s_lines = sail_sig.read_text(encoding="utf-8").splitlines()
-        r_lines = ruscv_sig.read_text(encoding="utf-8").splitlines()
+        s_lines = sail_sig.read_text(encoding="utf-8").splitlines() if sail_sig.is_file() else []
+        r_lines = ruscv_sig.read_text(encoding="utf-8").splitlines() if ruscv_sig.is_file() else []
         raise AssertionError(
-            f"Sail vs ruscv-sim M4-A signature mismatch at line {first_diff}: "
+            f"Sail vs ruscv-sim M4-A signature mismatch at line {first_diff} "
+            f"(sail_exists={sail_sig.is_file()}, ruscv_exists={ruscv_sig.is_file()}): "
             f"sail={s_lines[first_diff] if first_diff < len(s_lines) else '<EOF>'} "
             f"ruscv={r_lines[first_diff] if first_diff < len(r_lines) else '<EOF>'}"
         )
@@ -432,10 +435,19 @@ def run_m4a_diff(
         hupmm_sail_sig, hupmm_ruscv_sig, expected_words=EXPECTED_HUPMM_SIGNATURE_WORDS
     )
     if not hupmm_matched:
-        s_lines = hupmm_sail_sig.read_text(encoding="utf-8").splitlines()
-        r_lines = hupmm_ruscv_sig.read_text(encoding="utf-8").splitlines()
+        s_lines = (
+            hupmm_sail_sig.read_text(encoding="utf-8").splitlines()
+            if hupmm_sail_sig.is_file()
+            else []
+        )
+        r_lines = (
+            hupmm_ruscv_sig.read_text(encoding="utf-8").splitlines()
+            if hupmm_ruscv_sig.is_file()
+            else []
+        )
         raise AssertionError(
-            f"Sail vs ruscv-sim HUPMM signature mismatch at line {hupmm_diff}: "
+            f"Sail vs ruscv-sim HUPMM signature mismatch at line {hupmm_diff} "
+            f"(sail_exists={hupmm_sail_sig.is_file()}, ruscv_exists={hupmm_ruscv_sig.is_file()}): "
             f"sail={s_lines[hupmm_diff] if hupmm_diff < len(s_lines) else '<EOF>'} "
             f"ruscv={r_lines[hupmm_diff] if hupmm_diff < len(r_lines) else '<EOF>'}"
         )

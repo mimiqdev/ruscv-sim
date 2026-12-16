@@ -999,6 +999,26 @@ fn public_component_apis_sync_virtualized_mode_for_system_and_trap_handler() {
         .unwrap();
     let ms_after = state.csr.read_as_machine(machine::MSTATUS).unwrap();
     assert_eq!(ms_after & (mstatus::MPV | mstatus::GVA), 0);
+
+    // 6. Direct rejected exec_mret from VS/VU must still synchronize the CSR mode mirror.
+    for priv_mode in [PrivilegeMode::Supervisor, PrivilegeMode::User] {
+        let mut st = CoreState::default();
+        st.csr.set_hypervisor(true);
+        st.csr.write(supervisor::SSCRATCH, 0x1111).unwrap();
+        st.csr.write(virtualization::VSSCRATCH, 0x2222).unwrap();
+        st.privilege = priv_mode;
+        st.virtualized = true;
+        let err =
+            ruscv_sim::isa::rv64i::system::exec_mret(&mret_instr, &mut st, &mut mem).unwrap_err();
+        assert!(matches!(
+            err,
+            ruscv_sim::execute::ExecuteError::IllegalInstruction
+        ));
+        assert!(st.csr.read(machine::MSTATUS).is_err());
+        if priv_mode == PrivilegeMode::Supervisor {
+            assert_eq!(st.csr.read(supervisor::SSCRATCH).unwrap(), 0x2222);
+        }
+    }
 }
 
 #[test]
