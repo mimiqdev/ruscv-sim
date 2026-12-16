@@ -2922,3 +2922,214 @@ fn guest_mode_sinval_vma_and_cbo_enforce_virtualization_gates_and_suppress_denie
         0
     );
 }
+
+#[test]
+fn snapshot_restore_nop_and_vfmv_fs_observations_and_stale_h_read_consistency() {
+    use crate::core::observation::Observation;
+    use crate::ext::{CsrAccessContext, CsrWriteOutcome, ExtensionStatus};
+    use crate::memory::MemoryInterface;
+
+    const CUSTOM_U_CSR: u16 = 0x800;
+
+    #[derive(Clone, Debug)]
+    struct XsSnapState {
+        val: u64,
+    }
+
+    impl ExtensionState for XsSnapState {
+        fn clone_box(&self) -> Box<dyn ExtensionState> {
+            Box::new(self.clone())
+        }
+
+        fn xs_status(&self) -> ExtensionStatus {
+            if self.val == 0 {
+                ExtensionStatus::Initial
+            } else {
+                ExtensionStatus::Dirty
+            }
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    #[derive(Debug)]
+    struct XsSnapExt {
+        desc: ExtensionDescriptor,
+    }
+
+    impl IsaExtension for XsSnapExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.desc
+        }
+
+        fn init_state(&self) -> Box<dyn ExtensionState> {
+            Box::new(XsSnapState { val: 0 })
+        }
+
+        fn write_csr(
+            &self,
+            state: &mut dyn ExtensionState,
+            addr: u16,
+            value: u64,
+            _ctx: CsrAccessContext,
+        ) -> Result<CsrWriteOutcome, crate::csr::CsrError> {
+            if addr == CUSTOM_U_CSR {
+                state
+                    .as_any_mut()
+                    .downcast_mut::<XsSnapState>()
+                    .unwrap()
+                    .val = value;
+                Ok(CsrWriteOutcome {
+                    new_value: value,
+                    side_effects: crate::csr::CsrSideEffects {
+                        xs_status_changed: true,
+                        ..crate::csr::CsrSideEffects::default()
+                    },
+                })
+            } else {
+                Err(crate::csr::CsrError::InvalidAddress(addr))
+            }
+        }
+    }
+
+    // 1. Restoring a snapshot with Initial XS while extension is Dirty must NOT fabricate
+    //    MSTATUS/VSSTATUS writes on a subsequent guest NOP observation.
+    let ext = Arc::new(XsSnapExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("custom.snapxs", "1.0"),
+            class: ExtensionClass::Custom,
+            encodings: vec![],
+            csrs: vec![CsrRange::single(CUSTOM_U_CSR)],
+            has_state: true,
+            context_status: ContextStatusClass::UserCustomXs,
+            program_buffer_eligible: false,
+            budget: TransactionBudget::ZERO,
+        },
+    });
+    let mem = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    mem.lock().unwrap().write_word(0x0, 0x0000_0013).unwrap(); // addi x0, x0, 0 (NOP)
+    let mut core = RiscvCore::new(mem.clone(), mem);
+    core.set_ssstateen(true).unwrap();
+    core.set_hypervisor(true).unwrap();
+    core.set_extensions(vec![ext], CompositionRoute::Bounded)
+        .unwrap();
+    core.reset(0x0, 0x0);
+    core.write_csr_as_machine(machine::MSTATEEN0, crate::csr::stateen::C)
+        .unwrap();
+    core.write_csr_as_machine(hypervisor::HSTATEEN0, crate::csr::stateen::C)
+        .unwrap();
+    core.write_csr_as_machine(supervisor::SSCRATCH, 0xAAAA)
+        .unwrap();
+    core.write_csr_as_machine(virtualization::VSSCRATCH, 0xBBBB)
+        .unwrap();
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().virtualized = true;
+    core.state_mut().sync_csr_mode();
+    let snap = core.state().clone();
+
+    // Dirty the custom extension, then restore the earlier CoreState snapshot.
+    core.write_csr(CUSTOM_U_CSR, 1).unwrap();
+    *core.state_mut() = snap.clone();
+    let nop_tr = core.step_transition(true);
+    let Some(Observation::Commit(nop_c)) = nop_tr.observation else {
+        panic!("expected Commit for guest NOP after snapshot restore");
+    };
+    let nop_addrs: Vec<u16> = nop_c.effects.csr.iter().map(|w| w.addr).collect();
+    assert_eq!(
+        nop_addrs,
+        vec![machine::MINSTRET, machine::MCYCLE],
+        "guest NOP after snapshot restore must not fabricate MSTATUS/VSSTATUS writes"
+    );
+
+    // 2. Disabling H then restoring a VS snapshot via state_mut() must immediately respect
+    //    core.hypervisor() == false on immutable read_csr / read_csr_as_machine.
+    core.set_hypervisor(false).unwrap();
+    *core.state_mut() = snap;
+    assert!(!core.hypervisor());
+    assert!(core.read_csr_as_machine(hypervisor::HSTATUS).is_err());
+    assert_eq!(
+        core.read_csr_as_machine(machine::MISA).unwrap() & crate::csr::MISA_H_BIT,
+        0
+    );
+    assert_eq!(
+        core.read_csr_as_machine(supervisor::SSCRATCH).unwrap(),
+        0xAAAA
+    );
+
+    // 3. VS-mode `vfmv.f.s f4, v1` with vstart=2 and FS/VS Initial must record
+    //    VSTART (2->0) BEFORE MSTATUS/VSSTATUS FS Dirty BEFORE MSTATUS/VSSTATUS VS Dirty.
+    let mem2 = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    {
+        let mut g = mem2.lock().unwrap();
+        // 0x0: vsetvli x0, x5, e32, m1 -> 0x0102_F057
+        g.write_word(0x0, 0x0102_F057).unwrap();
+        // 0x4: vfmv.f.s f4, v1 -> funct6=010000, vm=1, vs2=1, vs1=0, funct3=001, vd=4, op=1010111
+        let vfmv_f_s = (0b010000u32 << 26)
+            | (1u32 << 25)
+            | (1u32 << 20)
+            | (0b001u32 << 12)
+            | (4u32 << 7)
+            | 0x57;
+        g.write_word(0x4, vfmv_f_s).unwrap();
+    }
+    let mut vcore = RiscvCore::new(mem2.clone(), mem2);
+    vcore.set_isa_profile(IsaProfile::Rva23U64).unwrap();
+    vcore.set_hypervisor(true).unwrap();
+    vcore.reset(0x0, 0x0);
+    vcore
+        .write_csr_as_machine(machine::MSTATUS, mstatus::FS_INITIAL | mstatus::VS_INITIAL)
+        .unwrap();
+    vcore
+        .write_csr_as_machine(
+            virtualization::VSSTATUS,
+            mstatus::FS_INITIAL | mstatus::VS_INITIAL,
+        )
+        .unwrap();
+    vcore.state_mut().privilege = PrivilegeMode::Supervisor;
+    vcore.state_mut().virtualized = true;
+    vcore.state_mut().sync_csr_mode();
+    vcore.state_mut().regs[5] = 4;
+    assert!(matches!(
+        vcore.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    vcore
+        .write_csr_as_machine(crate::ext::rvv::CSR_VSTART, 2)
+        .unwrap();
+    vcore
+        .write_csr_as_machine(machine::MSTATUS, mstatus::FS_INITIAL | mstatus::VS_INITIAL)
+        .unwrap();
+    vcore
+        .write_csr_as_machine(
+            virtualization::VSSTATUS,
+            mstatus::FS_INITIAL | mstatus::VS_INITIAL,
+        )
+        .unwrap();
+    vcore.state_mut().pc = 0x4;
+    let vfmv_tr = vcore.step_transition(true);
+    let Some(Observation::Commit(vfmv_c)) = vfmv_tr.observation else {
+        panic!("expected Commit for VS vfmv.f.s f4, v1");
+    };
+    let vfmv_addrs: Vec<u16> = vfmv_c.effects.csr.iter().map(|w| w.addr).collect();
+    assert_eq!(
+        vfmv_addrs,
+        vec![
+            crate::ext::rvv::CSR_VSTART,
+            machine::MSTATUS,
+            virtualization::VSSTATUS,
+            machine::MSTATUS,
+            virtualization::VSSTATUS,
+            machine::MINSTRET,
+            machine::MCYCLE,
+        ],
+        "vfmv.f.s must record VSTART(2->0) before FS dirty before VS dirty before counters"
+    );
+    assert_eq!(vfmv_c.effects.csr[0].old_value, Some(2));
+    assert_eq!(vfmv_c.effects.csr[0].new_value, 0);
+}

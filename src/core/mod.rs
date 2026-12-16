@@ -1467,23 +1467,40 @@ impl RiscvCore {
     /// Non-virtualized (`V=0`) vector CSR inspection remains permitted for host/test
     /// introspection (use `read_csr_as_machine` for unrestricted M-mode abstract reads).
     pub fn read_csr(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
-        Self::read_csr_parts(
-            &self.state,
-            self.extensions.as_ref(),
-            &self.ext_states,
-            addr,
-            false,
-        )
+        self.read_csr_synced(addr, false)
     }
 
     /// Reads any architectural or extension CSR as an M-mode abstract access.
     pub fn read_csr_as_machine(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
+        self.read_csr_synced(addr, true)
+    }
+
+    fn read_csr_synced(
+        &self,
+        addr: u16,
+        is_debug_abstract: bool,
+    ) -> Result<u64, crate::csr::CsrError> {
+        if self.state.csr.hypervisor() != self.hypervisor {
+            let mut synced = self.state.clone();
+            synced.csr.set_hypervisor(self.hypervisor);
+            if !self.hypervisor || synced.privilege == PrivilegeMode::Machine {
+                synced.virtualized = false;
+                synced.csr.set_virtualized(false);
+            }
+            return Self::read_csr_parts(
+                &synced,
+                self.extensions.as_ref(),
+                &self.ext_states,
+                addr,
+                is_debug_abstract,
+            );
+        }
         Self::read_csr_parts(
             &self.state,
             self.extensions.as_ref(),
             &self.ext_states,
             addr,
-            true,
+            is_debug_abstract,
         )
     }
 
@@ -1524,6 +1541,39 @@ impl RiscvCore {
         }
     }
 
+    /// Flushes any extension CSR deltas that occurred so far in the current step
+    /// before a host-side CSR mutation (such as `mark_fs_dirty` from `write_fpr` or
+    /// `accrue_fflags`) so observation order matches execution order.
+    pub(crate) fn checkpoint_observed_ext_csr_deltas(&mut self) {
+        if !self.observation_demand {
+            return;
+        }
+        let Some((ext_index, ref before_state)) = self.observed_before_ext else {
+            return;
+        };
+        let Some(after_state) = self.ext_states.get(ext_index) else {
+            return;
+        };
+        let mut ext_csrs = Vec::new();
+        let mut ext_vrf = Vec::new();
+        after_state.observe_delta(before_state.as_ref(), &mut ext_csrs, &mut ext_vrf);
+        if ext_csrs.is_empty() && ext_vrf.is_empty() {
+            return;
+        }
+        if !ext_csrs.is_empty() {
+            self.state.csr.ensure_observation(true);
+            for access in ext_csrs {
+                self.state.csr.record_observed_write(access);
+            }
+        }
+        if !ext_vrf.is_empty() {
+            self.observed_ext_vrf
+                .get_or_insert_with(Vec::new)
+                .extend(ext_vrf);
+        }
+        self.observed_before_ext = Some((ext_index, self.ext_states[ext_index].clone_box()));
+    }
+
     pub(crate) fn record_observed_ext_csr_deltas(&mut self) {
         self.record_observed_ext_csr_deltas_skipping(None);
     }
@@ -1549,7 +1599,11 @@ impl RiscvCore {
                 }
             }
         }
-        self.observed_ext_vrf = Some(ext_vrf);
+        if let Some(existing) = &mut self.observed_ext_vrf {
+            existing.extend(ext_vrf);
+        } else {
+            self.observed_ext_vrf = Some(ext_vrf);
+        }
     }
 
     /// Writes any architectural or extension CSR as an M-mode abstract access.
@@ -2252,6 +2306,8 @@ impl RiscvCore {
     /// facts. There is no observer callback during this call. Delivery is an
     /// outer operation on the returned immutable observation.
     pub fn step_transition(&mut self, observe: bool) -> HartTransition {
+        self.state.csr.begin_observation(false);
+        self.sync_csr_extension_metadata();
         if !self.hypervisor || self.state.privilege == PrivilegeMode::Machine {
             self.state.virtualized = false;
             self.state.csr.set_virtualized(false);
@@ -2260,7 +2316,6 @@ impl RiscvCore {
         let before_pc = self.state.pc;
         let before_privilege = self.state.privilege;
         let minstret_before = self.state.csr.minstret_value();
-        self.state.csr.begin_observation(false);
         self.observation_demand = observe;
         self.observed_before_ext = None;
         self.observed_ext_vrf = None;

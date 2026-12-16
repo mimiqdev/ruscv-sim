@@ -1065,6 +1065,7 @@ impl<'a> HartExtensionHost<'a> {
             self.core.state.csr.begin_observation(false);
             self.core.state.csr.begin_fp_csr_observation(false);
             self.core.state.fpr.begin_observation(false);
+            self.core.observed_ext_vrf = None;
         }
     }
 
@@ -1161,6 +1162,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
             .state
             .fpr
             .write(idx, crate::fpu::Fpr::from_bits(bits));
+        self.core.checkpoint_observed_ext_csr_deltas();
         self.core.state.mark_fs_dirty();
     }
 
@@ -1182,6 +1184,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
             .state
             .csr
             .observe_fp_csr_write(super::FpCsrAlias::Fflags, u64::from(next));
+        self.core.checkpoint_observed_ext_csr_deltas();
         self.core.state.mark_fs_dirty();
     }
 
