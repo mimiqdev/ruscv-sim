@@ -3238,6 +3238,39 @@ impl CsrFile {
         }
     }
 
+    fn commit_standard_csr_write(
+        &mut self,
+        virtualized: bool,
+        addr: u16,
+        value: u64,
+        observed_old: Option<u64>,
+    ) -> u64 {
+        let resolved = self.resolve_csr_addr(virtualized, addr);
+        let mut resync_vsstatus_xs = false;
+        if !self.is_read_only_zero(resolved) {
+            let (target, legal) = self.legalize_mode(virtualized, addr, value);
+            self.record_csr_write_side_effects(target, legal);
+            self.csrs.set(target, legal);
+            resync_vsstatus_xs =
+                self.hypervisor && matches!(target, machine::MSTATEEN0 | hypervisor::HSTATEEN0);
+        }
+        let new_value = self
+            .view_at_mode(self.privilege, virtualized, addr)
+            .unwrap_or(0);
+        if let Some(writes) = &mut self.observed_writes {
+            writes.push(CsrAccess {
+                addr,
+                old_value: observed_old,
+                new_value,
+                wrote: true,
+            });
+        }
+        if resync_vsstatus_xs {
+            self.sync_xs_sd();
+        }
+        new_value
+    }
+
     /// Internal write path returning the WARL-legalized `new_value` directly without a post-write
     /// re-read (ADR-0005 §2.3.3).
     fn write_inner_mode(
@@ -3256,28 +3289,7 @@ impl CsrFile {
         let old_val = self
             .view_at_mode(self.privilege, v, addr)
             .ok_or(CsrError::InvalidAddress(addr))?;
-        let resolved = self.resolve_csr_addr(v, addr);
-        let mut resync_vsstatus_xs = false;
-        if !self.is_read_only_zero(resolved) {
-            let (target, legal) = self.legalize_mode(v, addr, value);
-            self.record_csr_write_side_effects(target, legal);
-            self.csrs.set(target, legal);
-            resync_vsstatus_xs =
-                self.hypervisor && matches!(target, machine::MSTATEEN0 | hypervisor::HSTATEEN0);
-        }
-        let new_value = self.view_at_mode(self.privilege, v, addr).unwrap_or(0);
-        if let Some(writes) = &mut self.observed_writes {
-            writes.push(CsrAccess {
-                addr,
-                old_value: record_old.then_some(old_val),
-                new_value,
-                wrote: true,
-            });
-        }
-        if resync_vsstatus_xs {
-            self.sync_xs_sd();
-        }
-        Ok(new_value)
+        Ok(self.commit_standard_csr_write(v, addr, value, record_old.then_some(old_val)))
     }
 
     pub(crate) fn begin_observation(&mut self, enabled: bool) {
@@ -3461,22 +3473,8 @@ impl CsrFile {
     /// issuing any extra read.
     fn write_after_read(&mut self, addr: u16, value: u64, old_value: u64) -> Result<u64, CsrError> {
         let _standard = self.view(addr).ok_or(CsrError::InvalidAddress(addr))?;
-        let resolved = self.resolve_csr_addr(self.virtualized, addr);
-        if !self.is_read_only_zero(resolved) {
-            let (target, legal) = self.legalize_mode(self.virtualized, addr, value);
-            self.record_csr_write_side_effects(target, legal);
-            self.csrs.set(target, legal);
-        }
-        let new_value = self.view(addr).unwrap_or(0);
-        if let Some(writes) = &mut self.observed_writes {
-            writes.push(CsrAccess {
-                addr,
-                old_value: Some(old_value),
-                new_value,
-                wrote: true,
-            });
-        }
-        Ok(new_value)
+        let v = self.hypervisor && self.privilege != PrivilegeMode::Machine && self.virtualized;
+        Ok(self.commit_standard_csr_write(v, addr, value, Some(old_value)))
     }
 
     /// CSR read and set bits with an explicit write classification.

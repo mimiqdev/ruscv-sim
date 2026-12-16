@@ -522,6 +522,7 @@ pub struct RiscvCore {
     /// Pre-step snapshot of the single touched extension state during an observed
     /// turn (`step_transition(true)`), `None` on all unobserved or base turns.
     observed_before_ext: Option<(usize, Box<dyn crate::ext::ExtensionState>)>,
+    observed_ext_vrf: Option<Vec<observation::VectorRegisterWrite>>,
     /// Immutable validated pluggable ISA/CSR extension registry (ADR-0005).
     extensions: Option<Arc<crate::ext::ExtensionRegistry>>,
 }
@@ -585,6 +586,7 @@ impl RiscvCore {
             hypervisor: false,
             ext_states: Vec::new(),
             observed_before_ext: None,
+            observed_ext_vrf: None,
             extensions: None,
         };
         let _ = core.set_isa_profile(crate::isa::IsaProfile::Rv64ima);
@@ -1507,21 +1509,22 @@ impl RiscvCore {
         if !self.observation_demand {
             return;
         }
-        let Some((ext_index, ref before_state)) = self.observed_before_ext else {
+        let Some((ext_index, before_state)) = self.observed_before_ext.take() else {
             return;
         };
         let Some(after_state) = self.ext_states.get(ext_index) else {
             return;
         };
         let mut ext_csrs = Vec::new();
-        let mut ignored_vrf = Vec::new();
-        after_state.observe_delta(before_state.as_ref(), &mut ext_csrs, &mut ignored_vrf);
+        let mut ext_vrf = Vec::new();
+        after_state.observe_delta(before_state.as_ref(), &mut ext_csrs, &mut ext_vrf);
         if !ext_csrs.is_empty() {
             self.state.csr.ensure_observation(true);
             for access in ext_csrs {
                 self.state.csr.record_observed_write_if_absent(access);
             }
         }
+        self.observed_ext_vrf = Some(ext_vrf);
     }
 
     /// Writes any architectural or extension CSR as an M-mode abstract access.
@@ -2235,6 +2238,7 @@ impl RiscvCore {
         self.state.csr.begin_observation(false);
         self.observation_demand = observe;
         self.observed_before_ext = None;
+        self.observed_ext_vrf = None;
         self.memory_journal = observe.then(|| RefCell::new(Vec::new()));
         self.gpr_destinations = 0;
         let (outcome, instruction_attempted, stepped) = self.execute_turn();
@@ -2254,11 +2258,19 @@ impl RiscvCore {
         };
         let memory = self.memory_journal.take().map(RefCell::into_inner);
         let before_ext = self.observed_before_ext.take();
+        let precomputed_vrf = self.observed_ext_vrf.take();
         let observation = before.and_then(|before| {
+            let ext_obs = match (precomputed_vrf, before_ext.as_ref()) {
+                (Some(vrf), _) => Some(observation::ExtObservation::PrecomputedVrf(vrf)),
+                (None, Some((idx, st))) => {
+                    Some(observation::ExtObservation::Pending(*idx, st.as_ref()))
+                }
+                (None, None) => None,
+            };
             observation::build(
                 &before,
                 &mut self.state,
-                before_ext.as_ref().map(|(idx, st)| (*idx, st.as_ref())),
+                ext_obs,
                 &self.ext_states,
                 fact,
                 self.gpr_destinations,
@@ -3443,6 +3455,7 @@ impl RiscvCore {
                 Err(_) => {
                     self.finish_ext_state_tx(owner, in_place_undo, snap, false);
                     self.observed_before_ext = None;
+                    self.observed_ext_vrf = None;
                     return self.enter_trap(
                         Trap::Exception(ExceptionCause::IllegalInstruction),
                         pc_before,
@@ -3472,6 +3485,7 @@ impl RiscvCore {
                 Err(_) => {
                     self.finish_ext_state_tx(owner, in_place_undo, snap, false);
                     self.observed_before_ext = None;
+                    self.observed_ext_vrf = None;
                     return self.enter_trap(
                         Trap::Exception(ExceptionCause::IllegalInstruction),
                         pc_before,
@@ -4144,6 +4158,7 @@ impl RiscvCore {
         self.state.csr.set_sscofpmf(self.sscofpmf);
         self.state.csr.set_hypervisor(self.hypervisor);
         self.observed_before_ext = None;
+        self.observed_ext_vrf = None;
         self.base_addr = base_addr;
         self.wfi_wait = false;
         self.debug = debug_mode::HartDebug {

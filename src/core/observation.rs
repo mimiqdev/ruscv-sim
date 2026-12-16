@@ -189,10 +189,15 @@ pub(crate) type MemoryJournal = RefCell<Vec<MemoryEffect>>;
 
 /// The only completed-transition record builder. Called after staged state has
 /// been accepted. Before-state capture and journals exist only on demand.
+pub(crate) enum ExtObservation<'a> {
+    Pending(usize, &'a dyn crate::ext::ExtensionState),
+    PrecomputedVrf(Vec<VectorRegisterWrite>),
+}
+
 pub(crate) fn build(
     before: &CoreState,
     after: &mut CoreState,
-    before_ext: Option<(usize, &dyn crate::ext::ExtensionState)>,
+    ext_observation: Option<ExtObservation<'_>>,
     after_ext_states: &[Box<dyn crate::ext::ExtensionState>],
     outcome: &StepOutcome,
     gpr_destinations: u32,
@@ -286,10 +291,14 @@ pub(crate) fn build(
         });
     }
     let mut vrf = Vec::new();
-    if let Some((ext_index, before_state)) = before_ext {
-        if let Some(after_state) = after_ext_states.get(ext_index) {
-            after_state.observe_delta(before_state, &mut csr, &mut vrf);
+    match ext_observation {
+        Some(ExtObservation::PrecomputedVrf(precomputed)) => vrf = precomputed,
+        Some(ExtObservation::Pending(ext_index, before_state)) => {
+            if let Some(after_state) = after_ext_states.get(ext_index) {
+                after_state.observe_delta(before_state, &mut csr, &mut vrf);
+            }
         }
+        None => {}
     }
     let effects = ArchitecturalEffects {
         gpr,

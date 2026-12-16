@@ -2050,12 +2050,44 @@ fn guest_vsstatus_xs_and_sd_respect_stateen_c_gates_and_read_side_effect_order()
     });
 
     let mem = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
-    // 0x0: csrrs x5, 0x800, x0 (read-only Zicsr with read side effect)
+    // 0x0:  csrrs x5, 0x800, x0 (read-only Zicsr with read side effect)
+    // 0x4:  csrrc x6, mstateen0, x7 (clear C via read-modify-write)
+    // 0x8:  csrrs x6, mstateen0, x7 (set C via read-modify-write)
+    // 0xC:  csrrc x6, hstateen0, x7 (clear C via read-modify-write)
+    // 0x10: csrrs x6, hstateen0, x7 (set C via read-modify-write)
+    // 0x14: csrrw x6, mstateen0, x0 (clear C via CSRRW rd != x0)
     let csrrs_x5_800_x0 = (u32::from(CUSTOM_U_CSR) << 20) | (0b010u32 << 12) | (5u32 << 7) | 0x73;
-    mem.lock()
-        .unwrap()
-        .write_word(0x0, csrrs_x5_800_x0)
-        .unwrap();
+    let csrrc_x6_mstateen0_x7 = (u32::from(machine::MSTATEEN0) << 20)
+        | (7u32 << 15)
+        | (0b011u32 << 12)
+        | (6u32 << 7)
+        | 0x73;
+    let csrrs_x6_mstateen0_x7 = (u32::from(machine::MSTATEEN0) << 20)
+        | (7u32 << 15)
+        | (0b010u32 << 12)
+        | (6u32 << 7)
+        | 0x73;
+    let csrrc_x6_hstateen0_x7 = (u32::from(hypervisor::HSTATEEN0) << 20)
+        | (7u32 << 15)
+        | (0b011u32 << 12)
+        | (6u32 << 7)
+        | 0x73;
+    let csrrs_x6_hstateen0_x7 = (u32::from(hypervisor::HSTATEEN0) << 20)
+        | (7u32 << 15)
+        | (0b010u32 << 12)
+        | (6u32 << 7)
+        | 0x73;
+    let csrrw_x6_mstateen0_x0 =
+        (u32::from(machine::MSTATEEN0) << 20) | (0b001u32 << 12) | (6u32 << 7) | 0x73;
+    {
+        let mut g = mem.lock().unwrap();
+        g.write_word(0x0, csrrs_x5_800_x0).unwrap();
+        g.write_word(0x4, csrrc_x6_mstateen0_x7).unwrap();
+        g.write_word(0x8, csrrs_x6_mstateen0_x7).unwrap();
+        g.write_word(0xC, csrrc_x6_hstateen0_x7).unwrap();
+        g.write_word(0x10, csrrs_x6_hstateen0_x7).unwrap();
+        g.write_word(0x14, csrrw_x6_mstateen0_x0).unwrap();
+    }
 
     let mut core = RiscvCore::new(mem.clone(), mem);
     core.set_ssstateen(true).unwrap();
@@ -2133,4 +2165,96 @@ fn guest_vsstatus_xs_and_sd_respect_stateen_c_gates_and_read_side_effect_order()
     );
     assert_eq!(c.effects.csr[0].old_value, Some(0));
     assert_eq!(c.effects.csr[0].new_value, 1);
+
+    // 4. Instruction-level CSRRC / CSRRS / CSRRW(rd!=x0) on mstateen0 and hstateen0 must
+    //    immediately update guest vsstatus.XS/SD and record [stateen, VSSTATUS, MINSTRET, MCYCLE].
+    core.state_mut().privilege = PrivilegeMode::Machine;
+    core.state_mut().virtualized = false;
+    core.state_mut().sync_csr_mode();
+    core.state_mut().regs[7] = crate::csr::stateen::C;
+
+    // 4a. csrrc x6, mstateen0, x7 (disables C -> vsstatus.XS/SD cleared)
+    core.state_mut().pc = 0x4;
+    let tr = core.step_transition(true);
+    let Some(Observation::Commit(c)) = tr.observation else {
+        panic!("expected Commit for csrrc mstateen0");
+    };
+    assert_eq!(
+        core.read_csr_as_machine(virtualization::VSSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
+        0
+    );
+    let addrs: Vec<u16> = c.effects.csr.iter().map(|w| w.addr).collect();
+    assert_eq!(
+        addrs,
+        vec![
+            machine::MSTATEEN0,
+            virtualization::VSSTATUS,
+            machine::MINSTRET,
+            machine::MCYCLE,
+        ]
+    );
+
+    // 4b. csrrs x6, mstateen0, x7 (re-enables C -> vsstatus.XS=Dirty, SD=1)
+    core.state_mut().pc = 0x8;
+    let tr = core.step_transition(true);
+    let Some(Observation::Commit(c)) = tr.observation else {
+        panic!("expected Commit for csrrs mstateen0");
+    };
+    assert_eq!(
+        core.read_csr_as_machine(virtualization::VSSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
+        mstatus::XS_DIRTY | mstatus::SD
+    );
+    let addrs: Vec<u16> = c.effects.csr.iter().map(|w| w.addr).collect();
+    assert_eq!(
+        addrs,
+        vec![
+            machine::MSTATEEN0,
+            virtualization::VSSTATUS,
+            machine::MINSTRET,
+            machine::MCYCLE,
+        ]
+    );
+
+    // 4c. csrrc x6, hstateen0, x7 (disables C -> vsstatus.XS/SD cleared)
+    core.state_mut().pc = 0xC;
+    let tr = core.step_transition(true);
+    let Some(Observation::Commit(c)) = tr.observation else {
+        panic!("expected Commit for csrrc hstateen0");
+    };
+    assert_eq!(
+        core.read_csr_as_machine(virtualization::VSSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
+        0
+    );
+    let addrs: Vec<u16> = c.effects.csr.iter().map(|w| w.addr).collect();
+    assert_eq!(
+        addrs,
+        vec![
+            hypervisor::HSTATEEN0,
+            virtualization::VSSTATUS,
+            machine::MINSTRET,
+            machine::MCYCLE,
+        ]
+    );
+
+    // 4d. csrrs x6, hstateen0, x7 (re-enables C -> vsstatus.XS=Dirty, SD=1) without observation
+    core.state_mut().pc = 0x10;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(
+        core.read_csr_as_machine(virtualization::VSSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
+        mstatus::XS_DIRTY | mstatus::SD
+    );
+
+    // 4e. csrrw x6, mstateen0, x0 (rd!=x0 clears C -> vsstatus.XS/SD cleared)
+    core.state_mut().pc = 0x14;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(
+        core.read_csr_as_machine(virtualization::VSSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
+        0
+    );
 }
