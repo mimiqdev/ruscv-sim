@@ -9,7 +9,7 @@ Rust 实现的 RV64 RISC-V 指令集模拟器与虚拟原型平台，提供公�
 
 ## 核心能力
 
-- **ISA Profile**：默认 `rv64imafdc`（RV64GC，`IALIGN=16`，`misa = 0x800000000014112D`）；可选 `rv64ima`、`rv64imac`、`rv64imafd`、opt-in 的 `rva23-scalar`（`Zba`、`Zbb`、`Zbs`、`Zicond`、`Zcb`、`Zfa`、`Zfhmin`、`Zicbom`、`Zicboz`、`Zicbop`/`Zic64b`、`Zimop`、`Zcmop`、`Zawrs`、`Zihintpause`、`Zihintntl`、`Zicclsm`）、`rva23u64`（`rva23-scalar` + `RVV 1.0 VLEN=128` + `Zvbb` + `Zvfhmin` + `Supm` 指针掩码 + `Sv57`）以及完整的 `rva23s64`（`rva23u64` + `Sv57` + `PMP(16)` + `Svinval` + `Svnapot` + `Smstateen`/`Ssstateen` + `Sscofpmf` + `H` 1.0 + `Sha`）。
+- **ISA Profile**：默认 `rv64imafdc`（RV64GC，`IALIGN=16`，`misa = 0x800000000014112D`）；可选 `rv64ima`、`rv64imac`、`rv64imafd`、opt-in 的 `rva23-scalar`（`Zba`、`Zbb`、`Zbs`、`Zicond`、`Zcb`、`Zfa`、`Zfhmin`、`Zicbom`、`Zicboz`、`Zicbop`/`Zic64b`、`Zimop`、`Zcmop`、`Zawrs`、`Zihintpause`、`Zihintntl`、`Zicclsm`）、`rva23u64`（`rva23-scalar` + `RVV 1.0 VLEN=128` + `Zvbb` + `Zvfhmin` + `Supm` 指针掩码 + `Sv57`）以及 M4 `rva23s64` 预设（`rva23u64` + `Sv57` + `PMP(16)` + `Svinval` + `Svnapot` + `Smstateen`/`Ssstateen` + `Sscofpmf` + `H` 1.0 + `Sha`；采用硬件 A/D 更新，`Svade` 硬件陷入闭环按 `docs/dev-plan.md` 延后）。
 - **特权架构与虚拟内存**：M/S/U 三级特权、可写 `medeleg`/`mideleg`、S 模式异常与中断委派、`Zicntr` 计数器门控、`Sstc`（`menvcfg.STCE`、`stimecmp`），以及带硬件 A/D 原子更新与未观察软件 TLB 的 Sv39 分页。
 - **执行引擎**：精确单步核心 + 面向未观察原生 RAM 路径的 4096 槽 PA 标记基本块缓存（覆盖 RV64I/M/F/D/Zca/Zcd 与 RVA23 标量）；异常、MMIO、CSR、调试模式与 commit log 自动回落精确单步。
 - **原生平台与 OS 启动**：CLINT（`0x0200_0000`）、PLIC 1.0.0（`0x0C00_0000`，源 `1..=31`）、NS16550A UART（`0x1000_0000`，PLIC 10，`--console`）、VirtIO-MMIO v2 `virtio-blk`（`0x1000_1000`，PLIC 8，`--disk`/`--disk-ro`）、SiFive Test Finisher syscon（`0x0010_0000`）、HTIF（`0x4000_8000` + `fromhost`），以及原始二进制与 DTB/内核/initrd 装载和 `a0`/`a1` 启动交接。

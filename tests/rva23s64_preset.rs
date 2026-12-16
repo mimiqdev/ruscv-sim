@@ -557,6 +557,84 @@ fn rva23s64_preset_capabilities_and_legacy_profiles_preserved() {
         MaxPagingMode::Sv48,
         "compose_isa_with_paging(Sv48) must supersede prior set_max_paging_mode(Sv39)"
     );
+
+    // Public transaction-bound and encoding-collision helpers must honor Rva23S64 defaults
+    // (and registry hypervisor state when supplied) while preserving explicit overrides.
+    let reg_s64 =
+        ExtensionRegistry::build(IsaProfile::Rva23S64, CompositionRoute::Bounded, vec![]).unwrap();
+    let reg_s64_no_h = ExtensionRegistry::build_with_all_capabilities(
+        IsaProfile::Rva23S64,
+        MaxPagingMode::Sv57,
+        true,
+        true,
+        true,
+        false,
+        CompositionRoute::Bounded,
+        vec![],
+    )
+    .unwrap();
+    assert_eq!(
+        ruscv_sim::ext::oracle::worst_case_fetch_transactions_for_paging(
+            IsaProfile::Rva23S64,
+            MaxPagingMode::Sv57,
+        ),
+        ruscv_sim::ext::oracle::worst_case_fetch_transactions_for_paging_and_hypervisor(
+            IsaProfile::Rva23S64,
+            MaxPagingMode::Sv57,
+            true,
+        )
+    );
+    assert_eq!(
+        ruscv_sim::ext::oracle::bounded_turn_transaction_limit_for_composition_with_paging(
+            IsaProfile::Rva23S64,
+            MaxPagingMode::Sv57,
+            Some(&reg_s64),
+        ),
+        ruscv_sim::ext::oracle::bounded_turn_transaction_limit_for_composition_with_paging_and_hypervisor(
+            IsaProfile::Rva23S64,
+            MaxPagingMode::Sv57,
+            true,
+            Some(&reg_s64),
+        )
+    );
+    assert_eq!(
+        ruscv_sim::ext::oracle::bounded_turn_transaction_limit_for_composition_with_paging(
+            IsaProfile::Rva23S64,
+            MaxPagingMode::Sv57,
+            Some(&reg_s64_no_h),
+        ),
+        ruscv_sim::ext::oracle::bounded_turn_transaction_limit_for_composition_with_paging_and_hypervisor(
+            IsaProfile::Rva23S64,
+            MaxPagingMode::Sv57,
+            false,
+            Some(&reg_s64_no_h),
+        )
+    );
+    assert_eq!(
+        ruscv_sim::ext::oracle::bounded_turn_transaction_limit_with_resumable_and_paging(
+            IsaProfile::Rva23S64,
+            MaxPagingMode::Sv57,
+            true,
+        ),
+        ruscv_sim::ext::oracle::bounded_turn_transaction_limit_with_resumable_and_paging_and_hypervisor(
+            IsaProfile::Rva23S64,
+            MaxPagingMode::Sv57,
+            true,
+            true,
+        )
+    );
+    for word in [0x1600_0073u32, 0x2200_0073u32, 0x2600_0073u32] {
+        let claim = ruscv_sim::ext::EncodingClaim::new_32(u32::MAX, word);
+        assert_eq!(
+            ruscv_sim::ext::oracle::find_base_encoding_collision(IsaProfile::Rva23S64, claim),
+            ruscv_sim::ext::oracle::find_base_encoding_collision_with_capabilities(
+                IsaProfile::Rva23S64,
+                true,
+                true,
+                claim,
+            )
+        );
+    }
 }
 
 fn build_rva23s64_full_elf() -> Vec<u8> {

@@ -445,8 +445,12 @@ impl TurnCompletionBound {
         max_paging: crate::isa::MaxPagingMode,
         extensions: Option<&crate::ext::ExtensionRegistry>,
     ) -> Result<Self, DelayConversionError> {
+        let hypervisor = extensions.map_or_else(
+            || isa.default_hypervisor(),
+            crate::ext::ExtensionRegistry::hypervisor,
+        );
         Self::new_for_composition_with_paging_and_hypervisor(
-            max_delay, period, isa, max_paging, false, extensions,
+            max_delay, period, isa, max_paging, hypervisor, extensions,
         )
     }
 

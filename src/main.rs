@@ -74,7 +74,7 @@ struct Args {
 enum Commands {
     /// Run a RISC-V ELF program
     #[command(
-        after_help = "Additional opt-in ISA profiles accepted by --isa: `rva23-scalar` (RVA23 non-vector scalar extensions), `rva23u64` (RVA23U64 full profile: rva23-scalar + RVV 1.0 VLEN=128 + Zvbb + Zvfhmin + Supm + Sv57), `rva23s64` (RVA23S64 full supervisor/hypervisor profile: rva23u64 + Sv57 + PMP(16) + Svinval + Svnapot + Smstateen/Ssstateen + Sscofpmf + H + Sha)."
+        after_help = "Additional opt-in ISA profiles accepted by --isa: `rva23-scalar` (RVA23 non-vector scalar extensions), `rva23u64` (RVA23U64 full profile: rva23-scalar + RVV 1.0 VLEN=128 + Zvbb + Zvfhmin + Supm + Sv57), `rva23s64` (M4 RVA23S64 supervisor/hypervisor preset: rva23u64 + Sv57 + PMP(16) + Svinval + Svnapot + Smstateen/Ssstateen + Sscofpmf + H + Sha; uses hardware A/D updates, Svade trap closure deferred)."
     )]
     Run {
         /// Path to the ELF file to execute

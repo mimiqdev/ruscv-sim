@@ -18,7 +18,11 @@ const CUSTOM_OPCODES: [u8; 4] = [0x0B, 0x2B, 0x5B, 0x7B];
 
 /// Worst-case instruction fetch transactions per turn for `(isa, max_paging)` (ADR-0004 / ADR-0005).
 pub fn worst_case_fetch_transactions_for_paging(isa: IsaProfile, max_paging: MaxPagingMode) -> u64 {
-    worst_case_fetch_transactions_for_paging_and_hypervisor(isa, max_paging, false)
+    worst_case_fetch_transactions_for_paging_and_hypervisor(
+        isa,
+        max_paging,
+        isa.default_hypervisor(),
+    )
 }
 
 /// Worst-case instruction fetch transactions per turn for `(isa, max_paging, hypervisor)`.
@@ -72,8 +76,12 @@ pub fn bounded_turn_transaction_limit_for_composition_with_paging(
     max_paging: MaxPagingMode,
     extensions: Option<&super::ExtensionRegistry>,
 ) -> u64 {
+    let hypervisor = extensions.map_or_else(
+        || isa.default_hypervisor(),
+        super::ExtensionRegistry::hypervisor,
+    );
     bounded_turn_transaction_limit_for_composition_with_paging_and_hypervisor(
-        isa, max_paging, false, extensions,
+        isa, max_paging, hypervisor, extensions,
     )
 }
 
@@ -114,7 +122,7 @@ pub fn bounded_turn_transaction_limit_with_resumable_and_paging(
     bounded_turn_transaction_limit_with_resumable_and_paging_and_hypervisor(
         isa,
         max_paging,
-        false,
+        isa.default_hypervisor(),
         has_resumable,
     )
 }
@@ -493,7 +501,7 @@ const BASE_HYPERVISOR_SVINVAL_32: &[(u32, u32)] = &[
 /// Checks whether a 16-bit or 32-bit encoding claim overlaps ANY exact encoding occupied by `isa`.
 /// Returns an example colliding instruction word if a collision exists.
 pub fn find_base_encoding_collision(isa: IsaProfile, claim: EncodingClaim) -> Option<u32> {
-    find_base_encoding_collision_with_svinval(isa, false, claim)
+    find_base_encoding_collision_with_svinval(isa, isa.default_svinval(), claim)
 }
 
 /// Checks whether `claim` collides with any instruction decoded by the primary
@@ -503,7 +511,7 @@ pub fn find_base_encoding_collision_with_svinval(
     svinval: bool,
     claim: EncodingClaim,
 ) -> Option<u32> {
-    find_base_encoding_collision_with_capabilities(isa, svinval, false, claim)
+    find_base_encoding_collision_with_capabilities(isa, svinval, isa.default_hypervisor(), claim)
 }
 
 /// Checks whether `claim` collides with any instruction decoded by the primary
