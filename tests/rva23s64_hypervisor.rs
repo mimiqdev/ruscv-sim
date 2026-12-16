@@ -115,6 +115,10 @@ fn andi(rd: u8, rs1: u8, imm: i32) -> u32 {
     (imm12 << 20) | (u32::from(rs1) << 15) | (0b111 << 12) | (u32::from(rd) << 7) | 0x13
 }
 
+fn auipc(rd: u8, imm20: u32) -> u32 {
+    0x17 | ((rd as u32) << 7) | (imm20 << 12)
+}
+
 fn sub(rd: u8, rs1: u8, rs2: u8) -> u32 {
     (0b0100000 << 25)
         | (u32::from(rs2) << 20)
@@ -166,6 +170,11 @@ fn patch_branch(code: &mut [u32], idx: usize, target_idx: usize, ctor: fn(u8, u8
     let rs2 = ((orig >> 20) & 0x1f) as u8;
     let off = ((target_idx as isize - idx as isize) * 4) as i32;
     code[idx] = ctor(rs1, rs2, off);
+}
+
+fn patch_branch_here(code: &mut [u32], idx: usize, ctor: fn(u8, u8, i32) -> u32) {
+    let target_idx = code.len();
+    patch_branch(code, idx, target_idx, ctor);
 }
 
 fn patch_jal(code: &mut [u32], idx: usize, rd: u8, target_idx: usize) {
@@ -538,6 +547,298 @@ fn public_elf_hypervisor_cli_flag_and_fast_batch_parity() {
         image,
         step_cfg,
         Some(50_000),
+        None,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(fast_res.exit_code, 0);
+    assert_eq!(step_res.exit_code, 0);
+    assert_eq!(fast_res.cycles, step_res.cycles);
+}
+
+#[test]
+fn public_elf_hs_sip_alias_interrupt_preemption_vstimecmp_and_mprv_mpv() {
+    // End-to-end public ELF regression for Round 1 P1-1..P1-4 fixes:
+    //  - Fail code 3: HS sie/sip exposes virtual bits or csrc sip clears hvip.VSSIP (P1-1)
+    //  - Fail code 5: V=0 non-hideleg VSSI did not trap to HS with scause=(1<<63)|2 (P1-2)
+    //  - Fail code 7: V=1 HS LCOFI did not preempt VS VSEI or wrong first-entry sepc (P1-2)
+    //  - Fail code 9: explicit HS/VS 0x24D under menvcfg.STCE=0 / mcounteren.TM=0 wrong cause (P1-4)
+    //  - Fail code 11: MPRV+MPV lw bypassed vsatp or lost GVA=1/MPV=0 (P1-3)
+    //  - Fail code 13: MPRV+MPV misaligned lw lost GVA=1/MPV=0 (P1-3)
+    let mut code: Vec<u32> = Vec::new();
+    code.push(jal(0, 0)); // [0] main
+
+    // M-trap handler:
+    //   x15 = mcause, x18 = mstatus, x12 = mepc.
+    //   If mcause == 9 or 10 (EcallS/EcallVs): clear MPV, set MPP=M, mepc+=4, mret.
+    //   Else: x9 = mcause, x18 = mstatus, mepc+=4, mret.
+    let m_trap_idx = code.len();
+    code.push(csrr(15, machine::MCAUSE));
+    code.push(addi(14, 0, 9));
+    let m_not_ecalls = code.len();
+    code.push(bne(15, 14, 0));
+    let m_elevate_idx = code.len();
+    push_li64(&mut code, 14, mstatus::MPV);
+    code.push(csrc(machine::MSTATUS, 14));
+    push_li64(&mut code, 14, mstatus::MPP);
+    code.push(csrs(machine::MSTATUS, 14));
+    let m_step_ret = code.len();
+    code.push(csrr(14, machine::MEPC));
+    code.push(addi(14, 14, 4));
+    code.push(csrw(machine::MEPC, 14));
+    code.push(mret());
+
+    let m_check_10 = code.len();
+    patch_branch(&mut code, m_not_ecalls, m_check_10, bne);
+    code.push(addi(14, 0, 10));
+    let m_is_ecallvs = code.len();
+    code.push(beq(15, 14, 0));
+    code.push(addi(9, 15, 0));
+    code.push(csrr(18, machine::MSTATUS));
+    let m_to_ret = code.len();
+    code.push(jal(0, 0));
+    patch_branch(&mut code, m_is_ecallvs, m_elevate_idx, beq);
+    patch_jal(&mut code, m_to_ret, 0, m_step_ret);
+
+    // HS-trap handler:
+    //   x19 = scause, x20 = sepc (only capture first entry if x25 == 0, then x25 += 1).
+    //   Clear LCOFI (sip/mip bit 13), VSSI (hvip bit 2), SPIE (bit 5), sret.
+    let hs_trap_idx = code.len();
+    let hs_skip_cap = code.len() + 3;
+    code.push(bne(
+        25,
+        0,
+        (hs_skip_cap as isize - code.len() as isize) as i32 * 4,
+    ));
+    code.push(csrr(19, supervisor::SCAUSE));
+    code.push(csrr(20, supervisor::SEPC));
+    code.push(addi(25, 25, 1));
+    code.push(addi(14, 0, 1));
+    code.push(slli(14, 14, 13));
+    code.push(csrc(supervisor::SIP, 14));
+    code.push(addi(14, 0, 4));
+    code.push(csrc(hypervisor::HVIP, 14));
+    code.push(addi(14, 0, 0x20));
+    code.push(csrc(supervisor::SSTATUS, 14));
+    code.push(sret());
+
+    // VS-trap handler:
+    //   x21 = vs_count += 1; clear vsstatus.SPIE; sret
+    let vs_trap_idx = code.len();
+    code.push(addi(21, 21, 1));
+    code.push(addi(14, 0, 0x20));
+    code.push(csrc(supervisor::SSTATUS, 14));
+    code.push(sret());
+
+    // === main ===
+    let main_idx = code.len();
+    patch_jal(&mut code, 0, 0, main_idx);
+    push_li64(&mut code, 5, BASE + (m_trap_idx as u64) * 4);
+    code.push(csrw(machine::MTVEC, 5));
+    push_li64(&mut code, 5, BASE + (hs_trap_idx as u64) * 4);
+    code.push(csrw(supervisor::STVEC, 5));
+    push_li64(&mut code, 5, BASE + (vs_trap_idx as u64) * 4);
+    code.push(csrw(virtualization::VSTVEC, 5));
+    code.push(addi(5, 0, -1));
+    code.push(csrw(machine::PMPADDR0, 5));
+    code.push(addi(5, 0, 0x1F));
+    code.push(csrw(machine::PMPCFG0, 5));
+
+    // (1) P1-1: hie=hvip=hideleg=0x444; in HS read sie/sip, csrc sip/sie 0x444 -> hvip/hie stay 0x444
+    push_li64(&mut code, 5, 0x444);
+    code.push(csrw(hypervisor::HIE, 5));
+    code.push(csrw(hypervisor::HVIP, 5));
+    code.push(csrw(hypervisor::HIDELEG, 5));
+    push_li64(&mut code, 5, 1 << mstatus::MPP_SHIFT);
+    code.push(csrw(machine::MSTATUS, 5));
+    let push_mret_to_next = |code: &mut Vec<u32>| {
+        code.push(auipc(5, 0));
+        code.push(addi(5, 5, 16));
+        code.push(csrw(machine::MEPC, 5));
+        code.push(mret());
+    };
+    push_mret_to_next(&mut code);
+
+    code.push(csrr(22, supervisor::SIE));
+    code.push(csrr(23, supervisor::SIP));
+    push_li64(&mut code, 5, 0x444);
+    code.push(csrc(supervisor::SIP, 5));
+    code.push(csrc(supervisor::SIE, 5));
+    code.push(ecall());
+    let p1_ok1 = code.len();
+    code.push(beq(22, 0, 0));
+    push_halt_tohost(&mut code, 3);
+    patch_branch_here(&mut code, p1_ok1, beq);
+    let p1_ok2 = code.len();
+    code.push(beq(23, 0, 0));
+    push_halt_tohost(&mut code, 3);
+    patch_branch_here(&mut code, p1_ok2, beq);
+    code.push(csrr(5, hypervisor::HVIP));
+    push_li64(&mut code, 6, 0x444);
+    let p1_ok3 = code.len();
+    code.push(beq(5, 6, 0));
+    push_halt_tohost(&mut code, 3);
+    patch_branch_here(&mut code, p1_ok3, beq);
+    code.push(csrr(5, hypervisor::HIE));
+    let p1_ok4 = code.len();
+    code.push(beq(5, 6, 0));
+    push_halt_tohost(&mut code, 3);
+    patch_branch_here(&mut code, p1_ok4, beq);
+
+    // (2) P1-2(a): V=0, HS SIE=1, hideleg=0, hie=hvip=4 -> HS takes scause=(1<<63)|2
+    code.push(csrw(hypervisor::HIDELEG, 0));
+    code.push(addi(5, 0, 4));
+    code.push(csrw(hypervisor::HIE, 5));
+    code.push(csrw(hypervisor::HVIP, 5));
+    code.push(addi(25, 0, 0));
+    push_li64(&mut code, 5, (1 << mstatus::MPP_SHIFT) | mstatus::SIE);
+    code.push(csrw(machine::MSTATUS, 5));
+    push_mret_to_next(&mut code);
+    code.push(addi(0, 0, 0));
+    code.push(ecall());
+    push_li64(&mut code, 5, (1u64 << 63) | 2);
+    let p2a_ok = code.len();
+    code.push(beq(19, 5, 0));
+    push_halt_tohost(&mut code, 5);
+    patch_branch_here(&mut code, p2a_ok, beq);
+
+    // (3) P1-2(b): V=1, VS.SIE=1, LCOFI (HS) + VSEI (VS) pending -> HS LCOFI fires FIRST with sepc == vs_c
+    push_li64(&mut code, 5, (1 << 13) | (1 << 10));
+    code.push(csrw(machine::MIDELEG, 5));
+    code.push(csrw(machine::MIE, 5));
+    push_li64(&mut code, 5, 1 << 13);
+    code.push(csrw(machine::MIP, 5));
+    push_li64(&mut code, 5, 1 << 10);
+    code.push(csrw(hypervisor::HIDELEG, 5));
+    code.push(csrw(hypervisor::HVIP, 5));
+    code.push(addi(5, 0, mstatus::SIE as i32));
+    code.push(csrw(virtualization::VSSTATUS, 5));
+    code.push(addi(25, 0, 0));
+    code.push(addi(21, 0, 0));
+    push_li64(&mut code, 5, mstatus::MPV | (1 << mstatus::MPP_SHIFT));
+    code.push(csrw(machine::MSTATUS, 5));
+    push_mret_to_next(&mut code);
+    let vs_c_addr = BASE + (code.len() as u64) * 4;
+    code.push(addi(0, 0, 0));
+    code.push(ecall());
+    push_li64(&mut code, 5, (1u64 << 63) | 13);
+    let p2b_ok1 = code.len();
+    code.push(beq(19, 5, 0));
+    push_halt_tohost(&mut code, 7);
+    patch_branch_here(&mut code, p2b_ok1, beq);
+    push_li64(&mut code, 5, vs_c_addr);
+    let p2b_ok2 = code.len();
+    code.push(beq(20, 5, 0));
+    push_halt_tohost(&mut code, 7);
+    patch_branch_here(&mut code, p2b_ok2, beq);
+    code.push(csrw(hypervisor::HVIP, 0));
+    code.push(csrw(machine::MIE, 0));
+
+    // (4) P1-4: HS & VS 0x24D under menvcfg.STCE=0 -> cause 2; under mcounteren.TM=0 -> cause 2
+    code.push(csrw(machine::MENVCFG, 0));
+    code.push(addi(5, 0, 2));
+    code.push(csrw(machine::MCOUNTEREN, 5));
+    push_li64(&mut code, 5, 1 << mstatus::MPP_SHIFT);
+    code.push(csrw(machine::MSTATUS, 5));
+    push_mret_to_next(&mut code);
+    code.push(csrr(5, virtualization::VSTIMECMP));
+    code.push(ecall());
+    code.push(addi(5, 0, 2));
+    let p4_ok1 = code.len();
+    code.push(beq(9, 5, 0));
+    push_halt_tohost(&mut code, 9);
+    patch_branch_here(&mut code, p4_ok1, beq);
+
+    push_li64(&mut code, 5, 1u64 << 63);
+    code.push(csrw(machine::MENVCFG, 5));
+    code.push(csrw(machine::MCOUNTEREN, 0));
+    push_li64(&mut code, 5, mstatus::MPV | (1 << mstatus::MPP_SHIFT));
+    code.push(csrw(machine::MSTATUS, 5));
+    push_mret_to_next(&mut code);
+    code.push(csrr(5, virtualization::VSTIMECMP));
+    code.push(ecall());
+    code.push(addi(5, 0, 2));
+    let p4_ok2 = code.len();
+    code.push(beq(9, 5, 0));
+    push_halt_tohost(&mut code, 9);
+    patch_branch_here(&mut code, p4_ok2, beq);
+
+    // (5) P1-3: MPRV+MPV with satp=Bare, hgatp=Bare, vsatp=Sv39 (empty root at BASE+0x2000)
+    code.push(csrw(supervisor::SATP, 0));
+    code.push(csrw(hypervisor::HGATP, 0));
+    push_li64(&mut code, 5, (8u64 << 60) | ((BASE + 0x2000) >> 12));
+    code.push(csrw(virtualization::VSATP, 5));
+    push_li64(
+        &mut code,
+        5,
+        mstatus::MPRV | mstatus::MPV | (1 << mstatus::MPP_SHIFT),
+    );
+    code.push(csrw(machine::MSTATUS, 5));
+    push_li64(&mut code, 6, BASE + 0x2000);
+    code.push(lw(10, 6, 0)); // LoadPageFault (13) with GVA=1, MPV=0
+    code.push(addi(5, 0, 13));
+    let p3_ok1 = code.len();
+    code.push(beq(9, 5, 0));
+    push_halt_tohost(&mut code, 11);
+    patch_branch_here(&mut code, p3_ok1, beq);
+    // In RV64: (x18 >> 38) & 3 == 1 (GVA=1 at bit 38, MPV=0 at bit 39)
+    code.push(0x0269_5713); // srli x14, x18, 38
+    code.push(andi(14, 14, 3));
+    code.push(addi(5, 0, 1));
+    let p3_ok2 = code.len();
+    code.push(beq(14, 5, 0));
+    push_halt_tohost(&mut code, 11);
+    patch_branch_here(&mut code, p3_ok2, beq);
+
+    // Misaligned lw under MPRV+MPV -> cause 4 with GVA=1, MPV=0
+    push_li64(
+        &mut code,
+        5,
+        mstatus::MPRV | mstatus::MPV | (1 << mstatus::MPP_SHIFT),
+    );
+    code.push(csrw(machine::MSTATUS, 5));
+    code.push(lw(10, 6, 1)); // LoadAddressMisaligned (4)
+    code.push(addi(5, 0, 4));
+    let p3_ok3 = code.len();
+    code.push(beq(9, 5, 0));
+    push_halt_tohost(&mut code, 13);
+    patch_branch_here(&mut code, p3_ok3, beq);
+    code.push(0x0269_5713); // srli x14, x18, 38
+    code.push(andi(14, 14, 3));
+    code.push(addi(5, 0, 1));
+    let p3_ok4 = code.len();
+    code.push(beq(14, 5, 0));
+    push_halt_tohost(&mut code, 13);
+    patch_branch_here(&mut code, p3_ok4, beq);
+
+    push_halt_tohost(&mut code, 1);
+
+    let elf_bytes = words_to_elf(&code);
+    let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
+    let fast_res = load_and_run_image_with_config_and_rx(
+        image.clone(),
+        MachineConfig::new(PlatformKind::Native)
+            .with_hypervisor(true)
+            .with_sscofpmf(true),
+        Some(100_000),
+        None,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    let mut step_cfg = MachineConfig::new(PlatformKind::Native)
+        .with_hypervisor(true)
+        .with_sscofpmf(true);
+    step_cfg.verbose = true;
+    let step_res = load_and_run_image_with_config_and_rx(
+        image,
+        step_cfg,
+        Some(100_000),
         None,
         None,
         false,

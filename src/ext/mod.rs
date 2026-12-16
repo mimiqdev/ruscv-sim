@@ -1278,7 +1278,7 @@ pub(crate) struct MatchedExtension {
 }
 
 /// Immutable, validated set of pluggable ISA/CSR extensions composed for one [`IsaProfile`].
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ExtensionRegistry {
     isa: IsaProfile,
     route: CompositionRoute,
@@ -1614,6 +1614,18 @@ impl ExtensionRegistry {
         self.extensions[matched.ext_index]
             .descriptor()
             .is_ratified_standard()
+    }
+
+    /// True when `H` (Hypervisor 1.0) is enabled in this registry's metadata.
+    pub const fn hypervisor(&self) -> bool {
+        self.hypervisor
+    }
+
+    /// Returns a cloned registry with updated `hypervisor` capability metadata.
+    pub(crate) fn with_hypervisor_enabled(&self, enabled: bool) -> Self {
+        let mut cloned = self.clone();
+        cloned.hypervisor = enabled;
+        cloned
     }
 
     /// Composed `misa` value for this profile + extension set (ADR-0005 §2.1.7).

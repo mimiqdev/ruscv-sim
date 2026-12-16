@@ -139,9 +139,28 @@ fn set_hypervisor_preserves_live_ext_states_and_rejects_conflicting_extension() 
         MISA_H_BIT
     );
     assert_eq!(
+        core.extensions().unwrap().composed_misa() & MISA_H_BIT,
+        MISA_H_BIT,
+        "set_hypervisor(true) must update live ExtensionRegistry::composed_misa()"
+    );
+    assert_eq!(
         core.read_csr(0x800).unwrap(),
         0xCAFE_BABE,
         "enabling hypervisor in-place must preserve live ext_states"
+    );
+
+    core.set_hypervisor(false).unwrap();
+    assert!(!core.hypervisor());
+    assert_eq!(core.read_csr(machine::MISA).unwrap() & MISA_H_BIT, 0);
+    assert_eq!(
+        core.extensions().unwrap().composed_misa() & MISA_H_BIT,
+        0,
+        "set_hypervisor(false) must clear MISA_H_BIT in ExtensionRegistry::composed_misa()"
+    );
+    assert_eq!(
+        core.read_csr(0x800).unwrap(),
+        0xCAFE_BABE,
+        "disabling hypervisor in-place must preserve live ext_states"
     );
 
     // Custom/draft extension claiming HSTATUS must be rejected when enabling hypervisor.
@@ -212,30 +231,63 @@ fn virtualized_fast_batch_exclusion_and_interrupt_priority_in_v_mode() {
     core.write_csr_as_machine(virtualization::VSSTATUS, mstatus::SIE)
         .unwrap();
 
-    // VSEI beats VSSI, VSTI, and LCOFI when vsstatus.SIE == 1.
+    // Target privilege selects M -> HS -> VS first, then priority within that target privilege.
+    // Here LCOFI is HS-targeted (mideleg=1, hideleg=0) while VSEI/VSSI/VSTI are VS-targeted
+    // (mideleg=1, hideleg=1), so HS-targeted LCOFI beats VS-targeted VSEI even when vsstatus.SIE=1.
+    assert_eq!(
+        core.accepted_interrupt(),
+        Some(InterruptCause::LocalCounterOverflow)
+    );
+    // Clearing LCOFI leaves only VS-targeted interrupts: VSEI beats VSSI and VSTI when vsstatus.SIE=1.
+    core.write_csr_as_machine(machine::MIP, 0).unwrap();
     assert_eq!(
         core.accepted_interrupt(),
         Some(InterruptCause::VirtualSupervisorExternal)
     );
-    // When vsstatus.SIE == 0 in VS-mode, VS interrupts are masked, so HS LCOFI is taken!
+    // A non-hideleg HS-targeted VSSI also beats VS-targeted VSEI.
+    core.write_csr_as_machine(hypervisor::HVIP, (1 << 10) | (1 << 2) | (1 << 6))
+        .unwrap();
+    core.write_csr_as_machine(hypervisor::HIDELEG, (1 << 10) | (1 << 6))
+        .unwrap();
+    assert_eq!(
+        core.accepted_interrupt(),
+        Some(InterruptCause::VirtualSupervisorSoftware)
+    );
+    core.write_csr_as_machine(hypervisor::HIDELEG, (1 << 10) | (1 << 2) | (1 << 6))
+        .unwrap();
+    // When vsstatus.SIE == 0 in VS-mode, VS interrupts are masked; HS LCOFI is still taken.
+    core.write_csr_as_machine(machine::MIP, 1 << 13).unwrap();
     core.write_csr_as_machine(virtualization::VSSTATUS, 0)
         .unwrap();
     assert_eq!(
         core.accepted_interrupt(),
         Some(InterruptCause::LocalCounterOverflow)
     );
+    core.write_csr_as_machine(machine::MIP, 0).unwrap();
+    assert_eq!(core.accepted_interrupt(), None);
     // In VU-mode, VS interrupts are always enabled regardless of vsstatus.SIE.
     core.state_mut().privilege = PrivilegeMode::User;
     assert_eq!(
         core.accepted_interrupt(),
         Some(InterruptCause::VirtualSupervisorExternal)
     );
-    // When V == false, VS-level interrupts (2, 6, 10) are never taken even if hideleg == 0.
+    // When V == false: hideleg-delegated virtual interrupts are not taken,
+    // whereas non-hideleg virtual interrupts (hideleg == 0) ARE HS-targeted and taken!
     core.state_mut().virtualized = false;
     core.sync_csr_extension_metadata();
+    assert_eq!(core.accepted_interrupt(), None);
+
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
     core.write_csr_as_machine(hypervisor::HIDELEG, 0).unwrap();
-    core.write_csr_as_machine(machine::MIP, (1 << 10) | (1 << 2) | (1 << 6))
+    core.write_csr_as_machine(hypervisor::HIE, 1 << 2).unwrap();
+    core.write_csr_as_machine(hypervisor::HVIP, 1 << 2).unwrap();
+    core.write_csr_as_machine(machine::MSTATUS, mstatus::SIE)
         .unwrap();
+    assert_eq!(
+        core.accepted_interrupt(),
+        Some(InterruptCause::VirtualSupervisorSoftware)
+    );
+    core.write_csr_as_machine(machine::MSTATUS, 0).unwrap();
     assert_eq!(core.accepted_interrupt(), None);
 }
 
@@ -324,4 +376,276 @@ fn trap_handler_routes_m_hs_vs_traps_and_sets_mpv_spv_spvp_gva() {
         core.read_csr_as_machine(virtualization::VSCAUSE).unwrap(),
         (1u64 << 63) | 9
     );
+}
+
+#[test]
+fn mprv_mpv_uses_vsatp_vsstatus_excludes_fast_path_and_sets_gva() {
+    use crate::memory::MemoryInterface;
+    use crate::physical::{NativeRamBackend, ValidatedPhysicalAccess};
+    use crate::IsaProfile;
+
+    let ram_size = 0x40000usize;
+    let mem = Arc::new(Mutex::new(SimpleMemory::new(ram_size)));
+    let typed: Arc<Mutex<dyn MemoryInterface + Send + Sync>> = mem.clone();
+    let fetch = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
+        NativeRamBackend::new(mem.clone(), 0, ram_size),
+    )));
+    let data = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
+        NativeRamBackend::new(mem.clone(), 0, ram_size),
+    )));
+    let mut core = RiscvCore::new_with_physical_ports(typed.clone(), typed, fetch, data);
+    let gen = mem.lock().unwrap().write_generation_counter();
+    core.enable_native_ram_tlb(gen, 0, ram_size);
+    core.compose_isa(
+        IsaProfile::Rv64imafdc,
+        Vec::new(),
+        CompositionRoute::Bounded,
+    )
+    .unwrap();
+    core.set_hypervisor(true).unwrap();
+    core.reset(0x0, 0x0);
+
+    // M-mode: satp=Bare, hgatp=Bare, vsatp=Sv39 pointing to an empty root page at 0x10000.
+    core.write_csr_as_machine(machine::MTVEC, 0x2000).unwrap();
+    core.write_csr_as_machine(supervisor::SATP, 0).unwrap();
+    core.write_csr_as_machine(hypervisor::HGATP, 0).unwrap();
+    core.write_csr_as_machine(virtualization::VSATP, (8u64 << 60) | 0x10)
+        .unwrap();
+    core.write_csr_as_machine(
+        machine::MSTATUS,
+        mstatus::MPRV | mstatus::MPV | (1 << mstatus::MPP_SHIFT),
+    )
+    .unwrap();
+
+    // Fast batch and software TLB must both be excluded when MPRV+MPV is active.
+    assert!(core.state().effective_data_virtualized());
+    assert!(!core.effective_virtualized(crate::core::translation::AccessKind::Fetch));
+    assert!(!core.can_run_fast_batch());
+    assert!(!core.software_tlb_enabled());
+
+    // 1. Load in M-mode with MPRV=1, MPV=1, MPP=S must walk vsatp (not Bare satp) and fault with
+    //    mcause=13 (LoadPageFault), mstatus.GVA=1, mstatus.MPV=0.
+    {
+        let mut guard = mem.lock().unwrap();
+        // 0x0: ld t0, 0(t1) -> 0x0003_3283
+        guard.write_word(0x0, 0x0003_3283).unwrap();
+        // 0x4: lw t0, 1(t1) -> 0x0013_2283 (misaligned)
+        guard.write_word(0x4, 0x0013_2283).unwrap();
+        // 0x8: jalr x0, 0(t1) (with t1 = 0x12, while Rva23Scalar has C so use RV64IMA or offset 1)
+        // Physical sentinel at 0x12000 that Bare would have read.
+        guard
+            .write_dword(0x12000, 0xDEAD_BEEF_CAFE_BABEu64)
+            .unwrap();
+    }
+    core.state_mut().regs[6] = 0x12000; // t1
+    core.state_mut().pc = 0x0;
+    let out = core.step_outcome();
+    assert!(matches!(out, StepOutcome::TrapEntered(_)));
+    assert_eq!(core.state().pc, 0x2000);
+    assert_eq!(core.read_csr_as_machine(machine::MCAUSE).unwrap(), 13);
+    assert_eq!(core.read_csr_as_machine(machine::MTVAL).unwrap(), 0x12000);
+    let ms = core.read_csr_as_machine(machine::MSTATUS).unwrap();
+    assert_ne!(ms & mstatus::GVA, 0);
+    assert_eq!(ms & mstatus::MPV, 0);
+
+    // 2. Misaligned load under MPRV=1, MPV=1, MPP=S raises LoadAddressMisaligned (4) with GVA=1, MPV=0.
+    core.write_csr_as_machine(
+        machine::MSTATUS,
+        mstatus::MPRV | mstatus::MPV | (1 << mstatus::MPP_SHIFT),
+    )
+    .unwrap();
+    core.state_mut().regs[6] = 0x12000;
+    core.state_mut().pc = 0x4;
+    let out_mis = core.step_outcome();
+    assert!(matches!(out_mis, StepOutcome::TrapEntered(_)));
+    assert_eq!(core.read_csr_as_machine(machine::MCAUSE).unwrap(), 4);
+    let ms_mis = core.read_csr_as_machine(machine::MSTATUS).unwrap();
+    assert_ne!(ms_mis & mstatus::GVA, 0);
+    assert_eq!(ms_mis & mstatus::MPV, 0);
+
+    // 3. InstructionAccessFault under MPRV=1, MPV=1, MPP=S must NOT set GVA (fetch is not V).
+    core.write_csr_as_machine(
+        machine::MSTATUS,
+        mstatus::MPRV | mstatus::MPV | (1 << mstatus::MPP_SHIFT),
+    )
+    .unwrap();
+    core.state_mut().pc = 0x1000_0000;
+    let out_fetch = core.step_outcome();
+    assert!(matches!(out_fetch, StepOutcome::TrapEntered(_)));
+    assert_eq!(core.read_csr_as_machine(machine::MCAUSE).unwrap(), 1);
+    let ms_fetch = core.read_csr_as_machine(machine::MSTATUS).unwrap();
+    assert_eq!(ms_fetch & mstatus::GVA, 0);
+    assert_eq!(ms_fetch & mstatus::MPV, 0);
+
+    // 4. Verify vsstatus.SUM controls Sv39 U-page access under MPRV+MPV, not mstatus.SUM.
+    {
+        let mut guard = mem.lock().unwrap();
+        // Sv39 1GiB gigapage at VPN[2]=0 (VA 0x0..0x3fff_ffff -> PA 0x0), V|R|U|A (0x53)
+        guard.write_dword(0x10000, 0x53).unwrap();
+    }
+    // mstatus.SUM=1, vsstatus.SUM=0 -> MUST fault (cause 13).
+    core.write_csr_as_machine(virtualization::VSSTATUS, 0)
+        .unwrap();
+    core.write_csr_as_machine(
+        machine::MSTATUS,
+        mstatus::MPRV | mstatus::MPV | mstatus::SUM | (1 << mstatus::MPP_SHIFT),
+    )
+    .unwrap();
+    core.state_mut().regs[5] = 0;
+    core.state_mut().regs[6] = 0x12000;
+    core.state_mut().pc = 0x0;
+    let _ = core.step_outcome();
+    assert_eq!(core.read_csr_as_machine(machine::MCAUSE).unwrap(), 13);
+
+    // mstatus.SUM=0, vsstatus.SUM=1 -> MUST succeed and read sentinel!
+    core.write_csr_as_machine(virtualization::VSSTATUS, mstatus::SUM)
+        .unwrap();
+    core.write_csr_as_machine(
+        machine::MSTATUS,
+        mstatus::MPRV | mstatus::MPV | (1 << mstatus::MPP_SHIFT),
+    )
+    .unwrap();
+    core.state_mut().regs[5] = 0;
+    core.state_mut().regs[6] = 0x12000;
+    core.state_mut().pc = 0x0;
+    let ok_out = core.step_outcome();
+    assert!(matches!(ok_out, StepOutcome::InstructionRetired(_)));
+    assert_eq!(core.state().regs[5], 0xDEAD_BEEF_CAFE_BABEu64);
+}
+
+#[test]
+fn mret_sret_and_debug_synchronize_virtualized_csr_view() {
+    use crate::memory::MemoryInterface;
+
+    let mem = Arc::new(Mutex::new(SimpleMemory::new(0x10000)));
+    {
+        let mut guard = mem.lock().unwrap();
+        // 0x1000: mret (0x3020_0073)
+        guard.write_word(0x1000, 0x3020_0073).unwrap();
+        // 0x1004: sret (0x1020_0073)
+        guard.write_word(0x1004, 0x1020_0073).unwrap();
+        // 0x2000: nop (0x0000_0013)
+        guard.write_word(0x2000, 0x0000_0013).unwrap();
+    }
+    let mut core = RiscvCore::new(mem.clone(), mem);
+    core.set_hypervisor(true).unwrap();
+    core.reset(0x0, 0x0);
+    core.write_csr_as_machine(supervisor::SSCRATCH, 0x1111_2222)
+        .unwrap();
+    core.write_csr_as_machine(virtualization::VSSCRATCH, 0xAAAA_BBBB)
+        .unwrap();
+
+    // 1. mret into VS-mode must synchronize state.csr.virtualized() immediately.
+    core.write_csr_as_machine(machine::MSTATUS, mstatus::MPV | (1 << mstatus::MPP_SHIFT))
+        .unwrap();
+    core.write_csr_as_machine(machine::MEPC, 0x2000).unwrap();
+    core.state_mut().pc = 0x1000;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.state().privilege, PrivilegeMode::Supervisor);
+    assert!(core.state().virtualized);
+    assert!(core.state().csr.virtualized());
+    assert_eq!(
+        core.read_csr(supervisor::SSCRATCH).unwrap(),
+        0xAAAA_BBBB,
+        "core.read_csr(sscratch) immediately after mret into VS-mode must read vsscratch"
+    );
+
+    // 2. debug_execute while halted in VS-mode must preserve V=1 on state and csr.
+    core.set_haltreq(true);
+    let _ = core.step_outcome();
+    core.set_haltreq(false);
+    assert!(core.in_debug_mode());
+    let dbg_out = core.debug_execute(0x0000_0013); // nop in program buffer
+    assert_eq!(dbg_out, crate::core::DebugExecOutcome::Completed);
+    assert!(core.state().virtualized);
+    assert!(core.state().csr.virtualized());
+
+    // 3. debug_resume into PrivilegeMode::Machine must force virtualized = false on both state & csr.
+    let dcsr = (core.dcsr() & !0b11) | 0b11;
+    core.write_dcsr(dcsr);
+    assert!(core.debug_resume());
+    assert_eq!(core.state().privilege, PrivilegeMode::Machine);
+    assert!(!core.state().virtualized);
+    assert!(!core.state().csr.virtualized());
+    assert_eq!(
+        core.read_csr(supervisor::SSCRATCH).unwrap(),
+        0x1111_2222,
+        "after debug_resume into M-mode, sscratch must read HS sscratch"
+    );
+
+    // 4. sret from M-mode with hstatus.SPV=1 into VS-mode must synchronize state.csr.virtualized().
+    core.write_csr_as_machine(hypervisor::HSTATUS, hstatus::SPV)
+        .unwrap();
+    core.write_csr_as_machine(machine::MSTATUS, mstatus::SPP)
+        .unwrap();
+    core.write_csr_as_machine(supervisor::SEPC, 0x2000).unwrap();
+    core.state_mut().pc = 0x1004;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.state().privilege, PrivilegeMode::Supervisor);
+    assert!(core.state().virtualized);
+    assert!(core.state().csr.virtualized());
+    assert_eq!(core.read_csr(supervisor::SSCRATCH).unwrap(), 0xAAAA_BBBB);
+}
+
+#[test]
+fn draft_extension_owning_mtval2_executes_when_hypervisor_disabled() {
+    use crate::memory::MemoryInterface;
+
+    let mtval2_ext = Arc::new(CustomDummyExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("draft.mtval2", "0.1"),
+            class: ExtensionClass::StandardOrDraft {
+                spec_name: "draft.mtval2".into(),
+                spec_version: "0.1".into(),
+                ratified: false,
+                misa_bit: None,
+            },
+            encodings: Vec::new(),
+            csrs: vec![CsrRange::single(machine::MTVAL2)],
+            has_state: true,
+            context_status: ContextStatusClass::None,
+            program_buffer_eligible: false,
+            budget: TransactionBudget::ZERO,
+        },
+    });
+
+    let mem = Arc::new(Mutex::new(SimpleMemory::new(0x10000)));
+    {
+        let mut guard = mem.lock().unwrap();
+        // 0x0: csrrw x5, 0x34B, x6  -> 0x34B3_12F3
+        guard.write_word(0x0, 0x34B3_12F3).unwrap();
+        // 0x4: csrr  x7, 0x34A      -> 0x34A0_23F3 (unowned -> IllegalInstruction)
+        guard.write_word(0x4, 0x34A0_23F3).unwrap();
+    }
+    let mut core = RiscvCore::new(mem.clone(), mem);
+    core.compose_isa(
+        crate::IsaProfile::Rv64imafdc,
+        vec![mtval2_ext],
+        CompositionRoute::Bounded,
+    )
+    .unwrap();
+    core.reset(0x0, 0x0);
+    core.write_csr_as_machine(machine::MTVEC, 0x1000).unwrap();
+    core.state_mut().regs[6] = 0x1234_5678;
+
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.state().regs[5], 77);
+    assert_eq!(core.read_csr(machine::MTVAL2).unwrap(), 0x1234_5678);
+
+    // Unowned 0x34A when !hypervisor still traps with IllegalInstruction.
+    assert!(matches!(core.step_outcome(), StepOutcome::TrapEntered(_)));
+    assert_eq!(core.read_csr_as_machine(machine::MCAUSE).unwrap(), 2);
+
+    // Toggling hypervisor on must be rejected because 0x34B is owned by the draft extension.
+    assert!(core.set_hypervisor(true).is_err());
+    assert!(!core.hypervisor());
 }

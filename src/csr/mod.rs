@@ -1747,13 +1747,25 @@ impl CsrFile {
     /// masking whenever `mstatus.MXR = 1`, including in Bare mode).
     #[inline]
     pub(crate) fn effective_data_pmlen(&self, data_priv: PrivilegeMode) -> u8 {
+        self.effective_data_pmlen_in_mode(data_priv, self.virtualized)
+    }
+
+    /// Effective pointer-masking `PMLEN` (`0`, `7`, or `16`) for explicit data
+    /// accesses at `(data_priv, effective_v)`.
+    #[inline]
+    pub(crate) fn effective_data_pmlen_in_mode(
+        &self,
+        data_priv: PrivilegeMode,
+        effective_v: bool,
+    ) -> u8 {
+        let v = self.hypervisor && effective_v;
         if !self.pointer_masking
             || (self.csrs.mstatus & mstatus::MXR) != 0
-            || (self.virtualized && (self.csrs.vsstatus & mstatus::MXR) != 0)
+            || (v && (self.csrs.vsstatus & mstatus::MXR) != 0)
         {
             return 0;
         }
-        let pmm = match (data_priv, self.virtualized) {
+        let pmm = match (data_priv, v) {
             (PrivilegeMode::Machine, _) => return 0,
             (PrivilegeMode::Supervisor, false) => {
                 (self.csrs.menvcfg & envcfg::PMM) >> envcfg::PMM_SHIFT
@@ -1840,11 +1852,17 @@ impl CsrFile {
     }
 
     #[inline]
-    fn writable_supervisor_interrupts(&self) -> u64 {
-        let mut mask = SUPERVISOR_INTERRUPTS;
+    fn hs_supervisor_interrupt_mask(&self) -> u64 {
         if self.sscofpmf {
-            mask |= LCOFI_BIT;
+            SUPERVISOR_INTERRUPTS | LCOFI_BIT
+        } else {
+            SUPERVISOR_INTERRUPTS
         }
+    }
+
+    #[inline]
+    fn writable_supervisor_interrupts(&self) -> u64 {
+        let mut mask = self.hs_supervisor_interrupt_mask();
         if self.hypervisor {
             mask |= VIRTUAL_SUPERVISOR_INTERRUPTS;
         }
@@ -2009,9 +2027,13 @@ impl CsrFile {
         match resolved {
             supervisor::SSTATUS => Some(self.csrs.mstatus & mstatus::SSTATUS_VIEW),
             virtualization::VSSTATUS => Some(self.csrs.vsstatus & mstatus::SSTATUS_VIEW),
-            supervisor::SIE => Some(self.csrs.mie & self.csrs.mideleg),
+            supervisor::SIE => {
+                Some(self.csrs.mie & self.csrs.mideleg & self.hs_supervisor_interrupt_mask())
+            }
             // The external SEIP line is part of `mip`.
-            supervisor::SIP => Some(self.mip() & self.csrs.mideleg),
+            supervisor::SIP => {
+                Some(self.mip() & self.csrs.mideleg & self.hs_supervisor_interrupt_mask())
+            }
             hypervisor::HIE => Some(self.csrs.mie & VIRTUAL_SUPERVISOR_INTERRUPTS),
             hypervisor::HIP => Some(self.mip() & VIRTUAL_SUPERVISOR_INTERRUPTS),
             hypervisor::HVIP => Some(self.csrs.hvip & VIRTUAL_SUPERVISOR_INTERRUPTS),
@@ -2275,7 +2297,7 @@ impl CsrFile {
                 (resolved, (value & writable) | (prev & !writable))
             }
             supervisor::SIE => {
-                let delegated = self.stored(machine::MIDELEG) & sup_int_mask;
+                let delegated = self.stored(machine::MIDELEG) & self.hs_supervisor_interrupt_mask();
                 let current = self.stored(machine::MIE);
                 (machine::MIE, (current & !delegated) | (value & delegated))
             }
@@ -2288,7 +2310,7 @@ impl CsrFile {
                     SSIP_BIT
                 };
                 let writable = self.stored(machine::MIDELEG) & sip_writable;
-                let current = self.stored(machine::MIP);
+                let current = self.mip_software_bits();
                 (machine::MIP, (current & !writable) | (value & writable))
             }
             // xepc clears bit 0 always, and bit 1 only under IALIGN=32
@@ -2442,10 +2464,10 @@ impl CsrFile {
     ) -> Result<(), CsrError> {
         let v = self.hypervisor && privilege != PrivilegeMode::Machine && virtualized;
         // Hypervisor/VS CSR space (addr[9:8] == 0b10) exists only for implemented CSRs when H is enabled.
-        if ((addr >> 8) & 0b11) == 0b10 && !self.is_implemented_hypervisor_or_vs_csr(addr) {
-            return Err(CsrError::InvalidAddress(addr));
-        }
-        if !self.hypervisor && matches!(addr, machine::MTINST | machine::MTVAL2) {
+        if self.hypervisor
+            && ((addr >> 8) & 0b11) == 0b10
+            && !self.is_implemented_hypervisor_or_vs_csr(addr)
+        {
             return Err(CsrError::InvalidAddress(addr));
         }
         // In V=1, writing a read-only CSR is never HS-qualified -> IllegalInstruction (ReadOnly).
@@ -2454,6 +2476,15 @@ impl CsrFile {
         }
 
         if ((addr >> 8) & 0b11) == 0b10 {
+            if self.hypervisor
+                && addr == virtualization::VSTIMECMP
+                && privilege != PrivilegeMode::Machine
+            {
+                const TM_BIT: u64 = 1 << 1;
+                if !self.sstc_enabled() || (self.csrs.mcounteren & TM_BIT) == 0 {
+                    return Err(CsrError::PrivilegeViolation(addr));
+                }
+            }
             if !v {
                 if privilege == PrivilegeMode::User {
                     return Err(CsrError::PrivilegeViolation(addr));
@@ -2681,9 +2712,15 @@ impl CsrFile {
     /// True when `Svpbmt` is active (`menvcfg.PBMTE == 1`, and `henvcfg.PBMTE == 1` under `V=1`).
     #[inline]
     pub(crate) fn svpbmt_enabled(&self) -> bool {
+        self.svpbmt_enabled_for_virtualized(self.virtualized)
+    }
+
+    /// True when `Svpbmt` is active for the supplied effective virtualization state.
+    #[inline]
+    pub(crate) fn svpbmt_enabled_for_virtualized(&self, virtualized: bool) -> bool {
         self.rva23_scalar
             && (self.csrs.menvcfg & envcfg::PBMTE) != 0
-            && (!self.virtualized || (self.csrs.henvcfg & envcfg::PBMTE) != 0)
+            && (!virtualized || (self.csrs.henvcfg & envcfg::PBMTE) != 0)
     }
 
     /// True when VS-stage Sstc is enabled (`hypervisor && menvcfg.STCE == 1 && henvcfg.STCE == 1`).
@@ -2883,7 +2920,13 @@ impl CsrFile {
     /// The active `satp` (when `V == false`) or `vsatp` (when `V == true`).
     #[inline]
     pub(crate) fn satp(&self) -> u64 {
-        if self.virtualized {
+        self.satp_for_virtualized(self.virtualized)
+    }
+
+    /// Returns `vsatp` when `hypervisor && virtualized`, otherwise `satp`.
+    #[inline]
+    pub(crate) fn satp_for_virtualized(&self, virtualized: bool) -> u64 {
+        if self.hypervisor && virtualized {
             self.csrs.vsatp
         } else {
             self.csrs.satp

@@ -462,10 +462,10 @@ pub fn exec_mret(
         .write(machine::MSTATUS, new_mstatus)
         .map_err(ExecuteError::CsrError)?;
 
-    state.virtualized = return_virtualized;
-    state.csr.set_virtualized(return_virtualized);
     state.privilege = return_privilege;
     state.csr.set_privilege(return_privilege);
+    state.virtualized = return_virtualized;
+    state.csr.set_virtualized(return_virtualized);
 
     // MEPC is WARL-masked by CsrFile on every write: bit 0 always, bit 1
     // only under IALIGN=32 (contract D5). Mask defensively at the
@@ -562,10 +562,10 @@ pub fn exec_sret(
     next |= mstatus::SPIE;
     state.csr.set_mstatus(next);
 
-    state.virtualized = next_virtualized;
-    state.csr.set_virtualized(next_virtualized);
     state.privilege = return_privilege;
     state.csr.set_privilege(return_privilege);
+    state.virtualized = next_virtualized;
+    state.csr.set_virtualized(next_virtualized);
     Ok(sepc & !ialign_mask(state))
 }
 

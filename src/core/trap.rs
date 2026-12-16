@@ -126,11 +126,20 @@ impl ExceptionCause {
             self,
             Self::InstructionAddressMisaligned
                 | Self::InstructionAccessFault
-                | Self::LoadAddressMisaligned
+                | Self::InstructionPageFault
+        ) || self.is_data_gva()
+    }
+
+    /// Whether this synchronous exception is a data address/access/page fault
+    /// that supplies a virtual data address in `xtval` (and therefore sets
+    /// `GVA` under `MPRV=1 && MPP!=M && MPV=1` as well as `V=1`).
+    pub fn is_data_gva(self) -> bool {
+        matches!(
+            self,
+            Self::LoadAddressMisaligned
                 | Self::LoadAccessFault
                 | Self::StoreAddressMisaligned
                 | Self::StoreAccessFault
-                | Self::InstructionPageFault
                 | Self::LoadPageFault
                 | Self::StorePageFault
         )
@@ -394,8 +403,12 @@ impl TrapHandler {
             Trap::Exception(cause) => cause.mtval(tval),
             Trap::Interrupt(_) => tval,
         };
-        let is_gva =
-            hypervisor && prev_v && matches!(trap, Trap::Exception(cause) if cause.writes_gva());
+        let data_v = state.effective_data_virtualized();
+        let is_gva = hypervisor
+            && matches!(
+                trap,
+                Trap::Exception(cause) if (prev_v && cause.writes_gva()) || (data_v && cause.is_data_gva())
+            );
 
         match (target_mode, target_virtualized) {
             (PrivilegeMode::Machine, _) => {

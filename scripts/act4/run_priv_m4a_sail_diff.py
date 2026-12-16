@@ -12,8 +12,12 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
+from accounting import classify_cli_output
 from config_gen import derive_sail_config
 from provision import REPO_ROOT as ACT4_REPO_ROOT, load_pins, provision_all, resolve_workdir
+
+DEFAULT_HOST_TIMEOUT_S = 60
+DEFAULT_MAX_CYCLES = 500_000
 
 
 def derive_priv_m4a_sail_config(template_text: str) -> dict:
@@ -124,13 +128,19 @@ def derive_priv_m4a_sail_config(template_text: str) -> dict:
     return derive_sail_config(template_text, overrides, pmp_entries=16)
 
 
-def run_command(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
+def run_command(
+    cmd: list[str],
+    cwd: Path | None = None,
+    check: bool = True,
+    timeout_s: int = DEFAULT_HOST_TIMEOUT_S,
+) -> subprocess.CompletedProcess:
     proc = subprocess.run(
         cmd,
         cwd=str(cwd) if cwd else None,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        timeout=timeout_s,
     )
     if check and proc.returncode != 0:
         raise RuntimeError(
@@ -174,9 +184,10 @@ def run_sail_signature(sail_bin: Path, config_path: Path, elf: Path, sig_path: P
 def run_ruscv_signature(
     sim_bin: Path,
     elf: Path,
-    sig_path: Path,
-    max_cycles: int = 500_000,
+    sig_path: Path | None,
+    max_cycles: int = DEFAULT_MAX_CYCLES,
     hypervisor: bool = True,
+    timeout_s: int = DEFAULT_HOST_TIMEOUT_S,
 ) -> subprocess.CompletedProcess:
     cmd = [
         str(sim_bin),
@@ -191,17 +202,10 @@ def run_ruscv_signature(
     ]
     if hypervisor:
         cmd.append("--hypervisor")
-    cmd.extend(
-        [
-            "--max-cycles",
-            str(max_cycles),
-            "--signature",
-            str(sig_path),
-            "--signature-granularity",
-            "8",
-        ]
-    )
-    return run_command(cmd, check=False)
+    cmd.extend(["--max-cycles", str(max_cycles)])
+    if sig_path is not None:
+        cmd.extend(["--signature", str(sig_path), "--signature-granularity", "8"])
+    return run_command(cmd, check=False, timeout_s=timeout_s)
 
 
 def compare_signatures(sail_sig: Path, ruscv_sig: Path) -> tuple[bool, int | None]:
@@ -248,9 +252,17 @@ def run_m4a_diff(
 
     run_sail_signature(sail_bin, cfg_path, elf, sail_sig)
     res = run_ruscv_signature(sim_bin, elf, ruscv_sig, hypervisor=True)
-    if res.returncode != 0:
+    pos_outcome = classify_cli_output(
+        res.stdout,
+        res.stderr,
+        res.returncode,
+        timed_out=False,
+        max_cycles=DEFAULT_MAX_CYCLES,
+    )
+    if res.returncode != 0 or pos_outcome["classification"] != "guest-pass":
         raise RuntimeError(
-            f"ruscv-sim --hypervisor failed (exit={res.returncode}): {res.stderr}"
+            f"ruscv-sim --hypervisor failed (exit={res.returncode}, "
+            f"classification={pos_outcome['classification']}): {res.stderr}"
         )
     matched, first_diff = compare_signatures(sail_sig, ruscv_sig)
     if not matched:
@@ -262,9 +274,34 @@ def run_m4a_diff(
             f"ruscv={r_lines[first_diff] if first_diff < len(r_lines) else '<EOF>'}"
         )
 
-    # Negative control: omitting --hypervisor must diverge/fail cleanly.
+    # Negative control: omitting --hypervisor must terminate explicitly (not via host timeout
+    # or max-cycles exhaustion) and diverge/fail cleanly.
     neg_res = run_ruscv_signature(sim_bin, elf, neg_sig, hypervisor=False)
-    neg_diverged = neg_res.returncode != 0 or not compare_signatures(sail_sig, neg_sig)[0]
+    neg_check_res = neg_res
+    if neg_res.stderr.strip() == "Error: --signature requested, but no signature data was produced":
+        neg_check_res = run_ruscv_signature(sim_bin, elf, None, hypervisor=False)
+    neg_outcome = classify_cli_output(
+        neg_check_res.stdout,
+        neg_check_res.stderr,
+        neg_check_res.returncode,
+        timed_out=False,
+        max_cycles=DEFAULT_MAX_CYCLES,
+    )
+    neg_exec = neg_outcome.get("execution_result") or {}
+    neg_terminated_cleanly = (
+        neg_outcome["reason"] not in {"host-timeout", "cycle-timeout", "simulator-stderr", "missing-or-duplicate-result-block"}
+        and neg_exec.get("status") in {"SUCCESS", "FAILED"}
+        and (neg_exec.get("cycles") or 0) < DEFAULT_MAX_CYCLES
+    )
+    if not neg_terminated_cleanly:
+        raise AssertionError(
+            "negative control without --hypervisor did not terminate cleanly: "
+            f"classification={neg_outcome['classification']} reason={neg_outcome['reason']} "
+            f"exec={neg_exec}"
+        )
+    neg_diverged = neg_res.returncode != 0 or (
+        neg_sig.is_file() and not compare_signatures(sail_sig, neg_sig)[0]
+    )
     if not neg_diverged:
         raise AssertionError("negative control without --hypervisor unexpectedly matched Sail H")
 
@@ -283,6 +320,9 @@ def run_m4a_diff(
         "signature_words": words,
         "exact_match": matched,
         "negative_control_diverged": neg_diverged,
+        "negative_control_status": neg_exec.get("status"),
+        "negative_control_error": neg_exec.get("error"),
+        "negative_control_cycles": neg_exec.get("cycles"),
     }
     (out_dir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report

@@ -271,6 +271,21 @@ impl CoreState {
         }
     }
 
+    /// True when the Hypervisor extension is enabled and explicit data accesses
+    /// execute under guest virtualization (`V == 1`, or M-mode `MPRV=1 && MPP!=M && MPV=1`).
+    #[inline]
+    pub(crate) fn effective_data_virtualized(&self) -> bool {
+        if !self.csr.hypervisor() {
+            return false;
+        }
+        if self.privilege != PrivilegeMode::Machine {
+            return self.virtualized;
+        }
+        let status = self.csr.mstatus();
+        let mpp = (status >> mstatus::MPP_SHIFT) & 0b11;
+        (status & mstatus::MPRV) != 0 && mpp != 0b11 && (status & mstatus::MPV) != 0
+    }
+
     /// Applies ratified pointer masking (`Smnpm`/`Ssnpm`/`Supm`) to an explicit data
     /// virtual address according to the effective data privilege and its active
     /// translation mode (`Bare` zero-extends; paged `Sv39`/`Sv48`/`Sv57` sign-extends).
@@ -280,13 +295,14 @@ impl CoreState {
             return addr;
         }
         let data_priv = self.effective_data_privilege();
-        let pmlen = self.csr.effective_data_pmlen(data_priv);
+        let data_v = self.effective_data_virtualized();
+        let pmlen = self.csr.effective_data_pmlen_in_mode(data_priv, data_v);
         if pmlen == 0 {
             return addr;
         }
         let paged = data_priv != PrivilegeMode::Machine
             && translation::PagingMode::from_satp_capped(
-                self.csr.satp(),
+                self.csr.satp_for_virtualized(data_v),
                 self.csr.max_paging_mode(),
             )
             .is_paged();
@@ -938,7 +954,7 @@ impl RiscvCore {
         enabled: bool,
     ) -> Result<(), crate::ext::ExtensionConfigError> {
         if self.hypervisor == enabled {
-            self.state.csr.set_hypervisor(enabled);
+            self.set_hypervisor_unchecked(enabled);
             return Ok(());
         }
         if enabled {
@@ -961,19 +977,27 @@ impl RiscvCore {
 
     /// Pre-validated internal setter used during `Machine` construction.
     pub(crate) fn set_hypervisor_unchecked(&mut self, enabled: bool) {
-        if self.hypervisor != enabled {
-            self.hypervisor = enabled;
-            if !enabled {
-                self.state.virtualized = false;
+        let changed = self.hypervisor != enabled;
+        self.hypervisor = enabled;
+        if !enabled {
+            self.state.virtualized = false;
+        }
+        if let Some(reg) = self.extensions.as_ref() {
+            if reg.hypervisor() != enabled {
+                let updated = Arc::new(reg.with_hypervisor_enabled(enabled));
+                self.state.csr.set_extension_layout(
+                    Some(updated.composed_misa()),
+                    updated.has_vector_vs(),
+                    updated.has_custom_extensions(),
+                    self.compute_xs_bits(),
+                );
+                self.extensions = Some(updated);
             }
-            self.state.csr.set_hypervisor(enabled);
+        }
+        self.state.csr.set_hypervisor(enabled);
+        if changed {
             self.invalidate_fast_cache();
             self.invalidate_tlb();
-        } else {
-            if !enabled {
-                self.state.virtualized = false;
-            }
-            self.state.csr.set_hypervisor(enabled);
         }
     }
 
@@ -1141,6 +1165,9 @@ impl RiscvCore {
     }
 
     fn sync_csr_extension_metadata_inner(&mut self, force_sanitize: bool) {
+        if force_sanitize || self.state.csr.hypervisor() != self.hypervisor {
+            self.state.csr.set_hypervisor(self.hypervisor);
+        }
         if !self.hypervisor || self.state.privilege == PrivilegeMode::Machine {
             self.state.virtualized = false;
         }
@@ -1206,9 +1233,6 @@ impl RiscvCore {
         }
         if force_sanitize || self.state.csr.sscofpmf() != self.sscofpmf {
             self.state.csr.set_sscofpmf(self.sscofpmf);
-        }
-        if force_sanitize || self.state.csr.hypervisor() != self.hypervisor {
-            self.state.csr.set_hypervisor(self.hypervisor);
         }
     }
 
@@ -1703,9 +1727,12 @@ impl RiscvCore {
         if privilege != PrivilegeMode::Machine {
             let mstatus = self.state.csr.mstatus() & !crate::csr::mstatus::MPRV;
             self.state.csr.set_mstatus(mstatus);
+        } else {
+            self.state.virtualized = false;
         }
         self.state.privilege = privilege;
         self.state.csr.set_privilege(privilege);
+        self.state.csr.set_virtualized(self.state.virtualized);
         self.debug.halted = false;
         true
     }
@@ -1913,6 +1940,7 @@ impl RiscvCore {
         }
         let saved_pc = self.state.pc;
         let saved_privilege = self.state.privilege;
+        let saved_virtualized = self.state.virtualized;
         let saved_wfi = self.wfi_wait;
         let saved_observation = self.observation_demand;
         self.sync_csr_extension_metadata();
@@ -1920,12 +1948,16 @@ impl RiscvCore {
         self.memory_journal = None;
         self.state.privilege = PrivilegeMode::Machine;
         self.state.csr.set_privilege(PrivilegeMode::Machine);
+        self.state.virtualized = false;
+        self.state.csr.set_virtualized(false);
         self.debug_word = Some(word);
         let outcome = self.execute_instruction();
         self.debug_word = None;
         self.state.pc = saved_pc;
         self.state.privilege = saved_privilege;
         self.state.csr.set_privilege(saved_privilege);
+        self.state.virtualized = saved_virtualized;
+        self.state.csr.set_virtualized(saved_virtualized);
         self.wfi_wait = saved_wfi;
         self.observation_demand = saved_observation;
         self.state.regs[0] = 0;
@@ -2238,45 +2270,48 @@ impl RiscvCore {
         }
         let hypervisor = self.state.csr.hypervisor();
         let v = hypervisor && self.state.virtualized;
-        if !v {
-            let hs_enabled = match self.state.privilege {
+        let hideleg = if hypervisor {
+            self.state.csr.hideleg()
+        } else {
+            0
+        };
+        // Per Privileged Spec §18.5.1, select by target privilege first (M -> HS -> VS),
+        // then interrupt priority within that target privilege. HS-level interrupts are
+        // always globally enabled while V=1, and include non-hideleg virtual interrupts.
+        let hs_enabled = v
+            || match self.state.privilege {
                 PrivilegeMode::Supervisor => {
                     (self.state.csr.mstatus() & crate::csr::mstatus::SIE) != 0
                 }
                 PrivilegeMode::User => true,
                 PrivilegeMode::Machine => false,
             };
-            if hs_enabled {
-                let s_pending = mip_mie & mideleg & !crate::csr::VIRTUAL_SUPERVISOR_INTERRUPTS;
-                if s_pending != 0 {
+        if hs_enabled {
+            let hs_pending = mip_mie & mideleg & !hideleg;
+            if hs_pending != 0 {
+                return PRIORITY
+                    .into_iter()
+                    .find(|(bit, _)| hs_pending & bit != 0)
+                    .map(|(_, cause)| cause);
+            }
+        }
+        if v {
+            let vs_enabled = match self.state.privilege {
+                PrivilegeMode::Supervisor => {
+                    (self.state.csr.vsstatus() & crate::csr::mstatus::SIE) != 0
+                }
+                PrivilegeMode::User => true,
+                PrivilegeMode::Machine => false,
+            };
+            if vs_enabled {
+                let vs_pending = mip_mie & mideleg & hideleg;
+                if vs_pending != 0 {
                     return PRIORITY
                         .into_iter()
-                        .find(|(bit, _)| s_pending & bit != 0)
+                        .find(|(bit, _)| vs_pending & bit != 0)
                         .map(|(_, cause)| cause);
                 }
             }
-            return None;
-        }
-        let hideleg = self.state.csr.hideleg();
-        // Per Privileged Spec §18.5.1, HS-level interrupts are always enabled while V=1,
-        // whereas VS-level interrupts are enabled in VS when vsstatus.SIE=1 and always in VU.
-        let hs_pending = mip_mie & mideleg & !hideleg;
-        let vs_enabled = match self.state.privilege {
-            PrivilegeMode::Supervisor => {
-                (self.state.csr.vsstatus() & crate::csr::mstatus::SIE) != 0
-            }
-            PrivilegeMode::User => true,
-            PrivilegeMode::Machine => false,
-        };
-        let mut s_pending = hs_pending;
-        if vs_enabled {
-            s_pending |= mip_mie & mideleg & hideleg;
-        }
-        if s_pending != 0 {
-            return PRIORITY
-                .into_iter()
-                .find(|(bit, _)| s_pending & bit != 0)
-                .map(|(_, cause)| cause);
         }
         None
     }

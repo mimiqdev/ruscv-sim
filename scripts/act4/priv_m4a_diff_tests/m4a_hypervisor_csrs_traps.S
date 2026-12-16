@@ -89,6 +89,12 @@ _start:
     .globl rvtest_entry_point
 rvtest_entry_point:
     PRIV_DIFF_INIT
+    la      a0, m_trap_log
+    la      a1, hs_trap_log
+    li      s8, 0
+    li      s9, 0
+    li      s10, 0
+    li      s11, 0
     la      t0, m4a_m_trap_handler
     csrw    CSR_MTVEC, t0
     la      t0, m4a_hs_trap_handler
@@ -126,15 +132,41 @@ rvtest_entry_point:
     csrw    CSR_HEDELEG, zero
     csrw    CSR_MEDELEG, zero
 
-    /* 2. hvip / hip / mip / hie / mie / vsip / vsie aliasing. */
+    /* 2. hvip / hip / mip / hie / mie / vsip / vsie AND HS sie/sip aliasing (P1-1). */
     li      t0, 0x444
     csrw    CSR_HIE, t0
     csrw    CSR_HVIP, t0
+    csrw    CSR_HIDELEG, t0
     SIG_CSR CSR_HIE
     SIG_CSR CSR_HVIP
     SIG_CSR CSR_HIP
     SIG_CSR CSR_VSIE
     SIG_CSR CSR_VSIP
+    /* HS sie/sip (V=0) must NOT expose VSSI/VSTI/VSEI (0x444). */
+    SIG_CSR CSR_SIE
+    SIG_CSR CSR_SIP
+    /* Clearing/writing 0x444 on HS sip/sie must preserve hvip.VSSIP & hie. */
+    li      t0, 0x444
+    csrc    CSR_SIP, t0
+    csrc    CSR_SIE, t0
+    SIG_CSR CSR_HVIP
+    SIG_CSR CSR_HIE
+    li      t0, 0x444
+    csrw    CSR_SIP, t0
+    csrw    CSR_SIE, t0
+    SIG_CSR CSR_HVIP
+    SIG_CSR CSR_HIE
+    /* Also check HS-mode (V=0) sie/sip before/after writes. */
+    ENTER_SMODE hs_sie_sip_check
+hs_sie_sip_check:
+    SIG_CSR CSR_SIE
+    SIG_CSR CSR_SIP
+    li      t0, 0x444
+    csrc    CSR_SIP, t0
+    csrc    CSR_SIE, t0
+    ecall
+    SIG_CSR CSR_HVIP
+    SIG_CSR CSR_HIE
     /* Clear mip with 0x444: only VSSIP(bit 2) clears; VSTIP/VSEIP stay. */
     li      t0, 0x444
     csrc    CSR_MIP, t0
@@ -196,11 +228,12 @@ rvtest_entry_point:
     SIG_CSR CSR_HSTATEEN0
     SIG_CSR CSR_HSTATEEN1
 
-    /* 5. TVM/Stateen trapping in HS-mode (V=0). */
+    /* 5. TVM/Stateen/vstimecmp trapping in HS-mode (V=0). */
     csrw    CSR_MSTATEEN0, zero
     li      t0, MSTATUS_TVM
     csrs    CSR_MSTATUS, t0
     li      s1, 0
+    la      a0, m_trap_log
     ENTER_SMODE hs_checks
 hs_checks:
     csrr    t0, CSR_HGATP     /* trap IllegalInstruction (2) under TVM=1 */
@@ -208,13 +241,87 @@ hs_checks:
     csrr    t0, CSR_HSTATEEN0 /* trap IllegalInstruction (2) under mstateen0.SE0=0 */
     ecall                     /* return to M-mode */
     SIG_U64 s1
-    SIG_U64 s2
+    /* Record individual trap causes from hs_checks (3 words). */
+    la      t1, m_trap_log
+    ld      t2, 0(t1)
+    SIG_U64 t2
+    ld      t2, 8(t1)
+    SIG_U64 t2
+    ld      t2, 16(t1)
+    SIG_U64 t2
     li      t0, MSTATUS_TVM
     csrc    CSR_MSTATUS, t0
     li      t0, 3
     slli    t0, t0, 62
     csrw    CSR_MSTATEEN0, t0
     csrw    CSR_HSTATEEN0, t0
+
+    /* 5b. Explicit vstimecmp (0x24D) M-level gates (menvcfg.STCE & mcounteren.TM) in HS & VS (P1-4). */
+    csrw    CSR_MENVCFG, zero
+    li      t0, 2
+    csrw    CSR_MCOUNTEREN, t0
+    li      s1, 0
+    la      a0, m_trap_log
+    ENTER_SMODE hs_vstimecmp_stce0
+hs_vstimecmp_stce0:
+    csrr    t0, CSR_VSTIMECMP /* menvcfg.STCE=0 -> IllegalInstruction (2) */
+    ecall
+    li      t0, 1
+    slli    t0, t0, 63
+    csrw    CSR_MENVCFG, t0
+    csrw    CSR_MCOUNTEREN, zero
+    ENTER_SMODE hs_vstimecmp_tm0
+hs_vstimecmp_tm0:
+    csrr    t0, CSR_VSTIMECMP /* mcounteren.TM=0 -> IllegalInstruction (2) */
+    ecall
+    /* Same checks in VS-mode (V=1): MUST raise IllegalInstruction (2), NOT VirtualInstruction (22)! */
+    csrw    CSR_MENVCFG, zero
+    li      t0, 2
+    csrw    CSR_MCOUNTEREN, t0
+    li      t0, MSTATUS_MPV | MSTATUS_MPP_S
+    csrw    CSR_MSTATUS, t0
+    la      t0, vs_vstimecmp_stce0
+    csrw    CSR_MEPC, t0
+    mret
+vs_vstimecmp_stce0:
+    csrr    t0, CSR_VSTIMECMP /* menvcfg.STCE=0 -> IllegalInstruction (2) */
+    ecall
+    li      t0, 1
+    slli    t0, t0, 63
+    csrw    CSR_MENVCFG, t0
+    csrw    CSR_MCOUNTEREN, zero
+    li      t0, MSTATUS_MPV | MSTATUS_MPP_S
+    csrw    CSR_MSTATUS, t0
+    la      t0, vs_vstimecmp_tm0
+    csrw    CSR_MEPC, t0
+    mret
+vs_vstimecmp_tm0:
+    csrr    t0, CSR_VSTIMECMP /* mcounteren.TM=0 -> IllegalInstruction (2) */
+    ecall
+    /* With both menvcfg.STCE=1 & mcounteren.TM=1, VS 0x24D -> VirtualInstruction (22). */
+    li      t0, 2
+    csrw    CSR_MCOUNTEREN, t0
+    li      t0, MSTATUS_MPV | MSTATUS_MPP_S
+    csrw    CSR_MSTATUS, t0
+    la      t0, vs_vstimecmp_vi
+    csrw    CSR_MEPC, t0
+    mret
+vs_vstimecmp_vi:
+    csrr    t0, CSR_VSTIMECMP /* VirtualInstruction (22) */
+    ecall
+    SIG_U64 s1
+    la      t1, m_trap_log
+    ld      t2, 0(t1)
+    SIG_U64 t2
+    ld      t2, 8(t1)
+    SIG_U64 t2
+    ld      t2, 16(t1)
+    SIG_U64 t2
+    ld      t2, 24(t1)
+    SIG_U64 t2
+    ld      t2, 32(t1)
+    SIG_U64 t2
+    csrw    CSR_MSTATUS, zero
 
     /* 6. Enter VS-mode (V=1) via MRET (MPP=S, MPV=1): test V=1 CSR substitution,
      * hstatus.VTW/VTVM/VTSR vs mstatus.TW/TVM/TSR, VirtualInstruction(22), EcallVs(10). */
@@ -237,6 +344,7 @@ hs_checks:
     la      t0, vs_phase1
     csrw    CSR_MEPC, t0
     li      s1, 0
+    la      a0, m_trap_log
     mret
 
 vs_phase1:
@@ -252,7 +360,19 @@ vs_phase1:
 
     SIG_U64 t3
     SIG_U64 s1
-    SIG_U64 s2
+    la      t1, m_trap_log
+    ld      t2, 0(t1)
+    SIG_U64 t2
+    ld      t2, 8(t1)
+    SIG_U64 t2
+    ld      t2, 16(t1)
+    SIG_U64 t2
+    ld      t2, 24(t1)
+    SIG_U64 t2
+    ld      t2, 32(t1)
+    SIG_U64 t2
+    ld      t2, 40(t1)
+    SIG_U64 t2
     SIG_CSR CSR_MTVAL2
     SIG_CSR CSR_MTINST
     /* Now verify mstatus.TW=1 raises IllegalInstruction(2) in V=1 even when VTW=0! */
@@ -262,6 +382,7 @@ vs_phase1:
     la      t0, vs_phase2
     csrw    CSR_MEPC, t0
     li      s1, 0
+    la      a0, m_trap_log
     mret
 vs_phase2:
     wfi                       /* mstatus.TW=1 -> IllegalInstruction (2) */
@@ -269,7 +390,9 @@ vs_phase2:
     sfence.vma                /* mstatus.TVM=1 IGNORED in V=1, VTVM=0 -> no trap! */
     ecall                     /* EcallVs (10) -> M-mode */
     SIG_U64 s1
-    SIG_U64 s2
+    la      t1, m_trap_log
+    ld      t2, 0(t1)
+    SIG_U64 t2
 
     /* Clear TW/TVM/TSR in mstatus. Test vstimecmp raises mip.VSTI (bit 6). */
     csrw    CSR_MSTATUS, zero
@@ -294,6 +417,8 @@ vs_phase2:
     la      t0, vu_phase
     csrw    CSR_MEPC, t0
     li      s6, 0
+    li      s9, 0
+    la      a1, hs_trap_log
     mret
 vu_phase:
     la      t0, begin_signature + 1
@@ -304,15 +429,47 @@ hs_exit_to_m:
     ecall                     /* EcallS (9) -> M handler elevates MPP=M */
 back_in_m_after_vu:
     SIG_U64 s6
-    SIG_U64 s7
-    SIG_U64 s8                /* last hstatus recorded in HS handler */
+    la      t1, hs_trap_log
+    ld      t2, 0(t1)         /* trap 0 scause (4) */
+    SIG_U64 t2
+    ld      t2, 16(t1)        /* trap 0 hstatus bits (SPV|GVA) */
+    SIG_U64 t2
+    ld      t2, 24(t1)        /* trap 1 scause (22) */
+    SIG_U64 t2
+    ld      t2, 40(t1)        /* trap 1 hstatus bits (SPV) */
+    SIG_U64 t2
     SIG_U64 s9                /* GVA=1 count recorded in HS handler */
     csrw    CSR_MEDELEG, zero
 
-    /* 8. Virtual interrupt priority in V=1:
-     * Delegate LCOFI(13) + VSEI/VSSI/VSTI to HS; delegate VSEI/VSSI/VSTI to VS via hideleg.
-     * With vsstatus.SIE=1 and VSEI|VSSI|VSTI|LCOFI pending, VSEI beats LCOFI -> vs_trap_handler!
-     * With vsstatus.SIE=0 and LCOFI|VSSI pending, LCOFI traps to HS-mode! */
+    /* 8. Virtual interrupt priority & target-privilege preemption (P1-2):
+     * 8a. V=0, HS SIE=1, hideleg=0, hie=hvip=4 -> HS takes VSSI (0x8000...0002). */
+    csrw    CSR_HIDELEG, zero
+    li      t0, 4
+    csrw    CSR_MIDELEG, t0
+    csrw    CSR_HIE, t0
+    csrw    CSR_HVIP, t0
+    li      t0, MSTATUS_MPP_S | MSTATUS_SIE
+    csrw    CSR_MSTATUS, t0
+    la      t0, hs_vssi_phase
+    csrw    CSR_MEPC, t0
+    li      s6, 0
+    la      a1, hs_trap_log
+    mret
+hs_vssi_phase:
+    nop                       /* VSSI traps to HS here! */
+    ecall
+    SIG_U64 s6
+    la      t1, hs_trap_log
+    ld      t2, 0(t1)         /* scause = (1<<63)|2 */
+    SIG_U64 t2
+    ld      t2, 8(t1)         /* first-entry sepc - rvtest_entry_point */
+    SIG_U64 t2
+    csrw    CSR_HVIP, zero
+    csrw    CSR_HIE, zero
+
+    /* 8b. V=1, vsstatus.SIE=1, LCOFI(13, HS-targeted) + VSEI(10, VS-targeted) pending simultaneously:
+     * HS-targeted LCOFI MUST preempt VS-targeted VSEI FIRST, saving vs_irq_phase in sepc (not vstvec!).
+     * Then after HS clears LCOFI and srets, VS takes VSEI into m4a_vs_trap_handler. */
     li      t0, (1 << 13) | (1 << 10) | (1 << 2) | (1 << 6)
     csrw    CSR_MIDELEG, t0
     csrw    CSR_MIE, t0
@@ -329,15 +486,20 @@ back_in_m_after_vu:
     csrw    CSR_MEPC, t0
     li      s10, 0            /* VS irq count */
     li      s6, 0             /* HS count */
+    la      a1, hs_trap_log
     mret
 vs_irq_phase:
-    nop                       /* VSEI taken -> vs_trap clears VSEIP & vsstatus.SPIE (returns with VS.SIE=0) */
-    nop                       /* VS.SIE is now 0, so pending LCOFI preempts to HS! */
+    nop                       /* 1st trap: HS LCOFI! 2nd trap: VS VSEI! */
+    nop
     ecall                     /* EcallVs (10) -> M-mode */
     SIG_U64 s10
     SIG_U64 s11               /* vscause captured by vs_trap_handler: (1<<63)|9 */
     SIG_U64 s6
-    SIG_U64 s7                /* scause captured by hs_trap_handler: (1<<63)|13 */
+    la      t1, hs_trap_log
+    ld      t2, 0(t1)         /* scause captured by hs_trap_handler: (1<<63)|13 */
+    SIG_U64 t2
+    ld      t2, 8(t1)         /* first-entry sepc - rvtest_entry_point (== vs_irq_phase - rvtest_entry_point!) */
+    SIG_U64 t2
     csrw    CSR_HVIP, zero
     csrw    CSR_MIP, zero
     csrw    CSR_MIE, zero
@@ -368,6 +530,66 @@ hs_hpm_phase:
     ecall
     SIG_CSR CSR_MHPMCOUNTER3  /* 1 */
 
+    /* 10. MPRV=1 + MPV=1 + MPP=S translation via vsatp, vsstatus.SUM, and GVA=1/MPV=0 (P1-3). */
+    csrw    CSR_SATP, zero
+    csrw    CSR_HGATP, zero
+    la      t0, vsatp_root
+    srli    t1, t0, 12
+    li      t2, 8
+    slli    t2, t2, 60
+    or      t1, t1, t2
+    csrw    CSR_VSATP, t1
+    /* Install 1GiB U-page PTE in vsatp_root[2] (0x8000_0000 -> 0x8000_0000, V|R|U|A = 0x53). */
+    li      t1, 2
+    slli    t1, t1, 28
+    ori     t1, t1, 0x53
+    sd      t1, 16(t0)
+    sfence.vma
+    /* 10a. mstatus.SUM=1, vsstatus.SUM=0 -> LoadPageFault (13) with GVA=1, MPV=0. */
+    csrw    CSR_VSSTATUS, zero
+    li      t0, (1 << 17) | MSTATUS_MPP_S | (1 << 18) /* MPRV | MPP_S | SUM */
+    li      t1, MSTATUS_MPV
+    or      t0, t0, t1
+    csrw    CSR_MSTATUS, t0
+    la      t0, mprv_sentinel
+    li      s1, 0
+    la      a0, m_trap_log
+    ld      t2, 0(t0)         /* traps LoadPageFault (13) -> M handler captures mstatus in s3 */
+    SIG_U64 s1
+    la      t1, m_trap_log
+    ld      t2, 0(t1)
+    SIG_U64 t2                /* mcause = 13 */
+    li      t2, MSTATUS_GVA | MSTATUS_MPV
+    and     t2, s3, t2
+    SIG_U64 t2                /* GVA=1, MPV=0 */
+    /* 10b. Misaligned lw under MPRV+MPV -> LoadAddressMisaligned (4) with GVA=1, MPV=0. */
+    li      t0, (1 << 17) | MSTATUS_MPP_S
+    li      t1, MSTATUS_MPV
+    or      t0, t0, t1
+    csrw    CSR_MSTATUS, t0
+    la      t0, mprv_sentinel + 1
+    li      s1, 0
+    la      a0, m_trap_log
+    lw      t2, 0(t0)         /* traps LoadAddressMisaligned (4) */
+    la      t1, m_trap_log
+    ld      t2, 0(t1)
+    SIG_U64 t2                /* mcause = 4 */
+    li      t2, MSTATUS_GVA | MSTATUS_MPV
+    and     t2, s3, t2
+    SIG_U64 t2                /* GVA=1, MPV=0 */
+    /* 10c. mstatus.SUM=0, vsstatus.SUM=1 -> ld succeeds and reads mprv_sentinel! */
+    li      t0, (1 << 18)     /* vsstatus.SUM=1 */
+    csrw    CSR_VSSTATUS, t0
+    li      t0, (1 << 17) | MSTATUS_MPP_S
+    li      t1, MSTATUS_MPV
+    or      t0, t0, t1
+    csrw    CSR_MSTATUS, t0
+    la      t0, mprv_sentinel
+    ld      t2, 0(t0)
+    SIG_U64 t2                /* 0x1122334455667788 */
+    csrw    CSR_MSTATUS, zero
+    csrw    CSR_VSATP, zero
+
     PRIV_DIFF_HALT_PASS
 
     .balign 4
@@ -377,9 +599,12 @@ m4a_m_trap_handler:
     beq     t5, t4, 2f
     li      t4, 9             /* EcallS */
     beq     t5, t4, 2f
-    /* Capture count/cause (zero-relocated? cause is architectural!) and skip 4B instr. */
+    /* Capture count/cause/mstatus and record individual cause into m_trap_log. */
     addi    s1, s1, 1
     mv      s2, t5
+    csrr    s3, CSR_MSTATUS
+    sd      t5, 0(a0)
+    addi    a0, a0, 8
     csrr    t5, CSR_MEPC
     addi    t5, t5, 4
     csrw    CSR_MEPC, t5
@@ -400,7 +625,15 @@ m4a_hs_trap_handler:
     addi    s6, s6, 1
     csrr    s7, CSR_SCAUSE
     csrr    s8, CSR_HSTATUS
-    bltz    s7, 1f            /* interrupt: LCOFI(13) */
+    sd      s7, 0(a1)
+    csrr    t4, CSR_SEPC
+    la      t5, rvtest_entry_point
+    sub     t4, t4, t5
+    sd      t4, 8(a1)
+    andi    t4, s8, 0x1C0
+    sd      t4, 16(a1)
+    addi    a1, a1, 24
+    bltz    s7, 1f            /* interrupt: LCOFI(13) / VSSI(2) */
     li      t4, 8             /* EcallU from VU -> return directly to back_in_m_after_vu via EcallS to M */
     beq     s7, t4, 3f
     /* Check HSTATUS_GVA */
@@ -418,6 +651,10 @@ m4a_hs_trap_handler:
     li      t6, 1
     sll     t6, t6, t4
     csrc    CSR_SIP, t6
+    li      t6, 4             /* clear hvip.VSSIP if VSSI(2) fired */
+    csrc    CSR_HVIP, t6
+    li      t6, (1 << 5)      /* clear sstatus.SPIE so sret returns with SIE=0 */
+    csrc    CSR_SSTATUS, t6
     sret
 3:
     andi    s8, s8, 0x1C0
@@ -438,4 +675,19 @@ m4a_vs_trap_handler:
     csrc    CSR_SSTATUS, t6   /* clears VSSTATUS.SPIE so sret returns with VS.SIE=0 */
     sret
 
-    PRIV_DIFF_HANDLERS_AND_DATA 48
+    PRIV_DIFF_HANDLERS_AND_DATA 83
+
+    .section .data
+    .balign 8
+mprv_sentinel:
+    .dword 0x1122334455667788
+
+    .section .bss
+    .balign 4096
+vsatp_root:
+    .space 4096
+    .balign 8
+m_trap_log:
+    .space 128
+hs_trap_log:
+    .space 256

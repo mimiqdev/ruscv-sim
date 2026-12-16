@@ -82,6 +82,12 @@ class PrivM4ASailDiffTests(unittest.TestCase):
             without_h_cmd = run_cmd.call_args.args[0]
             self.assertNotIn("--hypervisor", without_h_cmd)
 
+    def test_run_command_passes_explicit_timeout(self) -> None:
+        with mock.patch("subprocess.run") as sub_run:
+            sub_run.return_value = mock.Mock(returncode=0, stdout="", stderr="")
+            m4a.run_command(["echo", "ok"], timeout_s=42)
+            self.assertEqual(sub_run.call_args.kwargs["timeout"], 42)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,6 @@
 use super::*;
 use crate::core::PrivilegeMode;
-use crate::csr::{hypervisor, machine, mstatus, virtualization, MISA_H_BIT};
+use crate::csr::{hypervisor, machine, mstatus, supervisor, virtualization, MISA_H_BIT};
 use crate::elf::LoadImage;
 use crate::isa::IsaProfile;
 use std::sync::Arc;
@@ -76,6 +76,30 @@ fn owned_machine_and_set_hart_state_sync_and_sanitize_hypervisor() {
     assert!(after_en.csr.hypervisor());
     assert_eq!(after_en.csr.htimedelta(), 0x9999);
     assert_eq!(after_en.csr.vstimecmp(), 0x8888);
+
+    // Importing a CoreState whose csr.virtualized() was out of sync (false) while
+    // state.privilege == Supervisor && state.virtualized == true into a hypervisor-enabled
+    // Machine must sync csr.virtualized() immediately.
+    let mut stale_src = src_machine.inspect().unwrap().hart;
+    stale_src.privilege = PrivilegeMode::Supervisor;
+    stale_src.virtualized = true;
+    stale_src
+        .csr
+        .write_as_machine(supervisor::SSCRATCH, 0x1111)
+        .unwrap();
+    stale_src
+        .csr
+        .write_as_machine(virtualization::VSSCRATCH, 0x2222)
+        .unwrap();
+    stale_src.csr.set_privilege(PrivilegeMode::Supervisor);
+    stale_src.csr.set_virtualized(false);
+    assert!(!stale_src.csr.virtualized());
+    enabled_machine.set_hart_state(stale_src).unwrap();
+    let synced = enabled_machine.inspect().unwrap().hart;
+    assert!(synced.virtualized);
+    assert!(synced.csr.hypervisor());
+    assert!(synced.csr.virtualized());
+    assert_eq!(synced.csr.read(supervisor::SSCRATCH).unwrap(), 0x2222);
 }
 
 #[test]

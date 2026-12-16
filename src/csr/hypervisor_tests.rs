@@ -324,3 +324,144 @@ fn h_and_vs_csr_masks_aliasing_hgatp_henvcfg_hstateen_and_vstimecmp() {
         Err(CsrError::PrivilegeViolation(machine::MSTATUS))
     );
 }
+
+#[test]
+fn hs_sie_sip_exclude_virtual_interrupts_and_preserve_hvip_vssip() {
+    let mut csr = CsrFile::default();
+    csr.set_sscofpmf(true);
+    csr.set_hypervisor(true);
+
+    // Delegate SSIP, LCOFI, and virtual interrupts (2, 6, 10 are hardwired in mideleg).
+    csr.write(machine::MIDELEG, SSIP_BIT | LCOFI_BIT).unwrap();
+    csr.write(hypervisor::HIE, VIRTUAL_SUPERVISOR_INTERRUPTS)
+        .unwrap();
+    csr.write(hypervisor::HVIP, VIRTUAL_SUPERVISOR_INTERRUPTS)
+        .unwrap();
+    csr.write(hypervisor::HIDELEG, VIRTUAL_SUPERVISOR_INTERRUPTS)
+        .unwrap();
+
+    // Reading HS sie/sip (in M or HS with V=0) must not expose VSSI/VSTI/VSEI (0x444).
+    assert_eq!(csr.read(supervisor::SIE).unwrap(), 0);
+    assert_eq!(csr.read(supervisor::SIP).unwrap(), 0);
+
+    csr.set_privilege(PrivilegeMode::Supervisor);
+    csr.set_virtualized(false);
+    assert_eq!(csr.read(supervisor::SIE).unwrap(), 0);
+    assert_eq!(csr.read(supervisor::SIP).unwrap(), 0);
+
+    // Writing/clearing 0x444 via HS sie/sip must not clear hie or hvip.VSSIP.
+    csr.read_clear(supervisor::SIE, VIRTUAL_SUPERVISOR_INTERRUPTS)
+        .unwrap();
+    csr.read_clear(supervisor::SIP, VIRTUAL_SUPERVISOR_INTERRUPTS)
+        .unwrap();
+    csr.write(supervisor::SIE, VIRTUAL_SUPERVISOR_INTERRUPTS)
+        .unwrap();
+    csr.write(supervisor::SIP, VIRTUAL_SUPERVISOR_INTERRUPTS)
+        .unwrap();
+
+    // Writing HS-level SSIP/LCOFIP via sip must still work without disturbing hvip.VSSIP.
+    csr.write(supervisor::SIP, SSIP_BIT | LCOFI_BIT).unwrap();
+    assert_eq!(csr.read(supervisor::SIP).unwrap(), SSIP_BIT | LCOFI_BIT);
+    csr.read_clear(supervisor::SIP, SSIP_BIT | VIRTUAL_SUPERVISOR_INTERRUPTS)
+        .unwrap();
+    assert_eq!(csr.read(supervisor::SIP).unwrap(), LCOFI_BIT);
+
+    csr.set_privilege(PrivilegeMode::Machine);
+    assert_eq!(
+        csr.read(hypervisor::HIE).unwrap(),
+        VIRTUAL_SUPERVISOR_INTERRUPTS
+    );
+    assert_eq!(
+        csr.read(hypervisor::HVIP).unwrap(),
+        VIRTUAL_SUPERVISOR_INTERRUPTS
+    );
+}
+
+#[test]
+fn explicit_vstimecmp_enforces_menvcfg_stce_and_mcounteren_tm() {
+    let mut csr = CsrFile::default();
+    csr.set_hypervisor(true);
+
+    // 1. menvcfg.STCE = 0, mcounteren.TM = 1 -> non-M accesses to 0x24D raise IllegalInstruction (PrivilegeViolation).
+    csr.write(machine::MENVCFG, 0).unwrap();
+    csr.write(machine::MCOUNTEREN, 0b10).unwrap();
+    csr.write(hypervisor::HENVCFG, envcfg::STCE).unwrap();
+    csr.write(hypervisor::HCOUNTEREN, 0b10).unwrap();
+    assert!(csr.read(virtualization::VSTIMECMP).is_ok());
+
+    csr.set_privilege(PrivilegeMode::Supervisor);
+    csr.set_virtualized(false);
+    assert_eq!(
+        csr.check_privilege_with_write(virtualization::VSTIMECMP, false),
+        Err(CsrError::PrivilegeViolation(virtualization::VSTIMECMP))
+    );
+    assert_eq!(
+        csr.check_privilege_with_write(virtualization::VSTIMECMP, true),
+        Err(CsrError::PrivilegeViolation(virtualization::VSTIMECMP))
+    );
+    csr.set_virtualized(true);
+    assert_eq!(
+        csr.check_privilege_with_write(virtualization::VSTIMECMP, false),
+        Err(CsrError::PrivilegeViolation(virtualization::VSTIMECMP))
+    );
+    assert_eq!(
+        csr.check_privilege_with_write(supervisor::STIMECMP, false),
+        Err(CsrError::PrivilegeViolation(supervisor::STIMECMP))
+    );
+    csr.set_privilege(PrivilegeMode::User);
+    assert_eq!(
+        csr.check_privilege_with_write(virtualization::VSTIMECMP, false),
+        Err(CsrError::PrivilegeViolation(virtualization::VSTIMECMP))
+    );
+
+    // 2. menvcfg.STCE = 1, mcounteren.TM = 0 -> non-M accesses to 0x24D also raise PrivilegeViolation.
+    csr.set_privilege(PrivilegeMode::Machine);
+    csr.write(machine::MENVCFG, envcfg::STCE).unwrap();
+    csr.write(machine::MCOUNTEREN, 0).unwrap();
+    csr.set_privilege(PrivilegeMode::Supervisor);
+    csr.set_virtualized(false);
+    assert_eq!(
+        csr.check_privilege_with_write(virtualization::VSTIMECMP, false),
+        Err(CsrError::PrivilegeViolation(virtualization::VSTIMECMP))
+    );
+    csr.set_virtualized(true);
+    assert_eq!(
+        csr.check_privilege_with_write(virtualization::VSTIMECMP, false),
+        Err(CsrError::PrivilegeViolation(virtualization::VSTIMECMP))
+    );
+    csr.set_privilege(PrivilegeMode::User);
+    assert_eq!(
+        csr.check_privilege_with_write(virtualization::VSTIMECMP, false),
+        Err(CsrError::PrivilegeViolation(virtualization::VSTIMECMP))
+    );
+
+    // 3. menvcfg.STCE = 1, mcounteren.TM = 1 (with henvcfg.STCE=0, hcounteren.TM=0):
+    // HS accesses to 0x24D succeed, VS/VU accesses to 0x24D raise VirtualInstruction,
+    // and VS accesses to 0x14D raise VirtualInstruction.
+    csr.set_privilege(PrivilegeMode::Machine);
+    csr.write(machine::MCOUNTEREN, 0b10).unwrap();
+    csr.write(hypervisor::HENVCFG, 0).unwrap();
+    csr.write(hypervisor::HCOUNTEREN, 0).unwrap();
+    csr.set_privilege(PrivilegeMode::Supervisor);
+    csr.set_virtualized(false);
+    assert!(csr
+        .check_privilege_with_write(virtualization::VSTIMECMP, true)
+        .is_ok());
+    csr.write(virtualization::VSTIMECMP, 1234).unwrap();
+    assert_eq!(csr.read(virtualization::VSTIMECMP).unwrap(), 1234);
+
+    csr.set_virtualized(true);
+    assert_eq!(
+        csr.check_privilege_with_write(virtualization::VSTIMECMP, false),
+        Err(CsrError::VirtualInstruction(virtualization::VSTIMECMP))
+    );
+    assert_eq!(
+        csr.check_privilege_with_write(supervisor::STIMECMP, false),
+        Err(CsrError::VirtualInstruction(supervisor::STIMECMP))
+    );
+    csr.set_privilege(PrivilegeMode::User);
+    assert_eq!(
+        csr.check_privilege_with_write(virtualization::VSTIMECMP, false),
+        Err(CsrError::VirtualInstruction(virtualization::VSTIMECMP))
+    );
+}
