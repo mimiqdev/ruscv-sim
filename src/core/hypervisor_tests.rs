@@ -939,6 +939,136 @@ fn vu_mode_supervisor_extension_csr_traps_virtual_instruction_unless_mstateen_or
 }
 
 #[test]
+fn guest_machine_only_custom_csr_and_vu_sstateen_c_raise_illegal_instruction() {
+    use crate::memory::MemoryInterface;
+
+    const CUSTOM_M_CSR: u16 = 0xBC0; // machine-only custom RW CSR (addr[9:8] == 0b11)
+    const CUSTOM_U_CSR: u16 = 0x800; // unprivileged custom RW CSR (addr[9:8] == 0b00)
+    let custom_ext = Arc::new(CustomDummyExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("custom.mcsr.stateen", "1.0"),
+            class: ExtensionClass::Custom,
+            encodings: Vec::new(),
+            csrs: vec![
+                CsrRange::single(CUSTOM_M_CSR),
+                CsrRange::single(CUSTOM_U_CSR),
+            ],
+            has_state: true,
+            context_status: ContextStatusClass::None,
+            program_buffer_eligible: false,
+            budget: TransactionBudget::ZERO,
+        },
+    });
+
+    let mem = Arc::new(Mutex::new(SimpleMemory::new(0x10000)));
+    {
+        let mut guard = mem.lock().unwrap();
+        // 0x0: csrr x5, 0xBC0 (machine-only custom CSR)
+        guard
+            .write_word(
+                0x0,
+                (u32::from(CUSTOM_M_CSR) << 20) | (0b010 << 12) | (5 << 7) | 0x73,
+            )
+            .unwrap();
+        // 0x4: csrr x6, 0x800 (unprivileged custom CSR)
+        guard
+            .write_word(
+                0x4,
+                (u32::from(CUSTOM_U_CSR) << 20) | (0b010 << 12) | (6 << 7) | 0x73,
+            )
+            .unwrap();
+    }
+
+    let mut core = RiscvCore::new(mem.clone(), mem);
+    core.set_ssstateen(true).unwrap();
+    core.set_hypervisor(true).unwrap();
+    core.compose_isa(
+        crate::IsaProfile::Rv64imafdc,
+        vec![custom_ext],
+        CompositionRoute::Bounded,
+    )
+    .unwrap();
+    core.reset(0x0, 0x0);
+    core.write_csr_as_machine(machine::MTVEC, 0x2000).unwrap();
+    core.write_csr_as_machine(supervisor::STVEC, 0x3000)
+        .unwrap();
+    // Delegate VirtualInstruction (22) to HS-mode; do NOT delegate IllegalInstruction (2).
+    core.write_csr_as_machine(machine::MEDELEG, 1u64 << 22)
+        .unwrap();
+
+    // 1. mstateen0.C = 1, hstateen0.C = 0: VS and VU reads of machine-only 0xBC0 MUST raise
+    //    IllegalInstruction (cause 2 -> M-mode at 0x2000), NEVER VirtualInstruction (cause 22 -> HS)!
+    core.write_csr_as_machine(machine::MSTATEEN0, crate::csr::stateen::C)
+        .unwrap();
+    core.write_csr_as_machine(hypervisor::HSTATEEN0, 0).unwrap();
+    for priv_mode in [PrivilegeMode::Supervisor, PrivilegeMode::User] {
+        core.state_mut().privilege = priv_mode;
+        core.state_mut().virtualized = true;
+        core.state_mut().csr.set_privilege(priv_mode);
+        core.state_mut().csr.set_virtualized(true);
+        core.state_mut().pc = 0x0;
+        assert_eq!(
+            core.read_csr(CUSTOM_M_CSR),
+            Err(crate::csr::CsrError::PrivilegeViolation(CUSTOM_M_CSR))
+        );
+        assert!(matches!(
+            core.step_outcome(),
+            StepOutcome::TrapEntered(crate::core::TrapEntered {
+                cause: crate::core::Trap::Exception(
+                    crate::core::ExceptionCause::IllegalInstruction
+                ),
+                vector_pc: 0x2000,
+                ..
+            })
+        ));
+        assert_eq!(core.state().privilege, PrivilegeMode::Machine);
+        assert_eq!(core.read_csr_as_machine(machine::MCAUSE).unwrap(), 2);
+    }
+
+    // 2. VU-mode access to unprivileged custom CSR 0x800:
+    //    - mstateen0.C=1, hstateen0.C=0 -> VirtualInstruction (cause 22 -> HS at 0x3000).
+    //    - mstateen0.C=1, hstateen0.C=1, sstateen0.C=0 -> IllegalInstruction (cause 2 -> M at 0x2000).
+    core.state_mut().privilege = PrivilegeMode::User;
+    core.state_mut().virtualized = true;
+    core.state_mut().csr.set_privilege(PrivilegeMode::User);
+    core.state_mut().csr.set_virtualized(true);
+    core.state_mut().pc = 0x4;
+    assert_eq!(
+        core.read_csr(CUSTOM_U_CSR),
+        Err(crate::csr::CsrError::VirtualInstruction(CUSTOM_U_CSR))
+    );
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::TrapEntered(crate::core::TrapEntered {
+            cause: crate::core::Trap::Exception(crate::core::ExceptionCause::VirtualInstruction),
+            vector_pc: 0x3000,
+            ..
+        })
+    ));
+
+    core.write_csr_as_machine(hypervisor::HSTATEEN0, crate::csr::stateen::C)
+        .unwrap();
+    core.write_csr_as_machine(supervisor::SSTATEEN0, 0).unwrap();
+    core.state_mut().privilege = PrivilegeMode::User;
+    core.state_mut().virtualized = true;
+    core.state_mut().csr.set_privilege(PrivilegeMode::User);
+    core.state_mut().csr.set_virtualized(true);
+    core.state_mut().pc = 0x4;
+    assert_eq!(
+        core.read_csr(CUSTOM_U_CSR),
+        Err(crate::csr::CsrError::PrivilegeViolation(CUSTOM_U_CSR))
+    );
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::TrapEntered(crate::core::TrapEntered {
+            cause: crate::core::Trap::Exception(crate::core::ExceptionCause::IllegalInstruction),
+            vector_pc: 0x2000,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn vs_mode_user_custom_xs_mutation_updates_both_mstatus_and_vsstatus_xs_and_sd() {
     use crate::ext::EncodingClaim;
     use crate::memory::MemoryInterface;

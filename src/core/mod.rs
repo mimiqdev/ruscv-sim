@@ -1272,6 +1272,13 @@ impl RiscvCore {
         {
             return Err(crate::csr::CsrError::ReadOnly(addr));
         }
+        // Machine-only CSRs (addr[9:8] == 0b11) are never HS-qualified; any non-M access
+        // must raise IllegalInstruction (cause 2) before checking HS-level state-enable bits.
+        if crate::csr::CsrFile::get_required_privilege(addr) == PrivilegeMode::Machine
+            && privilege != PrivilegeMode::Machine
+        {
+            return Err(crate::csr::CsrError::PrivilegeViolation(addr));
+        }
         if is_custom {
             csr.check_custom_state_access(privilege, virtualized, addr)?;
         }

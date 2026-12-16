@@ -1417,8 +1417,10 @@ impl CsrFile {
             (PrivilegeMode::User, true) => {
                 if (self.csrs.mstateen[0] & stateen::C) == 0 {
                     Err(CsrError::PrivilegeViolation(addr))
-                } else if (self.csrs.hstateen[0] & self.csrs.sstateen[0] & stateen::C) == 0 {
+                } else if (self.csrs.hstateen[0] & stateen::C) == 0 {
                     Err(CsrError::VirtualInstruction(addr))
+                } else if (self.csrs.sstateen[0] & stateen::C) == 0 {
+                    Err(CsrError::PrivilegeViolation(addr))
                 } else {
                     Ok(())
                 }
@@ -2489,7 +2491,7 @@ impl CsrFile {
     }
 
     /// Get minimum required privilege for CSR access (bits [9:8])
-    fn get_required_privilege(addr: u16) -> PrivilegeMode {
+    pub(crate) fn get_required_privilege(addr: u16) -> PrivilegeMode {
         match (addr >> 8) & 0b11 {
             0 => PrivilegeMode::User,
             1 => PrivilegeMode::Supervisor,
