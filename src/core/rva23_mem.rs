@@ -518,10 +518,17 @@ impl RiscvCore {
         let first_len = width.min(4096 - (va & 0xFFF) as usize);
         let second_len = width - first_len;
         let va1_raw = va.wrapping_add(first_len as u64);
-        let va1 = if mask_as_hlv {
+        let va1 = if ctx.is_hlvx {
+            va1_raw
+        } else if mask_as_hlv {
             self.state.mask_hypervisor_data_address(va1_raw)
         } else {
             self.state.mask_data_address(va1_raw)
+        };
+        let phys_check = if ctx.is_hlvx {
+            translation::PhysicalCheckMode::ReadAndExecute
+        } else {
+            translation::PhysicalCheckMode::Standard
         };
 
         let pa0 = match self.translate_address_with_context(
@@ -529,7 +536,7 @@ impl RiscvCore {
             va,
             first_len,
             kind,
-            translation::PhysicalCheckMode::Standard,
+            phys_check,
             pc_before,
             Some(instruction),
         ) {
@@ -542,7 +549,7 @@ impl RiscvCore {
                 va1,
                 second_len,
                 kind,
-                translation::PhysicalCheckMode::Standard,
+                phys_check,
                 pc_before,
                 Some(instruction),
             ) {

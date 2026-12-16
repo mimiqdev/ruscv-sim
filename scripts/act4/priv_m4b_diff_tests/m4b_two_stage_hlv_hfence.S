@@ -360,17 +360,24 @@ m4b_fail:
     hlv.d   t1, (a1)
     SIG_U64 t1                 /* 14: 0xA1B2C3D4E5F60718 */
 
-    /* Cross-page Zicclsm misaligned hlv.d at 0x1000_0FFC (4 bytes from page_data1 + 4 bytes from page_data2) */
+    /* Cross-page Zicclsm misaligned hlv.d at 0x1000_0FFC (page_data1 + U=1 page_data2):
+       enable vsstatus.SUM=1 for SPVP=1 access and fail immediately on any unexpected trap. */
+    li      t0, (1 << 18)
+    csrs    CSR_VSSTATUS, t0
+    li      s2, -1
     li      a1, 0x10000FFC
     hlv.d   t1, (a1)
-    SIG_U64 t1                 /* 15 */
+    li      t3, -1
+    bne     s2, t3, m4b_fail
+    SIG_U64 t1                 /* 15: 0xDDEEFF0011223344 */
 
     /* All 4 hsv.* instructions on VA 0x1000_1000 (page_data2) and read back */
     li      a1, 0x10001000
     li      t2, 0x123456789ABCDEF0
     hsv.d   t2, (a1)
     hlv.d   t1, (a1)
-    SIG_U64 t1                 /* 16 */
+    bne     s2, t3, m4b_fail
+    SIG_U64 t1                 /* 16: 0x123456789ABCDEF0 */
     li      t2, 0xAABBCCDD
     hsv.w   t2, (a1)
     li      t2, 0x5566
@@ -378,7 +385,9 @@ m4b_fail:
     li      t2, 0x77
     hsv.b   t2, (a1)
     hlv.d   t1, (a1)
-    SIG_U64 t1                 /* 17 */
+    bne     s2, t3, m4b_fail
+    SIG_U64 t1                 /* 17: 0x12345678AABB5577 */
+    csrc    CSR_VSSTATUS, t0
 
     /* hlvx.hu ignores MXR and checks X=1 (VA 0x1000_7000 has R=1,U=1,X=0) -> LoadPageFault (13) */
     li      t0, (1 << 19)      /* mstatus.MXR */

@@ -309,6 +309,8 @@ pub(super) enum PhysicalCheckMode {
     ReadAndWrite,
     /// Permit if either `DataRead` or `DataWrite` holds (`cbo.{clean,flush,inval}`).
     ReadOrWrite,
+    /// Require both `DataRead` and `InstructionFetch` (`hlvx.hu`, `hlvx.wu`).
+    ReadAndExecute,
 }
 
 #[inline]
@@ -1500,6 +1502,10 @@ impl RiscvCore {
                 .or_else(|_| {
                     self.check_physical_access(paddr, len, PhysicalAccessKind::DataWrite, privilege)
                 }),
+            PhysicalCheckMode::ReadAndExecute => {
+                self.check_physical_access(paddr, len, PhysicalAccessKind::DataRead, privilege)?;
+                self.check_physical_access(paddr, len, PhysicalAccessKind::Fetch, privilege)
+            }
         }
     }
 

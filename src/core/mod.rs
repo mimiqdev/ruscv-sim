@@ -312,18 +312,14 @@ impl CoreState {
         if priv_mode == PrivilegeMode::Machine {
             return false;
         }
-        let stage1 = translation::PagingMode::from_satp_capped(
+        // Pointer masking sign-extends only when stage-1 (`satp` / `vsatp`) translation is paged;
+        // when `vsatp == Bare` (even with G-stage `hgatp` paged), addresses are guest-physical
+        // and must be zero-extended (Privileged ISA Zpm §17.1).
+        translation::PagingMode::from_satp_capped(
             self.csr.satp_for_virtualized(virtualized),
             self.csr.max_paging_mode(),
         )
-        .is_paged();
-        let stage2 = virtualized
-            && translation::GStageMode::from_hgatp_capped(
-                self.csr.hgatp(),
-                self.csr.max_paging_mode(),
-            )
-            .is_paged();
-        stage1 || stage2
+        .is_paged()
     }
 
     /// Applies ratified pointer masking (`Smnpm`/`Ssnpm`/`Supm`) to an explicit data
@@ -3873,6 +3869,20 @@ impl RiscvCore {
         tval: u64,
         instruction: Option<u32>,
     ) -> StepOutcome {
+        if self.debug_word.is_some() {
+            // Program-buffer exception: no guest trap CSRs, PC or counters change.
+            return StepOutcome::TrapEntered(TrapEntered {
+                cause: trap,
+                faulting_pc,
+                mtval: 0,
+                vector_pc: faulting_pc,
+                source_privilege: self.state.privilege,
+                handler_privilege: self.state.privilege,
+                continuation: TrapContinuationPolicy::ContinueToGuestHandler,
+                instruction,
+                instruction_length: instruction.map(|_| self.current_instruction_length),
+            });
+        }
         self.enter_trap_with_extra(trap, faulting_pc, tval, TrapExtra::default(), instruction)
     }
 
@@ -4407,9 +4417,13 @@ impl RiscvCore {
             } => (rs1, false, width, is_hlvx),
             HypervisorMemOp::Store { rs1, width, .. } => (rs1, true, width, false),
         };
-        let va = self
-            .state
-            .mask_hypervisor_data_address(self.state.regs[rs1 as usize]);
+        let raw_va = self.state.regs[rs1 as usize];
+        // HLVX is explicitly exempt from pointer masking (Privileged ISA Zpm / H §18.4.2).
+        let va = if is_hlvx {
+            raw_va
+        } else {
+            self.state.mask_hypervisor_data_address(raw_va)
+        };
         let spvp_priv = if (self.state.csr.hstatus() & hstatus::SPVP) != 0 {
             PrivilegeMode::Supervisor
         } else {
@@ -4471,12 +4485,17 @@ impl RiscvCore {
         } else {
             translation::AccessKind::Load
         };
+        let phys_check = if is_hlvx {
+            translation::PhysicalCheckMode::ReadAndExecute
+        } else {
+            translation::PhysicalCheckMode::Standard
+        };
         let pa = match self.translate_address_with_context(
             ctx,
             va,
             width,
             access_kind,
-            translation::PhysicalCheckMode::Standard,
+            phys_check,
             pc_before,
             Some(instruction),
         ) {

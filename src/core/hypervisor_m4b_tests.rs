@@ -964,3 +964,98 @@ fn all_13_hlv_hlvx_hsv_permissions_pointer_masking_and_misaligned() {
         }
     }
 }
+
+#[test]
+fn hlvx_pmp_execute_and_pointer_masking_exemption_and_gstage_zero_extension() {
+    let (mut core, mem) = new_h_core_with_ram(IsaProfile::Rva23Scalar, RAM_SIZE);
+    core.set_pmp_entries(crate::isa::PmpEntries::Sixteen);
+    core.set_pointer_masking(true);
+
+    let g_root = BASE + 0x1_0000;
+    let g_l1 = BASE + 0x1_8000;
+    let g_l0 = BASE + 0x1_9000;
+    let data_pa = BASE + 0x4_0000;
+
+    // G-stage Sv39x4: map GPA 0x4_0000 -> data_pa (R|W|X|U), vsatp = Bare!
+    write_pte(&mem, g_root, pte_branch(g_l1));
+    write_pte(&mem, g_l1, pte_branch(g_l0));
+    write_pte(
+        &mem,
+        g_l0 + 0x40 * 8,
+        pte_leaf(data_pa, PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D),
+    );
+    mem.lock()
+        .unwrap()
+        .write_dword(data_pa - BASE, 0x0000_0000_5678_1234)
+        .unwrap();
+
+    let hlv = |funct7: u32, rs2: u32, rs1: u32, rd: u32| -> u32 {
+        (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (4 << 12) | (rd << 7) | 0x73
+    };
+    write_insn(&mem, BASE, hlv(0x32, 3, 6, 5)); // +0x00: hlvx.hu x5, (x6)
+    write_insn(&mem, BASE + 4, hlv(0x34, 3, 6, 5)); // +0x04: hlvx.wu x5, (x6)
+    write_insn(&mem, BASE + 8, hlv(0x36, 0, 6, 5)); // +0x08: hlv.d   x5, (x6)
+
+    // 1. P1-1: HLVX requires physical execute permission (PMP RW no-X -> LoadAccessFault 5).
+    //    PMP0: NAPOT all of RAM as RW (0x1B = NAPOT | R | W, X=0).
+    //    (Using M-mode to execute hlvx at BASE, with SPVP=1 so PMP applies as S-mode!)
+    core.write_csr_as_machine(machine::PMPADDR0, u64::MAX)
+        .unwrap();
+    core.write_csr_as_machine(machine::PMPCFG0, 0x1B).unwrap();
+    core.write_csr_as_machine(hypervisor::HGATP, hgatp_val(8, 1, g_root))
+        .unwrap();
+    core.write_csr_as_machine(virtualization::VSATP, 0).unwrap();
+    core.write_csr_as_machine(hypervisor::HSTATUS, crate::csr::hstatus::SPVP)
+        .unwrap();
+    core.state_mut().privilege = PrivilegeMode::Machine;
+    core.state_mut().virtualized = false;
+    core.state_mut().sync_csr_mode();
+    // Aligned hlvx.hu against RW-no-X PMP -> LoadAccessFault (5)
+    core.state_mut().regs[6] = 0x4_0000;
+    core.state_mut().pc = BASE;
+    assert!(matches!(core.step_outcome(), StepOutcome::TrapEntered(_)));
+    assert_eq!(core.read_csr_as_machine(machine::MCAUSE).unwrap(), 5);
+    // Misaligned hlvx.wu against RW-no-X PMP -> LoadAccessFault (5)
+    core.state_mut().regs[6] = 0x4_0001;
+    core.state_mut().pc = BASE + 4;
+    assert!(matches!(core.step_outcome(), StepOutcome::TrapEntered(_)));
+    assert_eq!(core.read_csr_as_machine(machine::MCAUSE).unwrap(), 5);
+
+    // Grant X in PMP (0x1F = NAPOT | R | W | X) -> aligned & misaligned HLVX succeed!
+    core.write_csr_as_machine(machine::PMPCFG0, 0x1F).unwrap();
+    core.state_mut().regs[6] = 0x4_0000;
+    core.state_mut().pc = BASE;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.state().regs[5], 0x1234);
+
+    // 2. P1-2: HLVX is exempt from pointer masking (henvcfg.PMM=3, SPVP=1, tagged addr -> traps with original addr!).
+    core.write_csr_as_machine(hypervisor::HENVCFG, 0b11u64 << 32)
+        .unwrap();
+    core.state_mut().regs[6] = 0xCAFE_0000_0004_0000;
+    core.state_mut().pc = BASE;
+    assert!(matches!(core.step_outcome(), StepOutcome::TrapEntered(_)));
+    assert_eq!(core.read_csr_as_machine(machine::MCAUSE).unwrap(), 21); // LoadGuestPageFault (GPA bits >= 41 non-zero)
+    assert_eq!(
+        core.read_csr_as_machine(machine::MTVAL).unwrap(),
+        0xCAFE_0000_0004_0000
+    );
+
+    // 3. P1-3: G-stage-only (vsatp=Bare, hgatp=Sv39x4) pointer masking MUST zero-extend GPAs,
+    //    NOT sign-extend! With PMLEN=16 and bit 47 set (`0x0000_8000_0000_0000` with tag `0xCAFE`),
+    //    zero-extension yields `0x0000_8000_0000_0000` and `mtval2 = 0x0000_2000_0000_0000`.
+    core.state_mut().regs[6] = 0xCAFE_8000_0000_0000;
+    core.state_mut().pc = BASE + 8; // hlv.d (pointer-masked!)
+    assert!(matches!(core.step_outcome(), StepOutcome::TrapEntered(_)));
+    assert_eq!(core.read_csr_as_machine(machine::MCAUSE).unwrap(), 21);
+    assert_eq!(
+        core.read_csr_as_machine(machine::MTVAL).unwrap(),
+        0x0000_8000_0000_0000
+    );
+    assert_eq!(
+        core.read_csr_as_machine(machine::MTVAL2).unwrap(),
+        0x0000_2000_0000_0000
+    );
+}
