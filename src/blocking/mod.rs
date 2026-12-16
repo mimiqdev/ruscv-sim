@@ -409,7 +409,9 @@ impl TurnCompletionBound {
         Self::with_transactions(max_delay, period, MAX_GUEST_TRANSACTIONS_PER_TURN)
     }
 
-    /// Builds the bound for one guest turn sized for the selected ISA profile.
+    /// Builds the bound for one guest turn sized for the selected ISA profile under `Sv39`.
+    /// Callers configuring `Sv48`/`Sv57` (such as `Rva23Scalar`/`Rva23U64`/`Rva23S64` defaults)
+    /// should use [`Self::new_for_isa_with_paging`] or [`Self::new_for_composition_with_paging_and_hypervisor`].
     pub fn new_for_isa(
         max_delay: Femtoseconds,
         period: TickPeriod,
