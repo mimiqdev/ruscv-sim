@@ -3487,6 +3487,19 @@ impl RiscvCore {
             None
         };
 
+        let mut read_phase_csrs = Vec::new();
+        let mut read_phase_vrf = Vec::new();
+        if self.observation_demand && perform_read && perform_write {
+            if let Some((_, ref before_state)) = self.observed_before_ext {
+                self.ext_states[owner].observe_delta(
+                    before_state.as_ref(),
+                    &mut read_phase_csrs,
+                    &mut read_phase_vrf,
+                );
+                self.observed_before_ext = Some((owner, self.ext_states[owner].clone_box()));
+            }
+        }
+
         let outcome = if perform_write {
             let candidate = match funct3 {
                 0b001 | 0b101 => source,
@@ -3532,6 +3545,9 @@ impl RiscvCore {
         }
         if let Some(outcome) = outcome {
             if self.observation_demand {
+                for access in read_phase_csrs {
+                    self.state.csr.record_observed_write(access);
+                }
                 self.state.csr.record_observed_write(crate::csr::CsrAccess {
                     addr: csr_addr,
                     old_value: old_val,
@@ -3539,6 +3555,13 @@ impl RiscvCore {
                     wrote: true,
                 });
                 self.record_observed_ext_csr_deltas();
+                if !read_phase_vrf.is_empty() {
+                    let mut combined = read_phase_vrf;
+                    if let Some(write_vrf) = self.observed_ext_vrf.take() {
+                        combined.extend(write_vrf);
+                    }
+                    self.observed_ext_vrf = Some(combined);
+                }
             }
             if owner_desc.tracks_vs() {
                 self.state.csr.mark_vs_dirty();

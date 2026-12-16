@@ -2486,3 +2486,377 @@ fn draft_and_mixed_xs_extensions_preserve_guest_vsstatus_visibility_when_stateen
         mstatus::XS_INITIAL
     );
 }
+
+#[test]
+fn combined_read_write_ext_csr_orders_read_side_effect_before_explicit_write() {
+    use crate::core::observation::{Observation, VectorRegisterWrite};
+    use crate::ext::{CsrAccessContext, CsrWriteOutcome};
+    use crate::memory::MemoryInterface;
+
+    const CSR_DATA: u16 = 0x800;
+    const CSR_READ_COUNT: u16 = 0x801;
+
+    #[derive(Clone, Debug)]
+    struct PairedCsrState {
+        data: u64,
+        reads: u64,
+    }
+
+    impl ExtensionState for PairedCsrState {
+        fn clone_box(&self) -> Box<dyn ExtensionState> {
+            Box::new(self.clone())
+        }
+
+        fn observe_delta(
+            &self,
+            before: &dyn ExtensionState,
+            csr_writes: &mut Vec<crate::csr::CsrAccess>,
+            _vrf_writes: &mut Vec<VectorRegisterWrite>,
+        ) {
+            let Some(before) = before.as_any().downcast_ref::<PairedCsrState>() else {
+                return;
+            };
+            if before.reads != self.reads && !csr_writes.iter().any(|c| c.addr == CSR_READ_COUNT) {
+                csr_writes.push(crate::csr::CsrAccess {
+                    addr: CSR_READ_COUNT,
+                    old_value: Some(before.reads),
+                    new_value: self.reads,
+                    wrote: true,
+                });
+            }
+            if before.data != self.data && !csr_writes.iter().any(|c| c.addr == CSR_DATA) {
+                csr_writes.push(crate::csr::CsrAccess {
+                    addr: CSR_DATA,
+                    old_value: Some(before.data),
+                    new_value: self.data,
+                    wrote: true,
+                });
+            }
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    #[derive(Debug)]
+    struct PairedCsrExt {
+        desc: ExtensionDescriptor,
+    }
+
+    impl IsaExtension for PairedCsrExt {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.desc
+        }
+
+        fn init_state(&self) -> Box<dyn ExtensionState> {
+            Box::new(PairedCsrState { data: 0, reads: 0 })
+        }
+
+        fn inspect_csr(
+            &self,
+            state: &dyn ExtensionState,
+            addr: u16,
+            _ctx: CsrAccessContext,
+        ) -> Result<u64, crate::csr::CsrError> {
+            let st = state.as_any().downcast_ref::<PairedCsrState>().unwrap();
+            match addr {
+                CSR_DATA => Ok(st.data),
+                CSR_READ_COUNT => Ok(st.reads),
+                _ => Err(crate::csr::CsrError::InvalidAddress(addr)),
+            }
+        }
+
+        fn read_csr(
+            &self,
+            state: &mut dyn ExtensionState,
+            addr: u16,
+            _ctx: CsrAccessContext,
+        ) -> Result<u64, crate::csr::CsrError> {
+            let st = state.as_any_mut().downcast_mut::<PairedCsrState>().unwrap();
+            match addr {
+                CSR_DATA => {
+                    st.reads += 1;
+                    Ok(st.data)
+                }
+                CSR_READ_COUNT => Ok(st.reads),
+                _ => Err(crate::csr::CsrError::InvalidAddress(addr)),
+            }
+        }
+
+        fn write_csr(
+            &self,
+            state: &mut dyn ExtensionState,
+            addr: u16,
+            value: u64,
+            _ctx: CsrAccessContext,
+        ) -> Result<CsrWriteOutcome, crate::csr::CsrError> {
+            let st = state.as_any_mut().downcast_mut::<PairedCsrState>().unwrap();
+            match addr {
+                CSR_DATA => {
+                    if value == 0xDEAD {
+                        return Err(crate::csr::CsrError::InvalidAddress(addr));
+                    }
+                    st.data = value;
+                    Ok(CsrWriteOutcome {
+                        new_value: value,
+                        side_effects: crate::csr::CsrSideEffects::default(),
+                    })
+                }
+                _ => Err(crate::csr::CsrError::InvalidAddress(addr)),
+            }
+        }
+    }
+
+    let ext = Arc::new(PairedCsrExt {
+        desc: ExtensionDescriptor {
+            id: ExtensionId::new("custom.paired", "1.0"),
+            class: ExtensionClass::Custom,
+            encodings: vec![],
+            csrs: vec![CsrRange::inclusive(CSR_DATA, CSR_READ_COUNT)],
+            has_state: true,
+            context_status: ContextStatusClass::None,
+            program_buffer_eligible: false,
+            budget: TransactionBudget::ZERO,
+        },
+    });
+
+    let mem = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    // 0x0: csrrw x5, 0x800, x1 (read 0x800 increments 0x801, then write 0x800 = x1)
+    let csrrw_x5_800_x1 =
+        (u32::from(CSR_DATA) << 20) | (1u32 << 15) | (0b001u32 << 12) | (5u32 << 7) | 0x73;
+    // 0x4: csrrw x0, 0x800, x1 (suppressed read: 0x801 NOT incremented, old_value == None)
+    let csrrw_x0_800_x1 = (u32::from(CSR_DATA) << 20) | (1u32 << 15) | (0b001u32 << 12) | 0x73;
+    {
+        let mut g = mem.lock().unwrap();
+        g.write_word(0x0, csrrw_x5_800_x1).unwrap();
+        g.write_word(0x4, csrrw_x0_800_x1).unwrap();
+    }
+
+    let mut core = RiscvCore::new(mem.clone(), mem);
+    core.set_ssstateen(true).unwrap();
+    core.set_hypervisor(true).unwrap();
+    core.set_extensions(vec![ext], CompositionRoute::Bounded)
+        .unwrap();
+    core.reset(0x0, 0x0);
+    core.write_csr_as_machine(machine::MSTATEEN0, crate::csr::stateen::C)
+        .unwrap();
+    core.write_csr_as_machine(hypervisor::HSTATEEN0, crate::csr::stateen::C)
+        .unwrap();
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().virtualized = true;
+    core.state_mut().sync_csr_mode();
+    core.state_mut().regs[1] = 0x42;
+
+    // 1. Combined read+write records read-phase 0x801 BEFORE explicit 0x800 write.
+    let tr = core.step_transition(true);
+    let Some(Observation::Commit(c)) = tr.observation else {
+        panic!("expected Commit for csrrw x5, 0x800, x1");
+    };
+    let addrs: Vec<u16> = c.effects.csr.iter().map(|w| w.addr).collect();
+    assert_eq!(
+        addrs,
+        vec![CSR_READ_COUNT, CSR_DATA, machine::MINSTRET, machine::MCYCLE]
+    );
+    assert_eq!(c.effects.csr[0].old_value, Some(0));
+    assert_eq!(c.effects.csr[0].new_value, 1);
+    assert_eq!(c.effects.csr[1].old_value, Some(0));
+    assert_eq!(c.effects.csr[1].new_value, 0x42);
+
+    // 2. Suppressed read (rd=x0) does NOT emit 0x801 and preserves old_value: None on 0x800.
+    core.state_mut().regs[1] = 0x77;
+    let tr2 = core.step_transition(true);
+    let Some(Observation::Commit(c2)) = tr2.observation else {
+        panic!("expected Commit for csrrw x0, 0x800, x1");
+    };
+    let addrs2: Vec<u16> = c2.effects.csr.iter().map(|w| w.addr).collect();
+    assert_eq!(addrs2, vec![CSR_DATA, machine::MINSTRET, machine::MCYCLE]);
+    assert_eq!(c2.effects.csr[0].old_value, None);
+    assert_eq!(c2.effects.csr[0].new_value, 0x77);
+    assert_eq!(core.read_csr_as_machine(CSR_READ_COUNT).unwrap(), 1);
+
+    // 3. Failing write rolls back read-phase 0x801 increment and emits no extension CSR writes.
+    core.state_mut().regs[1] = 0xDEAD;
+    core.state_mut().pc = 0x0;
+    let tr3 = core.step_transition(true);
+    let Some(Observation::Trap(t3)) = tr3.observation else {
+        panic!("expected Trap when write_csr fails");
+    };
+    assert_eq!(core.read_csr_as_machine(CSR_READ_COUNT).unwrap(), 1);
+    assert_eq!(core.read_csr_as_machine(CSR_DATA).unwrap(), 0x77);
+    assert!(
+        !t3.effects
+            .csr
+            .iter()
+            .any(|w| matches!(w.addr, CSR_DATA | CSR_READ_COUNT)),
+        "rolled-back write must not emit read-phase or write-phase extension CSR writes"
+    );
+}
+
+#[test]
+fn guest_mode_sinval_vma_and_cbo_enforce_virtualization_gates_and_suppress_denied_effects() {
+    use crate::csr::{envcfg, hstatus};
+    use crate::memory::MemoryInterface;
+
+    let mem = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    {
+        let mut g = mem.lock().unwrap();
+        // 0x0: sinval.vma x0, x0 (0x1600_0073)
+        g.write_word(0x0, 0x1600_0073).unwrap();
+        // 0x4: cbo.zero (x5) -> imm=0x004, rs1=5, funct3=0b010, rd=0, opcode=0x0F
+        g.write_word(
+            0x4,
+            (0x004u32 << 20) | (5u32 << 15) | (0b010u32 << 12) | 0x0F,
+        )
+        .unwrap();
+        // 0x8: cbo.clean (x5) -> imm=0x001
+        g.write_word(
+            0x8,
+            (0x001u32 << 20) | (5u32 << 15) | (0b010u32 << 12) | 0x0F,
+        )
+        .unwrap();
+        // 0xC: cbo.inval (x5) -> imm=0x000
+        g.write_word(0xC, (5u32 << 15) | (0b010u32 << 12) | 0x0F)
+            .unwrap();
+        // Sentinel bytes in cache block at 0x2000..0x2040
+        g.write_dword(0x2000, 0x1122_3344_5566_7788).unwrap();
+    }
+
+    let mut core = RiscvCore::new(mem.clone(), mem.clone());
+    core.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
+    core.set_svinval(true).unwrap();
+    core.set_hypervisor(true).unwrap();
+    core.reset(0x0, 0x0);
+    core.write_csr_as_machine(machine::MTVEC, 0x3000).unwrap();
+    core.write_csr_as_machine(machine::MEDELEG, 0).unwrap();
+
+    // 1. sinval.vma in VS: TVM=1 is ignored when VTVM=0 -> retires; VTVM=1 -> cause 22.
+    core.write_csr_as_machine(machine::MSTATUS, mstatus::TVM)
+        .unwrap();
+    core.write_csr_as_machine(hypervisor::HSTATUS, 0).unwrap();
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().virtualized = true;
+    core.state_mut().sync_csr_mode();
+    core.state_mut().pc = 0x0;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+
+    core.write_csr_as_machine(hypervisor::HSTATUS, hstatus::VTVM)
+        .unwrap();
+    core.state_mut().pc = 0x0;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::TrapEntered(crate::core::TrapEntered {
+            cause: crate::core::Trap::Exception(crate::core::ExceptionCause::VirtualInstruction),
+            ..
+        })
+    ));
+
+    // sinval.vma in VU -> cause 22 (VirtualInstruction).
+    core.write_csr_as_machine(hypervisor::HSTATUS, 0).unwrap();
+    core.state_mut().privilege = PrivilegeMode::User;
+    core.state_mut().virtualized = true;
+    core.state_mut().sync_csr_mode();
+    core.state_mut().pc = 0x0;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::TrapEntered(crate::core::TrapEntered {
+            cause: crate::core::Trap::Exception(crate::core::ExceptionCause::VirtualInstruction),
+            ..
+        })
+    ));
+
+    // 2. cbo.zero in VS: menvcfg.CBZE=0 -> cause 2 (IllegalInstruction), memory untouched.
+    core.write_csr_as_machine(machine::MENVCFG, 0).unwrap();
+    core.write_csr_as_machine(hypervisor::HENVCFG, 0).unwrap();
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().virtualized = true;
+    core.state_mut().sync_csr_mode();
+    core.state_mut().regs[5] = 0x2000;
+    core.state_mut().pc = 0x4;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::TrapEntered(crate::core::TrapEntered {
+            cause: crate::core::Trap::Exception(crate::core::ExceptionCause::IllegalInstruction),
+            ..
+        })
+    ));
+    assert_eq!(
+        mem.lock().unwrap().read_dword(0x2000).unwrap(),
+        0x1122_3344_5566_7788
+    );
+
+    // 3. cbo.zero in VS: menvcfg.CBZE=1, henvcfg.CBZE=0 -> cause 22, memory untouched.
+    core.write_csr_as_machine(
+        machine::MENVCFG,
+        envcfg::CBZE | envcfg::CBCFE | envcfg::CBIE,
+    )
+    .unwrap();
+    core.write_csr_as_machine(hypervisor::HENVCFG, 0).unwrap();
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().virtualized = true;
+    core.state_mut().sync_csr_mode();
+    core.state_mut().regs[5] = 0x2000;
+    core.state_mut().pc = 0x4;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::TrapEntered(crate::core::TrapEntered {
+            cause: crate::core::Trap::Exception(crate::core::ExceptionCause::VirtualInstruction),
+            ..
+        })
+    ));
+    assert_eq!(
+        mem.lock().unwrap().read_dword(0x2000).unwrap(),
+        0x1122_3344_5566_7788
+    );
+
+    // 4. cbo.zero / cbo.clean / cbo.inval in VU: menvcfg+henvcfg enabled, senvcfg=0 -> cause 22
+    //    (VirtualInstruction, since HS-qualified under menvcfg=1), memory untouched;
+    //    enabling senvcfg allows all three to retire and zeroes 0x2000.
+    core.write_csr_as_machine(
+        hypervisor::HENVCFG,
+        envcfg::CBZE | envcfg::CBCFE | envcfg::CBIE,
+    )
+    .unwrap();
+    core.write_csr_as_machine(supervisor::SENVCFG, 0).unwrap();
+    core.state_mut().privilege = PrivilegeMode::User;
+    core.state_mut().virtualized = true;
+    core.state_mut().sync_csr_mode();
+    core.state_mut().regs[5] = 0x2000;
+    core.state_mut().pc = 0x4;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::TrapEntered(crate::core::TrapEntered {
+            cause: crate::core::Trap::Exception(crate::core::ExceptionCause::VirtualInstruction),
+            ..
+        })
+    ));
+    assert_eq!(
+        mem.lock().unwrap().read_dword(0x2000).unwrap(),
+        0x1122_3344_5566_7788
+    );
+
+    core.write_csr_as_machine(
+        supervisor::SENVCFG,
+        envcfg::CBZE | envcfg::CBCFE | envcfg::CBIE,
+    )
+    .unwrap();
+    core.state_mut().privilege = PrivilegeMode::User;
+    core.state_mut().virtualized = true;
+    core.state_mut().sync_csr_mode();
+    core.state_mut().regs[5] = 0x2000;
+    for pc in [0x4u64, 0x8, 0xC] {
+        core.state_mut().pc = pc;
+        assert!(matches!(
+            core.step_outcome(),
+            StepOutcome::InstructionRetired(_)
+        ));
+    }
+    assert_eq!(mem.lock().unwrap().read_dword(0x2000).unwrap(), 0);
+}
