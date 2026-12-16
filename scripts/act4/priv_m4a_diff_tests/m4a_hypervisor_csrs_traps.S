@@ -137,6 +137,9 @@ rvtest_entry_point:
     csrw    CSR_HGEIE, t0
     SIG_CSR CSR_HGEIE
     SIG_CSR CSR_HGEIP
+    csrw    CSR_VSSTATUS, t0
+    SIG_CSR CSR_VSSTATUS
+    csrw    CSR_VSSTATUS, zero
 
     /* Reset hstatus / delegation cleanly after WARL probes. */
     csrw    CSR_HSTATUS, zero
@@ -699,7 +702,7 @@ m4a_vs_trap_handler:
     csrc    CSR_SSTATUS, t6   /* clears VSSTATUS.SPIE so sret returns with VS.SIE=0 */
     sret
 
-    PRIV_DIFF_HANDLERS_AND_DATA 83
+    PRIV_DIFF_HANDLERS_AND_DATA 84
 
     .section .data
     .balign 8

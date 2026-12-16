@@ -18,6 +18,12 @@ from provision import REPO_ROOT as ACT4_REPO_ROOT, load_pins, provision_all, res
 
 DEFAULT_HOST_TIMEOUT_S = 60
 DEFAULT_MAX_CYCLES = 500_000
+EXPECTED_M4A_SIGNATURE_WORDS = 84
+EXPECTED_HUPMM_SIGNATURE_WORDS = 10
+
+
+def _is_hex_word64(line: str) -> bool:
+    return len(line) == 16 and all(ch in "0123456789abcdefABCDEF" for ch in line)
 
 
 def derive_priv_m4a_sail_config(template_text: str, pointer_masking: bool = False) -> dict:
@@ -30,6 +36,9 @@ def derive_priv_m4a_sail_config(template_text: str, pointer_masking: bool = Fals
             "misa": {
                 "implemented": True,
                 "has_non_standard_extensions": False,
+            },
+            "mstatus": {
+                "vs_legal_states": "ExtContext_Off",
             },
             "medeleg": {
                 "delegatable_bits": {
@@ -222,13 +231,23 @@ def run_ruscv_signature(
     return run_command(cmd, check=False, timeout_s=timeout_s)
 
 
-def compare_signatures(sail_sig: Path, ruscv_sig: Path) -> tuple[bool, int | None]:
+def compare_signatures(
+    sail_sig: Path,
+    ruscv_sig: Path,
+    expected_words: int | None = None,
+) -> tuple[bool, int | None]:
     sail_lines = sail_sig.read_text(encoding="utf-8").splitlines()
     ruscv_lines = ruscv_sig.read_text(encoding="utf-8").splitlines()
+    if not sail_lines or not ruscv_lines:
+        return False, 0
+    if expected_words is not None and (
+        len(sail_lines) != expected_words or len(ruscv_lines) != expected_words
+    ):
+        return False, min(len(sail_lines), len(ruscv_lines))
     for idx in range(max(len(sail_lines), len(ruscv_lines))):
         a = sail_lines[idx] if idx < len(sail_lines) else "<EOF>"
         b = ruscv_lines[idx] if idx < len(ruscv_lines) else "<EOF>"
-        if a != b:
+        if not _is_hex_word64(a) or not _is_hex_word64(b) or a.lower() != b.lower():
             return False, idx
     return True, None
 
@@ -313,7 +332,9 @@ def run_m4a_diff(
             f"ruscv-sim --hypervisor failed (exit={res.returncode}, "
             f"classification={pos_outcome['classification']}): {res.stderr}"
         )
-    matched, first_diff = compare_signatures(sail_sig, ruscv_sig)
+    matched, first_diff = compare_signatures(
+        sail_sig, ruscv_sig, expected_words=EXPECTED_M4A_SIGNATURE_WORDS
+    )
     if not matched:
         s_lines = sail_sig.read_text(encoding="utf-8").splitlines()
         r_lines = ruscv_sig.read_text(encoding="utf-8").splitlines()
@@ -373,7 +394,9 @@ def run_m4a_diff(
             f"(exit={hupmm_res.returncode}, classification={hupmm_pos['classification']}): "
             f"{hupmm_res.stderr}"
         )
-    hupmm_matched, hupmm_diff = compare_signatures(hupmm_sail_sig, hupmm_ruscv_sig)
+    hupmm_matched, hupmm_diff = compare_signatures(
+        hupmm_sail_sig, hupmm_ruscv_sig, expected_words=EXPECTED_HUPMM_SIGNATURE_WORDS
+    )
     if not hupmm_matched:
         s_lines = hupmm_sail_sig.read_text(encoding="utf-8").splitlines()
         r_lines = hupmm_ruscv_sig.read_text(encoding="utf-8").splitlines()

@@ -1272,12 +1272,20 @@ impl RiscvCore {
         {
             return Err(crate::csr::CsrError::ReadOnly(addr));
         }
+        let required = crate::csr::CsrFile::get_required_privilege(addr);
         // Machine-only CSRs (addr[9:8] == 0b11) are never HS-qualified; any non-M access
         // must raise IllegalInstruction (cause 2) before checking HS-level state-enable bits.
-        if crate::csr::CsrFile::get_required_privilege(addr) == PrivilegeMode::Machine
-            && privilege != PrivilegeMode::Machine
-        {
+        if required == PrivilegeMode::Machine && privilege != PrivilegeMode::Machine {
             return Err(crate::csr::CsrError::PrivilegeViolation(addr));
+        }
+        // In VU-mode, an implemented supervisor-level CSR (addr[9:8] == 0b01) is HS-qualified
+        // whenever M-mode allows custom state (`mstateen0.C == 1`), regardless of `sstateen0.C`
+        // (which does not restrict HS-mode).
+        if v && privilege == PrivilegeMode::User && required == PrivilegeMode::Supervisor {
+            if is_custom {
+                csr.check_custom_state_access(PrivilegeMode::Supervisor, false, addr)?;
+            }
+            return Err(crate::csr::CsrError::VirtualInstruction(addr));
         }
         if is_custom {
             csr.check_custom_state_access(privilege, virtualized, addr)?;

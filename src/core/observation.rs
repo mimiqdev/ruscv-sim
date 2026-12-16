@@ -124,6 +124,8 @@ pub struct CommitRecord {
     pub hart_id: u64,
     pub retired: InstructionRetired,
     pub instruction_length: u8,
+    pub virtualized: bool,
+    pub next_virtualized: bool,
     pub effects: ArchitecturalEffects,
 }
 
@@ -134,6 +136,8 @@ pub struct TrapRecord {
     pub trap: TrapEntered,
     pub saved_pc: u64,
     pub instruction_length: Option<u8>,
+    pub faulting_virtualized: bool,
+    pub handler_virtualized: bool,
     pub effects: ArchitecturalEffects,
 }
 
@@ -144,6 +148,7 @@ pub struct ProgressRecord {
     pub hart_id: u64,
     pub progress: InstructionInProgress,
     pub instruction_length: u8,
+    pub virtualized: bool,
     pub effects: ArchitecturalEffects,
 }
 
@@ -242,6 +247,33 @@ pub(crate) fn build(
             wrote: true,
         });
     }
+    let before_vsstatus = before.csr.vsstatus();
+    let after_vsstatus = after.csr.vsstatus();
+    if let Some(first_idx) = csr
+        .iter()
+        .position(|c| c.addr == crate::csr::virtualization::VSSTATUS)
+    {
+        if let Some(first_old) = csr[first_idx].old_value {
+            if first_old != before_vsstatus {
+                csr.insert(
+                    first_idx,
+                    CsrAccess {
+                        addr: crate::csr::virtualization::VSSTATUS,
+                        old_value: Some(before_vsstatus),
+                        new_value: first_old,
+                        wrote: true,
+                    },
+                );
+            }
+        }
+    } else if before_vsstatus != after_vsstatus {
+        csr.push(CsrAccess {
+            addr: crate::csr::virtualization::VSSTATUS,
+            old_value: Some(before_vsstatus),
+            new_value: after_vsstatus,
+            wrote: true,
+        });
+    }
     let mut vrf = Vec::new();
     if let Some((ext_index, before_state)) = before_ext {
         if let Some(after_state) = after_ext_states.get(ext_index) {
@@ -268,6 +300,8 @@ pub(crate) fn build(
             hart_id,
             retired: *retired,
             instruction_length: retired.instruction_length,
+            virtualized: before.virtualized,
+            next_virtualized: after.virtualized,
             effects,
         })),
         StepOutcome::InstructionInProgress(progress) => {
@@ -275,6 +309,7 @@ pub(crate) fn build(
                 hart_id,
                 progress: *progress,
                 instruction_length: progress.instruction_length,
+                virtualized: before.virtualized,
                 effects,
             }))
         }
@@ -284,11 +319,15 @@ pub(crate) fn build(
             saved_pc: after.csr.architectural_value(
                 if trap.handler_privilege == PrivilegeMode::Machine {
                     machine::MEPC
+                } else if after.virtualized {
+                    crate::csr::virtualization::VSEPC
                 } else {
                     crate::csr::supervisor::SEPC
                 },
             ),
             instruction_length: trap.instruction_length,
+            faulting_virtualized: before.virtualized,
+            handler_virtualized: after.virtualized,
             effects,
         })),
         StepOutcome::SimulatorFailure(_)

@@ -135,6 +135,30 @@ class PrivM4ASailDiffTests(unittest.TestCase):
         )
         self.assertFalse(ok_err)
 
+    def test_compare_signatures_rejects_empty_malformed_and_truncated(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            a = d / "a.sig"
+            b = d / "b.sig"
+
+            # Empty files must be rejected.
+            a.write_text("", encoding="utf-8")
+            b.write_text("", encoding="utf-8")
+            self.assertEqual(m4a.compare_signatures(a, b), (False, 0))
+
+            # Truncated identical files must be rejected when expected_words is enforced.
+            a.write_text("0000000000000001\n", encoding="utf-8")
+            b.write_text("0000000000000001\n", encoding="utf-8")
+            self.assertEqual(m4a.compare_signatures(a, b, expected_words=10), (False, 1))
+            self.assertEqual(m4a.compare_signatures(a, b, expected_words=1), (True, None))
+
+            # Malformed non-hex / wrong-width lines must be rejected.
+            a.write_text("not_a_hex_word!!\n", encoding="utf-8")
+            b.write_text("not_a_hex_word!!\n", encoding="utf-8")
+            self.assertEqual(m4a.compare_signatures(a, b, expected_words=1), (False, 0))
+
 
 if __name__ == "__main__":
     unittest.main()

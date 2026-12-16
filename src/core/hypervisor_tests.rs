@@ -902,6 +902,29 @@ fn vu_mode_supervisor_extension_csr_traps_virtual_instruction_unless_mstateen_or
     ));
     assert_eq!(core.read_csr_as_machine(machine::MCAUSE).unwrap(), 22);
 
+    // 3b. VU-mode read of 0x5C0 with sstateen0.C == 0 (mstateen0.C == 1, hstateen0.C == 1)
+    //     is STILL HS-qualified -> must raise VirtualInstruction (cause 22), NOT cause 2!
+    core.write_csr_as_machine(supervisor::SSTATEEN0, 0).unwrap();
+    core.state_mut().privilege = PrivilegeMode::User;
+    core.state_mut().virtualized = true;
+    core.state_mut().csr.set_privilege(PrivilegeMode::User);
+    core.state_mut().csr.set_virtualized(true);
+    core.state_mut().pc = 0x0;
+    assert_eq!(
+        core.read_csr(CUSTOM_S_CSR),
+        Err(crate::csr::CsrError::VirtualInstruction(CUSTOM_S_CSR))
+    );
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::TrapEntered(crate::core::TrapEntered {
+            cause: crate::core::Trap::Exception(crate::core::ExceptionCause::VirtualInstruction),
+            ..
+        })
+    ));
+    assert_eq!(core.read_csr_as_machine(machine::MCAUSE).unwrap(), 22);
+    core.write_csr_as_machine(supervisor::SSTATEEN0, crate::csr::stateen::C)
+        .unwrap();
+
     // 4. VU-mode read of absent 0x5C1 raises IllegalInstruction (cause 2).
     core.state_mut().privilege = PrivilegeMode::User;
     core.state_mut().virtualized = true;
@@ -1173,4 +1196,101 @@ fn vs_mode_user_custom_xs_mutation_updates_both_mstatus_and_vsstatus_xs_and_sd()
         core.read_csr_as_machine(virtualization::VSSTATUS).unwrap() & (mstatus::XS | mstatus::SD),
         mstatus::XS_DIRTY | mstatus::SD
     );
+}
+
+#[test]
+fn vs_mode_vsetvli_and_nop_observations_record_vsstatus_and_virtualization() {
+    use crate::core::observation::Observation;
+    use crate::memory::MemoryInterface;
+
+    const VSETVLI: u32 = 0x0000_72D7; // vsetvli t0, x0, e8, m1, ta, ma
+    const NOP: u32 = 0x0000_0013;
+
+    let setup = || {
+        let mem = Arc::new(Mutex::new(SimpleMemory::new(0x10000)));
+        {
+            let mut guard = mem.lock().unwrap();
+            guard.write_word(0x0, VSETVLI).unwrap();
+            guard.write_word(0x4, NOP).unwrap();
+        }
+        let mut core = RiscvCore::new(mem.clone(), mem);
+        core.compose_isa(
+            crate::IsaProfile::Rva23U64,
+            Vec::new(),
+            CompositionRoute::Bounded,
+        )
+        .unwrap();
+        core.set_hypervisor(true).unwrap();
+        core.reset(0x0, 0x0);
+        // Set both mstatus.VS = Initial and vsstatus.VS = Initial.
+        let mstatus_init = (core.state().csr.mstatus() & !mstatus::VS) | mstatus::VS_INITIAL;
+        core.write_csr_as_machine(machine::MSTATUS, mstatus_init)
+            .unwrap();
+        let vsstatus_init = (core.state().csr.vsstatus() & !mstatus::VS) | mstatus::VS_INITIAL;
+        core.write_csr_as_machine(virtualization::VSSTATUS, vsstatus_init)
+            .unwrap();
+        core.state_mut().privilege = PrivilegeMode::Supervisor;
+        core.state_mut().virtualized = true;
+        core.state_mut()
+            .csr
+            .set_privilege(PrivilegeMode::Supervisor);
+        core.state_mut().csr.set_virtualized(true);
+        (core, vsstatus_init)
+    };
+
+    let (mut observed_core, vsstatus_before) = setup();
+    let (mut unobserved_core, _) = setup();
+
+    // 1. Observed vs unobserved vsetvli in VS-mode.
+    let transition = observed_core.step_transition(true);
+    assert!(matches!(
+        unobserved_core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+
+    assert_eq!(
+        observed_core.state().csr.mstatus(),
+        unobserved_core.state().csr.mstatus()
+    );
+    assert_eq!(
+        observed_core.state().csr.vsstatus(),
+        unobserved_core.state().csr.vsstatus()
+    );
+
+    let Some(Observation::Commit(commit)) = transition.observation else {
+        panic!("expected Commit observation for vsetvli");
+    };
+    assert!(commit.virtualized);
+    assert!(commit.next_virtualized);
+    let vs_delta = commit
+        .effects
+        .csr
+        .iter()
+        .find(|c| c.addr == virtualization::VSSTATUS)
+        .expect("CommitRecord must observe implicit vsstatus VS/SD transition");
+    assert_eq!(vs_delta.old_value, Some(vsstatus_before));
+    assert_eq!(vs_delta.new_value, observed_core.state().csr.vsstatus());
+    assert_eq!(
+        vs_delta.new_value & (mstatus::VS | mstatus::SD),
+        mstatus::VS_DIRTY | mstatus::SD
+    );
+
+    // 2. HS-mode vs VS-mode NOP observations carry distinct virtualization context.
+    let vs_nop = observed_core.step_transition(true);
+    let Some(Observation::Commit(vs_commit)) = vs_nop.observation else {
+        panic!("expected Commit observation for VS NOP");
+    };
+    assert!(vs_commit.virtualized);
+    assert!(vs_commit.next_virtualized);
+
+    observed_core.state_mut().pc = 0x4;
+    observed_core.state_mut().virtualized = false;
+    observed_core.state_mut().csr.set_virtualized(false);
+    let hs_nop = observed_core.step_transition(true);
+    let Some(Observation::Commit(hs_commit)) = hs_nop.observation else {
+        panic!("expected Commit observation for HS NOP");
+    };
+    assert!(!hs_commit.virtualized);
+    assert!(!hs_commit.next_virtualized);
+    assert_ne!(vs_commit, hs_commit);
 }
