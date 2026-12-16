@@ -3883,7 +3883,7 @@ impl RiscvCore {
                 instruction_length: instruction.map(|_| self.current_instruction_length),
             });
         }
-        self.enter_trap_with_extra(trap, faulting_pc, tval, TrapExtra::default(), instruction)
+        self.enter_trap_commit(trap, faulting_pc, tval, TrapExtra::default(), instruction)
     }
 
     pub(super) fn enter_trap_with_extra(
@@ -3895,19 +3895,19 @@ impl RiscvCore {
         instruction: Option<u32>,
     ) -> StepOutcome {
         if self.debug_word.is_some() {
-            // Program-buffer exception: no guest trap CSRs, PC or counters change.
-            return StepOutcome::TrapEntered(TrapEntered {
-                cause: trap,
-                faulting_pc,
-                mtval: 0,
-                vector_pc: faulting_pc,
-                source_privilege: self.state.privilege,
-                handler_privilege: self.state.privilege,
-                continuation: TrapContinuationPolicy::ContinueToGuestHandler,
-                instruction,
-                instruction_length: instruction.map(|_| self.current_instruction_length),
-            });
+            return self.enter_trap(trap, faulting_pc, tval, instruction);
         }
+        self.enter_trap_commit(trap, faulting_pc, tval, extra, instruction)
+    }
+
+    fn enter_trap_commit(
+        &mut self,
+        trap: Trap,
+        faulting_pc: u64,
+        tval: u64,
+        extra: TrapExtra,
+        instruction: Option<u32>,
+    ) -> StepOutcome {
         let source_privilege = self.state.privilege;
         let mut staged = self.state.clone();
         staged.csr.ensure_observation(self.observation_demand);
