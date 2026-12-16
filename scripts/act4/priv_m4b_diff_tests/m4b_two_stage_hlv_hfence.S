@@ -389,10 +389,12 @@ m4b_fail:
     SIG_U64 t1                 /* 17: 0x12345678AABB5577 */
     csrc    CSR_VSSTATUS, t0
 
-    /* hlvx.hu ignores MXR and checks X=1 (VA 0x1000_7000 has R=1,U=1,X=0) -> LoadPageFault (13) */
-    li      t0, (1 << 19)      /* mstatus.MXR */
+    /* hlvx.hu ignores MXR and checks X=1 (VA 0x1000_7000 has R=1,U=1,X=0); set SUM=1 so only X=0 causes LoadPageFault (13) */
+    li      t0, ((1 << 19) | (1 << 18)) /* MXR | SUM */
     csrs    mstatus, t0
     csrs    CSR_VSSTATUS, t0
+    li      s2, -1
+    li      s4, 0
     li      a1, 0x10007000
     hlvx.hu t1, (a1)
     SIG_U64 s2                 /* 18: 13 */
@@ -402,6 +404,10 @@ m4b_fail:
 
     /* === 3. Faults in M-mode hlv/hsv: VS-PF, GPF, SUM ignored, MXR rule, walk read/write GPF === */
     /* 3a. GPF on final GPA (VA 0x1000_2000 -> GPA 0x1000_2000 unmapped) */
+    li      s2, -1
+    li      s3, 0
+    li      s4, 0
+    li      s5, 0
     li      a1, 0x10002000
     hlv.d   t1, (a1)
     SIG_U64 s2                 /* 20: 21 */
@@ -413,6 +419,8 @@ m4b_fail:
     li      t0, (1 << 18)
     csrs    mstatus, t0
     csrs    CSR_VSSTATUS, t0
+    li      s2, -1
+    li      s4, 0
     li      a1, 0x10003000
     hlv.d   t1, (a1)
     SIG_U64 s2                 /* 24: 21 */
@@ -423,16 +431,23 @@ m4b_fail:
     /* 3c. Svpbmt PBMT=2 + X-only G-stage page (VA 0x1000_4000): vsstatus.MXR=1 fails (21), mstatus.MXR=1 succeeds! */
     li      t0, (1 << 19)
     csrs    CSR_VSSTATUS, t0
+    li      s2, -1
     li      a1, 0x10004000
     hlv.d   t1, (a1)
     SIG_U64 s2                 /* 26: 21 */
     csrs    mstatus, t0
+    li      s2, -1
+    li      t3, -1
     hlv.d   t1, (a1)
+    bne     s2, t3, m4b_fail
     SIG_U64 t1                 /* 27: 0x0F1E2D3C4B5A6978 */
     csrc    mstatus, t0
     csrc    CSR_VSSTATUS, t0
 
     /* 3d. StoreAmoGuestPageFault (23) via hsv.w to R-only G-stage GPA 0x1000_5000 */
+    li      s2, -1
+    li      s4, 0
+    li      s5, 0
     li      a1, 0x10005000
     hsv.w   t2, (a1)
     SIG_U64 s2                 /* 28: 23 */
@@ -440,6 +455,9 @@ m4b_fail:
     SIG_U64 s5                 /* 30: 0 */
 
     /* 3e. VS PTE walk READ GPF (VA 0x1040_0000 -> pte_gpa 0x1000_7000) -> tinst = 0x3000 */
+    li      s2, -1
+    li      s4, 0
+    li      s5, 0
     li      a1, 0x10400000
     hlv.d   t1, (a1)
     SIG_U64 s2                 /* 31: 21 */

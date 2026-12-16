@@ -1059,3 +1059,224 @@ fn hlvx_pmp_execute_and_pointer_masking_exemption_and_gstage_zero_extension() {
         0x0000_2000_0000_0000
     );
 }
+
+#[test]
+fn tlb_does_not_reuse_stale_vs_stage_entry_across_vmid_switch_after_vsatp_change() {
+    let (mut core, mem) = new_h_core_with_ram(IsaProfile::Rva23Scalar, RAM_SIZE);
+    let g_root = BASE + 0x1_0000;
+    let g_l1 = BASE + 0x1_8000;
+    let g_l0 = BASE + 0x1_9000;
+    let vs_root_a = BASE + 0x2_0000;
+    let vs_l1_a = BASE + 0x2_1000;
+    let vs_l0_a = BASE + 0x2_2000;
+    let vs_root_b = BASE + 0x2_4000;
+    let vs_l1_b = BASE + 0x2_5000;
+    let vs_l0_b = BASE + 0x2_6000;
+    let pa_a = BASE + 0x4_0000;
+    let pa_b = BASE + 0x4_1000;
+    let pa_bare = BASE + 0x4_2000;
+
+    // G-stage Sv39x4:
+    // - Identity-map VS page table GPAs (0x2_0000..0x2_6000 -> BASE + 0x2_0000..0x2_6000)
+    // - Map GPA 0x4_0000 -> pa_a, GPA 0x4_1000 -> pa_b, GPA 0x4_2000 -> pa_bare
+    write_pte(&mem, g_root, pte_branch(g_l1));
+    write_pte(&mem, g_l1, pte_branch(g_l0));
+    let rw_u = PTE_R | PTE_W | PTE_U | PTE_A | PTE_D;
+    for page in [0x20u64, 0x21, 0x22, 0x24, 0x25, 0x26] {
+        write_pte(&mem, g_l0 + page * 8, pte_leaf(BASE + (page << 12), rw_u));
+    }
+    write_pte(&mem, g_l0 + 0x40 * 8, pte_leaf(pa_a, rw_u));
+    write_pte(&mem, g_l0 + 0x41 * 8, pte_leaf(pa_b, rw_u));
+    write_pte(&mem, g_l0 + 0x42 * 8, pte_leaf(pa_bare, rw_u));
+
+    // VS-stage A: VA 0x4_2000 -> GPA 0x4_0000 (pa_a)
+    write_pte(&mem, vs_root_a, pte_branch(0x2_1000));
+    write_pte(&mem, vs_l1_a, pte_branch(0x2_2000));
+    write_pte(&mem, vs_l0_a + 0x42 * 8, pte_leaf(0x4_0000, rw_u));
+
+    // VS-stage B: VA 0x4_2000 -> GPA 0x4_1000 (pa_b)
+    write_pte(&mem, vs_root_b, pte_branch(0x2_5000));
+    write_pte(&mem, vs_l1_b, pte_branch(0x2_6000));
+    write_pte(&mem, vs_l0_b + 0x42 * 8, pte_leaf(0x4_1000, rw_u));
+
+    mem.lock()
+        .unwrap()
+        .write_dword(pa_a - BASE, 0x1111_2222_3333_4444)
+        .unwrap();
+    mem.lock()
+        .unwrap()
+        .write_dword(pa_b - BASE, 0x5555_6666_7777_8888)
+        .unwrap();
+    mem.lock()
+        .unwrap()
+        .write_dword(pa_bare - BASE, 0xAAAA_BBBB_CCCC_DDDD)
+        .unwrap();
+
+    let hlv_d = (0x36u32 << 25) | (6 << 15) | (4 << 12) | (5 << 7) | 0x73; // hlv.d x5, (x6)
+    write_insn(&mem, BASE, hlv_d);
+
+    let vsatp_a = (8u64 << 60) | (0x2_0000u64 >> 12);
+    let vsatp_b = (8u64 << 60) | (0x2_4000u64 >> 12);
+    core.write_csr_as_machine(hypervisor::HSTATUS, crate::csr::hstatus::SPVP)
+        .unwrap();
+    core.write_csr_as_machine(virtualization::VSSTATUS, mstatus::SUM)
+        .unwrap();
+    core.state_mut().privilege = PrivilegeMode::Machine;
+    core.state_mut().virtualized = false;
+    core.state_mut().sync_csr_mode();
+    core.state_mut().regs[6] = 0x4_2000;
+
+    // 1. Warm SoftwareTlb under VMID 1 with vsatp = Sv39 (A) -> reads pa_a.
+    core.write_csr_as_machine(hypervisor::HGATP, hgatp_val(8, 1, g_root))
+        .unwrap();
+    core.write_csr_as_machine(virtualization::VSATP, vsatp_a)
+        .unwrap();
+    core.state_mut().pc = BASE;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.state().regs[5], 0x1111_2222_3333_4444);
+
+    // 2. Switch to VMID 2, write vsatp = Bare (0), restore VMID 1 -> MUST read pa_bare!
+    core.write_csr_as_machine(hypervisor::HGATP, hgatp_val(8, 2, g_root))
+        .unwrap();
+    core.write_csr_as_machine(virtualization::VSATP, 0).unwrap();
+    core.write_csr_as_machine(hypervisor::HGATP, hgatp_val(8, 1, g_root))
+        .unwrap();
+    core.state_mut().pc = BASE;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.state().regs[5], 0xAAAA_BBBB_CCCC_DDDD);
+
+    // 3. Switch to VMID 2, write vsatp = Sv39 (B, same ASID=0, different PPN), restore VMID 1 -> MUST read pa_b!
+    core.write_csr_as_machine(hypervisor::HGATP, hgatp_val(8, 2, g_root))
+        .unwrap();
+    core.write_csr_as_machine(virtualization::VSATP, vsatp_b)
+        .unwrap();
+    core.write_csr_as_machine(hypervisor::HGATP, hgatp_val(8, 1, g_root))
+        .unwrap();
+    core.state_mut().pc = BASE;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.state().regs[5], 0x5555_6666_7777_8888);
+}
+
+#[test]
+fn umode_hlv_pointer_masking_selects_henvcfg_for_spvp1_and_hupmm_for_spvp0() {
+    let (mut core, mem) = new_h_core_with_ram(IsaProfile::Rva23Scalar, RAM_SIZE);
+    core.set_pointer_masking(true);
+
+    let g_root = BASE + 0x1_0000;
+    let g_l1 = BASE + 0x1_8000;
+    let g_l0 = BASE + 0x1_9000;
+    let vs_root = BASE + 0x2_0000;
+    let vs_l1 = BASE + 0x2_1000;
+    let vs_l0 = BASE + 0x2_2000;
+    let data_pa = BASE + 0x4_0000;
+
+    // G-stage Sv39x4: identity-map VS tables and GPA 0x4_0000 -> data_pa
+    let rw_u = PTE_R | PTE_W | PTE_U | PTE_A | PTE_D;
+    write_pte(&mem, g_root, pte_branch(g_l1));
+    write_pte(&mem, g_l1, pte_branch(g_l0));
+    for page in [0x20u64, 0x21, 0x22] {
+        write_pte(&mem, g_l0 + page * 8, pte_leaf(BASE + (page << 12), rw_u));
+    }
+    write_pte(&mem, g_l0 + 0x40 * 8, pte_leaf(data_pa, rw_u));
+
+    // VS-stage Sv39: VA 0x4_0000 -> GPA 0x4_0000 (U=1 so both VS with SUM=1 and VU can read)
+    write_pte(&mem, vs_root, pte_branch(0x2_1000));
+    write_pte(&mem, vs_l1, pte_branch(0x2_2000));
+    write_pte(&mem, vs_l0 + 0x40 * 8, pte_leaf(0x4_0000, rw_u));
+
+    mem.lock()
+        .unwrap()
+        .write_dword(data_pa - BASE, 0x1357_2468_9ACE_BDF0)
+        .unwrap();
+
+    let hlv_d = (0x36u32 << 25) | (6 << 15) | (4 << 12) | (5 << 7) | 0x73; // hlv.d x5, (x6)
+    write_insn(&mem, BASE, hlv_d);
+
+    core.write_csr_as_machine(hypervisor::HGATP, hgatp_val(8, 1, g_root))
+        .unwrap();
+    core.write_csr_as_machine(virtualization::VSATP, (8u64 << 60) | (0x2_0000u64 >> 12))
+        .unwrap();
+    core.write_csr_as_machine(virtualization::VSSTATUS, mstatus::SUM)
+        .unwrap();
+
+    let tagged_va = 0xCAFE_0000_0004_0000u64;
+    let hupmm_16 = 0b11u64 << crate::csr::hstatus::HUPMM_SHIFT;
+    let pmm_16 = 0b11u64 << 32;
+
+    // Case A: U-mode, HU=1, SPVP=1 (effective VS), HUPMM=3, henvcfg.PMM=0 -> MUST NOT mask (LoadPageFault 13).
+    core.write_csr_as_machine(
+        hypervisor::HSTATUS,
+        crate::csr::hstatus::HU | crate::csr::hstatus::SPVP | hupmm_16,
+    )
+    .unwrap();
+    core.write_csr_as_machine(hypervisor::HENVCFG, 0).unwrap();
+    core.write_csr_as_machine(supervisor::SENVCFG, 0).unwrap();
+    core.state_mut().privilege = PrivilegeMode::User;
+    core.state_mut().virtualized = false;
+    core.state_mut().sync_csr_mode();
+    core.state_mut().regs[6] = tagged_va;
+    core.state_mut().pc = BASE;
+    assert!(matches!(core.step_outcome(), StepOutcome::TrapEntered(_)));
+    assert_eq!(core.read_csr_as_machine(machine::MCAUSE).unwrap(), 13);
+
+    // Case B: U-mode, HU=1, SPVP=1 (effective VS), HUPMM=0, henvcfg.PMM=3 -> MUST mask via henvcfg.PMM and succeed.
+    core.write_csr_as_machine(
+        hypervisor::HSTATUS,
+        crate::csr::hstatus::HU | crate::csr::hstatus::SPVP,
+    )
+    .unwrap();
+    core.write_csr_as_machine(hypervisor::HENVCFG, pmm_16)
+        .unwrap();
+    core.state_mut().privilege = PrivilegeMode::User;
+    core.state_mut().virtualized = false;
+    core.state_mut().sync_csr_mode();
+    core.state_mut().regs[5] = 0;
+    core.state_mut().regs[6] = tagged_va;
+    core.state_mut().pc = BASE;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.state().regs[5], 0x1357_2468_9ACE_BDF0);
+
+    // Case C: U-mode, HU=1, SPVP=0 (effective VU), HUPMM=3, henvcfg.PMM=0, senvcfg.PMM=0 -> MUST mask via HUPMM and succeed.
+    core.write_csr_as_machine(hypervisor::HSTATUS, crate::csr::hstatus::HU | hupmm_16)
+        .unwrap();
+    core.write_csr_as_machine(hypervisor::HENVCFG, 0).unwrap();
+    core.write_csr_as_machine(supervisor::SENVCFG, 0).unwrap();
+    core.state_mut().privilege = PrivilegeMode::User;
+    core.state_mut().virtualized = false;
+    core.state_mut().sync_csr_mode();
+    core.state_mut().regs[5] = 0;
+    core.state_mut().regs[6] = tagged_va;
+    core.state_mut().pc = BASE;
+    assert!(matches!(
+        core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(core.state().regs[5], 0x1357_2468_9ACE_BDF0);
+
+    // Case D: U-mode, HU=1, SPVP=0 (effective VU), HUPMM=0, henvcfg.PMM=3, senvcfg.PMM=3 -> MUST NOT mask (LoadPageFault 13).
+    core.write_csr_as_machine(hypervisor::HSTATUS, crate::csr::hstatus::HU)
+        .unwrap();
+    core.write_csr_as_machine(hypervisor::HENVCFG, pmm_16)
+        .unwrap();
+    core.write_csr_as_machine(supervisor::SENVCFG, pmm_16)
+        .unwrap();
+    core.state_mut().privilege = PrivilegeMode::User;
+    core.state_mut().virtualized = false;
+    core.state_mut().sync_csr_mode();
+    core.state_mut().regs[6] = tagged_va;
+    core.state_mut().pc = BASE;
+    assert!(matches!(core.step_outcome(), StepOutcome::TrapEntered(_)));
+    assert_eq!(core.read_csr_as_machine(machine::MCAUSE).unwrap(), 13);
+}

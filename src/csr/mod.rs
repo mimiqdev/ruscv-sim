@@ -1890,8 +1890,9 @@ impl CsrFile {
 
     /// Effective pointer-masking `PMLEN` (`0`, `7`, or `16`) for `hlv.*`/`hlvx.*`/`hsv.*`
     /// executing at `current_priv` (Pointer Masking Spec §17.1.3 / Sail `0.17.1`:
-    /// U-mode uses `hstatus.HUPMM`; M/HS-mode uses `henvcfg.PMM` when `SPVP=1` or
-    /// `senvcfg.PMM` when `SPVP=0`; disabled when `mstatus.MXR == 1 || vsstatus.MXR == 1`).
+    /// `SPVP=1` accesses as VS and always uses `henvcfg.PMM`; `SPVP=0` accesses as VU and
+    /// uses `hstatus.HUPMM` in U-mode or `senvcfg.PMM` in M/HS-mode; disabled when
+    /// `mstatus.MXR == 1 || vsstatus.MXR == 1`).
     #[inline]
     pub(crate) fn effective_hlv_pmlen(&self, current_priv: PrivilegeMode) -> u8 {
         if !self.pointer_masking
@@ -1900,15 +1901,15 @@ impl CsrFile {
         {
             return 0;
         }
-        if current_priv == PrivilegeMode::User {
-            let pmm = (self.csrs.hstatus & hstatus::HUPMM) >> hstatus::HUPMM_SHIFT;
-            return envcfg::pmm_to_pmlen(pmm);
-        }
         let spvp_priv = if (self.csrs.hstatus & hstatus::SPVP) != 0 {
             PrivilegeMode::Supervisor
         } else {
             PrivilegeMode::User
         };
+        if current_priv == PrivilegeMode::User && spvp_priv == PrivilegeMode::User {
+            let pmm = (self.csrs.hstatus & hstatus::HUPMM) >> hstatus::HUPMM_SHIFT;
+            return envcfg::pmm_to_pmlen(pmm);
+        }
         self.effective_data_pmlen_in_mode(spvp_priv, true)
     }
 

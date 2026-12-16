@@ -385,7 +385,7 @@ impl AccessKind {
 
 /// Lookup key for the Hart-owned software TLB (dev-plan D2, M4-B).
 ///
-/// Keyed by `(vpn, asid, vmid, virtualized, hgatp_root, privilege, sum, mxr, g_mxr, is_hlvx, access_kind)`.
+/// Keyed by `(vpn, asid, vmid, virtualized, vsatp_root, hgatp_root, privilege, sum, mxr, g_mxr, is_hlvx, access_kind)`.
 /// `vpn` retains all upper bits (`va >> 12`, with the low `page_shift - 12` bits cleared for
 /// superpages) so non-canonical addresses can never alias a cached entry, host `V=0` and guest
 /// `V=1` (per-VMID) never alias, and `hlvx.*` never aliases normal loads.
@@ -395,6 +395,7 @@ pub(crate) struct SoftwareTlbKey {
     pub(crate) asid: u16,
     pub(crate) vmid: u16,
     pub(crate) virtualized: bool,
+    pub(crate) vsatp_root: u64,
     pub(crate) hgatp_root: u64,
     pub(crate) privilege: PrivilegeMode,
     pub(crate) sum: bool,
@@ -488,6 +489,7 @@ impl TlbSlot {
             asid: 0,
             vmid: 0,
             virtualized: false,
+            vsatp_root: 0,
             hgatp_root: 0,
             privilege: PrivilegeMode::User,
             sum: false,
@@ -789,6 +791,7 @@ impl SoftwareTlb {
             0,
             false,
             0,
+            0,
             privilege,
             sum,
             mxr,
@@ -798,7 +801,7 @@ impl SoftwareTlb {
         )
     }
 
-    /// Looks up an entry tagged with `(virtualized, vmid, hgatp_root, asid, privilege, sum, mxr, g_mxr, is_hlvx, access_kind)`.
+    /// Looks up an entry tagged with `(virtualized, vmid, vsatp_root, hgatp_root, asid, privilege, sum, mxr, g_mxr, is_hlvx, access_kind)`.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn lookup_in_mode(
@@ -807,6 +810,7 @@ impl SoftwareTlb {
         asid: u16,
         vmid: u16,
         virtualized: bool,
+        vsatp_root: u64,
         hgatp_root: u64,
         privilege: PrivilegeMode,
         sum: bool,
@@ -821,6 +825,7 @@ impl SoftwareTlb {
             asid,
             vmid,
             virtualized,
+            vsatp_root,
             hgatp_root,
             privilege,
             sum,
@@ -852,6 +857,7 @@ impl SoftwareTlb {
                 if slot.key.asid == asid
                     && slot.key.vmid == vmid
                     && slot.key.virtualized == virtualized
+                    && slot.key.vsatp_root == vsatp_root
                     && slot.key.hgatp_root == hgatp_root
                     && slot.key.privilege == privilege
                     && slot.key.sum == sum
@@ -931,6 +937,7 @@ impl SoftwareTlb {
                 asid,
                 vmid: 0,
                 virtualized: false,
+                vsatp_root: 0,
                 hgatp_root: 0,
                 privilege,
                 sum,
@@ -1690,6 +1697,7 @@ impl RiscvCore {
         if ctx.effective_v {
             let vsatp = self.state.csr.vsatp();
             let asid = ((vsatp >> 44) & 0xFFFF) as u16;
+            let vsatp_root = vsatp & !(0xFFFFu64 << 44);
             let vmid = self.state.csr.hgatp_vmid();
             let hgatp_root = self.state.csr.hgatp() & !HGATP_VMID_MASK;
             let vsstatus = self.state.csr.vsstatus();
@@ -1699,6 +1707,7 @@ impl RiscvCore {
                 asid,
                 vmid,
                 virtualized: true,
+                vsatp_root,
                 hgatp_root,
                 privilege: ctx.privilege,
                 sum: (vsstatus & mstatus::SUM) != 0,
@@ -1716,6 +1725,7 @@ impl RiscvCore {
                 asid,
                 vmid: 0,
                 virtualized: false,
+                vsatp_root: 0,
                 hgatp_root: 0,
                 privilege: ctx.privilege,
                 sum: (mstatus & mstatus::SUM) != 0,
@@ -1741,6 +1751,7 @@ impl RiscvCore {
             key.asid,
             key.vmid,
             key.virtualized,
+            key.vsatp_root,
             key.hgatp_root,
             key.privilege,
             key.sum,
