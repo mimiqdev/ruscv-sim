@@ -271,6 +271,17 @@ impl CoreState {
         }
     }
 
+    /// Synchronizes `self.csr`'s mirrored privilege and virtualization flags from
+    /// `self.privilege` and `self.virtualized` (sets privilege before virtualization
+    /// so `PrivilegeMode::Machine` always forces `V = false`).
+    pub fn sync_csr_mode(&mut self) {
+        self.csr.set_privilege(self.privilege);
+        self.csr.set_virtualized(self.virtualized);
+        if self.privilege == PrivilegeMode::Machine || !self.csr.hypervisor() {
+            self.virtualized = false;
+        }
+    }
+
     /// True when the Hypervisor extension is enabled and explicit data accesses
     /// execute under guest virtualization (`V == 1`, or M-mode `MPRV=1 && MPP!=M && MPV=1`).
     #[inline]
@@ -1554,10 +1565,12 @@ impl RiscvCore {
                         return Err(err);
                     }
                 };
-                self.state.csr.apply_side_effects_for(
+                let effective_v = !is_debug_abstract && self.state.csr.virtualized();
+                self.state.csr.apply_side_effects_for_mode(
                     outcome.side_effects,
                     owner_desc.tracks_xs(),
                     owner_desc.tracks_vs(),
+                    effective_v,
                 );
                 if owner_desc.tracks_xs() {
                     self.sync_extension_xs();

@@ -361,6 +361,7 @@ impl TrapHandler {
         tval: u64,
         state: &mut CoreState,
     ) -> Result<u64, TrapEntryError> {
+        state.sync_csr_mode();
         let source_privilege = state.privilege;
         let prev_v = state.virtualized;
         let hypervisor = state.csr.hypervisor();
@@ -493,9 +494,10 @@ impl TrapHandler {
                 Ok(target_pc)
             }
             (PrivilegeMode::Supervisor, true) => {
+                state.privilege = PrivilegeMode::Supervisor;
+                state.csr.set_privilege(PrivilegeMode::Supervisor);
                 state.virtualized = true;
                 state.csr.set_virtualized(true);
-                state.csr.set_privilege(PrivilegeMode::Supervisor);
                 let vs_cause = match trap {
                     Trap::Exception(_) => cause_value,
                     Trap::Interrupt(ic) => ic.vs_code(),

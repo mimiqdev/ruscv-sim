@@ -768,6 +768,7 @@ fn public_elf_hs_sip_alias_interrupt_preemption_vstimecmp_and_mprv_mpv() {
     push_halt_tohost(&mut code, 9);
     patch_branch_here(&mut code, p4_ok1, beq);
 
+    code.push(addi(9, 0, 0));
     push_li64(&mut code, 5, 1u64 << 63);
     code.push(csrw(machine::MENVCFG, 5));
     code.push(csrw(machine::MCOUNTEREN, 0));
@@ -865,4 +866,147 @@ fn public_elf_hs_sip_alias_interrupt_preemption_vstimecmp_and_mprv_mpv() {
     assert_eq!(fast_res.exit_code, 0);
     assert_eq!(step_res.exit_code, 0);
     assert_eq!(fast_res.cycles, step_res.cycles);
+}
+
+#[test]
+fn public_component_apis_sync_virtualized_mode_for_system_and_trap_handler() {
+    use ruscv_sim::core::trap::{ExceptionCause, Trap, TrapHandler};
+    use ruscv_sim::core::{CoreState, PrivilegeMode};
+    use ruscv_sim::csr::{hypervisor, machine, supervisor, virtualization};
+    use ruscv_sim::decode::InstructionDecoder;
+    use ruscv_sim::isa::rv64i::system::exec_system;
+    use ruscv_sim::memory::SimpleMemory;
+
+    let decoder = InstructionDecoder::new();
+    let mut mem = SimpleMemory::new(0x10000);
+    let mut state = CoreState::default();
+    state.csr.set_hypervisor(true);
+    state.csr.write(supervisor::SSCRATCH, 0x111).unwrap();
+    state.csr.write(virtualization::VSSCRATCH, 0x222).unwrap();
+    state.csr.write(supervisor::SEPC, 0x1000).unwrap();
+    state.csr.write(virtualization::VSEPC, 0x2000).unwrap();
+    state.csr.write(supervisor::STVEC, 0x1000).unwrap();
+    state.csr.write(virtualization::VSTVEC, 0x2000).unwrap();
+    state.csr.write(machine::MEDELEG, 1 << 8).unwrap();
+    state.csr.write(hypervisor::HEDELEG, 1 << 8).unwrap();
+
+    // Caller mutates public CoreState fields directly without crate-private CSR helpers.
+    state.privilege = PrivilegeMode::Supervisor;
+    state.virtualized = true;
+
+    // 1. VS `csrr x5, sscratch` must read vsscratch (0x222), not HS sscratch (0x111).
+    let csrr_sscratch = decoder.decode(csrr(5, supervisor::SSCRATCH)).unwrap();
+    exec_system(&csrr_sscratch, &mut state, &mut mem).unwrap();
+    assert_eq!(state.regs[5], 0x222);
+
+    // 2. VS `csrr x5, hstatus` must fail with VirtualInstruction (cause 22).
+    let csrr_hstatus = decoder.decode(csrr(5, hypervisor::HSTATUS)).unwrap();
+    let err = exec_system(&csrr_hstatus, &mut state, &mut mem).unwrap_err();
+    assert!(matches!(
+        err,
+        ruscv_sim::execute::ExecuteError::CsrError(ruscv_sim::csr::CsrError::VirtualInstruction(
+            hypervisor::HSTATUS
+        ))
+    ));
+
+    // 3. VS `sret` must jump to vsepc (0x2000), not HS sepc (0x1000).
+    let sret_instr = decoder.decode(sret()).unwrap();
+    exec_system(&sret_instr, &mut state, &mut mem).unwrap();
+    assert_eq!(state.pc, 0x2000);
+    assert!(state.virtualized);
+
+    // 4. Delegated VU ECALL through TrapHandler::handle_trap_checked must enter vstvec (0x2000).
+    let mut state2 = CoreState::default();
+    state2.csr.set_hypervisor(true);
+    state2.csr.write(supervisor::STVEC, 0x1000).unwrap();
+    state2.csr.write(virtualization::VSTVEC, 0x2000).unwrap();
+    state2.csr.write(machine::MEDELEG, 1 << 8).unwrap();
+    state2.csr.write(hypervisor::HEDELEG, 1 << 8).unwrap();
+    state2.privilege = PrivilegeMode::User;
+    state2.virtualized = true;
+    let mut handler = TrapHandler::new();
+    let target = handler
+        .handle_trap_checked(
+            Trap::Exception(ExceptionCause::EcallU),
+            0x800,
+            0,
+            &mut state2,
+        )
+        .unwrap();
+    assert_eq!(target, 0x2000);
+    assert_eq!(state2.privilege, PrivilegeMode::Supervisor);
+    assert!(state2.virtualized);
+}
+
+#[test]
+fn dmi_abstract_vector_csr_write_uses_machine_mode_v0_semantics() {
+    use ruscv_sim::core::{PrivilegeMode, RiscvCore};
+    use ruscv_sim::csr::{machine, mstatus, virtualization};
+    use ruscv_sim::ext::CompositionRoute;
+    use ruscv_sim::memory::SimpleMemory;
+    use ruscv_sim::{DebugModule, IsaProfile};
+    use std::sync::{Arc, Mutex};
+
+    const DATA0: u8 = 0x04;
+    const DATA1: u8 = 0x05;
+    const DMCONTROL: u8 = 0x10;
+    const DMSTATUS: u8 = 0x11;
+    const ABSTRACTCS: u8 = 0x16;
+    const COMMAND: u8 = 0x17;
+
+    let mem = Arc::new(Mutex::new(SimpleMemory::new(0x10000)));
+    let mut core = RiscvCore::new(mem.clone(), mem);
+    core.compose_isa(IsaProfile::Rva23U64, Vec::new(), CompositionRoute::Bounded)
+        .unwrap();
+    core.set_hypervisor(true).unwrap();
+    core.reset(0x0, 0x0);
+
+    let mut dm = DebugModule::new();
+    // Enable DM and halt the hart in VS-mode.
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().virtualized = true;
+    core.state_mut().sync_csr_mode();
+    dm.dmi_write(&mut core, DMCONTROL, 1 | (1 << 31));
+    let _ = core.step_outcome();
+    assert_eq!(dm.dmi_read(&mut core, DMSTATUS) & (1 << 8), 1 << 8);
+
+    for (guest_vs, expected_guest_vs) in [
+        (mstatus::VS_INITIAL, mstatus::VS_INITIAL),
+        (mstatus::VS_OFF, mstatus::VS_OFF),
+    ] {
+        let ms = (core.read_csr_as_machine(machine::MSTATUS).unwrap() & !mstatus::VS)
+            | mstatus::VS_INITIAL;
+        core.write_csr_as_machine(machine::MSTATUS, ms).unwrap();
+        let vs =
+            (core.read_csr_as_machine(virtualization::VSSTATUS).unwrap() & !mstatus::VS) | guest_vs;
+        core.write_csr_as_machine(virtualization::VSSTATUS, vs)
+            .unwrap();
+
+        // Issue DMI Access Register abstract write to vxsat (CSR 0x009) = 1:
+        // cmdtype=0, aarsize=3 (64-bit), transfer=1, write=1, regno=0x0009 -> 0x0033_0009.
+        dm.dmi_write(&mut core, DATA0, 1);
+        dm.dmi_write(&mut core, DATA1, 0);
+        dm.dmi_write(&mut core, COMMAND, 0x0033_0009);
+        let abstractcs = dm.dmi_read(&mut core, ABSTRACTCS);
+        assert_eq!(
+            (abstractcs >> 8) & 0x7,
+            0,
+            "DMI abstract write to vxsat must succeed with cmderr=0"
+        );
+
+        assert_eq!(
+            core.read_csr_as_machine(machine::MSTATUS).unwrap() & mstatus::VS,
+            mstatus::VS_DIRTY,
+            "M-mode abstract write must dirty mstatus.VS even when guest vsstatus.VS is Off"
+        );
+        assert_eq!(
+            core.read_csr_as_machine(virtualization::VSSTATUS).unwrap() & mstatus::VS,
+            expected_guest_vs,
+            "M-mode abstract write must not modify halted guest vsstatus.VS"
+        );
+        assert!(
+            core.state().virtualized,
+            "halted guest virtualization must stay intact"
+        );
+    }
 }

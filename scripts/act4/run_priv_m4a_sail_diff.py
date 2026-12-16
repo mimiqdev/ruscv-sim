@@ -252,14 +252,30 @@ def compare_signatures(
     return True, None
 
 
+def _validate_signature_file(sig_path: Path, expected_words: int | None = None) -> tuple[bool, str]:
+    if not sig_path.is_file():
+        return False, f"signature file missing: {sig_path}"
+    lines = sig_path.read_text(encoding="utf-8").splitlines()
+    if not lines:
+        return False, "empty signature"
+    if expected_words is not None and len(lines) != expected_words:
+        return False, f"signature length mismatch: got {len(lines)}, expected {expected_words}"
+    for idx, line in enumerate(lines):
+        if not _is_hex_word64(line):
+            return False, f"malformed signature line {idx}: {line!r}"
+    return True, "ok"
+
+
 def evaluate_negative_control(
     neg_outcome: dict,
     sail_sig: Path,
     neg_sig: Path,
     max_cycles: int = DEFAULT_MAX_CYCLES,
+    expected_words: int | None = None,
 ) -> tuple[bool, str]:
     """Validate that a negative-control run terminates as a clean guest failure
-    or signature divergence, rejecting `NoProgress` and all simulator errors."""
+    or genuine signature divergence, rejecting `NoProgress`, simulator errors, and
+    empty/malformed/truncated signatures."""
     classification = neg_outcome.get("classification")
     reason = neg_outcome.get("reason")
     neg_exec = neg_outcome.get("execution_result") or {}
@@ -278,7 +294,13 @@ def evaluate_negative_control(
     if classification == "guest-fail":
         return True, "guest-fail"
     if classification == "guest-pass":
-        if neg_sig.is_file() and not compare_signatures(sail_sig, neg_sig)[0]:
+        valid_sig, sig_err = _validate_signature_file(neg_sig, expected_words=expected_words)
+        if not valid_sig:
+            return False, f"invalid negative-control signature: {sig_err}"
+        valid_ref, ref_err = _validate_signature_file(sail_sig, expected_words=expected_words)
+        if not valid_ref:
+            return False, f"invalid reference signature: {ref_err}"
+        if not compare_signatures(sail_sig, neg_sig, expected_words=expected_words)[0]:
             return True, "signature-mismatch"
         return False, "negative control without --hypervisor unexpectedly matched Sail H"
     return (
@@ -359,7 +381,11 @@ def run_m4a_diff(
     )
     neg_exec = neg_outcome.get("execution_result") or {}
     neg_ok, neg_reason = evaluate_negative_control(
-        neg_outcome, sail_sig, neg_sig, max_cycles=DEFAULT_MAX_CYCLES
+        neg_outcome,
+        sail_sig,
+        neg_sig,
+        max_cycles=DEFAULT_MAX_CYCLES,
+        expected_words=EXPECTED_M4A_SIGNATURE_WORDS,
     )
     if not neg_ok:
         raise AssertionError(neg_reason)
@@ -416,7 +442,11 @@ def run_m4a_diff(
         max_cycles=DEFAULT_MAX_CYCLES,
     )
     hupmm_neg_ok, hupmm_neg_reason = evaluate_negative_control(
-        hupmm_neg_outcome, hupmm_sail_sig, hupmm_neg_sig, max_cycles=DEFAULT_MAX_CYCLES
+        hupmm_neg_outcome,
+        hupmm_sail_sig,
+        hupmm_neg_sig,
+        max_cycles=DEFAULT_MAX_CYCLES,
+        expected_words=EXPECTED_HUPMM_SIGNATURE_WORDS,
     )
     if not hupmm_neg_ok:
         raise AssertionError(f"HUPMM negative control failed: {hupmm_neg_reason}")

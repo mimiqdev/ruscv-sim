@@ -159,6 +159,41 @@ class PrivM4ASailDiffTests(unittest.TestCase):
             b.write_text("not_a_hex_word!!\n", encoding="utf-8")
             self.assertEqual(m4a.compare_signatures(a, b, expected_words=1), (False, 0))
 
+    def test_evaluate_negative_control_rejects_malformed_guest_pass_signatures(self) -> None:
+        import tempfile
+
+        guest_pass = {
+            "classification": "guest-pass",
+            "reason": "guest-pass",
+            "execution_result": {"status": "SUCCESS", "cycles": 50, "error": None},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            ref = d / "ref.sig"
+            neg = d / "neg.sig"
+            ref.write_text("0000000000000001\n0000000000000002\n", encoding="utf-8")
+
+            # Empty negative signature must be rejected (not accepted as mismatch).
+            neg.write_text("", encoding="utf-8")
+            ok, _ = m4a.evaluate_negative_control(guest_pass, ref, neg, expected_words=2)
+            self.assertFalse(ok)
+
+            # Truncated negative signature must be rejected.
+            neg.write_text("0000000000000009\n", encoding="utf-8")
+            ok, _ = m4a.evaluate_negative_control(guest_pass, ref, neg, expected_words=2)
+            self.assertFalse(ok)
+
+            # Malformed negative signature must be rejected.
+            neg.write_text("zzzzzzzzzzzzzzzz\n0000000000000002\n", encoding="utf-8")
+            ok, _ = m4a.evaluate_negative_control(guest_pass, ref, neg, expected_words=2)
+            self.assertFalse(ok)
+
+            # Well-formed, full-length diverging signature must be accepted.
+            neg.write_text("0000000000000009\n0000000000000002\n", encoding="utf-8")
+            ok, reason = m4a.evaluate_negative_control(guest_pass, ref, neg, expected_words=2)
+            self.assertTrue(ok)
+            self.assertEqual(reason, "signature-mismatch")
+
 
 if __name__ == "__main__":
     unittest.main()

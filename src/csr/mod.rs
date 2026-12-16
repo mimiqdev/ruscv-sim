@@ -1046,25 +1046,38 @@ impl CsrFile {
     }
 
     /// True when a `VectorVs` module is installed and Hart-owned `mstatus.VS != Off`
+    /// (and `vsstatus.VS != Off` when `virtualized == true`).
+    #[inline]
+    pub(crate) fn vector_state_enabled_in_mode(&self, virtualized: bool) -> bool {
+        self.has_vector_vs
+            && (self.csrs.mstatus & mstatus::VS) != mstatus::VS_OFF
+            && (!virtualized || (self.csrs.vsstatus & mstatus::VS) != mstatus::VS_OFF)
+    }
+
+    /// True when a `VectorVs` module is installed and Hart-owned `mstatus.VS != Off`
     /// (and `vsstatus.VS != Off` when `V == 1`).
     #[inline]
     pub(crate) fn vector_state_enabled(&self) -> bool {
-        self.has_vector_vs
-            && (self.csrs.mstatus & mstatus::VS) != mstatus::VS_OFF
-            && (!self.virtualized || (self.csrs.vsstatus & mstatus::VS) != mstatus::VS_OFF)
+        self.vector_state_enabled_in_mode(self.virtualized)
+    }
+
+    /// Transitions Hart-owned `mstatus.VS` (and `vsstatus.VS` when `virtualized == true`)
+    /// to `Dirty` and updates `SD` (ADR-0005 §2.2.5).
+    pub(crate) fn mark_vs_dirty_in_mode(&mut self, virtualized: bool) {
+        if self.has_vector_vs {
+            let status = (self.csrs.mstatus & !mstatus::VS) | mstatus::VS_DIRTY;
+            self.csrs.mstatus = self.legal_mstatus(self.csrs.mstatus, status);
+            if virtualized {
+                let vsstatus = (self.csrs.vsstatus & !mstatus::VS) | mstatus::VS_DIRTY;
+                self.csrs.vsstatus = self.legal_vsstatus(self.csrs.vsstatus, vsstatus);
+            }
+        }
     }
 
     /// Transitions Hart-owned `mstatus.VS` (and `vsstatus.VS` when `V == 1`) to `Dirty`
     /// and updates `SD` (ADR-0005 §2.2.5).
     pub(crate) fn mark_vs_dirty(&mut self) {
-        if self.has_vector_vs {
-            let status = (self.csrs.mstatus & !mstatus::VS) | mstatus::VS_DIRTY;
-            self.csrs.mstatus = self.legal_mstatus(self.csrs.mstatus, status);
-            if self.virtualized {
-                let vsstatus = (self.csrs.vsstatus & !mstatus::VS) | mstatus::VS_DIRTY;
-                self.csrs.vsstatus = self.legal_vsstatus(self.csrs.vsstatus, vsstatus);
-            }
-        }
+        self.mark_vs_dirty_in_mode(self.virtualized);
     }
 
     /// True when `mstatus.FS != Off` (and `vsstatus.FS != Off` when `V == 1`).
@@ -1103,6 +1116,33 @@ impl CsrFile {
     }
 
     /// Applies structured side-effect flags returned by a routed CSR bank or extension
+    /// instruction using the specified effective virtualization mode (`virtualized = false`
+    /// for M-mode Debug abstract accesses per Debug Spec §3.7.1.1).
+    pub(crate) fn apply_side_effects_for_mode(
+        &mut self,
+        effects: CsrSideEffects,
+        owner_tracks_xs: bool,
+        owner_tracks_vs: bool,
+        virtualized: bool,
+    ) {
+        if effects.translation_epoch_changed {
+            self.translation_epoch = self.translation_epoch.wrapping_add(1);
+        }
+        if effects.invalidate_fast_cache {
+            self.pending_fast_cache_invalidation = true;
+        }
+        if effects.vs_status_changed
+            && owner_tracks_vs
+            && self.vector_state_enabled_in_mode(virtualized)
+        {
+            self.mark_vs_dirty_in_mode(virtualized);
+        }
+        if effects.xs_status_changed && owner_tracks_xs {
+            self.sync_xs_sd();
+        }
+    }
+
+    /// Applies structured side-effect flags returned by a routed CSR bank or extension
     /// instruction, gating `xs_status_changed` / `vs_status_changed` by the emitting module's
     /// declared context-status ownership so an unrelated module can never flip `VS` from `Off`
     /// to `Dirty` (ADR-0005 §2.2.5).
@@ -1112,18 +1152,12 @@ impl CsrFile {
         owner_tracks_xs: bool,
         owner_tracks_vs: bool,
     ) {
-        if effects.translation_epoch_changed {
-            self.translation_epoch = self.translation_epoch.wrapping_add(1);
-        }
-        if effects.invalidate_fast_cache {
-            self.pending_fast_cache_invalidation = true;
-        }
-        if effects.vs_status_changed && owner_tracks_vs && self.vector_state_enabled() {
-            self.mark_vs_dirty();
-        }
-        if effects.xs_status_changed && owner_tracks_xs {
-            self.sync_xs_sd();
-        }
+        self.apply_side_effects_for_mode(
+            effects,
+            owner_tracks_xs,
+            owner_tracks_vs,
+            self.virtualized,
+        );
     }
 
     /// Drains any pending fast-cache invalidation signaled by a routed CSR write.

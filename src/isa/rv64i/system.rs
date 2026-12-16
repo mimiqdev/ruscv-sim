@@ -42,6 +42,7 @@ pub fn exec_system_with_csr_access(
     state: &mut CoreState,
     mem: &mut dyn crate::memory::MemoryInterface,
 ) -> Result<Option<CsrAccess>, ExecuteError> {
+    state.sync_csr_mode();
     // For CSR instructions, imm contains CSR address (bits[31:20]).
     // For ECALL/EBREAK, imm contains the function code (0 or 1).
     let Some(imm) = instr.imm else {
