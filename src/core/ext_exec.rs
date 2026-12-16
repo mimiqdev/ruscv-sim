@@ -1111,9 +1111,7 @@ impl ExtensionHost for HartExtensionHost<'_> {
     }
 
     fn fp_state_enabled(&self) -> bool {
-        self.core.state.csr.has_fp()
-            && (self.core.state.csr.mstatus() & crate::csr::mstatus::FS
-                != crate::csr::mstatus::FS_OFF)
+        self.core.state.csr.fp_state_not_off()
     }
 
     fn read_gpr(&self, index: u8) -> u64 {
@@ -1660,20 +1658,35 @@ impl RiscvCore {
         };
         let desc = ext.descriptor();
 
-        // Centralized `mstatus.VS == Off` gate for VectorVs modules and `mstateen0.C`/`sstateen0.C`
-        // gate for Custom extensions before any callback or side effect (ADR-0005 §2.2.5, Smstateen 1.0).
-        if (desc.tracks_vs() && !self.state.csr.vector_state_enabled())
-            || (self.debug_word.is_none()
-                && matches!(desc.class, crate::ext::ExtensionClass::Custom)
-                && !self.state.csr.custom_state_enabled_at(self.state.privilege))
+        // Centralized `mstatus.VS == Off` gate for VectorVs modules and `mstateen0.C`/`hstateen0.C`/`sstateen0.C`
+        // gate for Custom extensions before any callback or side effect (ADR-0005 §2.2.5, Smstateen 1.0, H 1.0).
+        let trap_cause = if desc.tracks_vs() && !self.state.csr.vector_state_enabled() {
+            Some(ExceptionCause::IllegalInstruction)
+        } else if self.debug_word.is_none()
+            && matches!(desc.class, crate::ext::ExtensionClass::Custom)
         {
+            match self.state.csr.check_custom_state_access(
+                self.state.privilege,
+                self.state.virtualized,
+                0,
+            ) {
+                Ok(()) => None,
+                Err(crate::csr::CsrError::VirtualInstruction(_)) => {
+                    Some(ExceptionCause::VirtualInstruction)
+                }
+                Err(_) => Some(ExceptionCause::IllegalInstruction),
+            }
+        } else {
+            None
+        };
+        if let Some(cause) = trap_cause {
             let illegal_tval = if instruction_length == 2 {
                 u64::from(instruction)
             } else {
                 self.illegal_word_tval(instruction)
             };
             return ExtAttempt::NotRetired(ExtNotRetiredReason::Trap {
-                cause: ExceptionCause::IllegalInstruction,
+                cause,
                 tval: illegal_tval,
                 wrote_ram: false,
                 needs_full_flush: false,

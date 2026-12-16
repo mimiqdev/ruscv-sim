@@ -131,6 +131,10 @@ impl OwnedMachine {
     pub(crate) fn sscofpmf(&self) -> bool {
         self.domain().core.sscofpmf()
     }
+    #[cfg(test)]
+    pub(crate) fn hypervisor(&self) -> bool {
+        self.domain().core.hypervisor()
+    }
     pub(crate) fn read_csr(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
         self.domain().core.read_csr(addr)
     }

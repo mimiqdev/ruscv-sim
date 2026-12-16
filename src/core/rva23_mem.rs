@@ -139,25 +139,26 @@ impl RiscvCore {
         pc_before: u64,
         instruction: u32,
     ) -> Result<(), StepOutcome> {
-        let illegal = |core: &mut Self| {
-            Err(core.enter_trap(
-                Trap::Exception(ExceptionCause::IllegalInstruction),
+        // CMO 1.0 §2.5.1 & Hypervisor §18.6: only `cbo.zero` requires write permission and sets
+        // PTE D; `cbo.{clean,flush,inval}` require read or write permission and leave PTE D unchanged.
+        let check = match cbo_op {
+            CboOp::Zero => self.state.csr.check_cbo_zero(0),
+            CboOp::Clean | CboOp::Flush => self.state.csr.check_cbo_clean_flush(0),
+            CboOp::Inval => self.state.csr.check_cbo_inval(0).map(|_| ()),
+        };
+        if let Err(err) = check {
+            let cause = match err {
+                crate::csr::CsrError::VirtualInstruction(_) => ExceptionCause::VirtualInstruction,
+                _ => ExceptionCause::IllegalInstruction,
+            };
+            return Err(self.enter_trap(
+                Trap::Exception(cause),
                 pc_before,
-                core.illegal_word_tval(instruction),
+                self.illegal_word_tval(instruction),
                 Some(instruction),
-            ))
-        };
-
-        // CMO 1.0 §2.5.1: only `cbo.zero` requires write permission and sets PTE D;
-        // `cbo.{clean,flush,inval}` require read or write permission and leave PTE D unchanged.
-        let (allowed, require_write) = match cbo_op {
-            CboOp::Zero => (self.state.csr.cbo_zero_allowed(), true),
-            CboOp::Clean | CboOp::Flush => (self.state.csr.cbo_clean_flush_allowed(), false),
-            CboOp::Inval => (self.state.csr.cbo_inval_mode().is_some(), false),
-        };
-        if !allowed {
-            return illegal(self);
+            ));
         }
+        let require_write = cbo_op == CboOp::Zero;
 
         let va = self.state.mask_data_address(va);
         let block_va = va & !63u64;

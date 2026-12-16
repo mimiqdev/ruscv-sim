@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""M4-A (H Hypervisor state, h*/vs* CSRs, traps & delegation) Sail 0.17.1 differential runner."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent.parent
+sys.path.insert(0, str(SCRIPT_DIR))
+
+from config_gen import derive_sail_config
+from provision import REPO_ROOT as ACT4_REPO_ROOT, load_pins, provision_all, resolve_workdir
+
+
+def derive_priv_m4a_sail_config(template_text: str) -> dict:
+    """Derive a Sail 0.17.1 config matching `ruscv-sim --isa rv64imafdc --pmp-entries 16 --ssstateen --sscofpmf --hypervisor`."""
+    overrides = {
+        "base": {
+            "xlen": 64,
+            "E": False,
+            "writable_fiom": True,
+            "misa": {
+                "implemented": True,
+                "has_non_standard_extensions": False,
+            },
+            "medeleg": {
+                "delegatable_bits": {
+                    "len": 64,
+                    "value": "0x0000_0000_00F0_B7FF",
+                }
+            },
+            "mideleg": {
+                "delegatable_bits": {
+                    "len": "xlen",
+                    "value": "0x0000_0000_0000_2222",
+                },
+                "read_only_one_bits": {
+                    "len": "xlen",
+                    "value": "0x0000_0000_0000_0000",
+                },
+            },
+        },
+        "extensions": {
+            "M": {"supported": True, "mutable_misa": False},
+            "A": {"supported": True, "mutable_misa": False},
+            "F": {"supported": True, "mutable_misa": False},
+            "D": {"supported": True, "mutable_misa": False},
+            "C": {"supported": True, "mutable_misa": False},
+            "Zca": {"supported": True},
+            "Zcd": {"supported": True},
+            "S": {
+                "supported": True,
+                "mutable_misa": False,
+                "interrupts": {
+                    "software": {"supported": True},
+                    "external": {"supported": True},
+                    "timer": {"supported": True},
+                },
+            },
+            "U": {"supported": True, "mutable_misa": False},
+            "H": {
+                "supported": True,
+                "mutable_misa": False,
+                "geilen": 0,
+                "hedeleg_zero_writable": True,
+                "hgatp_modes": {
+                    "Sv32x4": False,
+                    "Sv39x4": True,
+                    "Sv48x4": False,
+                    "Sv57x4": False,
+                },
+                "vsatp_modes": {
+                    "Sv32": False,
+                    "Sv39": True,
+                    "Sv48": False,
+                    "Sv57": False,
+                },
+            },
+            "Sstc": {"supported": True},
+            "Svbare": {"supported": True},
+            "Sv39": {"supported": True},
+            "Sv48": {"supported": False},
+            "Sv57": {"supported": False},
+            "Sscofpmf": {"supported": True},
+            "Stateen": {
+                "Smstateen": {"supported": True},
+                "Ssstateen": {"supported": True},
+                "mstateen0": {
+                    "SE0": "CSRBit_Writable",
+                    "ENVCFG": "CSRBit_Writable",
+                    "CSRIND": "CSRBit_ReadOnlyZero",
+                    "CONTEXT": "CSRBit_ReadOnlyZero",
+                    "P1P13": "CSRBit_ReadOnlyZero",
+                    "SRMCFG": "CSRBit_ReadOnlyZero",
+                    "FCSR": "CSRBit_ReadOnlyZero",
+                    "C": "CSRBit_ReadOnlyZero",
+                },
+                "mstateen1": {"SE1": "CSRBit_Writable"},
+                "mstateen2": {"SE2": "CSRBit_Writable"},
+                "mstateen3": {"SE3": "CSRBit_Writable"},
+                "hstateen0": {
+                    "ENVCFG": "CSRBit_Writable",
+                    "CSRIND": "CSRBit_ReadOnlyZero",
+                    "CONTEXT": "CSRBit_ReadOnlyZero",
+                    "FCSR": "CSRBit_ReadOnlyZero",
+                    "C": "CSRBit_ReadOnlyZero",
+                },
+                "sstateen0": {
+                    "FCSR": "CSRBit_ReadOnlyZero",
+                    "C": "CSRBit_ReadOnlyZero",
+                },
+            },
+            "Zicntr": {"supported": True},
+            "Zihpm": {"supported": True},
+            "Zicsr": {"supported": True},
+            "Zifencei": {"supported": True},
+        },
+    }
+
+    return derive_sail_config(template_text, overrides, pmp_entries=16)
+
+
+def run_command(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if check and proc.returncode != 0:
+        raise RuntimeError(
+            f"command failed (exit={proc.returncode}): {' '.join(cmd)}\n"
+            f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+    return proc
+
+
+def compile_guest(gcc: Path, src: Path, elf: Path) -> None:
+    link_ld = SCRIPT_DIR / "link.ld"
+    run_command(
+        [
+            str(gcc),
+            "-march=rv64imafdc_zicsr_zifencei",
+            "-mabi=lp64d",
+            "-mcmodel=medany",
+            "-nostdlib",
+            "-nostartfiles",
+            f"-I{SCRIPT_DIR / 'priv_m3b_diff_tests'}",
+            f"-T{link_ld}",
+            str(src),
+            "-o",
+            str(elf),
+        ]
+    )
+
+
+def run_sail_signature(sail_bin: Path, config_path: Path, elf: Path, sig_path: Path) -> None:
+    run_command(
+        [
+            str(sail_bin),
+            f"--config={config_path}",
+            f"--test-signature={sig_path}",
+            "--signature-granularity=8",
+            str(elf),
+        ]
+    )
+
+
+def run_ruscv_signature(
+    sim_bin: Path,
+    elf: Path,
+    sig_path: Path,
+    max_cycles: int = 500_000,
+    hypervisor: bool = True,
+) -> subprocess.CompletedProcess:
+    cmd = [
+        str(sim_bin),
+        "run",
+        str(elf),
+        "--isa",
+        "rv64imafdc",
+        "--pmp-entries",
+        "16",
+        "--ssstateen",
+        "--sscofpmf",
+    ]
+    if hypervisor:
+        cmd.append("--hypervisor")
+    cmd.extend(
+        [
+            "--max-cycles",
+            str(max_cycles),
+            "--signature",
+            str(sig_path),
+            "--signature-granularity",
+            "8",
+        ]
+    )
+    return run_command(cmd, check=False)
+
+
+def compare_signatures(sail_sig: Path, ruscv_sig: Path) -> tuple[bool, int | None]:
+    sail_lines = sail_sig.read_text(encoding="utf-8").splitlines()
+    ruscv_lines = ruscv_sig.read_text(encoding="utf-8").splitlines()
+    for idx in range(max(len(sail_lines), len(ruscv_lines))):
+        a = sail_lines[idx] if idx < len(sail_lines) else "<EOF>"
+        b = ruscv_lines[idx] if idx < len(ruscv_lines) else "<EOF>"
+        if a != b:
+            return False, idx
+    return True, None
+
+
+def run_m4a_diff(
+    workdir: Path | None,
+    sim_bin: Path,
+    skip_provision: bool = False,
+) -> dict:
+    load_pins()
+    paths = provision_all(workdir, allow_network=not skip_provision)
+    root = paths["workdir"]
+    sail_bin = paths["sail_bin"] / "sail_riscv_sim"
+    gcc_bin = paths["gcc_bin"] / "riscv64-unknown-elf-gcc"
+    if not sail_bin.exists():
+        raise FileNotFoundError(f"missing Sail binary at {sail_bin}")
+    if not gcc_bin.exists():
+        raise FileNotFoundError(f"missing GCC binary at {gcc_bin}")
+    if not sim_bin.exists():
+        raise FileNotFoundError(f"missing ruscv-sim binary at {sim_bin}")
+
+    out_dir = root / "diff_m4a"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tmpl = run_command([str(sail_bin), "--print-default-config"]).stdout
+    cfg_path = out_dir / "sail_m4a.json"
+    cfg_path.write_text(json.dumps(derive_priv_m4a_sail_config(tmpl), indent=2), encoding="utf-8")
+
+    src = SCRIPT_DIR / "priv_m4a_diff_tests" / "m4a_hypervisor_csrs_traps.S"
+    elf = out_dir / "m4a_hypervisor_csrs_traps.elf"
+    compile_guest(gcc_bin, src, elf)
+
+    sail_sig = out_dir / "sail.sig"
+    ruscv_sig = out_dir / "ruscv.sig"
+    neg_sig = out_dir / "ruscv_no_h.sig"
+
+    run_sail_signature(sail_bin, cfg_path, elf, sail_sig)
+    res = run_ruscv_signature(sim_bin, elf, ruscv_sig, hypervisor=True)
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"ruscv-sim --hypervisor failed (exit={res.returncode}): {res.stderr}"
+        )
+    matched, first_diff = compare_signatures(sail_sig, ruscv_sig)
+    if not matched:
+        s_lines = sail_sig.read_text(encoding="utf-8").splitlines()
+        r_lines = ruscv_sig.read_text(encoding="utf-8").splitlines()
+        raise AssertionError(
+            f"Sail vs ruscv-sim M4-A signature mismatch at line {first_diff}: "
+            f"sail={s_lines[first_diff] if first_diff < len(s_lines) else '<EOF>'} "
+            f"ruscv={r_lines[first_diff] if first_diff < len(r_lines) else '<EOF>'}"
+        )
+
+    # Negative control: omitting --hypervisor must diverge/fail cleanly.
+    neg_res = run_ruscv_signature(sim_bin, elf, neg_sig, hypervisor=False)
+    neg_diverged = neg_res.returncode != 0 or not compare_signatures(sail_sig, neg_sig)[0]
+    if not neg_diverged:
+        raise AssertionError("negative control without --hypervisor unexpectedly matched Sail H")
+
+    sail_version = run_command([str(sail_bin), "--version"]).stdout.strip()
+    gcc_version = run_command([str(gcc_bin), "--version"]).stdout.splitlines()[0].strip()
+    words = len(sail_sig.read_text(encoding="utf-8").splitlines())
+    report = {
+        "suite": "priv-m4a-sail",
+        "isa_profile": "rv64imafdc",
+        "pmp_entries": 16,
+        "ssstateen": True,
+        "sscofpmf": True,
+        "hypervisor": True,
+        "sail_version": sail_version,
+        "gcc_version": gcc_version,
+        "signature_words": words,
+        "exact_match": matched,
+        "negative_control_diverged": neg_diverged,
+    }
+    (out_dir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="M4-A (H Hypervisor 1.0) Sail 0.17.1 differential runner."
+    )
+    parser.add_argument(
+        "--workdir",
+        type=Path,
+        default=resolve_workdir(None),
+        help="Override ACT4 cache/work directory (default: $ACT4_WORKDIR or target/act4)",
+    )
+    parser.add_argument(
+        "--sim-bin",
+        type=Path,
+        default=ACT4_REPO_ROOT / "target/release/ruscv-sim",
+        help="Path to ruscv-sim binary (default: target/release/ruscv-sim)",
+    )
+    parser.add_argument(
+        "--skip-provision",
+        action="store_true",
+        help="Require cached upstream/tools offline",
+    )
+    args = parser.parse_args(argv)
+    report = run_m4a_diff(args.workdir, args.sim_bin, skip_provision=args.skip_provision)
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1660,3 +1660,124 @@ fn stateen_and_sscofpmf_oracle_rejects_shadowed_csrs_only_when_enabled() {
         })
     ));
 }
+
+#[test]
+fn hypervisor_oracle_rejects_shadowed_csrs_and_sets_misa_h() {
+    use crate::ext::oracle::is_base_csr_occupied_with_all_capabilities;
+    use crate::isa::MaxPagingMode;
+
+    for addr in [
+        crate::csr::machine::MTINST,
+        crate::csr::machine::MTVAL2,
+        crate::csr::hypervisor::HSTATUS,
+        crate::csr::hypervisor::HEDELEG,
+        crate::csr::hypervisor::HIDELEG,
+        crate::csr::hypervisor::HGATP,
+        crate::csr::virtualization::VSSTATUS,
+        crate::csr::virtualization::VSATP,
+        crate::csr::virtualization::VSTIMECMP,
+    ] {
+        assert!(!is_base_csr_occupied_with_all_capabilities(
+            IsaProfile::Rv64imafdc,
+            false,
+            false,
+            false,
+            addr,
+        ));
+        assert!(is_base_csr_occupied_with_all_capabilities(
+            IsaProfile::Rv64imafdc,
+            false,
+            false,
+            true,
+            addr,
+        ));
+    }
+
+    let reg = ExtensionRegistry::build_with_all_capabilities(
+        IsaProfile::Rv64imafdc,
+        MaxPagingMode::Sv39,
+        false,
+        false,
+        false,
+        true,
+        CompositionRoute::Bounded,
+        Vec::new(),
+    )
+    .unwrap();
+    assert_ne!(reg.composed_misa() & crate::csr::MISA_H_BIT, 0);
+
+    let custom_vs_ext = DummyExt::draft(
+        "draft.hcsr",
+        Vec::new(),
+        vec![CsrRange::single(crate::csr::hypervisor::HSTATUS)],
+        TransactionBudget::ZERO,
+        None,
+    );
+    assert!(matches!(
+        ExtensionRegistry::build_with_all_capabilities(
+            IsaProfile::Rv64imafdc,
+            MaxPagingMode::Sv39,
+            false,
+            false,
+            false,
+            false,
+            CompositionRoute::Bounded,
+            vec![custom_vs_ext.clone()],
+        ),
+        Err(ExtensionConfigError::CsrOutOfSpace {
+            addr: crate::csr::hypervisor::HSTATUS,
+            ..
+        })
+    ));
+    assert!(matches!(
+        ExtensionRegistry::build_with_all_capabilities(
+            IsaProfile::Rv64imafdc,
+            MaxPagingMode::Sv39,
+            false,
+            false,
+            false,
+            true,
+            CompositionRoute::Bounded,
+            vec![custom_vs_ext],
+        ),
+        Err(ExtensionConfigError::BaseCsrCollision {
+            addr: crate::csr::hypervisor::HSTATUS,
+            ..
+        })
+    ));
+
+    let mtval2_ext = DummyExt::draft(
+        "draft.mtval2",
+        Vec::new(),
+        vec![CsrRange::single(crate::csr::machine::MTVAL2)],
+        TransactionBudget::ZERO,
+        None,
+    );
+    assert!(ExtensionRegistry::build_with_all_capabilities(
+        IsaProfile::Rv64imafdc,
+        MaxPagingMode::Sv39,
+        false,
+        false,
+        false,
+        false,
+        CompositionRoute::Bounded,
+        vec![mtval2_ext.clone()],
+    )
+    .is_ok());
+    assert!(matches!(
+        ExtensionRegistry::build_with_all_capabilities(
+            IsaProfile::Rv64imafdc,
+            MaxPagingMode::Sv39,
+            false,
+            false,
+            false,
+            true,
+            CompositionRoute::Bounded,
+            vec![mtval2_ext],
+        ),
+        Err(ExtensionConfigError::BaseCsrCollision {
+            addr: crate::csr::machine::MTVAL2,
+            ..
+        })
+    ));
+}

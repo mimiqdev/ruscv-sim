@@ -16,6 +16,8 @@ pub enum CsrError {
     InvalidAddress(u16),
     #[error("Insufficient privilege to access CSR {0:#x}")]
     PrivilegeViolation(u16),
+    #[error("Virtual instruction exception accessing CSR {0:#x}")]
+    VirtualInstruction(u16),
     #[error("CSR {0:#x} is read-only")]
     ReadOnly(u16),
     #[error("floating-point CSR {0:#x} is inaccessible while mstatus.FS is Off")]
@@ -65,6 +67,8 @@ pub mod machine {
     pub const MCAUSE: u16 = 0x342;
     pub const MTVAL: u16 = 0x343;
     pub const MIP: u16 = 0x344;
+    pub const MTINST: u16 = 0x34A;
+    pub const MTVAL2: u16 = 0x34B;
 
     // Machine Memory Protection
     pub const PMPCFG0: u16 = 0x3A0;
@@ -212,13 +216,15 @@ pub mod stateen {
     pub const C: u64 = 1 << 0;
     /// `ENVCFG` (bit 62): gates S-mode access to `senvcfg` (bit 62 of `mstateen0`).
     pub const ENVCFG: u64 = 1 << 62;
-    /// `SE0` (bit 63): gates S-mode access to `sstateen0..3`.
+    /// `SE0` (bit 63): gates S-mode access to `sstateen0..3` (and `hstateen0..3` when H is enabled).
     pub const SE0: u64 = 1 << 63;
+    /// `SE1`/`SE2`/`SE3` (bit 63 of `mstateen1..3` / `hstateen1..3` when H is enabled).
+    pub const SE_HIGH: u64 = 1 << 63;
     /// Base writable bits of `mstateen0` on this non-H RV64 core (matches Sail 0.17.1
     /// when no custom extension is installed; bit `C` becomes writable when a custom
     /// extension is composed on the Hart).
     pub const MSTATEEN0_WRITABLE: u64 = ENVCFG | SE0;
-    /// Writable bits of `mstateen1..3` on this non-H core (read-only zero without H).
+    /// Writable bits of `mstateen1..3` on a non-H core (read-only zero without H).
     pub const MSTATEEN_HIGH_WRITABLE: u64 = 0;
     /// Base writable bits of `sstateen0` on this non-H, non-Zfinx/Zcmt core (bit `C`
     /// becomes writable when a custom extension is composed on the Hart and `mstateen0.C == 1`).
@@ -235,11 +241,18 @@ pub mod mhpmevent {
     pub const SINH: u64 = 1 << 61;
     /// User-mode counting inhibit (bit 60).
     pub const UINH: u64 = 1 << 60;
+    /// Virtual Supervisor-mode counting inhibit (bit 59, H + Sscofpmf).
+    pub const VSINH: u64 = 1 << 59;
+    /// Virtual User-mode counting inhibit (bit 58, H + Sscofpmf).
+    pub const VUINH: u64 = 1 << 58;
     /// Event selector field (bits `[55:0]`).
     pub const EVENT_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF;
     /// Writable bits of `mhpmevent3..31` on a non-H RV64 core (`0xF0FF_FFFF_FFFF_FFFF`,
     /// matching Sail 0.17.1).
     pub const WRITABLE: u64 = OF | MINH | SINH | UINH | EVENT_MASK;
+    /// Writable bits of `mhpmevent3..31` when `H` + `Sscofpmf` are both enabled
+    /// (`0xFCFF_FFFF_FFFF_FFFF`, matching Sail 0.17.1).
+    pub const WRITABLE_H: u64 = WRITABLE | VSINH | VUINH;
     /// Disabled event selector (`0` = no event counted).
     pub const EVENT_NONE: u64 = 0;
     /// `EV_FENCE` (`0x1` in Sail 0.17.1 default `event_selectors`).
@@ -254,10 +267,57 @@ pub const fn is_fp_csr(addr: u16) -> bool {
     )
 }
 
-/// Hypervisor (VS) CSR address constants.
-///
-/// The H extension is not part of this profile, so none of these addresses
-/// exists in [`CsrFile`]; every access is `CsrError::InvalidAddress`.
+/// Hypervisor CSR address constants (active when `hypervisor == true`).
+pub mod hypervisor {
+    pub const HSTATUS: u16 = 0x600;
+    pub const HEDELEG: u16 = 0x602;
+    pub const HIDELEG: u16 = 0x603;
+    pub const HIE: u16 = 0x604;
+    pub const HTIMEDELTA: u16 = 0x605;
+    pub const HCOUNTEREN: u16 = 0x606;
+    pub const HGEIE: u16 = 0x607;
+    pub const HENVCFG: u16 = 0x60A;
+    pub const HSTATEEN0: u16 = 0x60C;
+    pub const HSTATEEN1: u16 = 0x60D;
+    pub const HSTATEEN2: u16 = 0x60E;
+    pub const HSTATEEN3: u16 = 0x60F;
+    pub const HTVAL: u16 = 0x643;
+    pub const HIP: u16 = 0x644;
+    pub const HVIP: u16 = 0x645;
+    pub const HTINST: u16 = 0x64A;
+    pub const HGATP: u16 = 0x680;
+    pub const HGEIP: u16 = 0xE12;
+}
+
+/// `hstatus` field masks (Hypervisor Extension 1.0 §18.2.1).
+pub mod hstatus {
+    /// Virtual Supervisor Big-Endian (bit 5, RO 0).
+    pub const VSBE: u64 = 1 << 5;
+    /// Guest Virtual Address (bit 6).
+    pub const GVA: u64 = 1 << 6;
+    /// Supervisor Previous Virtualization mode (bit 7).
+    pub const SPV: u64 = 1 << 7;
+    /// Supervisor Previous Virtual Privilege (bit 8).
+    pub const SPVP: u64 = 1 << 8;
+    /// Hypervisor in U-mode (bit 9).
+    pub const HU: u64 = 1 << 9;
+    /// Virtual Guest External Interrupt Number (`GEILEN = 0`, RO 0).
+    pub const VGEIN_MASK: u64 = 0x3F << 12;
+    /// Virtual Trap Virtual Memory (bit 20).
+    pub const VTVM: u64 = 1 << 20;
+    /// Virtual Trap Wait for Interrupt (bit 21).
+    pub const VTW: u64 = 1 << 21;
+    /// Virtual Trap SRET (bit 22).
+    pub const VTSR: u64 = 1 << 22;
+    /// `VSXL = 2` (64-bit VS-mode, bits 33:32, RO).
+    pub const VSXL_2: u64 = 0b10 << 32;
+    /// Writable `hstatus` fields when `GEILEN = 0`.
+    pub const WRITABLE: u64 = GVA | SPV | SPVP | HU | VTVM | VTW | VTSR;
+    /// Reset value: `VSXL = 2`, all other fields zero.
+    pub const RESET: u64 = VSXL_2;
+}
+
+/// Hypervisor Virtual Supervisor (VS) CSR address constants (active when `hypervisor == true`).
 pub mod virtualization {
     pub const VSSTATUS: u16 = 0x200;
     pub const VSIE: u16 = 0x204;
@@ -267,6 +327,7 @@ pub mod virtualization {
     pub const VSCAUSE: u16 = 0x242;
     pub const VSTVAL: u16 = 0x243;
     pub const VSIP: u16 = 0x244;
+    pub const VSTIMECMP: u16 = 0x24D;
     pub const VSATP: u16 = 0x280;
 }
 
@@ -314,14 +375,24 @@ pub mod mstatus {
     /// `SD`, bit 63.  Read-only and, under an FP profile, set exactly when
     /// `FS == Dirty` (contract D6).  Hard-wired 0 otherwise.
     pub const SD: u64 = 1 << 63;
+    /// UXL = 2 (bits 33:32), read-only.
+    pub const UXL_2: u64 = 0b10 << 32;
     /// UXL = 2 (bits 33:32) and SXL = 2 (bits 35:34), both read-only.
     pub const XLEN_FIELDS: u64 = 0x0000_000A_0000_0000;
+    /// Guest Virtual Address (bit 38, H extension).
+    pub const GVA: u64 = 1 << 38;
+    /// Machine Previous Virtualization mode (bit 39, H extension).
+    pub const MPV: u64 = 1 << 39;
     /// Every field software can change through the `mstatus` address under a
     /// profile without floating-point state.
     pub const WRITABLE: u64 =
         SIE | MIE | SPIE | MPIE | SPP | MPP | MPRV | SUM | MXR | TVM | TW | TSR;
     /// [`WRITABLE`] plus the floating-point state field (contract D6).
     pub const WRITABLE_FP: u64 = WRITABLE | FS;
+    /// [`WRITABLE`] plus the Hypervisor `GVA`/`MPV` fields.
+    pub const WRITABLE_H: u64 = WRITABLE | GVA | MPV;
+    /// [`WRITABLE_H`] plus the floating-point state field.
+    pub const WRITABLE_H_FP: u64 = WRITABLE_H | FS;
     /// Fields of the SXLEN-64 `sstatus` layout: SIE, SPIE, UBE, SPP, VS, FS,
     /// XS, SUM, MXR, UXL, and SD.
     pub const SSTATUS_VIEW: u64 = 0x8000_0003_000D_E762;
@@ -344,6 +415,8 @@ pub const MISA_C_BIT: u64 = 1 << 2;
 pub const MISA_D_BIT: u64 = 1 << 3;
 /// `misa` bit for the F extension (contract D3).
 pub const MISA_F_BIT: u64 = 1 << 5;
+/// `misa` bit for the H extension (Hypervisor 1.0).
+pub const MISA_H_BIT: u64 = 1 << 7;
 /// `misa` bit for the V extension (RVV 1.0).
 pub const MISA_V_BIT: u64 = 1 << 21;
 /// `misa` bit for non-standard/custom extensions (`X`, bit 23, ADR-0005 §2.1.7).
@@ -351,12 +424,20 @@ pub const MISA_X_BIT: u64 = 1 << 23;
 
 /// Supervisor bits of `mip` and `mie`: SSIP/SSIE, STIP/STIE, SEIP/SEIE.
 pub const SUPERVISOR_INTERRUPTS: u64 = 0x222;
+/// Virtual Supervisor interrupt bits in `mip`/`mie`/`mideleg`/`hip`/`hie`/`hvip`/`hideleg`:
+/// `VSSI` (2), `VSTI` (6), `VSEI` (10).
+pub const VIRTUAL_SUPERVISOR_INTERRUPTS: u64 = (1 << 2) | (1 << 6) | (1 << 10);
 /// `mip`/`mie`/`mideleg`/`sip`/`sie` bit for Local Counter Overflow Interrupt (`LCOFI`, cause 13).
 pub const LCOFI_BIT: u64 = 1 << 13;
 
 /// Implemented writable bits of `medeleg` (causes `0..=9`, `12`, `13`, `15`).
 /// Bit 11 (`EcallM`) and reserved bits remain read-only zero (Privileged §3.1.8).
 pub const MEDELEG_MASK: u64 = 0x0000_0000_0000_B3FF;
+/// Implemented writable bits of `medeleg` when `H` is enabled (adds causes `10`, `20..=23`).
+pub const MEDELEG_MASK_HYPERVISOR: u64 =
+    MEDELEG_MASK | (1 << 10) | (1 << 20) | (1 << 21) | (1 << 22) | (1 << 23);
+/// Implemented writable bits of `hedeleg` (`0..=8`, `12`, `13`, `15`; bits `9..=11`, `20..=23` RO-0).
+pub const HEDELEG_MASK: u64 = 0x0000_0000_0000_B1FF;
 
 /// Implemented writable Zicntr bits of `mcounteren` and `scounteren`
 /// (`CY` bit 0, `TM` bit 1, `IR` bit 2).
@@ -374,6 +455,12 @@ const SSIP_BIT: u64 = 1 << 1;
 const STIP_BIT: u64 = 1 << 5;
 /// `mip`/`sip` bit for Supervisor External Interrupt Pending (`SEIP`).
 const SEIP_BIT: u64 = 1 << 9;
+/// `mip`/`hip`/`hvip` bit for Virtual Supervisor Software Interrupt Pending (`VSSIP`).
+const VSSI_BIT: u64 = 1 << 2;
+/// `mip`/`hip`/`hvip` bit for Virtual Supervisor Timer Interrupt Pending (`VSTIP`).
+const VSTI_BIT: u64 = 1 << 6;
+/// `mip`/`hip`/`hvip` bit for Virtual Supervisor External Interrupt Pending (`VSEIP`).
+const VSEI_BIT: u64 = 1 << 10;
 
 /// Platform lines in `mip` and their enables in `mie`: MSIP/MSIE, MTIP/MTIE, MEIP/MEIE.
 /// SEIP stays in [`SUPERVISOR_INTERRUPTS`]. Its software bit is writable, and the
@@ -388,6 +475,20 @@ pub const SATP_MODE_SV39: u64 = 8;
 pub const SATP_MODE_SV48: u64 = 9;
 /// `satp` MODE encoding for Sv57.
 pub const SATP_MODE_SV57: u64 = 10;
+/// `hgatp` MODE encoding for Bare.
+pub const HGATP_MODE_BARE: u64 = 0;
+/// `hgatp` MODE encoding for Sv39x4.
+pub const HGATP_MODE_SV39X4: u64 = 8;
+/// `hgatp` MODE encoding for Sv48x4.
+pub const HGATP_MODE_SV48X4: u64 = 9;
+/// `hgatp` MODE encoding for Sv57x4.
+pub const HGATP_MODE_SV57X4: u64 = 10;
+/// `hgatp` 14-bit `VMID` field (`bits [57:44]`).
+pub const HGATP_VMID_MASK: u64 = 0x3FFF << 44;
+/// `hgatp` `PPN` field (`bits [43:0]`).
+pub const HGATP_PPN_MASK: u64 = (1u64 << 44) - 1;
+/// `hgatp` `PPN` alignment mask (`PPN[1:0]` hardwired to zero).
+pub const HGATP_PPN_ALIGN_MASK: u64 = HGATP_PPN_MASK & !0b11;
 /// `satp` ASID field (bits 59:44), read-only zero because ASIDLEN is 0.
 const SATP_ASID_MASK: u64 = 0xFFFF << 44;
 /// Implemented ASID bit mask in `satp` and `SFENCE.VMA` `rs2` (0 for ASIDLEN = 0).
@@ -494,6 +595,27 @@ struct CsrStorage {
     mcountinhibit: u64,
     mhpmcounter: [u64; 29],
     mhpmevent: [u64; 29],
+    mtinst: u64,
+    mtval2: u64,
+    hstatus: u64,
+    hedeleg: u64,
+    hideleg: u64,
+    htimedelta: u64,
+    hcounteren: u64,
+    henvcfg: u64,
+    hstateen: [u64; 4],
+    htval: u64,
+    hvip: u64,
+    htinst: u64,
+    hgatp: u64,
+    vsstatus: u64,
+    vstvec: u64,
+    vsscratch: u64,
+    vsepc: u64,
+    vscause: u64,
+    vstval: u64,
+    vsatp: u64,
+    vstimecmp: u64,
     pmp: PmpBank,
 }
 
@@ -530,6 +652,27 @@ impl CsrStorage {
             mcountinhibit: 0,
             mhpmcounter: [0; 29],
             mhpmevent: [0; 29],
+            mtinst: 0,
+            mtval2: 0,
+            hstatus: hstatus::RESET,
+            hedeleg: 0,
+            hideleg: 0,
+            htimedelta: 0,
+            hcounteren: 0,
+            henvcfg: 0,
+            hstateen: [0; 4],
+            htval: 0,
+            hvip: 0,
+            htinst: 0,
+            hgatp: 0,
+            vsstatus: mstatus::UXL_2,
+            vstvec: 0,
+            vsscratch: 0,
+            vsepc: 0,
+            vscause: 0,
+            vstval: 0,
+            vsatp: 0,
+            vstimecmp: u64::MAX,
             pmp: PmpBank::default(),
         }
     }
@@ -563,6 +706,29 @@ impl CsrStorage {
             machine::MCAUSE => self.mcause,
             machine::MTVAL => self.mtval,
             machine::MIP => self.mip,
+            machine::MTINST => self.mtinst,
+            machine::MTVAL2 => self.mtval2,
+            hypervisor::HSTATUS => self.hstatus,
+            hypervisor::HEDELEG => self.hedeleg,
+            hypervisor::HIDELEG => self.hideleg,
+            hypervisor::HTIMEDELTA => self.htimedelta,
+            hypervisor::HCOUNTEREN => self.hcounteren,
+            hypervisor::HENVCFG => self.henvcfg,
+            hypervisor::HSTATEEN0..=hypervisor::HSTATEEN3 => {
+                self.hstateen[(addr - hypervisor::HSTATEEN0) as usize]
+            }
+            hypervisor::HTVAL => self.htval,
+            hypervisor::HVIP => self.hvip,
+            hypervisor::HTINST => self.htinst,
+            hypervisor::HGATP => self.hgatp,
+            virtualization::VSSTATUS => self.vsstatus,
+            virtualization::VSTVEC => self.vstvec,
+            virtualization::VSSCRATCH => self.vsscratch,
+            virtualization::VSEPC => self.vsepc,
+            virtualization::VSCAUSE => self.vscause,
+            virtualization::VSTVAL => self.vstval,
+            virtualization::VSATP => self.vsatp,
+            virtualization::VSTIMECMP => self.vstimecmp,
             supervisor::STVEC => self.stvec,
             supervisor::SCOUNTEREN => self.scounteren,
             supervisor::SENVCFG => self.senvcfg,
@@ -612,7 +778,33 @@ impl CsrStorage {
             machine::MEPC => self.mepc = value,
             machine::MCAUSE => self.mcause = value,
             machine::MTVAL => self.mtval = value,
-            machine::MIP => self.mip = value,
+            machine::MIP => {
+                self.mip = value & !VIRTUAL_SUPERVISOR_INTERRUPTS;
+                self.hvip = (self.hvip & !VSSI_BIT) | (value & VSSI_BIT);
+            }
+            machine::MTINST => self.mtinst = value,
+            machine::MTVAL2 => self.mtval2 = value,
+            hypervisor::HSTATUS => self.hstatus = value,
+            hypervisor::HEDELEG => self.hedeleg = value,
+            hypervisor::HIDELEG => self.hideleg = value,
+            hypervisor::HTIMEDELTA => self.htimedelta = value,
+            hypervisor::HCOUNTEREN => self.hcounteren = value,
+            hypervisor::HENVCFG => self.henvcfg = value,
+            hypervisor::HSTATEEN0..=hypervisor::HSTATEEN3 => {
+                self.hstateen[(addr - hypervisor::HSTATEEN0) as usize] = value;
+            }
+            hypervisor::HTVAL => self.htval = value,
+            hypervisor::HVIP => self.hvip = value & VIRTUAL_SUPERVISOR_INTERRUPTS,
+            hypervisor::HTINST => self.htinst = value,
+            hypervisor::HGATP => self.hgatp = value,
+            virtualization::VSSTATUS => self.vsstatus = value,
+            virtualization::VSTVEC => self.vstvec = value,
+            virtualization::VSSCRATCH => self.vsscratch = value,
+            virtualization::VSEPC => self.vsepc = value,
+            virtualization::VSCAUSE => self.vscause = value,
+            virtualization::VSTVAL => self.vstval = value,
+            virtualization::VSATP => self.vsatp = value,
+            virtualization::VSTIMECMP => self.vstimecmp = value,
             supervisor::STVEC => self.stvec = value,
             supervisor::SCOUNTEREN => self.scounteren = value,
             supervisor::SENVCFG => self.senvcfg = value,
@@ -660,6 +852,8 @@ pub struct CsrFile {
     observed_fp_csr_writes: Option<Vec<FpCsrWrite>>,
     /// Current privilege mode
     privilege: PrivilegeMode,
+    /// Current virtualization mode (`V` bit: `true` in VS/VU-mode, always `false` in M-mode or when `!hypervisor`).
+    virtualized: bool,
     /// Hart ID (hardware thread ID)
     #[allow(dead_code)]
     hart_id: u64,
@@ -707,6 +901,8 @@ pub struct CsrFile {
     ssstateen: bool,
     /// True when `Sscofpmf` 1.0 (`scountovf`, `mhpmevent*` `OF`/`xINH`, `LCOFI`) is enabled.
     sscofpmf: bool,
+    /// True when `H` Hypervisor 1.0 (`V` state, `h*`/`vs*` CSRs) is enabled.
+    hypervisor: bool,
     /// Monotonic counter bumped on effective PMP CSR or capability changes.
     pmp_epoch: u64,
     /// Latched when a routed CSR bank write signals `invalidate_fast_cache`.
@@ -723,6 +919,7 @@ impl CsrFile {
             observed_writes: None,
             observed_fp_csr_writes: None,
             privilege: PrivilegeMode::Machine,
+            virtualized: false,
             hart_id,
             time: 0,
             seip_external: false,
@@ -742,8 +939,22 @@ impl CsrFile {
             svnapot: false,
             ssstateen: false,
             sscofpmf: false,
+            hypervisor: false,
             pmp_epoch: 0,
             pending_fast_cache_invalidation: false,
+        }
+    }
+
+    #[inline]
+    fn effective_misa(&self) -> u64 {
+        let base = self.composed_misa.unwrap_or_else(|| {
+            self.installed_isa
+                .map_or(MISA_VALUE, |isa| isa.misa_value())
+        });
+        if self.hypervisor {
+            base | MISA_H_BIT
+        } else {
+            base & !MISA_H_BIT
         }
     }
 
@@ -751,12 +962,10 @@ impl CsrFile {
     /// to their power-on state while preserving installed capability metadata
     /// (`installed_isa`, `max_paging_mode`, `pmp_entries`, and extension layout).
     pub fn reset(&mut self) {
-        let misa = self.composed_misa.unwrap_or_else(|| {
-            self.installed_isa
-                .map_or(MISA_VALUE, |isa| isa.misa_value())
-        });
+        let misa = self.effective_misa();
         self.csrs = CsrStorage::new(self.hart_id, misa);
         self.privilege = PrivilegeMode::Machine;
+        self.virtualized = false;
         self.time = 0;
         self.seip_external = false;
         self.translation_epoch = self.translation_epoch.wrapping_add(1);
@@ -764,6 +973,9 @@ impl CsrFile {
         self.pending_fast_cache_invalidation = true;
         self.observed_writes = None;
         self.observed_fp_csr_writes = None;
+        if self.hypervisor {
+            self.csrs.mideleg = VIRTUAL_SUPERVISOR_INTERRUPTS;
+        }
         self.sync_xs_sd();
     }
 
@@ -781,11 +993,16 @@ impl CsrFile {
         self.has_vector_vs = has_vector_vs;
         self.has_custom_extension = has_custom_extension;
         self.xs_bits = xs_bits & 0b11;
-        if let Some(misa) = composed_misa {
-            self.csrs.misa = misa;
+        if composed_misa.is_some() {
+            self.csrs.misa = self.effective_misa();
         }
         self.csrs.mstateen[0] &= self.mstateen0_writable_mask();
-        self.csrs.sstateen[0] &= self.sstateen0_writable_mask() & self.csrs.mstateen[0];
+        self.csrs.hstateen[0] &= self.mstateen0_writable_mask() & self.csrs.mstateen[0];
+        let mut sstateen0_mask = self.sstateen0_writable_mask() & self.csrs.mstateen[0];
+        if self.virtualized {
+            sstateen0_mask &= self.csrs.hstateen[0];
+        }
+        self.csrs.sstateen[0] &= sstateen0_mask;
         self.pending_fast_cache_invalidation = false;
         self.sync_xs_sd();
     }
@@ -824,17 +1041,44 @@ impl CsrFile {
         self.has_vector_vs
     }
 
-    /// True when a `VectorVs` module is installed and Hart-owned `mstatus.VS != Off`.
+    /// True when a `VectorVs` module is installed and Hart-owned `mstatus.VS != Off`
+    /// (and `vsstatus.VS != Off` when `V == 1`).
     #[inline]
     pub(crate) fn vector_state_enabled(&self) -> bool {
-        self.has_vector_vs && (self.csrs.mstatus & mstatus::VS) != mstatus::VS_OFF
+        self.has_vector_vs
+            && (self.csrs.mstatus & mstatus::VS) != mstatus::VS_OFF
+            && (!self.virtualized || (self.csrs.vsstatus & mstatus::VS) != mstatus::VS_OFF)
     }
 
-    /// Transitions Hart-owned `mstatus.VS` to `Dirty` and updates `SD` (ADR-0005 §2.2.5).
+    /// Transitions Hart-owned `mstatus.VS` (and `vsstatus.VS` when `V == 1`) to `Dirty`
+    /// and updates `SD` (ADR-0005 §2.2.5).
     pub(crate) fn mark_vs_dirty(&mut self) {
         if self.has_vector_vs {
             let status = (self.csrs.mstatus & !mstatus::VS) | mstatus::VS_DIRTY;
             self.csrs.mstatus = self.legal_mstatus(self.csrs.mstatus, status);
+            if self.virtualized {
+                let vsstatus = (self.csrs.vsstatus & !mstatus::VS) | mstatus::VS_DIRTY;
+                self.csrs.vsstatus = self.legal_vsstatus(self.csrs.vsstatus, vsstatus);
+            }
+        }
+    }
+
+    /// True when `mstatus.FS != Off` (and `vsstatus.FS != Off` when `V == 1`).
+    #[inline]
+    pub(crate) fn fp_state_not_off(&self) -> bool {
+        (self.csrs.mstatus & mstatus::FS) != mstatus::FS_OFF
+            && (!self.virtualized || (self.csrs.vsstatus & mstatus::FS) != mstatus::FS_OFF)
+    }
+
+    /// Transitions Hart-owned `mstatus.FS` (and `vsstatus.FS` when `V == 1`) to `Dirty`.
+    pub(crate) fn mark_fs_dirty(&mut self) {
+        let status = self.csrs.mstatus;
+        if (status & mstatus::FS) != mstatus::FS_DIRTY {
+            self.set_mstatus(status | mstatus::FS_DIRTY);
+        }
+        if self.virtualized && (self.csrs.vsstatus & mstatus::FS) != mstatus::FS_DIRTY {
+            let vs = self.csrs.vsstatus | mstatus::FS_DIRTY;
+            self.set_vsstatus(vs);
         }
     }
 
@@ -926,20 +1170,24 @@ impl CsrFile {
         self.epc_ialign32 = !isa.allows_compressed();
         self.fp_enabled = isa.has_fp();
         self.rva23_scalar = isa.has_rva23_scalar();
-        self.csrs.misa = self.composed_misa.unwrap_or_else(|| isa.misa_value());
+        self.csrs.misa = self.effective_misa();
         // A profile installed on live state (a fresh Hart, or a test helper
         // that rebuilds the profile) must not keep `FS`/`SD` bits the new
         // profile does not implement (contract D6).
         let status = self.csrs.mstatus;
         self.csrs.mstatus = self.legal_mstatus(status, status);
+        let vsstatus = self.csrs.vsstatus;
+        self.csrs.vsstatus = self.legal_vsstatus(vsstatus, vsstatus);
         if !self.rva23_scalar {
             self.csrs.menvcfg &= envcfg::MENVCFG_WRITABLE | envcfg::PMM;
             self.csrs.senvcfg &= envcfg::SENVCFG_WRITABLE | envcfg::PMM;
+            self.csrs.henvcfg &= envcfg::MENVCFG_WRITABLE | envcfg::PMM;
         }
         self.set_max_paging_mode(max_paging);
         self.set_pointer_masking(pointer_masking);
         self.set_ssstateen(self.ssstateen);
         self.set_sscofpmf(self.sscofpmf);
+        self.set_hypervisor(self.hypervisor);
     }
 
     /// Returns `true` when the selected profile has architectural floating-point state.
@@ -966,11 +1214,20 @@ impl CsrFile {
         )
     }
 
-    /// Clears `satp` to `Bare` (`0`) if its active `MODE` is no longer supported
-    /// under `self.max_paging_mode` (e.g., after a capability downgrade or state import).
+    /// Clears `satp`, `vsatp`, and `hgatp` to `Bare` (`0`) if their active `MODE` is
+    /// no longer supported under `self.max_paging_mode` (e.g., after a capability
+    /// downgrade or state import).
     fn sanitize_satp_for_max_paging(&mut self) {
         if !self.satp_mode_supported(self.csrs.satp >> 60) {
             self.csrs.satp = 0;
+            self.translation_epoch = self.translation_epoch.wrapping_add(1);
+        }
+        if !self.satp_mode_supported(self.csrs.vsatp >> 60) {
+            self.csrs.vsatp = 0;
+            self.translation_epoch = self.translation_epoch.wrapping_add(1);
+        }
+        if !self.satp_mode_supported(self.csrs.hgatp >> 60) {
+            self.csrs.hgatp = 0;
             self.translation_epoch = self.translation_epoch.wrapping_add(1);
         }
     }
@@ -1034,10 +1291,13 @@ impl CsrFile {
     /// and latches fast-cache invalidation.
     pub fn set_pointer_masking(&mut self, enabled: bool) {
         let pmm_nonzero = !enabled
-            && ((self.csrs.menvcfg & envcfg::PMM) != 0 || (self.csrs.senvcfg & envcfg::PMM) != 0);
+            && ((self.csrs.menvcfg & envcfg::PMM) != 0
+                || (self.csrs.senvcfg & envcfg::PMM) != 0
+                || (self.csrs.henvcfg & envcfg::PMM) != 0);
         if !enabled {
             self.csrs.menvcfg &= !envcfg::PMM;
             self.csrs.senvcfg &= !envcfg::PMM;
+            self.csrs.henvcfg &= !envcfg::PMM;
         }
         if self.pointer_masking != enabled || pmm_nonzero {
             self.pointer_masking = enabled;
@@ -1100,20 +1360,62 @@ impl CsrFile {
         }
     }
 
-    /// True when `ExtensionClass::Custom` state is accessible at `privilege`
-    /// under `Smstateen`/`Ssstateen` 1.0 (`mstateen0.C` / `sstateen0.C`).
+    /// Checks whether `ExtensionClass::Custom` state is accessible at `(privilege, virtualized)`
+    /// under `Smstateen`/`Ssstateen` 1.0 (`mstateen0.C` / `hstateen0.C` / `sstateen0.C`).
     #[inline]
-    pub(crate) const fn custom_state_enabled_at(&self, privilege: PrivilegeMode) -> bool {
+    pub(crate) fn check_custom_state_access(
+        &self,
+        privilege: PrivilegeMode,
+        virtualized: bool,
+        addr: u16,
+    ) -> Result<(), CsrError> {
         if !self.ssstateen {
-            return true;
+            return Ok(());
         }
-        match privilege {
-            PrivilegeMode::Machine => true,
-            PrivilegeMode::Supervisor => (self.csrs.mstateen[0] & stateen::C) != 0,
-            PrivilegeMode::User => {
-                (self.csrs.mstateen[0] & self.csrs.sstateen[0] & stateen::C) != 0
+        let v = self.hypervisor && privilege != PrivilegeMode::Machine && virtualized;
+        match (privilege, v) {
+            (PrivilegeMode::Machine, _) => Ok(()),
+            (PrivilegeMode::Supervisor, false) => {
+                if (self.csrs.mstateen[0] & stateen::C) != 0 {
+                    Ok(())
+                } else {
+                    Err(CsrError::PrivilegeViolation(addr))
+                }
+            }
+            (PrivilegeMode::User, false) => {
+                if (self.csrs.mstateen[0] & self.csrs.sstateen[0] & stateen::C) != 0 {
+                    Ok(())
+                } else {
+                    Err(CsrError::PrivilegeViolation(addr))
+                }
+            }
+            (PrivilegeMode::Supervisor, true) => {
+                if (self.csrs.mstateen[0] & stateen::C) == 0 {
+                    Err(CsrError::PrivilegeViolation(addr))
+                } else if (self.csrs.hstateen[0] & stateen::C) == 0 {
+                    Err(CsrError::VirtualInstruction(addr))
+                } else {
+                    Ok(())
+                }
+            }
+            (PrivilegeMode::User, true) => {
+                if (self.csrs.mstateen[0] & stateen::C) == 0 {
+                    Err(CsrError::PrivilegeViolation(addr))
+                } else if (self.csrs.hstateen[0] & self.csrs.sstateen[0] & stateen::C) == 0 {
+                    Err(CsrError::VirtualInstruction(addr))
+                } else {
+                    Ok(())
+                }
             }
         }
+    }
+
+    /// True when `ExtensionClass::Custom` state is accessible at `privilege` (`V=0`)
+    /// under `Smstateen`/`Ssstateen` 1.0 (`mstateen0.C` / `sstateen0.C`).
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn custom_state_enabled_at(&self, privilege: PrivilegeMode) -> bool {
+        self.check_custom_state_access(privilege, false, 0).is_ok()
     }
 
     /// Configures `Smstateen`/`Ssstateen` 1.0, sanitizing stateen CSRs against
@@ -1121,11 +1423,24 @@ impl CsrFile {
     /// re-legalizing imported values when enabled).
     pub fn set_ssstateen(&mut self, enabled: bool) {
         if enabled {
+            let high_mask = if self.hypervisor { stateen::SE_HIGH } else { 0 };
             self.csrs.mstateen[0] &= self.mstateen0_writable_mask();
-            self.csrs.mstateen[1] = 0;
-            self.csrs.mstateen[2] = 0;
-            self.csrs.mstateen[3] = 0;
-            self.csrs.sstateen[0] &= self.sstateen0_writable_mask() & self.csrs.mstateen[0];
+            self.csrs.mstateen[1] &= high_mask;
+            self.csrs.mstateen[2] &= high_mask;
+            self.csrs.mstateen[3] &= high_mask;
+            if self.hypervisor {
+                self.csrs.hstateen[0] &= self.mstateen0_writable_mask() & self.csrs.mstateen[0];
+                for i in 1..4 {
+                    self.csrs.hstateen[i] &= stateen::SE_HIGH & self.csrs.mstateen[i];
+                }
+            } else {
+                self.csrs.hstateen = [0; 4];
+            }
+            let mut sstateen0_mask = self.sstateen0_writable_mask() & self.csrs.mstateen[0];
+            if self.virtualized {
+                sstateen0_mask &= self.csrs.hstateen[0];
+            }
+            self.csrs.sstateen[0] &= sstateen0_mask;
             self.csrs.sstateen[1] = 0;
             self.csrs.sstateen[2] = 0;
             self.csrs.sstateen[3] = 0;
@@ -1134,8 +1449,11 @@ impl CsrFile {
                 self.pending_fast_cache_invalidation = true;
             }
         } else {
-            let had_state = self.csrs.mstateen != [0; 4] || self.csrs.sstateen != [0; 4];
+            let had_state = self.csrs.mstateen != [0; 4]
+                || self.csrs.hstateen != [0; 4]
+                || self.csrs.sstateen != [0; 4];
             self.csrs.mstateen = [0; 4];
+            self.csrs.hstateen = [0; 4];
             self.csrs.sstateen = [0; 4];
             if self.ssstateen || had_state {
                 self.ssstateen = false;
@@ -1159,8 +1477,10 @@ impl CsrFile {
             self.csrs.mcountinhibit &= MCOUNTINHIBIT_MASK;
             self.csrs.mcounteren &= COUNTEREN_MASK_SSCOFPMF;
             self.csrs.scounteren &= COUNTEREN_MASK_SSCOFPMF;
+            self.csrs.hcounteren &= COUNTEREN_MASK_SSCOFPMF;
+            let ev_mask = self.writable_mhpmevent_mask();
             for ev in &mut self.csrs.mhpmevent {
-                *ev &= mhpmevent::WRITABLE;
+                *ev &= ev_mask;
             }
             if !self.sscofpmf {
                 self.sscofpmf = true;
@@ -1172,6 +1492,7 @@ impl CsrFile {
                 || self.csrs.mhpmevent.iter().any(|&v| v != 0)
                 || (self.csrs.mcounteren & !COUNTEREN_MASK) != 0
                 || (self.csrs.scounteren & !COUNTEREN_MASK) != 0
+                || (self.csrs.hcounteren & !COUNTEREN_MASK) != 0
                 || (self.csrs.mideleg & LCOFI_BIT) != 0
                 || (self.csrs.mie & LCOFI_BIT) != 0
                 || (self.csrs.mip & LCOFI_BIT) != 0;
@@ -1180,11 +1501,136 @@ impl CsrFile {
             self.csrs.mhpmevent = [0; 29];
             self.csrs.mcounteren &= COUNTEREN_MASK;
             self.csrs.scounteren &= COUNTEREN_MASK;
+            self.csrs.hcounteren &= COUNTEREN_MASK;
             self.csrs.mideleg &= !LCOFI_BIT;
             self.csrs.mie &= !LCOFI_BIT;
             self.csrs.mip &= !LCOFI_BIT;
             if self.sscofpmf || had_state {
                 self.sscofpmf = false;
+                self.pending_fast_cache_invalidation = true;
+            }
+        }
+    }
+
+    /// True when `H` Hypervisor 1.0 (`V` state, `h*`/`vs*` CSRs) is enabled.
+    #[inline]
+    pub const fn hypervisor(&self) -> bool {
+        self.hypervisor
+    }
+
+    /// True when virtualization mode `V = 1` (VS/VU-mode) is currently active.
+    #[inline]
+    pub const fn virtualized(&self) -> bool {
+        self.virtualized
+    }
+
+    /// Sets virtualization mode `V` (forced `false` when `!hypervisor` or `privilege == Machine`).
+    #[inline]
+    pub(crate) fn set_virtualized(&mut self, virtualized: bool) {
+        self.virtualized =
+            self.hypervisor && self.privilege != PrivilegeMode::Machine && virtualized;
+    }
+
+    /// Configures `H` Hypervisor 1.0 capability, updating `misa.H` and sanitizing
+    /// all `h*`, `vs*`, and M-mode hypervisor CSRs (`mstatus.MPV`/`GVA`, `mtval2`,
+    /// `mtinst`, `mideleg[2,6,10]`, `mstateen1..3`, `mhpmevent` `VSINH`/`VUINH`).
+    pub fn set_hypervisor(&mut self, enabled: bool) {
+        let was_hypervisor = self.hypervisor;
+        if enabled {
+            self.hypervisor = true;
+            if self.privilege == PrivilegeMode::Machine {
+                self.virtualized = false;
+            }
+            self.csrs.misa = self.effective_misa();
+            self.csrs.mstatus = self.legal_mstatus(self.csrs.mstatus, self.csrs.mstatus);
+            self.csrs.medeleg &= self.writable_medeleg_mask();
+            self.csrs.mideleg = (self.csrs.mideleg & self.writable_supervisor_interrupts())
+                | VIRTUAL_SUPERVISOR_INTERRUPTS;
+            self.csrs.hstatus = self.legal_hstatus(self.csrs.hstatus);
+            self.csrs.hedeleg &= HEDELEG_MASK;
+            self.csrs.hideleg &= VIRTUAL_SUPERVISOR_INTERRUPTS;
+            self.csrs.hcounteren &= self.writable_counteren_mask();
+            self.csrs.hvip &= VIRTUAL_SUPERVISOR_INTERRUPTS;
+            self.csrs.henvcfg = self.legal_henvcfg(self.csrs.henvcfg, self.csrs.henvcfg);
+            self.csrs.hgatp = self.legal_hgatp(self.csrs.hgatp, self.csrs.hgatp);
+            self.csrs.vsstatus = self.legal_vsstatus(self.csrs.vsstatus, self.csrs.vsstatus);
+            self.csrs.vstvec = self.legal_tvec(self.csrs.vstvec, self.csrs.vstvec);
+            self.csrs.vsepc &= self.epc_mask();
+            self.csrs.vsatp = self.legal_satp(self.csrs.vsatp, self.csrs.vsatp);
+            self.set_ssstateen(self.ssstateen);
+            self.set_sscofpmf(self.sscofpmf);
+            if !was_hypervisor {
+                self.translation_epoch = self.translation_epoch.wrapping_add(1);
+                self.pending_fast_cache_invalidation = true;
+            }
+        } else {
+            let had_state = self.virtualized
+                || (self.csrs.mstatus & (mstatus::MPV | mstatus::GVA)) != 0
+                || self.csrs.mtinst != 0
+                || self.csrs.mtval2 != 0
+                || (self.csrs.medeleg & !MEDELEG_MASK) != 0
+                || (self.csrs.mideleg & VIRTUAL_SUPERVISOR_INTERRUPTS) != 0
+                || (self.csrs.mie & VIRTUAL_SUPERVISOR_INTERRUPTS) != 0
+                || (self.csrs.mip & VIRTUAL_SUPERVISOR_INTERRUPTS) != 0
+                || self.csrs.hstatus != hstatus::RESET
+                || self.csrs.hedeleg != 0
+                || self.csrs.hideleg != 0
+                || self.csrs.htimedelta != 0
+                || self.csrs.hcounteren != 0
+                || self.csrs.henvcfg != 0
+                || self.csrs.hstateen != [0; 4]
+                || self.csrs.htval != 0
+                || self.csrs.hvip != 0
+                || self.csrs.htinst != 0
+                || self.csrs.hgatp != 0
+                || self.csrs.vsstatus != mstatus::UXL_2
+                || self.csrs.vstvec != 0
+                || self.csrs.vsscratch != 0
+                || self.csrs.vsepc != 0
+                || self.csrs.vscause != 0
+                || self.csrs.vstval != 0
+                || self.csrs.vsatp != 0
+                || self.csrs.vstimecmp != u64::MAX
+                || self.csrs.mstateen[1..4].iter().any(|&v| v != 0)
+                || self
+                    .csrs
+                    .mhpmevent
+                    .iter()
+                    .any(|&v| (v & (mhpmevent::VSINH | mhpmevent::VUINH)) != 0);
+            self.hypervisor = false;
+            self.virtualized = false;
+            self.csrs.misa = self.effective_misa();
+            self.csrs.mstatus = self.legal_mstatus(self.csrs.mstatus, self.csrs.mstatus);
+            self.csrs.mtinst = 0;
+            self.csrs.mtval2 = 0;
+            self.csrs.medeleg &= MEDELEG_MASK;
+            let sup_int_mask = self.writable_supervisor_interrupts();
+            self.csrs.mideleg &= sup_int_mask;
+            self.csrs.mie &= sup_int_mask | MACHINE_LINE_BITS;
+            self.csrs.mip &= sup_int_mask | MACHINE_LINE_BITS;
+            self.csrs.hstatus = hstatus::RESET;
+            self.csrs.hedeleg = 0;
+            self.csrs.hideleg = 0;
+            self.csrs.htimedelta = 0;
+            self.csrs.hcounteren = 0;
+            self.csrs.henvcfg = 0;
+            self.csrs.hstateen = [0; 4];
+            self.csrs.htval = 0;
+            self.csrs.hvip = 0;
+            self.csrs.htinst = 0;
+            self.csrs.hgatp = 0;
+            self.csrs.vsstatus = mstatus::UXL_2;
+            self.csrs.vstvec = 0;
+            self.csrs.vsscratch = 0;
+            self.csrs.vsepc = 0;
+            self.csrs.vscause = 0;
+            self.csrs.vstval = 0;
+            self.csrs.vsatp = 0;
+            self.csrs.vstimecmp = u64::MAX;
+            self.set_ssstateen(self.ssstateen);
+            self.set_sscofpmf(self.sscofpmf);
+            if was_hypervisor || had_state {
+                self.translation_epoch = self.translation_epoch.wrapping_add(1);
                 self.pending_fast_cache_invalidation = true;
             }
         }
@@ -1206,10 +1652,12 @@ impl CsrFile {
         if (self.csrs.mcountinhibit & 0b101) != 0 {
             return true;
         }
-        let inhibit_bit = match self.privilege {
-            PrivilegeMode::Machine => mhpmevent::MINH,
-            PrivilegeMode::Supervisor => mhpmevent::SINH,
-            PrivilegeMode::User => mhpmevent::UINH,
+        let inhibit_bit = match (self.privilege, self.virtualized) {
+            (PrivilegeMode::Machine, _) => mhpmevent::MINH,
+            (PrivilegeMode::Supervisor, false) => mhpmevent::SINH,
+            (PrivilegeMode::User, false) => mhpmevent::UINH,
+            (PrivilegeMode::Supervisor, true) => mhpmevent::VSINH,
+            (PrivilegeMode::User, true) => mhpmevent::VUINH,
         };
         for i in 0..29 {
             let counter_num = 3 + i;
@@ -1224,17 +1672,25 @@ impl CsrFile {
         false
     }
 
-    /// Record one architectural HPM event occurrence in `privilege` for all
+    /// Record one architectural HPM event occurrence in `(privilege, virtualized)` for all
     /// matching uninhibited `mhpmcounter3..31` registers, latching `mhpmevent.OF`
     /// and `mip.LCOFIP` on a `0xFFFF_FFFF_FFFF_FFFF -> 0` wrap when `OF` was 0.
-    pub(crate) fn record_hpm_event(&mut self, event: u64, privilege: PrivilegeMode) {
+    pub(crate) fn record_hpm_event_in_mode(
+        &mut self,
+        event: u64,
+        privilege: PrivilegeMode,
+        virtualized: bool,
+    ) {
         if !self.sscofpmf || event == mhpmevent::EVENT_NONE {
             return;
         }
-        let inhibit_bit = match privilege {
-            PrivilegeMode::Machine => mhpmevent::MINH,
-            PrivilegeMode::Supervisor => mhpmevent::SINH,
-            PrivilegeMode::User => mhpmevent::UINH,
+        let v = self.hypervisor && privilege != PrivilegeMode::Machine && virtualized;
+        let inhibit_bit = match (privilege, v) {
+            (PrivilegeMode::Machine, _) => mhpmevent::MINH,
+            (PrivilegeMode::Supervisor, false) => mhpmevent::SINH,
+            (PrivilegeMode::User, false) => mhpmevent::UINH,
+            (PrivilegeMode::Supervisor, true) => mhpmevent::VSINH,
+            (PrivilegeMode::User, true) => mhpmevent::VUINH,
         };
         for i in 0..29 {
             let counter_num = 3 + i;
@@ -1280,28 +1736,43 @@ impl CsrFile {
         }
     }
 
+    /// Compatibility wrapper recording an HPM event in `(privilege, false)`.
+    #[allow(dead_code)]
+    pub(crate) fn record_hpm_event(&mut self, event: u64, privilege: PrivilegeMode) {
+        self.record_hpm_event_in_mode(event, privilege, false);
+    }
+
     /// Effective pointer-masking `PMLEN` (`0`, `7`, or `16`) for explicit data
     /// accesses at `data_priv` (Pointer Masking Spec §17.1.2.6 disables pointer
     /// masking whenever `mstatus.MXR = 1`, including in Bare mode).
     #[inline]
     pub(crate) fn effective_data_pmlen(&self, data_priv: PrivilegeMode) -> u8 {
-        if !self.pointer_masking || (self.csrs.mstatus & mstatus::MXR) != 0 {
+        if !self.pointer_masking
+            || (self.csrs.mstatus & mstatus::MXR) != 0
+            || (self.virtualized && (self.csrs.vsstatus & mstatus::MXR) != 0)
+        {
             return 0;
         }
-        let pmm = match data_priv {
-            PrivilegeMode::Machine => return 0,
-            PrivilegeMode::Supervisor => (self.csrs.menvcfg & envcfg::PMM) >> envcfg::PMM_SHIFT,
-            PrivilegeMode::User => (self.csrs.senvcfg & envcfg::PMM) >> envcfg::PMM_SHIFT,
+        let pmm = match (data_priv, self.virtualized) {
+            (PrivilegeMode::Machine, _) => return 0,
+            (PrivilegeMode::Supervisor, false) => {
+                (self.csrs.menvcfg & envcfg::PMM) >> envcfg::PMM_SHIFT
+            }
+            (PrivilegeMode::Supervisor, true) => {
+                (self.csrs.henvcfg & envcfg::PMM) >> envcfg::PMM_SHIFT
+            }
+            (PrivilegeMode::User, _) => (self.csrs.senvcfg & envcfg::PMM) >> envcfg::PMM_SHIFT,
         };
         envcfg::pmm_to_pmlen(pmm)
     }
 
     /// `mstatus` fields software can change in the selected profile.
     fn writable_mstatus(&self) -> u64 {
-        let mut mask = if self.fp_enabled {
-            mstatus::WRITABLE_FP
-        } else {
-            mstatus::WRITABLE
+        let mut mask = match (self.hypervisor, self.fp_enabled) {
+            (true, true) => mstatus::WRITABLE_H_FP,
+            (true, false) => mstatus::WRITABLE_H,
+            (false, true) => mstatus::WRITABLE_FP,
+            (false, false) => mstatus::WRITABLE,
         };
         if self.has_vector_vs() {
             mask |= mstatus::VS;
@@ -1362,6 +1833,7 @@ impl CsrFile {
             // mhpmcounter3..mhpmcounter31, mhpmevent3..mhpmevent31, mcountinhibit are
             // read-only zero unless `Sscofpmf` is enabled; machine IDs are always RO0.
             0xB03..=0xB1F | 0x323..=0x33F | machine::MCOUNTINHIBIT => !self.sscofpmf,
+            hypervisor::HGEIE | hypervisor::HGEIP => self.hypervisor,
             machine::MVENDORID | machine::MARCHID | machine::MIMPID | machine::MCONFIGPTR => true,
             _ => false,
         }
@@ -1369,10 +1841,124 @@ impl CsrFile {
 
     #[inline]
     fn writable_supervisor_interrupts(&self) -> u64 {
+        let mut mask = SUPERVISOR_INTERRUPTS;
         if self.sscofpmf {
-            SUPERVISOR_INTERRUPTS | LCOFI_BIT
+            mask |= LCOFI_BIT;
+        }
+        if self.hypervisor {
+            mask |= VIRTUAL_SUPERVISOR_INTERRUPTS;
+        }
+        mask
+    }
+
+    #[inline]
+    fn writable_medeleg_mask(&self) -> u64 {
+        if self.hypervisor {
+            MEDELEG_MASK_HYPERVISOR
         } else {
-            SUPERVISOR_INTERRUPTS
+            MEDELEG_MASK
+        }
+    }
+
+    #[inline]
+    fn writable_mhpmevent_mask(&self) -> u64 {
+        if self.hypervisor {
+            mhpmevent::WRITABLE_H
+        } else {
+            mhpmevent::WRITABLE
+        }
+    }
+
+    #[inline]
+    fn legal_mideleg(&self, value: u64) -> u64 {
+        let mask = self.writable_supervisor_interrupts();
+        if self.hypervisor {
+            (value & mask) | VIRTUAL_SUPERVISOR_INTERRUPTS
+        } else {
+            value & mask
+        }
+    }
+
+    #[inline]
+    fn resolve_csr_addr(&self, virtualized: bool, addr: u16) -> u16 {
+        if !virtualized {
+            return addr;
+        }
+        match addr {
+            supervisor::SSTATUS => virtualization::VSSTATUS,
+            supervisor::SIE => virtualization::VSIE,
+            supervisor::STVEC => virtualization::VSTVEC,
+            supervisor::SSCRATCH => virtualization::VSSCRATCH,
+            supervisor::SEPC => virtualization::VSEPC,
+            supervisor::SCAUSE => virtualization::VSCAUSE,
+            supervisor::STVAL => virtualization::VSTVAL,
+            supervisor::SIP => virtualization::VSIP,
+            supervisor::STIMECMP => virtualization::VSTIMECMP,
+            supervisor::SATP => virtualization::VSATP,
+            _ => addr,
+        }
+    }
+
+    #[inline]
+    fn is_implemented_hypervisor_or_vs_csr(&self, addr: u16) -> bool {
+        if !self.hypervisor {
+            return false;
+        }
+        matches!(
+            addr,
+            hypervisor::HSTATUS
+                | hypervisor::HEDELEG
+                | hypervisor::HIDELEG
+                | hypervisor::HIE
+                | hypervisor::HTIMEDELTA
+                | hypervisor::HCOUNTEREN
+                | hypervisor::HGEIE
+                | hypervisor::HENVCFG
+                | hypervisor::HTVAL
+                | hypervisor::HIP
+                | hypervisor::HVIP
+                | hypervisor::HTINST
+                | hypervisor::HGATP
+                | hypervisor::HGEIP
+                | virtualization::VSSTATUS
+                | virtualization::VSIE
+                | virtualization::VSTVEC
+                | virtualization::VSSCRATCH
+                | virtualization::VSEPC
+                | virtualization::VSCAUSE
+                | virtualization::VSTVAL
+                | virtualization::VSIP
+                | virtualization::VSTIMECMP
+                | virtualization::VSATP
+        ) || (self.ssstateen && (hypervisor::HSTATEEN0..=hypervisor::HSTATEEN3).contains(&addr))
+    }
+
+    #[inline]
+    fn is_implemented_s_csr(&self, addr: u16) -> bool {
+        matches!(
+            addr,
+            supervisor::SSTATUS
+                | supervisor::SIE
+                | supervisor::STVEC
+                | supervisor::SCOUNTEREN
+                | supervisor::SENVCFG
+                | supervisor::SSCRATCH
+                | supervisor::SEPC
+                | supervisor::SCAUSE
+                | supervisor::STVAL
+                | supervisor::SIP
+                | supervisor::STIMECMP
+                | supervisor::SATP
+        ) || (self.ssstateen && (supervisor::SSTATEEN0..=supervisor::SSTATEEN3).contains(&addr))
+            || (self.sscofpmf && addr == supervisor::SCOUNTOVF)
+    }
+
+    #[inline]
+    fn mip_software_bits(&self) -> u64 {
+        if self.hypervisor {
+            self.csrs.mip | (self.csrs.hvip & VSSI_BIT)
+        } else {
+            self.csrs.mip
         }
     }
 
@@ -1409,54 +1995,182 @@ impl CsrFile {
         self.csrs.get(addr).unwrap_or(0)
     }
 
-    /// Architectural value at `addr` observed from `privilege`, or `None` when
-    /// the address does not exist. Applies no privilege-trap check.
-    fn view_at(&self, privilege: PrivilegeMode, addr: u16) -> Option<u64> {
-        match addr {
+    /// Architectural value at `addr` observed from `(privilege, virtualized)`, or
+    /// `None` when the address does not exist. Applies no privilege-trap check.
+    fn view_at_mode(&self, privilege: PrivilegeMode, virtualized: bool, addr: u16) -> Option<u64> {
+        let v = self.hypervisor && privilege != PrivilegeMode::Machine && virtualized;
+        let resolved = self.resolve_csr_addr(v, addr);
+        if ((resolved >> 8) & 0b11) == 0b10 && !self.is_implemented_hypervisor_or_vs_csr(resolved) {
+            return None;
+        }
+        if !self.hypervisor && matches!(resolved, machine::MTINST | machine::MTVAL2) {
+            return None;
+        }
+        match resolved {
             supervisor::SSTATUS => Some(self.csrs.mstatus & mstatus::SSTATUS_VIEW),
+            virtualization::VSSTATUS => Some(self.csrs.vsstatus & mstatus::SSTATUS_VIEW),
             supervisor::SIE => Some(self.csrs.mie & self.csrs.mideleg),
-            // The external SEIP line is part of `mip`. A future writable
-            // `mideleg` must show it in `sip` only when bit 9 is delegated.
+            // The external SEIP line is part of `mip`.
             supervisor::SIP => Some(self.mip() & self.csrs.mideleg),
+            hypervisor::HIE => Some(self.csrs.mie & VIRTUAL_SUPERVISOR_INTERRUPTS),
+            hypervisor::HIP => Some(self.mip() & VIRTUAL_SUPERVISOR_INTERRUPTS),
+            hypervisor::HVIP => Some(self.csrs.hvip & VIRTUAL_SUPERVISOR_INTERRUPTS),
+            hypervisor::HENVCFG => {
+                let mask = !(envcfg::PBMTE | envcfg::STCE)
+                    | (self.csrs.menvcfg & (envcfg::PBMTE | envcfg::STCE));
+                Some(self.csrs.henvcfg & mask)
+            }
+            hypervisor::HSTATEEN0 => self.ssstateen.then(|| {
+                self.csrs.hstateen[0] & self.csrs.mstateen[0] & self.mstateen0_writable_mask()
+            }),
+            hypervisor::HSTATEEN1..=hypervisor::HSTATEEN3 => self.ssstateen.then(|| {
+                let idx = (resolved - hypervisor::HSTATEEN0) as usize;
+                self.csrs.hstateen[idx] & self.csrs.mstateen[idx] & stateen::SE_HIGH
+            }),
+            virtualization::VSIE => {
+                Some((self.csrs.mie & self.csrs.hideleg & VIRTUAL_SUPERVISOR_INTERRUPTS) >> 1)
+            }
+            virtualization::VSIP => {
+                Some((self.mip() & self.csrs.hideleg & VIRTUAL_SUPERVISOR_INTERRUPTS) >> 1)
+            }
             machine::MIP => Some(self.mip()),
             unprivileged::CYCLE => Some(self.csrs.mcycle),
-            unprivileged::TIME => Some(self.time),
+            unprivileged::TIME => Some(if v {
+                self.time.wrapping_add(self.csrs.htimedelta)
+            } else {
+                self.time
+            }),
             unprivileged::INSTRET => Some(self.csrs.minstret),
             unprivileged::HPMCOUNTER3..=unprivileged::HPMCOUNTER31 => self
                 .sscofpmf
-                .then(|| self.csrs.mhpmcounter[(addr - unprivileged::HPMCOUNTER3) as usize]),
+                .then(|| self.csrs.mhpmcounter[(resolved - unprivileged::HPMCOUNTER3) as usize]),
             supervisor::SCOUNTOVF => self.sscofpmf.then(|| {
                 let of = self.scountovf_of_mask();
-                match privilege {
-                    PrivilegeMode::Machine => of,
-                    PrivilegeMode::Supervisor => of & self.csrs.mcounteren,
-                    PrivilegeMode::User => 0,
+                match (privilege, v) {
+                    (PrivilegeMode::Machine, _) => of,
+                    (PrivilegeMode::Supervisor, false) => of & self.csrs.mcounteren,
+                    (PrivilegeMode::Supervisor, true) => {
+                        of & self.csrs.mcounteren & self.csrs.hcounteren
+                    }
+                    (PrivilegeMode::User, _) => 0,
                 }
             }),
-            machine::MSTATEEN0..=machine::MSTATEEN3 => self
-                .ssstateen
-                .then(|| self.csrs.mstateen[(addr - machine::MSTATEEN0) as usize]),
+            machine::MSTATEEN0 => self.ssstateen.then_some(self.csrs.mstateen[0]),
+            machine::MSTATEEN1..=machine::MSTATEEN3 => self.ssstateen.then(|| {
+                if self.hypervisor {
+                    self.csrs.mstateen[(resolved - machine::MSTATEEN0) as usize]
+                } else {
+                    0
+                }
+            }),
             supervisor::SSTATEEN0 => self.ssstateen.then(|| {
-                self.csrs.sstateen[0] & self.csrs.mstateen[0] & self.sstateen0_writable_mask()
+                let mut val =
+                    self.csrs.sstateen[0] & self.csrs.mstateen[0] & self.sstateen0_writable_mask();
+                if v {
+                    val &= self.csrs.hstateen[0];
+                }
+                val
             }),
             supervisor::SSTATEEN1..=supervisor::SSTATEEN3 => self.ssstateen.then_some(0),
-            _ if self.is_read_only_zero(addr) => Some(0),
-            _ => self.csrs.get(addr),
+            _ if self.is_read_only_zero(resolved) => Some(0),
+            _ => self.csrs.get(resolved),
         }
+    }
+
+    /// Architectural value at `addr` observed from `privilege`, or `None` when
+    /// the address does not exist. Applies no privilege-trap check.
+    #[allow(dead_code)]
+    fn view_at(&self, privilege: PrivilegeMode, addr: u16) -> Option<u64> {
+        self.view_at_mode(privilege, false, addr)
     }
 
     /// Architectural value at `addr`, or `None` when the address does not
     /// exist.  This applies no privilege check.
     fn view(&self, addr: u16) -> Option<u64> {
-        self.view_at(self.privilege, addr)
+        self.view_at_mode(self.privilege, self.virtualized, addr)
     }
 
-    /// Legalize a write of `value` through `addr`.  Returns the backing
-    /// register and the value it holds after the write.
-    fn legalize(&self, addr: u16, value: u64) -> (u16, u64) {
-        let old = self.stored(addr);
+    fn legal_tvec(&self, old: u64, value: u64) -> u64 {
+        let mode = if value & 0b11 <= 1 {
+            value & 0b11
+        } else {
+            old & 0b11
+        };
+        (value & !0b11) | mode
+    }
+
+    fn legal_satp(&self, old: u64, value: u64) -> u64 {
+        use crate::isa::MaxPagingMode;
+        let supported = match value >> 60 {
+            SATP_MODE_BARE | SATP_MODE_SV39 => true,
+            SATP_MODE_SV48 => self.max_paging_mode >= MaxPagingMode::Sv48,
+            SATP_MODE_SV57 => self.max_paging_mode >= MaxPagingMode::Sv57,
+            _ => false,
+        };
+        if supported {
+            value & !SATP_ASID_MASK
+        } else {
+            old
+        }
+    }
+
+    fn legal_hgatp(&self, old: u64, value: u64) -> u64 {
+        use crate::isa::MaxPagingMode;
+        let supported = match value >> 60 {
+            HGATP_MODE_BARE | HGATP_MODE_SV39X4 => true,
+            HGATP_MODE_SV48X4 => self.max_paging_mode >= MaxPagingMode::Sv48,
+            HGATP_MODE_SV57X4 => self.max_paging_mode >= MaxPagingMode::Sv57,
+            _ => false,
+        };
+        let mode = if supported {
+            value & (0xFu64 << 60)
+        } else {
+            old & (0xFu64 << 60)
+        };
+        let vmid = value & HGATP_VMID_MASK;
+        let ppn = value & HGATP_PPN_ALIGN_MASK;
+        mode | vmid | ppn
+    }
+
+    fn legal_hstatus(&self, value: u64) -> u64 {
+        (value & hstatus::WRITABLE) | hstatus::RESET
+    }
+
+    fn legal_henvcfg(&self, old: u64, value: u64) -> u64 {
+        let mut mask = if self.rva23_scalar {
+            envcfg::MENVCFG_WRITABLE | envcfg::CBO_MASK | envcfg::PBMTE
+        } else {
+            envcfg::MENVCFG_WRITABLE
+        };
+        if self.pointer_masking {
+            mask |= envcfg::PMM;
+        }
+        // henvcfg.PBMTE and henvcfg.STCE are read-only zero while the corresponding
+        // menvcfg bit is zero (Privileged Spec §18.2.9).
+        mask &=
+            !(envcfg::PBMTE | envcfg::STCE) | (self.csrs.menvcfg & (envcfg::PBMTE | envcfg::STCE));
+        let mut next = value & mask;
+        if ((next & envcfg::CBIE) >> envcfg::CBIE_SHIFT) == 0b10 {
+            next &= !envcfg::CBIE;
+        }
+        if self.pointer_masking && ((value & envcfg::PMM) >> envcfg::PMM_SHIFT) == 0b01 {
+            next = (next & !envcfg::PMM) | (old & envcfg::PMM);
+        }
+        next
+    }
+
+    fn legal_vsstatus(&self, _old: u64, value: u64) -> u64 {
+        let next = value & self.writable_sstatus();
+        next | mstatus::UXL_2 | Self::sd_field(self.fp_enabled, self.has_vector_vs(), next, 0)
+    }
+
+    /// Legalize a write of `value` through `addr` in `virtualized` context.
+    /// Returns the backing register and the value it holds after the write.
+    fn legalize_mode(&self, virtualized: bool, addr: u16, value: u64) -> (u16, u64) {
+        let resolved = self.resolve_csr_addr(virtualized, addr);
+        let old = self.stored(resolved);
         let sup_int_mask = self.writable_supervisor_interrupts();
-        match addr {
+        match resolved {
             machine::MSTATUS => (machine::MSTATUS, self.legal_mstatus(old, value)),
             supervisor::SSTATUS => {
                 let current = self.stored(machine::MSTATUS);
@@ -1464,36 +2178,101 @@ impl CsrFile {
                 let merged = (current & !writable) | (value & writable);
                 (machine::MSTATUS, self.legal_mstatus(current, merged))
             }
+            virtualization::VSSTATUS => {
+                let current = self.stored(virtualization::VSSTATUS);
+                let writable = self.writable_sstatus();
+                let merged = (current & !writable) | (value & writable);
+                (
+                    virtualization::VSSTATUS,
+                    self.legal_vsstatus(current, merged),
+                )
+            }
             // No extension can be disabled, and none can be enabled.
-            machine::MISA => (addr, old),
+            machine::MISA => (resolved, old),
             // Writable trap delegation (ADR-0004 2026-12-08 OS Boot amendment).
-            machine::MEDELEG => (addr, value & MEDELEG_MASK),
-            machine::MIDELEG => (addr, value & sup_int_mask),
-            // Writable counter-enable bits (`CY`, `TM`, `IR`, plus `HPM3..31` with `Sscofpmf`).
-            machine::MCOUNTEREN | supervisor::SCOUNTEREN => {
-                (addr, value & self.writable_counteren_mask())
+            machine::MEDELEG => (resolved, value & self.writable_medeleg_mask()),
+            machine::MIDELEG => (resolved, self.legal_mideleg(value)),
+            hypervisor::HSTATUS => (hypervisor::HSTATUS, self.legal_hstatus(value)),
+            hypervisor::HEDELEG => (hypervisor::HEDELEG, value & HEDELEG_MASK),
+            hypervisor::HIDELEG => (hypervisor::HIDELEG, value & VIRTUAL_SUPERVISOR_INTERRUPTS),
+            hypervisor::HIE => {
+                let current = self.stored(machine::MIE);
+                (
+                    machine::MIE,
+                    (current & !VIRTUAL_SUPERVISOR_INTERRUPTS)
+                        | (value & VIRTUAL_SUPERVISOR_INTERRUPTS),
+                )
             }
-            machine::MCOUNTINHIBIT => (addr, value & MCOUNTINHIBIT_MASK),
-            machine::MHPMEVENT3..=machine::MHPMEVENT31 => (addr, value & mhpmevent::WRITABLE),
-            machine::MSTATEEN0 => (addr, value & self.mstateen0_writable_mask()),
-            machine::MSTATEEN1..=machine::MSTATEEN3 => {
-                (addr, value & stateen::MSTATEEN_HIGH_WRITABLE)
+            hypervisor::HGEIE => (hypervisor::HGEIE, 0),
+            hypervisor::HIP => {
+                let current = self.stored(hypervisor::HVIP);
+                (hypervisor::HVIP, (current & !VSSI_BIT) | (value & VSSI_BIT))
             }
-            supervisor::SSTATEEN0 => (
-                addr,
-                value & self.sstateen0_writable_mask() & self.csrs.mstateen[0],
+            hypervisor::HVIP => (hypervisor::HVIP, value & VIRTUAL_SUPERVISOR_INTERRUPTS),
+            hypervisor::HENVCFG => (hypervisor::HENVCFG, self.legal_henvcfg(old, value)),
+            hypervisor::HGATP => (hypervisor::HGATP, self.legal_hgatp(old, value)),
+            hypervisor::HSTATEEN0 => (
+                hypervisor::HSTATEEN0,
+                value & self.mstateen0_writable_mask() & self.csrs.mstateen[0],
             ),
-            supervisor::SSTATEEN1..=supervisor::SSTATEEN3 => (addr, 0),
-            machine::MIE => (addr, value & (sup_int_mask | MACHINE_LINE_BITS)),
+            hypervisor::HSTATEEN1..=hypervisor::HSTATEEN3 => {
+                let idx = (resolved - hypervisor::HSTATEEN0) as usize;
+                (resolved, value & stateen::SE_HIGH & self.csrs.mstateen[idx])
+            }
+            virtualization::VSIE => {
+                let deleg = self.csrs.hideleg & VIRTUAL_SUPERVISOR_INTERRUPTS;
+                let current = self.stored(machine::MIE);
+                (machine::MIE, (current & !deleg) | ((value << 1) & deleg))
+            }
+            virtualization::VSIP => {
+                let deleg = self.csrs.hideleg & VSSI_BIT;
+                let current = self.stored(hypervisor::HVIP);
+                (
+                    hypervisor::HVIP,
+                    (current & !deleg) | ((value << 1) & deleg),
+                )
+            }
+            // Writable counter-enable bits (`CY`, `TM`, `IR`, plus `HPM3..31` with `Sscofpmf`).
+            machine::MCOUNTEREN | supervisor::SCOUNTEREN | hypervisor::HCOUNTEREN => {
+                (resolved, value & self.writable_counteren_mask())
+            }
+            machine::MCOUNTINHIBIT => (resolved, value & MCOUNTINHIBIT_MASK),
+            machine::MHPMEVENT3..=machine::MHPMEVENT31 => {
+                (resolved, value & self.writable_mhpmevent_mask())
+            }
+            machine::MSTATEEN0 => (resolved, value & self.mstateen0_writable_mask()),
+            machine::MSTATEEN1..=machine::MSTATEEN3 => (
+                resolved,
+                value
+                    & if self.hypervisor {
+                        stateen::SE_HIGH
+                    } else {
+                        stateen::MSTATEEN_HIGH_WRITABLE
+                    },
+            ),
+            supervisor::SSTATEEN0 => {
+                let mut mask = self.sstateen0_writable_mask() & self.csrs.mstateen[0];
+                if virtualized {
+                    mask &= self.csrs.hstateen[0];
+                }
+                (resolved, value & mask)
+            }
+            supervisor::SSTATEEN1..=supervisor::SSTATEEN3 => (resolved, 0),
+            machine::MIE => (resolved, value & (sup_int_mask | MACHINE_LINE_BITS)),
             machine::MIP => {
                 // While Sstc is active (`menvcfg.STCE == 1`), `mip.STIP` is
                 // read-only and driven solely by `time >= stimecmp` (Sstc §2.1).
-                let writable = if self.sstc_enabled() {
+                // `mip.VSTIP` and `mip.VSEIP` are also read-only in `mip`.
+                let mut writable = if self.sstc_enabled() {
                     sup_int_mask & !STIP_BIT
                 } else {
                     sup_int_mask
                 };
-                (addr, (value & writable) | (old & !writable))
+                if self.hypervisor {
+                    writable &= !(VSTI_BIT | VSEI_BIT);
+                }
+                let prev = self.mip_software_bits();
+                (resolved, (value & writable) | (prev & !writable))
             }
             supervisor::SIE => {
                 let delegated = self.stored(machine::MIDELEG) & sup_int_mask;
@@ -1514,31 +2293,13 @@ impl CsrFile {
             }
             // xepc clears bit 0 always, and bit 1 only under IALIGN=32
             // (contract D5).
-            machine::MEPC | supervisor::SEPC => (addr, value & self.epc_mask()),
-            machine::MTVEC | supervisor::STVEC => {
-                // MODE is WARL over Direct (0) and Vectored (1).
-                let mode = if value & 0b11 <= 1 {
-                    value & 0b11
-                } else {
-                    old & 0b11
-                };
-                (addr, (value & !0b11) | mode)
+            machine::MEPC | supervisor::SEPC | virtualization::VSEPC => {
+                (resolved, value & self.epc_mask())
             }
-            supervisor::SATP => {
-                use crate::isa::MaxPagingMode;
-                let supported = match value >> 60 {
-                    SATP_MODE_BARE | SATP_MODE_SV39 => true,
-                    SATP_MODE_SV48 => self.max_paging_mode >= MaxPagingMode::Sv48,
-                    SATP_MODE_SV57 => self.max_paging_mode >= MaxPagingMode::Sv57,
-                    _ => false,
-                };
-                if supported {
-                    (addr, value & !SATP_ASID_MASK)
-                } else {
-                    // An unsupported MODE leaves the whole register unchanged (Privileged Spec §11.1.1).
-                    (addr, old)
-                }
+            machine::MTVEC | supervisor::STVEC | virtualization::VSTVEC => {
+                (resolved, self.legal_tvec(old, value))
             }
+            supervisor::SATP | virtualization::VSATP => (resolved, self.legal_satp(old, value)),
             machine::MENVCFG => {
                 let mut mask = if self.rva23_scalar {
                     envcfg::MENVCFG_WRITABLE | envcfg::CBO_MASK | envcfg::PBMTE
@@ -1557,7 +2318,7 @@ impl CsrFile {
                 if self.pointer_masking && ((value & envcfg::PMM) >> envcfg::PMM_SHIFT) == 0b01 {
                     next = (next & !envcfg::PMM) | (old & envcfg::PMM);
                 }
-                (addr, next)
+                (resolved, next)
             }
             supervisor::SENVCFG => {
                 let mut mask = if self.rva23_scalar {
@@ -1576,7 +2337,7 @@ impl CsrFile {
                 if self.pointer_masking && ((value & envcfg::PMM) >> envcfg::PMM_SHIFT) == 0b01 {
                     next = (next & !envcfg::PMM) | (old & envcfg::PMM);
                 }
-                (addr, next)
+                (resolved, next)
             }
             machine::PMPCFG0 | machine::PMPCFG2 if self.pmp_entries.is_enabled() => {
                 let mut next_cfg = 0u64;
@@ -1596,22 +2357,22 @@ impl CsrFile {
                     };
                     next_cfg |= u64::from(new_byte) << shift;
                 }
-                (addr, next_cfg)
+                (resolved, next_cfg)
             }
             machine::PMPADDR0..=machine::PMPADDR15 if self.pmp_entries.is_enabled() => {
-                let idx = (addr - machine::PMPADDR0) as usize;
+                let idx = (resolved - machine::PMPADDR0) as usize;
                 let locked_self = (self.csrs.pmp.entry_cfg(idx) & pmpcfg::L) != 0;
                 let locked_next_tor = idx + 1 < 16 && {
                     let next_cfg = self.csrs.pmp.entry_cfg(idx + 1);
                     (next_cfg & (pmpcfg::L | pmpcfg::A_MASK)) == (pmpcfg::L | pmpcfg::A_TOR)
                 };
                 if locked_self || locked_next_tor {
-                    (addr, old)
+                    (resolved, old)
                 } else {
-                    (addr, value & PMPADDR_MASK)
+                    (resolved, value & PMPADDR_MASK)
                 }
             }
-            _ => (addr, value),
+            _ => (resolved, value),
         }
     }
 
@@ -1652,9 +2413,12 @@ impl CsrFile {
         self.privilege
     }
 
-    /// Set privilege mode
+    /// Set privilege mode (entering M-mode always clears virtualization `V`).
     pub fn set_privilege(&mut self, mode: PrivilegeMode) {
         self.privilege = mode;
+        if mode == PrivilegeMode::Machine {
+            self.virtualized = false;
+        }
     }
 
     /// Get minimum required privilege for CSR access (bits [9:8])
@@ -1667,23 +2431,101 @@ impl CsrFile {
         }
     }
 
-    /// Check if `privilege` can access CSR (centralized architectural gate, ADR-0005 §2.3.2).
-    pub(crate) fn check_privilege_at(
+    /// Check if `(privilege, virtualized)` can access CSR `addr` (centralized
+    /// architectural gate, ADR-0005 §2.3.2 & Hypervisor §18.1 / §18.6).
+    pub(crate) fn check_privilege_at_mode(
         &self,
         privilege: PrivilegeMode,
+        virtualized: bool,
         addr: u16,
+        is_write: bool,
     ) -> Result<(), CsrError> {
-        // Hypervisor/VS CSR space (addr[9:8] == 0b10) is unavailable until H-mode is implemented.
-        if ((addr >> 8) & 0b11) == 0b10 {
+        let v = self.hypervisor && privilege != PrivilegeMode::Machine && virtualized;
+        // Hypervisor/VS CSR space (addr[9:8] == 0b10) exists only for implemented CSRs when H is enabled.
+        if ((addr >> 8) & 0b11) == 0b10 && !self.is_implemented_hypervisor_or_vs_csr(addr) {
             return Err(CsrError::InvalidAddress(addr));
         }
+        if !self.hypervisor && matches!(addr, machine::MTINST | machine::MTVAL2) {
+            return Err(CsrError::InvalidAddress(addr));
+        }
+        // In V=1, writing a read-only CSR is never HS-qualified -> IllegalInstruction (ReadOnly).
+        if v && is_write && CsrPermission::from_address(addr) == CsrPermission::ReadOnly {
+            return Err(CsrError::ReadOnly(addr));
+        }
+
+        if ((addr >> 8) & 0b11) == 0b10 {
+            if !v {
+                if privilege == PrivilegeMode::User {
+                    return Err(CsrError::PrivilegeViolation(addr));
+                }
+                if privilege == PrivilegeMode::Supervisor {
+                    if self.ssstateen {
+                        if addr == hypervisor::HENVCFG
+                            && (self.csrs.mstateen[0] & stateen::ENVCFG) == 0
+                        {
+                            return Err(CsrError::PrivilegeViolation(addr));
+                        }
+                        if (hypervisor::HSTATEEN0..=hypervisor::HSTATEEN3).contains(&addr) {
+                            let idx = (addr - hypervisor::HSTATEEN0) as usize;
+                            if (self.csrs.mstateen[idx] & stateen::SE0) == 0 {
+                                return Err(CsrError::PrivilegeViolation(addr));
+                            }
+                        }
+                    }
+                    if addr == hypervisor::HGATP && (self.mstatus() & mstatus::TVM) != 0 {
+                        return Err(CsrError::PrivilegeViolation(addr));
+                    }
+                }
+                return Ok(());
+            } else {
+                // V=1 (VS or VU): M-mode stateen blocks raise IllegalInstruction (2);
+                // all other H/VS CSR accesses are HS-qualified and raise VirtualInstruction (22).
+                if self.ssstateen {
+                    if addr == hypervisor::HENVCFG && (self.csrs.mstateen[0] & stateen::ENVCFG) == 0
+                    {
+                        return Err(CsrError::PrivilegeViolation(addr));
+                    }
+                    if (hypervisor::HSTATEEN0..=hypervisor::HSTATEEN3).contains(&addr) {
+                        let idx = (addr - hypervisor::HSTATEEN0) as usize;
+                        if (self.csrs.mstateen[idx] & stateen::SE0) == 0 {
+                            return Err(CsrError::PrivilegeViolation(addr));
+                        }
+                    }
+                }
+                return Err(CsrError::VirtualInstruction(addr));
+            }
+        }
+
         let required = Self::get_required_privilege(addr);
         if (privilege as u8) < (required as u8) {
+            if v && required == PrivilegeMode::Supervisor {
+                if !self.is_implemented_s_csr(addr) {
+                    return Err(CsrError::InvalidAddress(addr));
+                }
+                if self.ssstateen {
+                    if addr == supervisor::SENVCFG && (self.csrs.mstateen[0] & stateen::ENVCFG) == 0
+                    {
+                        return Err(CsrError::PrivilegeViolation(addr));
+                    }
+                    if (supervisor::SSTATEEN0..=supervisor::SSTATEEN3).contains(&addr) {
+                        let idx = (addr - supervisor::SSTATEEN0) as usize;
+                        if (self.csrs.mstateen[idx] & stateen::SE0) == 0 {
+                            return Err(CsrError::PrivilegeViolation(addr));
+                        }
+                    }
+                }
+                if addr == supervisor::STIMECMP {
+                    const TM_BIT: u64 = 1 << 1;
+                    if !self.sstc_enabled() || (self.csrs.mcounteren & TM_BIT) == 0 {
+                        return Err(CsrError::PrivilegeViolation(addr));
+                    }
+                }
+                return Err(CsrError::VirtualInstruction(addr));
+            }
             return Err(CsrError::PrivilegeViolation(addr));
         }
-        // Zicntr / HPM counter gating (Privileged §3.1.11, §4.1.7):
-        // M-mode is always permitted; S-mode requires the matching bit in
-        // `mcounteren`; U-mode requires it in both `mcounteren` and `scounteren`.
+
+        // Zicntr / HPM counter gating (Privileged §3.1.11, §4.1.7, §18.2.8):
         if matches!(
             addr,
             unprivileged::CYCLE | unprivileged::TIME | unprivileged::INSTRET
@@ -1691,50 +2533,106 @@ impl CsrFile {
             && (unprivileged::HPMCOUNTER3..=unprivileged::HPMCOUNTER31).contains(&addr))
         {
             let bit = 1u64 << (addr - unprivileged::CYCLE);
-            let allowed = match privilege {
-                PrivilegeMode::Machine => true,
-                PrivilegeMode::Supervisor => (self.csrs.mcounteren & bit) != 0,
-                PrivilegeMode::User => (self.csrs.mcounteren & self.csrs.scounteren & bit) != 0,
-            };
-            if !allowed {
-                return Err(CsrError::PrivilegeViolation(addr));
+            match (privilege, v) {
+                (PrivilegeMode::Machine, _) => {}
+                (PrivilegeMode::Supervisor, false) => {
+                    if (self.csrs.mcounteren & bit) == 0 {
+                        return Err(CsrError::PrivilegeViolation(addr));
+                    }
+                }
+                (PrivilegeMode::User, false) => {
+                    if (self.csrs.mcounteren & self.csrs.scounteren & bit) == 0 {
+                        return Err(CsrError::PrivilegeViolation(addr));
+                    }
+                }
+                (PrivilegeMode::Supervisor, true) => {
+                    if (self.csrs.mcounteren & bit) == 0 {
+                        return Err(CsrError::PrivilegeViolation(addr));
+                    }
+                    if (self.csrs.hcounteren & bit) == 0 {
+                        return Err(CsrError::VirtualInstruction(addr));
+                    }
+                }
+                (PrivilegeMode::User, true) => {
+                    if (self.csrs.mcounteren & bit) == 0 {
+                        return Err(CsrError::PrivilegeViolation(addr));
+                    }
+                    if (self.csrs.hcounteren & self.csrs.scounteren & bit) == 0 {
+                        return Err(CsrError::VirtualInstruction(addr));
+                    }
+                }
             }
         }
+
         // Smstateen/Ssstateen gating when enabled:
-        // - `mstateen0.ENVCFG == 0` blocks S-mode access to `senvcfg`.
-        // - `mstateen[i].SE0 == 0` blocks S-mode access to `sstateen[i]`.
         if self.ssstateen && privilege == PrivilegeMode::Supervisor {
-            if addr == supervisor::SENVCFG && (self.csrs.mstateen[0] & stateen::ENVCFG) == 0 {
-                return Err(CsrError::PrivilegeViolation(addr));
+            if addr == supervisor::SENVCFG {
+                if (self.csrs.mstateen[0] & stateen::ENVCFG) == 0 {
+                    return Err(CsrError::PrivilegeViolation(addr));
+                }
+                if v && (self.csrs.hstateen[0] & stateen::ENVCFG) == 0 {
+                    return Err(CsrError::VirtualInstruction(addr));
+                }
             }
             if (supervisor::SSTATEEN0..=supervisor::SSTATEEN3).contains(&addr) {
                 let idx = (addr - supervisor::SSTATEEN0) as usize;
                 if (self.csrs.mstateen[idx] & stateen::SE0) == 0 {
                     return Err(CsrError::PrivilegeViolation(addr));
                 }
+                if v && (self.csrs.hstateen[idx] & stateen::SE0) == 0 {
+                    return Err(CsrError::VirtualInstruction(addr));
+                }
             }
         }
-        // Sstc §2.1: S-mode access to `stimecmp` requires both
-        // `menvcfg.STCE == 1` and `mcounteren.TM == 1`. M-mode is always allowed.
+
+        // Sstc §2.1 & Hypervisor §18.2.9:
         if addr == supervisor::STIMECMP && privilege == PrivilegeMode::Supervisor {
             const TM_BIT: u64 = 1 << 1;
             if !self.sstc_enabled() || (self.csrs.mcounteren & TM_BIT) == 0 {
                 return Err(CsrError::PrivilegeViolation(addr));
             }
+            if v && ((self.csrs.henvcfg & envcfg::STCE) == 0
+                || (self.csrs.hcounteren & TM_BIT) == 0)
+            {
+                return Err(CsrError::VirtualInstruction(addr));
+            }
         }
-        // TVM = 1 makes an S-mode access to satp illegal.
-        if addr == supervisor::SATP
-            && privilege == PrivilegeMode::Supervisor
-            && self.mstatus() & mstatus::TVM != 0
-        {
-            return Err(CsrError::PrivilegeViolation(addr));
+
+        // TVM / VTVM gating on satp / vsatp:
+        if addr == supervisor::SATP && privilege == PrivilegeMode::Supervisor {
+            if v {
+                if (self.csrs.hstatus & hstatus::VTVM) != 0 {
+                    return Err(CsrError::VirtualInstruction(addr));
+                }
+            } else if (self.mstatus() & mstatus::TVM) != 0 {
+                return Err(CsrError::PrivilegeViolation(addr));
+            }
         }
         Ok(())
     }
 
-    /// Check if current privilege can access CSR (centralized architectural gate, ADR-0005 §2.3.2).
+    /// Check if `privilege` can access CSR (centralized architectural gate, ADR-0005 §2.3.2).
+    #[allow(dead_code)]
+    pub(crate) fn check_privilege_at(
+        &self,
+        privilege: PrivilegeMode,
+        addr: u16,
+    ) -> Result<(), CsrError> {
+        self.check_privilege_at_mode(privilege, false, addr, false)
+    }
+
+    /// Check if current `(privilege, virtualized)` can access CSR.
     pub(crate) fn check_privilege(&self, addr: u16) -> Result<(), CsrError> {
-        self.check_privilege_at(self.privilege, addr)
+        self.check_privilege_at_mode(self.privilege, self.virtualized, addr, false)
+    }
+
+    /// Check if current `(privilege, virtualized)` can read/write CSR.
+    pub(crate) fn check_privilege_with_write(
+        &self,
+        addr: u16,
+        is_write: bool,
+    ) -> Result<(), CsrError> {
+        self.check_privilege_at_mode(self.privilege, self.virtualized, addr, is_write)
     }
 
     /// The whole `mstatus` register, independent of the current privilege.
@@ -1755,6 +2653,16 @@ impl CsrFile {
         if self.sstc_enabled() {
             value = (value & !STIP_BIT) | (u64::from(self.time >= self.csrs.stimecmp) * STIP_BIT);
         }
+        if self.hypervisor {
+            value = (value & !VIRTUAL_SUPERVISOR_INTERRUPTS)
+                | (self.csrs.hvip & VIRTUAL_SUPERVISOR_INTERRUPTS);
+            if self.vsstc_enabled() {
+                let vtime = self.time.wrapping_add(self.csrs.htimedelta);
+                if vtime >= self.csrs.vstimecmp {
+                    value |= VSTI_BIT;
+                }
+            }
+        }
         value
     }
 
@@ -1770,53 +2678,170 @@ impl CsrFile {
         self.rva23_scalar
     }
 
-    /// True when `Svpbmt` is active (`Rva23Scalar` profile and `menvcfg.PBMTE == 1`).
+    /// True when `Svpbmt` is active (`menvcfg.PBMTE == 1`, and `henvcfg.PBMTE == 1` under `V=1`).
     #[inline]
     pub(crate) fn svpbmt_enabled(&self) -> bool {
-        self.rva23_scalar && (self.csrs.menvcfg & envcfg::PBMTE) != 0
+        self.rva23_scalar
+            && (self.csrs.menvcfg & envcfg::PBMTE) != 0
+            && (!self.virtualized || (self.csrs.henvcfg & envcfg::PBMTE) != 0)
     }
 
-    /// True when `cbo.zero` (`Zicboz`) is permitted in the current privilege mode.
+    /// True when VS-stage Sstc is enabled (`hypervisor && menvcfg.STCE == 1 && henvcfg.STCE == 1`).
     #[inline]
-    pub(crate) fn cbo_zero_allowed(&self) -> bool {
-        match self.privilege {
-            PrivilegeMode::Machine => true,
-            PrivilegeMode::Supervisor => (self.csrs.menvcfg & envcfg::CBZE) != 0,
-            PrivilegeMode::User => {
-                (self.csrs.menvcfg & envcfg::CBZE) != 0 && (self.csrs.senvcfg & envcfg::CBZE) != 0
+    pub(crate) fn vsstc_enabled(&self) -> bool {
+        self.hypervisor && self.sstc_enabled() && (self.csrs.henvcfg & envcfg::STCE) != 0
+    }
+
+    /// The `hstatus` register value.
+    #[inline]
+    pub(crate) fn hstatus(&self) -> u64 {
+        self.csrs.hstatus
+    }
+
+    /// The `hedeleg` register value.
+    #[inline]
+    pub(crate) fn hedeleg(&self) -> u64 {
+        self.csrs.hedeleg
+    }
+
+    /// The `hideleg` register value.
+    #[inline]
+    pub(crate) fn hideleg(&self) -> u64 {
+        self.csrs.hideleg
+    }
+
+    /// The `htimedelta` register value.
+    #[inline]
+    pub(crate) fn htimedelta(&self) -> u64 {
+        self.csrs.htimedelta
+    }
+
+    /// The `vstimecmp` register value.
+    #[inline]
+    pub(crate) fn vstimecmp(&self) -> u64 {
+        self.csrs.vstimecmp
+    }
+
+    /// The `vsstatus` register value.
+    #[inline]
+    pub(crate) fn vsstatus(&self) -> u64 {
+        self.csrs.vsstatus
+    }
+
+    /// Checks whether `cbo.zero` (`Zicboz`) is permitted in the current `(privilege, virtualized)` mode.
+    #[inline]
+    pub(crate) fn check_cbo_zero(&self, addr_tval: u16) -> Result<(), CsrError> {
+        match (self.privilege, self.virtualized) {
+            (PrivilegeMode::Machine, _) => Ok(()),
+            (PrivilegeMode::Supervisor, false) => {
+                if (self.csrs.menvcfg & envcfg::CBZE) != 0 {
+                    Ok(())
+                } else {
+                    Err(CsrError::PrivilegeViolation(addr_tval))
+                }
+            }
+            (PrivilegeMode::User, false) => {
+                if (self.csrs.menvcfg & self.csrs.senvcfg & envcfg::CBZE) != 0 {
+                    Ok(())
+                } else {
+                    Err(CsrError::PrivilegeViolation(addr_tval))
+                }
+            }
+            (PrivilegeMode::Supervisor, true) => {
+                if (self.csrs.menvcfg & envcfg::CBZE) == 0 {
+                    Err(CsrError::PrivilegeViolation(addr_tval))
+                } else if (self.csrs.henvcfg & envcfg::CBZE) == 0 {
+                    Err(CsrError::VirtualInstruction(addr_tval))
+                } else {
+                    Ok(())
+                }
+            }
+            (PrivilegeMode::User, true) => {
+                if (self.csrs.menvcfg & envcfg::CBZE) == 0 {
+                    Err(CsrError::PrivilegeViolation(addr_tval))
+                } else if (self.csrs.henvcfg & self.csrs.senvcfg & envcfg::CBZE) == 0 {
+                    Err(CsrError::VirtualInstruction(addr_tval))
+                } else {
+                    Ok(())
+                }
             }
         }
     }
 
-    /// True when `cbo.clean` / `cbo.flush` (`Zicbom`) is permitted in the current privilege mode.
+    /// Checks whether `cbo.clean`/`cbo.flush` (`Zicbom`) is permitted in the current `(privilege, virtualized)` mode.
     #[inline]
-    pub(crate) fn cbo_clean_flush_allowed(&self) -> bool {
-        match self.privilege {
-            PrivilegeMode::Machine => true,
-            PrivilegeMode::Supervisor => (self.csrs.menvcfg & envcfg::CBCFE) != 0,
-            PrivilegeMode::User => {
-                (self.csrs.menvcfg & envcfg::CBCFE) != 0 && (self.csrs.senvcfg & envcfg::CBCFE) != 0
+    pub(crate) fn check_cbo_clean_flush(&self, addr_tval: u16) -> Result<(), CsrError> {
+        match (self.privilege, self.virtualized) {
+            (PrivilegeMode::Machine, _) => Ok(()),
+            (PrivilegeMode::Supervisor, false) => {
+                if (self.csrs.menvcfg & envcfg::CBCFE) != 0 {
+                    Ok(())
+                } else {
+                    Err(CsrError::PrivilegeViolation(addr_tval))
+                }
+            }
+            (PrivilegeMode::User, false) => {
+                if (self.csrs.menvcfg & self.csrs.senvcfg & envcfg::CBCFE) != 0 {
+                    Ok(())
+                } else {
+                    Err(CsrError::PrivilegeViolation(addr_tval))
+                }
+            }
+            (PrivilegeMode::Supervisor, true) => {
+                if (self.csrs.menvcfg & envcfg::CBCFE) == 0 {
+                    Err(CsrError::PrivilegeViolation(addr_tval))
+                } else if (self.csrs.henvcfg & envcfg::CBCFE) == 0 {
+                    Err(CsrError::VirtualInstruction(addr_tval))
+                } else {
+                    Ok(())
+                }
+            }
+            (PrivilegeMode::User, true) => {
+                if (self.csrs.menvcfg & envcfg::CBCFE) == 0 {
+                    Err(CsrError::PrivilegeViolation(addr_tval))
+                } else if (self.csrs.henvcfg & self.csrs.senvcfg & envcfg::CBCFE) == 0 {
+                    Err(CsrError::VirtualInstruction(addr_tval))
+                } else {
+                    Ok(())
+                }
             }
         }
     }
 
     /// Resolves `cbo.inval` (`Zicbom`) permission and flush-vs-invalidate mode for the
-    /// current privilege mode; returns `None` when `cbo.inval` must raise `IllegalInstruction`.
+    /// current `(privilege, virtualized)` mode.
     #[inline]
-    pub(crate) fn cbo_inval_mode(&self) -> Option<CboInvalMode> {
+    pub(crate) fn check_cbo_inval(&self, addr_tval: u16) -> Result<CboInvalMode, CsrError> {
         let m_cbie = (self.csrs.menvcfg & envcfg::CBIE) >> envcfg::CBIE_SHIFT;
+        let h_cbie = (self.csrs.henvcfg & envcfg::CBIE) >> envcfg::CBIE_SHIFT;
         let s_cbie = (self.csrs.senvcfg & envcfg::CBIE) >> envcfg::CBIE_SHIFT;
-        match self.privilege {
-            PrivilegeMode::Machine => Some(CboInvalMode::Inval),
-            PrivilegeMode::Supervisor => match m_cbie {
-                0b01 => Some(CboInvalMode::Flush),
-                0b11 => Some(CboInvalMode::Inval),
-                _ => None,
+        match (self.privilege, self.virtualized) {
+            (PrivilegeMode::Machine, _) => Ok(CboInvalMode::Inval),
+            (PrivilegeMode::Supervisor, false) => match m_cbie {
+                0b01 => Ok(CboInvalMode::Flush),
+                0b11 => Ok(CboInvalMode::Inval),
+                _ => Err(CsrError::PrivilegeViolation(addr_tval)),
             },
-            PrivilegeMode::User => match (m_cbie, s_cbie) {
-                (0b00, _) | (_, 0b00) | (0b10, _) | (_, 0b10) => None,
-                (0b01, _) | (_, 0b01) => Some(CboInvalMode::Flush),
-                _ => Some(CboInvalMode::Inval),
+            (PrivilegeMode::User, false) => match (m_cbie, s_cbie) {
+                (0b00, _) | (_, 0b00) | (0b10, _) | (_, 0b10) => {
+                    Err(CsrError::PrivilegeViolation(addr_tval))
+                }
+                (0b01, _) | (_, 0b01) => Ok(CboInvalMode::Flush),
+                _ => Ok(CboInvalMode::Inval),
+            },
+            (PrivilegeMode::Supervisor, true) => match (m_cbie, h_cbie) {
+                (0b00, _) | (0b10, _) => Err(CsrError::PrivilegeViolation(addr_tval)),
+                (_, 0b00) | (_, 0b10) => Err(CsrError::VirtualInstruction(addr_tval)),
+                (0b01, _) | (_, 0b01) => Ok(CboInvalMode::Flush),
+                _ => Ok(CboInvalMode::Inval),
+            },
+            (PrivilegeMode::User, true) => match (m_cbie, h_cbie, s_cbie) {
+                (0b00, _, _) | (0b10, _, _) => Err(CsrError::PrivilegeViolation(addr_tval)),
+                (_, 0b00, _) | (_, 0b10, _) | (_, _, 0b00) | (_, _, 0b10) => {
+                    Err(CsrError::VirtualInstruction(addr_tval))
+                }
+                (0b01, _, _) | (_, 0b01, _) | (_, _, 0b01) => Ok(CboInvalMode::Flush),
+                _ => Ok(CboInvalMode::Inval),
             },
         }
     }
@@ -1843,7 +2868,7 @@ impl CsrFile {
     /// not the SEIP value a read returns (privileged §3.1.9).
     fn rmw_base(&self, addr: u16, observed: u64) -> u64 {
         if addr == machine::MIP {
-            self.csrs.mip
+            self.mip_software_bits()
         } else {
             observed
         }
@@ -1855,10 +2880,14 @@ impl CsrFile {
         self.csrs.mie
     }
 
-    /// The whole `satp` register, independent of the current privilege.
+    /// The active `satp` (when `V == false`) or `vsatp` (when `V == true`).
     #[inline]
     pub(crate) fn satp(&self) -> u64 {
-        self.csrs.satp
+        if self.virtualized {
+            self.csrs.vsatp
+        } else {
+            self.csrs.satp
+        }
     }
 
     /// Monotonic translation-control CSR epoch, incremented on `satp` writes
@@ -1873,13 +2902,46 @@ impl CsrFile {
     pub(crate) fn set_mstatus(&mut self, value: u64) {
         let old_value = self.csrs.mstatus;
         let new_value = self.legal_mstatus(old_value, value);
-        if (old_value ^ new_value) & mstatus::TRANSLATION_CONTROL_MASK != 0 {
+        if (old_value ^ new_value) & (mstatus::TRANSLATION_CONTROL_MASK | mstatus::MPV) != 0 {
             self.translation_epoch = self.translation_epoch.wrapping_add(1);
         }
         self.csrs.mstatus = new_value;
         if let Some(writes) = &mut self.observed_writes {
             writes.push(CsrAccess {
                 addr: machine::MSTATUS,
+                old_value: Some(old_value),
+                new_value,
+                wrote: true,
+            });
+        }
+    }
+
+    /// Write `vsstatus` as a Hart-owned transition (VS trap entry or `V=1` `sret`).
+    pub(crate) fn set_vsstatus(&mut self, value: u64) {
+        let old_value = self.csrs.vsstatus;
+        let new_value = self.legal_vsstatus(old_value, value);
+        if (old_value ^ new_value) & (mstatus::SUM | mstatus::MXR) != 0 {
+            self.translation_epoch = self.translation_epoch.wrapping_add(1);
+        }
+        self.csrs.vsstatus = new_value;
+        if let Some(writes) = &mut self.observed_writes {
+            writes.push(CsrAccess {
+                addr: virtualization::VSSTATUS,
+                old_value: Some(old_value),
+                new_value,
+                wrote: true,
+            });
+        }
+    }
+
+    /// Write `hstatus` as a Hart-owned transition (HS trap entry or `sret`).
+    pub(crate) fn set_hstatus(&mut self, value: u64) {
+        let old_value = self.csrs.hstatus;
+        let new_value = self.legal_hstatus(value);
+        self.csrs.hstatus = new_value;
+        if let Some(writes) = &mut self.observed_writes {
+            writes.push(CsrAccess {
+                addr: hypervisor::HSTATUS,
                 old_value: Some(old_value),
                 new_value,
                 wrote: true,
@@ -1906,30 +2968,42 @@ impl CsrFile {
     /// M-mode CSR read. The halted hart's privilege is not consulted, and
     /// this path does not trap.
     pub fn read_as_machine(&self, addr: u16) -> Result<u64, CsrError> {
-        self.view_at(PrivilegeMode::Machine, addr)
+        self.view_at_mode(PrivilegeMode::Machine, false, addr)
             .ok_or(CsrError::InvalidAddress(addr))
     }
 
-    /// Read a base CSR at `privilege` after privilege checking (internal helper for `read_csr_parts`).
+    /// Read a base CSR at `(privilege, virtualized)` after privilege checking (internal helper).
+    pub(crate) fn read_at_unchecked_mode(
+        &self,
+        privilege: PrivilegeMode,
+        virtualized: bool,
+        addr: u16,
+    ) -> Result<u64, CsrError> {
+        self.view_at_mode(privilege, virtualized, addr)
+            .ok_or(CsrError::InvalidAddress(addr))
+    }
+
+    /// Read a base CSR at `privilege` after privilege checking.
+    #[allow(dead_code)]
     pub(crate) fn read_at_unchecked(
         &self,
         privilege: PrivilegeMode,
         addr: u16,
     ) -> Result<u64, CsrError> {
-        self.view_at(privilege, addr)
-            .ok_or(CsrError::InvalidAddress(addr))
+        self.read_at_unchecked_mode(privilege, false, addr)
     }
 
     /// Architectural CSR read for base CSRs (for Zicsr instructions).
     fn read_arch(&mut self, addr: u16) -> Result<u64, CsrError> {
-        self.check_privilege(addr)?;
+        self.check_privilege_with_write(addr, false)?;
         self.view(addr).ok_or(CsrError::InvalidAddress(addr))
     }
 
     /// Write CSR value
     pub fn write(&mut self, addr: u16, value: u64) -> Result<(), CsrError> {
-        self.check_privilege(addr)?;
-        self.write_as_machine(addr, value)
+        self.check_privilege_with_write(addr, true)?;
+        self.write_inner_mode(self.virtualized, addr, value, true)
+            .map(|_| ())
     }
 
     /// Write a CSR as an M-mode abstract access.
@@ -1938,7 +3012,7 @@ impl CsrFile {
     /// read-only and unimplemented-address failures, and legalizes a write
     /// that M-mode could retire. Does not trap and does not change privilege.
     pub fn write_as_machine(&mut self, addr: u16, value: u64) -> Result<(), CsrError> {
-        self.write_inner(addr, value, true).map(|_| ())
+        self.write_inner_mode(false, addr, value, true).map(|_| ())
     }
 
     /// Records translation/fast-cache invalidation epochs triggered by a standard CSR write.
@@ -1946,11 +3020,18 @@ impl CsrFile {
         let pmp_changed = self.is_pmp_csr(target) && self.csrs.get(target) != Some(legal);
         let pmm_changed = (target == machine::MENVCFG
             && (self.csrs.menvcfg ^ legal) & envcfg::PMM != 0)
-            || (target == supervisor::SENVCFG && (self.csrs.senvcfg ^ legal) & envcfg::PMM != 0);
+            || (target == supervisor::SENVCFG && (self.csrs.senvcfg ^ legal) & envcfg::PMM != 0)
+            || (target == hypervisor::HENVCFG && (self.csrs.henvcfg ^ legal) & envcfg::PMM != 0);
         if target == supervisor::SATP
+            || target == virtualization::VSATP
+            || target == hypervisor::HGATP
             || (target == machine::MSTATUS
-                && (self.csrs.mstatus ^ legal) & mstatus::TRANSLATION_CONTROL_MASK != 0)
+                && (self.csrs.mstatus ^ legal) & (mstatus::TRANSLATION_CONTROL_MASK | mstatus::MPV)
+                    != 0)
+            || (target == virtualization::VSSTATUS
+                && (self.csrs.vsstatus ^ legal) & (mstatus::SUM | mstatus::MXR) != 0)
             || (target == machine::MENVCFG && (self.csrs.menvcfg ^ legal) & envcfg::PBMTE != 0)
+            || (target == hypervisor::HENVCFG && (self.csrs.henvcfg ^ legal) & envcfg::PBMTE != 0)
             || pmp_changed
             || pmm_changed
         {
@@ -1966,22 +3047,29 @@ impl CsrFile {
 
     /// Internal write path returning the WARL-legalized `new_value` directly without a post-write
     /// re-read (ADR-0005 §2.3.3).
-    ///
-    /// When `record_old` is `true`, `old_value` is captured for observation; when `false`
-    /// (`CSRRW[I] rd == x0`), zero reads are performed and `old_value` is recorded as `None`.
-    fn write_inner(&mut self, addr: u16, value: u64, record_old: bool) -> Result<u64, CsrError> {
+    fn write_inner_mode(
+        &mut self,
+        virtualized: bool,
+        addr: u16,
+        value: u64,
+        record_old: bool,
+    ) -> Result<u64, CsrError> {
         // Check if CSR is read-only before looking up its storage.
         if CsrPermission::from_address(addr) == CsrPermission::ReadOnly {
             return Err(CsrError::ReadOnly(addr));
         }
 
-        let old_val = self.view(addr).ok_or(CsrError::InvalidAddress(addr))?;
-        if !self.is_read_only_zero(addr) {
-            let (target, legal) = self.legalize(addr, value);
+        let v = self.hypervisor && self.privilege != PrivilegeMode::Machine && virtualized;
+        let old_val = self
+            .view_at_mode(self.privilege, v, addr)
+            .ok_or(CsrError::InvalidAddress(addr))?;
+        let resolved = self.resolve_csr_addr(v, addr);
+        if !self.is_read_only_zero(resolved) {
+            let (target, legal) = self.legalize_mode(v, addr, value);
             self.record_csr_write_side_effects(target, legal);
             self.csrs.set(target, legal);
         }
-        let new_value = self.view(addr).unwrap_or(0);
+        let new_value = self.view_at_mode(self.privilege, v, addr).unwrap_or(0);
         if let Some(writes) = &mut self.observed_writes {
             writes.push(CsrAccess {
                 addr,
@@ -2122,8 +3210,8 @@ impl CsrFile {
     /// ADR-0005 §2.3.3). Performs zero bank reads and one bank write, returning
     /// `CsrAccess { addr, old_value: None, new_value, wrote: true }`.
     pub fn write_without_read(&mut self, addr: u16, value: u64) -> Result<CsrAccess, CsrError> {
-        self.check_privilege(addr)?;
-        let new_value = self.write_inner(addr, value, false)?;
+        self.check_privilege_with_write(addr, true)?;
+        let new_value = self.write_inner_mode(self.virtualized, addr, value, false)?;
         Ok(CsrAccess {
             addr,
             old_value: None,
@@ -2137,7 +3225,7 @@ impl CsrFile {
     /// performs exactly one read followed by one write, and returns the WARL-legalized
     /// `new_value` directly without a post-write re-read.
     pub fn write_with_access(&mut self, addr: u16, value: u64) -> Result<CsrAccess, CsrError> {
-        self.check_privilege(addr)?;
+        self.check_privilege_with_write(addr, true)?;
         if CsrPermission::from_address(addr) == CsrPermission::ReadOnly {
             return Err(CsrError::ReadOnly(addr));
         }
@@ -2156,8 +3244,9 @@ impl CsrFile {
     /// issuing any extra read.
     fn write_after_read(&mut self, addr: u16, value: u64, old_value: u64) -> Result<u64, CsrError> {
         let _standard = self.view(addr).ok_or(CsrError::InvalidAddress(addr))?;
-        if !self.is_read_only_zero(addr) {
-            let (target, legal) = self.legalize(addr, value);
+        let resolved = self.resolve_csr_addr(self.virtualized, addr);
+        if !self.is_read_only_zero(resolved) {
+            let (target, legal) = self.legalize_mode(self.virtualized, addr, value);
             self.record_csr_write_side_effects(target, legal);
             self.csrs.set(target, legal);
         }
@@ -2184,7 +3273,7 @@ impl CsrFile {
         mask: u64,
         perform_write: bool,
     ) -> Result<CsrAccess, CsrError> {
-        self.check_privilege(addr)?;
+        self.check_privilege_with_write(addr, perform_write)?;
         if perform_write && CsrPermission::from_address(addr) == CsrPermission::ReadOnly {
             return Err(CsrError::ReadOnly(addr));
         }
@@ -2210,7 +3299,7 @@ impl CsrFile {
         mask: u64,
         perform_write: bool,
     ) -> Result<CsrAccess, CsrError> {
-        self.check_privilege(addr)?;
+        self.check_privilege_with_write(addr, perform_write)?;
         if perform_write && CsrPermission::from_address(addr) == CsrPermission::ReadOnly {
             return Err(CsrError::ReadOnly(addr));
         }
@@ -2431,3 +3520,7 @@ mod tests {
 #[cfg(test)]
 #[path = "stateen_sscofpmf_tests.rs"]
 mod stateen_sscofpmf_tests;
+
+#[cfg(test)]
+#[path = "hypervisor_tests.rs"]
+mod hypervisor_tests;

@@ -1037,7 +1037,12 @@ impl RiscvCore {
     /// does, and below M the bit is unreachable because every transition out
     /// of M clears it.
     pub(crate) fn translation_privilege(&self, access: AccessKind) -> PrivilegeMode {
-        let status = self.state.csr.mstatus();
+        let status = if self.state.virtualized {
+            self.state.csr.architectural_value(supervisor::SSTATUS)
+                | (self.state.csr.mstatus() & mstatus::MXR)
+        } else {
+            self.state.csr.mstatus()
+        };
         if access != AccessKind::Fetch
             && self.state.privilege == PrivilegeMode::Machine
             && status & mstatus::MPRV != 0
@@ -1142,6 +1147,7 @@ impl RiscvCore {
     #[inline]
     pub(crate) fn software_tlb_enabled(&self) -> bool {
         self.native_ram_tlb.is_some()
+            && !self.state.virtualized
             && !self.observation_demand
             && !self.debug.halted
             && self.debug_word.is_none()
@@ -1254,7 +1260,12 @@ impl RiscvCore {
         let tlb = self.software_tlb.as_deref_mut()?;
         let satp = self.state.csr.satp();
         let asid = ((satp >> 44) & 0xFFFF) as u16;
-        let status = self.state.csr.mstatus();
+        let status = if self.state.virtualized {
+            self.state.csr.architectural_value(supervisor::SSTATUS)
+                | (self.state.csr.mstatus() & mstatus::MXR)
+        } else {
+            self.state.csr.mstatus()
+        };
         let sum = status & mstatus::SUM != 0;
         let mxr = status & mstatus::MXR != 0;
         tlb.lookup(va, asid, privilege, sum, mxr, access)
@@ -1376,7 +1387,12 @@ impl RiscvCore {
                     if can_admit {
                         let satp = self.state.csr.satp();
                         let asid = ((satp >> 44) & 0xFFFF) as u16;
-                        let status = self.state.csr.mstatus();
+                        let status = if self.state.virtualized {
+                            self.state.csr.architectural_value(supervisor::SSTATUS)
+                                | (self.state.csr.mstatus() & mstatus::MXR)
+                        } else {
+                            self.state.csr.mstatus()
+                        };
                         let sum = status & mstatus::SUM != 0;
                         let mxr = status & mstatus::MXR != 0;
                         let page_shift = result
@@ -1582,7 +1598,12 @@ impl RiscvCore {
                 )
             }
         };
-        let status = self.state.csr.mstatus();
+        let status = if self.state.virtualized {
+            self.state.csr.architectural_value(supervisor::SSTATUS)
+                | (self.state.csr.mstatus() & mstatus::MXR)
+        } else {
+            self.state.csr.mstatus()
+        };
         let svpbmt_enabled = self.state.csr.svpbmt_enabled();
         let svnapot_enabled = self.state.csr.svnapot();
         let satp = self.state.csr.architectural_value(supervisor::SATP);

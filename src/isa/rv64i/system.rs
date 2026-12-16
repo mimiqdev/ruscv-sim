@@ -7,7 +7,7 @@
 //! - Trap returns: MRET, SRET, URET
 
 use crate::core::{CoreState, PrivilegeMode};
-use crate::csr::{machine, mstatus, supervisor, CsrAccess};
+use crate::csr::{hstatus, machine, mstatus, supervisor, CsrAccess};
 use crate::decode::DecodedInstruction;
 use crate::execute::ExecuteError;
 
@@ -94,32 +94,56 @@ pub fn exec_system_with_csr_access(
                     Ok(None)
                 }
                 0x105 => {
-                    // WFI retires in M, and in S with TW = 0. The machine
-                    // then waits until mip & mie is nonzero (privileged
-                    // §3.3.3). U-mode, and S with TW = 1, are illegal.
+                    // WFI traps IllegalInstruction in U-mode and when mstatus.TW=1 (in S/VS/VU);
+                    // in V=1 with TW=0 it traps VirtualInstruction in VU-mode or VS-mode when VTW=1.
                     match state.privilege {
+                        PrivilegeMode::User
+                            if state.virtualized && (state.csr.mstatus() & mstatus::TW != 0) =>
+                        {
+                            Err(ExecuteError::IllegalInstruction)
+                        }
+                        PrivilegeMode::User if state.virtualized => {
+                            Err(ExecuteError::VirtualInstruction)
+                        }
                         PrivilegeMode::User => Err(ExecuteError::IllegalInstruction),
                         PrivilegeMode::Supervisor if state.csr.mstatus() & mstatus::TW != 0 => {
                             Err(ExecuteError::IllegalInstruction)
+                        }
+                        PrivilegeMode::Supervisor
+                            if state.virtualized && (state.csr.hstatus() & hstatus::VTW != 0) =>
+                        {
+                            Err(ExecuteError::VirtualInstruction)
                         }
                         _ => Ok(None),
                     }
                 }
                 0x180 | 0x181 => {
-                    // SFENCE.W.INVAL / SFENCE.INVAL.IR (Svinval 1.0): illegal in U,
-                    // legal in M and S regardless of mstatus.TVM.
+                    // SFENCE.W.INVAL / SFENCE.INVAL.IR (Svinval 1.0): HS-qualified under V=1.
                     match state.privilege {
+                        PrivilegeMode::User if state.virtualized => {
+                            Err(ExecuteError::VirtualInstruction)
+                        }
                         PrivilegeMode::User => Err(ExecuteError::IllegalInstruction),
                         _ => Ok(None),
                     }
                 }
                 imm if imm >> 5 == 0b000_1001 || imm >> 5 == 0b000_1011 => {
-                    // SFENCE.VMA / SINVAL.VMA: illegal in U, and in S when TVM = 1.
-                    // The Hart applies software-TLB (and for SINVAL.VMA, fast-cache)
-                    // invalidation upon retirement.
+                    // SFENCE.VMA / SINVAL.VMA:
+                    // - V=0: illegal in U, illegal in S when mstatus.TVM=1.
+                    // - V=1: VirtualInstruction in VU or in VS when hstatus.VTVM=1 (mstatus.TVM ignored).
                     match state.privilege {
+                        PrivilegeMode::User if state.virtualized => {
+                            Err(ExecuteError::VirtualInstruction)
+                        }
                         PrivilegeMode::User => Err(ExecuteError::IllegalInstruction),
-                        PrivilegeMode::Supervisor if state.csr.mstatus() & mstatus::TVM != 0 => {
+                        PrivilegeMode::Supervisor
+                            if state.virtualized && (state.csr.hstatus() & hstatus::VTVM != 0) =>
+                        {
+                            Err(ExecuteError::VirtualInstruction)
+                        }
+                        PrivilegeMode::Supervisor
+                            if !state.virtualized && (state.csr.mstatus() & mstatus::TVM != 0) =>
+                        {
                             Err(ExecuteError::IllegalInstruction)
                         }
                         _ => Ok(None),
@@ -411,6 +435,10 @@ pub fn exec_mret(
         _ => PrivilegeMode::Machine,
     };
 
+    let return_virtualized = state.csr.hypervisor()
+        && return_privilege != PrivilegeMode::Machine
+        && ((mstatus & mstatus::MPV) != 0);
+
     const MIE_BIT: u64 = 1 << 3;
     const MPIE_BIT: u64 = 1 << 7;
     const MPP_MASK: u64 = 0b11 << 11;
@@ -420,6 +448,9 @@ pub fn exec_mret(
     // its prior value; MPRV is cleared only for returns below Machine mode.
     let mut new_mstatus = (mstatus & !MIE_BIT) | (mpie << 3);
     new_mstatus = (new_mstatus | MPIE_BIT) & !MPP_MASK;
+    if state.csr.hypervisor() {
+        new_mstatus &= !mstatus::MPV;
+    }
     if return_privilege != PrivilegeMode::Machine {
         new_mstatus &= !MPRV_BIT;
     }
@@ -431,6 +462,8 @@ pub fn exec_mret(
         .write(machine::MSTATUS, new_mstatus)
         .map_err(ExecuteError::CsrError)?;
 
+    state.virtualized = return_virtualized;
+    state.csr.set_virtualized(return_virtualized);
     state.privilege = return_privilege;
     state.csr.set_privilege(return_privilege);
 
@@ -458,11 +491,48 @@ pub fn exec_sret(
 ) -> Result<u64, ExecuteError> {
     let status = state.csr.mstatus();
     match state.privilege {
+        PrivilegeMode::User if state.virtualized => {
+            return Err(ExecuteError::VirtualInstruction);
+        }
         PrivilegeMode::User => return Err(ExecuteError::IllegalInstruction),
-        PrivilegeMode::Supervisor if status & mstatus::TSR != 0 => {
-            return Err(ExecuteError::IllegalInstruction)
+        PrivilegeMode::Supervisor if !state.virtualized && (status & mstatus::TSR != 0) => {
+            return Err(ExecuteError::IllegalInstruction);
+        }
+        PrivilegeMode::Supervisor
+            if state.virtualized && (state.csr.hstatus() & hstatus::VTSR != 0) =>
+        {
+            return Err(ExecuteError::VirtualInstruction);
         }
         _ => {}
+    }
+
+    if state.virtualized {
+        let vsepc = state
+            .csr
+            .read(supervisor::SEPC)
+            .map_err(ExecuteError::CsrError)?;
+        let vsstatus = state
+            .csr
+            .read(supervisor::SSTATUS)
+            .map_err(ExecuteError::CsrError)?;
+
+        let spie = (vsstatus & mstatus::SPIE) != 0;
+        let return_privilege = if vsstatus & mstatus::SPP != 0 {
+            PrivilegeMode::Supervisor
+        } else {
+            PrivilegeMode::User
+        };
+
+        let mut next = vsstatus & !(mstatus::SIE | mstatus::SPP);
+        if spie {
+            next |= mstatus::SIE;
+        }
+        next |= mstatus::SPIE;
+        state.csr.set_vsstatus(next);
+
+        state.privilege = return_privilege;
+        state.csr.set_privilege(return_privilege);
+        return Ok(vsepc & !ialign_mask(state));
     }
 
     let sepc = state
@@ -476,6 +546,14 @@ pub fn exec_sret(
     } else {
         PrivilegeMode::User
     };
+    let next_virtualized = if state.csr.hypervisor() {
+        let hs = state.csr.hstatus();
+        let spv = (hs & hstatus::SPV) != 0;
+        state.csr.set_hstatus(hs & !hstatus::SPV);
+        spv
+    } else {
+        false
+    };
 
     let mut next = status & !(mstatus::SIE | mstatus::SPP | mstatus::MPRV);
     if spie {
@@ -484,6 +562,8 @@ pub fn exec_sret(
     next |= mstatus::SPIE;
     state.csr.set_mstatus(next);
 
+    state.virtualized = next_virtualized;
+    state.csr.set_virtualized(next_virtualized);
     state.privilege = return_privilege;
     state.csr.set_privilege(return_privilege);
     Ok(sepc & !ialign_mask(state))

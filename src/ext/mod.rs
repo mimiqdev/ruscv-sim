@@ -1308,6 +1308,8 @@ pub struct ExtensionRegistry {
     has_fast_lowering: bool,
     /// True if at least one registered extension declares `ElementResumable` or `FaultOnlyFirst`.
     has_resumable_claims: bool,
+    /// True when the `H` Hypervisor extension is enabled for this composition.
+    hypervisor: bool,
 }
 
 impl ExtensionRegistry {
@@ -1362,6 +1364,31 @@ impl ExtensionRegistry {
         route: CompositionRoute,
         caller_extensions: Vec<Arc<dyn IsaExtension>>,
     ) -> Result<Self, ExtensionConfigError> {
+        Self::build_with_all_capabilities(
+            isa,
+            max_paging,
+            svinval,
+            ssstateen,
+            sscofpmf,
+            false,
+            route,
+            caller_extensions,
+        )
+    }
+
+    /// Builds and validates an [`ExtensionRegistry`] for
+    /// `(isa, max_paging, svinval, ssstateen, sscofpmf, hypervisor, route)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_all_capabilities(
+        isa: IsaProfile,
+        max_paging: crate::isa::MaxPagingMode,
+        svinval: bool,
+        ssstateen: bool,
+        sscofpmf: bool,
+        hypervisor: bool,
+        route: CompositionRoute,
+        caller_extensions: Vec<Arc<dyn IsaExtension>>,
+    ) -> Result<Self, ExtensionConfigError> {
         let mut extensions = isa.builtin_extensions();
         // When an ISA profile bundles a built-in RVV module (`Rva23U64`), only a
         // concrete ratified `RvvExtension` (verified via unforgeable `Any` downcast)
@@ -1377,12 +1404,13 @@ impl ExtensionRegistry {
         }
         let builtin_count = extensions.len();
         extensions.extend(caller_extensions);
-        oracle::validate_extensions_with_privileged_capabilities(
+        oracle::validate_extensions_with_all_capabilities(
             isa,
             max_paging,
             svinval,
             ssstateen,
             sscofpmf,
+            hypervisor,
             route,
             &extensions,
         )?;
@@ -1474,6 +1502,7 @@ impl ExtensionRegistry {
             vector_vs_ext_index,
             has_fast_lowering,
             has_resumable_claims,
+            hypervisor,
         })
     }
 
@@ -1592,6 +1621,9 @@ impl ExtensionRegistry {
         let mut misa = self.isa.misa_value() | self.extra_misa_bits;
         if self.has_custom {
             misa |= crate::csr::MISA_X_BIT;
+        }
+        if self.hypervisor {
+            misa |= crate::csr::MISA_H_BIT;
         }
         misa
     }

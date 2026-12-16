@@ -132,6 +132,18 @@ pub fn is_base_csr_occupied_with_capabilities(
     sscofpmf: bool,
     addr: u16,
 ) -> bool {
+    is_base_csr_occupied_with_all_capabilities(isa, ssstateen, sscofpmf, false, addr)
+}
+
+/// Returns true iff `addr` is occupied by `(isa, ssstateen, sscofpmf, hypervisor)` (or
+/// exclusively owned by the Debug Module `0x7B0..=0x7BF`).
+pub fn is_base_csr_occupied_with_all_capabilities(
+    isa: IsaProfile,
+    ssstateen: bool,
+    sscofpmf: bool,
+    hypervisor: bool,
+    addr: u16,
+) -> bool {
     // Internal Debug Module CSRs (0x7B0..=0x7BF) are always owned by Debug Mode.
     if (0x7B0..=0x7BF).contains(&addr) {
         return true;
@@ -153,6 +165,41 @@ pub fn is_base_csr_occupied_with_capabilities(
         && (addr == crate::csr::supervisor::SCOUNTOVF
             || (crate::csr::unprivileged::HPMCOUNTER3..=crate::csr::unprivileged::HPMCOUNTER31)
                 .contains(&addr))
+    {
+        return true;
+    }
+    if hypervisor
+        && (matches!(
+            addr,
+            crate::csr::machine::MTINST
+                | crate::csr::machine::MTVAL2
+                | crate::csr::hypervisor::HSTATUS
+                | crate::csr::hypervisor::HEDELEG
+                | crate::csr::hypervisor::HIDELEG
+                | crate::csr::hypervisor::HIE
+                | crate::csr::hypervisor::HTIMEDELTA
+                | crate::csr::hypervisor::HCOUNTEREN
+                | crate::csr::hypervisor::HGEIE
+                | crate::csr::hypervisor::HENVCFG
+                | crate::csr::hypervisor::HTVAL
+                | crate::csr::hypervisor::HIP
+                | crate::csr::hypervisor::HVIP
+                | crate::csr::hypervisor::HTINST
+                | crate::csr::hypervisor::HGATP
+                | crate::csr::hypervisor::HGEIP
+                | crate::csr::virtualization::VSSTATUS
+                | crate::csr::virtualization::VSIE
+                | crate::csr::virtualization::VSTVEC
+                | crate::csr::virtualization::VSSCRATCH
+                | crate::csr::virtualization::VSEPC
+                | crate::csr::virtualization::VSCAUSE
+                | crate::csr::virtualization::VSTVAL
+                | crate::csr::virtualization::VSIP
+                | crate::csr::virtualization::VSTIMECMP
+                | crate::csr::virtualization::VSATP
+        ) || (ssstateen
+            && (crate::csr::hypervisor::HSTATEEN0..=crate::csr::hypervisor::HSTATEEN3)
+                .contains(&addr)))
     {
         return true;
     }
@@ -459,12 +506,31 @@ pub(crate) fn validate_extensions_with_capabilities(
 
 /// Validates a list of extensions against ADR-0005 §2.1.4–2.1.6 rules for
 /// `(isa, max_paging, svinval, ssstateen, sscofpmf)`.
+#[allow(dead_code)]
 pub(crate) fn validate_extensions_with_privileged_capabilities(
     isa: IsaProfile,
     max_paging: MaxPagingMode,
     svinval: bool,
     ssstateen: bool,
     sscofpmf: bool,
+    route: CompositionRoute,
+    extensions: &[Arc<dyn IsaExtension>],
+) -> Result<(), ExtensionConfigError> {
+    validate_extensions_with_all_capabilities(
+        isa, max_paging, svinval, ssstateen, sscofpmf, false, route, extensions,
+    )
+}
+
+/// Validates a list of extensions against ADR-0005 §2.1.4–2.1.6 rules for
+/// `(isa, max_paging, svinval, ssstateen, sscofpmf, hypervisor)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_extensions_with_all_capabilities(
+    isa: IsaProfile,
+    max_paging: MaxPagingMode,
+    svinval: bool,
+    ssstateen: bool,
+    sscofpmf: bool,
+    hypervisor: bool,
     route: CompositionRoute,
     extensions: &[Arc<dyn IsaExtension>],
 ) -> Result<(), ExtensionConfigError> {
@@ -703,14 +769,6 @@ pub(crate) fn validate_extensions_with_privileged_capabilities(
                 });
             }
             for addr in range.iter() {
-                // Hypervisor/VS CSRs (addr[9:8] == 0b10) are always disallowed until H-mode milestone.
-                if ((addr >> 8) & 0b11) == 0b10 {
-                    return Err(ExtensionConfigError::CsrOutOfSpace {
-                        ext: ext_label,
-                        addr,
-                        reason: "Hypervisor/VS CSRs (addr[9:8] == 0b10) are unavailable",
-                    });
-                }
                 // Debug Module CSRs 0x7B0..=0x7BF are exclusively owned by Debug Mode.
                 if (0x7B0..=0x7BF).contains(&addr) {
                     return Err(ExtensionConfigError::CsrOutOfSpace {
@@ -735,11 +793,21 @@ pub(crate) fn validate_extensions_with_privileged_capabilities(
                         reason: "standard/draft extension cannot claim Privileged Spec §2.1 custom CSR ranges",
                     });
                 }
-                if is_base_csr_occupied_with_capabilities(isa, ssstateen, sscofpmf, addr) {
+                if is_base_csr_occupied_with_all_capabilities(
+                    isa, ssstateen, sscofpmf, hypervisor, addr,
+                ) {
                     return Err(ExtensionConfigError::BaseCsrCollision {
                         ext: ext_label,
                         addr,
                         profile: isa.name(),
+                    });
+                }
+                // Hypervisor/VS CSRs (addr[9:8] == 0b10) are always disallowed for extensions.
+                if ((addr >> 8) & 0b11) == 0b10 {
+                    return Err(ExtensionConfigError::CsrOutOfSpace {
+                        ext: ext_label,
+                        addr,
+                        reason: "Hypervisor/VS CSRs (addr[9:8] == 0b10) are unavailable",
                     });
                 }
                 if let Some(prev_ext) = seen_csrs.insert(addr, ext_label.clone()) {

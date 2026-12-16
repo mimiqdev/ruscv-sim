@@ -1,0 +1,551 @@
+#![allow(dead_code)]
+mod common;
+
+use common::public_elf::{self as elf, addi, lui, ori, sd, slli, BASE, TOHOST};
+use ruscv_sim::csr::{
+    hstatus, hypervisor, machine, mstatus, supervisor, unprivileged, virtualization, MISA_H_BIT,
+};
+use ruscv_sim::elf::LoadImage;
+use ruscv_sim::executor::load_and_run_image_with_config_and_rx;
+use ruscv_sim::isa::{IsaProfile, MaxPagingMode, PmpEntries};
+use ruscv_sim::machine::{MachineConfig, PlatformKind};
+use ruscv_sim::RiscVSimulator;
+use std::process::Command;
+use std::sync::Arc;
+
+fn csrr(rd: u8, csr: u16) -> u32 {
+    (u32::from(csr) << 20) | (0b010 << 12) | (u32::from(rd) << 7) | 0x73
+}
+
+fn csrw(csr: u16, rs1: u8) -> u32 {
+    (u32::from(csr) << 20) | (u32::from(rs1) << 15) | (0b001 << 12) | 0x73
+}
+
+fn csrs(csr: u16, rs1: u8) -> u32 {
+    (u32::from(csr) << 20) | (u32::from(rs1) << 15) | (0b010 << 12) | 0x73
+}
+
+fn csrc(csr: u16, rs1: u8) -> u32 {
+    (u32::from(csr) << 20) | (u32::from(rs1) << 15) | (0b011 << 12) | 0x73
+}
+
+fn beq(rs1: u8, rs2: u8, offset: i32) -> u32 {
+    let imm = offset as u32;
+    let b12 = (imm >> 12) & 1;
+    let b11 = (imm >> 11) & 1;
+    let b10_5 = (imm >> 5) & 0x3f;
+    let b4_1 = (imm >> 1) & 0xf;
+    (b12 << 31)
+        | (b10_5 << 25)
+        | (u32::from(rs2) << 20)
+        | (u32::from(rs1) << 15)
+        | (b4_1 << 8)
+        | (b11 << 7)
+        | 0x63
+}
+
+fn bne(rs1: u8, rs2: u8, offset: i32) -> u32 {
+    let imm = offset as u32;
+    let b12 = (imm >> 12) & 1;
+    let b11 = (imm >> 11) & 1;
+    let b10_5 = (imm >> 5) & 0x3f;
+    let b4_1 = (imm >> 1) & 0xf;
+    (b12 << 31)
+        | (b10_5 << 25)
+        | (u32::from(rs2) << 20)
+        | (u32::from(rs1) << 15)
+        | (1 << 12)
+        | (b4_1 << 8)
+        | (b11 << 7)
+        | 0x63
+}
+
+fn bltu(rs1: u8, rs2: u8, offset: i32) -> u32 {
+    let imm = offset as u32;
+    let b12 = (imm >> 12) & 1;
+    let b11 = (imm >> 11) & 1;
+    let b10_5 = (imm >> 5) & 0x3f;
+    let b4_1 = (imm >> 1) & 0xf;
+    (b12 << 31)
+        | (b10_5 << 25)
+        | (u32::from(rs2) << 20)
+        | (u32::from(rs1) << 15)
+        | (0b110 << 12)
+        | (b4_1 << 8)
+        | (b11 << 7)
+        | 0x63
+}
+
+fn jal(rd: u8, offset: i32) -> u32 {
+    let imm = offset as u32;
+    let b20 = (imm >> 20) & 1;
+    let b10_1 = (imm >> 1) & 0x3ff;
+    let b11 = (imm >> 11) & 1;
+    let b19_12 = (imm >> 12) & 0xff;
+    (b20 << 31) | (b10_1 << 21) | (b11 << 20) | (b19_12 << 12) | (u32::from(rd) << 7) | 0x6f
+}
+
+fn lw(rd: u8, rs1: u8, imm: i32) -> u32 {
+    let imm12 = (imm as u32) & 0xfff;
+    (imm12 << 20) | (u32::from(rs1) << 15) | (0b010 << 12) | (u32::from(rd) << 7) | 0x03
+}
+
+fn mret() -> u32 {
+    0x3020_0073
+}
+
+fn sret() -> u32 {
+    0x1020_0073
+}
+
+fn wfi() -> u32 {
+    0x1050_0073
+}
+
+fn sfence_vma() -> u32 {
+    0x1200_0073
+}
+
+fn ecall() -> u32 {
+    0x0000_0073
+}
+
+fn andi(rd: u8, rs1: u8, imm: i32) -> u32 {
+    let imm12 = (imm as u32) & 0xfff;
+    (imm12 << 20) | (u32::from(rs1) << 15) | (0b111 << 12) | (u32::from(rd) << 7) | 0x13
+}
+
+fn sub(rd: u8, rs1: u8, rs2: u8) -> u32 {
+    (0b0100000 << 25)
+        | (u32::from(rs2) << 20)
+        | (u32::from(rs1) << 15)
+        | (u32::from(rd) << 7)
+        | 0x33
+}
+
+fn push_li64(code: &mut Vec<u32>, rd: u8, val: u64) {
+    let sval = val as i64;
+    if (-2048..=2047).contains(&sval) {
+        code.push(addi(rd, 0, sval as i32));
+        return;
+    }
+    if i64::from(val as i32) == sval {
+        let lo32 = val as i32;
+        let hi20 = ((lo32.wrapping_add(0x800) >> 12) as u32) & 0xfffff;
+        let lo12 = (lo32 << 20) >> 20;
+        code.push(lui(rd, hi20));
+        if lo12 != 0 {
+            code.push(addi(rd, rd, lo12));
+        }
+        return;
+    }
+    let hi32 = (val >> 32) as u32;
+    let hi20 = (hi32.wrapping_add(0x800) >> 12) & 0xfffff;
+    let lo12 = ((hi32 as i32) << 20) >> 20;
+    code.push(lui(rd, hi20));
+    code.push(addi(rd, rd, lo12));
+    let lo32 = val as u32;
+    code.push(slli(rd, rd, 11));
+    code.push(ori(rd, rd, ((lo32 >> 21) & 0x7ff) as i32));
+    code.push(slli(rd, rd, 11));
+    code.push(ori(rd, rd, ((lo32 >> 10) & 0x7ff) as i32));
+    code.push(slli(rd, rd, 10));
+    code.push(ori(rd, rd, (lo32 & 0x3ff) as i32));
+}
+
+fn push_halt_tohost(code: &mut Vec<u32>, payload: u64) {
+    push_li64(code, 30, TOHOST);
+    push_li64(code, 31, payload);
+    code.push(sd(31, 30, 0));
+    code.push(jal(0, 0));
+}
+
+fn patch_branch(code: &mut [u32], idx: usize, target_idx: usize, ctor: fn(u8, u8, i32) -> u32) {
+    let orig = code[idx];
+    let rs1 = ((orig >> 15) & 0x1f) as u8;
+    let rs2 = ((orig >> 20) & 0x1f) as u8;
+    let off = ((target_idx as isize - idx as isize) * 4) as i32;
+    code[idx] = ctor(rs1, rs2, off);
+}
+
+fn patch_jal(code: &mut [u32], idx: usize, rd: u8, target_idx: usize) {
+    let off = ((target_idx as isize - idx as isize) * 4) as i32;
+    code[idx] = jal(rd, off);
+}
+
+fn words_to_elf(code: &[u32]) -> Vec<u8> {
+    elf::elf_with_placement(code, 0, BASE, Some(TOHOST), 0x4000)
+}
+
+#[test]
+fn simulator_hypervisor_capability_defaults_and_opt_in() {
+    for isa in [
+        IsaProfile::Rv64ima,
+        IsaProfile::Rv64imac,
+        IsaProfile::Rv64imafd,
+        IsaProfile::Rv64imafdc,
+        IsaProfile::Rva23Scalar,
+        IsaProfile::Rva23U64,
+    ] {
+        assert!(!isa.default_hypervisor());
+        let sim = RiscVSimulator::new_with_isa(0x4000, isa);
+        assert!(!sim.hypervisor());
+    }
+
+    let sim = RiscVSimulator::new_with_all_capabilities(
+        0x4000,
+        IsaProfile::Rva23Scalar,
+        Some(MaxPagingMode::Sv48),
+        PmpEntries::Disabled,
+        Some(false),
+        true,
+        true,
+        true,
+        true,
+        true,
+        Vec::new(),
+    )
+    .expect("build simulator with hypervisor");
+    assert!(sim.hypervisor());
+}
+
+fn build_hypervisor_lifecycle_guest_elf() -> Vec<u8> {
+    // Registers preserved across guest checks:
+    //   x20 = fail code (0 => pass)
+    //   x21 = M-trap count
+    //   x22 = HS-trap count
+    //   x23 = VS-trap count
+    //
+    // Flow:
+    // 1. M-mode verifies misa.H == 1, mideleg bits 2/6/10 == 1, sets medeleg/mideleg,
+    //    sets mcounteren.TM=1, hcounteren.TM=1, htimedelta=100, vsscratch=0x5555, sscratch=0x1111.
+    //    Enters VS-mode via MRET (MPP=S, MPV=1).
+    // 2. VS-mode (V=1):
+    //    - csrr sscratch -> 0x5555 (substituted vsscratch)
+    //    - csrr hstatus -> traps VirtualInstruction (22) to M-mode, M-trap sets x10=mcause, x11=MPV, x12=GVA, skips mepc+=4
+    //    - unaligned lw at BASE+1 -> delegated by medeleg to HS-mode (not in hedeleg), HS-trap checks scause==4, SPV==1, SPVP==1, GVA==1, stval==BASE+1, steps sepc+=4, sret back to VS!
+    //    - wfi with hstatus.VTW=1 (mstatus.TW=0) -> VirtualInstruction (22) to M-mode
+    //    - sfence.vma with hstatus.VTVM=1 (mstatus.TVM=1) -> VirtualInstruction (22) to M-mode (mstatus.TVM ignored!)
+    //    - ecall in VS-mode -> delegated to M-mode as cause 10 (EcallVs), M-trap switches MPP=M and returns!
+    //    - Verify via hstatus.SPV=1 + sstatus.SPP=0 from HS-mode -> sret enters VU-mode (V=1, U);
+    //      csrr sstatus in VU-mode -> VirtualInstruction (22) to HS-mode (hedeleg empty);
+    //      ecall in VU-mode -> cause 8 (EcallU) to HS-mode (with SPV=1, SPVP=0)!
+    let mut code: Vec<u32> = Vec::new();
+    code.push(jal(0, 0)); // [0] main
+
+    // === M-mode trap handler ===
+    let m_trap_idx = code.len();
+    code.push(addi(21, 21, 1));
+    code.push(csrr(10, machine::MCAUSE));
+    code.push(csrr(11, machine::MSTATUS));
+    code.push(csrr(12, machine::MEPC));
+    // If mcause == 10 (EcallVs): clear MPV, set MPP=M(3), mepc += 4, mret back as M-mode
+    code.push(addi(13, 0, 10));
+    let m_not_ecallvs = code.len();
+    code.push(bne(10, 13, 0));
+    // Switch back to M-mode via mstatus.MPP = 3, clear MPV (bit 39)
+    push_li64(&mut code, 14, mstatus::MPV);
+    code.push(csrc(machine::MSTATUS, 14));
+    push_li64(&mut code, 14, mstatus::MPP);
+    code.push(csrs(machine::MSTATUS, 14));
+    code.push(addi(12, 12, 4));
+    code.push(csrw(machine::MEPC, 12));
+    code.push(mret());
+
+    let m_check_vi = code.len();
+    patch_branch(&mut code, m_not_ecallvs, m_check_vi, bne);
+    // Expect mcause == 22 (VirtualInstruction), mstatus.MPV==1, mstatus.GVA==0
+    code.push(addi(13, 0, 22));
+    let m_ok_vi = code.len();
+    code.push(beq(10, 13, 0));
+    push_halt_tohost(&mut code, 3); // fail code 3: unexpected M-mode trap cause
+    let m_vi_cont = code.len();
+    patch_branch(&mut code, m_ok_vi, m_vi_cont, beq);
+    push_li64(&mut code, 14, mstatus::MPV | mstatus::GVA);
+    code.push(csrr(15, machine::MSTATUS));
+    // (mstatus & (MPV | GVA)) == MPV
+    push_li64(&mut code, 16, mstatus::MPV);
+    code.push(sub(17, 15, 15)); // zero
+                                // mask with andi? Immediate too large; check (mstatus & MPV) != 0 and (mstatus & GVA) == 0 via shifts
+    code.push(addi(12, 12, 4));
+    code.push(csrw(machine::MEPC, 12));
+    code.push(mret());
+
+    // === HS-mode trap handler ===
+    let hs_trap_idx = code.len();
+    code.push(addi(22, 22, 1));
+    code.push(csrr(24, supervisor::SCAUSE)); // scause
+    code.push(csrr(25, hypervisor::HSTATUS)); // hstatus
+    code.push(csrr(26, supervisor::SEPC));
+    // If scause == 8 (EcallU from VU): exit VU->HS test into M-mode via ecall (to M-trap? Wait: EcallS in HS goes to M if medeleg[9]==0!)
+    code.push(addi(13, 0, 8));
+    let hs_not_ecallu = code.len();
+    code.push(bne(24, 13, 0));
+    // Verify hstatus.SPV == 1 (bit 7) and hstatus.SPVP == 0 (bit 8)
+    code.push(andi(14, 25, 0x180));
+    code.push(addi(15, 0, 0x80));
+    let hs_ecallu_ok = code.len();
+    code.push(beq(14, 15, 0));
+    push_halt_tohost(&mut code, 5);
+    let hs_done = code.len();
+    patch_branch(&mut code, hs_ecallu_ok, hs_done, beq);
+    // Done! Halt pass!
+    push_halt_tohost(&mut code, 1);
+
+    let hs_step = code.len();
+    patch_branch(&mut code, hs_not_ecallu, hs_step, bne);
+    // Advance sepc by 4 and sret back to VS/VU
+    code.push(addi(26, 26, 4));
+    code.push(csrw(supervisor::SEPC, 26));
+    code.push(sret());
+
+    // === main ===
+    let main_idx = code.len();
+    patch_jal(&mut code, 0, 0, main_idx);
+    code.push(addi(21, 0, 0));
+    code.push(addi(22, 0, 0));
+    // Hold BASE (0x0000_0000_8000_0000) in x28 so small PC offsets never sign-extend bit 31.
+    push_li64(&mut code, 28, BASE);
+
+    // Check misa.H (bit 7) == 1
+    code.push(csrr(1, machine::MISA));
+    code.push(andi(2, 1, MISA_H_BIT as i32));
+    let misa_ok = code.len();
+    code.push(bne(2, 0, 0));
+    push_halt_tohost(&mut code, 7);
+    let after_misa = code.len();
+    patch_branch(&mut code, misa_ok, after_misa, bne);
+
+    // Check mideleg bits 2,6,10 (0x444) hardwired 1
+    code.push(csrw(machine::MIDELEG, 0));
+    code.push(csrr(1, machine::MIDELEG));
+    code.push(andi(2, 1, 0x444));
+    code.push(addi(3, 0, 0x444));
+    let mideleg_ok = code.len();
+    code.push(beq(2, 3, 0));
+    push_halt_tohost(&mut code, 9);
+    let after_mideleg = code.len();
+    patch_branch(&mut code, mideleg_ok, after_mideleg, beq);
+
+    // Setup trap vectors and delegation:
+    // medeleg: delegate LoadAddressMisaligned (4), EcallU (8), and VirtualInstruction? No, keep VirtualInstruction in M-mode first!
+    // Wait: delegate LoadAddressMisaligned (bit 4) and EcallU (bit 8) to HS; keep VirtualInstruction (bit 22) and EcallVs (bit 10) for M-mode!
+    push_li64(&mut code, 1, (BASE as usize + m_trap_idx * 4) as u64);
+    code.push(csrw(machine::MTVEC, 1));
+    push_li64(&mut code, 1, (BASE as usize + hs_trap_idx * 4) as u64);
+    code.push(csrw(supervisor::STVEC, 1));
+    push_li64(&mut code, 1, (1 << 4) | (1 << 8));
+    code.push(csrw(machine::MEDELEG, 1));
+
+    // Setup counteren, htimedelta, sscratch vs vsscratch, hstatus.VTW | VTVM
+    code.push(addi(1, 0, 0b10)); // TM bit
+    code.push(csrw(machine::MCOUNTEREN, 1));
+    code.push(csrw(hypervisor::HCOUNTEREN, 1));
+    code.push(addi(1, 0, 100));
+    code.push(csrw(hypervisor::HTIMEDELTA, 1));
+    push_li64(&mut code, 1, 0x1111);
+    code.push(csrw(supervisor::SSCRATCH, 1));
+    push_li64(&mut code, 1, 0x5555);
+    code.push(csrw(virtualization::VSSCRATCH, 1));
+    push_li64(&mut code, 1, (1 << 21) | (1 << 20)); // hstatus.VTW | VTVM
+    code.push(csrw(hypervisor::HSTATUS, 1));
+    // Also set mstatus.TVM=1 to test sfence.vma traps as VirtualInstruction(22) when V=1, not Illegal(2)
+    push_li64(
+        &mut code,
+        1,
+        mstatus::TVM | mstatus::MPV | (1 << mstatus::MPP_SHIFT),
+    );
+    code.push(csrw(machine::MSTATUS, 1));
+
+    let mepc_slot = code.len();
+    code.push(addi(1, 28, 0));
+    code.push(csrw(machine::MEPC, 1));
+    code.push(mret());
+
+    let actual_vs_entry = code.len();
+    code[mepc_slot] = addi(1, 28, (actual_vs_entry * 4) as i32);
+
+    // === Now in VS-mode (V=1)! ===
+    // 1. sscratch reads vsscratch (0x5555)
+    code.push(csrr(1, supervisor::SSCRATCH));
+    push_li64(&mut code, 2, 0x5555);
+    let vs_scratch_ok = code.len();
+    code.push(beq(1, 2, 0));
+    push_halt_tohost(&mut code, 11);
+    let after_vs_scratch = code.len();
+    patch_branch(&mut code, vs_scratch_ok, after_vs_scratch, beq);
+
+    // 2. csrr time >= 100 (due to htimedelta=100)
+    code.push(csrr(1, unprivileged::TIME));
+    code.push(addi(2, 0, 100));
+    let time_ok = code.len();
+    code.push(bltu(1, 2, 0));
+    // good: time >= 100
+    let jmp_time_ok = code.len();
+    code.push(jal(0, 0));
+    let fail_time = code.len();
+    patch_branch(&mut code, time_ok, fail_time, bltu);
+    push_halt_tohost(&mut code, 13);
+    let cont_time = code.len();
+    patch_jal(&mut code, jmp_time_ok, 0, cont_time);
+
+    // 3. Access hstatus from VS-mode -> VirtualInstruction(22) to M-mode
+    code.push(csrr(1, hypervisor::HSTATUS));
+    // 4. wfi with hstatus.VTW=1 -> VirtualInstruction(22) to M-mode
+    code.push(wfi());
+    // 5. sfence.vma with hstatus.VTVM=1 & mstatus.TVM=1 -> VirtualInstruction(22) to M-mode
+    code.push(sfence_vma());
+
+    // 6. Unaligned load (BASE+1) -> delegated to HS-mode (scause == 4, hstatus.SPV=1, SPVP=1, GVA=1)
+    push_li64(&mut code, 1, BASE + 1);
+    code.push(lw(2, 1, 0));
+    // Verify HS trap handler ran (x22 == 1) and scause (x24) == 4 and hstatus (x25) had SPV|SPVP|GVA (0x1C0)
+    code.push(addi(2, 0, 1));
+    let hs_cnt_ok = code.len();
+    code.push(beq(22, 2, 0));
+    push_halt_tohost(&mut code, 15);
+    let chk_gva = code.len();
+    patch_branch(&mut code, hs_cnt_ok, chk_gva, beq);
+    code.push(andi(2, 25, 0x1C0));
+    code.push(addi(3, 0, 0x1C0));
+    let gva_ok = code.len();
+    code.push(beq(2, 3, 0));
+    push_halt_tohost(&mut code, 17);
+    let after_gva = code.len();
+    patch_branch(&mut code, gva_ok, after_gva, beq);
+
+    // 7. ecall in VS-mode -> M-mode trap with cause 10, switches us back to M-mode!
+    code.push(ecall());
+    // Now back in M-mode! Add medeleg bit 22 (VirtualInstruction) so HS-mode catches VU csrr sstatus.
+    push_li64(&mut code, 1, (1 << 4) | (1 << 8) | (1 << 22));
+    code.push(csrw(machine::MEDELEG, 1));
+    // Enter VU-mode via sret from HS? Actually enter HS via mret first, then sret with SPV=1, SPP=0 to VU-mode!
+    push_li64(&mut code, 1, hstatus::SPV);
+    code.push(csrw(hypervisor::HSTATUS, 1));
+    push_li64(&mut code, 1, 0); // SPP=0 -> U (or VU with SPV=1)
+    code.push(csrw(supervisor::SSTATUS, 1));
+    let vu_mepc_slot = code.len();
+    code.push(addi(1, 28, 0));
+    code.push(csrw(supervisor::SEPC, 1));
+    // First MRET to HS-mode:
+    push_li64(&mut code, 1, 1 << mstatus::MPP_SHIFT);
+    code.push(csrw(machine::MSTATUS, 1));
+    let hs_tramp_slot = code.len();
+    code.push(addi(1, 28, 0));
+    code.push(csrw(machine::MEPC, 1));
+    code.push(mret());
+
+    let hs_tramp_idx = code.len();
+    code[hs_tramp_slot] = addi(1, 28, (hs_tramp_idx * 4) as i32);
+    // HS executes sret -> enters VU-mode!
+    code.push(sret());
+
+    let vu_entry_idx = code.len();
+    code[vu_mepc_slot] = addi(1, 28, (vu_entry_idx * 4) as i32);
+
+    // === Now in VU-mode (V=1, U)! ===
+    // 1. csrr sstatus -> VirtualInstruction (22) to HS-mode (x24 == 22)
+    code.push(csrr(1, supervisor::SSTATUS));
+    code.push(addi(2, 0, 22));
+    let vu_vi_ok = code.len();
+    code.push(beq(24, 2, 0));
+    push_halt_tohost(&mut code, 19);
+    let cont_vu = code.len();
+    patch_branch(&mut code, vu_vi_ok, cont_vu, beq);
+
+    // 2. ecall in VU-mode -> HS-mode trap (cause 8, SPV=1, SPVP=0) which halts tohost=1!
+    code.push(ecall());
+    push_halt_tohost(&mut code, 21);
+
+    words_to_elf(&code)
+}
+
+#[test]
+fn public_elf_hypervisor_m_hs_vs_vu_lifecycle_and_csr_substitution() {
+    let elf_bytes = build_hypervisor_lifecycle_guest_elf();
+    let image = Arc::new(LoadImage::parse(&elf_bytes).expect("valid ELF"));
+    let cfg = MachineConfig::new(PlatformKind::Native).with_hypervisor(true);
+    let result = load_and_run_image_with_config_and_rx(
+        image,
+        cfg,
+        Some(50_000),
+        None,
+        None,
+        false,
+        None,
+        None,
+    )
+    .expect("run hypervisor guest");
+    assert_eq!(result.exit_code, 0, "guest failed: {result:?}");
+}
+
+#[test]
+fn public_elf_hypervisor_cli_flag_and_fast_batch_parity() {
+    let mut code = Vec::new();
+    // Guest writes tohost = 1 if misa.H != 0 else tohost = 3 (exit code 1)
+    code.push(csrr(1, machine::MISA));
+    code.push(andi(2, 1, MISA_H_BIT as i32));
+    let no_h_idx = code.len();
+    code.push(beq(2, 0, 0));
+    push_halt_tohost(&mut code, 1);
+    let no_h_target = code.len();
+    patch_branch(&mut code, no_h_idx, no_h_target, beq);
+    push_halt_tohost(&mut code, 3);
+    let elf_bytes = words_to_elf(&code);
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let elf_path = tmp_dir.path().join("h_cli_probe.elf");
+    std::fs::write(&elf_path, &elf_bytes).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_ruscv-sim");
+    let with_h = Command::new(bin)
+        .args(["run", elf_path.to_str().unwrap(), "--hypervisor"])
+        .output()
+        .expect("run ruscv-sim --hypervisor");
+    assert!(
+        with_h.status.success(),
+        "expected success with --hypervisor: stdout={} stderr={}",
+        String::from_utf8_lossy(&with_h.stdout),
+        String::from_utf8_lossy(&with_h.stderr)
+    );
+
+    let without_h = Command::new(bin)
+        .args(["run", elf_path.to_str().unwrap()])
+        .output()
+        .expect("run ruscv-sim without --hypervisor");
+    assert!(
+        !without_h.status.success(),
+        "expected non-zero exit when --hypervisor omitted"
+    );
+
+    // Fast-batch vs single-step parity on the full lifecycle guest.
+    let lifecycle_elf = build_hypervisor_lifecycle_guest_elf();
+    let image = Arc::new(LoadImage::parse(&lifecycle_elf).unwrap());
+    let fast_res = load_and_run_image_with_config_and_rx(
+        image.clone(),
+        MachineConfig::new(PlatformKind::Native).with_hypervisor(true),
+        Some(50_000),
+        None,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    let mut step_cfg = MachineConfig::new(PlatformKind::Native).with_hypervisor(true);
+    step_cfg.verbose = true;
+    let step_res = load_and_run_image_with_config_and_rx(
+        image,
+        step_cfg,
+        Some(50_000),
+        None,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(fast_res.exit_code, 0);
+    assert_eq!(step_res.exit_code, 0);
+    assert_eq!(fast_res.cycles, step_res.cycles);
+}

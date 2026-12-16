@@ -162,6 +162,8 @@ pub struct MachineConfig {
     pub ssstateen: bool,
     /// Enables `Sscofpmf` 1.0 (`scountovf`, `mhpmevent*` `OF`/`xINH`, `LCOFI`). Defaults to `false`.
     pub sscofpmf: bool,
+    /// Enables `H` (Hypervisor 1.0) virtualization state, `h*`/`vs*` CSRs, and traps. Defaults to `false`.
+    pub hypervisor: bool,
 }
 impl MachineConfig {
     pub fn new(platform: PlatformKind) -> Self {
@@ -192,6 +194,7 @@ impl MachineConfig {
             svnapot: false,
             ssstateen: false,
             sscofpmf: false,
+            hypervisor: false,
         }
     }
 
@@ -234,6 +237,12 @@ impl MachineConfig {
     /// Explicitly enables or disables `Sscofpmf` 1.0 (`scountovf`, `mhpmevent*` `OF`/`xINH`, `LCOFI`).
     pub fn with_sscofpmf(mut self, enabled: bool) -> Self {
         self.sscofpmf = enabled;
+        self
+    }
+
+    /// Explicitly enables or disables `H` (Hypervisor 1.0).
+    pub fn with_hypervisor(mut self, enabled: bool) -> Self {
+        self.hypervisor = enabled;
         self
     }
 
@@ -673,12 +682,13 @@ impl Installed {
             None
         } else {
             Some(Arc::new(
-                crate::ext::ExtensionRegistry::build_with_privileged_capabilities(
+                crate::ext::ExtensionRegistry::build_with_all_capabilities(
                     config.isa,
                     effective_max_paging,
                     config.svinval,
                     config.ssstateen,
                     config.sscofpmf,
+                    config.hypervisor,
                     route,
                     config.extensions.clone(),
                 )?,
@@ -701,6 +711,7 @@ impl Installed {
         core.set_svnapot(config.svnapot);
         core.set_ssstateen_unchecked(config.ssstateen);
         core.set_sscofpmf_unchecked(config.sscofpmf);
+        core.set_hypervisor_unchecked(config.hypervisor);
         core.set_ram_window(image.base_addr(), platform.ram_size());
         core.set_ram_tohost_window(
             platform
@@ -843,6 +854,13 @@ impl Installed {
             let stimecmp = state.csr.stimecmp();
             if mtime < stimecmp {
                 limit = limit.min(stimecmp - mtime);
+            }
+        }
+        if state.csr.vsstc_enabled() && (state.csr.mie() & (1 << 6)) != 0 {
+            let vtime = mtime.wrapping_add(state.csr.htimedelta());
+            let vstimecmp = state.csr.vstimecmp();
+            if vtime < vstimecmp {
+                limit = limit.min(vstimecmp - vtime);
             }
         }
         // Keep `mtime + executed` from wrapping past `u64::MAX` inside a batch.
@@ -1343,6 +1361,7 @@ impl Installed {
     /// enabled future timer compare is armed).
     fn wfi_wake_pending(&mut self) -> Result<bool, MachineError> {
         const STIE: u64 = 1 << 5;
+        const VSTIE: u64 = 1 << 6;
         const MTIE: u64 = 1 << 7;
         if self.core.haltreq() {
             return Ok(true);
@@ -1361,43 +1380,57 @@ impl Installed {
         if csr.sstc_enabled() && (csr.mie() & STIE) != 0 && csr.stimecmp() > mtime {
             return Ok(true);
         }
+        if csr.vsstc_enabled() && (csr.mie() & VSTIE) != 0 {
+            let vtime = mtime.wrapping_add(csr.htimedelta());
+            if csr.vstimecmp() > vtime {
+                return Ok(true);
+            }
+        }
         Ok(false)
     }
 
     /// Jump `mtime` to the next wake, or stop. Does not retire an instruction.
     /// Privileged §3.3.3 wakes on `mip & mie` only. The future events this
     /// profile can raise while the hart waits are `mtime` reaching `mtimecmp`
-    /// with `MTIE` set, or `mtime` reaching `stimecmp` with `menvcfg.STCE` and
-    /// `STIE` set.
+    /// with `MTIE` set, `mtime` reaching `stimecmp` with `menvcfg.STCE` and
+    /// `STIE` set, or `mtime + htimedelta` reaching `vstimecmp` with `henvcfg.STCE`
+    /// and `VSTIE` set.
     fn settle_wait(&mut self) -> WaitSettlement {
         const STIE: u64 = 1 << 5;
+        const VSTIE: u64 = 1 << 6;
         const MTIE: u64 = 1 << 7;
         let Ok(mtime) = self.platform.read_mtime() else {
             return WaitSettlement::NoProgress;
         };
         let csr = &self.core.state().csr;
-        let mtimer = if csr.mie() & MTIE == 0 {
+        let mtimer_delta = if csr.mie() & MTIE == 0 {
             None
         } else {
             match self.platform.read_mtimecmp() {
-                Ok(Some(compare)) if compare > mtime => Some(compare),
+                Ok(Some(compare)) if compare > mtime => Some(compare - mtime),
                 _ => None,
             }
         };
-        let stimer = if csr.sstc_enabled() && (csr.mie() & STIE) != 0 {
+        let stimer_delta = if csr.sstc_enabled() && (csr.mie() & STIE) != 0 {
             let compare = csr.stimecmp();
-            (compare > mtime).then_some(compare)
+            (compare > mtime).then(|| compare - mtime)
         } else {
             None
         };
-        let timer = match (mtimer, stimer) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+        let vstimer_delta = if csr.vsstc_enabled() && (csr.mie() & VSTIE) != 0 {
+            let vtime = mtime.wrapping_add(csr.htimedelta());
+            let compare = csr.vstimecmp();
+            (compare > vtime).then(|| compare - vtime)
+        } else {
+            None
         };
+        let timer_delta = [mtimer_delta, stimer_delta, vstimer_delta]
+            .into_iter()
+            .flatten()
+            .min();
         let Ok(vtime) = self.platform.read_virtual_time() else {
             return WaitSettlement::NoProgress;
         };
-        let timer_delta = timer.map(|compare| compare - mtime);
         let deadline_delta = self
             .virtual_deadline
             .map(|deadline| deadline.saturating_sub(vtime));
@@ -2095,3 +2128,6 @@ mod svinval_svnapot_tests;
 
 #[cfg(test)]
 mod stateen_sscofpmf_tests;
+
+#[cfg(test)]
+mod hypervisor_tests;

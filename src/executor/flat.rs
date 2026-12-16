@@ -190,6 +190,48 @@ impl RiscVSimulator {
 
     /// Creates a flat simulator with explicit [`IsaProfile`], optional [`MaxPagingMode`]
     /// override, [`PmpEntries`] capability, optional `pointer_masking` override,
+    /// Milestone 3/4 capabilities (`svinval`, `svnapot`, `ssstateen`, `sscofpmf`, `hypervisor`),
+    /// and validated pluggable ISA/CSR extensions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_all_capabilities(
+        mem_size: usize,
+        isa: IsaProfile,
+        max_paging_mode: Option<MaxPagingMode>,
+        pmp_entries: PmpEntries,
+        pointer_masking: Option<bool>,
+        svinval: bool,
+        svnapot: bool,
+        ssstateen: bool,
+        sscofpmf: bool,
+        hypervisor: bool,
+        extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
+    ) -> Result<Self, ExecutorError> {
+        let mut config = MachineConfig::new(PlatformKind::Flat);
+        config.isa = isa;
+        config.max_paging_mode = max_paging_mode;
+        config.pmp_entries = pmp_entries;
+        config.pointer_masking = pointer_masking;
+        config.svinval = svinval;
+        config.svnapot = svnapot;
+        config.ssstateen = ssstateen;
+        config.sscofpmf = sscofpmf;
+        config.hypervisor = hypervisor;
+        config.extensions = extensions;
+        let machine = OwnedMachine::new(config, Arc::new(LoadImage::blank(mem_size)))
+            .map_err(|err| ExecutorError::ExecutionError(err.to_string()))?;
+        let memory = machine.memory().clone();
+        Ok(Self {
+            machine,
+            memory,
+            manual_tohost: None,
+            image: ImagePlacement::default(),
+            max_cycles: DEFAULT_MAX_CYCLES,
+            verbose: false,
+        })
+    }
+
+    /// Creates a flat simulator with explicit [`IsaProfile`], optional [`MaxPagingMode`]
+    /// override, [`PmpEntries`] capability, optional `pointer_masking` override,
     /// all Milestone 3 RVA23S64 capabilities (`svinval`, `svnapot`, `ssstateen`,
     /// `sscofpmf`), and validated pluggable ISA/CSR extensions.
     #[allow(clippy::too_many_arguments)]
@@ -205,27 +247,19 @@ impl RiscVSimulator {
         sscofpmf: bool,
         extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
     ) -> Result<Self, ExecutorError> {
-        let mut config = MachineConfig::new(PlatformKind::Flat);
-        config.isa = isa;
-        config.max_paging_mode = max_paging_mode;
-        config.pmp_entries = pmp_entries;
-        config.pointer_masking = pointer_masking;
-        config.svinval = svinval;
-        config.svnapot = svnapot;
-        config.ssstateen = ssstateen;
-        config.sscofpmf = sscofpmf;
-        config.extensions = extensions;
-        let machine = OwnedMachine::new(config, Arc::new(LoadImage::blank(mem_size)))
-            .map_err(|err| ExecutorError::ExecutionError(err.to_string()))?;
-        let memory = machine.memory().clone();
-        Ok(Self {
-            machine,
-            memory,
-            manual_tohost: None,
-            image: ImagePlacement::default(),
-            max_cycles: DEFAULT_MAX_CYCLES,
-            verbose: false,
-        })
+        Self::new_with_all_capabilities(
+            mem_size,
+            isa,
+            max_paging_mode,
+            pmp_entries,
+            pointer_masking,
+            svinval,
+            svnapot,
+            ssstateen,
+            sscofpmf,
+            false,
+            extensions,
+        )
     }
 
     /// Returns the configured maximum hardware paging mode on the underlying Machine.
@@ -261,6 +295,11 @@ impl RiscVSimulator {
     /// Returns whether `Sscofpmf` 1.0 (`scountovf`, `mhpmevent*`, `LCOFI`) is enabled.
     pub fn sscofpmf(&self) -> bool {
         self.machine.state().csr.sscofpmf()
+    }
+
+    /// Returns whether `H` (Hypervisor 1.0) is enabled.
+    pub fn hypervisor(&self) -> bool {
+        self.machine.state().csr.hypervisor()
     }
 
     /// Flat storage offset polled by [`RiscVSimulator::run`] for the exit signal.
