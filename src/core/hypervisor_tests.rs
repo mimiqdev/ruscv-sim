@@ -1336,4 +1336,159 @@ fn vs_mode_vsetvli_and_nop_observations_record_vsstatus_and_virtualization() {
         .expect("CommitRecord must record MIP update on counter overflow");
     assert_eq!(mip_obs.old_value, Some(0x444));
     assert_eq!(mip_obs.new_value, 0x2444);
+
+    // 5. Substituted SSTATUS writes (VS csrw sstatus & delegated VU ECALL) must not produce
+    //    duplicate VSSTATUS entries, and partial vector fault must order implicit VSSTATUS
+    //    dirtying BEFORE trap-entry SSTATUS write.
+    let mem3 = Arc::new(Mutex::new(SimpleMemory::new(0x10000)));
+    {
+        let mut g = mem3.lock().unwrap();
+        // 0x0: csrw sstatus, x5
+        g.write_word(
+            0x0,
+            (u32::from(supervisor::SSTATUS) << 20) | (5 << 15) | (0b001 << 12) | 0x73,
+        )
+        .unwrap();
+        // 0x4: ecall
+        g.write_word(0x4, 0x0000_0073).unwrap();
+        // 0x8: vle8.v v0, (x6) -> 0x0203_0007
+        g.write_word(0x8, 0x0203_0007).unwrap();
+        // 0xC: vsetvli x0, x7, e8, m1 -> 0x0003_F057
+        g.write_word(0xC, 0x0003_F057).unwrap();
+        g.write_word(0xFFFC, 0x1234_5678).unwrap();
+    }
+    let port = || {
+        Arc::new(Mutex::new(crate::physical::ValidatedPhysicalAccess::new(
+            crate::physical::NativeRamBackend::new(mem3.clone(), 0, 0x10000),
+        )))
+    };
+    let mut obs_core =
+        RiscvCore::new_with_physical_ports(mem3.clone(), mem3.clone(), port(), port());
+    obs_core.set_ram_window(0, 0x10000);
+    obs_core
+        .compose_isa(
+            crate::IsaProfile::Rva23U64,
+            Vec::new(),
+            CompositionRoute::Bounded,
+        )
+        .unwrap();
+    obs_core.set_hypervisor(true).unwrap();
+    obs_core.reset(0x0, 0x0);
+    obs_core
+        .write_csr_as_machine(machine::MEDELEG, (1 << 8) | (1 << 5))
+        .unwrap();
+    obs_core
+        .write_csr_as_machine(hypervisor::HEDELEG, (1 << 8) | (1 << 5))
+        .unwrap();
+    obs_core
+        .write_csr_as_machine(machine::PMPADDR0, u64::MAX)
+        .unwrap();
+    obs_core
+        .write_csr_as_machine(machine::PMPCFG0, 0x1F)
+        .unwrap();
+    obs_core
+        .write_csr_as_machine(virtualization::VSTVEC, 0x2000)
+        .unwrap();
+    let ms_init = (obs_core.state().csr.mstatus() & !mstatus::VS) | mstatus::VS_INITIAL;
+    obs_core
+        .write_csr_as_machine(machine::MSTATUS, ms_init)
+        .unwrap();
+    let vs_init = (obs_core.state().csr.vsstatus() & !mstatus::VS) | mstatus::VS_INITIAL;
+    obs_core
+        .write_csr_as_machine(virtualization::VSSTATUS, vs_init)
+        .unwrap();
+
+    // 5a. VS `csrw sstatus, x5` -> only one status write (no duplicate VSSTATUS).
+    obs_core.state_mut().privilege = PrivilegeMode::Supervisor;
+    obs_core.state_mut().virtualized = true;
+    obs_core.state_mut().sync_csr_mode();
+    obs_core.state_mut().regs[5] = mstatus::SIE | mstatus::VS_INITIAL;
+    let csrw_tr = obs_core.step_transition(true);
+    let Some(Observation::Commit(csrw_c)) = csrw_tr.observation else {
+        panic!("expected Commit for VS csrw sstatus");
+    };
+    let status_writes: Vec<_> = csrw_c
+        .effects
+        .csr
+        .iter()
+        .filter(|c| matches!(c.addr, supervisor::SSTATUS | virtualization::VSSTATUS))
+        .collect();
+    assert_eq!(
+        status_writes.len(),
+        1,
+        "no duplicate VSSTATUS on VS csrw sstatus"
+    );
+
+    // 5b. Delegated VU ECALL -> only one status write (no duplicate VSSTATUS).
+    obs_core.state_mut().privilege = PrivilegeMode::User;
+    obs_core.state_mut().virtualized = true;
+    obs_core.state_mut().sync_csr_mode();
+    obs_core.state_mut().pc = 0x4;
+    let ecall_tr = obs_core.step_transition(true);
+    let Some(Observation::Trap(ecall_t)) = ecall_tr.observation else {
+        panic!("expected Trap for delegated VU ECALL");
+    };
+    let ecall_status_writes: Vec<_> = ecall_t
+        .effects
+        .csr
+        .iter()
+        .filter(|c| matches!(c.addr, supervisor::SSTATUS | virtualization::VSSTATUS))
+        .collect();
+    assert_eq!(
+        ecall_status_writes.len(),
+        1,
+        "no duplicate VSSTATUS on delegated VU ECALL"
+    );
+
+    // 5c. Partial `vle8.v` at 0xFFFE faulting into VS: implicit VSSTATUS dirtying must precede
+    //     trap-entry SSTATUS write!
+    obs_core.state_mut().privilege = PrivilegeMode::Supervisor;
+    obs_core.state_mut().virtualized = true;
+    obs_core.state_mut().sync_csr_mode();
+    obs_core.state_mut().regs[7] = 4;
+    obs_core.state_mut().pc = 0xC;
+    assert!(matches!(
+        obs_core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    // Reset both FS/VS to Initial and enable SIE before executing faulting vle8.v at 0xFFFE.
+    obs_core
+        .write_csr_as_machine(machine::MSTATUS, ms_init)
+        .unwrap();
+    let vs_before_vle = vs_init | mstatus::SIE;
+    obs_core
+        .write_csr_as_machine(virtualization::VSSTATUS, vs_before_vle)
+        .unwrap();
+    obs_core.state_mut().regs[6] = 0xFFFE;
+    obs_core.state_mut().pc = 0x8;
+    let vle_tr = obs_core.step_transition(true);
+    let Some(Observation::Trap(vle_t)) = vle_tr.observation else {
+        panic!("expected Trap for partial vle8.v load access fault");
+    };
+    let vle_status_writes: Vec<_> = vle_t
+        .effects
+        .csr
+        .iter()
+        .filter(|c| matches!(c.addr, supervisor::SSTATUS | virtualization::VSSTATUS))
+        .collect();
+    assert_eq!(
+        vle_t.trap.cause,
+        crate::core::Trap::Exception(crate::core::ExceptionCause::LoadAccessFault)
+    );
+    assert_eq!(
+        vle_status_writes.len(),
+        2,
+        "partial vector fault must record implicit VSSTATUS dirtying then trap-entry SSTATUS write; got {vle_status_writes:?}"
+    );
+    assert_eq!(vle_status_writes[0].addr, virtualization::VSSTATUS);
+    assert_eq!(vle_status_writes[0].old_value, Some(vs_before_vle));
+    assert_eq!(
+        vle_status_writes[0].new_value & (mstatus::VS | mstatus::SD),
+        mstatus::VS_DIRTY | mstatus::SD
+    );
+    assert_eq!(vle_status_writes[1].addr, supervisor::SSTATUS);
+    assert_eq!(
+        vle_status_writes[1].old_value,
+        Some(vle_status_writes[0].new_value)
+    );
 }

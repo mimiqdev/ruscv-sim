@@ -194,6 +194,18 @@ class PrivM4ASailDiffTests(unittest.TestCase):
             self.assertTrue(ok)
             self.assertEqual(reason, "signature-mismatch")
 
+    def test_compare_signatures_rejects_missing_file_after_unlink(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            ref = d / "sail.sig"
+            sim = d / "ruscv.sig"
+            ref.write_text("0000000000000001\n", encoding="utf-8")
+            sim.write_text("0000000000000001\n", encoding="utf-8")
+            sim.unlink(missing_ok=True)
+            self.assertEqual(m4a.compare_signatures(ref, sim, expected_words=1), (False, 0))
+
 
 if __name__ == "__main__":
     unittest.main()

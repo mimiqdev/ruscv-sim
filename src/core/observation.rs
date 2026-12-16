@@ -249,10 +249,11 @@ pub(crate) fn build(
     }
     let before_vsstatus = before.csr.vsstatus();
     let after_vsstatus = after.csr.vsstatus();
-    if let Some(first_idx) = csr
-        .iter()
-        .position(|c| c.addr == crate::csr::virtualization::VSSTATUS)
-    {
+    let v_context = before.virtualized || after.virtualized;
+    if let Some(first_idx) = csr.iter().position(|c| {
+        c.addr == crate::csr::virtualization::VSSTATUS
+            || (v_context && c.addr == crate::csr::supervisor::SSTATUS)
+    }) {
         if let Some(first_old) = csr[first_idx].old_value {
             if first_old != before_vsstatus {
                 csr.insert(

@@ -236,6 +236,8 @@ def compare_signatures(
     ruscv_sig: Path,
     expected_words: int | None = None,
 ) -> tuple[bool, int | None]:
+    if not sail_sig.is_file() or not ruscv_sig.is_file():
+        return False, 0
     sail_lines = sail_sig.read_text(encoding="utf-8").splitlines()
     ruscv_lines = ruscv_sig.read_text(encoding="utf-8").splitlines()
     if not sail_lines or not ruscv_lines:
@@ -340,6 +342,9 @@ def run_m4a_diff(
     ruscv_sig = out_dir / "ruscv.sig"
     neg_sig = out_dir / "ruscv_no_h.sig"
 
+    sail_sig.unlink(missing_ok=True)
+    ruscv_sig.unlink(missing_ok=True)
+    neg_sig.unlink(missing_ok=True)
     run_sail_signature(sail_bin, cfg_path, elf, sail_sig)
     res = run_ruscv_signature(sim_bin, elf, ruscv_sig, hypervisor=True)
     pos_outcome = classify_cli_output(
@@ -403,6 +408,9 @@ def run_m4a_diff(
     hupmm_sail_sig = out_dir / "sail_hupmm.sig"
     hupmm_ruscv_sig = out_dir / "ruscv_hupmm.sig"
     hupmm_neg_sig = out_dir / "ruscv_hupmm_nopm.sig"
+    hupmm_sail_sig.unlink(missing_ok=True)
+    hupmm_ruscv_sig.unlink(missing_ok=True)
+    hupmm_neg_sig.unlink(missing_ok=True)
     run_sail_signature(sail_bin, hupmm_cfg_path, hupmm_elf, hupmm_sail_sig)
     hupmm_res = run_ruscv_signature(
         sim_bin, hupmm_elf, hupmm_ruscv_sig, hypervisor=True, pointer_masking=True

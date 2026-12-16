@@ -953,6 +953,52 @@ fn public_component_apis_sync_virtualized_mode_for_system_and_trap_handler() {
     assert_eq!(target, 0x2000);
     assert_eq!(state2.privilege, PrivilegeMode::Supervisor);
     assert!(state2.virtualized);
+
+    // 5. Transitioning from VS back to M-mode via public CoreState::privilege must mirror
+    //    Machine and clear V across CSR reads, direct exec_sret/exec_mret, and TrapHandler.
+    state.csr.write_as_machine(machine::MEPC, 0x3000).unwrap();
+    state.privilege = PrivilegeMode::Machine;
+    let csrr_sscratch_m = decoder.decode(csrr(6, supervisor::SSCRATCH)).unwrap();
+    exec_system(&csrr_sscratch_m, &mut state, &mut mem).unwrap();
+    assert_eq!(state.regs[6], 0x111);
+    assert!(!state.virtualized);
+    let csrr_mstatus_m = decoder.decode(csrr(7, machine::MSTATUS)).unwrap();
+    exec_system(&csrr_mstatus_m, &mut state, &mut mem).unwrap();
+
+    // Direct exec_sret from M-mode (after VS) must return to HS sepc (0x1000).
+    state.privilege = PrivilegeMode::Supervisor;
+    state.virtualized = true;
+    state.sync_csr_mode();
+    state.privilege = PrivilegeMode::Machine;
+    let m_sret_pc =
+        ruscv_sim::isa::rv64i::system::exec_sret(&sret_instr, &mut state, &mut mem).unwrap();
+    assert_eq!(m_sret_pc, 0x1000);
+
+    // Direct exec_mret from M-mode (after VS) must succeed and return mepc (0x3000).
+    state.privilege = PrivilegeMode::Supervisor;
+    state.virtualized = true;
+    state.sync_csr_mode();
+    state.privilege = PrivilegeMode::Machine;
+    let mret_instr = decoder.decode(mret()).unwrap();
+    let m_mret_pc =
+        ruscv_sim::isa::rv64i::system::exec_mret(&mret_instr, &mut state, &mut mem).unwrap();
+    assert_eq!(m_mret_pc, 0x3000);
+
+    // M-mode load page fault (MPRV=0) after VS must leave MPV=0 and GVA=0.
+    state.privilege = PrivilegeMode::Supervisor;
+    state.virtualized = true;
+    state.sync_csr_mode();
+    state.privilege = PrivilegeMode::Machine;
+    let _ = handler
+        .handle_trap_checked(
+            Trap::Exception(ExceptionCause::LoadPageFault),
+            0x4000,
+            0x5000,
+            &mut state,
+        )
+        .unwrap();
+    let ms_after = state.csr.read_as_machine(machine::MSTATUS).unwrap();
+    assert_eq!(ms_after & (mstatus::MPV | mstatus::GVA), 0);
 }
 
 #[test]

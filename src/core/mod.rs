@@ -282,11 +282,9 @@ impl CoreState {
             self.csr.set_virtualized(false);
             return;
         }
-        if self.privilege != PrivilegeMode::Machine {
-            self.csr.set_privilege(self.privilege);
-        }
+        self.csr.set_privilege(self.privilege);
         self.csr.set_virtualized(self.virtualized);
-        if self.csr.get_privilege() == PrivilegeMode::Machine {
+        if self.privilege == PrivilegeMode::Machine {
             self.virtualized = false;
         }
     }
