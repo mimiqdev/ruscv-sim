@@ -140,8 +140,8 @@ def run_selection(
 
     results: list[dict] = []
     rel_elfs = [str(p.relative_to(elfs_dir)) for p in elf_paths]
-    svinval = bool(selection.get("svinval", False))
-    svnapot = bool(selection.get("svnapot", False))
+    svinval = selection.get("svinval")
+    svnapot = selection.get("svnapot")
     for elf_path, rel_elf in zip(elf_paths, rel_elfs):
         outcome = run_sim_elf(
             sim_path,

@@ -1791,4 +1791,15 @@ fn sha_profile_closure_audit_all_six_extensions() {
         (1u64 << 63) | 1
     );
     assert_eq!(core.state().pc, vs_handler + 4);
+
+    // 6. Standalone CsrFile::set_hypervisor must not leak ssstateen/sscofpmf override provenance.
+    let mut csr_on = crate::csr::CsrFile::new(0);
+    csr_on.set_hypervisor(true);
+    csr_on.set_isa(IsaProfile::Rva23S64);
+    assert_eq!((csr_on.ssstateen(), csr_on.sscofpmf()), (true, true));
+    let mut csr_off = crate::csr::CsrFile::new(0);
+    csr_off.set_hypervisor(false);
+    csr_off.set_isa(IsaProfile::Rva23S64);
+    assert_eq!((csr_off.ssstateen(), csr_off.sscofpmf()), (true, true));
+    assert!(!csr_off.hypervisor());
 }

@@ -1738,8 +1738,12 @@ impl CsrFile {
             self.csrs.vstvec = self.legal_tvec(self.csrs.vstvec, self.csrs.vstvec);
             self.csrs.vsepc &= self.epc_mask();
             self.csrs.vsatp = self.legal_satp(self.csrs.vsatp, self.csrs.vsatp);
+            let saved_ssstateen = self.capability_overrides.ssstateen;
+            let saved_sscofpmf = self.capability_overrides.sscofpmf;
             self.set_ssstateen(self.ssstateen);
             self.set_sscofpmf(self.sscofpmf);
+            self.capability_overrides.ssstateen = saved_ssstateen;
+            self.capability_overrides.sscofpmf = saved_sscofpmf;
             if !was_hypervisor {
                 self.translation_epoch = self.translation_epoch.wrapping_add(1);
                 self.tlb_global_epoch = self.tlb_global_epoch.wrapping_add(1);
@@ -1809,8 +1813,12 @@ impl CsrFile {
             self.csrs.vstval = 0;
             self.csrs.vsatp = 0;
             self.csrs.vstimecmp = u64::MAX;
+            let saved_ssstateen = self.capability_overrides.ssstateen;
+            let saved_sscofpmf = self.capability_overrides.sscofpmf;
             self.set_ssstateen(self.ssstateen);
             self.set_sscofpmf(self.sscofpmf);
+            self.capability_overrides.ssstateen = saved_ssstateen;
+            self.capability_overrides.sscofpmf = saved_sscofpmf;
             if was_hypervisor || had_state {
                 self.translation_epoch = self.translation_epoch.wrapping_add(1);
                 self.tlb_global_epoch = self.tlb_global_epoch.wrapping_add(1);

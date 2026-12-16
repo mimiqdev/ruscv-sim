@@ -589,6 +589,89 @@ class ProvisionSafetyTests(unittest.TestCase):
             self.assertEqual((dest_dir / "bin" / "tool_exe").read_bytes(), payload)
             self.assertEqual((dest_dir / ".act4-pin-sha256").read_text(encoding="utf-8").strip(), expected_sha)
 
+    def test_rva23s64_act4_pmp_and_optional_svinval_svnapot_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream = root / "upstream"
+            sail_tpl = upstream / "config" / "sail" / "sail-rv64-max" / "sail.json"
+            sail_tpl.parent.mkdir(parents=True)
+            sail_tpl.write_text(ConfigGenerationTests()._sample_sail_template(), encoding="utf-8")
+
+            # 1. Omitted pmp_entries on rva23s64 resolves to 16 in BOTH dut.yaml and sail.json;
+            #    explicit pmp_entries=0 resolves to 0 in BOTH.
+            base_sel = {
+                "name": "rva23s64-test",
+                "description": "rva23s64 selection",
+                "isa_profile": "rva23s64",
+                "include_priv_tests": True,
+                "udb_extensions": [{"name": "I", "version": "= 2.1"}],
+                "sail_overrides": {},
+            }
+            cfg_default = root / "cfg_default"
+            generate_selection_configs(
+                base_sel,
+                cfg_default,
+                upstream,
+                compiler_exe=Path("/bin/true"),
+                objdump_exe=Path("/bin/true"),
+                ref_model_exe=Path("/bin/true"),
+            )
+            dut_default = json.loads((cfg_default / "dut.yaml").read_text(encoding="utf-8"))
+            sail_default = json.loads((cfg_default / "sail.json").read_text(encoding="utf-8"))
+            self.assertEqual(dut_default["params"]["NUM_PMP_ENTRIES"], 16)
+            self.assertEqual(sail_default["memory"]["pmp"]["count"], 16)
+
+            cfg_zero = root / "cfg_zero"
+            generate_selection_configs(
+                {**base_sel, "pmp_entries": 0},
+                cfg_zero,
+                upstream,
+                compiler_exe=Path("/bin/true"),
+                objdump_exe=Path("/bin/true"),
+                ref_model_exe=Path("/bin/true"),
+            )
+            dut_zero = json.loads((cfg_zero / "dut.yaml").read_text(encoding="utf-8"))
+            sail_zero = json.loads((cfg_zero / "sail.json").read_text(encoding="utf-8"))
+            self.assertEqual(dut_zero["params"]["NUM_PMP_ENTRIES"], 0)
+            self.assertEqual(sail_zero["memory"]["pmp"]["count"], 0)
+
+            # 2. run_sim_elf preserves omitted vs True vs False for svinval/svnapot on rva23s64.
+            sim_bin = root / "ruscv-sim"
+            elf_path = root / "test.elf"
+            sim_bin.write_bytes(b"")
+            elf_path.write_bytes(b"")
+            mock_proc = subprocess.CompletedProcess([], 0, _cli_stdout(), "")
+            with mock.patch("accounting.subprocess.run", return_value=mock_proc):
+                res_omitted = run_sim_elf(
+                    sim_bin, elf_path, isa_profile="rva23s64", max_cycles=100, timeout_s=10
+                )
+                res_false = run_sim_elf(
+                    sim_bin,
+                    elf_path,
+                    isa_profile="rva23s64",
+                    svinval=False,
+                    svnapot=False,
+                    max_cycles=100,
+                    timeout_s=10,
+                )
+                res_true = run_sim_elf(
+                    sim_bin,
+                    elf_path,
+                    isa_profile="rva23s64",
+                    svinval=True,
+                    svnapot=True,
+                    max_cycles=100,
+                    timeout_s=10,
+                )
+            self.assertNotIn("--svinval", res_omitted["command"])
+            self.assertNotIn("--svinval=false", res_omitted["command"])
+            self.assertNotIn("--svnapot", res_omitted["command"])
+            self.assertNotIn("--svnapot=false", res_omitted["command"])
+            self.assertIn("--svinval=false", res_false["command"])
+            self.assertIn("--svnapot=false", res_false["command"])
+            self.assertIn("--svinval", res_true["command"])
+            self.assertIn("--svnapot", res_true["command"])
+
 
 if __name__ == "__main__":
     unittest.main()
