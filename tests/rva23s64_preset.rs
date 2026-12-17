@@ -21,6 +21,27 @@ use ruscv_sim::{Transport, ZeroDelayRam};
 use std::process::Command;
 use std::sync::Arc;
 
+#[test]
+fn public_ad_builders_reject_enabling_capabilities_outside_rva23s64() {
+    let isa = IsaProfile::Rva23U64;
+    let image = Arc::new(LoadImage::from_raw_binary(BASE, BASE, &[0; 4096]).unwrap());
+    for (svade, svadu) in [(true, false), (false, true)] {
+        let mut config = MachineConfig::new(PlatformKind::Flat)
+            .with_svade(svade)
+            .with_svadu(svadu);
+        config.isa = isa;
+        let error = Machine::new(config)
+            .install(image.clone())
+            .expect_err("Machine accepted an A/D capability on a legacy preset");
+        assert!(error.to_string().contains("requires rva23s64"));
+        let Err(error) = RiscVSimulator::new_with_ad_capabilities(4096, isa, svade, svadu) else {
+            panic!("flat simulator accepted Svade={svade}, Svadu={svadu} on {isa:?}");
+        };
+        assert!(error.to_string().contains("requires rva23s64"));
+    }
+    assert!(RiscVSimulator::new_with_ad_capabilities(4096, isa, false, false).is_ok());
+}
+
 fn csrr(rd: u8, csr: u16) -> u32 {
     (u32::from(csr) << 20) | (0b010 << 12) | (u32::from(rd) << 7) | 0x73
 }

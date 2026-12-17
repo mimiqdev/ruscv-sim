@@ -297,6 +297,7 @@ impl RiscVSimulator {
     }
 
     /// Creates a flat simulator with explicit overrides for `Svade` and `Svadu`.
+    /// Enabling either capability requires `Rva23S64`.
     pub fn new_with_ad_capabilities(
         mem_size: usize,
         isa: IsaProfile,

@@ -246,13 +246,13 @@ impl MachineConfig {
         self
     }
 
-    /// Explicitly enables or disables `Svade`.
+    /// Explicitly enables or disables `Svade`. Enabling requires `Rva23S64` at install.
     pub fn with_svade(mut self, enabled: bool) -> Self {
         self.svade = Some(enabled);
         self
     }
 
-    /// Explicitly enables or disables `Svadu`.
+    /// Explicitly enables or disables `Svadu`. Enabling requires `Rva23S64` at install.
     pub fn with_svadu(mut self, enabled: bool) -> Self {
         self.svadu = Some(enabled);
         self
@@ -406,6 +406,8 @@ pub enum MachineError {
     Poisoned,
     #[error("placement failed: {0}")]
     Placement(String),
+    #[error("enabling Svade or Svadu requires rva23s64")]
+    UnsupportedAdCapabilities,
     #[error(
         "unsupported transport configuration: a TLM transport requires PlatformKind::Native (Flat \
          has no TLM route), direct memory requires a TLM transport (the native route has no direct \
@@ -756,6 +758,11 @@ struct Installed {
 }
 impl Installed {
     fn build(config: &MachineConfig, image: Arc<LoadImage>) -> Result<Self, MachineError> {
+        if config.isa != IsaProfile::Rva23S64
+            && (config.svade == Some(true) || config.svadu == Some(true))
+        {
+            return Err(MachineError::UnsupportedAdCapabilities);
+        }
         let route = if config.allow_unbounded_native_extensions
             && matches!(config.transport, Transport::Native)
         {

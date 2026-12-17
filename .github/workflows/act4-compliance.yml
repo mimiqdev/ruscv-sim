@@ -26,6 +26,8 @@ on:
           - pmp
           - svinval
           - svnapot
+          - svade
+          - svadu
           - rvv-sail-128
           - rvv-sail-256
 
