@@ -157,10 +157,14 @@ pub mod envcfg {
     pub const PMM_SHIFT: u32 = 32;
     /// Pointer Masking Mode field (`Smnpm`/`Ssnpm`, `menvcfg` / `senvcfg` bits `[33:32]`).
     pub const PMM: u64 = 0b11 << PMM_SHIFT;
+    /// Hardware Accessed/Dirty Update Enable (`Svadu`, `menvcfg` / `henvcfg` bit 61).
+    pub const ADUE: u64 = 1 << 61;
     /// Page-Based Memory Types Enable (`Svpbmt`, `menvcfg` bit 62).
     pub const PBMTE: u64 = 1 << 62;
     /// Supervisor Timer Compare Enable (Sstc, `menvcfg` bit 63).
     pub const STCE: u64 = 1 << 63;
+    /// Fields in `henvcfg` gated by their corresponding `menvcfg` bits.
+    pub(super) const HENVCFG_GATED: u64 = ADUE | PBMTE | STCE;
     /// Writable bits in `menvcfg` (base profiles).
     pub const MENVCFG_WRITABLE: u64 = FIOM | STCE;
     /// Writable bits in `senvcfg` (base profiles).
@@ -854,6 +858,8 @@ struct CsrCapabilityOverrides {
     pointer_masking: Option<bool>,
     svinval: Option<bool>,
     svnapot: Option<bool>,
+    svade: Option<bool>,
+    svadu: Option<bool>,
     ssstateen: Option<bool>,
     sscofpmf: Option<bool>,
     hypervisor: Option<bool>,
@@ -896,7 +902,8 @@ pub struct CsrFile {
     /// Consumed by external tests and control-plane epoch checks.
     translation_epoch: u64,
     /// Monotonic counter bumped only on global TLB-affecting changes (PMP,
-    /// `menvcfg`/`henvcfg`/`senvcfg` `PBMTE`/`PMM`, `Svnapot`, `max_paging_mode`,
+    /// `menvcfg`/`henvcfg`/`senvcfg` `ADUE`/`PBMTE`/`PMM`, `Svade`, `Svadu`,
+    /// `Svnapot`, `max_paging_mode`,
     /// `hypervisor`, `reset`, and extension `translation_epoch_changed`).
     tlb_global_epoch: u64,
     /// Monotonic counter bumped on `satp` writes to deterministically
@@ -931,6 +938,8 @@ pub struct CsrFile {
     svinval: bool,
     /// True when `Svnapot` (64 KiB contiguous NAPOT leaf PTEs) is enabled.
     svnapot: bool,
+    svade: bool,
+    svadu: bool,
     /// True when `Smstateen`/`Ssstateen` 1.0 (`mstateen0..3`, `sstateen0..3`) is enabled.
     ssstateen: bool,
     /// True when `Sscofpmf` 1.0 (`scountovf`, `mhpmevent*` `OF`/`xINH`, `LCOFI`) is enabled.
@@ -980,6 +989,8 @@ impl CsrFile {
             pointer_masking: false,
             svinval: false,
             svnapot: false,
+            svade: false,
+            svadu: false,
             ssstateen: false,
             sscofpmf: false,
             hypervisor: false,
@@ -1312,6 +1323,8 @@ impl CsrFile {
         self.set_pmp_entries(pmp_entries);
         self.set_svinval(svinval);
         self.set_svnapot(svnapot);
+        self.set_svade(overrides.svade.unwrap_or_else(|| isa.default_svade()));
+        self.set_svadu(overrides.svadu.unwrap_or_else(|| isa.default_svadu()));
         self.set_ssstateen(ssstateen);
         self.set_sscofpmf(sscofpmf);
         self.set_hypervisor(hypervisor);
@@ -1342,9 +1355,9 @@ impl CsrFile {
         let vsstatus = self.csrs.vsstatus;
         self.csrs.vsstatus = self.legal_vsstatus(vsstatus, vsstatus);
         if !self.rva23_scalar {
-            self.csrs.menvcfg &= envcfg::MENVCFG_WRITABLE | envcfg::PMM;
+            self.csrs.menvcfg &= self.menvcfg_capability_mask() | envcfg::PMM;
             self.csrs.senvcfg &= envcfg::SENVCFG_WRITABLE | envcfg::PMM;
-            self.csrs.henvcfg &= envcfg::MENVCFG_WRITABLE | envcfg::PMM;
+            self.csrs.henvcfg &= self.menvcfg_capability_mask() | envcfg::PMM;
         }
         self.set_max_paging_mode(max_paging);
         self.set_pointer_masking(pointer_masking);
@@ -1511,6 +1524,66 @@ impl CsrFile {
             self.tlb_global_epoch = self.tlb_global_epoch.wrapping_add(1);
             self.pending_fast_cache_invalidation = true;
         }
+    }
+
+    /// True when the `Svade` capability is enabled.
+    pub const fn svade(&self) -> bool {
+        self.svade
+    }
+
+    /// Builder helper enabling or disabling `Svade`.
+    pub fn with_svade(mut self, enabled: bool) -> Self {
+        self.set_svade(enabled);
+        self
+    }
+
+    /// Enables or disables the `Svade` capability.
+    pub fn set_svade(&mut self, enabled: bool) {
+        self.capability_overrides.svade = Some(enabled);
+        if self.svade != enabled {
+            self.svade = enabled;
+            self.invalidate_ad_translation();
+        }
+    }
+
+    /// True when writable `ADUE` fields are implemented by `Svadu`.
+    pub const fn svadu(&self) -> bool {
+        self.svadu
+    }
+
+    /// Builder helper enabling or disabling `Svadu`.
+    pub fn with_svadu(mut self, enabled: bool) -> Self {
+        self.set_svadu(enabled);
+        self
+    }
+
+    /// Enables or disables the `Svadu` capability and clears unsupported ADUE state.
+    pub fn set_svadu(&mut self, enabled: bool) {
+        self.capability_overrides.svadu = Some(enabled);
+        let changed = self.svadu != enabled;
+        self.svadu = enabled;
+        if !enabled {
+            self.csrs.menvcfg &= !envcfg::ADUE;
+            self.csrs.henvcfg &= !envcfg::ADUE;
+        }
+        if changed {
+            self.invalidate_ad_translation();
+        }
+    }
+
+    fn invalidate_ad_translation(&mut self) {
+        self.translation_epoch = self.translation_epoch.wrapping_add(1);
+        self.tlb_global_epoch = self.tlb_global_epoch.wrapping_add(1);
+        self.pending_fast_cache_invalidation = true;
+    }
+
+    /// `vs_stage` selects VS-stage; S-stage and G-stage use the machine control.
+    pub(crate) fn hardware_ad_update(&self, vs_stage: bool) -> bool {
+        if !self.svadu {
+            return !self.svade;
+        }
+        self.csrs.menvcfg & envcfg::ADUE != 0
+            && (!vs_stage || self.csrs.henvcfg & envcfg::ADUE != 0)
     }
 
     /// True when `Smstateen`/`Ssstateen` 1.0 (`mstateen0..3`, `sstateen0..3`) is enabled.
@@ -2254,8 +2327,7 @@ impl CsrFile {
             hypervisor::HIP => Some(self.mip() & VIRTUAL_SUPERVISOR_INTERRUPTS),
             hypervisor::HVIP => Some(self.csrs.hvip & VIRTUAL_SUPERVISOR_INTERRUPTS),
             hypervisor::HENVCFG => {
-                let mask = !(envcfg::PBMTE | envcfg::STCE)
-                    | (self.csrs.menvcfg & (envcfg::PBMTE | envcfg::STCE));
+                let mask = !envcfg::HENVCFG_GATED | self.csrs.menvcfg;
                 Some(self.csrs.henvcfg & mask)
             }
             hypervisor::HSTATEEN0 => self.ssstateen.then(|| {
@@ -2388,7 +2460,7 @@ impl CsrFile {
         next
     }
 
-    fn henvcfg_capability_mask(&self) -> u64 {
+    fn menvcfg_capability_mask(&self) -> u64 {
         let mut mask = if self.rva23_scalar {
             envcfg::MENVCFG_WRITABLE | envcfg::CBO_MASK | envcfg::PBMTE
         } else {
@@ -2397,11 +2469,14 @@ impl CsrFile {
         if self.pointer_masking {
             mask |= envcfg::PMM;
         }
+        if self.svadu {
+            mask |= envcfg::ADUE;
+        }
         mask
     }
 
     fn sanitize_henvcfg(&self, value: u64) -> u64 {
-        let mut next = value & self.henvcfg_capability_mask();
+        let mut next = value & self.menvcfg_capability_mask();
         if ((next & envcfg::CBIE) >> envcfg::CBIE_SHIFT) == 0b10 {
             next &= !envcfg::CBIE;
         }
@@ -2412,11 +2487,8 @@ impl CsrFile {
     }
 
     fn legal_henvcfg(&self, old: u64, value: u64) -> u64 {
-        let mut mask = self.henvcfg_capability_mask();
-        // henvcfg.PBMTE and henvcfg.STCE are read-only zero while the corresponding
-        // menvcfg bit is zero (Privileged Spec §18.2.9).
-        mask &=
-            !(envcfg::PBMTE | envcfg::STCE) | (self.csrs.menvcfg & (envcfg::PBMTE | envcfg::STCE));
+        // These fields are read-only zero while their corresponding menvcfg bits are zero.
+        let mask = self.menvcfg_capability_mask() & (!envcfg::HENVCFG_GATED | self.csrs.menvcfg);
         let mut next = value & mask;
         if ((next & envcfg::CBIE) >> envcfg::CBIE_SHIFT) == 0b10 {
             next &= !envcfg::CBIE;
@@ -2573,15 +2645,7 @@ impl CsrFile {
             }
             supervisor::SATP | virtualization::VSATP => (resolved, self.legal_satp(old, value)),
             machine::MENVCFG => {
-                let mut mask = if self.rva23_scalar {
-                    envcfg::MENVCFG_WRITABLE | envcfg::CBO_MASK | envcfg::PBMTE
-                } else {
-                    envcfg::MENVCFG_WRITABLE
-                };
-                if self.pointer_masking {
-                    mask |= envcfg::PMM;
-                }
-                let mut next = value & mask;
+                let mut next = value & self.menvcfg_capability_mask();
                 // CBIE = 0b10 is reserved (WARL); legalize to 0b00.
                 if ((next & envcfg::CBIE) >> envcfg::CBIE_SHIFT) == 0b10 {
                     next &= !envcfg::CBIE;
@@ -3377,6 +3441,9 @@ impl CsrFile {
             && (self.csrs.menvcfg ^ legal) & envcfg::PMM != 0)
             || (target == supervisor::SENVCFG && (self.csrs.senvcfg ^ legal) & envcfg::PMM != 0)
             || (target == hypervisor::HENVCFG && (self.csrs.henvcfg ^ legal) & envcfg::PMM != 0);
+        let adue_changed = (target == machine::MENVCFG
+            && (self.csrs.menvcfg ^ legal) & envcfg::ADUE != 0)
+            || (target == hypervisor::HENVCFG && (self.csrs.henvcfg ^ legal) & envcfg::ADUE != 0);
         if target == supervisor::SATP {
             self.tlb_host_epoch = self.tlb_host_epoch.wrapping_add(1);
         } else if target == virtualization::VSATP {
@@ -3392,6 +3459,7 @@ impl CsrFile {
         }
         let global_changed = pmp_changed
             || pmm_changed
+            || adue_changed
             || (target == machine::MENVCFG && (self.csrs.menvcfg ^ legal) & envcfg::PBMTE != 0)
             || (target == hypervisor::HENVCFG && (self.csrs.henvcfg ^ legal) & envcfg::PBMTE != 0);
         if global_changed {
@@ -3412,7 +3480,7 @@ impl CsrFile {
         if pmp_changed {
             self.pmp_epoch = self.pmp_epoch.wrapping_add(1);
         }
-        if pmp_changed || pmm_changed {
+        if pmp_changed || pmm_changed || adue_changed {
             self.pending_fast_cache_invalidation = true;
         }
     }
@@ -3875,6 +3943,42 @@ mod tests {
             CsrPermission::from_address(machine::MHARTID),
             CsrPermission::ReadOnly
         );
+    }
+
+    #[test]
+    fn adue_warl_and_translation_epochs_follow_stage_controls() {
+        use envcfg::ADUE;
+        let mut csr = CsrFile::new(0);
+        csr.set_isa(crate::isa::IsaProfile::Rva23S64);
+        csr.write(machine::MENVCFG, ADUE).unwrap();
+        assert_eq!(csr.read(machine::MENVCFG).unwrap(), 0);
+        assert!(!csr.hardware_ad_update(false));
+
+        let mut csr = csr.with_svadu(true);
+        assert_eq!(csr.read(machine::MENVCFG).unwrap(), 0);
+        csr.write(hypervisor::HENVCFG, ADUE).unwrap();
+        assert_eq!(csr.read(hypervisor::HENVCFG).unwrap(), 0);
+        let epoch = csr.translation_epoch();
+        csr.write(machine::MENVCFG, ADUE).unwrap();
+        assert_eq!(csr.translation_epoch(), epoch + 1);
+        assert!(csr.hardware_ad_update(false));
+        assert!(!csr.hardware_ad_update(true));
+
+        csr.write(hypervisor::HENVCFG, ADUE).unwrap();
+        assert_eq!(csr.translation_epoch(), epoch + 2);
+        assert!(csr.hardware_ad_update(true));
+        csr.write(machine::MENVCFG, 0).unwrap();
+        assert_eq!(csr.translation_epoch(), epoch + 3);
+        assert_eq!(csr.read(hypervisor::HENVCFG).unwrap(), 0);
+        assert!(!csr.hardware_ad_update(true));
+
+        csr.write(machine::MENVCFG, ADUE).unwrap();
+        csr.write(hypervisor::HENVCFG, ADUE).unwrap();
+        csr.reset();
+        assert_eq!(csr.read(machine::MENVCFG).unwrap(), 0);
+        assert_eq!(csr.read(hypervisor::HENVCFG).unwrap(), 0);
+        csr.write(machine::MENVCFG, ADUE).unwrap();
+        assert_eq!(csr.read(hypervisor::HENVCFG).unwrap(), 0);
     }
 
     #[test]

@@ -3367,6 +3367,166 @@
         }
       },
       "svnapot": true
+    },
+    {
+      "name": "svade",
+      "description": "Svade 1.0 A/D page faults (6 RV64 tests)",
+      "isa_profile": "rva23s64",
+      "pmp_entries": 0,
+      "act_extensions": ["Svade"],
+      "expected_tests": 6,
+      "test_dirs": ["priv/Svade"],
+      "include_priv_tests": true,
+      "exclude": [],
+      "max_cycles": 2000000,
+      "host_timeout_s": 90,
+      "udb_extensions": [
+        {"name": "I", "version": "= 2.1"},
+        {"name": "Zicsr", "version": "= 2.0"},
+        {"name": "Zifencei", "version": "= 2.0.0"},
+        {"name": "Sm", "version": "= 1.13.0"},
+        {"name": "U", "version": "= 1.0.0"},
+        {"name": "S", "version": "= 1.13.0"},
+        {"name": "Svbare", "version": "= 1.0.0"},
+        {"name": "Sv39", "version": "= 1.0.0"},
+        {"name": "Sv48", "version": "= 1.0.0"},
+        {"name": "Sv57", "version": "= 1.0.0"},
+        {"name": "Sstvecd", "version": "= 1.0.0"},
+        {"name": "Svade", "version": "= 1.0.0"}
+      ],
+      "udb_params": {
+        "UXLEN": [64], "SXLEN": [64], "ASID_WIDTH": 0,
+        "SATP_MODE_BARE": true, "STVAL_WIDTH": 64,
+        "U_MODE_ENDIANNESS": "little", "S_MODE_ENDIANNESS": "little",
+        "MUTABLE_MISA_U": false, "MUTABLE_MISA_S": false,
+        "MSTATUS_FS_LEGAL_VALUES": [0], "MSTATUS_VS_LEGAL_VALUES": [0],
+        "SEI_INTR_IMPL": true, "SSI_INTR_IMPL": true, "STI_INTR_IMPL": true,
+        "STVEC_MODES": [0, 1], "STVEC_BASE_ALIGNMENT_VECTORED": 4,
+        "TRAP_ON_ECALL_FROM_U": true, "TRAP_ON_ECALL_FROM_S": true,
+        "REPORT_ENCODING_IN_STVAL_ON_ILLEGAL_INSTRUCTION": true,
+        "REPORT_VA_IN_STVAL_ON_BREAKPOINT": false,
+        "REPORT_VA_IN_STVAL_ON_LOAD_ACCESS_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_STORE_AMO_ACCESS_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_INSTRUCTION_ACCESS_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_LOAD_MISALIGNED": true,
+        "REPORT_VA_IN_STVAL_ON_STORE_AMO_MISALIGNED": true,
+        "REPORT_VA_IN_STVAL_ON_INSTRUCTION_MISALIGNED": true,
+        "MEDELEG_DELEGATABLE": [
+          true,true,true,true,true,true,true,true,true,true,false,false,true,true,false,true,
+          false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,
+          false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,
+          false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false
+        ],
+        "MIDELEG_DELEGATABLE": [
+          false,true,false,false,false,true,false,false,false,true,false,false,false,false,false,false,
+          false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,
+          false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,
+          false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false
+        ],
+        "SCOUNTENABLE_EN": [
+          false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,
+          false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false
+        ],
+        "REPORT_VA_IN_MTVAL_ON_LOAD_PAGE_FAULT": true,
+        "REPORT_VA_IN_MTVAL_ON_STORE_AMO_PAGE_FAULT": true,
+        "REPORT_VA_IN_MTVAL_ON_INSTRUCTION_PAGE_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_LOAD_PAGE_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_STORE_AMO_PAGE_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_INSTRUCTION_PAGE_FAULT": true
+      },
+      "sail_overrides": {
+        "extensions": {
+          "U": {"supported": true},
+          "S": {"supported": true},
+          "Svbare": {"supported": true},
+          "Sv39": {"supported": true},
+          "Sv48": {"supported": true},
+          "Sv57": {"supported": true},
+          "Sstvecd": {"supported": true},
+          "Svade": {"supported": true}
+        }
+      }
+    },
+    {
+      "name": "svadu",
+      "description": "Svadu 1.0 hardware A/D updates (9 RV64 non-H tests)",
+      "isa_profile": "rva23s64",
+      "pmp_entries": 0,
+      "svadu": true,
+      "act_extensions": ["Svadu"],
+      "expected_tests": 9,
+      "test_dirs": ["priv/Svadu"],
+      "include_priv_tests": true,
+      "exclude": [],
+      "max_cycles": 2000000,
+      "host_timeout_s": 90,
+      "udb_extensions": [
+        {"name": "I", "version": "= 2.1"},
+        {"name": "Zicsr", "version": "= 2.0"},
+        {"name": "Zifencei", "version": "= 2.0.0"},
+        {"name": "Sm", "version": "= 1.13.0"},
+        {"name": "U", "version": "= 1.0.0"},
+        {"name": "S", "version": "= 1.13.0"},
+        {"name": "Svbare", "version": "= 1.0.0"},
+        {"name": "Sv39", "version": "= 1.0.0"},
+        {"name": "Sv48", "version": "= 1.0.0"},
+        {"name": "Sv57", "version": "= 1.0.0"},
+        {"name": "Sstvecd", "version": "= 1.0.0"},
+        {"name": "Svadu", "version": "= 1.0.0"}
+      ],
+      "udb_params": {
+        "UXLEN": [64], "SXLEN": [64], "ASID_WIDTH": 0,
+        "SATP_MODE_BARE": true, "STVAL_WIDTH": 64,
+        "U_MODE_ENDIANNESS": "little", "S_MODE_ENDIANNESS": "little",
+        "MUTABLE_MISA_U": false, "MUTABLE_MISA_S": false,
+        "MSTATUS_FS_LEGAL_VALUES": [0], "MSTATUS_VS_LEGAL_VALUES": [0],
+        "SEI_INTR_IMPL": true, "SSI_INTR_IMPL": true, "STI_INTR_IMPL": true,
+        "STVEC_MODES": [0, 1], "STVEC_BASE_ALIGNMENT_VECTORED": 4,
+        "TRAP_ON_ECALL_FROM_U": true, "TRAP_ON_ECALL_FROM_S": true,
+        "REPORT_ENCODING_IN_STVAL_ON_ILLEGAL_INSTRUCTION": true,
+        "REPORT_VA_IN_STVAL_ON_BREAKPOINT": false,
+        "REPORT_VA_IN_STVAL_ON_LOAD_ACCESS_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_STORE_AMO_ACCESS_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_INSTRUCTION_ACCESS_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_LOAD_MISALIGNED": true,
+        "REPORT_VA_IN_STVAL_ON_STORE_AMO_MISALIGNED": true,
+        "REPORT_VA_IN_STVAL_ON_INSTRUCTION_MISALIGNED": true,
+        "MEDELEG_DELEGATABLE": [
+          true,true,true,true,true,true,true,true,true,true,false,false,true,true,false,true,
+          false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,
+          false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,
+          false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false
+        ],
+        "MIDELEG_DELEGATABLE": [
+          false,true,false,false,false,true,false,false,false,true,false,false,false,false,false,false,
+          false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,
+          false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,
+          false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false
+        ],
+        "SCOUNTENABLE_EN": [
+          false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,
+          false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false
+        ],
+        "REPORT_VA_IN_MTVAL_ON_LOAD_PAGE_FAULT": true,
+        "REPORT_VA_IN_MTVAL_ON_STORE_AMO_PAGE_FAULT": true,
+        "REPORT_VA_IN_MTVAL_ON_INSTRUCTION_PAGE_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_LOAD_PAGE_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_STORE_AMO_PAGE_FAULT": true,
+        "REPORT_VA_IN_STVAL_ON_INSTRUCTION_PAGE_FAULT": true
+      },
+      "sail_overrides": {
+        "extensions": {
+          "U": {"supported": true},
+          "S": {"supported": true},
+          "Svbare": {"supported": true},
+          "Sv39": {"supported": true},
+          "Sv48": {"supported": true},
+          "Sv57": {"supported": true},
+          "Sstvecd": {"supported": true},
+          "Svade": {"supported": true},
+          "Svadu": {"supported": true}
+        }
+      }
     }
   ]
 }

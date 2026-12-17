@@ -9,8 +9,8 @@ Rust 实现的 RV64 RISC-V 指令集模拟器与虚拟原型平台，提供公�
 
 ## 核心能力
 
-- **ISA Profile**：默认 `rv64imafdc`（RV64GC，`IALIGN=16`，`misa = 0x800000000014112D`）；可选 `rv64ima`、`rv64imac`、`rv64imafd`、opt-in 的 `rva23-scalar`（`Zba`、`Zbb`、`Zbs`、`Zicond`、`Zcb`、`Zfa`、`Zfhmin`、`Zicbom`、`Zicboz`、`Zicbop`/`Zic64b`、`Zimop`、`Zcmop`、`Zawrs`、`Zihintpause`、`Zihintntl`、`Zicclsm`）、`rva23u64`（`rva23-scalar` + `RVV 1.0 VLEN=128` + `Zvbb` + `Zvfhmin` + `Supm` 指针掩码 + `Sv57`）以及 M4 `rva23s64` 预设（`rva23u64` + `Sv57` + `PMP(16)` + `Svinval` + `Svnapot` + `Smstateen`/`Ssstateen` + `Sscofpmf` + `H` 1.0 + `Sha`；采用硬件 A/D 更新，`Svade` 硬件陷入闭环按 `docs/dev-plan.md` 延后）。
-- **特权架构与虚拟内存**：M/S/U 三级特权、可写 `medeleg`/`mideleg`、S 模式异常与中断委派、`Zicntr` 计数器门控、`Sstc`（`menvcfg.STCE`、`stimecmp`），以及带硬件 A/D 原子更新与未观察软件 TLB 的 Sv39 分页。
+- **ISA Profile**：默认 `rv64imafdc`（RV64GC，`IALIGN=16`，`misa = 0x800000000014112D`）；可选 `rv64ima`、`rv64imac`、`rv64imafd`、opt-in 的 `rva23-scalar`（`Zba`、`Zbb`、`Zbs`、`Zicond`、`Zcb`、`Zfa`、`Zfhmin`、`Zicbom`、`Zicboz`、`Zicbop`/`Zic64b`、`Zimop`、`Zcmop`、`Zawrs`、`Zihintpause`、`Zihintntl`、`Zicclsm`）、`rva23u64`（`rva23-scalar` + `RVV 1.0 VLEN=128` + `Zvbb` + `Zvfhmin` + `Supm` 指针掩码 + `Sv57`）以及 `rva23s64` 预设（`rva23u64` + `Sv57` + `PMP(16)` + `Svinval` + `Svnapot` + `Smstateen`/`Ssstateen` + `Sscofpmf` + `H` 1.0 + `Sha` + `Svade`；`Svadu` 可选，默认关闭）。
+- **特权架构与虚拟内存**：M/S/U 三级特权、可写 `medeleg`/`mideleg`、S 模式异常与中断委派、`Zicntr` 计数器门控、`Sstc`（`menvcfg.STCE`、`stimecmp`），以及带未观察软件 TLB 的 Sv39 分页。其他 ISA 预设默认保留硬件 A/D 原子更新。
 - **执行引擎**：精确单步核心 + 面向未观察原生 RAM 路径的 4096 槽 PA 标记基本块缓存（覆盖 RV64I/M/F/D/Zca/Zcd 与 RVA23 标量）；异常、MMIO、CSR、调试模式与 commit log 自动回落精确单步。
 - **原生平台与 OS 启动**：CLINT（`0x0200_0000`）、PLIC 1.0.0（`0x0C00_0000`，源 `1..=31`）、NS16550A UART（`0x1000_0000`，PLIC 10，`--console`）、VirtIO-MMIO v2 `virtio-blk`（`0x1000_1000`，PLIC 8，`--disk`/`--disk-ro`）、SiFive Test Finisher syscon（`0x0010_0000`）、HTIF（`0x4000_8000` + `fromhost`），以及原始二进制与 DTB/内核/initrd 装载和 `a0`/`a1` 启动交接。
 - **调试与协同仿真**：RISC-V Debug Spec 1.0（`--rbb-port` OpenOCD `remote_bitbang`、program buffer、SBA）、CLI 可选 TLM RAM 传输（`--transport tlm`、`--dmi`、`--quantum`）、独立 Accellera SystemC 3.0.2 宿主（`integration/systemc/`，支持 `--nb` 非阻塞 AT 与 `--device-delay-fs` 设备延迟）以及追加式 C ABI（`include/ruscv_sim.h`）。
@@ -70,6 +70,8 @@ cargo run --release -- run program.elf --rbb-port 9824 --halted
 | `--pointer-masking[=<BOOL>]` | 启用或禁用指针掩码（`Smnpm`/`Ssnpm`/`Supm`：`true`/`false`、`on`/`off`；`rva23u64` 与 `rva23s64` 默认为 `true`，其余默认为 `false`） |
 | `--svinval[=<BOOL>]` | 启用或禁用 `Svinval` 1.0 细粒度 TLB 失效指令（`sinval.vma`、`sfence.w.inval`、`sfence.inval.ir`；`rva23s64` 默认为 `true`，其余默认为 `false`） |
 | `--svnapot[=<BOOL>]` | 启用或禁用 `Svnapot` 1.0 64 KiB 连续 NAPOT 页表叶子项（`N = 1`、level 0 `ppn[3:0] = 0b1000`；`rva23s64` 默认为 `true`，其余默认为 `false`） |
+| `--svade[=<BOOL>]` | 启用或禁用 `rva23s64` 的 `Svade`（默认开启）。A 位为零，或写入时 D 位为零，会触发页故障；G-stage 则触发客户机页故障。两项扩展均关闭时由硬件更新 A/D。 |
+| `--svadu[=<BOOL>]` | 启用或禁用 `rva23s64` 的 `Svadu`（默认关闭）。ADUE 复位为零，此时触发页故障；置位 `menvcfg.ADUE` 后，S-stage 和 G-stage 由硬件更新 A/D，且可置位 `henvcfg.ADUE` 为 VS-stage 启用硬件更新。 |
 | `--ssstateen[=<BOOL>]` | 启用或禁用 `Smstateen`/`Ssstateen` 1.0 状态使能 CSR（`mstateen0..3`、`sstateen0..3`、`SE0`/`ENVCFG` 访问控制；`rva23s64` 默认为 `true`，其余默认为 `false`） |
 | `--sscofpmf[=<BOOL>]` | 启用或禁用 `Sscofpmf` 1.0 计数器溢出与特权级事件过滤（`scountovf`、`mhpmevent3..31`、本地溢出中断 `LCOFI`；`rva23s64` 默认为 `true`，其余默认为 `false`） |
 | `--hypervisor[=<BOOL>]` | 启用或禁用 `H` 1.0 虚拟化扩展状态（`V`）、`h*`/`vs*` CSR、两阶段 G-stage 地址翻译（`hgatp` `Sv39x4`/`Sv48x4`/`Sv57x4`）、`hfence.*`/`hlv.*`/`hlvx.*`/`hsv.*`（`hinval.*` 需同时启用 `Svinval`；完整 `Sha` 另需 `--ssstateen`，`--isa rva23s64` 已默认一并开启）、陷入与委托以及 `V` 模式 `xRET`（`rva23s64` 默认为 `true`，其余默认为 `false`） |

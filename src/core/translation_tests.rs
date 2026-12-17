@@ -1040,6 +1040,38 @@ fn hart_tlb_hit_miss_superpages_and_non_pt_store_preservation() {
 }
 
 #[test]
+fn svade_load_tlb_hit_does_not_authorize_first_store() {
+    let mut h = Harness::new(true);
+    h.core.set_svade(true);
+    h.install_4k(PROG_VA, PROG_PA, flags::R | flags::X | flags::A);
+    let leaf = h.install_4k(DATA_VA, DATA_PA, flags::R | flags::W | flags::A);
+    h.gp_write(DATA_PA, 0xCAFE);
+    h.store_code(PROG_PA, &[ld(5, 1, 0), ld(6, 1, 0), sd(5, 1, 8)]);
+    h.core.state_mut().regs[1] = DATA_VA;
+    h.enter_sv39(PrivilegeMode::Supervisor, PROG_VA);
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    h.clear_log();
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(h.walk_reads(), 0, "second load must hit the TLB");
+
+    assert!(matches!(h.core.step_outcome(), StepOutcome::TrapEntered(_)));
+    assert_eq!(h.core.read_csr_as_machine(machine::MCAUSE).unwrap(), 15);
+    assert_eq!(
+        h.core.read_csr_as_machine(machine::MTVAL).unwrap(),
+        DATA_VA + 8
+    );
+    assert_eq!(h.atomics(), 0);
+    assert_eq!(h.gp_read(leaf) & (flags::A | flags::D), flags::A);
+    assert_eq!(h.gp_read(DATA_PA + 8), 0);
+}
+
+#[test]
 fn hart_tlb_ad_admission_on_fresh_pages() {
     let mut h = Harness::new(true);
     h.install_4k(PROG_VA, PROG_PA, flags::R | flags::X | flags::A);

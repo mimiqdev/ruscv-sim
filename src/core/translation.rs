@@ -15,7 +15,7 @@
 //! (`A=1` for fetch or load; `A=1 && D=1` for store) are admitted after a
 //! standard walk. Entries are deterministically invalidated on `SFENCE.VMA`,
 //! `satp` writes, `mstatus`/`sstatus` translation-control writes (`SUM`, `MXR`,
-//! `MPRV`, `MPP`), reset, and competing RAM or page-table writes.
+//! `MPRV`, `MPP`), changes to ADUE, reset, and competing RAM or page-table writes.
 //!
 //! Fault classification follows ADR-0001 and ADR-0002. Page faults keep the
 //! original virtual address in `mtval`; a target-rejected walk read or A/D
@@ -1395,6 +1395,7 @@ struct GStageWalkParams {
     mstatus_bits: u64,
     g_svpbmt: bool,
     svnapot: bool,
+    hardware_ad_update: bool,
 }
 
 /// The step-9 atomic conditional update of one leaf PTE.
@@ -2295,6 +2296,12 @@ impl RiscvCore {
                     pte_count,
                 });
             }
+            if !params.hardware_ad_update {
+                return Err(Walk::GuestPageFault {
+                    faulting_gpa: gpa,
+                    tinst: 0,
+                });
+            }
             match self.update_leaf_ad_checked(port, pte_addr, pte_value, updated) {
                 AdUpdate::Committed => {
                     return Ok(GStageWalkOk {
@@ -2346,6 +2353,7 @@ impl RiscvCore {
             mstatus_bits,
             g_svpbmt: self.state.csr.svpbmt_host_enabled(),
             svnapot: self.state.csr.svnapot(),
+            hardware_ad_update: self.state.csr.hardware_ad_update(false),
         };
         let svnapot = g_params.svnapot;
 
@@ -2479,6 +2487,9 @@ impl RiscvCore {
             let vs_ad_already_satisfied = if updated == pte_value {
                 true
             } else {
+                if !self.state.csr.hardware_ad_update(ctx.effective_v) {
+                    return Walk::PageFault;
+                }
                 let (write_pte_hpa, expected_pte_value) = if g_mode.is_paged() {
                     match self.walk_gstage(
                         &mut *port,

@@ -305,6 +305,8 @@ fn rva23s64_preset_capabilities_and_legacy_profiles_preserved() {
     assert!(sim.pointer_masking());
     assert!(sim.svinval());
     assert!(sim.svnapot());
+    assert!(sim.svade());
+    assert!(!sim.svadu());
     assert!(sim.ssstateen());
     assert!(sim.sscofpmf());
     assert!(sim.hypervisor());
@@ -332,6 +334,8 @@ fn rva23s64_preset_capabilities_and_legacy_profiles_preserved() {
         assert_eq!(s.pointer_masking(), exp_pm, "{isa:?}");
         assert!(!s.svinval(), "{isa:?}");
         assert!(!s.svnapot(), "{isa:?}");
+        assert!(!s.svade(), "{isa:?}");
+        assert!(!s.svadu(), "{isa:?}");
         assert!(!s.ssstateen(), "{isa:?}");
         assert!(!s.sscofpmf(), "{isa:?}");
         assert!(!s.hypervisor(), "{isa:?}");
@@ -1253,12 +1257,147 @@ fn rva23s64_public_elf_full_profile_native_tlm_and_fast_parity() {
     assert_eq!(tlm_res.final_pc, step_res.final_pc);
 }
 
+fn build_ad_elf(svadu: bool, hardware_updates: bool) -> Vec<u8> {
+    let root = BASE + 0x3000;
+    let data_offset = 0x4000;
+    let mut code = Vec::new();
+    push_li64(&mut code, 5, BASE + 0x200);
+    code.push(csrw(machine::MTVEC, 5));
+    push_li64(&mut code, 5, u64::MAX);
+    code.push(csrw(machine::PMPADDR0, 5));
+    code.push(addi(5, 0, 0x1f));
+    code.push(csrw(machine::PMPCFG0, 5));
+    push_li64(&mut code, 5, envcfg::ADUE);
+    code.push(csrr(6, machine::MENVCFG));
+    push_fail_if_ne(&mut code, 6, 0); // ADUE resets to zero even with Svadu.
+    code.push(csrw(machine::MENVCFG, 5));
+    code.push(csrr(6, machine::MENVCFG));
+    push_fail_if_ne(&mut code, 6, if svadu { 5 } else { 0 });
+
+    // Three 1 GiB leaves point at BASE: A=1/D=0, identity RWXAD, and A=0/D=0.
+    push_li64(&mut code, 10, root);
+    for (slot, perm) in [
+        (1, flags::R | flags::W | flags::A),
+        (2, flags::R | flags::W | flags::X | flags::A | flags::D),
+        (3, flags::R | flags::W),
+    ] {
+        push_li64(&mut code, 5, ((BASE >> 12) << 10) | perm | flags::V);
+        code.push(sd(5, 10, slot * 8));
+    }
+    push_li64(&mut code, 5, (8 << 60) | (root >> 12));
+    code.push(csrw(supervisor::SATP, 5));
+    push_li64(&mut code, 5, 1 << 11); // MPP = S
+    code.push(csrw(machine::MSTATUS, 5));
+    push_li64(&mut code, 5, BASE + 0x300);
+    code.extend([csrw(machine::MEPC, 5), mret()]);
+    assert!(code.len() < 0x200 / 4);
+
+    code.resize(0x200 / 4, 0);
+    code.extend([
+        csrr(8, machine::MCAUSE),
+        csrr(5, machine::MEPC),
+        addi(5, 5, 4),
+        csrw(machine::MEPC, 5),
+        mret(),
+    ]);
+
+    code.resize(0x300 / 4, 0);
+    push_li64(&mut code, 11, 0xc000_0000 + data_offset);
+    push_li64(&mut code, 12, 0x4000_0000 + data_offset);
+    push_li64(&mut code, 13, BASE + data_offset);
+    code.extend([addi(7, 0, 37), sd(7, 13, 0), ld(6, 11, 0)]);
+    code.push(addi(9, 0, if hardware_updates { 0 } else { 13 }));
+    push_fail_if_ne(&mut code, 8, 9);
+    code.extend([addi(8, 0, 0), ld(6, 12, 0), ld(6, 12, 0)]);
+    push_fail_if_ne(&mut code, 6, 7);
+    code.extend([addi(7, 0, 59), sd(7, 12, 0)]);
+    code.push(addi(9, 0, if hardware_updates { 0 } else { 15 }));
+    push_fail_if_ne(&mut code, 8, 9);
+    code.extend([
+        ld(6, 13, 0),
+        addi(9, 0, if hardware_updates { 59 } else { 37 }),
+    ]);
+    push_fail_if_ne(&mut code, 6, 9);
+    for (slot, flag) in [(1, flags::D), (3, flags::A)] {
+        code.extend([
+            ld(6, 10, slot * 8),
+            addi(9, 0, flag as i32),
+            and_reg(6, 6, 9),
+        ]);
+        push_fail_if_ne(&mut code, 6, if hardware_updates { 9 } else { 0 });
+    }
+    push_halt_tohost(&mut code, 1);
+    let fail = code.len();
+    push_halt_tohost(&mut code, 3);
+    patch_fail_branches(&mut code, fail);
+    elf::elf_with_signature(&code, 0, BASE, Some(TOHOST), None, 0x1_0000)
+}
+
+#[test]
+fn rva23s64_ad_public_elf_cli_and_fast_step_parity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("ad.elf");
+    for (svade, svadu, flags) in [
+        (true, false, &[][..]),
+        (true, true, &["--svadu"][..]),
+        (false, false, &["--svade=false", "--svadu=false"][..]),
+    ] {
+        let bytes = build_ad_elf(svadu, svadu || !svade);
+        std::fs::write(&path, &bytes).unwrap();
+        let run = Command::new(env!("CARGO_BIN_EXE_ruscv-sim"))
+            .args([
+                "run",
+                path.to_str().unwrap(),
+                "--isa",
+                "rva23s64",
+                "--max-cycles",
+                "1000",
+            ])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{flags:?}: {}\n{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+
+        let image = Arc::new(LoadImage::parse(&bytes).unwrap());
+        let mut cfg = MachineConfig::new(PlatformKind::Native)
+            .with_svade(svade)
+            .with_svadu(svadu);
+        cfg.isa = IsaProfile::Rva23S64;
+        let run = |log| {
+            load_and_run_image_with_config_and_rx(
+                image.clone(),
+                cfg.clone(),
+                Some(1000),
+                None,
+                log,
+                false,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let fast = run(None);
+        let step = run(Some(tmp.path().join("ad-commits.log")));
+        assert_eq!((fast.exit_code, step.exit_code), (0, 0), "{flags:?}");
+        assert_eq!(
+            (fast.cycles, fast.final_pc),
+            (step.cycles, step.final_pc),
+            "{flags:?}"
+        );
+    }
+}
+
 #[test]
 fn rva23s64_cross_isa_set_hart_state_sanitization() {
     let image = Arc::new(LoadImage::from_raw_binary(BASE, BASE, &[0u8; 4096]).unwrap());
 
     // Build populated Rva23S64 CoreState.
-    let mut src_cfg = MachineConfig::new(PlatformKind::Native);
+    let mut src_cfg = MachineConfig::new(PlatformKind::Native).with_svadu(true);
     src_cfg.isa = IsaProfile::Rva23S64;
     let src_machine = Machine::new(src_cfg);
     src_machine.install(image.clone()).unwrap();
@@ -1274,8 +1413,12 @@ fn rva23s64_cross_isa_set_hart_state_sanitization() {
     let _ = src_machine
         .write_csr_as_machine(
             machine::MENVCFG,
-            (2u64 << envcfg::PMM_SHIFT) | envcfg::PBMTE,
+            (2u64 << envcfg::PMM_SHIFT) | envcfg::PBMTE | envcfg::ADUE,
         )
+        .unwrap();
+    src_machine
+        .write_csr_as_machine(hypervisor::HENVCFG, envcfg::ADUE)
+        .unwrap()
         .unwrap();
     let _ = src_machine
         .write_csr_as_machine(machine::MSTATEEN0, stateen::SE0 | stateen::ENVCFG)
@@ -1296,9 +1439,28 @@ fn rva23s64_cross_isa_set_hart_state_sanitization() {
         )
         .unwrap();
     let mut imported: CoreState = src_machine.inspect().unwrap().hart;
+    for csr in [machine::MENVCFG, hypervisor::HENVCFG] {
+        assert_eq!(
+            imported.csr.read_as_machine(csr).unwrap() & envcfg::ADUE,
+            envcfg::ADUE
+        );
+    }
     imported.privilege = ruscv_sim::core::PrivilegeMode::Supervisor;
     imported.virtualized = true;
     imported.sync_csr_mode();
+
+    // Import into the same preset without Svadu: neither ADUE bit survives.
+    let mut svade_cfg = MachineConfig::new(PlatformKind::Native);
+    svade_cfg.isa = IsaProfile::Rva23S64;
+    let svade_machine = Machine::new(svade_cfg);
+    svade_machine.install(image.clone()).unwrap();
+    svade_machine.set_hart_state(imported.clone()).unwrap();
+    for csr in [machine::MENVCFG, hypervisor::HENVCFG] {
+        assert_eq!(
+            svade_machine.read_csr_as_machine(csr).unwrap().unwrap() & envcfg::ADUE,
+            0
+        );
+    }
 
     // 1. Import onto Rva23U64: strips H/Sha/PMP/Svinval/Svnapot/Ssstateen/Sscofpmf, keeps Sv57/Supm/VS.
     let mut u64_cfg = MachineConfig::new(PlatformKind::Native);
