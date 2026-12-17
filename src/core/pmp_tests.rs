@@ -737,7 +737,7 @@ fn machine_set_hart_state_synchronizes_pmp_entries_and_flushes_caches() {
         .with_max_paging_mode(MaxPagingMode::Sv48)
         .with_pmp_entries(PmpEntries::Sixteen);
     assert_eq!(cfg_both.effective_max_paging_mode(), MaxPagingMode::Sv48);
-    assert_eq!(cfg_both.pmp_entries, PmpEntries::Sixteen);
+    assert_eq!(cfg_both.effective_pmp_entries(), PmpEntries::Sixteen);
 }
 
 #[test]

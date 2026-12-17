@@ -455,6 +455,21 @@ impl CoreState {
     }
 }
 
+/// Explicit caller capability overrides on a Hart, kept separate from resolved
+/// effective values so switching between ISA presets preserves explicit overrides
+/// even when an override coincides with an intermediate preset's default.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct CapabilityOverrides {
+    max_paging: Option<crate::isa::MaxPagingMode>,
+    pmp_entries: Option<crate::isa::PmpEntries>,
+    pointer_masking: Option<bool>,
+    svinval: Option<bool>,
+    svnapot: Option<bool>,
+    ssstateen: Option<bool>,
+    sscofpmf: Option<bool>,
+    hypervisor: Option<bool>,
+}
+
 /// RISC-V core
 pub struct RiscvCore {
     /// core state
@@ -550,6 +565,8 @@ pub struct RiscvCore {
     sscofpmf: bool,
     /// True when `H` (Hypervisor 1.0) is enabled.
     hypervisor: bool,
+    /// Provenance of explicit capability overrides so preset switches retain them.
+    capability_overrides: CapabilityOverrides,
     /// Per-Hart extension state owned by the Hart (not `CsrFile`) so base CSR,
     /// AMO, FP, and trap `CoreState::clone()` calls never copy extension state.
     ext_states: Vec<Box<dyn crate::ext::ExtensionState>>,
@@ -618,6 +635,7 @@ impl RiscvCore {
             ssstateen: false,
             sscofpmf: false,
             hypervisor: false,
+            capability_overrides: CapabilityOverrides::default(),
             ext_states: Vec::new(),
             observed_before_ext: None,
             observed_ext_vrf: None,
@@ -747,15 +765,19 @@ impl RiscvCore {
         mode: crate::isa::MaxPagingMode,
     ) -> Result<(), crate::ext::ExtensionConfigError> {
         if self.max_paging_mode == mode {
+            self.capability_overrides.max_paging = Some(mode);
             self.state.csr.set_max_paging_mode(mode);
             return Ok(());
         }
         if let Some(reg) = &self.extensions {
             let caller_exts = reg.caller_extensions().to_vec();
             let route = reg.route();
-            return self.compose_isa_with_paging(self.isa, mode, caller_exts, route);
+            self.compose_isa_with_paging(self.isa, mode, caller_exts, route)?;
+            self.capability_overrides.max_paging = Some(mode);
+            return Ok(());
         }
         self.set_max_paging_mode_unchecked(mode);
+        self.capability_overrides.max_paging = Some(mode);
         Ok(())
     }
 
@@ -773,6 +795,7 @@ impl RiscvCore {
     /// Configures the hardware PMP entry count (`Disabled` or `Sixteen`), synchronizing
     /// `CsrFile` and flushing translation/fast-path caches when the capability changes.
     pub fn set_pmp_entries(&mut self, entries: crate::isa::PmpEntries) {
+        self.capability_overrides.pmp_entries = Some(entries);
         if self.pmp_entries != entries {
             self.pmp_entries = entries;
             self.state.csr.set_pmp_entries(entries);
@@ -797,6 +820,7 @@ impl RiscvCore {
     /// Configures Pointer Masking (`Smnpm`/`Ssnpm`/`Supm`), synchronizing `CsrFile`
     /// and flushing translation/fast-path caches when the capability changes.
     pub fn set_pointer_masking(&mut self, enabled: bool) {
+        self.capability_overrides.pointer_masking = Some(enabled);
         if self.pointer_masking != enabled {
             self.pointer_masking = enabled;
             self.state.csr.set_pointer_masking(enabled);
@@ -825,6 +849,7 @@ impl RiscvCore {
     /// mutating state, and flushing translation/fast-path caches on change.
     pub fn set_svinval(&mut self, enabled: bool) -> Result<(), crate::ext::ExtensionConfigError> {
         if self.svinval == enabled {
+            self.capability_overrides.svinval = Some(enabled);
             self.state.csr.set_svinval(enabled);
             return Ok(());
         }
@@ -843,6 +868,7 @@ impl RiscvCore {
             }
         }
         self.set_svinval_unchecked(enabled);
+        self.capability_overrides.svinval = Some(enabled);
         Ok(())
     }
 
@@ -873,6 +899,7 @@ impl RiscvCore {
     /// Configures `Svnapot` 1.0, synchronizing `CsrFile` and flushing translation
     /// and fast-path caches when the capability changes.
     pub fn set_svnapot(&mut self, enabled: bool) {
+        self.capability_overrides.svnapot = Some(enabled);
         if self.svnapot != enabled {
             self.svnapot = enabled;
             self.state.csr.set_svnapot(enabled);
@@ -903,6 +930,7 @@ impl RiscvCore {
     /// registry in-place without resetting live `ext_states`.
     pub fn set_ssstateen(&mut self, enabled: bool) -> Result<(), crate::ext::ExtensionConfigError> {
         if self.ssstateen == enabled {
+            self.capability_overrides.ssstateen = Some(enabled);
             self.state.csr.set_ssstateen(enabled);
             return Ok(());
         }
@@ -921,6 +949,7 @@ impl RiscvCore {
             }
         }
         self.set_ssstateen_unchecked(enabled);
+        self.capability_overrides.ssstateen = Some(enabled);
         Ok(())
     }
 
@@ -955,6 +984,7 @@ impl RiscvCore {
     /// in-place without resetting live `ext_states`.
     pub fn set_sscofpmf(&mut self, enabled: bool) -> Result<(), crate::ext::ExtensionConfigError> {
         if self.sscofpmf == enabled {
+            self.capability_overrides.sscofpmf = Some(enabled);
             self.state.csr.set_sscofpmf(enabled);
             return Ok(());
         }
@@ -973,6 +1003,7 @@ impl RiscvCore {
             }
         }
         self.set_sscofpmf_unchecked(enabled);
+        self.capability_overrides.sscofpmf = Some(enabled);
         Ok(())
     }
 
@@ -1009,6 +1040,7 @@ impl RiscvCore {
         enabled: bool,
     ) -> Result<(), crate::ext::ExtensionConfigError> {
         if self.hypervisor == enabled {
+            self.capability_overrides.hypervisor = Some(enabled);
             self.set_hypervisor_unchecked(enabled);
             return Ok(());
         }
@@ -1025,6 +1057,7 @@ impl RiscvCore {
             )?;
         }
         self.set_hypervisor_unchecked(enabled);
+        self.capability_overrides.hypervisor = Some(enabled);
         Ok(())
     }
 
@@ -1087,15 +1120,15 @@ impl RiscvCore {
         caller_extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
         route: crate::ext::CompositionRoute,
     ) -> Result<(), crate::ext::ExtensionConfigError> {
-        let max_paging = if isa != self.isa {
-            isa.default_max_paging_mode()
-        } else {
-            self.max_paging_mode
-        };
-        self.compose_isa_with_paging(isa, max_paging, caller_extensions, route)
+        let max_paging = self
+            .capability_overrides
+            .max_paging
+            .unwrap_or_else(|| isa.default_max_paging_mode());
+        self.compose_isa_with_resolved_paging(isa, max_paging, caller_extensions, route)
     }
 
-    /// Atomically composes `(isa recipe + max_paging + caller_extensions + route)` on this Hart.
+    /// Atomically composes `(isa recipe + max_paging + caller_extensions + route)` on this Hart,
+    /// recording `max_paging` as an explicit paging override upon successful validation.
     pub fn compose_isa_with_paging(
         &mut self,
         isa: crate::isa::IsaProfile,
@@ -1103,13 +1136,53 @@ impl RiscvCore {
         caller_extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
         route: crate::ext::CompositionRoute,
     ) -> Result<(), crate::ext::ExtensionConfigError> {
+        self.compose_isa_with_resolved_paging(isa, max_paging, caller_extensions, route)?;
+        self.capability_overrides.max_paging = Some(max_paging);
+        Ok(())
+    }
+
+    fn compose_isa_with_resolved_paging(
+        &mut self,
+        isa: crate::isa::IsaProfile,
+        max_paging: crate::isa::MaxPagingMode,
+        caller_extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
+        route: crate::ext::CompositionRoute,
+    ) -> Result<(), crate::ext::ExtensionConfigError> {
+        let pmp_entries = self
+            .capability_overrides
+            .pmp_entries
+            .unwrap_or_else(|| isa.default_pmp_entries());
+        let pointer_masking = self
+            .capability_overrides
+            .pointer_masking
+            .unwrap_or_else(|| isa.default_pointer_masking());
+        let svinval = self
+            .capability_overrides
+            .svinval
+            .unwrap_or_else(|| isa.default_svinval());
+        let svnapot = self
+            .capability_overrides
+            .svnapot
+            .unwrap_or_else(|| isa.default_svnapot());
+        let ssstateen = self
+            .capability_overrides
+            .ssstateen
+            .unwrap_or_else(|| isa.default_ssstateen());
+        let sscofpmf = self
+            .capability_overrides
+            .sscofpmf
+            .unwrap_or_else(|| isa.default_sscofpmf());
+        let hypervisor = self
+            .capability_overrides
+            .hypervisor
+            .unwrap_or_else(|| isa.default_hypervisor());
         let built = crate::ext::ExtensionRegistry::build_with_all_capabilities(
             isa,
             max_paging,
-            self.svinval,
-            self.ssstateen,
-            self.sscofpmf,
-            self.hypervisor,
+            svinval,
+            ssstateen,
+            sscofpmf,
+            hypervisor,
             route,
             caller_extensions,
         )?;
@@ -1119,9 +1192,13 @@ impl RiscvCore {
             Some(Arc::new(built))
         };
         self.max_paging_mode = max_paging;
-        if isa != self.isa {
-            self.pointer_masking = isa.default_pointer_masking();
-        }
+        self.pmp_entries = pmp_entries;
+        self.pointer_masking = pointer_masking;
+        self.svinval = svinval;
+        self.svnapot = svnapot;
+        self.ssstateen = ssstateen;
+        self.sscofpmf = sscofpmf;
+        self.hypervisor = hypervisor;
         self.install_composed_registry(isa, installed);
         Ok(())
     }
@@ -1134,6 +1211,13 @@ impl RiscvCore {
     ) {
         self.isa = isa;
         self.debug.compressed = isa.allows_compressed();
+        self.debug.hypervisor = self.hypervisor;
+        if !self.hypervisor {
+            self.state.virtualized = false;
+            self.debug.ebreakvs = false;
+            self.debug.ebreakvu = false;
+            self.debug.v = false;
+        }
         self.extensions = installed.clone();
         self.ext_states = installed
             .as_ref()
@@ -1887,12 +1971,11 @@ impl RiscvCore {
             }
             None => (Vec::new(), crate::ext::CompositionRoute::Bounded),
         };
-        let max_paging = if isa != self.isa {
-            isa.default_max_paging_mode()
-        } else {
-            self.max_paging_mode
-        };
-        self.compose_isa_with_paging(isa, max_paging, caller_exts, route)
+        let max_paging = self
+            .capability_overrides
+            .max_paging
+            .unwrap_or_else(|| isa.default_max_paging_mode());
+        self.compose_isa_with_resolved_paging(isa, max_paging, caller_exts, route)
     }
 
     /// Composes and installs pluggable ISA/CSR extensions on this Hart (ADR-0005 §2.1).

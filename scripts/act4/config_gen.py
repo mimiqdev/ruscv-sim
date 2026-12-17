@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
-VALID_ISA_PROFILES = frozenset({"rv64ima", "rv64imac", "rv64imafd", "rv64imafdc", "rva23-scalar", "rva23u64"})
+VALID_ISA_PROFILES = frozenset({"rv64ima", "rv64imac", "rv64imafd", "rv64imafdc", "rva23-scalar", "rva23u64", "rva23s64"})
 VALID_MAX_PAGING_MODES = frozenset({"sv39", "sv48", "sv57"})
 VALID_PMP_ENTRIES = frozenset({0, 16})
 
@@ -238,9 +238,15 @@ def derive_sail_config(template_text: str, sail_overrides: dict, *, pmp_entries:
     return merged
 
 
+def effective_pmp_entries(selection: dict) -> int:
+    if selection.get("pmp_entries") is not None:
+        return selection["pmp_entries"]
+    return 16 if selection.get("isa_profile") == "rva23s64" else 0
+
+
 def build_udb_config(selection: dict) -> dict:
     params = copy.deepcopy(DEFAULT_UDB_PARAMS)
-    pmp_entries = selection.get("pmp_entries") or 0
+    pmp_entries = effective_pmp_entries(selection)
     params["NUM_PMP_ENTRIES"] = pmp_entries
     if pmp_entries > 0:
         params["NUM_USABLE_PMP_ENTRIES"] = pmp_entries
@@ -279,7 +285,7 @@ def generate_selection_configs(
     sail_cfg = derive_sail_config(
         sail_template.read_text(encoding="utf-8"),
         selection.get("sail_overrides", {}),
-        pmp_entries=selection.get("pmp_entries") or 0,
+        pmp_entries=effective_pmp_entries(selection),
     )
     (config_dir / "sail.json").write_text(json.dumps(sail_cfg, indent=2) + "\n", encoding="utf-8")
 

@@ -9,7 +9,7 @@ A Rust RV64 RISC-V instruction-set simulator and virtual prototype platform prov
 
 ## Capabilities
 
-- **ISA profiles**: Default `rv64imafdc` (RV64GC, `IALIGN=16`, `misa = 0x800000000014112D`), plus `rv64ima`, `rv64imac`, `rv64imafd`, opt-in `rva23-scalar` (`Zba`, `Zbb`, `Zbs`, `Zicond`, `Zcb`, `Zfa`, `Zfhmin`, `Zicbom`, `Zicboz`, `Zicbop`/`Zic64b`, `Zimop`, `Zcmop`, `Zawrs`, `Zihintpause`, `Zihintntl`, `Zicclsm`), and full `rva23u64` (`rva23-scalar` + `RVV 1.0 VLEN=128` + `Zvbb` + `Zvfhmin` + `Supm` pointer masking + `Sv57`).
+- **ISA profiles**: Default `rv64imafdc` (RV64GC, `IALIGN=16`, `misa = 0x800000000014112D`), plus `rv64ima`, `rv64imac`, `rv64imafd`, opt-in `rva23-scalar` (`Zba`, `Zbb`, `Zbs`, `Zicond`, `Zcb`, `Zfa`, `Zfhmin`, `Zicbom`, `Zicboz`, `Zicbop`/`Zic64b`, `Zimop`, `Zcmop`, `Zawrs`, `Zihintpause`, `Zihintntl`, `Zicclsm`), `rva23u64` (`rva23-scalar` + `RVV 1.0 VLEN=128` + `Zvbb` + `Zvfhmin` + `Supm` pointer masking + `Sv57`), and the M4 `rva23s64` preset (`rva23u64` + `Sv57` + `PMP(16)` + `Svinval` + `Svnapot` + `Smstateen`/`Ssstateen` + `Sscofpmf` + `H` 1.0 + `Sha`; uses hardware A/D updates, with `Svade` hardware-trap closure deferred per `docs/dev-plan.md`).
 - **Privileged & virtual memory**: M/S/U modes, writable `medeleg`/`mideleg`, S-mode trap/interrupt delegation, `Zicntr` counter gating, `Sstc` (`menvcfg.STCE`, `stimecmp`), and Sv39 paging with atomic hardware A/D updates and an unobserved software TLB.
 - **Execution engine**: Cycle-accurate single-step core plus a 4096-slot PA-tagged basic-block fast-path cache for unobserved native RAM execution (RV64I/M/F/D/Zca/Zcd and RVA23 scalar); traps, MMIO, CSRs, debug mode, and commit logging fall back cleanly to exact single-step.
 - **Native platform & OS boot**: CLINT (`0x0200_0000`), PLIC 1.0.0 (`0x0C00_0000`, sources `1..=31`), NS16550A UART (`0x1000_0000`, PLIC 10, `--console`), VirtIO-MMIO v2 `virtio-blk` (`0x1000_1000`, PLIC 8, `--disk`/`--disk-ro`), SiFive Test Finisher syscon (`0x0010_0000`), HTIF (`0x4000_8000` + `fromhost`), and raw binary + DTB/kernel/initrd loading with `a0`/`a1` boot handoff.
@@ -47,6 +47,9 @@ cargo run --release -- run program.elf --isa rva23-scalar --log-commits commits.
 # Run with the complete RVA23U64 preset (rva23-scalar + RVV 1.0 VLEN=128 + Zvbb + Zvfhmin + Supm + Sv57)
 cargo run --release -- run rva23_program.elf --isa rva23u64
 
+# Run with the complete RVA23S64 supervisor/hypervisor preset (rva23u64 + PMP(16) + Svinval + Svnapot + Smstateen/Ssstateen + Sscofpmf + H + Sha)
+cargo run --release -- run rva23s64_guest.elf --isa rva23s64
+
 # Run with the ratified RISC-V Vector 1.0 (RVV) extension (default VLEN=128)
 cargo run --release -- run rvv_program.elf --rvv
 cargo run --release -- run rvv_program.elf --rvv --vlen 256 --zvbb --zvfhmin --transport tlm
@@ -67,19 +70,19 @@ cargo run --release -- run program.elf --rbb-port 9824 --halted
 | `-t, --tohost <ADDR>` | Override HTIF `tohost` exit probe address (e.g. `0x40008000`) |
 | `-v, --verbose` | Enable verbose logging |
 | `--log-commits <FILE>` | Write Spike-compatible commit log (includes FPR/`fflags`/`frm` on FP profiles) |
-| `--isa <PROFILE>` | Select ISA profile: `rv64imafdc` (default), `rv64ima`, `rv64imac`, `rv64imafd`, `rva23-scalar`, or `rva23u64` |
-| `--max-paging <MODE>` | Override maximum `satp.MODE`: `sv39`, `sv48`, or `sv57` (defaults to `sv57` for `rva23-scalar` and `rva23u64`, `sv39` otherwise) |
-| `--pmp-entries <COUNT>` | Number of hardware PMP entries: `0` (default, read-only zero) or `16` (granularity `G = 0`) |
-| `--pointer-masking[=<BOOL>]` | Enable/disable Pointer Masking (`Smnpm`/`Ssnpm`/`Supm`: `true`/`false`, `on`/`off`; defaults to `true` for `rva23u64`, `false` otherwise) |
-| `--svinval` | Enable `Svinval` 1.0 fine-grained TLB invalidation (`sinval.vma`, `sfence.w.inval`, `sfence.inval.ir`; default `false`) |
-| `--svnapot` | Enable `Svnapot` 1.0 64 KiB contiguous NAPOT leaf PTEs (`N = 1`, `ppn[3:0] = 0b1000` at level 0; default `false`) |
-| `--ssstateen` | Enable `Smstateen`/`Ssstateen` 1.0 state enable CSRs (`mstateen0..3`, `sstateen0..3`, `SE0`/`ENVCFG` gating; default `false`) |
-| `--sscofpmf` | Enable `Sscofpmf` 1.0 count overflow & privilege-mode filtering (`scountovf`, `mhpmevent3..31`, `LCOFI` interrupt 13; default `false`) |
-| `--hypervisor` | Enable `H` Hypervisor 1.0 virtualization state, `h*`/`vs*` CSRs, two-stage G-stage translation (`hgatp` `Sv39x4`/`Sv48x4`/`Sv57x4`), `hfence.*`/`hlv.*`/`hlvx.*`/`hsv.*` (`hinval.*` additionally requires `--svinval`), traps & delegation, and `V`-mode `xRET` (default `false`) |
+| `--isa <PROFILE>` | Select ISA profile: `rv64imafdc` (default), `rv64ima`, `rv64imac`, `rv64imafd`, `rva23-scalar`, `rva23u64`, or `rva23s64` |
+| `--max-paging <MODE>` | Override maximum `satp.MODE`: `sv39`, `sv48`, or `sv57` (defaults to `sv57` for `rva23-scalar`, `rva23u64`, and `rva23s64`; `sv39` otherwise) |
+| `--pmp-entries <COUNT>` | Number of hardware PMP entries: `0` or `16` (granularity `G = 0`; defaults to `16` for `rva23s64`, `0` otherwise) |
+| `--pointer-masking[=<BOOL>]` | Enable/disable Pointer Masking (`Smnpm`/`Ssnpm`/`Supm`: `true`/`false`, `on`/`off`; defaults to `true` for `rva23u64` and `rva23s64`, `false` otherwise) |
+| `--svinval[=<BOOL>]` | Enable/disable `Svinval` 1.0 fine-grained TLB invalidation (`sinval.vma`, `sfence.w.inval`, `sfence.inval.ir`; defaults to `true` for `rva23s64`, `false` otherwise) |
+| `--svnapot[=<BOOL>]` | Enable/disable `Svnapot` 1.0 64 KiB contiguous NAPOT leaf PTEs (`N = 1`, `ppn[3:0] = 0b1000` at level 0; defaults to `true` for `rva23s64`, `false` otherwise) |
+| `--ssstateen[=<BOOL>]` | Enable/disable `Smstateen`/`Ssstateen` 1.0 state enable CSRs (`mstateen0..3`, `sstateen0..3`, `SE0`/`ENVCFG` gating; defaults to `true` for `rva23s64`, `false` otherwise) |
+| `--sscofpmf[=<BOOL>]` | Enable/disable `Sscofpmf` 1.0 count overflow & privilege-mode filtering (`scountovf`, `mhpmevent3..31`, `LCOFI` interrupt 13; defaults to `true` for `rva23s64`, `false` otherwise) |
+| `--hypervisor[=<BOOL>]` | Enable/disable `H` Hypervisor 1.0 virtualization state, `h*`/`vs*` CSRs, two-stage G-stage translation (`hgatp` `Sv39x4`/`Sv48x4`/`Sv57x4`), `hfence.*`/`hlv.*`/`hlvx.*`/`hsv.*` (`hinval.*` additionally requires `Svinval`; full `Sha` additionally requires `--ssstateen`, which `--isa rva23s64` enables by default), traps & delegation, and `V`-mode `xRET` (defaults to `true` for `rva23s64`, `false` otherwise) |
 | `--rvv` | Enable the ratified RISC-V Vector 1.0 (`V`) extension (default `VLEN = 128`) |
-| `--vlen <BITS>` | Set RVV `VLEN` in bits (power of two in `128..=65536`, default `128`; requires `--rvv` or `--isa rva23u64`) |
-| `--zvbb` | Enable the ratified `Zvbb` 1.0 (Vector Basic Bit-Manipulation) sub-extension (requires `--rvv` or `--isa rva23u64`) |
-| `--zvfhmin` | Enable the ratified `Zvfhmin` 1.0 (Vector Minimal Half-Precision FP) sub-extension (requires `--rvv` or `--isa rva23u64`) |
+| `--vlen <BITS>` | Set RVV `VLEN` in bits (power of two in `128..=65536`, default `128`; requires `--rvv`, `--isa rva23u64`, or `--isa rva23s64`) |
+| `--zvbb` | Enable the ratified `Zvbb` 1.0 (Vector Basic Bit-Manipulation) sub-extension (requires `--rvv`, `--isa rva23u64`, or `--isa rva23s64`) |
+| `--zvfhmin` | Enable the ratified `Zvfhmin` 1.0 (Vector Minimal Half-Precision FP) sub-extension (requires `--rvv`, `--isa rva23u64`, or `--isa rva23s64`) |
 | `--signature <FILE>` | Write Sail-compatible memory signature hex dump to `<FILE>` |
 | `--signature-granularity <BYTES>` | Signature word granularity in bytes (`1`, `2`, `4`, `8`, or `16`; default `8`; requires `--signature`) |
 | `--transport <KIND>` | Guest RAM transport: `native` (default) or `tlm` (in-tree zero-delay blocking TLM target) |

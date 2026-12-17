@@ -170,8 +170,8 @@ def run_sim_elf(
     isa_profile: str,
     max_paging: str | None = None,
     pmp_entries: int | None = None,
-    svinval: bool = False,
-    svnapot: bool = False,
+    svinval: bool | None = None,
+    svnapot: bool | None = None,
     max_cycles: int,
     timeout_s: int,
     diag_prefix: Path | None = None,
@@ -189,10 +189,14 @@ def run_sim_elf(
         command.extend(["--max-paging", max_paging])
     if pmp_entries is not None:
         command.extend(["--pmp-entries", str(pmp_entries)])
-    if svinval:
+    if svinval is True:
         command.append("--svinval")
-    if svnapot:
+    elif svinval is False and isa_profile == "rva23s64":
+        command.append("--svinval=false")
+    if svnapot is True:
         command.append("--svnapot")
+    elif svnapot is False and isa_profile == "rva23s64":
+        command.append("--svnapot=false")
     timed_out = False
     try:
         completed = subprocess.run(command, capture_output=True, text=True, timeout=timeout_s)

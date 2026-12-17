@@ -1342,7 +1342,13 @@ impl ExtensionRegistry {
         route: CompositionRoute,
         caller_extensions: Vec<Arc<dyn IsaExtension>>,
     ) -> Result<Self, ExtensionConfigError> {
-        Self::build_with_capabilities(isa, max_paging, false, route, caller_extensions)
+        Self::build_with_capabilities(
+            isa,
+            max_paging,
+            isa.default_svinval(),
+            route,
+            caller_extensions,
+        )
     }
 
     /// Builds and validates an [`ExtensionRegistry`] for `(isa, max_paging, svinval, route)`.
@@ -1357,8 +1363,8 @@ impl ExtensionRegistry {
             isa,
             max_paging,
             svinval,
-            false,
-            false,
+            isa.default_ssstateen(),
+            isa.default_sscofpmf(),
             route,
             caller_extensions,
         )
@@ -1381,7 +1387,7 @@ impl ExtensionRegistry {
             svinval,
             ssstateen,
             sscofpmf,
-            false,
+            isa.default_hypervisor(),
             route,
             caller_extensions,
         )
@@ -1647,6 +1653,8 @@ impl ExtensionRegistry {
         }
         if self.hypervisor {
             misa |= crate::csr::MISA_H_BIT;
+        } else {
+            misa &= !crate::csr::MISA_H_BIT;
         }
         misa
     }

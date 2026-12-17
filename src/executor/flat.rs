@@ -109,11 +109,17 @@ impl RiscVSimulator {
         max_paging_mode: Option<MaxPagingMode>,
         extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
     ) -> Result<Self, ExecutorError> {
-        Self::new_with_capabilities(
+        Self::new_with_optional_capabilities(
             mem_size,
             isa,
             max_paging_mode,
-            PmpEntries::Disabled,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
             extensions,
         )
     }
@@ -127,11 +133,16 @@ impl RiscVSimulator {
         pmp_entries: PmpEntries,
         extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
     ) -> Result<Self, ExecutorError> {
-        Self::new_with_full_capabilities(
+        Self::new_with_optional_capabilities(
             mem_size,
             isa,
             max_paging_mode,
-            pmp_entries,
+            Some(pmp_entries),
+            None,
+            None,
+            None,
+            None,
+            None,
             None,
             extensions,
         )
@@ -148,14 +159,17 @@ impl RiscVSimulator {
         pointer_masking: Option<bool>,
         extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
     ) -> Result<Self, ExecutorError> {
-        Self::new_with_privileged_capabilities(
+        Self::new_with_optional_capabilities(
             mem_size,
             isa,
             max_paging_mode,
-            pmp_entries,
+            Some(pmp_entries),
             pointer_masking,
-            false,
-            false,
+            None,
+            None,
+            None,
+            None,
+            None,
             extensions,
         )
     }
@@ -174,16 +188,17 @@ impl RiscVSimulator {
         svnapot: bool,
         extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
     ) -> Result<Self, ExecutorError> {
-        Self::new_with_rva23s64_capabilities(
+        Self::new_with_optional_capabilities(
             mem_size,
             isa,
             max_paging_mode,
-            pmp_entries,
+            Some(pmp_entries),
             pointer_masking,
-            svinval,
-            svnapot,
-            false,
-            false,
+            Some(svinval),
+            Some(svnapot),
+            None,
+            None,
+            None,
             extensions,
         )
     }
@@ -204,6 +219,67 @@ impl RiscVSimulator {
         ssstateen: bool,
         sscofpmf: bool,
         hypervisor: bool,
+        extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
+    ) -> Result<Self, ExecutorError> {
+        Self::new_with_optional_capabilities(
+            mem_size,
+            isa,
+            max_paging_mode,
+            Some(pmp_entries),
+            pointer_masking,
+            Some(svinval),
+            Some(svnapot),
+            Some(ssstateen),
+            Some(sscofpmf),
+            Some(hypervisor),
+            extensions,
+        )
+    }
+
+    /// Creates a flat simulator with explicit [`IsaProfile`], optional [`MaxPagingMode`]
+    /// override, [`PmpEntries`] capability, optional `pointer_masking` override,
+    /// all Milestone 3 RVA23S64 capabilities (`svinval`, `svnapot`, `ssstateen`,
+    /// `sscofpmf`), and validated pluggable ISA/CSR extensions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_rva23s64_capabilities(
+        mem_size: usize,
+        isa: IsaProfile,
+        max_paging_mode: Option<MaxPagingMode>,
+        pmp_entries: PmpEntries,
+        pointer_masking: Option<bool>,
+        svinval: bool,
+        svnapot: bool,
+        ssstateen: bool,
+        sscofpmf: bool,
+        extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
+    ) -> Result<Self, ExecutorError> {
+        Self::new_with_optional_capabilities(
+            mem_size,
+            isa,
+            max_paging_mode,
+            Some(pmp_entries),
+            pointer_masking,
+            Some(svinval),
+            Some(svnapot),
+            Some(ssstateen),
+            Some(sscofpmf),
+            None,
+            extensions,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_optional_capabilities(
+        mem_size: usize,
+        isa: IsaProfile,
+        max_paging_mode: Option<MaxPagingMode>,
+        pmp_entries: Option<PmpEntries>,
+        pointer_masking: Option<bool>,
+        svinval: Option<bool>,
+        svnapot: Option<bool>,
+        ssstateen: Option<bool>,
+        sscofpmf: Option<bool>,
+        hypervisor: Option<bool>,
         extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
     ) -> Result<Self, ExecutorError> {
         let mut config = MachineConfig::new(PlatformKind::Flat);
@@ -228,38 +304,6 @@ impl RiscVSimulator {
             max_cycles: DEFAULT_MAX_CYCLES,
             verbose: false,
         })
-    }
-
-    /// Creates a flat simulator with explicit [`IsaProfile`], optional [`MaxPagingMode`]
-    /// override, [`PmpEntries`] capability, optional `pointer_masking` override,
-    /// all Milestone 3 RVA23S64 capabilities (`svinval`, `svnapot`, `ssstateen`,
-    /// `sscofpmf`), and validated pluggable ISA/CSR extensions.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_with_rva23s64_capabilities(
-        mem_size: usize,
-        isa: IsaProfile,
-        max_paging_mode: Option<MaxPagingMode>,
-        pmp_entries: PmpEntries,
-        pointer_masking: Option<bool>,
-        svinval: bool,
-        svnapot: bool,
-        ssstateen: bool,
-        sscofpmf: bool,
-        extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
-    ) -> Result<Self, ExecutorError> {
-        Self::new_with_all_capabilities(
-            mem_size,
-            isa,
-            max_paging_mode,
-            pmp_entries,
-            pointer_masking,
-            svinval,
-            svnapot,
-            ssstateen,
-            sscofpmf,
-            false,
-            extensions,
-        )
     }
 
     /// Returns the configured maximum hardware paging mode on the underlying Machine.
