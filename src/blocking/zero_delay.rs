@@ -106,8 +106,16 @@ impl CommitBookkeeping {
                 self.versions.insert(end, (existing_end, existing_version));
             }
         }
-        self.versions
-            .retain(|&start, &mut (existing_end, _)| !(start >= address && existing_end <= end));
+        // Remove every interval fully contained inside `[address, end)`.
+        // Intervals are disjoint and any straddling interval was already split
+        // above, so every entry whose start falls in `address..end` ends at or
+        // before `end`.
+        while let Some((&start, &(existing_end, _))) = self.versions.range(address..end).next() {
+            if existing_end > end {
+                break;
+            }
+            self.versions.remove(&start);
+        }
         self.versions.insert(address, (end, version));
     }
 
@@ -459,5 +467,52 @@ impl ZeroDelayRam {
     pub(crate) fn chunk_pointer(&self, address: u64) -> Option<(u64, u64, *mut u8)> {
         let storage = self.storage.lock().ok()?;
         chunk_span(&storage.chunks, address)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn commit_bookkeeping_splits_merges_and_scales_sublinearly() {
+        let mut commits = CommitBookkeeping::default();
+
+        // Populate 20,000 disjoint 8-byte intervals (0x1000_0000 .. +0x4_e200 * 2).
+        // With O(N) BTreeMap::retain this takes seconds in unoptimized builds;
+        // with O(log N) range removal it finishes in a few milliseconds.
+        let t0 = Instant::now();
+        for i in 0..20_000u64 {
+            commits.commit(0x1000_0000 + i * 16, 8);
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed.as_secs_f64() < 2.0,
+            "CommitBookkeeping::commit scaled quadratically across disjoint writes: {elapsed:?}"
+        );
+
+        // Verify interval split and multi-interval overwrite semantics.
+        commits.commit(0x2000_0000, 32);
+        let v_base = commits.byte_version(0x2000_0000);
+        assert_eq!(commits.byte_version(0x2000_001f), v_base);
+
+        // Split middle [0x2000_0008, 0x2000_0018).
+        commits.commit(0x2000_0008, 16);
+        let v_mid = commits.byte_version(0x2000_0008);
+        assert_ne!(v_mid, v_base);
+        assert_eq!(commits.byte_version(0x2000_0007), v_base);
+        assert_eq!(commits.byte_version(0x2000_0017), v_mid);
+        assert_eq!(commits.byte_version(0x2000_0018), v_base);
+        assert_eq!(commits.byte_version(0x2000_001f), v_base);
+
+        // Overwrite across all three pieces [0x2000_0004, 0x2000_001c).
+        commits.commit(0x2000_0004, 24);
+        let v_span = commits.byte_version(0x2000_0004);
+        assert_eq!(commits.byte_version(0x2000_0003), v_base);
+        for offset in 4..28u64 {
+            assert_eq!(commits.byte_version(0x2000_0000 + offset), v_span);
+        }
+        assert_eq!(commits.byte_version(0x2000_001c), v_base);
     }
 }

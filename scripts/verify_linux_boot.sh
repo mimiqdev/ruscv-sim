@@ -4,8 +4,11 @@
 #   2. RV64GC (`rv64imafdc`) Linux 6.12 LTS + BusyBox + VirtIO-blk raw R/W persistence
 #   3. RVA23 scalar (`--isa rva23-scalar`) Linux 6.12 LTS + interactive TTY stdin + /proc/cpuinfo
 #   4. RVA23 scalar Linux 6.12 LTS ext4 mount + cold-reboot persistence on VirtIO-blk
-#   5. RVA23 + RVV 1.0 (`--isa rva23-scalar --rvv`, VLEN=128 and VLEN=256) real Linux 6.12
+#   5. RVA23 + RVV 1.0 (`--isa rva23-scalar --rvv`, VLEN=128 & VLEN=256) real Linux 6.12
 #      userspace verification (lazy VS trap, V1-V4 ops, preemptive context switch, SIGUSR1 restore)
+#   6. RVA23U64 preset (`--isa rva23u64`) Linux 6.12 LTS + Sv57 + /proc/cpuinfo + RVV userspace test
+#   7. RVA23S64 preset (`--isa rva23s64`, Svade default) Linux 6.12 LTS + Sv57 + /proc/cpuinfo + RVV test
+#   8. RVA23S64 preset (`--isa rva23s64 --transport tlm --dmi`) Linux 6.12 LTS + Sv57 + /proc/cpuinfo
 #
 # Upstream artifacts are downloaded once into RUSCV_LINUX_BOOT_CACHE (outside
 # the checkout) and verified against pinned SHA-256 digests.
@@ -243,7 +246,7 @@ INITRD_START="0x85000000"
 # ---------------------------------------------------------------------------
 # 1. OpenSBI v1.9 firmware boot: native vs `--transport tlm --dmi` parity
 # ---------------------------------------------------------------------------
-echo "==> [1/5] OpenSBI v1.9 native vs TLM+DMI parity"
+echo "==> [1/8] OpenSBI v1.9 native vs TLM+DMI parity"
 python3 - "$WORKDIR/tiny_shutdown.bin" <<'PY'
 import struct, sys, pathlib
 # S-mode SBI SRST shutdown (eid=0x53525354, fid=0, type=0, reason=0)
@@ -286,7 +289,7 @@ echo "    PASS: OpenSBI v1.9 native ($(format_timing "$NATIVE_CYCLES" "$T0" "$T1
 # ---------------------------------------------------------------------------
 # 2. RV64GC Linux 6.12 LTS + BusyBox + VirtIO-blk raw R/W persistence
 # ---------------------------------------------------------------------------
-echo "==> [2/5] RV64GC Linux 6.12 LTS + VirtIO-blk raw R/W persistence"
+echo "==> [2/8] RV64GC Linux 6.12 LTS + VirtIO-blk raw R/W persistence"
 cat > "$WORKDIR/init_rv64gc.sh" <<'EOF'
 #!/bin/sh
 export PATH=/bin:/sbin
@@ -338,7 +341,7 @@ echo "    PASS: RV64GC Linux 6.12 + VirtIO-blk ($(format_timing "$RV64GC_CYCLES"
 # ---------------------------------------------------------------------------
 # 3. RVA23 Scalar Linux 6.12 LTS + interactive TTY stdin + /proc/cpuinfo
 # ---------------------------------------------------------------------------
-echo "==> [3/5] RVA23 scalar Linux 6.12 LTS + interactive TTY stdin"
+echo "==> [3/8] RVA23 scalar Linux 6.12 LTS + interactive TTY stdin"
 cat > "$WORKDIR/init_rva23.sh" <<'EOF'
 #!/bin/sh
 export PATH=/bin:/sbin
@@ -415,7 +418,7 @@ echo "    PASS: RVA23 scalar Linux 6.12 + interactive TTY ($(format_timing "$RVA
 # 4. Ext4 filesystem mount + cold-reboot persistence on VirtIO-blk
 # ---------------------------------------------------------------------------
 if [ -n "$MKFS_EXT4" ]; then
-    echo "==> [4/5] RVA23 scalar Linux 6.12 ext4 mount + cold-reboot persistence"
+    echo "==> [4/8] RVA23 scalar Linux 6.12 ext4 mount + cold-reboot persistence"
     dd if=/dev/zero of="$WORKDIR/ext4.img" bs=1M count=4 2>/dev/null
     "$MKFS_EXT4" -q -F "$WORKDIR/ext4.img"
 
@@ -461,13 +464,13 @@ EOF
     grep -q "EXT4-READBACK:boot-1-ext4-ok" "$WORKDIR/ext4_boot2.log"
     echo "    PASS: ext4 file persisted across cold reboot"
 else
-    echo "==> [4/5] SKIP: mkfs.ext4 not found (pass --require-ext4 to fail if missing)"
+    echo "==> [4/8] SKIP: mkfs.ext4 not found (pass --require-ext4 to fail if missing)"
 fi
 
 # ---------------------------------------------------------------------------
 # 5. RVA23 + RVV 1.0 real Linux 6.12 userspace verification (VLEN=128 & 256)
 # ---------------------------------------------------------------------------
-echo "==> [5/5] RVA23 + RVV 1.0 real Linux 6.12 userspace verification (VLEN=128 & VLEN=256)"
+echo "==> [5/8] RVA23 + RVV 1.0 real Linux 6.12 userspace verification (VLEN=128 & VLEN=256)"
 cat > "$WORKDIR/rvv_user_test.s" <<'ASM'
 .text
 .globl _start
@@ -1123,5 +1126,178 @@ PY
 
 run_rva23v_case 16 "$WORKDIR/rva23v_128.log"
 run_rva23v_case 32 "$WORKDIR/rva23v_256.log" --vlen 256
+
+# Shared verifier for RVA23U64 / RVA23S64 OpenSBI, exact /proc/cpuinfo (Sv57 + ISA tokens),
+# BusyBox shell marker, optional RVV userspace test, and simulator exit status.
+verify_rva23_preset_log() {
+    local preset="$1"
+    local log_path="$2"
+    local expect_rvv="$3"
+    python3 - "$preset" "$log_path" "$expect_rvv" <<'PY'
+import pathlib, re, sys
+
+preset, log_path, expect_rvv = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+lines = [line.rstrip("\r") for line in pathlib.Path(log_path).read_text(errors="replace").splitlines()]
+
+RVA23U64_EXTS = {
+    "zicbom", "zicboz", "zicntr", "zicond", "zicsr", "zifencei",
+    "zihintntl", "zihintpause", "zimop", "zawrs", "zfa", "zfhmin",
+    "zca", "zcb", "zcd", "zcmop", "zba", "zbb", "zbs",
+    "zvbb", "zve32f", "zve32x", "zve64d", "zve64f", "zve64x", "zvfhmin", "zvkb",
+    "sstc",
+}
+RVA23S64_EXTS = RVA23U64_EXTS | {
+    "zihpm", "smstateen", "sscofpmf", "svinval", "svnapot", "svpbmt",
+}
+
+if preset == "rva23u64":
+    expected_base = "rv64imafdcv"
+    expected_exts = RVA23U64_EXTS
+    assert "Boot HART Base ISA          : rv64imafdcv" in lines, "OpenSBI Boot HART Base ISA mismatch for rva23u64"
+    assert "Boot HART ISA Extensions    : sstc,zicntr,zicboz,zicbom,v,f,d" in lines, "OpenSBI Boot HART ISA Extensions mismatch for rva23u64"
+    assert "Boot HART PMP Count         : 0" in lines, "OpenSBI Boot HART PMP Count mismatch for rva23u64"
+elif preset == "rva23s64":
+    expected_base = "rv64imafdcvh"
+    expected_exts = RVA23S64_EXTS
+    assert "Boot HART Base ISA          : rv64imafdcvh" in lines, "OpenSBI Boot HART Base ISA mismatch for rva23s64"
+    assert (
+        "Boot HART ISA Extensions    : smstateen,sscofpmf,sstc,zicntr,zihpm,zicboz,zicbom,svpbmt,svade,smnpm,ssstateen,v,f,d"
+        in lines
+    ), "OpenSBI Boot HART ISA Extensions mismatch for rva23s64 (expected default Svade active, no Svadu)"
+    assert "Boot HART PMP Count         : 16" in lines, "OpenSBI Boot HART PMP Count mismatch for rva23s64"
+    assert "Boot HART MHPM Info         : 29 (0xfffffff8)" in lines, "OpenSBI Boot HART MHPM Info mismatch for rva23s64"
+    assert any("riscv-pmu-sbi: 16 firmware and 31 hardware counters" in l for l in lines), (
+        "missing Sscofpmf/Zihpm 31 hardware counters message"
+    )
+else:
+    raise AssertionError(f"unknown preset {preset}")
+
+isa_lines = [l for l in lines if re.match(r"^isa\s*:", l)]
+assert isa_lines, f"missing /proc/cpuinfo isa line for {preset}"
+isa_val = isa_lines[0].split(":", 1)[1].strip()
+tokens = isa_val.split("_")
+assert tokens[0] == expected_base, f"expected base ISA {expected_base}, got {tokens[0]} in {isa_val}"
+exts = tokens[1:]
+assert len(exts) == len(set(exts)), f"duplicate extensions in /proc/cpuinfo isa: {isa_val}"
+missing = sorted(expected_exts - set(exts))
+extra = sorted(set(exts) - expected_exts)
+assert not missing and not extra, (
+    f"/proc/cpuinfo isa mismatch for {preset}: missing={missing}, extra={extra}, full={isa_val}"
+)
+
+mmu_lines = [l for l in lines if re.match(r"^mmu\s*:", l)]
+assert mmu_lines and mmu_lines[0].split(":", 1)[1].strip() == "sv57", (
+    f"expected mmu : sv57 for {preset}, got {mmu_lines}"
+)
+
+assert f"=== RUSCV-{preset.upper()}-READY ===" in lines, f"missing ready banner for {preset}"
+assert f"BUSYBOX-SHELL-OK:{preset}" in lines, f"missing BusyBox shell marker for {preset}"
+
+if expect_rvv:
+    assert "VLENB=16" in lines, f"missing VLENB=16 for {preset}"
+    assert "COMPUTE=PASS INT=138 FP=42300000" in lines, f"missing COMPUTE=PASS for {preset}"
+    ctx_lines = [l for l in lines if l.startswith("CTX_SWITCH=PASS:")]
+    assert ctx_lines and int(ctx_lines[0].split(":", 1)[1]) >= 4, f"invalid CTX_SWITCH line: {ctx_lines}"
+    assert "SIG_RVV=PASS" in lines, f"missing SIG_RVV=PASS for {preset}"
+    assert "RVV-USER-RC:0" in lines, f"rvv_user_test failed for {preset}"
+
+assert any(l == "Status:     SUCCESS" for l in lines), f"{preset} did not exit with Status: SUCCESS"
+PY
+}
+
+# ---------------------------------------------------------------------------
+# 6. RVA23U64 preset (`--isa rva23u64`) Linux 6.12 LTS + Sv57 + RVV userspace
+# ---------------------------------------------------------------------------
+echo "==> [6/8] RVA23U64 preset (--isa rva23u64) Linux 6.12 LTS + Sv57 + RVV userspace"
+cat > "$WORKDIR/init_rva23u64.sh" <<'EOF'
+#!/bin/sh
+export PATH=/bin:/sbin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+echo "=== RUSCV-RVA23U64-READY ==="
+cat /proc/cpuinfo
+/bin/sh -c 'echo BUSYBOX-SHELL-OK:rva23u64'
+/bin/rvv_user_test
+echo "RVV-USER-RC:$?"
+poweroff -f
+EOF
+build_initramfs "$WORKDIR/init_rva23u64.sh" "$WORKDIR/initramfs_rva23u64.cpio.gz" "$WORKDIR/rvv_user_test"
+compile_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-rva23u64.dts" "$WORKDIR/rva23u64.dtb" "$INITRD_START" "$WORKDIR/initramfs_rva23u64.cpio.gz"
+
+T0="$(now_ns)"
+"$SIM_BIN" run \
+    --raw "$FW_JUMP" --isa rva23u64 --ram-size 128M \
+    --dtb "$WORKDIR/rva23u64.dtb" --dtb-addr 0x87000000 \
+    --kernel "$WORKDIR/Image" \
+    --initrd "$WORKDIR/initramfs_rva23u64.cpio.gz" --initrd-addr "$INITRD_START" \
+    --console --max-cycles 2000000000 < /dev/null > "$WORKDIR/rva23u64.log"
+T1="$(now_ns)"
+verify_rva23_preset_log rva23u64 "$WORKDIR/rva23u64.log" 1
+RVA23U64_CYCLES="$(grep -E '^Cycles:' "$WORKDIR/rva23u64.log" | awk '{print $2}')"
+echo "    PASS: RVA23U64 Linux 6.12 + Sv57 + /proc/cpuinfo + RVV userspace verified ($(format_timing "$RVA23U64_CYCLES" "$T0" "$T1"))"
+
+# ---------------------------------------------------------------------------
+# 7. RVA23S64 preset (`--isa rva23s64`, Svade default) Linux 6.12 LTS + Sv57 + RVV
+# ---------------------------------------------------------------------------
+echo "==> [7/8] RVA23S64 preset (--isa rva23s64, Svade active) Linux 6.12 LTS + Sv57 + RVV userspace"
+cat > "$WORKDIR/init_rva23s64.sh" <<'EOF'
+#!/bin/sh
+export PATH=/bin:/sbin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+echo "=== RUSCV-RVA23S64-READY ==="
+cat /proc/cpuinfo
+/bin/sh -c 'echo BUSYBOX-SHELL-OK:rva23s64'
+/bin/rvv_user_test
+echo "RVV-USER-RC:$?"
+poweroff -f
+EOF
+build_initramfs "$WORKDIR/init_rva23s64.sh" "$WORKDIR/initramfs_rva23s64.cpio.gz" "$WORKDIR/rvv_user_test"
+compile_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-rva23s64.dts" "$WORKDIR/rva23s64.dtb" "$INITRD_START" "$WORKDIR/initramfs_rva23s64.cpio.gz"
+
+# Run with preset defaults (Svade active; neither --svadu=true nor --svade=false).
+T0="$(now_ns)"
+"$SIM_BIN" run \
+    --raw "$FW_JUMP" --isa rva23s64 --ram-size 128M \
+    --dtb "$WORKDIR/rva23s64.dtb" --dtb-addr 0x87000000 \
+    --kernel "$WORKDIR/Image" \
+    --initrd "$WORKDIR/initramfs_rva23s64.cpio.gz" --initrd-addr "$INITRD_START" \
+    --console --max-cycles 2000000000 < /dev/null > "$WORKDIR/rva23s64.log"
+T1="$(now_ns)"
+verify_rva23_preset_log rva23s64 "$WORKDIR/rva23s64.log" 1
+RVA23S64_CYCLES="$(grep -E '^Cycles:' "$WORKDIR/rva23s64.log" | awk '{print $2}')"
+echo "    PASS: RVA23S64 Linux 6.12 + Sv57 + Svade + /proc/cpuinfo + RVV userspace verified ($(format_timing "$RVA23S64_CYCLES" "$T0" "$T1"))"
+
+# ---------------------------------------------------------------------------
+# 8. RVA23S64 preset (`--isa rva23s64 --transport tlm --dmi`) Linux 6.12 LTS + Sv57
+# ---------------------------------------------------------------------------
+echo "==> [8/8] RVA23S64 preset (--isa rva23s64 --transport tlm --dmi) Linux 6.12 LTS + Sv57"
+cat > "$WORKDIR/init_rva23s64_tlm.sh" <<'EOF'
+#!/bin/sh
+export PATH=/bin:/sbin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+echo "=== RUSCV-RVA23S64-READY ==="
+cat /proc/cpuinfo
+/bin/sh -c 'echo BUSYBOX-SHELL-OK:rva23s64'
+poweroff -f
+EOF
+build_initramfs "$WORKDIR/init_rva23s64_tlm.sh" "$WORKDIR/initramfs_rva23s64_tlm.cpio.gz"
+compile_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-rva23s64.dts" "$WORKDIR/rva23s64_tlm.dtb" "$INITRD_START" "$WORKDIR/initramfs_rva23s64_tlm.cpio.gz"
+
+T0="$(now_ns)"
+"$SIM_BIN" run \
+    --raw "$FW_JUMP" --isa rva23s64 --transport tlm --dmi --ram-size 128M \
+    --dtb "$WORKDIR/rva23s64_tlm.dtb" --dtb-addr 0x87000000 \
+    --kernel "$WORKDIR/Image" \
+    --initrd "$WORKDIR/initramfs_rva23s64_tlm.cpio.gz" --initrd-addr "$INITRD_START" \
+    --console --max-cycles 2000000000 < /dev/null > "$WORKDIR/rva23s64_tlm.log"
+T1="$(now_ns)"
+verify_rva23_preset_log rva23s64 "$WORKDIR/rva23s64_tlm.log" 0
+RVA23S64_TLM_CYCLES="$(grep -E '^Cycles:' "$WORKDIR/rva23s64_tlm.log" | awk '{print $2}')"
+echo "    PASS: RVA23S64 TLM+DMI Linux 6.12 + Sv57 + Svade + /proc/cpuinfo verified ($(format_timing "$RVA23S64_TLM_CYCLES" "$T0" "$T1"))"
 
 echo "Linux OS boot verification: ALL CHECKS PASSED"
