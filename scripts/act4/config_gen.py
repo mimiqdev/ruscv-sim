@@ -105,6 +105,8 @@ DEFAULT_HYPERVISOR_UDB_PARAMS: dict = {
     "TINST_VALUE_ON_UCALL": "always zero",
     "TINST_VALUE_ON_VIRTUAL_INSTRUCTION": "always zero",
     "TINST_VALUE_ON_VSCALL": "always zero",
+    # Baseline when Zicntr/Zihpm are absent; build_udb_config enables [0:2] for
+    # Zicntr and [3:31] for Zihpm (all 32 bits under rva23s64 + Sscofpmf).
     "HCOUNTENABLE_EN": [False] * 32,
 }
 
@@ -116,7 +118,10 @@ DEFAULT_SMSTATEEN_UDB_PARAMS: dict = {
 
 DEFAULT_HYPERVISOR_MEDELEG_BITS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 20, 21, 22, 23)
 DEFAULT_HYPERVISOR_MIDELEG_BITS = (1, 2, 5, 6, 9, 10)
+LCOFI_INTERRUPT_BIT = 13
 DEFAULT_HYPERVISOR_MEDELEG_HEX = "0x0000_0000_00F0_B7FF"
+DEFAULT_HYPERVISOR_MIDELEG_HEX = "0x0000_0000_0000_0222"
+DEFAULT_HYPERVISOR_MIDELEG_SSCOFPMF_HEX = "0x0000_0000_0000_2222"
 DEFAULT_HYPERVISOR_VMIDLEN = 14
 DEFAULT_TRANSFORMED_INSTRUCTION_KEYS = (
     "load_address_misaligned",
@@ -308,8 +313,24 @@ def derive_sail_config(template_text: str, sail_overrides: dict, *, pmp_entries:
             "ExtContext_FourState" if (s_on or v_on) else "ExtContext_Off"
         )
     if h_on:
+        sscofpmf_on = bool(exts.get("Sscofpmf", {}).get("supported", False))
         if "medeleg" not in sail_overrides.get("base", {}):
             merged["base"]["medeleg"]["delegatable_bits"]["value"] = DEFAULT_HYPERVISOR_MEDELEG_HEX
+        if "mideleg" not in sail_overrides.get("base", {}):
+            merged["base"]["mideleg"] = {
+                "delegatable_bits": {
+                    "len": "xlen",
+                    "value": (
+                        DEFAULT_HYPERVISOR_MIDELEG_SSCOFPMF_HEX
+                        if sscofpmf_on
+                        else DEFAULT_HYPERVISOR_MIDELEG_HEX
+                    ),
+                },
+                "read_only_one_bits": {
+                    "len": "xlen",
+                    "value": "0x0000_0000_0000_0000",
+                },
+            }
         if "vmidlen" not in sail_overrides.get("memory", {}):
             merged["memory"]["vmidlen"] = DEFAULT_HYPERVISOR_VMIDLEN
         h_override = sail_overrides.get("extensions", {}).get("H", {})
@@ -417,7 +438,23 @@ def build_udb_config(selection: dict) -> dict:
         params["SV57_VSMODE_TRANSLATION"] = "Sv57" in ext_names
         params["SV57X4_TRANSLATION"] = "Sv57" in ext_names
         params["MEDELEG_DELEGATABLE"] = _bitmask_list(DEFAULT_HYPERVISOR_MEDELEG_BITS)
-        params["MIDELEG_DELEGATABLE"] = _bitmask_list(DEFAULT_HYPERVISOR_MIDELEG_BITS)
+        mideleg_bits = DEFAULT_HYPERVISOR_MIDELEG_BITS + (
+            (LCOFI_INTERRUPT_BIT,) if "Sscofpmf" in ext_names else ()
+        )
+        params["MIDELEG_DELEGATABLE"] = _bitmask_list(mideleg_bits)
+        params["HCOUNTENABLE_EN"] = ["Zicntr" in ext_names] * 3 + ["Zihpm" in ext_names] * 29
+    if "Sscofpmf" in ext_names or "Zihpm" in ext_names:
+        if "Zicntr" in ext_names:
+            params["TIME_CSR_IMPLEMENTED"] = True
+        params["HPM_COUNTER_EN"] = [False] * 3 + [True] * 29
+        for idx in range(3, 32):
+            params[f"HPM_COUNTER{idx}_WIDTH"] = 64
+        params["HPM_EVENTS"] = [0]
+        params["COUNTINHIBIT_EN"] = [True, False, True] + [True] * 29
+        counteren_bits = ["Zicntr" in ext_names] * 3 + [True] * 29
+        params["MCOUNTENABLE_EN"] = list(counteren_bits)
+        if "S" in ext_names:
+            params["SCOUNTENABLE_EN"] = list(counteren_bits)
     if "Smstateen" in ext_names:
         params.update(copy.deepcopy(DEFAULT_SMSTATEEN_UDB_PARAMS))
         h_se_type = "rw" if "H" in ext_names else "read-only-0"

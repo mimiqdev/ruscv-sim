@@ -762,17 +762,32 @@ class ProvisionSafetyTests(unittest.TestCase):
             self.assertTrue(params["SV57X4_TRANSLATION"])
             self.assertTrue(params["MEDELEG_DELEGATABLE"][20])
             self.assertTrue(params["MEDELEG_DELEGATABLE"][23])
-            self.assertTrue(params["MIDELEG_DELEGATABLE"][2])
-            self.assertTrue(params["MIDELEG_DELEGATABLE"][6])
-            self.assertTrue(params["MIDELEG_DELEGATABLE"][10])
+            for bit in (1, 2, 5, 6, 9, 10, 13):
+                self.assertTrue(params["MIDELEG_DELEGATABLE"][bit], f"{name}: mideleg[{bit}]")
+            self.assertFalse(params["MIDELEG_DELEGATABLE"][12])
+            self.assertEqual(params["HCOUNTENABLE_EN"], [True] * 32)
+            self.assertEqual(params["MCOUNTENABLE_EN"], [True] * 32)
+            self.assertEqual(params["SCOUNTENABLE_EN"], [True] * 32)
+            self.assertEqual(params["HPM_COUNTER_EN"], [False] * 3 + [True] * 29)
+            self.assertEqual(params["COUNTINHIBIT_EN"], [True, False, True] + [True] * 29)
+            self.assertTrue(params["TIME_CSR_IMPLEMENTED"])
+            self.assertEqual(params["HPM_COUNTER3_WIDTH"], 64)
+            self.assertEqual(params["HPM_COUNTER31_WIDTH"], 64)
+            self.assertEqual(params["HPM_EVENTS"], [0])
             self.assertEqual(params["MSTATEEN_ENVCFG_TYPE"], "rw")
             self.assertEqual(params["HSTATEEN_ENVCFG_TYPE"], "rw")
 
             sail_cfg = derive_sail_config(sample_tpl, sel["sail_overrides"], pmp_entries=16)
             self.assertEqual(sail_cfg["base"]["medeleg"]["delegatable_bits"]["value"], "0x0000_0000_00F0_B7FF")
+            self.assertEqual(sail_cfg["base"]["mideleg"]["delegatable_bits"]["value"], "0x0000_0000_0000_2222")
             self.assertEqual(sail_cfg["memory"]["vmidlen"], 14)
             self.assertEqual(sail_cfg["memory"]["pmp"]["count"], 16)
             self.assertTrue(sail_cfg["extensions"]["H"]["supported"])
+            self.assertTrue(sail_cfg["extensions"]["Sscofpmf"]["supported"])
+            self.assertTrue(sail_cfg["extensions"]["Zicntr"]["supported"])
+            self.assertTrue(sail_cfg["extensions"]["Zihpm"]["supported"])
+            self.assertTrue(sail_cfg["extensions"]["Sscounterenw"]["supported"])
+            self.assertTrue(sail_cfg["extensions"]["Shcounterenw"]["supported"])
             self.assertFalse(sail_cfg["extensions"]["H"]["mutable_misa"])
             self.assertEqual(sail_cfg["extensions"]["H"]["geilen"], 0)
             self.assertTrue(sail_cfg["extensions"]["H"]["hgatp_modes"]["Sv57x4"])
@@ -791,9 +806,38 @@ class ProvisionSafetyTests(unittest.TestCase):
                 "CSRBit_Writable",
             )
 
-        # Non-H selections must keep non-H medeleg and omit H UDB params.
+        # Minimal H without Zicntr/Zihpm/Sscofpmf keeps UDB-compliant zero masks.
+        minimal_h_sel = {
+            "name": "minimal-h",
+            "description": "Minimal H without counters",
+            "isa_profile": "rva23s64",
+            "udb_extensions": [
+                {"name": "I", "version": "= 2.1"},
+                {"name": "S", "version": "= 1.13.0"},
+                {"name": "H", "version": "= 1.0.0"},
+            ],
+            "udb_params": {},
+            "sail_overrides": {"extensions": {"S": {"supported": True}, "H": {"supported": True}}},
+        }
+        min_h_udb = build_udb_config(minimal_h_sel)
+        self.assertEqual(min_h_udb["params"]["HCOUNTENABLE_EN"], [False] * 32)
+        self.assertFalse(min_h_udb["params"]["MIDELEG_DELEGATABLE"][13])
+        min_h_sail = derive_sail_config(sample_tpl, minimal_h_sel["sail_overrides"], pmp_entries=16)
+        self.assertEqual(min_h_sail["base"]["mideleg"]["delegatable_bits"]["value"], "0x0000_0000_0000_0222")
+
+        # H with Zicntr only (no Zihpm) enables HCOUNTENABLE_EN[0:2] only.
+        zicntr_h_sel = {
+            **minimal_h_sel,
+            "udb_extensions": minimal_h_sel["udb_extensions"] + [{"name": "Zicntr", "version": "= 2.0"}],
+        }
+        zicntr_h_udb = build_udb_config(zicntr_h_sel)
+        self.assertEqual(zicntr_h_udb["params"]["HCOUNTENABLE_EN"], [True, True, True] + [False] * 29)
+
+        # Non-H selections must keep non-H medeleg/mideleg and omit H UDB params.
         svade_udb = build_udb_config(selections["svade"])
         self.assertNotIn("VMID_WIDTH", svade_udb["params"])
+        self.assertNotIn("HCOUNTENABLE_EN", svade_udb["params"])
+        self.assertFalse(svade_udb["params"]["MIDELEG_DELEGATABLE"][13])
         svade_sail = derive_sail_config(sample_tpl, selections["svade"]["sail_overrides"], pmp_entries=0)
         self.assertEqual(svade_sail["base"]["medeleg"]["delegatable_bits"]["value"], "0x0000_0000_0000_B3FF")
 
