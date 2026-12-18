@@ -1127,14 +1127,21 @@ PY
 run_rva23v_case 16 "$WORKDIR/rva23v_128.log"
 run_rva23v_case 32 "$WORKDIR/rva23v_256.log" --vlen 256
 
-# Shared verifier for RVA23U64 / RVA23S64 OpenSBI, exact /proc/cpuinfo (Sv57 + ISA tokens),
-# BusyBox shell marker, optional RVV userspace test, and simulator exit status.
+# Shared verifier for RVA23U64 / RVA23S64 OpenSBI (DTS-advertised extensions),
+# exact /proc/cpuinfo (Sv57 + ISA tokens), BusyBox shell marker, optional RVV
+# userspace test, and simulator exit status. Note: OpenSBI prints what the DTS
+# advertises; effective simulator `Svade` behavior for `--isa rva23s64` is
+# independently verified by `run_svade_probe` below.
 verify_rva23_preset_log() {
     local preset="$1"
     local log_path="$2"
     local expect_rvv="$3"
-    python3 - "$preset" "$log_path" "$expect_rvv" <<'PY'
+    python3 -E - "$preset" "$log_path" "$expect_rvv" <<'PY'
 import pathlib, re, sys
+
+def require(cond: bool, msg: str) -> None:
+    if not cond:
+        raise SystemExit(f"ERROR: {msg}")
 
 preset, log_path, expect_rvv = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
 lines = [line.rstrip("\r") for line in pathlib.Path(log_path).read_text(errors="replace").splitlines()]
@@ -1144,64 +1151,318 @@ RVA23U64_EXTS = {
     "zihintntl", "zihintpause", "zimop", "zawrs", "zfa", "zfhmin",
     "zca", "zcb", "zcd", "zcmop", "zba", "zbb", "zbs",
     "zvbb", "zve32f", "zve32x", "zve64d", "zve64f", "zve64x", "zvfhmin", "zvkb",
-    "sstc",
+    "sstc", "svpbmt",
 }
 RVA23S64_EXTS = RVA23U64_EXTS | {
-    "zihpm", "smstateen", "sscofpmf", "svinval", "svnapot", "svpbmt",
+    "zihpm", "smstateen", "sscofpmf", "svinval", "svnapot",
 }
 
 if preset == "rva23u64":
     expected_base = "rv64imafdcv"
     expected_exts = RVA23U64_EXTS
-    assert "Boot HART Base ISA          : rv64imafdcv" in lines, "OpenSBI Boot HART Base ISA mismatch for rva23u64"
-    assert "Boot HART ISA Extensions    : sstc,zicntr,zicboz,zicbom,v,f,d" in lines, "OpenSBI Boot HART ISA Extensions mismatch for rva23u64"
-    assert "Boot HART PMP Count         : 0" in lines, "OpenSBI Boot HART PMP Count mismatch for rva23u64"
+    require("Boot HART Base ISA          : rv64imafdcv" in lines, "OpenSBI Boot HART Base ISA mismatch for rva23u64")
+    require(
+        "Boot HART ISA Extensions    : sstc,zicntr,zicboz,zicbom,svpbmt,smnpm,v,f,d" in lines,
+        "OpenSBI Boot HART ISA Extensions mismatch for rva23u64",
+    )
+    require("Boot HART PMP Count         : 0" in lines, "OpenSBI Boot HART PMP Count mismatch for rva23u64")
 elif preset == "rva23s64":
     expected_base = "rv64imafdcvh"
     expected_exts = RVA23S64_EXTS
-    assert "Boot HART Base ISA          : rv64imafdcvh" in lines, "OpenSBI Boot HART Base ISA mismatch for rva23s64"
-    assert (
+    require("Boot HART Base ISA          : rv64imafdcvh" in lines, "OpenSBI Boot HART Base ISA mismatch for rva23s64")
+    require(
         "Boot HART ISA Extensions    : smstateen,sscofpmf,sstc,zicntr,zihpm,zicboz,zicbom,svpbmt,svade,smnpm,ssstateen,v,f,d"
-        in lines
-    ), "OpenSBI Boot HART ISA Extensions mismatch for rva23s64 (expected default Svade active, no Svadu)"
-    assert "Boot HART PMP Count         : 16" in lines, "OpenSBI Boot HART PMP Count mismatch for rva23s64"
-    assert "Boot HART MHPM Info         : 29 (0xfffffff8)" in lines, "OpenSBI Boot HART MHPM Info mismatch for rva23s64"
-    assert any("riscv-pmu-sbi: 16 firmware and 31 hardware counters" in l for l in lines), (
-        "missing Sscofpmf/Zihpm 31 hardware counters message"
+        in lines,
+        "OpenSBI Boot HART ISA Extensions mismatch for rva23s64 (DTS must advertise default Svade, no Svadu)",
+    )
+    require("Boot HART PMP Count         : 16" in lines, "OpenSBI Boot HART PMP Count mismatch for rva23s64")
+    require("Boot HART MHPM Info         : 29 (0xfffffff8)" in lines, "OpenSBI Boot HART MHPM Info mismatch for rva23s64")
+    require(
+        any("riscv-pmu-sbi: 16 firmware and 31 hardware counters" in l for l in lines),
+        "missing Sscofpmf/Zihpm 31 hardware counters message",
     )
 else:
-    raise AssertionError(f"unknown preset {preset}")
+    raise SystemExit(f"ERROR: unknown preset {preset}")
 
 isa_lines = [l for l in lines if re.match(r"^isa\s*:", l)]
-assert isa_lines, f"missing /proc/cpuinfo isa line for {preset}"
+require(bool(isa_lines), f"missing /proc/cpuinfo isa line for {preset}")
 isa_val = isa_lines[0].split(":", 1)[1].strip()
 tokens = isa_val.split("_")
-assert tokens[0] == expected_base, f"expected base ISA {expected_base}, got {tokens[0]} in {isa_val}"
+require(tokens[0] == expected_base, f"expected base ISA {expected_base}, got {tokens[0]} in {isa_val}")
 exts = tokens[1:]
-assert len(exts) == len(set(exts)), f"duplicate extensions in /proc/cpuinfo isa: {isa_val}"
+require(len(exts) == len(set(exts)), f"duplicate extensions in /proc/cpuinfo isa: {isa_val}")
 missing = sorted(expected_exts - set(exts))
 extra = sorted(set(exts) - expected_exts)
-assert not missing and not extra, (
-    f"/proc/cpuinfo isa mismatch for {preset}: missing={missing}, extra={extra}, full={isa_val}"
+require(
+    not missing and not extra,
+    f"/proc/cpuinfo isa mismatch for {preset}: missing={missing}, extra={extra}, full={isa_val}",
 )
 
 mmu_lines = [l for l in lines if re.match(r"^mmu\s*:", l)]
-assert mmu_lines and mmu_lines[0].split(":", 1)[1].strip() == "sv57", (
-    f"expected mmu : sv57 for {preset}, got {mmu_lines}"
+require(
+    bool(mmu_lines) and mmu_lines[0].split(":", 1)[1].strip() == "sv57",
+    f"expected mmu : sv57 for {preset}, got {mmu_lines}",
 )
 
-assert f"=== RUSCV-{preset.upper()}-READY ===" in lines, f"missing ready banner for {preset}"
-assert f"BUSYBOX-SHELL-OK:{preset}" in lines, f"missing BusyBox shell marker for {preset}"
+require(f"=== RUSCV-{preset.upper()}-READY ===" in lines, f"missing ready banner for {preset}")
+require(f"BUSYBOX-SHELL-OK:{preset}" in lines, f"missing BusyBox shell marker for {preset}")
 
 if expect_rvv:
-    assert "VLENB=16" in lines, f"missing VLENB=16 for {preset}"
-    assert "COMPUTE=PASS INT=138 FP=42300000" in lines, f"missing COMPUTE=PASS for {preset}"
+    require("VLENB=16" in lines, f"missing VLENB=16 for {preset}")
+    require("COMPUTE=PASS INT=138 FP=42300000" in lines, f"missing COMPUTE=PASS for {preset}")
     ctx_lines = [l for l in lines if l.startswith("CTX_SWITCH=PASS:")]
-    assert ctx_lines and int(ctx_lines[0].split(":", 1)[1]) >= 4, f"invalid CTX_SWITCH line: {ctx_lines}"
-    assert "SIG_RVV=PASS" in lines, f"missing SIG_RVV=PASS for {preset}"
-    assert "RVV-USER-RC:0" in lines, f"rvv_user_test failed for {preset}"
+    require(bool(ctx_lines) and int(ctx_lines[0].split(":", 1)[1]) >= 4, f"invalid CTX_SWITCH line: {ctx_lines}")
+    require("SIG_RVV=PASS" in lines, f"missing SIG_RVV=PASS for {preset}")
+    require("RVV-USER-RC:0" in lines, f"rvv_user_test failed for {preset}")
 
-assert any(l == "Status:     SUCCESS" for l in lines), f"{preset} did not exit with Status: SUCCESS"
+require(any(l == "Status:     SUCCESS" for l in lines), f"{preset} did not exit with Status: SUCCESS")
+PY
+}
+
+# Build and run a bare-metal Sv39 probe that directly checks effective simulator
+# `Svade` semantics (distinct from OpenSBI's DTS-derived ISA extension line):
+#   - menvcfg.ADUE resets to 0 and stays 0 when written (no Svadu)
+#   - S-mode load to a leaf PTE with A=0 raises load page fault (mcause=13) and leaves A=0
+#   - S-mode store to a leaf PTE with D=0 raises store page fault (mcause=15),
+#     leaves memory unchanged, and leaves D=0
+build_svade_probe() {
+    local out_path="$1"
+    python3 -E - "$out_path" <<'PY'
+import pathlib, struct, sys
+
+def require(cond: bool, msg: str) -> None:
+    if not cond:
+        raise SystemExit(f"ERROR: {msg}")
+
+def addi(rd, rs1, imm):
+    return ((imm & 0xFFF) << 20) | (rs1 << 15) | (0 << 12) | (rd << 7) | 0x13
+
+def slli(rd, rs1, shamt):
+    return ((shamt & 0x3F) << 20) | (rs1 << 15) | (1 << 12) | (rd << 7) | 0x13
+
+def and_(rd, rs1, rs2):
+    return (0 << 25) | (rs2 << 20) | (rs1 << 15) | (7 << 12) | (rd << 7) | 0x33
+
+def ld(rd, rs1, imm):
+    return ((imm & 0xFFF) << 20) | (rs1 << 15) | (3 << 12) | (rd << 7) | 0x03
+
+def sd(rs2, rs1, imm):
+    return (((imm >> 5) & 0x7F) << 25) | (rs2 << 20) | (rs1 << 15) | (3 << 12) | ((imm & 0x1F) << 7) | 0x23
+
+def sw(rs2, rs1, imm):
+    return (((imm >> 5) & 0x7F) << 25) | (rs2 << 20) | (rs1 << 15) | (2 << 12) | ((imm & 0x1F) << 7) | 0x23
+
+def csrrs(rd, csr, rs1):
+    return ((csr & 0xFFF) << 20) | (rs1 << 15) | (2 << 12) | (rd << 7) | 0x73
+
+def csrrw(rd, csr, rs1):
+    return ((csr & 0xFFF) << 20) | (rs1 << 15) | (1 << 12) | (rd << 7) | 0x73
+
+def csrr(rd, csr):
+    return csrrs(rd, csr, 0)
+
+def csrw(csr, rs1):
+    return csrrw(0, csr, rs1)
+
+def bne(rs1, rs2, off):
+    require(off % 2 == 0 and -4096 <= off < 4096, f"branch offset out of range: {off}")
+    imm = off & 0x1FFF
+    return (
+        (((imm >> 12) & 1) << 31)
+        | (((imm >> 5) & 0x3F) << 25)
+        | (rs2 << 20)
+        | (rs1 << 15)
+        | (1 << 12)
+        | (((imm >> 1) & 0xF) << 8)
+        | (((imm >> 11) & 1) << 7)
+        | 0x63
+    )
+
+def mret():
+    return 0x30200073
+
+def sfence_vma():
+    return 0x12000073
+
+def emit_li64(code, rd, val):
+    val &= (1 << 64) - 1
+    if val == 0:
+        code.append(addi(rd, 0, 0))
+        return
+    chunks = []
+    tmp = val
+    while tmp:
+        chunks.append(tmp & 0x7FF)
+        tmp >>= 11
+    code.append(addi(rd, 0, chunks[-1]))
+    for c in reversed(chunks[:-1]):
+        code.append(slli(rd, rd, 11))
+        if c:
+            code.append(addi(rd, rd, c))
+
+BASE = 0x8000_0000
+SYSCON = 0x0010_0000
+ROOT = BASE + 0x3000
+DATA_OFF = 0x4000
+DATA = BASE + DATA_OFF
+TRAP = BASE + 0x200
+SMODE = BASE + 0x300
+
+MTVEC = 0x305
+MSTATUS = 0x300
+MENVCFG = 0x30A
+MEPC = 0x341
+MCAUSE = 0x342
+PMPCFG0 = 0x3A0
+PMPADDR0 = 0x3B0
+SATP = 0x180
+
+ADUE = 1 << 61
+PTE_V, PTE_R, PTE_W, PTE_X, PTE_A, PTE_D = 1, 2, 4, 8, 64, 128
+
+code = []
+fail_sites = []
+
+def emit_fail_if_ne(rs1, rs2):
+    fail_sites.append(len(code))
+    code.append(0)
+
+# M-mode setup: trap handler, full-access PMP entry, ADUE read-only 0 check.
+emit_li64(code, 5, TRAP)
+code.append(csrw(MTVEC, 5))
+emit_li64(code, 5, (1 << 64) - 1)
+code.append(csrw(PMPADDR0, 5))
+code.append(addi(5, 0, 0x1F))
+code.append(csrw(PMPCFG0, 5))
+emit_li64(code, 5, ADUE)
+code.append(csrr(6, MENVCFG))
+emit_fail_if_ne(6, 0)
+code.append(csrw(MENVCFG, 5))
+code.append(csrr(6, MENVCFG))
+emit_fail_if_ne(6, 0)
+
+# Build Sv39 1 GiB leaf PTEs:
+#   slot 0 (0x0000_0000): identity R|W|A|D for SiFive Test Finisher (0x0010_0000)
+#   slot 1 (0x4000_0000): PA=BASE, R|W|A   (D=0)
+#   slot 2 (0x8000_0000): PA=BASE, R|W|X|A|D (identity code/PT/data)
+#   slot 3 (0xc000_0000): PA=BASE, R|W     (A=0, D=0)
+emit_li64(code, 10, ROOT)
+for slot, pa, perm in [
+    (0, 0x0000_0000, PTE_R | PTE_W | PTE_A | PTE_D),
+    (1, BASE, PTE_R | PTE_W | PTE_A),
+    (2, BASE, PTE_R | PTE_W | PTE_X | PTE_A | PTE_D),
+    (3, BASE, PTE_R | PTE_W),
+]:
+    emit_li64(code, 5, ((pa >> 12) << 10) | perm | PTE_V)
+    code.append(sd(5, 10, slot * 8))
+
+emit_li64(code, 5, (8 << 60) | (ROOT >> 12))
+code.append(csrw(SATP, 5))
+code.append(sfence_vma())
+emit_li64(code, 5, 1 << 11)  # MPP = S
+code.append(csrw(MSTATUS, 5))
+emit_li64(code, 5, SMODE)
+code.extend([csrw(MEPC, 5), mret()])
+require(len(code) * 4 <= 0x200, f"M-mode setup overflowed 0x200 bytes ({len(code) * 4})")
+
+# Trap handler at 0x200: capture mcause into x8, advance mepc by 4, return.
+code.extend([0] * (0x200 // 4 - len(code)))
+code.extend([
+    csrr(8, MCAUSE),
+    csrr(5, MEPC),
+    addi(5, 5, 4),
+    csrw(MEPC, 5),
+    mret(),
+])
+require(len(code) * 4 <= 0x300, f"Trap handler overflowed 0x300 bytes ({len(code) * 4})")
+
+# S-mode probe at 0x300.
+code.extend([0] * (0x300 // 4 - len(code)))
+emit_li64(code, 11, 0xC000_0000 + DATA_OFF)  # A=0, D=0 alias
+emit_li64(code, 12, 0x4000_0000 + DATA_OFF)  # A=1, D=0 alias
+emit_li64(code, 13, DATA)                    # A=1, D=1 identity
+code.extend([
+    addi(7, 0, 37),
+    sd(7, 13, 0),
+    addi(8, 0, 0),
+    ld(6, 11, 0),       # Must trap: mcause = 13 (load page fault) under Svade
+    addi(9, 0, 13),
+])
+emit_fail_if_ne(8, 9)
+code.extend([
+    addi(8, 0, 0),
+    ld(6, 12, 0),       # Warm TLB entry with A=1, D=0
+    ld(6, 12, 0),
+])
+emit_fail_if_ne(6, 7)
+code.extend([
+    addi(7, 0, 59),
+    sd(7, 12, 0),       # Must trap: mcause = 15 (store page fault) under Svade
+    addi(9, 0, 15),
+])
+emit_fail_if_ne(8, 9)
+code.extend([
+    ld(6, 13, 0),       # Memory must remain 37 (store did not commit)
+    addi(9, 0, 37),
+])
+emit_fail_if_ne(6, 9)
+for slot, flag in [(1, PTE_D), (3, PTE_A)]:
+    code.extend([
+        ld(6, 10, slot * 8),
+        addi(9, 0, flag),
+        and_(6, 6, 9),
+    ])
+    emit_fail_if_ne(6, 0)
+
+# PASS: write SYSCON_FINISHER_PASS (0x5555) to 0x0010_0000.
+emit_li64(code, 14, SYSCON)
+emit_li64(code, 15, 0x5555)
+code.append(sw(15, 14, 0))
+code.append(0x0000006F)  # j .
+
+# FAIL: write (1 << 16) | 0x3333 (exit code 1) to 0x0010_0000.
+fail_idx = len(code)
+emit_li64(code, 14, SYSCON)
+emit_li64(code, 15, (1 << 16) | 0x3333)
+code.append(sw(15, 14, 0))
+code.append(0x0000006F)  # j .
+
+# Patch all fail branches. We used (6, 0) or (8, 9) or (6, 7) or (6, 9).
+fail_pairs = [(6, 0), (6, 0), (8, 9), (6, 7), (8, 9), (6, 9), (6, 0), (6, 0)]
+require(len(fail_sites) == len(fail_pairs), "fail_sites/fail_pairs mismatch")
+for idx, (rs1, rs2) in zip(fail_sites, fail_pairs):
+    code[idx] = bne(rs1, rs2, (fail_idx - idx) * 4)
+
+pathlib.Path(sys.argv[1]).write_bytes(b"".join(struct.pack("<I", insn) for insn in code))
+PY
+}
+
+run_svade_probe() {
+    local label="$1"
+    local expect_pass="$2"
+    local log_path="$3"
+    shift 3
+    set +e
+    "$SIM_BIN" run \
+        --raw "$WORKDIR/svade_probe.bin" --ram-size 128M \
+        "$@" --max-cycles 20000 < /dev/null > "$log_path" 2>&1
+    local rc=$?
+    set -e
+    python3 -E - "$label" "$expect_pass" "$rc" "$log_path" <<'PY'
+import pathlib, sys
+
+label, expect_pass, rc, log_path = sys.argv[1], sys.argv[2] == "1", int(sys.argv[3]), sys.argv[4]
+lines = [line.rstrip("\r") for line in pathlib.Path(log_path).read_text(errors="replace").splitlines()]
+
+if expect_pass:
+    if rc != 0 or "Status:     SUCCESS" not in lines:
+        raise SystemExit(f"ERROR: Svade probe ({label}) failed (rc={rc}):\n" + "\n".join(lines[-20:]))
+else:
+    if rc == 0 or "Exit Code:  1" not in lines:
+        raise SystemExit(
+            f"ERROR: Svade negative control ({label}) did not fail with Exit Code: 1 (rc={rc}):\n"
+            + "\n".join(lines[-20:])
+        )
 PY
 }
 
@@ -1241,6 +1502,12 @@ echo "    PASS: RVA23U64 Linux 6.12 + Sv57 + /proc/cpuinfo + RVV userspace verif
 # 7. RVA23S64 preset (`--isa rva23s64`, Svade default) Linux 6.12 LTS + Sv57 + RVV
 # ---------------------------------------------------------------------------
 echo "==> [7/8] RVA23S64 preset (--isa rva23s64, Svade active) Linux 6.12 LTS + Sv57 + RVV userspace"
+RVA23S64_NATIVE_ARGS=(--isa rva23s64)
+build_svade_probe "$WORKDIR/svade_probe.bin"
+run_svade_probe "rva23s64 native default" 1 "$WORKDIR/svade_probe_native.log" "${RVA23S64_NATIVE_ARGS[@]}"
+run_svade_probe "rva23s64 native --svade=false" 0 "$WORKDIR/svade_probe_neg.log" "${RVA23S64_NATIVE_ARGS[@]}" --svade=false
+echo "    PASS: Svade behavioral probe passed (default active) and rejected --svade=false negative control"
+
 cat > "$WORKDIR/init_rva23s64.sh" <<'EOF'
 #!/bin/sh
 export PATH=/bin:/sbin
@@ -1260,7 +1527,7 @@ compile_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-rva23s64.dts" "$WORKDIR/rva23s
 # Run with preset defaults (Svade active; neither --svadu=true nor --svade=false).
 T0="$(now_ns)"
 "$SIM_BIN" run \
-    --raw "$FW_JUMP" --isa rva23s64 --ram-size 128M \
+    --raw "$FW_JUMP" "${RVA23S64_NATIVE_ARGS[@]}" --ram-size 128M \
     --dtb "$WORKDIR/rva23s64.dtb" --dtb-addr 0x87000000 \
     --kernel "$WORKDIR/Image" \
     --initrd "$WORKDIR/initramfs_rva23s64.cpio.gz" --initrd-addr "$INITRD_START" \
@@ -1274,6 +1541,10 @@ echo "    PASS: RVA23S64 Linux 6.12 + Sv57 + Svade + /proc/cpuinfo + RVV userspa
 # 8. RVA23S64 preset (`--isa rva23s64 --transport tlm --dmi`) Linux 6.12 LTS + Sv57
 # ---------------------------------------------------------------------------
 echo "==> [8/8] RVA23S64 preset (--isa rva23s64 --transport tlm --dmi) Linux 6.12 LTS + Sv57"
+RVA23S64_TLM_ARGS=(--isa rva23s64 --transport tlm --dmi)
+run_svade_probe "rva23s64 tlm+dmi default" 1 "$WORKDIR/svade_probe_tlm.log" "${RVA23S64_TLM_ARGS[@]}"
+echo "    PASS: Svade behavioral probe passed on --transport tlm --dmi"
+
 cat > "$WORKDIR/init_rva23s64_tlm.sh" <<'EOF'
 #!/bin/sh
 export PATH=/bin:/sbin
@@ -1290,7 +1561,7 @@ compile_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-rva23s64.dts" "$WORKDIR/rva23s
 
 T0="$(now_ns)"
 "$SIM_BIN" run \
-    --raw "$FW_JUMP" --isa rva23s64 --transport tlm --dmi --ram-size 128M \
+    --raw "$FW_JUMP" "${RVA23S64_TLM_ARGS[@]}" --ram-size 128M \
     --dtb "$WORKDIR/rva23s64_tlm.dtb" --dtb-addr 0x87000000 \
     --kernel "$WORKDIR/Image" \
     --initrd "$WORKDIR/initramfs_rva23s64_tlm.cpio.gz" --initrd-addr "$INITRD_START" \

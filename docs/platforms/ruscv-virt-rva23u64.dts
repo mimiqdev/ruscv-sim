@@ -3,7 +3,7 @@
 /*
  * Canonical Device Tree Source for ruscv-sim's opt-in `--isa rva23u64`
  * preset (`--ram-size 128M`), advertising all implemented RVA23U64 extensions
- * (RVA23 scalar + RVV 1.0 + Zvbb + Zvfhmin + Supm + Sstc), 64-byte
+ * (RVA23 scalar + RVV 1.0 + Zvbb + Zvfhmin + Smnpm/Ssnpm/Supm + Svpbmt + Sstc), 64-byte
  * cache-block management/zero/prefetch sizes (`Zic64b`), and `Sv57` paging.
  */
 
@@ -27,9 +27,9 @@
 			device_type = "cpu";
 			compatible = "riscv";
 			reg = <0>;
-			riscv,isa = "rv64imafdcv_zicntr_zicsr_zifencei_zihintntl_zihintpause_zimop_zicbom_zicbop_zicboz_zicond_zba_zbb_zbs_zcb_zcmop_zfa_zfhmin_zawrs_sstc_zicclsm_zvbb_zvfhmin_supm";
+			riscv,isa = "rv64imafdcv_zicntr_zicsr_zifencei_zihintntl_zihintpause_zimop_zicbom_zicbop_zicboz_zicond_zba_zbb_zbs_zcb_zcmop_zfa_zfhmin_zawrs_sstc_zicclsm_zvbb_zvfhmin_smnpm_ssnpm_supm_svpbmt";
 			riscv,isa-base = "rv64i";
-			riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "v", "zicntr", "zicsr", "zifencei", "zihintntl", "zihintpause", "zimop", "zicbom", "zicbop", "zicboz", "zicond", "zba", "zbb", "zbs", "zcb", "zcmop", "zfa", "zfhmin", "zawrs", "sstc", "zicclsm", "zvbb", "zvfhmin", "supm";
+			riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "v", "zicntr", "zicsr", "zifencei", "zihintntl", "zihintpause", "zimop", "zicbom", "zicbop", "zicboz", "zicond", "zba", "zbb", "zbs", "zcb", "zcmop", "zfa", "zfhmin", "zawrs", "sstc", "zicclsm", "zvbb", "zvfhmin", "smnpm", "ssnpm", "supm", "svpbmt";
 			riscv,cbom-block-size = <64>;
 			riscv,cboz-block-size = <64>;
 			riscv,cbop-block-size = <64>;

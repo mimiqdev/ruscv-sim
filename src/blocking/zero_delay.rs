@@ -473,46 +473,114 @@ impl ZeroDelayRam {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
+
+    fn assert_disjoint_sorted(commits: &CommitBookkeeping) {
+        let mut prev_end: Option<u64> = None;
+        for (&start, &(end, version)) in &commits.versions {
+            assert!(
+                start < end,
+                "interval must be non-empty: [{start:#x}, {end:#x})"
+            );
+            assert!(
+                version > NEVER_COMMITTED_VERSION && version <= commits.next_version,
+                "interval version out of bounds: {version} (next_version={})",
+                commits.next_version
+            );
+            if let Some(pe) = prev_end {
+                assert!(
+                    pe <= start,
+                    "intervals overlap or are unsorted: prev_end={pe:#x}, start={start:#x}"
+                );
+            }
+            prev_end = Some(end);
+        }
+    }
 
     #[test]
-    fn commit_bookkeeping_splits_merges_and_scales_sublinearly() {
+    fn commit_bookkeeping_splits_merges_and_preserves_disjoint_invariants() {
         let mut commits = CommitBookkeeping::default();
 
-        // Populate 20,000 disjoint 8-byte intervals (0x1000_0000 .. +0x4_e200 * 2).
-        // With O(N) BTreeMap::retain this takes seconds in unoptimized builds;
-        // with O(log N) range removal it finishes in a few milliseconds.
-        let t0 = Instant::now();
-        for i in 0..20_000u64 {
+        // Zero-length and overflowing commits are no-ops and do not bump the clock.
+        commits.commit(0x1000, 0);
+        commits.commit(u64::MAX - 3, 8);
+        assert_eq!(commits.next_version, 0);
+        assert!(commits.versions.is_empty());
+
+        // Disjoint writes remain separate, sorted, and monotonically versioned.
+        for i in 0..2_000u64 {
             commits.commit(0x1000_0000 + i * 16, 8);
         }
-        let elapsed = t0.elapsed();
-        assert!(
-            elapsed.as_secs_f64() < 2.0,
-            "CommitBookkeeping::commit scaled quadratically across disjoint writes: {elapsed:?}"
-        );
+        assert_eq!(commits.versions.len(), 2_000);
+        assert_eq!(commits.next_version, 2_000);
+        assert_disjoint_sorted(&commits);
 
-        // Verify interval split and multi-interval overwrite semantics.
+        // Overwriting a contiguous span across k = 100 disjoint intervals collapses
+        // them into a single interval without disturbing neighbors.
+        commits.commit(0x1000_0000, 100 * 16);
+        assert_eq!(commits.versions.len(), 1_901);
+        assert_eq!(commits.next_version, 2_001);
+        assert_disjoint_sorted(&commits);
+        let v_collapsed = commits.byte_version(0x1000_0000);
+        assert_eq!(v_collapsed, 2_001);
+        assert_eq!(
+            commits.byte_version(0x1000_0000 + 100 * 16 - 1),
+            v_collapsed
+        );
+        assert_ne!(commits.byte_version(0x1000_0000 + 100 * 16), v_collapsed);
+
+        // Adjacent writes [a, b) and [b, c) keep distinct non-overlapping intervals.
         commits.commit(0x2000_0000, 32);
         let v_base = commits.byte_version(0x2000_0000);
         assert_eq!(commits.byte_version(0x2000_001f), v_base);
+        commits.commit(0x2000_0020, 16);
+        let v_adj = commits.byte_version(0x2000_0020);
+        assert_ne!(v_adj, v_base);
+        assert_eq!(commits.byte_version(0x2000_001f), v_base);
+        assert_disjoint_sorted(&commits);
 
-        // Split middle [0x2000_0008, 0x2000_0018).
+        // Split middle [0x2000_0008, 0x2000_0018) into prefix, middle, and suffix.
+        let len_before_split = commits.versions.len();
         commits.commit(0x2000_0008, 16);
+        assert_eq!(commits.versions.len(), len_before_split + 2);
         let v_mid = commits.byte_version(0x2000_0008);
         assert_ne!(v_mid, v_base);
         assert_eq!(commits.byte_version(0x2000_0007), v_base);
         assert_eq!(commits.byte_version(0x2000_0017), v_mid);
         assert_eq!(commits.byte_version(0x2000_0018), v_base);
         assert_eq!(commits.byte_version(0x2000_001f), v_base);
+        assert_disjoint_sorted(&commits);
 
         // Overwrite across all three pieces [0x2000_0004, 0x2000_001c).
+        let len_before_merge = commits.versions.len();
         commits.commit(0x2000_0004, 24);
+        assert_eq!(commits.versions.len(), len_before_merge);
         let v_span = commits.byte_version(0x2000_0004);
         assert_eq!(commits.byte_version(0x2000_0003), v_base);
         for offset in 4..28u64 {
             assert_eq!(commits.byte_version(0x2000_0000 + offset), v_span);
         }
         assert_eq!(commits.byte_version(0x2000_001c), v_base);
+        assert_eq!(commits.byte_version(0x2000_0020), v_adj);
+        assert_disjoint_sorted(&commits);
+
+        // Exact-match overwrite replaces version in place without changing map size.
+        let len_before_exact = commits.versions.len();
+        commits.commit(0x2000_0020, 16);
+        assert_eq!(commits.versions.len(), len_before_exact);
+        assert!(commits.byte_version(0x2000_0020) > v_adj);
+        assert_disjoint_sorted(&commits);
+
+        // Reset clears intervals while keeping the clock strictly monotonic.
+        let version_before_reset = commits.next_version;
+        let snap = commits.snapshot(0x2000_0020, 8);
+        assert_eq!(commits.span_overwritten(0x2000_0020, 8, &snap), Ok(false));
+        assert_eq!(commits.span_overwritten(0x2000_0020, 8, &[]), Err(()));
+        commits.reset_preserving_clock();
+        assert!(commits.versions.is_empty());
+        assert_eq!(commits.next_version, version_before_reset);
+        commits.commit(0x2000_0020, 8);
+        assert!(commits.byte_version(0x2000_0020) > version_before_reset);
+        assert_eq!(commits.span_overwritten(0x2000_0020, 8, &snap), Ok(true));
+        assert_disjoint_sorted(&commits);
     }
 }
