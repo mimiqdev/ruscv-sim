@@ -26,16 +26,21 @@ RUN apt-get update \
         autoconf \
         automake \
         bash-completion \
+        bc \
         binutils-riscv64-unknown-elf \
+        bison \
         build-essential \
         ca-certificates \
         clang \
         cmake \
+        cpio \
         curl \
         device-tree-compiler \
+        flex \
         g++ \
         gawk \
         gcc \
+        gcc-riscv64-linux-gnu \
         gcc-riscv64-unknown-elf \
         gdb \
         gdb-multiarch \
@@ -44,7 +49,10 @@ RUN apt-get update \
         libboost-regex-dev \
         libboost-system-dev \
         libboost-thread-dev \
+        libc6-dev-riscv64-cross \
+        libelf-dev \
         libexpat1-dev \
+        libssl-dev \
         libtool \
         make \
         ninja-build \
@@ -138,6 +146,7 @@ RUN rustc --version \
     && cargo --version \
     && cargo clippy --version \
     && cargo llvm-cov --version \
+    && riscv64-linux-gnu-gcc --version \
     && riscv64-unknown-elf-gcc --version \
     && riscv64-unknown-elf-g++ --version \
     && riscv64-unknown-elf-as --version \
@@ -160,8 +169,15 @@ RUN rustc --version \
         -o /tmp/guest-cxx-smoke.elf \
     && riscv64-unknown-elf-readelf -h /tmp/guest-cxx-smoke.elf \
         | grep --quiet 'Machine:.*RISC-V' \
+    && printf '#include <stdio.h>\nint main(void) { return 0; }\n' \
+        > /tmp/guest-linux-smoke.c \
+    && riscv64-linux-gnu-gcc -static /tmp/guest-linux-smoke.c \
+        -o /tmp/guest-linux-smoke \
+    && riscv64-linux-gnu-readelf -h /tmp/guest-linux-smoke \
+        | grep --quiet 'Machine:.*RISC-V' \
     && rm -f /tmp/native-cxx-smoke.cc /tmp/native-cxx-smoke \
         /tmp/guest-cxx-smoke.cc /tmp/guest-cxx-smoke.elf \
+        /tmp/guest-linux-smoke.c /tmp/guest-linux-smoke \
     && printf '#include <systemc>\n#include <tlm>\nint sc_main(int, char**) {\n    sc_core::sc_set_time_resolution(1, sc_core::SC_FS);\n    tlm::tlm_generic_payload payload;\n    sc_core::sc_time delay = sc_core::SC_ZERO_TIME;\n    return payload.get_response_status() == tlm::TLM_INCOMPLETE_RESPONSE\n               && delay == sc_core::SC_ZERO_TIME\n           ? 0\n           : 1;\n}\n' \
         > /tmp/systemc-smoke.cpp \
     && g++ -std=c++17 -Wall -Werror -isystem /opt/systemc/include \
