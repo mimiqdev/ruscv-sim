@@ -131,7 +131,7 @@ run_log_verifier() {
         exit 1
     fi
     python3 -E - "$mode" "$arg" "$expected_linux_ver" <<'PY'
-import pathlib, re, sys
+import pathlib, re, shlex, sys
 
 class VerifyError(Exception):
     pass
@@ -161,6 +161,10 @@ def verify_lines(lines: list[str], expected_linux_ver: str) -> list[str]:
     require(
         not any("HOST-DEV-KVM:MISSING" in l for l in lines),
         "found contradictory 'HOST-DEV-KVM:MISSING' marker in log",
+    )
+    require(
+        not any(re.search(r"Kernel panic", l, re.IGNORECASE) for l in lines),
+        "found 'Kernel panic' in log",
     )
 
     # 1. OpenSBI + H extension visible to host (unique).
@@ -205,21 +209,92 @@ def verify_lines(lines: list[str], expected_linux_ver: str) -> list[str]:
         lambda l: bool(re.match(r"^\s*Info:\s*#\s*lkvm run\b", l)),
         "missing or duplicate lkvm run launch banner",
     )
+    cmd_match = re.match(r"^\s*Info:\s*#\s*(lkvm\s+run(?:\s+.*)?)$", lines[lkvm_cmd_idx])
+    require(bool(cmd_match), f"malformed lkvm run launch banner: {lines[lkvm_cmd_idx]!r}")
+    try:
+        lkvm_tokens = shlex.split(cmd_match.group(1))
+    except ValueError as exc:
+        raise VerifyError(f"failed to parse lkvm run command line: {exc}") from exc
     require(
-        bool(re.search(r"(?:^|\s)-c\s+1(?:\s|$)", lines[lkvm_cmd_idx])),
-        f"expected single-vCPU lkvm launch (-c 1), got: {lines[lkvm_cmd_idx]}",
+        len(lkvm_tokens) >= 2 and lkvm_tokens[0] == "lkvm" and lkvm_tokens[1] == "run",
+        f"unexpected lkvm run command tokens: {lkvm_tokens!r}",
+    )
+    lkvm_args = lkvm_tokens[2:]
+    cpu_values: list[str] = []
+    arg_idx = 0
+    while arg_idx < len(lkvm_args):
+        tok = lkvm_args[arg_idx]
+        if tok == "--":
+            break
+        if tok == "-c":
+            require(
+                arg_idx + 1 < len(lkvm_args),
+                f"missing value for lkvm -c flag in: {lines[lkvm_cmd_idx]}",
+            )
+            cpu_values.append(lkvm_args[arg_idx + 1])
+            arg_idx += 2
+        elif tok.startswith("-c"):
+            cpu_values.append(tok[2:])
+            arg_idx += 1
+        elif tok == "--cpus":
+            require(
+                arg_idx + 1 < len(lkvm_args),
+                f"missing value for lkvm --cpus flag in: {lines[lkvm_cmd_idx]}",
+            )
+            cpu_values.append(lkvm_args[arg_idx + 1])
+            arg_idx += 2
+        elif tok.startswith("--cpus="):
+            cpu_values.append(tok.split("=", 1)[1])
+            arg_idx += 1
+        else:
+            arg_idx += 1
+    require(
+        len(cpu_values) == 1,
+        f"expected exactly one lkvm CPU-count flag (-c/--cpus), got {len(cpu_values)} ({cpu_values!r}) in: {lines[lkvm_cmd_idx]}",
+    )
+    require(
+        cpu_values[0] == "1",
+        f"expected single-vCPU lkvm launch (-c 1), got {cpu_values[0]!r} in: {lines[lkvm_cmd_idx]}",
     )
 
-    host_linux_idx = find_unique_index(
-        lambda l: bool(linux_banner_re.match(l)),
-        f"missing or duplicate host Linux version {expected_linux_ver} boot banner",
-        start=boot_isa_idx + 1,
-        end=kvm_init_idx,
+    # Require exact global count == 2 for both Linux boot banners and SBI identity lines.
+    linux_banner_indices = [i for i, l in enumerate(lines) if "Linux version " in l]
+    require(
+        len(linux_banner_indices) == 2
+        and all(lines[i].count("Linux version ") == 1 for i in linux_banner_indices),
+        f"expected exactly 2 'Linux version ' banners across entire log (host + guest), got {len(linux_banner_indices)} (lines {linux_banner_indices})",
     )
+    host_linux_idx, guest_linux_idx = linux_banner_indices
+    require(
+        bool(linux_banner_re.match(lines[host_linux_idx])),
+        f"host Linux banner does not match pinned version {expected_linux_ver}: {lines[host_linux_idx]!r}",
+    )
+    require(
+        bool(linux_banner_re.match(lines[guest_linux_idx])),
+        f"guest Linux banner does not match pinned version {expected_linux_ver}: {lines[guest_linux_idx]!r}",
+    )
+
+    sbi_id_indices = [i for i, l in enumerate(lines) if "SBI implementation ID=" in l]
+    require(
+        len(sbi_id_indices) == 2
+        and all(lines[i].count("SBI implementation ID=") == 1 for i in sbi_id_indices),
+        f"expected exactly 2 'SBI implementation ID=' lines across entire log (host OpenSBI + guest KVM), got {len(sbi_id_indices)} (lines {sbi_id_indices})",
+    )
+    host_sbi_idx, guest_sbi_idx = sbi_id_indices
+    require(
+        bool(re.search(r"\bSBI implementation ID=0x1\b", lines[host_sbi_idx])),
+        f"host SBI implementation ID is not OpenSBI 0x1: {lines[host_sbi_idx]!r}",
+    )
+    require(
+        bool(re.search(r"\bSBI implementation ID=0x3\b", lines[guest_sbi_idx])),
+        f"guest SBI implementation ID is not KVM 0x3: {lines[guest_sbi_idx]!r}",
+    )
+
     require(
         opensbi_idx
         < boot_isa_idx
         < host_linux_idx
+        < host_sbi_idx
         < kvm_init_idx
         < gstage_idx
         < vmid_idx
@@ -227,7 +302,7 @@ def verify_lines(lines: list[str], expected_linux_ver: str) -> list[str]:
         < dev_kvm_idx
         < launch_idx
         < lkvm_cmd_idx,
-        "unexpected ordering of host OpenSBI / Linux / KVM init / lkvm launch",
+        "unexpected ordering of host OpenSBI / Linux / SBI identity / KVM init / lkvm launch",
     )
 
     # 3. Guest kernel boot, non-nested KVM identity, and single-vCPU /proc/cpuinfo.
@@ -252,18 +327,6 @@ def verify_lines(lines: list[str], expected_linux_ver: str) -> list[str]:
         "unexpected ordering of guest launch / ready / cpuinfo / exit markers",
     )
 
-    guest_linux_idx = find_unique_index(
-        lambda l: bool(linux_banner_re.match(l)),
-        f"missing or duplicate guest Linux version {expected_linux_ver} boot banner",
-        start=lkvm_cmd_idx + 1,
-        end=guest_ready_idx,
-    )
-    guest_sbi_idx = find_unique_index(
-        lambda l: bool(re.search(r"\bSBI implementation ID=0x3\b", l)),
-        "missing or duplicate KVM SBI implementation ID=0x3 in guest boot log",
-        start=lkvm_cmd_idx + 1,
-        end=guest_ready_idx,
-    )
     # Require global uniqueness for non-nested guest line as well as guest-section placement.
     guest_no_h_idx = find_unique_index(
         lambda l: bool(re.search(r"kvm \[\d+\]: hypervisor extension not available", l)),
@@ -318,8 +381,8 @@ def verify_lines(lines: list[str], expected_linux_ver: str) -> list[str]:
         f"guest base ISA unexpectedly contains hypervisor extension 'h': {guest_base!r}",
     )
     require(
-        set("imafdc").issubset(base_letters),
-        f"guest base ISA missing required RV64GC base letters: {guest_base!r}",
+        guest_base == "rv64imafdc",
+        f"unexpected guest base ISA (expected 'rv64imafdc'): {guest_base!r}",
     )
     for tok in guest_exts:
         require(
@@ -330,15 +393,50 @@ def verify_lines(lines: list[str], expected_linux_ver: str) -> list[str]:
         len(set(guest_exts)) == len(guest_exts),
         f"duplicate extension token in guest ISA: {guest_isa!r}",
     )
+    h_ext_tokens = [tok for tok in guest_exts if tok == "h" or re.fullmatch(r"h[0-9].*", tok)]
     require(
-        "h" not in guest_exts,
-        f"guest ISA unexpectedly contains hypervisor extension 'h': {guest_isa!r}",
+        not h_ext_tokens,
+        f"guest ISA unexpectedly contains hypervisor extension token(s) {h_ext_tokens}: {guest_isa!r}",
     )
-    required_guest_exts = {"sstc", "svinval", "svnapot", "svpbmt", "smstateen"}
-    missing_exts = sorted(required_guest_exts - set(guest_exts))
+    expected_guest_exts = {
+        "zicbom",
+        "zicboz",
+        "zicntr",
+        "zicond",
+        "zicsr",
+        "zifencei",
+        "zihintntl",
+        "zihintpause",
+        "zihpm",
+        "zimop",
+        "zawrs",
+        "zfa",
+        "zfhmin",
+        "zca",
+        "zcb",
+        "zcd",
+        "zcmop",
+        "zba",
+        "zbb",
+        "zbs",
+        "zvbb",
+        "zvfhmin",
+        "zvkb",
+        "smstateen",
+        "sstc",
+        "svinval",
+        "svnapot",
+        "svpbmt",
+    }
+    missing_exts = sorted(expected_guest_exts - set(guest_exts))
+    unexpected_exts = sorted(set(guest_exts) - expected_guest_exts)
     require(
         not missing_exts,
         f"guest ISA missing expected extensions {missing_exts}: {guest_isa!r}",
+    )
+    require(
+        not unexpected_exts,
+        f"guest ISA contains unexpected extensions {unexpected_exts}: {guest_isa!r}",
     )
     if "hart isa" in fields:
         require(
@@ -425,6 +523,7 @@ def run_self_test(expected_linux_ver: str) -> None:
         "OpenSBI v1.9",
         "Boot HART Base ISA          : rv64imafdcvh",
         f"Linux version {expected_linux_ver} (test) #1",
+        "SBI implementation ID=0x1 Version=0x10009",
         "kvm [1]: hypervisor extension available",
         "kvm [1]: using Sv57x4 G-stage page table format",
         "kvm [1]: VMID 14 bits available",
@@ -481,27 +580,42 @@ def run_self_test(expected_linux_ver: str) -> None:
         out[ia], out[ib] = out[ib], out[ia]
         return out
 
+    def with_guest_isa(base: list[str], isa: str) -> list[str]:
+        return replace_line(replace_line(base, "isa\t", f"isa\t\t: {isa}"), "hart isa\t", f"hart isa\t: {isa}")
+
     host_isa = "rv64imafdcvh_" + guest_isa_ok.split("_", 1)[1]
     bad_cases: list[tuple[str, list[str]]] = [
         (
             "host /proc/cpuinfo rv64imafdcvh in guest section",
-            replace_line(replace_line(valid_log, "isa\t", f"isa\t\t: {host_isa}"), "hart isa\t", f"hart isa\t: {host_isa}"),
+            with_guest_isa(valid_log, host_isa),
         ),
         (
             "guest ISA empty token",
-            replace_line(replace_line(valid_log, "isa\t", "isa\t\t: rv64imafdc__sstc_svinval_svnapot_svpbmt_smstateen"), "hart isa\t", "hart isa\t: rv64imafdc__sstc_svinval_svnapot_svpbmt_smstateen"),
+            with_guest_isa(valid_log, guest_isa_ok.replace("_", "__", 1)),
         ),
         (
             "guest ISA missing required extension",
-            replace_line(replace_line(valid_log, "isa\t", "isa\t\t: rv64imafdc_svinval_svnapot_svpbmt_smstateen"), "hart isa\t", "hart isa\t: rv64imafdc_svinval_svnapot_svpbmt_smstateen"),
+            with_guest_isa(valid_log, guest_isa_ok.replace("_sstc", "")),
         ),
         (
             "guest ISA duplicate extension token",
-            replace_line(replace_line(valid_log, "isa\t", "isa\t\t: rv64imafdc_sstc_sstc_svinval_svnapot_svpbmt_smstateen"), "hart isa\t", "hart isa\t: rv64imafdc_sstc_sstc_svinval_svnapot_svpbmt_smstateen"),
+            with_guest_isa(valid_log, guest_isa_ok + "_sstc"),
         ),
         (
             "guest ISA contains standalone h extension",
-            replace_line(replace_line(valid_log, "isa\t", "isa\t\t: rv64imafdc_h_sstc_svinval_svnapot_svpbmt_smstateen"), "hart isa\t", "hart isa\t: rv64imafdc_h_sstc_svinval_svnapot_svpbmt_smstateen"),
+            with_guest_isa(valid_log, guest_isa_ok + "_h"),
+        ),
+        (
+            "guest ISA contains versioned h1p0 extension",
+            with_guest_isa(valid_log, guest_isa_ok + "_h1p0"),
+        ),
+        (
+            "guest ISA contains duplicated base extension _i",
+            with_guest_isa(valid_log, guest_isa_ok + "_i"),
+        ),
+        (
+            "guest ISA contains unexpected _bogus extension",
+            with_guest_isa(valid_log, guest_isa_ok + "_bogus"),
         ),
         (
             "guest hart isa conflicts with isa",
@@ -616,6 +730,72 @@ def run_self_test(expected_linux_ver: str) -> None:
         (
             "lkvm launched with -c 2",
             replace_line(valid_log, "  Info: # lkvm run", "  Info: # lkvm run -k /guest/Image -m 64 -c 2 --name ruscv-guest"),
+        ),
+        (
+            "lkvm launched with -c 1 -c 2",
+            replace_line(valid_log, "  Info: # lkvm run", "  Info: # lkvm run -k /guest/Image -m 64 -c 1 -c 2 --name ruscv-guest"),
+        ),
+        (
+            "lkvm launched with -c 1 --cpus=2",
+            replace_line(valid_log, "  Info: # lkvm run", "  Info: # lkvm run -k /guest/Image -m 64 -c 1 --cpus=2 --name ruscv-guest"),
+        ),
+        (
+            "lkvm launched with -c 1 --cpus 1",
+            replace_line(valid_log, "  Info: # lkvm run", "  Info: # lkvm run -k /guest/Image -m 64 -c 1 --cpus 1 --name ruscv-guest"),
+        ),
+        (
+            "lkvm launched with missing -c",
+            replace_line(valid_log, "  Info: # lkvm run", "  Info: # lkvm run -k /guest/Image -m 64 --name ruscv-guest"),
+        ),
+        (
+            "spliced host boot and OpenSBI banner between guest ready and cpuinfo",
+            insert_after(
+                valid_log,
+                "=== RUSCV-KVM-GUEST-READY ===",
+                [
+                    f"Linux version {expected_linux_ver} (spliced) #1",
+                    "SBI implementation ID=0x1 Version=0x10009",
+                ],
+            ),
+        ),
+        (
+            "guest panic with alternate Linux version",
+            insert_after(
+                valid_log,
+                "=== RUSCV-KVM-GUEST-READY ===",
+                [
+                    "Kernel panic - not syncing: Attempted to kill init!",
+                    "Linux version 6.12.999 (alt) #1",
+                ],
+            ),
+        ),
+        (
+            "Kernel panic alone",
+            insert_after(
+                valid_log,
+                "=== RUSCV-KVM-GUEST-READY ===",
+                ["Kernel panic - not syncing: Attempted to kill init!"],
+            ),
+        ),
+        (
+            "alternate Linux version banner in guest section",
+            insert_after(
+                valid_log,
+                "=== RUSCV-KVM-GUEST-READY ===",
+                ["Linux version 6.12.999 (alt) #1"],
+            ),
+        ),
+        (
+            "contradictory SBI implementation ID=0x1 in guest section",
+            insert_after(
+                valid_log,
+                "SBI implementation ID=0x3 Version=0x60c78",
+                ["SBI implementation ID=0x1 Version=0x10009"],
+            ),
+        ),
+        (
+            "missing host OpenSBI implementation ID=0x1",
+            drop_line(valid_log, lambda l: "SBI implementation ID=0x1" in l),
         ),
     ]
 
