@@ -449,7 +449,7 @@ def build_udb_config(selection: dict) -> dict:
         params["HPM_COUNTER_EN"] = [False] * 3 + [True] * 29
         for idx in range(3, 32):
             params[f"HPM_COUNTER{idx}_WIDTH"] = 64
-        params["HPM_EVENTS"] = [0]
+        params["HPM_EVENTS"] = [0, 1]
         params["COUNTINHIBIT_EN"] = [True, False, True] + [True] * 29
         counteren_bits = ["Zicntr" in ext_names] * 3 + [True] * 29
         params["MCOUNTENABLE_EN"] = list(counteren_bits)

@@ -773,7 +773,7 @@ class ProvisionSafetyTests(unittest.TestCase):
             self.assertTrue(params["TIME_CSR_IMPLEMENTED"])
             self.assertEqual(params["HPM_COUNTER3_WIDTH"], 64)
             self.assertEqual(params["HPM_COUNTER31_WIDTH"], 64)
-            self.assertEqual(params["HPM_EVENTS"], [0])
+            self.assertEqual(params["HPM_EVENTS"], [0, 1])
             self.assertEqual(params["MSTATEEN_ENVCFG_TYPE"], "rw")
             self.assertEqual(params["HSTATEEN_ENVCFG_TYPE"], "rw")
 
