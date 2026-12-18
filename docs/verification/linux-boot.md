@@ -100,7 +100,14 @@ Build the cached artifacts inside the development container (pass `-w /tmp` when
 ./scripts/verify_kvm_guest.sh
 ```
 
-`scripts/verify_kvm_guest.sh` validates the console log with `python3 -E` and explicit `raise SystemExit(...)` checks (never `assert`, so `PYTHONOPTIMIZE=1` cannot bypass validation). Negative controls can be exercised offline with `./scripts/verify_kvm_guest.sh --verify-log <log>`.
+`scripts/verify_kvm_guest.sh` verifies that `build.stamp` matches `scripts/kvm/build_kvm_artifacts.sh --print-source-stamp` (`linux_version`, `linux_sha256`, `kvmtool_sha`, `config_sha256`) before reusing cached artifacts, and validates the console log with `python3 -E` and explicit exception checks (never `assert`, so `PYTHONOPTIMIZE=1` cannot bypass validation). Offline verifier self-tests and log checks run via:
+
+```bash
+./scripts/verify_kvm_guest.sh --self-test
+./scripts/verify_kvm_guest.sh --verify-log <log>
+```
+
+> Note: `Warning: KVM_SET_ONE_REG failed (sbi_ext 11)` in the `lkvm` output comes from pinned `kvmtool` probing optional SBI System Suspend (extension 11), which Linux 6.12 does not expose to KVM guests. This warning is expected and benign.
 
 ### Observed KVM Host & Guest Run (2026-12-19, Linux x86-64 release build)
 
