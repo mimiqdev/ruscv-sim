@@ -293,6 +293,25 @@ impl RiscVSimulator {
         config.sscofpmf = sscofpmf;
         config.hypervisor = hypervisor;
         config.extensions = extensions;
+        Self::from_flat_config(mem_size, config)
+    }
+
+    /// Creates a flat simulator with explicit overrides for `Svade` and `Svadu`.
+    /// Enabling either capability requires `Rva23S64`.
+    pub fn new_with_ad_capabilities(
+        mem_size: usize,
+        isa: IsaProfile,
+        svade: bool,
+        svadu: bool,
+    ) -> Result<Self, ExecutorError> {
+        let mut config = MachineConfig::new(PlatformKind::Flat)
+            .with_svade(svade)
+            .with_svadu(svadu);
+        config.isa = isa;
+        Self::from_flat_config(mem_size, config)
+    }
+
+    fn from_flat_config(mem_size: usize, config: MachineConfig) -> Result<Self, ExecutorError> {
         let machine = OwnedMachine::new(config, Arc::new(LoadImage::blank(mem_size)))
             .map_err(|err| ExecutorError::ExecutionError(err.to_string()))?;
         let memory = machine.memory().clone();
@@ -329,6 +348,16 @@ impl RiscVSimulator {
     /// Returns whether `Svnapot` 1.0 (64 KiB contiguous NAPOT leaf PTEs) is enabled.
     pub fn svnapot(&self) -> bool {
         self.machine.state().csr.svnapot()
+    }
+
+    /// Returns whether `Svade` is configured on the underlying Machine.
+    pub fn svade(&self) -> bool {
+        self.machine.state().csr.svade()
+    }
+
+    /// Returns whether `Svadu` is configured on the underlying Machine.
+    pub fn svadu(&self) -> bool {
+        self.machine.state().csr.svadu()
     }
 
     /// Returns whether `Smstateen`/`Ssstateen` 1.0 (`mstateen0..3`, `sstateen0..3`) is enabled.

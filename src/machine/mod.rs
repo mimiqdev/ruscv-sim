@@ -164,6 +164,10 @@ pub struct MachineConfig {
     /// When `None`, defaults to [`IsaProfile::default_svnapot`] (`true` for
     /// `Rva23S64`, `false` otherwise).
     pub svnapot: Option<bool>,
+    /// Override `Svade` A/D page faults (enabled by default only on `Rva23S64`).
+    pub svade: Option<bool>,
+    /// Override `Svadu` ADUE control (disabled by default).
+    pub svadu: Option<bool>,
     /// Optional override for `Smstateen`/`Ssstateen` 1.0 (`mstateen0..3`, `sstateen0..3`).
     /// When `None`, defaults to [`IsaProfile::default_ssstateen`] (`true` for
     /// `Rva23S64`, `false` otherwise).
@@ -204,6 +208,8 @@ impl MachineConfig {
             pointer_masking: None,
             svinval: None,
             svnapot: None,
+            svade: None,
+            svadu: None,
             ssstateen: None,
             sscofpmf: None,
             hypervisor: None,
@@ -237,6 +243,18 @@ impl MachineConfig {
     /// Explicitly enables or disables `Svnapot` 1.0 (64 KiB contiguous NAPOT leaf PTEs).
     pub fn with_svnapot(mut self, enabled: bool) -> Self {
         self.svnapot = Some(enabled);
+        self
+    }
+
+    /// Explicitly enables or disables `Svade`. Enabling requires `Rva23S64` at install.
+    pub fn with_svade(mut self, enabled: bool) -> Self {
+        self.svade = Some(enabled);
+        self
+    }
+
+    /// Explicitly enables or disables `Svadu`. Enabling requires `Rva23S64` at install.
+    pub fn with_svadu(mut self, enabled: bool) -> Self {
+        self.svadu = Some(enabled);
         self
     }
 
@@ -388,6 +406,8 @@ pub enum MachineError {
     Poisoned,
     #[error("placement failed: {0}")]
     Placement(String),
+    #[error("enabling Svade or Svadu requires rva23s64")]
+    UnsupportedAdCapabilities,
     #[error(
         "unsupported transport configuration: a TLM transport requires PlatformKind::Native (Flat \
          has no TLM route), direct memory requires a TLM transport (the native route has no direct \
@@ -738,6 +758,11 @@ struct Installed {
 }
 impl Installed {
     fn build(config: &MachineConfig, image: Arc<LoadImage>) -> Result<Self, MachineError> {
+        if config.isa != IsaProfile::Rva23S64
+            && (config.svade == Some(true) || config.svadu == Some(true))
+        {
+            return Err(MachineError::UnsupportedAdCapabilities);
+        }
         let route = if config.allow_unbounded_native_extensions
             && matches!(config.transport, Transport::Native)
         {
@@ -785,6 +810,8 @@ impl Installed {
         core.set_pointer_masking(effective_pointer_masking);
         core.set_svinval_unchecked(effective_svinval);
         core.set_svnapot(effective_svnapot);
+        core.set_svade(config.svade.unwrap_or_else(|| config.isa.default_svade()));
+        core.set_svadu(config.svadu.unwrap_or_else(|| config.isa.default_svadu()));
         core.set_ssstateen_unchecked(effective_ssstateen);
         core.set_sscofpmf_unchecked(effective_sscofpmf);
         core.set_hypervisor_unchecked(effective_hypervisor);

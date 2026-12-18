@@ -465,6 +465,8 @@ struct CapabilityOverrides {
     pointer_masking: Option<bool>,
     svinval: Option<bool>,
     svnapot: Option<bool>,
+    svade: Option<bool>,
+    svadu: Option<bool>,
     ssstateen: Option<bool>,
     sscofpmf: Option<bool>,
     hypervisor: Option<bool>,
@@ -559,6 +561,8 @@ pub struct RiscvCore {
     svinval: bool,
     /// True when `Svnapot` (64 KiB contiguous NAPOT leaf PTEs) is enabled.
     svnapot: bool,
+    svade: bool,
+    svadu: bool,
     /// True when `Smstateen`/`Ssstateen` 1.0 (`mstateen0..3`, `sstateen0..3`) is enabled.
     ssstateen: bool,
     /// True when `Sscofpmf` 1.0 (`scountovf`, `mhpmevent*` `OF`/`xINH`, `LCOFI`) is enabled.
@@ -632,6 +636,8 @@ impl RiscvCore {
             pointer_masking: false,
             svinval: false,
             svnapot: false,
+            svade: false,
+            svadu: false,
             ssstateen: false,
             sscofpmf: false,
             hypervisor: false,
@@ -908,6 +914,42 @@ impl RiscvCore {
         } else {
             self.state.csr.set_svnapot(enabled);
         }
+    }
+
+    /// True when `Svade` is enabled.
+    pub const fn svade(&self) -> bool {
+        self.svade
+    }
+
+    /// Builder helper enabling or disabling `Svade`.
+    pub fn with_svade(mut self, enabled: bool) -> Self {
+        self.set_svade(enabled);
+        self
+    }
+
+    /// Configures `Svade` and synchronizes the CSR file.
+    pub fn set_svade(&mut self, enabled: bool) {
+        self.capability_overrides.svade = Some(enabled);
+        self.svade = enabled;
+        self.state.csr.set_svade(enabled);
+    }
+
+    /// True when `Svadu` is enabled.
+    pub const fn svadu(&self) -> bool {
+        self.svadu
+    }
+
+    /// Builder helper enabling or disabling `Svadu`.
+    pub fn with_svadu(mut self, enabled: bool) -> Self {
+        self.set_svadu(enabled);
+        self
+    }
+
+    /// Configures `Svadu` and synchronizes the CSR file.
+    pub fn set_svadu(&mut self, enabled: bool) {
+        self.capability_overrides.svadu = Some(enabled);
+        self.svadu = enabled;
+        self.state.csr.set_svadu(enabled);
     }
 
     /// True when `Smstateen`/`Ssstateen` 1.0 (`mstateen0..3`, `sstateen0..3`) is enabled.
@@ -1196,6 +1238,14 @@ impl RiscvCore {
         self.pointer_masking = pointer_masking;
         self.svinval = svinval;
         self.svnapot = svnapot;
+        self.svade = self
+            .capability_overrides
+            .svade
+            .unwrap_or_else(|| isa.default_svade());
+        self.svadu = self
+            .capability_overrides
+            .svadu
+            .unwrap_or_else(|| isa.default_svadu());
         self.ssstateen = ssstateen;
         self.sscofpmf = sscofpmf;
         self.hypervisor = hypervisor;
@@ -1244,6 +1294,8 @@ impl RiscvCore {
         self.state.csr.set_pmp_entries(self.pmp_entries);
         self.state.csr.set_svinval(self.svinval);
         self.state.csr.set_svnapot(self.svnapot);
+        self.state.csr.set_svade(self.svade);
+        self.state.csr.set_svadu(self.svadu);
         self.state.csr.set_ssstateen(self.ssstateen);
         self.state.csr.set_sscofpmf(self.sscofpmf);
         self.state.csr.set_hypervisor(self.hypervisor);
@@ -1381,6 +1433,12 @@ impl RiscvCore {
         }
         if force_sanitize || self.state.csr.svnapot() != self.svnapot {
             self.state.csr.set_svnapot(self.svnapot);
+        }
+        if force_sanitize || self.state.csr.svade() != self.svade {
+            self.state.csr.set_svade(self.svade);
+        }
+        if force_sanitize || self.state.csr.svadu() != self.svadu {
+            self.state.csr.set_svadu(self.svadu);
         }
         if force_sanitize || self.state.csr.ssstateen() != self.ssstateen {
             self.state.csr.set_ssstateen(self.ssstateen);
@@ -1616,6 +1674,8 @@ impl RiscvCore {
             && csr.pointer_masking() == self.pointer_masking
             && csr.svinval() == self.svinval
             && csr.svnapot() == self.svnapot
+            && csr.svade() == self.svade
+            && csr.svadu() == self.svadu
             && csr.ssstateen() == self.ssstateen
             && csr.sscofpmf() == self.sscofpmf
     }
@@ -1684,6 +1744,12 @@ impl RiscvCore {
             }
             if synced.csr.svnapot() != self.svnapot {
                 synced.csr.set_svnapot(self.svnapot);
+            }
+            if synced.csr.svade() != self.svade {
+                synced.csr.set_svade(self.svade);
+            }
+            if synced.csr.svadu() != self.svadu {
+                synced.csr.set_svadu(self.svadu);
             }
             if synced.csr.ssstateen() != self.ssstateen {
                 synced.csr.set_ssstateen(self.ssstateen);
@@ -5045,6 +5111,8 @@ impl RiscvCore {
         self.state.csr.set_ssstateen(self.ssstateen);
         self.state.csr.set_sscofpmf(self.sscofpmf);
         self.state.csr.set_hypervisor(self.hypervisor);
+        self.state.csr.set_svade(self.svade);
+        self.state.csr.set_svadu(self.svadu);
         self.observed_before_ext = None;
         self.observed_ext_vrf = None;
         self.base_addr = base_addr;

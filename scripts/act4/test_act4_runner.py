@@ -107,6 +107,8 @@ class PinsAndSelectionsTests(unittest.TestCase):
             "pmp",
             "svinval",
             "svnapot",
+            "svade",
+            "svadu",
         }
         self.assertEqual(set(selections.keys()), expected)
 

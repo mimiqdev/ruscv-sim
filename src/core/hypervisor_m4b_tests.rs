@@ -78,6 +78,66 @@ fn write_insn(mem: &Arc<Mutex<SimpleMemory>>, pa: u64, insn: u32) {
 }
 
 #[test]
+fn svadu_stage_controls_and_implicit_gstage_fault() {
+    use crate::csr::envcfg::ADUE;
+    use translation::{AccessKind, DeferredTranslationError};
+
+    let (mut core, mem) = new_h_core_with_ram(IsaProfile::Rva23S64, RAM_SIZE);
+    core.set_svadu(true);
+    let g_root = BASE + 0x4000;
+    let vs_root = BASE + 0x8000;
+    let g_leaf = g_root + 16; // 1 GiB identity leaf for GPA 0x8000_0000.
+    let g_pte = pte_leaf(BASE, PTE_R | PTE_W | PTE_U);
+    let vs_pte = pte_leaf(BASE, PTE_R | PTE_W); // VA 0 points to BASE.
+    write_pte(&mem, g_leaf, g_pte);
+    write_pte(&mem, vs_root, vs_pte);
+    core.write_csr_as_machine(hypervisor::HGATP, hgatp_val(8, 0, g_root))
+        .unwrap();
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().virtualized = true;
+    core.state_mut().sync_csr_mode();
+
+    // VS Bare: A=0 faults on the explicit G-stage load.
+    assert!(matches!(
+        core.translate_address_deferred(BASE, 8, AccessKind::Load),
+        Err(DeferredTranslationError::Trap(ExceptionCause::LoadGuestPageFault, BASE, extra))
+            if extra.tval2 == BASE >> 2 && extra.tinst == 0
+    ));
+    core.write_csr_as_machine(virtualization::VSATP, satp_val(8, vs_root))
+        .unwrap();
+    // With VS paging, the same G-stage PTE now faults on the implicit VS PTE read.
+    assert!(matches!(
+        core.translate_address_deferred(0, 8, AccessKind::Store),
+        Err(DeferredTranslationError::Trap(ExceptionCause::StoreGuestPageFault, 0, extra))
+            if extra.tval2 == vs_root >> 2 && extra.tinst == 0x3000
+    ));
+    assert_eq!(read_pte(&mem, g_leaf), g_pte);
+    assert_eq!(read_pte(&mem, vs_root), vs_pte);
+
+    core.write_csr_as_machine(machine::MENVCFG, ADUE).unwrap();
+    // G-stage updates A; VS-stage still faults, without changing its own PTE.
+    assert!(matches!(
+        core.translate_address_deferred(0, 8, AccessKind::Load),
+        Err(DeferredTranslationError::Trap(
+            ExceptionCause::LoadPageFault,
+            0,
+            _
+        ))
+    ));
+    assert_eq!(read_pte(&mem, g_leaf), g_pte | PTE_A);
+    assert_eq!(read_pte(&mem, vs_root), vs_pte);
+
+    core.write_csr_as_machine(hypervisor::HENVCFG, ADUE)
+        .unwrap();
+    assert!(matches!(
+        core.translate_address_deferred(0, 8, AccessKind::Store),
+        Ok(BASE)
+    ));
+    assert_eq!(read_pte(&mem, vs_root), vs_pte | PTE_A | PTE_D);
+    assert_eq!(read_pte(&mem, g_leaf), g_pte | PTE_A | PTE_D);
+}
+
+#[test]
 fn hgatp_warl_enforces_mode_max_paging_and_16k_alignment_even_in_bare() {
     let (mut core, _mem) = new_h_core_with_ram(IsaProfile::Rv64ima, RAM_SIZE);
     core.set_max_paging_mode(MaxPagingMode::Sv39).unwrap();

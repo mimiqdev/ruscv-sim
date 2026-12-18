@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::fast::FastRamSlice;
 use crate::core::DebugExecOutcome;
 use crate::csr::{machine, supervisor};
 use crate::memory::{MemoryInterface, SimpleMemory};
@@ -1037,6 +1038,99 @@ fn hart_tlb_hit_miss_superpages_and_non_pt_store_preservation() {
             .is_none(),
         "mismatched advance must have invalidated cached entries"
     );
+}
+
+#[test]
+fn svade_load_tlb_hit_does_not_authorize_first_store() {
+    let mut h = Harness::new(true);
+    h.core.set_svade(true);
+    h.install_4k(PROG_VA, PROG_PA, flags::R | flags::X | flags::A);
+    let leaf = h.install_4k(DATA_VA, DATA_PA, flags::R | flags::W | flags::A);
+    h.gp_write(DATA_PA, 0xCAFE);
+    h.store_code(PROG_PA, &[ld(5, 1, 0), ld(6, 1, 0), sd(5, 1, 8)]);
+    h.core.state_mut().regs[1] = DATA_VA;
+    h.enter_sv39(PrivilegeMode::Supervisor, PROG_VA);
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    h.clear_log();
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    assert_eq!(h.walk_reads(), 0, "second load must hit the TLB");
+
+    assert!(matches!(h.core.step_outcome(), StepOutcome::TrapEntered(_)));
+    assert_eq!(h.core.read_csr_as_machine(machine::MCAUSE).unwrap(), 15);
+    assert_eq!(
+        h.core.read_csr_as_machine(machine::MTVAL).unwrap(),
+        DATA_VA + 8
+    );
+    assert_eq!(h.atomics(), 0);
+    assert_eq!(h.gp_read(leaf) & (flags::A | flags::D), flags::A);
+    assert_eq!(h.gp_read(DATA_PA + 8), 0);
+}
+
+#[test]
+fn clearing_adue_invalidates_warm_caches_and_rewalks_under_svade() {
+    let mut h = Harness::new(true);
+    h.core.set_svadu(true);
+    h.core
+        .write_csr_as_machine(machine::MENVCFG, crate::csr::envcfg::ADUE)
+        .unwrap();
+    h.install_4k(PROG_VA, PROG_PA, flags::R | flags::X | flags::A);
+    let leaf = h.install_4k(DATA_VA, DATA_PA, flags::R | flags::W | flags::A);
+    h.gp_write(DATA_PA, 0xCAFE);
+    h.store_code(PROG_PA, &[ld(5, 1, 0), ld(6, 1, 0), sd(5, 1, 8)]);
+    h.core.state_mut().regs[1] = DATA_VA;
+    h.enter_sv39(PrivilegeMode::Supervisor, PROG_VA);
+    assert!(matches!(
+        h.core.step_outcome(),
+        StepOutcome::InstructionRetired(_)
+    ));
+    let batch = h
+        .ram
+        .lock()
+        .unwrap()
+        .with_fast_slice(|bytes, track_writes, write_gen, rec| {
+            let out = h.core.run_fast_batch_on_ram(
+                FastRamSlice {
+                    bytes,
+                    base: BASE,
+                    write_gen,
+                    tohost_offset: None,
+                    track_writes,
+                },
+                1,
+                |off, len| rec.record(off, len),
+            );
+            (out, out.wrote_ram)
+        });
+    assert_eq!(batch.executed, 1);
+    assert_eq!(h.core.state().regs[6], 0xCAFE);
+    assert!(h.core.fast_cache_has_block(PROG_PA + 4));
+    assert!(h
+        .core
+        .lookup_software_tlb(PROG_VA + 8, AccessKind::Fetch)
+        .is_some());
+
+    let (global_epoch, ..) = h.core.state().csr.tlb_epochs();
+    h.core.write_csr_as_machine(machine::MENVCFG, 0).unwrap();
+    assert_eq!(h.core.state().csr.tlb_epochs().0, global_epoch + 1);
+    assert!(!h.core.fast_cache_has_block(PROG_PA + 4));
+
+    h.clear_log();
+    assert!(matches!(h.core.step_outcome(), StepOutcome::TrapEntered(_)));
+    assert_eq!(h.walk_reads(), 6, "both fetch and store must rewalk");
+    assert_eq!(h.core.read_csr_as_machine(machine::MCAUSE).unwrap(), 15);
+    assert_eq!(
+        h.core.read_csr_as_machine(machine::MTVAL).unwrap(),
+        DATA_VA + 8
+    );
+    assert_eq!(h.atomics(), 0);
+    assert_eq!(h.gp_read(leaf) & flags::D, 0);
+    assert_eq!(h.gp_read(DATA_PA + 8), 0);
 }
 
 #[test]

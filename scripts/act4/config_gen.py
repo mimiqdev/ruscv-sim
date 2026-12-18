@@ -109,7 +109,7 @@ def validate_selection(entry: dict) -> None:
         or pmp_entries not in VALID_PMP_ENTRIES
     ):
         raise ValueError(f"Selection {entry['name']!r} has invalid pmp_entries {pmp_entries!r}")
-    for flag_key in ("svinval", "svnapot"):
+    for flag_key in ("svinval", "svnapot", "svadu"):
         flag_val = entry.get(flag_key)
         if flag_val is not None and not isinstance(flag_val, bool):
             raise ValueError(f"Selection {entry['name']!r} has invalid {flag_key} {flag_val!r}")

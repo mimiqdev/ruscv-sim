@@ -74,7 +74,7 @@ struct Args {
 enum Commands {
     /// Run a RISC-V ELF program
     #[command(
-        after_help = "Additional opt-in ISA profiles accepted by --isa: `rva23-scalar` (RVA23 non-vector scalar extensions), `rva23u64` (RVA23U64 full profile: rva23-scalar + RVV 1.0 VLEN=128 + Zvbb + Zvfhmin + Supm + Sv57), `rva23s64` (M4 RVA23S64 supervisor/hypervisor preset: rva23u64 + Sv57 + PMP(16) + Svinval + Svnapot + Smstateen/Ssstateen + Sscofpmf + H + Sha; uses hardware A/D updates, Svade trap closure deferred)."
+        after_help = "Additional opt-in ISA profiles accepted by --isa: `rva23-scalar` (RVA23 non-vector scalar extensions), `rva23u64` (RVA23U64 full profile: rva23-scalar + RVV 1.0 VLEN=128 + Zvbb + Zvfhmin + Supm + Sv57), `rva23s64` (RVA23S64 supervisor/hypervisor preset: rva23u64 + Sv57 + PMP(16) + Svinval + Svnapot + Smstateen/Ssstateen + Sscofpmf + H + Sha + Svade; Svadu is opt-in)."
     )]
     Run {
         /// Path to the ELF file to execute
@@ -254,6 +254,14 @@ enum Commands {
         )]
         svnapot: Option<BoolFlagArg>,
 
+        /// Enable or disable Svade A/D page faults (on by default for rva23s64).
+        #[arg(long, value_name = "BOOL", require_equals = true, num_args = 0..=1, default_missing_value = "true")]
+        svade: Option<BoolFlagArg>,
+
+        /// Enable or disable Svadu ADUE control (off by default; ADUE resets to zero).
+        #[arg(long, value_name = "BOOL", require_equals = true, num_args = 0..=1, default_missing_value = "true")]
+        svadu: Option<BoolFlagArg>,
+
         /// Enable or disable `Smstateen`/`Ssstateen` 1.0 state-enable access control
         /// (`mstateen0..3`, `sstateen0..3`, S-mode `senvcfg` gating). Defaults to
         /// `isa.default_ssstateen()` (`true` for `rva23s64`, `false` otherwise).
@@ -427,10 +435,18 @@ fn main() {
             pointer_masking,
             svinval,
             svnapot,
+            svade,
+            svadu,
             ssstateen,
             sscofpmf,
             hypervisor,
         } => {
+            if isa.0 != IsaProfile::Rva23S64
+                && (svade.is_some_and(|v| v.0) || svadu.is_some_and(|v| v.0))
+            {
+                eprintln!("error: enabling --svade or --svadu requires --isa rva23s64");
+                std::process::exit(2);
+            }
             if disk_ro && disk.is_none() {
                 eprintln!("error: --disk-ro requires --disk");
                 std::process::exit(2);
@@ -542,6 +558,8 @@ fn main() {
                     pointer_masking: pointer_masking.map(|p| p.0),
                     svinval: svinval.map(|v| v.0),
                     svnapot: svnapot.map(|v| v.0),
+                    svade: svade.map(|v| v.0),
+                    svadu: svadu.map(|v| v.0),
                     ssstateen: ssstateen.map(|v| v.0),
                     sscofpmf: sscofpmf.map(|v| v.0),
                     hypervisor: hypervisor.map(|v| v.0),
@@ -606,6 +624,8 @@ struct RunOptions {
     pointer_masking: Option<bool>,
     svinval: Option<bool>,
     svnapot: Option<bool>,
+    svade: Option<bool>,
+    svadu: Option<bool>,
     ssstateen: Option<bool>,
     sscofpmf: Option<bool>,
     hypervisor: Option<bool>,
@@ -657,6 +677,8 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
         && options.pointer_masking.is_none()
         && options.svinval.is_none()
         && options.svnapot.is_none()
+        && options.svade.is_none()
+        && options.svadu.is_none()
         && options.ssstateen.is_none()
         && options.sscofpmf.is_none()
         && options.hypervisor.is_none()
@@ -690,6 +712,8 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
     config.pointer_masking = options.pointer_masking;
     config.svinval = options.svinval;
     config.svnapot = options.svnapot;
+    config.svade = options.svade;
+    config.svadu = options.svadu;
     config.ssstateen = options.ssstateen;
     config.sscofpmf = options.sscofpmf;
     config.hypervisor = options.hypervisor;

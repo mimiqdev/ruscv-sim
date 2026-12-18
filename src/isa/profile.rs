@@ -218,6 +218,16 @@ impl IsaProfile {
         matches!(self, Self::Rva23S64)
     }
 
+    /// `Svade` A/D page faults are enabled by default on RVA23S64 only.
+    pub const fn default_svade(self) -> bool {
+        matches!(self, Self::Rva23S64)
+    }
+
+    /// `Svadu` hardware A/D update control is opt-in for every preset.
+    pub const fn default_svadu(self) -> bool {
+        false
+    }
+
     /// Default `Smstateen`/`Ssstateen` 1.0 (`mstateen0..3`/`sstateen0..3`) enablement.
     pub const fn default_ssstateen(self) -> bool {
         matches!(self, Self::Rva23S64)
