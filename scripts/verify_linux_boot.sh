@@ -1264,7 +1264,7 @@ def csrr(rd, csr):
 def csrw(csr, rs1):
     return csrrw(0, csr, rs1)
 
-def bne(rs1, rs2, off):
+def branch(funct3, rs1, rs2, off):
     require(off % 2 == 0 and -4096 <= off < 4096, f"branch offset out of range: {off}")
     imm = off & 0x1FFF
     return (
@@ -1272,11 +1272,17 @@ def bne(rs1, rs2, off):
         | (((imm >> 5) & 0x3F) << 25)
         | (rs2 << 20)
         | (rs1 << 15)
-        | (1 << 12)
+        | (funct3 << 12)
         | (((imm >> 1) & 0xF) << 8)
         | (((imm >> 11) & 1) << 7)
         | 0x63
     )
+
+def beq(rs1, rs2, off):
+    return branch(0, rs1, rs2, off)
+
+def bne(rs1, rs2, off):
+    return branch(1, rs1, rs2, off)
 
 def mret():
     return 0x30200073
@@ -1365,19 +1371,11 @@ emit_li64(code, 5, SMODE)
 code.extend([csrw(MEPC, 5), mret()])
 require(len(code) * 4 <= 0x200, f"M-mode setup overflowed 0x200 bytes ({len(code) * 4})")
 
-# Trap handler at 0x200: capture mcause into x8, advance mepc by 4, return.
-code.extend([0] * (0x200 // 4 - len(code)))
-code.extend([
-    csrr(8, MCAUSE),
-    csrr(5, MEPC),
-    addi(5, 5, 4),
-    csrw(MEPC, 5),
-    mret(),
-])
-require(len(code) * 4 <= 0x300, f"Trap handler overflowed 0x300 bytes ({len(code) * 4})")
+# Reserve trap handler slot at 0x200..0x300; populate once fault and FAIL PCs are known.
+trap_idx = 0x200 // 4
+code.extend([0] * (0x300 // 4 - len(code)))
 
 # S-mode probe at 0x300.
-code.extend([0] * (0x300 // 4 - len(code)))
 emit_li64(code, 11, 0xC000_0000 + DATA_OFF)  # A=0, D=0 alias
 emit_li64(code, 12, 0x4000_0000 + DATA_OFF)  # A=1, D=0 alias
 emit_li64(code, 13, DATA)                    # A=1, D=1 identity
@@ -1385,6 +1383,9 @@ code.extend([
     addi(7, 0, 37),
     sd(7, 13, 0),
     addi(8, 0, 0),
+])
+load_fault_idx = len(code)
+code.extend([
     ld(6, 11, 0),       # Must trap: mcause = 13 (load page fault) under Svade
     addi(9, 0, 13),
 ])
@@ -1397,6 +1398,9 @@ code.extend([
 emit_fail_if_ne(6, 7)
 code.extend([
     addi(7, 0, 59),
+])
+store_fault_idx = len(code)
+code.extend([
     sd(7, 12, 0),       # Must trap: mcause = 15 (store page fault) under Svade
     addi(9, 0, 15),
 ])
@@ -1426,6 +1430,37 @@ emit_li64(code, 14, SYSCON)
 emit_li64(code, 15, (1 << 16) | 0x3333)
 code.append(sw(15, 14, 0))
 code.append(0x0000006F)  # j .
+
+# Populate trap handler at 0x200: only accept the two expected faulting PCs
+# with their exact matching mcause values; route any other trap straight to FAIL.
+trap = [csrr(8, MCAUSE), csrr(5, MEPC)]
+
+def trap_fail_if_ne(rs1, rs2):
+    trap.append(bne(rs1, rs2, (fail_idx - (trap_idx + len(trap))) * 4))
+
+emit_li64(trap, 16, BASE + load_fault_idx * 4)
+load_skip_pos = len(trap)
+trap.append(0)
+trap.append(addi(17, 0, 13))
+load_ok_pos = len(trap)
+trap.append(0)
+
+check_store_pos = len(trap)
+emit_li64(trap, 16, BASE + store_fault_idx * 4)
+trap_fail_if_ne(5, 16)
+trap.append(addi(17, 0, 15))
+trap_fail_if_ne(8, 17)
+
+accept_pos = len(trap)
+trap.extend([
+    addi(5, 5, 4),
+    csrw(MEPC, 5),
+    mret(),
+])
+trap[load_skip_pos] = bne(5, 16, (check_store_pos - load_skip_pos) * 4)
+trap[load_ok_pos] = beq(8, 17, (accept_pos - load_ok_pos) * 4)
+require(len(trap) * 4 <= 0x100, f"Trap handler overflowed 0x100 bytes ({len(trap) * 4})")
+code[trap_idx : trap_idx + len(trap)] = trap
 
 # Patch all fail branches. We used (6, 0) or (8, 9) or (6, 7) or (6, 9).
 fail_pairs = [(6, 0), (6, 0), (8, 9), (6, 7), (8, 9), (6, 9), (6, 0), (6, 0)]
