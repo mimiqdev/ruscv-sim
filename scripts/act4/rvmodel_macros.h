@@ -45,4 +45,11 @@
 #define RVMODEL_MSIP_ADDRESS      0x02000000
 #endif
 
+#ifdef SSCOFPMF_SUPPORTED
+#define RVMODEL_HPM_COUNTER       3
+#define RVMODEL_MHPMEVENT_VAL     0x1
+#define RVMODEL_MHPMEVENT_CODE(_R1, _R2) \
+  fence
+#endif
+
 #endif

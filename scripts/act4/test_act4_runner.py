@@ -35,7 +35,7 @@ from config_gen import (  # noqa: E402
     strip_jsonc_comments,
     validate_selection,
 )
-from provision import ensure_tarball_tool, load_pins, sha256_file, verify_upstream  # noqa: E402
+from provision import REPO_ROOT, ensure_tarball_tool, load_pins, sha256_file, verify_upstream  # noqa: E402
 
 
 def _cli_stdout(
@@ -109,8 +109,19 @@ class PinsAndSelectionsTests(unittest.TestCase):
             "svnapot",
             "svade",
             "svadu",
+            "h-sv",
+            "h-svinval",
+            "h-svnapot",
+            "h-svpbmt",
+            "h-svadu",
         }
         self.assertEqual(set(selections.keys()), expected)
+
+    def test_workflow_lists_all_selections(self) -> None:
+        selections = load_selections()
+        workflow = (REPO_ROOT / ".github" / "workflows" / "act4-compliance.yml").read_text(encoding="utf-8")
+        for name in selections:
+            self.assertIn(f"          - {name}\n", workflow, f"Missing workflow choice for {name}")
 
     def test_validate_selection_rejects_bad_max_paging(self) -> None:
         selections = load_selections()
@@ -127,7 +138,7 @@ class PinsAndSelectionsTests(unittest.TestCase):
 
     def test_validate_selection_rejects_bad_svinval_and_svnapot(self) -> None:
         selections = load_selections()
-        for key in ("svinval", "svnapot"):
+        for key in ("svinval", "svnapot", "svade", "svadu", "hypervisor"):
             for invalid in (1, 0, "true", []):
                 bad = dict(selections["svinval"], **{key: invalid})
                 with self.assertRaises(ValueError):
@@ -384,13 +395,71 @@ class CorruptElfMutationTests(unittest.TestCase):
             src = Path(tmp) / "src.elf"
             dst = Path(tmp) / "corrupt.elf"
             src.write_bytes(elf)
-            with mock.patch("accounting.find_symbol_va", return_value=0x80000000):
+            nm_out = "0000000080000000 d signature_base\n"
+            with mock.patch("accounting.subprocess.check_output", return_value=nm_out):
                 info = create_corrupt_elf(src, dst, "riscv64-unknown-elf-nm")
             self.assertEqual(info["address"], "0x80000008")
             self.assertEqual(info["file_offset"], 0x1008)
             self.assertEqual(info["before"] ^ 1, info["after"])
             self.assertEqual(src.read_bytes(), elf)
             self.assertEqual(dst.read_bytes()[0x1008], info["after"])
+
+    def test_corrupt_elf_targets_trap_sigptr_for_trap_only_tests(self) -> None:
+        payload = bytearray(64)
+        # final_sig_offset at +0x10 = 8 (only boot canary), final_trap_sig_offset at +0x18 = 64
+        struct.pack_into("<Q", payload, 0x10, 8)
+        struct.pack_into("<Q", payload, 0x18, 64)
+        payload[0x20] = 0x71  # first checked trap signature byte at trap_sigptr
+        elf = _synthetic_elf64(vaddr=0x80000000, offset=0x1000, payload=bytes(payload))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "trap_only.elf"
+            dst = Path(tmp) / "corrupt.elf"
+            src.write_bytes(elf)
+            nm_out = (
+                "0000000080000000 d signature_base\n"
+                "0000000080000010 d final_sig_offset\n"
+                "0000000080000018 d final_trap_sig_offset\n"
+                "0000000080000020 d trap_sigptr\n"
+            )
+            with mock.patch("accounting.subprocess.check_output", return_value=nm_out):
+                info = create_corrupt_elf(src, dst, "riscv64-unknown-elf-nm")
+            self.assertEqual(info["address"], "0x80000020")
+            self.assertEqual(info["file_offset"], 0x1020)
+            self.assertEqual(info["before"], 0x71)
+            self.assertEqual(info["after"], 0x70)
+            self.assertEqual(dst.read_bytes()[0x1020], 0x70)
+
+            # When regular signature has entries (> 8 bytes), keep mutating signature_base + 8.
+            struct.pack_into("<Q", payload, 0x10, 24)
+            elf_reg = _synthetic_elf64(vaddr=0x80000000, offset=0x1000, payload=bytes(payload))
+            src.write_bytes(elf_reg)
+            with mock.patch("accounting.subprocess.check_output", return_value=nm_out):
+                info_reg = create_corrupt_elf(src, dst, "riscv64-unknown-elf-nm")
+            self.assertEqual(info_reg["address"], "0x80000008")
+            self.assertEqual(info_reg["file_offset"], 0x1008)
+
+            # When both regular and trap signatures have no entries past the canary,
+            # mutate the checked boot canary at signature_base.
+            struct.pack_into("<Q", payload, 0x10, 8)
+            struct.pack_into("<Q", payload, 0x18, 0)
+            elf_canary = _synthetic_elf64(vaddr=0x80000000, offset=0x1000, payload=bytes(payload))
+            src.write_bytes(elf_canary)
+            with mock.patch("accounting.subprocess.check_output", return_value=nm_out):
+                info_canary = create_corrupt_elf(src, dst, "riscv64-unknown-elf-nm")
+            self.assertEqual(info_canary["address"], "0x80000000")
+            self.assertEqual(info_canary["file_offset"], 0x1000)
+
+            # Non-PT_LOAD metadata symbols must not break default signature_base + 8 targeting.
+            nm_bss = (
+                "0000000080000000 d signature_base\n"
+                "0000000090000010 b final_sig_offset\n"
+                "0000000080000020 d trap_sigptr\n"
+            )
+            with mock.patch("accounting.subprocess.check_output", return_value=nm_bss):
+                info_bss = create_corrupt_elf(src, dst, "riscv64-unknown-elf-nm")
+            self.assertEqual(info_bss["address"], "0x80000008")
+            self.assertEqual(info_bss["file_offset"], 0x1008)
 
 
 class ConfigGenerationTests(unittest.TestCase):
@@ -673,6 +742,162 @@ class ProvisionSafetyTests(unittest.TestCase):
             self.assertIn("--svnapot=false", res_false["command"])
             self.assertIn("--svinval", res_true["command"])
             self.assertIn("--svnapot", res_true["command"])
+
+    def test_hypervisor_selections_config_and_cli_flags(self) -> None:
+        selections = load_selections()
+        h_names = ("h-sv", "h-svinval", "h-svnapot", "h-svpbmt", "h-svadu")
+        sample_tpl = ConfigGenerationTests()._sample_sail_template()
+        for name in h_names:
+            sel = selections[name]
+            self.assertEqual(sel["isa_profile"], "rva23s64")
+            self.assertEqual(sel["exclude"], [])
+            udb = build_udb_config(sel)
+            params = udb["params"]
+            self.assertEqual(params["NUM_PMP_ENTRIES"], 16)
+            self.assertEqual(params["VMID_WIDTH"], 14)
+            self.assertEqual(params["NUM_EXTERNAL_GUEST_INTERRUPTS"], 0)
+            self.assertFalse(params["MUTABLE_MISA_H"])
+            self.assertTrue(params["SV39X4_TRANSLATION"])
+            self.assertTrue(params["SV48X4_TRANSLATION"])
+            self.assertTrue(params["SV57X4_TRANSLATION"])
+            self.assertTrue(params["MEDELEG_DELEGATABLE"][20])
+            self.assertTrue(params["MEDELEG_DELEGATABLE"][23])
+            for bit in (1, 2, 5, 6, 9, 10, 13):
+                self.assertTrue(params["MIDELEG_DELEGATABLE"][bit], f"{name}: mideleg[{bit}]")
+            self.assertFalse(params["MIDELEG_DELEGATABLE"][12])
+            self.assertEqual(params["HCOUNTENABLE_EN"], [True] * 32)
+            self.assertEqual(params["MCOUNTENABLE_EN"], [True] * 32)
+            self.assertEqual(params["SCOUNTENABLE_EN"], [True] * 32)
+            self.assertEqual(params["HPM_COUNTER_EN"], [False] * 3 + [True] * 29)
+            self.assertEqual(params["COUNTINHIBIT_EN"], [True, False, True] + [True] * 29)
+            self.assertTrue(params["TIME_CSR_IMPLEMENTED"])
+            self.assertEqual(params["HPM_COUNTER3_WIDTH"], 64)
+            self.assertEqual(params["HPM_COUNTER31_WIDTH"], 64)
+            self.assertEqual(params["HPM_EVENTS"], [0, 1])
+            self.assertEqual(params["MSTATEEN_ENVCFG_TYPE"], "rw")
+            self.assertEqual(params["HSTATEEN_ENVCFG_TYPE"], "rw")
+
+            sail_cfg = derive_sail_config(sample_tpl, sel["sail_overrides"], pmp_entries=16)
+            self.assertEqual(sail_cfg["base"]["medeleg"]["delegatable_bits"]["value"], "0x0000_0000_00F0_B7FF")
+            self.assertEqual(sail_cfg["base"]["mideleg"]["delegatable_bits"]["value"], "0x0000_0000_0000_2222")
+            self.assertEqual(sail_cfg["memory"]["vmidlen"], 14)
+            self.assertEqual(sail_cfg["memory"]["pmp"]["count"], 16)
+            self.assertTrue(sail_cfg["extensions"]["H"]["supported"])
+            self.assertTrue(sail_cfg["extensions"]["Sscofpmf"]["supported"])
+            self.assertTrue(sail_cfg["extensions"]["Zicntr"]["supported"])
+            self.assertTrue(sail_cfg["extensions"]["Zihpm"]["supported"])
+            self.assertTrue(sail_cfg["extensions"]["Sscounterenw"]["supported"])
+            self.assertTrue(sail_cfg["extensions"]["Shcounterenw"]["supported"])
+            self.assertFalse(sail_cfg["extensions"]["H"]["mutable_misa"])
+            self.assertEqual(sail_cfg["extensions"]["H"]["geilen"], 0)
+            self.assertTrue(sail_cfg["extensions"]["H"]["hgatp_modes"]["Sv57x4"])
+            self.assertTrue(sail_cfg["extensions"]["H"]["vsatp_modes"]["Sv57"])
+            self.assertFalse(sail_cfg["extensions"]["H"]["transformed_instruction"]["load_guest_page_fault"])
+            self.assertEqual(
+                sail_cfg["extensions"]["Stateen"]["mstateen0"]["ENVCFG"],
+                "CSRBit_Writable",
+            )
+            self.assertEqual(
+                sail_cfg["extensions"]["Stateen"]["mstateen0"]["CONTEXT"],
+                "CSRBit_ReadOnlyZero",
+            )
+            self.assertEqual(
+                sail_cfg["extensions"]["Stateen"]["hstateen0"]["ENVCFG"],
+                "CSRBit_Writable",
+            )
+
+        # Minimal H without Zicntr/Zihpm/Sscofpmf keeps UDB-compliant zero masks.
+        minimal_h_sel = {
+            "name": "minimal-h",
+            "description": "Minimal H without counters",
+            "isa_profile": "rva23s64",
+            "udb_extensions": [
+                {"name": "I", "version": "= 2.1"},
+                {"name": "S", "version": "= 1.13.0"},
+                {"name": "H", "version": "= 1.0.0"},
+            ],
+            "udb_params": {},
+            "sail_overrides": {"extensions": {"S": {"supported": True}, "H": {"supported": True}}},
+        }
+        min_h_udb = build_udb_config(minimal_h_sel)
+        self.assertEqual(min_h_udb["params"]["HCOUNTENABLE_EN"], [False] * 32)
+        self.assertFalse(min_h_udb["params"]["MIDELEG_DELEGATABLE"][13])
+        min_h_sail = derive_sail_config(sample_tpl, minimal_h_sel["sail_overrides"], pmp_entries=16)
+        self.assertEqual(min_h_sail["base"]["mideleg"]["delegatable_bits"]["value"], "0x0000_0000_0000_0222")
+
+        # H with Zicntr only (no Zihpm) enables HCOUNTENABLE_EN[0:2] only.
+        zicntr_h_sel = {
+            **minimal_h_sel,
+            "udb_extensions": minimal_h_sel["udb_extensions"] + [{"name": "Zicntr", "version": "= 2.0"}],
+        }
+        zicntr_h_udb = build_udb_config(zicntr_h_sel)
+        self.assertEqual(zicntr_h_udb["params"]["HCOUNTENABLE_EN"], [True, True, True] + [False] * 29)
+
+        # Non-H selections must keep non-H medeleg/mideleg and omit H UDB params.
+        svade_udb = build_udb_config(selections["svade"])
+        self.assertNotIn("VMID_WIDTH", svade_udb["params"])
+        self.assertNotIn("HCOUNTENABLE_EN", svade_udb["params"])
+        self.assertFalse(svade_udb["params"]["MIDELEG_DELEGATABLE"][13])
+        svade_sail = derive_sail_config(sample_tpl, selections["svade"]["sail_overrides"], pmp_entries=0)
+        self.assertEqual(svade_sail["base"]["medeleg"]["delegatable_bits"]["value"], "0x0000_0000_0000_B3FF")
+
+        # Smstateen without H must keep mstateen1..3 / hstateen0.ENVCFG read-only zero.
+        no_h_stateen_sel = {
+            "name": "smstateen-no-h",
+            "description": "Smstateen without H",
+            "isa_profile": "rva23-scalar",
+            "udb_extensions": [
+                {"name": "I", "version": "= 2.1"},
+                {"name": "Smstateen", "version": "= 1.0.0"},
+                {"name": "Ssstateen", "version": "= 1.0.0"},
+            ],
+            "udb_params": {},
+            "sail_overrides": {
+                "extensions": {
+                    "Stateen": {
+                        "Smstateen": {"supported": True},
+                        "Ssstateen": {"supported": True},
+                    }
+                }
+            },
+        }
+        no_h_udb = build_udb_config(no_h_stateen_sel)
+        self.assertEqual(no_h_udb["params"]["MSTATEEN1_SE1_TYPE"], "read-only-0")
+        self.assertEqual(no_h_udb["params"]["MSTATEEN2_SE2_TYPE"], "read-only-0")
+        self.assertEqual(no_h_udb["params"]["MSTATEEN3_SE3_TYPE"], "read-only-0")
+        self.assertNotIn("HSTATEEN_ENVCFG_TYPE", no_h_udb["params"])
+        no_h_sail = derive_sail_config(sample_tpl, no_h_stateen_sel["sail_overrides"], pmp_entries=0)
+        self.assertEqual(no_h_sail["extensions"]["Stateen"]["mstateen1"]["SE1"], "CSRBit_ReadOnlyZero")
+        self.assertEqual(no_h_sail["extensions"]["Stateen"]["hstateen0"]["ENVCFG"], "CSRBit_ReadOnlyZero")
+
+        # run_sim_elf passes explicit svade/svadu/hypervisor flags only when set.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sim_bin = root / "ruscv-sim"
+            elf_path = root / "test.elf"
+            sim_bin.write_bytes(b"")
+            elf_path.write_bytes(b"")
+            mock_proc = subprocess.CompletedProcess([], 0, _cli_stdout(), "")
+            with mock.patch("accounting.subprocess.run", return_value=mock_proc):
+                res_default = run_sim_elf(
+                    sim_bin, elf_path, isa_profile="rva23s64", max_cycles=100, timeout_s=10
+                )
+                res_explicit = run_sim_elf(
+                    sim_bin,
+                    elf_path,
+                    isa_profile="rva23s64",
+                    svade=False,
+                    svadu=True,
+                    hypervisor=True,
+                    max_cycles=100,
+                    timeout_s=10,
+                )
+            self.assertNotIn("--svade=true", res_default["command"])
+            self.assertNotIn("--svadu=true", res_default["command"])
+            self.assertNotIn("--hypervisor=true", res_default["command"])
+            self.assertIn("--svade=false", res_explicit["command"])
+            self.assertIn("--svadu=true", res_explicit["command"])
+            self.assertIn("--hypervisor=true", res_explicit["command"])
 
 
 if __name__ == "__main__":

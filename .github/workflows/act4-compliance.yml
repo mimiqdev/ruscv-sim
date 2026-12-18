@@ -28,6 +28,11 @@ on:
           - svnapot
           - svade
           - svadu
+          - h-sv
+          - h-svinval
+          - h-svnapot
+          - h-svpbmt
+          - h-svadu
           - rvv-sail-128
           - rvv-sail-256
 
@@ -42,7 +47,7 @@ jobs:
   compliance:
     name: ACT4 ${{ inputs.selection || 'rv64i' }}
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.selection == 'rv64fd' && 90 || (inputs.selection == 'rv64priv' || inputs.selection == 'rva23-fp' || inputs.selection == 'rva23-priv' || inputs.selection == 'sv48' || inputs.selection == 'sv57' || inputs.selection == 'pmp') && 60 || 45 }}
+    timeout-minutes: ${{ inputs.selection == 'rv64fd' && 90 || (inputs.selection == 'rv64priv' || inputs.selection == 'rva23-fp' || inputs.selection == 'rva23-priv' || inputs.selection == 'sv48' || inputs.selection == 'sv57' || inputs.selection == 'pmp' || inputs.selection == 'h-sv') && 60 || 45 }}
     env:
       CARGO_TERM_COLOR: always
       ACT4_WORKDIR: ${{ github.workspace }}/target/act4

@@ -58,6 +58,82 @@ DEFAULT_UDB_PARAMS: dict = {
     "MCOUNTENABLE_EN": [False] * 32,
 }
 
+DEFAULT_HYPERVISOR_UDB_PARAMS: dict = {
+    "VSXLEN": [64],
+    "VUXLEN": [64],
+    "VMID_WIDTH": 14,
+    "GSTAGE_MODE_BARE": True,
+    "VSSTAGE_MODE_BARE": True,
+    "VS_MODE_ENDIANNESS": "little",
+    "VU_MODE_ENDIANNESS": "little",
+    "MUTABLE_MISA_H": False,
+    "NUM_EXTERNAL_GUEST_INTERRUPTS": 0,
+    "VSTVEC_MODES": [0, 1],
+    "TRAP_ON_ECALL_FROM_VS": True,
+    "HEDELEG_IAM_WRITABLE": True,
+    "IGNORE_INVALID_VSATP_MODE_WRITES_WHEN_V_EQ_ZERO": True,
+    "REPORT_ENCODING_IN_VSTVAL_ON_ILLEGAL_INSTRUCTION": True,
+    "REPORT_ENCODING_IN_VSTVAL_ON_VIRTUAL_INSTRUCTION": True,
+    "REPORT_GPA_IN_HTVAL_ON_GUEST_PAGE_FAULT": True,
+    "REPORT_GPA_IN_TVAL_ON_INSTRUCTION_GUEST_PAGE_FAULT": True,
+    "REPORT_GPA_IN_TVAL_ON_INTERMEDIATE_GUEST_PAGE_FAULT": True,
+    "REPORT_GPA_IN_TVAL_ON_LOAD_GUEST_PAGE_FAULT": True,
+    "REPORT_GPA_IN_TVAL_ON_STORE_AMO_GUEST_PAGE_FAULT": True,
+    "REPORT_VA_IN_VSTVAL_ON_BREAKPOINT": False,
+    "REPORT_VA_IN_VSTVAL_ON_INSTRUCTION_ACCESS_FAULT": True,
+    "REPORT_VA_IN_VSTVAL_ON_INSTRUCTION_MISALIGNED": True,
+    "REPORT_VA_IN_VSTVAL_ON_INSTRUCTION_PAGE_FAULT": True,
+    "REPORT_VA_IN_VSTVAL_ON_LOAD_ACCESS_FAULT": True,
+    "REPORT_VA_IN_VSTVAL_ON_LOAD_MISALIGNED": True,
+    "REPORT_VA_IN_VSTVAL_ON_LOAD_PAGE_FAULT": True,
+    "REPORT_VA_IN_VSTVAL_ON_STORE_AMO_ACCESS_FAULT": True,
+    "REPORT_VA_IN_VSTVAL_ON_STORE_AMO_MISALIGNED": True,
+    "REPORT_VA_IN_VSTVAL_ON_STORE_AMO_PAGE_FAULT": True,
+    "TINST_VALUE_ON_BREAKPOINT": "always zero",
+    "TINST_VALUE_ON_FINAL_INSTRUCTION_GUEST_PAGE_FAULT": "always zero",
+    "TINST_VALUE_ON_FINAL_LOAD_GUEST_PAGE_FAULT": "always zero",
+    "TINST_VALUE_ON_FINAL_STORE_AMO_GUEST_PAGE_FAULT": "always zero",
+    "TINST_VALUE_ON_INSTRUCTION_ADDRESS_MISALIGNED": "always zero",
+    "TINST_VALUE_ON_LOAD_ACCESS_FAULT": "always zero",
+    "TINST_VALUE_ON_LOAD_ADDRESS_MISALIGNED": "always zero",
+    "TINST_VALUE_ON_LOAD_PAGE_FAULT": "always zero",
+    "TINST_VALUE_ON_MCALL": "always zero",
+    "TINST_VALUE_ON_SCALL": "always zero",
+    "TINST_VALUE_ON_STORE_AMO_ACCESS_FAULT": "always zero",
+    "TINST_VALUE_ON_STORE_AMO_ADDRESS_MISALIGNED": "always zero",
+    "TINST_VALUE_ON_STORE_AMO_PAGE_FAULT": "always zero",
+    "TINST_VALUE_ON_UCALL": "always zero",
+    "TINST_VALUE_ON_VIRTUAL_INSTRUCTION": "always zero",
+    "TINST_VALUE_ON_VSCALL": "always zero",
+    # Baseline when Zicntr/Zihpm are absent; build_udb_config enables [0:2] for
+    # Zicntr and [3:31] for Zihpm (all 32 bits under rva23s64 + Sscofpmf).
+    "HCOUNTENABLE_EN": [False] * 32,
+}
+
+DEFAULT_SMSTATEEN_UDB_PARAMS: dict = {
+    "MSTATEEN_ENVCFG_TYPE": "rw",
+    "MSTATEEN0_C_TYPE": "read-only-0",
+    "MSTATEEN0_SE0_TYPE": "rw",
+}
+
+DEFAULT_HYPERVISOR_MEDELEG_BITS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 20, 21, 22, 23)
+DEFAULT_HYPERVISOR_MIDELEG_BITS = (1, 2, 5, 6, 9, 10)
+LCOFI_INTERRUPT_BIT = 13
+DEFAULT_HYPERVISOR_MEDELEG_HEX = "0x0000_0000_00F0_B7FF"
+DEFAULT_HYPERVISOR_MIDELEG_HEX = "0x0000_0000_0000_0222"
+DEFAULT_HYPERVISOR_MIDELEG_SSCOFPMF_HEX = "0x0000_0000_0000_2222"
+DEFAULT_HYPERVISOR_VMIDLEN = 14
+DEFAULT_TRANSFORMED_INSTRUCTION_KEYS = (
+    "load_address_misaligned",
+    "load_access_fault",
+    "load_page_fault",
+    "load_guest_page_fault",
+    "samo_address_misaligned",
+    "samo_access_fault",
+    "samo_page_fault",
+    "samo_guest_page_fault",
+)
+
 
 def load_selections(path: Path | None = None) -> dict[str, dict]:
     target = path or (SCRIPTS_DIR / "selections.json")
@@ -109,7 +185,7 @@ def validate_selection(entry: dict) -> None:
         or pmp_entries not in VALID_PMP_ENTRIES
     ):
         raise ValueError(f"Selection {entry['name']!r} has invalid pmp_entries {pmp_entries!r}")
-    for flag_key in ("svinval", "svnapot", "svadu"):
+    for flag_key in ("svinval", "svnapot", "svade", "svadu", "hypervisor"):
         flag_val = entry.get(flag_key)
         if flag_val is not None and not isinstance(flag_val, bool):
             raise ValueError(f"Selection {entry['name']!r} has invalid {flag_key} {flag_val!r}")
@@ -226,6 +302,7 @@ def derive_sail_config(template_text: str, sail_overrides: dict, *, pmp_entries:
     s_on = bool(exts.get("S", {}).get("supported", False))
     f_on = bool(exts.get("F", {}).get("supported", False))
     v_on = exts.get("V", {}).get("support_level", "Disabled") != "Disabled"
+    h_on = bool(exts.get("H", {}).get("supported", False))
     mstatus_override = sail_overrides.get("base", {}).get("mstatus", {})
     if "fs_legal_states" not in mstatus_override:
         merged["base"]["mstatus"]["fs_legal_states"] = (
@@ -235,6 +312,97 @@ def derive_sail_config(template_text: str, sail_overrides: dict, *, pmp_entries:
         merged["base"]["mstatus"]["vs_legal_states"] = (
             "ExtContext_FourState" if (s_on or v_on) else "ExtContext_Off"
         )
+    if h_on:
+        sscofpmf_on = bool(exts.get("Sscofpmf", {}).get("supported", False))
+        if "medeleg" not in sail_overrides.get("base", {}):
+            merged["base"]["medeleg"]["delegatable_bits"]["value"] = DEFAULT_HYPERVISOR_MEDELEG_HEX
+        if "mideleg" not in sail_overrides.get("base", {}):
+            merged["base"]["mideleg"] = {
+                "delegatable_bits": {
+                    "len": "xlen",
+                    "value": (
+                        DEFAULT_HYPERVISOR_MIDELEG_SSCOFPMF_HEX
+                        if sscofpmf_on
+                        else DEFAULT_HYPERVISOR_MIDELEG_HEX
+                    ),
+                },
+                "read_only_one_bits": {
+                    "len": "xlen",
+                    "value": "0x0000_0000_0000_0000",
+                },
+            }
+        if "vmidlen" not in sail_overrides.get("memory", {}):
+            merged["memory"]["vmidlen"] = DEFAULT_HYPERVISOR_VMIDLEN
+        h_override = sail_overrides.get("extensions", {}).get("H", {})
+        h_cfg = merged["extensions"]["H"]
+        if "mutable_misa" not in h_override:
+            h_cfg["mutable_misa"] = False
+        if "geilen" not in h_override:
+            h_cfg["geilen"] = 0
+        if "hedeleg_zero_writable" not in h_override:
+            h_cfg["hedeleg_zero_writable"] = True
+        if "implicit_vs_pte_access_sets_gstage_d" not in h_override:
+            h_cfg["implicit_vs_pte_access_sets_gstage_d"] = False
+        if "guest_page_fault_writes_htval" not in h_override:
+            h_cfg["guest_page_fault_writes_htval"] = True
+        ti_override = h_override.get("transformed_instruction", {})
+        ti_cfg = h_cfg.setdefault("transformed_instruction", {})
+        for key in DEFAULT_TRANSFORMED_INSTRUCTION_KEYS:
+            if key not in ti_override:
+                ti_cfg[key] = False
+        sv39_on = bool(exts.get("Sv39", {}).get("supported", False))
+        sv48_on = bool(exts.get("Sv48", {}).get("supported", False))
+        sv57_on = bool(exts.get("Sv57", {}).get("supported", False))
+        if "hgatp_modes" not in h_override:
+            h_cfg["hgatp_modes"] = {
+                "Sv32x4": False,
+                "Sv39x4": sv39_on,
+                "Sv48x4": sv48_on,
+                "Sv57x4": sv57_on,
+            }
+        if "vsatp_modes" not in h_override:
+            h_cfg["vsatp_modes"] = {
+                "Sv32": False,
+                "Sv39": sv39_on,
+                "Sv48": sv48_on,
+                "Sv57": sv57_on,
+            }
+    stateen_cfg = exts.get("Stateen", {})
+    if bool(stateen_cfg.get("Smstateen", {}).get("supported", False)):
+        stateen_override = sail_overrides.get("extensions", {}).get("Stateen", {})
+        h_stateen_bit = "CSRBit_Writable" if h_on else "CSRBit_ReadOnlyZero"
+        stateen_defaults = {
+            "mstateen0": {
+                "SE0": "CSRBit_Writable",
+                "ENVCFG": "CSRBit_Writable",
+                "CSRIND": "CSRBit_ReadOnlyZero",
+                "CONTEXT": "CSRBit_ReadOnlyZero",
+                "P1P13": "CSRBit_ReadOnlyZero",
+                "SRMCFG": "CSRBit_ReadOnlyZero",
+                "FCSR": "CSRBit_ReadOnlyZero",
+                "C": "CSRBit_ReadOnlyZero",
+            },
+            "mstateen1": {"SE1": h_stateen_bit},
+            "mstateen2": {"SE2": h_stateen_bit},
+            "mstateen3": {"SE3": h_stateen_bit},
+            "hstateen0": {
+                "ENVCFG": h_stateen_bit,
+                "CSRIND": "CSRBit_ReadOnlyZero",
+                "CONTEXT": "CSRBit_ReadOnlyZero",
+                "FCSR": "CSRBit_ReadOnlyZero",
+                "C": "CSRBit_ReadOnlyZero",
+            },
+            "sstateen0": {
+                "FCSR": "CSRBit_ReadOnlyZero",
+                "C": "CSRBit_ReadOnlyZero",
+            },
+        }
+        for reg_name, bit_defaults in stateen_defaults.items():
+            reg_override = stateen_override.get(reg_name, {})
+            reg_cfg = stateen_cfg.setdefault(reg_name, {})
+            for bit_name, bit_value in bit_defaults.items():
+                if bit_name not in reg_override:
+                    reg_cfg[bit_name] = bit_value
     return merged
 
 
@@ -242,6 +410,11 @@ def effective_pmp_entries(selection: dict) -> int:
     if selection.get("pmp_entries") is not None:
         return selection["pmp_entries"]
     return 16 if selection.get("isa_profile") == "rva23s64" else 0
+
+
+def _bitmask_list(bits: tuple[int, ...], width: int = 64) -> list[bool]:
+    bit_set = set(bits)
+    return [i in bit_set for i in range(width)]
 
 
 def build_udb_config(selection: dict) -> dict:
@@ -254,6 +427,46 @@ def build_udb_config(selection: dict) -> dict:
         params["PMP_NA4_SUPPORTED"] = True
         params["PMP_NAPOT_SUPPORTED"] = True
         params["PMP_TOR_SUPPORTED"] = True
+
+    ext_names = {ext.get("name") for ext in selection.get("udb_extensions", []) if isinstance(ext, dict)}
+    if "H" in ext_names:
+        params.update(copy.deepcopy(DEFAULT_HYPERVISOR_UDB_PARAMS))
+        params["SV39_VSMODE_TRANSLATION"] = "Sv39" in ext_names
+        params["SV39X4_TRANSLATION"] = "Sv39" in ext_names
+        params["SV48_VSMODE_TRANSLATION"] = "Sv48" in ext_names
+        params["SV48X4_TRANSLATION"] = "Sv48" in ext_names
+        params["SV57_VSMODE_TRANSLATION"] = "Sv57" in ext_names
+        params["SV57X4_TRANSLATION"] = "Sv57" in ext_names
+        params["MEDELEG_DELEGATABLE"] = _bitmask_list(DEFAULT_HYPERVISOR_MEDELEG_BITS)
+        mideleg_bits = DEFAULT_HYPERVISOR_MIDELEG_BITS + (
+            (LCOFI_INTERRUPT_BIT,) if "Sscofpmf" in ext_names else ()
+        )
+        params["MIDELEG_DELEGATABLE"] = _bitmask_list(mideleg_bits)
+        params["HCOUNTENABLE_EN"] = ["Zicntr" in ext_names] * 3 + ["Zihpm" in ext_names] * 29
+    if "Sscofpmf" in ext_names or "Zihpm" in ext_names:
+        if "Zicntr" in ext_names:
+            params["TIME_CSR_IMPLEMENTED"] = True
+        params["HPM_COUNTER_EN"] = [False] * 3 + [True] * 29
+        for idx in range(3, 32):
+            params[f"HPM_COUNTER{idx}_WIDTH"] = 64
+        params["HPM_EVENTS"] = [0, 1]
+        params["COUNTINHIBIT_EN"] = [True, False, True] + [True] * 29
+        counteren_bits = ["Zicntr" in ext_names] * 3 + [True] * 29
+        params["MCOUNTENABLE_EN"] = list(counteren_bits)
+        if "S" in ext_names:
+            params["SCOUNTENABLE_EN"] = list(counteren_bits)
+    if "Smstateen" in ext_names:
+        params.update(copy.deepcopy(DEFAULT_SMSTATEEN_UDB_PARAMS))
+        h_se_type = "rw" if "H" in ext_names else "read-only-0"
+        params["MSTATEEN1_SE1_TYPE"] = h_se_type
+        params["MSTATEEN2_SE2_TYPE"] = h_se_type
+        params["MSTATEEN3_SE3_TYPE"] = h_se_type
+        if "Ssstateen" in ext_names:
+            params["SSTATEEN0_C_TYPE"] = "read-only-0"
+        if "H" in ext_names:
+            params["HSTATEEN_ENVCFG_TYPE"] = "rw"
+            params["HSTATEEN0_C_TYPE"] = "read-only-0"
+
     params.update(selection.get("udb_params", {}))
     return {
         "$schema": "config_schema.json#",
