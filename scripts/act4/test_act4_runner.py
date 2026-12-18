@@ -439,6 +439,28 @@ class CorruptElfMutationTests(unittest.TestCase):
             self.assertEqual(info_reg["address"], "0x80000008")
             self.assertEqual(info_reg["file_offset"], 0x1008)
 
+            # When both regular and trap signatures have no entries past the canary,
+            # mutate the checked boot canary at signature_base.
+            struct.pack_into("<Q", payload, 0x10, 8)
+            struct.pack_into("<Q", payload, 0x18, 0)
+            elf_canary = _synthetic_elf64(vaddr=0x80000000, offset=0x1000, payload=bytes(payload))
+            src.write_bytes(elf_canary)
+            with mock.patch("accounting.subprocess.check_output", return_value=nm_out):
+                info_canary = create_corrupt_elf(src, dst, "riscv64-unknown-elf-nm")
+            self.assertEqual(info_canary["address"], "0x80000000")
+            self.assertEqual(info_canary["file_offset"], 0x1000)
+
+            # Non-PT_LOAD metadata symbols must not break default signature_base + 8 targeting.
+            nm_bss = (
+                "0000000080000000 d signature_base\n"
+                "0000000090000010 b final_sig_offset\n"
+                "0000000080000020 d trap_sigptr\n"
+            )
+            with mock.patch("accounting.subprocess.check_output", return_value=nm_bss):
+                info_bss = create_corrupt_elf(src, dst, "riscv64-unknown-elf-nm")
+            self.assertEqual(info_bss["address"], "0x80000008")
+            self.assertEqual(info_bss["file_offset"], 0x1008)
+
 
 class ConfigGenerationTests(unittest.TestCase):
     def _sample_sail_template(self) -> str:
@@ -774,6 +796,35 @@ class ProvisionSafetyTests(unittest.TestCase):
         self.assertNotIn("VMID_WIDTH", svade_udb["params"])
         svade_sail = derive_sail_config(sample_tpl, selections["svade"]["sail_overrides"], pmp_entries=0)
         self.assertEqual(svade_sail["base"]["medeleg"]["delegatable_bits"]["value"], "0x0000_0000_0000_B3FF")
+
+        # Smstateen without H must keep mstateen1..3 / hstateen0.ENVCFG read-only zero.
+        no_h_stateen_sel = {
+            "name": "smstateen-no-h",
+            "description": "Smstateen without H",
+            "isa_profile": "rva23-scalar",
+            "udb_extensions": [
+                {"name": "I", "version": "= 2.1"},
+                {"name": "Smstateen", "version": "= 1.0.0"},
+                {"name": "Ssstateen", "version": "= 1.0.0"},
+            ],
+            "udb_params": {},
+            "sail_overrides": {
+                "extensions": {
+                    "Stateen": {
+                        "Smstateen": {"supported": True},
+                        "Ssstateen": {"supported": True},
+                    }
+                }
+            },
+        }
+        no_h_udb = build_udb_config(no_h_stateen_sel)
+        self.assertEqual(no_h_udb["params"]["MSTATEEN1_SE1_TYPE"], "read-only-0")
+        self.assertEqual(no_h_udb["params"]["MSTATEEN2_SE2_TYPE"], "read-only-0")
+        self.assertEqual(no_h_udb["params"]["MSTATEEN3_SE3_TYPE"], "read-only-0")
+        self.assertNotIn("HSTATEEN_ENVCFG_TYPE", no_h_udb["params"])
+        no_h_sail = derive_sail_config(sample_tpl, no_h_stateen_sel["sail_overrides"], pmp_entries=0)
+        self.assertEqual(no_h_sail["extensions"]["Stateen"]["mstateen1"]["SE1"], "CSRBit_ReadOnlyZero")
+        self.assertEqual(no_h_sail["extensions"]["Stateen"]["hstateen0"]["ENVCFG"], "CSRBit_ReadOnlyZero")
 
         # run_sim_elf passes explicit svade/svadu/hypervisor flags only when set.
         with tempfile.TemporaryDirectory() as tmp:

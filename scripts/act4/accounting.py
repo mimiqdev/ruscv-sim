@@ -141,6 +141,17 @@ def find_symbol_va(elf_path: Path, nm_exe: Path | str, symbol: str = "signature_
     return symbols[symbol]
 
 
+def _read_u64_at_va(elf_bytes: bytes, va: int) -> int | None:
+    try:
+        start_off = va_to_elf_file_offset(elf_bytes, va)
+        end_off = va_to_elf_file_offset(elf_bytes, va + 7)
+    except ValueError:
+        return None
+    if end_off != start_off + 7 or start_off + 8 > len(elf_bytes):
+        return None
+    return struct.unpack_from("<Q", elf_bytes, start_off)[0]
+
+
 def create_corrupt_elf(
     src_elf: Path,
     dst_elf: Path,
@@ -154,7 +165,9 @@ def create_corrupt_elf(
     Targets `signature_base + va_offset` when the ELF has regular signature
     entries beyond `va_offset`. For trap-only privileged tests whose checked
     regular signature ends at or before `va_offset` (`final_sig_offset <= va_offset`),
-    falls back to the first checked trap signature word at `trap_sigptr`.
+    falls back to the first checked trap signature word at `trap_sigptr` (or to
+    the checked boot canary at `signature_base` / `final_sig_offset` when no trap
+    signature entries exist).
     """
     symbols = _read_symbols(src_elf, nm_exe)
     if "signature_base" not in symbols:
@@ -164,20 +177,17 @@ def create_corrupt_elf(
 
     target_va = symbols["signature_base"] + va_offset
     final_sig_va = symbols.get("final_sig_offset")
-    trap_sig_va = symbols.get("trap_sigptr")
-    if final_sig_va is not None and trap_sig_va is not None:
-        final_sig_off = va_to_elf_file_offset(raw, final_sig_va)
-        if final_sig_off + 8 <= len(raw):
-            regular_sig_bytes = struct.unpack_from("<Q", raw, final_sig_off)[0]
-            if regular_sig_bytes <= va_offset:
-                final_trap_va = symbols.get("final_trap_sig_offset")
-                trap_sig_bytes = 1
-                if final_trap_va is not None:
-                    final_trap_off = va_to_elf_file_offset(raw, final_trap_va)
-                    if final_trap_off + 8 <= len(raw):
-                        trap_sig_bytes = struct.unpack_from("<Q", raw, final_trap_off)[0]
-                if trap_sig_bytes > 0:
-                    target_va = trap_sig_va
+    regular_sig_bytes = _read_u64_at_va(raw, final_sig_va) if final_sig_va is not None else None
+    if regular_sig_bytes is not None and regular_sig_bytes <= va_offset:
+        trap_sig_va = symbols.get("trap_sigptr")
+        final_trap_va = symbols.get("final_trap_sig_offset")
+        trap_sig_bytes = _read_u64_at_va(raw, final_trap_va) if final_trap_va is not None else None
+        if trap_sig_va is not None and (trap_sig_bytes is None or trap_sig_bytes > 0):
+            target_va = trap_sig_va
+        elif regular_sig_bytes > 0:
+            target_va = symbols["signature_base"]
+        else:
+            target_va = final_sig_va
 
     file_offset = va_to_elf_file_offset(raw, target_va)
     before = data[file_offset]

@@ -112,9 +112,6 @@ DEFAULT_SMSTATEEN_UDB_PARAMS: dict = {
     "MSTATEEN_ENVCFG_TYPE": "rw",
     "MSTATEEN0_C_TYPE": "read-only-0",
     "MSTATEEN0_SE0_TYPE": "rw",
-    "MSTATEEN1_SE1_TYPE": "rw",
-    "MSTATEEN2_SE2_TYPE": "rw",
-    "MSTATEEN3_SE3_TYPE": "rw",
 }
 
 DEFAULT_HYPERVISOR_MEDELEG_BITS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 20, 21, 22, 23)
@@ -352,6 +349,7 @@ def derive_sail_config(template_text: str, sail_overrides: dict, *, pmp_entries:
     stateen_cfg = exts.get("Stateen", {})
     if bool(stateen_cfg.get("Smstateen", {}).get("supported", False)):
         stateen_override = sail_overrides.get("extensions", {}).get("Stateen", {})
+        h_stateen_bit = "CSRBit_Writable" if h_on else "CSRBit_ReadOnlyZero"
         stateen_defaults = {
             "mstateen0": {
                 "SE0": "CSRBit_Writable",
@@ -363,11 +361,11 @@ def derive_sail_config(template_text: str, sail_overrides: dict, *, pmp_entries:
                 "FCSR": "CSRBit_ReadOnlyZero",
                 "C": "CSRBit_ReadOnlyZero",
             },
-            "mstateen1": {"SE1": "CSRBit_Writable"},
-            "mstateen2": {"SE2": "CSRBit_Writable"},
-            "mstateen3": {"SE3": "CSRBit_Writable"},
+            "mstateen1": {"SE1": h_stateen_bit},
+            "mstateen2": {"SE2": h_stateen_bit},
+            "mstateen3": {"SE3": h_stateen_bit},
             "hstateen0": {
-                "ENVCFG": "CSRBit_Writable",
+                "ENVCFG": h_stateen_bit,
                 "CSRIND": "CSRBit_ReadOnlyZero",
                 "CONTEXT": "CSRBit_ReadOnlyZero",
                 "FCSR": "CSRBit_ReadOnlyZero",
@@ -422,6 +420,10 @@ def build_udb_config(selection: dict) -> dict:
         params["MIDELEG_DELEGATABLE"] = _bitmask_list(DEFAULT_HYPERVISOR_MIDELEG_BITS)
     if "Smstateen" in ext_names:
         params.update(copy.deepcopy(DEFAULT_SMSTATEEN_UDB_PARAMS))
+        h_se_type = "rw" if "H" in ext_names else "read-only-0"
+        params["MSTATEEN1_SE1_TYPE"] = h_se_type
+        params["MSTATEEN2_SE2_TYPE"] = h_se_type
+        params["MSTATEEN3_SE3_TYPE"] = h_se_type
         if "Ssstateen" in ext_names:
             params["SSTATEEN0_C_TYPE"] = "read-only-0"
         if "H" in ext_names:

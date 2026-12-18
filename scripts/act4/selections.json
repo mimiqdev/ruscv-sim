@@ -3621,6 +3621,7 @@
           "Zicbom": {"supported": true},
           "Zicbop": {"supported": true},
           "Zicboz": {"supported": true},
+          "Zic64b": {"supported": true},
           "U": {"supported": true},
           "S": {
             "supported": true,
