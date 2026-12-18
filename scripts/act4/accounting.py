@@ -122,16 +122,23 @@ def va_to_elf_file_offset(elf_bytes: bytes, va: int) -> int:
     return matches[0]
 
 
-def find_symbol_va(elf_path: Path, nm_exe: Path | str, symbol: str = "signature_base") -> int:
-    symbols = subprocess.check_output(
+def _read_symbols(elf_path: Path, nm_exe: Path | str) -> dict[str, int]:
+    output = subprocess.check_output(
         [str(nm_exe), "--special-syms", "-n", str(elf_path)],
         text=True,
         timeout=15,
     )
-    match = re.search(rf"^([0-9a-fA-F]+)\s+\w\s+{re.escape(symbol)}$", symbols, re.M)
-    if match is None:
+    symbols: dict[str, int] = {}
+    for match in re.finditer(r"^([0-9a-fA-F]+)\s+\w\s+(\S+)$", output, re.M):
+        symbols[match.group(2)] = int(match.group(1), 16)
+    return symbols
+
+
+def find_symbol_va(elf_path: Path, nm_exe: Path | str, symbol: str = "signature_base") -> int:
+    symbols = _read_symbols(elf_path, nm_exe)
+    if symbol not in symbols:
         raise ValueError(f"Missing symbol {symbol!r} in {elf_path}")
-    return int(match.group(1), 16)
+    return symbols[symbol]
 
 
 def create_corrupt_elf(
@@ -142,11 +149,37 @@ def create_corrupt_elf(
     va_offset: int = 8,
     bit_mask: int = 1,
 ) -> dict:
-    """Create a 1-bit mutated control ELF at `signature_base + va_offset`."""
-    sig_base = find_symbol_va(src_elf, nm_exe, "signature_base")
-    target_va = sig_base + va_offset
+    """Create a 1-bit mutated control ELF inside the checked signature region.
+
+    Targets `signature_base + va_offset` when the ELF has regular signature
+    entries beyond `va_offset`. For trap-only privileged tests whose checked
+    regular signature ends at or before `va_offset` (`final_sig_offset <= va_offset`),
+    falls back to the first checked trap signature word at `trap_sigptr`.
+    """
+    symbols = _read_symbols(src_elf, nm_exe)
+    if "signature_base" not in symbols:
+        raise ValueError(f"Missing symbol 'signature_base' in {src_elf}")
     data = bytearray(src_elf.read_bytes())
-    file_offset = va_to_elf_file_offset(bytes(data), target_va)
+    raw = bytes(data)
+
+    target_va = symbols["signature_base"] + va_offset
+    final_sig_va = symbols.get("final_sig_offset")
+    trap_sig_va = symbols.get("trap_sigptr")
+    if final_sig_va is not None and trap_sig_va is not None:
+        final_sig_off = va_to_elf_file_offset(raw, final_sig_va)
+        if final_sig_off + 8 <= len(raw):
+            regular_sig_bytes = struct.unpack_from("<Q", raw, final_sig_off)[0]
+            if regular_sig_bytes <= va_offset:
+                final_trap_va = symbols.get("final_trap_sig_offset")
+                trap_sig_bytes = 1
+                if final_trap_va is not None:
+                    final_trap_off = va_to_elf_file_offset(raw, final_trap_va)
+                    if final_trap_off + 8 <= len(raw):
+                        trap_sig_bytes = struct.unpack_from("<Q", raw, final_trap_off)[0]
+                if trap_sig_bytes > 0:
+                    target_va = trap_sig_va
+
+    file_offset = va_to_elf_file_offset(raw, target_va)
     before = data[file_offset]
     data[file_offset] ^= bit_mask
     after = data[file_offset]
@@ -172,7 +205,9 @@ def run_sim_elf(
     pmp_entries: int | None = None,
     svinval: bool | None = None,
     svnapot: bool | None = None,
+    svade: bool | None = None,
     svadu: bool | None = None,
+    hypervisor: bool | None = None,
     max_cycles: int,
     timeout_s: int,
     diag_prefix: Path | None = None,
@@ -198,8 +233,12 @@ def run_sim_elf(
         command.append("--svnapot")
     elif svnapot is False and isa_profile == "rva23s64":
         command.append("--svnapot=false")
+    if svade is not None:
+        command.append(f"--svade={str(svade).lower()}")
     if svadu is not None:
         command.append(f"--svadu={str(svadu).lower()}")
+    if hypervisor is not None:
+        command.append(f"--hypervisor={str(hypervisor).lower()}")
     timed_out = False
     try:
         completed = subprocess.run(command, capture_output=True, text=True, timeout=timeout_s)

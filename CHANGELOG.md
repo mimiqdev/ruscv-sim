@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Milestone 5-B (ACT4 `H` Closure):** Added five zero-exclusion `--isa rva23s64` ACT4 `0c9b3c9` + Sail `0.17.1` Hypervisor 1.0 selections (`h-sv` 196/196, `h-svinval` 6/6, `h-svnapot` 15/15, `h-svpbmt` 18/18, `h-svadu` 18/18 — 253/253 passing, covering all 78 RV64 `H` tests listed in `docs/dev-plan.md` plus 14 `Sv_HSm`/`Sv_HZicbo` tests, bringing total ACT4 compliance to 1,228/1,228 across 24 selections), hypervisor- and `Smstateen`/`Ssstateen`-aware UDB/Sail config generation, trap-only corrupt-ELF negative-control handling in `scripts/act4/accounting.py`, workflow choices in `.github/workflows/act4-compliance.yml`, and runner unit tests in `scripts/act4/test_act4_runner.py`.
 - **Milestone 5-A (`Svade` + `Svadu`):** `rva23s64` defaults to A/D page faults, including VS-stage and G-stage translation. `--svadu` exposes guest-controlled hardware updates via `menvcfg.ADUE` and `henvcfg.ADUE`; `--svade=false` with `Svadu` off restores unconditional hardware updates. Other presets retain their defaults. Added the ACT4 `svade` and `svadu` selections.
 
 - **RVA23 Roadmap Closure (`--isa rva23u64` & `--isa rva23s64`, Milestones 1–4, PRs #308–#316)**
