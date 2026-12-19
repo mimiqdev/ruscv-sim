@@ -1,24 +1,28 @@
 #!/usr/bin/env bash
 # Milestone 8-B end-to-end verification for `ruscv-ref-soc`:
-#   Session 1 (one continuous run across 3 full resets):
+#   Session 1 (one continuous run across 3 full resets, with crg-syscon MMIO trace):
 #     1. Cold POR boot at 0x0001_0000 -> BootROM -> OpenSBI v1.9 fw_dynamic ->
 #        4-hart Alpine linux-lts-6.12.120-r0 SMP (4 online sv57 CPUs, timers/IPIs),
 #        out-of-tree ruscv_ref_dma.ko (vermagic matching Alpine APK reference .ko)
-#        executing COPY / XOR_KEY / CRC32_COPY DMA transfers with verified PLIC
-#        IRQ 16 increments (>= 3) in /proc/interrupts, then warm reboot -f.
-#     2. Warm SW_RESET re-entry: BootROM prints reset_cause=SW_RESET & mtime reset,
-#        Linux verifies RESET_CAUSE == 0x2, arms CrgSyscon hardware watchdog, and
-#        spins until WDT expires.
-#     3. Watchdog WDT_RESET re-entry: BootROM prints reset_cause=WDT_RESET & mtime
-#        reset, Linux verifies RESET_CAUSE == 0x3, and performs clean poweroff -f
-#        (exit code 0).
+#        executing COPY / XOR_KEY / CRC32_COPY DMA transfers with verified IEEE
+#        CRC32 triplet and PLIC IRQ 16 increments (>= 3) in /proc/interrupts,
+#        then warm reboot -f.
+#     2. Warm SW_RESET re-entry: BootROM prints reset_cause=SW_RESET (0x2) & tight
+#        mtime reset, simulator crg-syscon trace proves monotonic virtual_time
+#        with reset CLINT.mtime, Linux verifies RESET_CAUSE == 0x2, arms CrgSyscon
+#        hardware watchdog, and spins until WDT expires.
+#     3. Watchdog WDT_RESET re-entry: BootROM prints reset_cause=WDT_RESET (0x3) &
+#        tight mtime reset, simulator crg-syscon trace proves monotonic virtual_time
+#        with reset CLINT.mtime, Linux verifies RESET_CAUSE == 0x3, and performs
+#        clean poweroff -f (exit code 0).
 #   Session 2 (deterministic interactive input record & replay on ruscv-ref-soc):
 #     Records a UART command session checking RESET_CAUSE, loading ruscv_ref_dma.ko,
-#     and reading /proc/interrupts, replays twice with --replay-inputs, and asserts
-#     record == replay1 == replay2 byte-identical.
+#     and reading /proc/interrupts, replays twice with --replay-inputs, validates
+#     real exit status + un-echoable completion marker + CRC triplet + PLIC IRQ row,
+#     and asserts record == replay1 == replay2 byte-identical.
 #
-# Supports `--validate-log <path>` to run only the strict log validator
-# (for negative testing against synthetic failing logs).
+# Supports `--validate-log <path> [--validate-trace <trace.jsonl>]` to run only
+# the strict validator (for negative testing against synthetic failing logs/traces).
 #
 # Reuses ONLY already-pinned artifacts (zero new pin changes).
 # All build/temp state stays under $PWD/target/ (never /tmp).
@@ -26,102 +30,225 @@
 set -euo pipefail
 
 validate_ref_soc_log() {
-    python3 - "$1" <<'PY'
-import pathlib, re, sys
+    local log_path="$1"
+    local trace_path="${2:-}"
+    python3 - "$log_path" "$trace_path" <<'PY'
+import json, pathlib, re, sys
+
+EXPECTED_CRC_COPY = 0x401175E6
+EXPECTED_CRC_XOR = 0x44F7520D
+EXPECTED_CRC32 = 0x3814F010
+EXPECTED_CAUSES = [("POR", 1), ("SW_RESET", 2), ("WDT_RESET", 3)]
+MAX_ROM_MTIME = 0x1000
+MIN_LINUX_MTIME = 0x10000
+DMA_IRQ_ROW_RE = re.compile(
+    r"^\s*(\d+):\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+SiFive PLIC\s+16\b.*\bruscv-ref-dma\b"
+)
 
 def require(cond: bool, msg: str) -> None:
     if not cond:
         raise SystemExit(f"ERROR: {msg}")
 
+def find_unique_index(lines: list[str], target: str, label: str) -> int:
+    hits = [i for i, l in enumerate(lines) if l == target]
+    require(len(hits) == 1, f"expected exactly 1 {label} line ({target!r}), got {len(hits)}")
+    return hits[0]
+
+def find_unique_regex(lines: list[str], pattern: str, label: str) -> tuple[int, re.Match[str]]:
+    rx = re.compile(pattern)
+    hits = [(i, m) for i, l in enumerate(lines) if (m := rx.fullmatch(l))]
+    require(len(hits) == 1, f"expected exactly 1 {label} line, got {len(hits)}")
+    return hits[0]
+
+def check_common_failures(lines: list[str]) -> None:
+    for bad in (
+        "REF_SOC_FAIL",
+        "BOOTROM_FAIL",
+        "BootROM] ERROR:",
+        "insmod: can't insert",
+        "Kernel panic",
+        "Oops:",
+        "BUG:",
+        "CRC32 mismatch",
+        "dst mismatch",
+        "DMA completion timeout",
+        "unexpected DMA status",
+        "unexpected DEV_ID",
+        "src buffer corrupted",
+        "disagrees about version",
+        "Invalid module format",
+        "Exec format error",
+    ):
+        hits = [l for l in lines if bad in l]
+        require(not hits, f"log contains failure marker {bad!r}: {hits[:3]}")
+
 text = pathlib.Path(sys.argv[1]).read_text(errors="replace").replace("\r", "")
 lines = text.splitlines()
+trace_path = sys.argv[2]
 
-for bad in (
-    "REF_SOC_FAIL",
-    "BootROM] ERROR:",
-    "Kernel panic",
-    "Oops:",
-    "BUG:",
-    "CRC32 mismatch",
-    "dst mismatch",
-    "DMA completion timeout",
-    "unexpected DMA status",
-    "unexpected DEV_ID",
-    "src buffer corrupted",
-    "disagrees about version",
-    "Invalid module format",
-    "Exec format error",
-):
-    hits = [l for l in lines if bad in l]
-    require(not hits, f"log contains failure marker {bad!r}: {hits[:3]}")
+check_common_failures(lines)
 
-require("Status:     SUCCESS" in lines, "simulator did not exit with Status: SUCCESS")
+exit_idx = find_unique_index(lines, "Exit Code:  0", "Exit Code: 0")
+status_idx = find_unique_index(lines, "Status:     SUCCESS", "Status: SUCCESS")
+require(exit_idx < status_idx, f"Exit Code line ({exit_idx}) must precede Status line ({status_idx})")
 
-# 1. Parse BootROM banners across POR -> SW_RESET -> WDT_RESET
+# 1. Parse BootROM banners across POR -> SW_RESET -> WDT_RESET (both symbolic AND numeric).
 banner_re = re.compile(
     r"^\[BootROM\] ruscv-ref-soc reset_cause=(POR|SW_RESET|WDT_RESET) \((0x[0-9a-f]+)\) straps=(0x[0-9a-f]+) mtime=(0x[0-9a-f]+)$"
 )
-banners = [m for l in lines if (m := banner_re.match(l))]
+banner_hits = [(i, m) for i, l in enumerate(lines) if (m := banner_re.match(l))]
 require(
-    len(banners) == 3,
-    f"expected exactly 3 BootROM banners (POR, SW_RESET, WDT_RESET), got {len(banners)}: {[b.group(0) for b in banners]}",
+    len(banner_hits) == 3,
+    f"expected exactly 3 BootROM banners (POR, SW_RESET, WDT_RESET), got {len(banner_hits)}: {[m.group(0) for _, m in banner_hits]}",
 )
-causes = [b.group(1) for b in banners]
-require(causes == ["POR", "SW_RESET", "WDT_RESET"], f"unexpected reset cause sequence: {causes}")
-straps = [int(b.group(3), 16) for b in banners]
+banner_idxs = [i for i, _ in banner_hits]
+causes = [(m.group(1), int(m.group(2), 16)) for _, m in banner_hits]
+require(
+    causes == EXPECTED_CAUSES,
+    f"unexpected reset cause sequence (symbolic, numeric): {causes} != {EXPECTED_CAUSES}",
+)
+straps = [int(m.group(3), 16) for _, m in banner_hits]
 require(all(s == 0x4 for s in straps), f"expected straps=0x4 on all 3 boots, got {[hex(s) for s in straps]}")
-rom_mtimes = [int(b.group(4), 16) for b in banners]
-require(rom_mtimes[0] < 1_000_000, f"POR BootROM mtime unexpectedly high: {rom_mtimes[0]}")
+rom_mtimes = [int(m.group(4), 16) for _, m in banner_hits]
+for idx, mt in enumerate(rom_mtimes, start=1):
+    require(
+        0 < mt < MAX_ROM_MTIME,
+        f"Boot {idx} BootROM mtime {hex(mt)} out of tight reset range (0, {hex(MAX_ROM_MTIME)})",
+    )
 
-# Check OpenSBI banners for all 3 boots
-opensbi_count = sum(1 for l in lines if "OpenSBI v1.9" in l)
-require(opensbi_count == 3, f"expected 3 OpenSBI v1.9 banners across 3 boots, got {opensbi_count}")
-hart4_count = sum(1 for l in lines if "Platform HART Count         : 4" in l)
-require(hart4_count == 3, f"expected 3 'Platform HART Count : 4' lines, got {hart4_count}")
+# Check OpenSBI banners and hart counts (one per boot).
+opensbi_idxs = [i for i, l in enumerate(lines) if "OpenSBI v1.9" in l]
+require(len(opensbi_idxs) == 3, f"expected 3 OpenSBI v1.9 banners across 3 boots, got {len(opensbi_idxs)}")
+hart4_idxs = [i for i, l in enumerate(lines) if "Platform HART Count         : 4" in l]
+require(len(hart4_idxs) == 3, f"expected 3 'Platform HART Count : 4' lines, got {len(hart4_idxs)}")
 
-# 2. Boot 1 (POR) checks
-require("=== REF-SOC-BOOT1-POR ===" in lines, "missing Boot 1 POR marker")
-require("BOOT1_RESET_CAUSE=0x00000001" in lines, "Boot 1 RESET_CAUSE != 0x00000001 (POR)")
-m_b1_mt = [m for l in lines if (m := re.fullmatch(r"BOOT1_MTIME=(0x[0-9a-f]+)", l))]
-require(len(m_b1_mt) == 1, f"expected 1 BOOT1_MTIME line, got {len(m_b1_mt)}")
-boot1_linux_mtime = int(m_b1_mt[0].group(1), 16)
-require(boot1_linux_mtime > rom_mtimes[0], f"Boot 1 mtime did not advance ({boot1_linux_mtime} <= {rom_mtimes[0]})")
+# 2. Locate exact section markers and enforce strict chronological boot ordering.
+b1_idx = find_unique_index(lines, "=== REF-SOC-BOOT1-POR ===", "Boot 1 POR marker")
+b1_cause_idx = find_unique_index(lines, "BOOT1_RESET_CAUSE=0x00000001", "BOOT1_RESET_CAUSE=0x00000001")
+b1_mt_idx, b1_mt_m = find_unique_regex(lines, r"BOOT1_MTIME=(0x[0-9a-f]+)", "BOOT1_MTIME")
+boot1_linux_mtime = int(b1_mt_m.group(1), 16)
+require(
+    boot1_linux_mtime > MIN_LINUX_MTIME,
+    f"Boot 1 Linux mtime {hex(boot1_linux_mtime)} did not advance past {hex(MIN_LINUX_MTIME)}",
+)
 
-# /proc/cpuinfo (4 online sv57 CPUs)
-require("=== CPUINFO-BEGIN ===" in lines and "=== CPUINFO-END ===" in lines, "missing CPUINFO delimiters")
-c0 = lines.index("=== CPUINFO-BEGIN ===")
-c1 = lines.index("=== CPUINFO-END ===")
-require(c0 < c1, "CPUINFO delimiters out of order")
+c0 = find_unique_index(lines, "=== CPUINFO-BEGIN ===", "CPUINFO-BEGIN")
+c1 = find_unique_index(lines, "=== CPUINFO-END ===", "CPUINFO-END")
+d0 = find_unique_index(lines, "=== DMA-DMESG-BEGIN ===", "DMA-DMESG-BEGIN")
+d1 = find_unique_index(lines, "=== DMA-DMESG-END ===", "DMA-DMESG-END")
+i0 = find_unique_index(lines, "=== IRQ-BOOT1-BEGIN ===", "IRQ-BOOT1-BEGIN")
+i1 = find_unique_index(lines, "=== IRQ-BOOT1-END ===", "IRQ-BOOT1-END")
+
+b2_idx = find_unique_index(lines, "=== REF-SOC-BOOT2-SW-RESET ===", "Boot 2 SW_RESET marker")
+b2_cause_idx = find_unique_index(lines, "BOOT2_RESET_CAUSE=0x00000002", "BOOT2_RESET_CAUSE=0x00000002")
+b2_mt_idx, b2_mt_m = find_unique_regex(lines, r"BOOT2_MTIME=(0x[0-9a-f]+)", "BOOT2_MTIME")
+b2_wdt_idx = find_unique_index(lines, "BOOT2_WDT_ARMED=1", "BOOT2_WDT_ARMED=1")
+boot2_linux_mtime = int(b2_mt_m.group(1), 16)
+require(
+    boot2_linux_mtime > MIN_LINUX_MTIME,
+    f"Boot 2 Linux mtime {hex(boot2_linux_mtime)} did not advance past {hex(MIN_LINUX_MTIME)}",
+)
+
+b3_idx = find_unique_index(lines, "=== REF-SOC-BOOT3-WDT-RESET ===", "Boot 3 WDT_RESET marker")
+b3_cause_idx = find_unique_index(lines, "BOOT3_RESET_CAUSE=0x00000003", "BOOT3_RESET_CAUSE=0x00000003")
+b3_mt_idx, b3_mt_m = find_unique_regex(lines, r"BOOT3_MTIME=(0x[0-9a-f]+)", "BOOT3_MTIME")
+poff_idx = find_unique_index(lines, "=== REF-SOC-POWEROFF ===", "REF-SOC-POWEROFF")
+boot3_linux_mtime = int(b3_mt_m.group(1), 16)
+require(
+    boot3_linux_mtime > MIN_LINUX_MTIME,
+    f"Boot 3 Linux mtime {hex(boot3_linux_mtime)} did not advance past {hex(MIN_LINUX_MTIME)}",
+)
+
+ordered = [
+    ("boot1_banner", banner_idxs[0]),
+    ("boot1_opensbi", opensbi_idxs[0]),
+    ("boot1_hart4", hart4_idxs[0]),
+    ("boot1_marker", b1_idx),
+    ("boot1_cause", b1_cause_idx),
+    ("boot1_mtime", b1_mt_idx),
+    ("cpuinfo_begin", c0),
+    ("cpuinfo_end", c1),
+    ("dma_begin", d0),
+    ("dma_end", d1),
+    ("irq_begin", i0),
+    ("irq_end", i1),
+    ("boot2_banner", banner_idxs[1]),
+    ("boot2_opensbi", opensbi_idxs[1]),
+    ("boot2_hart4", hart4_idxs[1]),
+    ("boot2_marker", b2_idx),
+    ("boot2_cause", b2_cause_idx),
+    ("boot2_mtime", b2_mt_idx),
+    ("boot2_wdt", b2_wdt_idx),
+    ("boot3_banner", banner_idxs[2]),
+    ("boot3_opensbi", opensbi_idxs[2]),
+    ("boot3_hart4", hart4_idxs[2]),
+    ("boot3_marker", b3_idx),
+    ("boot3_cause", b3_cause_idx),
+    ("boot3_mtime", b3_mt_idx),
+    ("poweroff_marker", poff_idx),
+    ("exit_code_0", exit_idx),
+    ("status_success", status_idx),
+]
+for (name_a, idx_a), (name_b, idx_b) in zip(ordered, ordered[1:]):
+    require(
+        idx_a < idx_b,
+        f"out-of-order log sections: {name_a} (line {idx_a + 1}) must precede {name_b} (line {idx_b + 1})",
+    )
+
+# Also verify CLINT.mtime dropped sharply across both reset boundaries.
+require(
+    rom_mtimes[1] < boot1_linux_mtime,
+    f"CLINT.mtime did not reset across SW_RESET (boot2_rom={rom_mtimes[1]} >= boot1_linux={boot1_linux_mtime})",
+)
+require(
+    rom_mtimes[2] < boot2_linux_mtime,
+    f"CLINT.mtime did not reset across WDT_RESET (boot3_rom={rom_mtimes[2]} >= boot2_linux={boot2_linux_mtime})",
+)
+
+# 3. /proc/cpuinfo (4 online sv57 CPUs)
 cpuinfo = "\n".join(lines[c0 + 1:c1])
 procs = re.findall(r"^processor\s*:\s*(\d+)$", cpuinfo, re.M)
 mmus = re.findall(r"^mmu\s*:\s*(\S+)$", cpuinfo, re.M)
 require(procs == ["0", "1", "2", "3"], f"expected 4 processors 0..3, got {procs}")
 require(mmus == ["sv57"] * 4, f"expected sv57 on all 4 CPUs, got {mmus}")
 
-# DMA kmod self-test
-require("=== DMA-DMESG-BEGIN ===" in lines and "=== DMA-DMESG-END ===" in lines, "missing DMA-DMESG delimiters")
-d0 = lines.index("=== DMA-DMESG-BEGIN ===")
-d1 = lines.index("=== DMA-DMESG-END ===")
-require(d0 < d1, "DMA-DMESG delimiters out of order")
+# 4. DMA kmod self-test with exact IEEE CRC32 triplet (validate block AND every SELFTEST PASS line).
 dma_block = "\n".join(lines[d0 + 1:d1])
-selftest_m = re.search(
-    r"ruscv_ref_dma: SELFTEST PASS dev_id=0x5256444d version=0x00010000 transfers=3 xfer_count=(\d+) irqs=(\d+) virq=(\d+) crc_copy=(0x[0-9a-f]+) crc_xor=(0x[0-9a-f]+) crc32=(0x[0-9a-f]+)",
-    dma_block,
+selftest_re = re.compile(
+    r"ruscv_ref_dma: SELFTEST PASS dev_id=0x5256444d version=0x00010000 transfers=3 xfer_count=(\d+) irqs=(\d+) virq=(\d+) crc_copy=(0x[0-9a-f]+) crc_xor=(0x[0-9a-f]+) crc32=(0x[0-9a-f]+)"
 )
+selftest_m = selftest_re.search(dma_block)
 require(selftest_m is not None, f"missing ruscv_ref_dma SELFTEST PASS line in:\n{dma_block}")
+for where, src_lines in (("DMA-DMESG block", lines[d0 + 1:d1]), ("full log", lines)):
+    for l in src_lines:
+        if "ruscv_ref_dma: SELFTEST PASS" in l:
+            m = selftest_re.search(l)
+            require(m is not None, f"malformed ruscv_ref_dma SELFTEST PASS line in {where}: {l}")
+            cc, cx, c3 = int(m.group(4), 16), int(m.group(5), 16), int(m.group(6), 16)
+            require(
+                (cc, cx, c3) == (EXPECTED_CRC_COPY, EXPECTED_CRC_XOR, EXPECTED_CRC32),
+                f"unexpected DMA CRC32 triplet in {where}: ({hex(cc)}, {hex(cx)}, {hex(c3)})",
+            )
+            require(int(m.group(1)) >= 3 and int(m.group(2)) >= 3, f"bad DMA counts in {where}: {l}")
+            require(int(m.group(3)) == int(selftest_m.group(3)), f"inconsistent DMA virq in {where}: {l}")
 xfer_count = int(selftest_m.group(1))
 irq_count = int(selftest_m.group(2))
 dma_virq = int(selftest_m.group(3))
+crc_copy = int(selftest_m.group(4), 16)
+crc_xor = int(selftest_m.group(5), 16)
+crc32 = int(selftest_m.group(6), 16)
 require(xfer_count >= 3, f"expected xfer_count >= 3, got {xfer_count}")
 require(irq_count >= 3, f"expected irqs >= 3, got {irq_count}")
+require(
+    (crc_copy, crc_xor, crc32) == (EXPECTED_CRC_COPY, EXPECTED_CRC_XOR, EXPECTED_CRC32),
+    f"unexpected DMA CRC32 triplet: ({hex(crc_copy)}, {hex(crc_xor)}, {hex(crc32)}) "
+    f"!= ({hex(EXPECTED_CRC_COPY)}, {hex(EXPECTED_CRC_XOR)}, {hex(EXPECTED_CRC32)})",
+)
 
-# /proc/interrupts: timers, IPIs, and ruscv-ref-dma (hwirq 16)
-require("=== IRQ-BOOT1-BEGIN ===" in lines and "=== IRQ-BOOT1-END ===" in lines, "missing IRQ-BOOT1 delimiters")
-i0 = lines.index("=== IRQ-BOOT1-BEGIN ===")
-i1 = lines.index("=== IRQ-BOOT1-END ===")
-require(i0 < i1, "IRQ-BOOT1 delimiters out of order")
+# 5. /proc/interrupts: timers, IPIs, and strict ruscv-ref-dma (hwirq 16) row.
+irq_block_lines = lines[i0 + 1:i1]
 irq_rows = {}
-for l in lines[i0 + 1:i1]:
+for l in irq_block_lines:
     if re.match(r"^\s*(\d+|IPI\d+):", l):
         parts = l.split()
         irq_rows[l.strip()] = [int(x) for x in parts[1:5]]
@@ -140,51 +267,272 @@ require(
     all(a + b > 0 for a, b in zip(ipi_resched, ipi_call)),
     f"expected non-zero IPIs on all 4 CPUs: resched={ipi_resched} call={ipi_call}",
 )
-dma_row_text, dma_irq_counts = find_row("ruscv-ref-dma")
+dma_row_matches = [(l.strip(), m) for l in irq_block_lines if (m := DMA_IRQ_ROW_RE.match(l))]
+require(
+    len(dma_row_matches) == 1,
+    f"expected exactly 1 strict SiFive PLIC 16 ruscv-ref-dma row, got {len(dma_row_matches)}: {[t for t, _ in dma_row_matches]}",
+)
+dma_row_text, dma_row_m = dma_row_matches[0]
+row_virq = int(dma_row_m.group(1))
+dma_irq_counts = [int(dma_row_m.group(g)) for g in (2, 3, 4, 5)]
+require(row_virq == dma_virq, f"DMA virq mismatch: /proc/interrupts has {row_virq}, dmesg reported {dma_virq}")
 require(sum(dma_irq_counts) >= 3, f"expected ruscv-ref-dma IRQ count >= 3, got {dma_irq_counts}")
-require(f" {dma_virq} " in dma_row_text or dma_row_text.startswith(f"{dma_virq}:"), f"DMA virq mismatch: {dma_row_text}")
-require(re.search(r"PLIC\s+16\b", dma_row_text) is not None, f"expected PLIC hwirq 16 in row: {dma_row_text}")
 
-# 3. Boot 2 (SW_RESET) checks
-require("=== REF-SOC-BOOT2-SW-RESET ===" in lines, "missing Boot 2 SW_RESET marker")
-require("BOOT2_RESET_CAUSE=0x00000002" in lines, "Boot 2 RESET_CAUSE != 0x00000002 (SW_RESET)")
-require("BOOT2_WDT_ARMED=1" in lines, "missing BOOT2_WDT_ARMED=1 marker")
-m_b2_mt = [m for l in lines if (m := re.fullmatch(r"BOOT2_MTIME=(0x[0-9a-f]+)", l))]
-require(len(m_b2_mt) == 1, f"expected 1 BOOT2_MTIME line, got {len(m_b2_mt)}")
-boot2_linux_mtime = int(m_b2_mt[0].group(1), 16)
-require(
-    rom_mtimes[1] < boot1_linux_mtime,
-    f"CLINT.mtime did not reset across SW_RESET (boot2_rom={rom_mtimes[1]} >= boot1_linux={boot1_linux_mtime})",
-)
+# 6. Optional/full-gate simulator-side crg-syscon trace verification:
+#    proves preserved monotonic virtual_time AND reset CLINT.mtime across BOTH
+#    SW_RESET and WDT_RESET boundaries.
+trace_summary = None
+if trace_path:
+    raw_lines = [l for l in pathlib.Path(trace_path).read_text().splitlines() if l.strip()]
+    require(len(raw_lines) > 0, f"crg-syscon trace {trace_path!r} is empty")
+    records = [json.loads(l) for l in raw_lines]
+    prev_vt = -1
+    for idx, rec in enumerate(records):
+        require(rec.get("device") == "crg-syscon", f"trace record {idx} device != 'crg-syscon': {rec}")
+        require(rec.get("status") == "Ok", f"trace record {idx} status != 'Ok': {rec}")
+        vt = rec.get("virtual_time")
+        mt = rec.get("mtime")
+        require(isinstance(vt, int) and isinstance(mt, int), f"trace record {idx} missing int virtual_time/mtime: {rec}")
+        require(
+            vt >= prev_vt,
+            f"simulator virtual_time regressed at trace record {idx}: {vt} < {prev_vt} ({rec})",
+        )
+        prev_vt = vt
 
-# 4. Boot 3 (WDT_RESET) checks
-require("=== REF-SOC-BOOT3-WDT-RESET ===" in lines, "missing Boot 3 WDT_RESET marker")
-require("BOOT3_RESET_CAUSE=0x00000003" in lines, "Boot 3 RESET_CAUSE != 0x00000003 (WDT_RESET)")
-require("=== REF-SOC-POWEROFF ===" in lines, "missing REF-SOC-POWEROFF marker")
-m_b3_mt = [m for l in lines if (m := re.fullmatch(r"BOOT3_MTIME=(0x[0-9a-f]+)", l))]
-require(len(m_b3_mt) == 1, f"expected 1 BOOT3_MTIME line, got {len(m_b3_mt)}")
-boot3_linux_mtime = int(m_b3_mt[0].group(1), 16)
-require(
-    rom_mtimes[2] < boot2_linux_mtime,
-    f"CLINT.mtime did not reset across WDT_RESET (boot3_rom={rom_mtimes[2]} >= boot2_linux={boot2_linux_mtime})",
-)
+    rom_cause_reads = [
+        rec for rec in records
+        if rec.get("offset") == "0xc"
+        and rec.get("access") == "Read"
+        and rec.get("privilege") == "Machine"
+    ]
+    require(
+        len(rom_cause_reads) == 3,
+        f"expected exactly 3 Machine-mode BootROM RESET_CAUSE reads in trace, got {len(rom_cause_reads)}",
+    )
+    read_causes = [int(r["value"], 16) for r in rom_cause_reads]
+    require(read_causes == [1, 2, 3], f"trace RESET_CAUSE read sequence {read_causes} != [1, 2, 3]")
 
-print(f"    BootROM banners:  {causes} (straps={[hex(s) for s in straps]}, rom_mtimes={[hex(m) for m in rom_mtimes]})")
+    reboot_writes = [
+        rec for rec in records
+        if rec.get("offset") == "0x4"
+        and rec.get("access") == "Write"
+        and int(rec["value"], 16) == 0x7777
+    ]
+    require(len(reboot_writes) == 1, f"expected 1 SYSCON_REBOOT (0x7777) write in trace, got {len(reboot_writes)}")
+
+    wdt_enable_writes = [
+        rec for rec in records
+        if rec.get("offset") == "0x20"
+        and rec.get("access") == "Write"
+        and (int(rec["value"], 16) & 1) == 1
+    ]
+    require(len(wdt_enable_writes) == 1, f"expected 1 WDT_CTRL enable write in trace, got {len(wdt_enable_writes)}")
+
+    poweroff_writes = [
+        rec for rec in records
+        if rec.get("offset") == "0x0"
+        and rec.get("access") == "Write"
+        and int(rec["value"], 16) == 0x5555
+    ]
+    require(len(poweroff_writes) == 1, f"expected 1 SYSCON_POWEROFF (0x5555) write in trace, got {len(poweroff_writes)}")
+
+    r1, r2, r3 = rom_cause_reads
+    w_reb = reboot_writes[0]
+    w_wdt = wdt_enable_writes[0]
+    w_poff = poweroff_writes[0]
+
+    seq_chain = [r1["seq"], w_reb["seq"], r2["seq"], w_wdt["seq"], r3["seq"], w_poff["seq"]]
+    require(seq_chain == sorted(seq_chain) and len(set(seq_chain)) == 6, f"trace seq out of order: {seq_chain}")
+
+    # Boot 1 POR: both virtual_time and mtime start near 0.
+    require(r1["virtual_time"] < MAX_ROM_MTIME, f"Boot 1 ROM virtual_time too high: {r1['virtual_time']}")
+    require(r1["mtime"] < MAX_ROM_MTIME, f"Boot 1 ROM mtime too high: {r1['mtime']}")
+    require(w_reb["virtual_time"] > MIN_LINUX_MTIME, f"Boot 1 reboot virtual_time too low: {w_reb['virtual_time']}")
+    require(w_reb["mtime"] > MIN_LINUX_MTIME, f"Boot 1 reboot mtime too low: {w_reb['mtime']}")
+
+    # SW_RESET boundary: virtual_time strictly preserved & advanced; CLINT.mtime reset near 0.
+    require(
+        r2["virtual_time"] > w_reb["virtual_time"],
+        f"SW_RESET did not preserve monotonic virtual_time: boot2_rom={r2['virtual_time']} <= boot1_reboot={w_reb['virtual_time']}",
+    )
+    require(r2["mtime"] < MAX_ROM_MTIME, f"SW_RESET did not reset CLINT.mtime: boot2_rom={r2['mtime']}")
+    require(
+        r2["virtual_time"] - r2["mtime"] >= w_reb["virtual_time"],
+        f"SW_RESET virtual_time/mtime delta inconsistent: r2_vt={r2['virtual_time']} r2_mt={r2['mtime']} w_reb_vt={w_reb['virtual_time']}",
+    )
+    require(w_wdt["virtual_time"] > r2["virtual_time"] + MIN_LINUX_MTIME, f"Boot 2 WDT arm virtual_time too low: {w_wdt['virtual_time']}")
+    require(w_wdt["mtime"] > MIN_LINUX_MTIME, f"Boot 2 WDT arm mtime too low: {w_wdt['mtime']}")
+
+    # WDT_RESET boundary: virtual_time strictly preserved & advanced; CLINT.mtime reset near 0.
+    require(
+        r3["virtual_time"] > w_wdt["virtual_time"],
+        f"WDT_RESET did not preserve monotonic virtual_time: boot3_rom={r3['virtual_time']} <= boot2_wdt={w_wdt['virtual_time']}",
+    )
+    require(r3["mtime"] < MAX_ROM_MTIME, f"WDT_RESET did not reset CLINT.mtime: boot3_rom={r3['mtime']}")
+    require(
+        r3["virtual_time"] - r3["mtime"] >= w_wdt["virtual_time"],
+        f"WDT_RESET virtual_time/mtime delta inconsistent: r3_vt={r3['virtual_time']} r3_mt={r3['mtime']} w_wdt_vt={w_wdt['virtual_time']}",
+    )
+    require(w_poff["virtual_time"] > r3["virtual_time"] + MIN_LINUX_MTIME, f"Boot 3 poweroff virtual_time too low: {w_poff['virtual_time']}")
+    require(w_poff["mtime"] > MIN_LINUX_MTIME, f"Boot 3 poweroff mtime too low: {w_poff['mtime']}")
+
+    trace_summary = (
+        f"POR(vt={r1['virtual_time']},mt={r1['mtime']}) -> "
+        f"REBOOT(vt={w_reb['virtual_time']},mt={w_reb['mtime']}) -> "
+        f"SW_RESET(vt={r2['virtual_time']},mt={r2['mtime']}) -> "
+        f"WDT_ARM(vt={w_wdt['virtual_time']},mt={w_wdt['mtime']}) -> "
+        f"WDT_RESET(vt={r3['virtual_time']},mt={r3['mtime']}) -> "
+        f"POWEROFF(vt={w_poff['virtual_time']},mt={w_poff['mtime']}) "
+        f"({len(records)} crg-syscon records)"
+    )
+
+print(f"    BootROM banners:  {[c for c, _ in causes]} (codes={[hex(n) for _, n in causes]}, straps={[hex(s) for s in straps]}, rom_mtimes={[hex(m) for m in rom_mtimes]})")
 print(f"    Linux mtimes:     boot1={hex(boot1_linux_mtime)} boot2={hex(boot2_linux_mtime)} boot3={hex(boot3_linux_mtime)}")
+if trace_summary:
+    print(f"    crg-syscon trace: {trace_summary}")
 print(f"    /proc/cpuinfo:    processors={procs} mmu={mmus}")
 print(f"    riscv-timer:      {timer_counts}")
 print(f"    IPI resched/call: {ipi_resched} / {ipi_call}")
-print(f"    ruscv_ref_dma:    xfers={xfer_count} irqs={irq_count} virq={dma_virq} crcs=({selftest_m.group(4)}, {selftest_m.group(5)}, {selftest_m.group(6)})")
+print(f"    ruscv_ref_dma:    xfers={xfer_count} irqs={irq_count} virq={dma_virq} crcs=({hex(crc_copy)}, {hex(crc_xor)}, {hex(crc32)})")
 print(f"    /proc/interrupts: {dma_row_text}")
 PY
 }
 
+validate_replay_log() {
+    python3 - "$1" <<'PY'
+import pathlib, re, sys
+
+EXPECTED_CRC_COPY = 0x401175E6
+EXPECTED_CRC_XOR = 0x44F7520D
+EXPECTED_CRC32 = 0x3814F010
+DMA_IRQ_ROW_RE = re.compile(
+    r"^\s*(\d+):\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+SiFive PLIC\s+16\b.*\bruscv-ref-dma\b"
+)
+
+def require(cond: bool, msg: str) -> None:
+    if not cond:
+        raise SystemExit(f"ERROR: {msg}")
+
+text = pathlib.Path(sys.argv[1]).read_text(errors="replace").replace("\r", "")
+lines = text.splitlines()
+
+for bad in (
+    "REF_SOC_FAIL",
+    "BOOTROM_FAIL",
+    "insmod: can't insert",
+    "Kernel panic",
+    "Oops:",
+    "BUG:",
+):
+    hits = [l for l in lines if bad in l]
+    require(not hits, f"replay log contains failure marker {bad!r}: {hits[:3]}")
+
+require(
+    sum(1 for l in lines if l == "REPLAY_VERIFIED rc=0") == 1,
+    "missing exact standalone 'REPLAY_VERIFIED rc=0' line (not echoed command)",
+)
+require(
+    sum(1 for l in lines if l == "0x00000001") == 1,
+    "missing exact standalone '0x00000001' RESET_CAUSE output line",
+)
+selftest_hits = [
+    m for l in lines
+    if (m := re.search(
+        r"ruscv_ref_dma: SELFTEST PASS dev_id=0x5256444d version=0x00010000 transfers=3 xfer_count=(\d+) irqs=(\d+) virq=(\d+) crc_copy=(0x[0-9a-f]+) crc_xor=(0x[0-9a-f]+) crc32=(0x[0-9a-f]+)",
+        l,
+    ))
+]
+require(len(selftest_hits) == 1, f"expected 1 ruscv_ref_dma SELFTEST PASS line in replay log, got {len(selftest_hits)}")
+sm = selftest_hits[0]
+require(int(sm.group(1)) >= 3, f"replay xfer_count < 3: {sm.group(1)}")
+require(int(sm.group(2)) >= 3, f"replay irqs < 3: {sm.group(2)}")
+dma_virq = int(sm.group(3))
+crcs = (int(sm.group(4), 16), int(sm.group(5), 16), int(sm.group(6), 16))
+require(
+    crcs == (EXPECTED_CRC_COPY, EXPECTED_CRC_XOR, EXPECTED_CRC32),
+    f"replay DMA CRC32 triplet mismatch: {tuple(hex(c) for c in crcs)}",
+)
+
+row_hits = [m for l in lines if (m := DMA_IRQ_ROW_RE.match(l))]
+require(len(row_hits) == 1, f"expected 1 strict SiFive PLIC 16 ruscv-ref-dma row in replay log, got {len(row_hits)}")
+rm = row_hits[0]
+require(int(rm.group(1)) == dma_virq, f"replay DMA virq mismatch: row={rm.group(1)} dmesg={dma_virq}")
+counts = [int(rm.group(g)) for g in (2, 3, 4, 5)]
+require(sum(counts) >= 3, f"replay ruscv-ref-dma IRQ sum < 3: {counts}")
+
+require("Exit Code:  0" in lines, "replay log missing Exit Code: 0")
+require("Status:     SUCCESS" in lines, "replay log missing Status: SUCCESS")
+PY
+}
+
+select_verified_linux_src() {
+    # Verify SHA-256 extraction stamp matching scripts/kvm/build_kvm_artifacts.sh
+    # before reusing any cached Linux source tree.
+    local kvm_src="$KVM_CACHE/build/linux-${LINUX_VER}"
+    local kvm_stamp="$KVM_CACHE/build/linux-${LINUX_VER}.extract.sha256"
+    local local_src="$BUILD_DIR/linux-${LINUX_VER}"
+    local local_stamp="$BUILD_DIR/linux-${LINUX_VER}.extract.sha256"
+
+    if [ -f "$kvm_src/Makefile" ] \
+        && [ -f "$kvm_stamp" ] \
+        && [ "$(cat "$kvm_stamp")" = "$LINUX_SRC_SHA" ]; then
+        printf '%s\n' "$kvm_src"
+        return 0
+    fi
+
+    if [ -f "$local_src/Makefile" ] \
+        && [ -f "$local_stamp" ] \
+        && [ "$(cat "$local_stamp")" = "$LINUX_SRC_SHA" ]; then
+        printf '%s\n' "$local_src"
+        return 0
+    fi
+
+    rm -f "$local_stamp"
+    local extract_tmp
+    extract_tmp="$(mktemp -d "$BUILD_DIR/linux-extract.tmp.XXXXXX")"
+    tar -xJf "$LINUX_SRC_TAR" -C "$extract_tmp"
+    if [ ! -f "$extract_tmp/linux-${LINUX_VER}/Makefile" ]; then
+        rm -rf "$extract_tmp"
+        echo "error: extracted tarball missing linux-${LINUX_VER}/Makefile" >&2
+        return 1
+    fi
+    rm -rf "$local_src"
+    mv "$extract_tmp/linux-${LINUX_VER}" "$local_src"
+    rm -rf "$extract_tmp"
+    local stamp_tmp="${local_stamp}.tmp.$$"
+    printf '%s\n' "$LINUX_SRC_SHA" > "$stamp_tmp"
+    mv -f "$stamp_tmp" "$local_stamp"
+    printf '%s\n' "$local_src"
+}
+
 if [ "${1:-}" = "--validate-log" ]; then
-    if [ $# -ne 2 ]; then
-        echo "usage: $0 --validate-log <path>" >&2
+    log_file="${2:-}"
+    trace_file=""
+    if [ $# -eq 4 ] && [ "$3" = "--validate-trace" ]; then
+        trace_file="$4"
+    elif [ $# -ne 2 ]; then
+        echo "usage: $0 --validate-log <path> [--validate-trace <trace.jsonl>]" >&2
         exit 2
     fi
-    validate_ref_soc_log "$2"
+    validate_ref_soc_log "$log_file" "$trace_file"
+    exit 0
+fi
+
+if [ "${1:-}" = "--validate-replay-log" ]; then
+    if [ $# -ne 2 ]; then
+        echo "usage: $0 --validate-replay-log <path>" >&2
+        exit 2
+    fi
+    validate_replay_log "$2"
+    exit 0
+fi
+
+if [ "${1:-}" = "--select-linux-src" ]; then
+    if [ $# -ne 1 ]; then
+        echo "usage: $0 --select-linux-src" >&2
+        exit 2
+    fi
+    select_verified_linux_src
     exit 0
 fi
 
@@ -304,13 +652,23 @@ PY
 echo "    reference vermagic ($(basename "$REF_KO_GZ")): $REF_VERMAGIC"
 
 # Helper to execute cross-compilation either directly or inside ruscv-sim-kvm-builder:local.
+# Both branches export the exact same environment variables.
 run_cross() {
     local script="$1"
     if command -v riscv64-linux-gnu-gcc >/dev/null 2>&1 \
         && command -v bc >/dev/null 2>&1 \
         && command -v bison >/dev/null 2>&1 \
         && command -v flex >/dev/null 2>&1; then
-        bash -euo pipefail -c "$script"
+        env \
+            "REPO_ROOT=$REPO_ROOT" \
+            "BUILD_DIR=$BUILD_DIR" \
+            "WORKDIR=$WORKDIR" \
+            "KVM_CACHE=$KVM_CACHE" \
+            "LINUX_VER=$LINUX_VER" \
+            "LINUX_SRC_TAR=$LINUX_SRC_TAR" \
+            "LINUX_SRC_SHA=$LINUX_SRC_SHA" \
+            "ALPINE_CONFIG=$ALPINE_CONFIG" \
+            bash -euo pipefail -c "$script"
     else
         docker run --rm \
             -u "$(id -u):$(id -g)" \
@@ -351,23 +709,44 @@ riscv64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror \
     "$REPO_ROOT/scripts/ref_soc/ref_soc_mmio.c" \
     -o "$BUILD_DIR/out/ref_soc_mmio"
 
-# 3. Extract pinned Linux 6.12.120 source if not already available in read-only KVM cache
-LINUX_SRC="$KVM_CACHE/build/linux-${LINUX_VER}"
-if [ ! -f "$LINUX_SRC/Makefile" ]; then
-    LINUX_SRC="$BUILD_DIR/linux-${LINUX_VER}"
-    if [ ! -f "$LINUX_SRC/Makefile" ]; then
-        mkdir -p "$BUILD_DIR/linux-extract"
-        tar -xJf "$LINUX_SRC_TAR" -C "$BUILD_DIR/linux-extract"
-        rm -rf "$LINUX_SRC"
-        mv "$BUILD_DIR/linux-extract/linux-${LINUX_VER}" "$LINUX_SRC"
-        rmdir "$BUILD_DIR/linux-extract"
+# 3. Verify SHA-256 extraction stamp before reusing cached Linux 6.12.120 source.
+KVM_LINUX_SRC="$KVM_CACHE/build/linux-${LINUX_VER}"
+KVM_LINUX_STAMP="$KVM_CACHE/build/linux-${LINUX_VER}.extract.sha256"
+LOCAL_LINUX_SRC="$BUILD_DIR/linux-${LINUX_VER}"
+LOCAL_LINUX_STAMP="$BUILD_DIR/linux-${LINUX_VER}.extract.sha256"
+
+if [ -f "$KVM_LINUX_SRC/Makefile" ] \
+    && [ -f "$KVM_LINUX_STAMP" ] \
+    && [ "$(cat "$KVM_LINUX_STAMP")" = "$LINUX_SRC_SHA" ]; then
+    LINUX_SRC="$KVM_LINUX_SRC"
+elif [ -f "$LOCAL_LINUX_SRC/Makefile" ] \
+    && [ -f "$LOCAL_LINUX_STAMP" ] \
+    && [ "$(cat "$LOCAL_LINUX_STAMP")" = "$LINUX_SRC_SHA" ]; then
+    LINUX_SRC="$LOCAL_LINUX_SRC"
+else
+    rm -f "$LOCAL_LINUX_STAMP"
+    EXTRACT_TMP="$(mktemp -d "$BUILD_DIR/linux-extract.tmp.XXXXXX")"
+    tar -xJf "$LINUX_SRC_TAR" -C "$EXTRACT_TMP"
+    if [ ! -f "$EXTRACT_TMP/linux-${LINUX_VER}/Makefile" ]; then
+        rm -rf "$EXTRACT_TMP"
+        echo "error: extracted tarball missing linux-${LINUX_VER}/Makefile" >&2
+        exit 1
     fi
+    rm -rf "$LOCAL_LINUX_SRC"
+    mv "$EXTRACT_TMP/linux-${LINUX_VER}" "$LOCAL_LINUX_SRC"
+    rm -rf "$EXTRACT_TMP"
+    STAMP_TMP="${LOCAL_LINUX_STAMP}.tmp.$$"
+    printf "%s\n" "$LINUX_SRC_SHA" > "$STAMP_TMP"
+    mv -f "$STAMP_TMP" "$LOCAL_LINUX_STAMP"
+    LINUX_SRC="$LOCAL_LINUX_SRC"
 fi
 
 # 4. Prepare Linux 6.12.120 build tree with Alpine linux-lts-6.12.120-r0 config
-CFG_STAMP="$BUILD_DIR/kobj/.alpine-config.sha256"
-WANT_SHA="$(sha256sum "$ALPINE_CONFIG" | awk "{print \$1}")"
-if [ ! -f "$CFG_STAMP" ] || [ "$(cat "$CFG_STAMP")" != "$WANT_SHA" ] || [ ! -f "$BUILD_DIR/kobj/Module.symvers" ]; then
+#    (stamp includes both Alpine config SHA-256 and verified Linux source SHA-256).
+CFG_STAMP="$BUILD_DIR/kobj/.prepare.stamp"
+CFG_SHA="$(sha256sum "$ALPINE_CONFIG" | awk "{print \$1}")"
+WANT_STAMP="$(printf "linux_src_sha256=%s\nlinux_src=%s\nalpine_config_sha256=%s\n" "$LINUX_SRC_SHA" "$LINUX_SRC" "$CFG_SHA")"
+if [ ! -f "$CFG_STAMP" ] || [ "$(cat "$CFG_STAMP")" != "$WANT_STAMP" ] || [ ! -f "$BUILD_DIR/kobj/Module.symvers" ]; then
     cp "$ALPINE_CONFIG" "$BUILD_DIR/kobj/.config"
     # Disable Alpine build-time signing key generation (MODULE_SIG_FORCE is already off).
     sed -i \
@@ -380,7 +759,7 @@ if [ ! -f "$CFG_STAMP" ] || [ "$(cat "$CFG_STAMP")" != "$WANT_SHA" ] || [ ! -f "
         KERNELRELEASE="6.12.120-0-lts" -j"$(nproc)" modules_prepare >/dev/null
     # Ensure Module.symvers exists (empty is fine when MODVERSIONS=n, external module uses only core symbols).
     : > "$BUILD_DIR/kobj/Module.symvers"
-    printf "%s\n" "$WANT_SHA" > "$CFG_STAMP"
+    printf "%s\n" "$WANT_STAMP" > "$CFG_STAMP"
 fi
 
 # 5. Copy module source to writable build dir and cross-compile out-of-tree .ko
@@ -543,16 +922,19 @@ python3 "$REPO_ROOT/scripts/ref_soc/pack_bootflash.py" \
     --initrd "$WORKDIR/initramfs_lifecycle.cpio.gz" \
     --output "$WORKDIR/bootflash_lifecycle.bin"
 
+CRG_TRACE_JSONL="$WORKDIR/ref_soc_crg_trace.jsonl"
 "$SIM_BIN" run \
     --board ruscv-ref-soc \
     --bootrom "$BOOTROM_BIN" \
     --boot-flash "$WORKDIR/bootflash_lifecycle.bin" \
     --boot-straps 0x4 \
     --cpus 4 --isa rva23s64 --ram-size 128M \
+    --trace-mmio "$CRG_TRACE_JSONL" \
+    --trace-mmio-filter crg-syscon \
     --console --max-cycles 12000000000 < /dev/null > "$WORKDIR/ref_soc_lifecycle.log"
 
-validate_ref_soc_log "$WORKDIR/ref_soc_lifecycle.log"
-echo "    PASS: continuous 3-boot POR -> SW_RESET -> WDT_RESET -> poweroff lifecycle verified"
+validate_ref_soc_log "$WORKDIR/ref_soc_lifecycle.log" "$CRG_TRACE_JSONL"
+echo "    PASS: continuous 3-boot POR -> SW_RESET -> WDT_RESET -> poweroff lifecycle verified (with crg-syscon virtual_time trace)"
 
 # ---------------------------------------------------------------------------
 # Session 2: Deterministic 4-hart interactive record & replay on ruscv-ref-soc
@@ -568,6 +950,13 @@ echo "=== REF-SOC-REPLAY-PROMPT ==="
 read -r CMD
 echo "GOT:[$CMD]"
 eval "$CMD"
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    echo "REF_SOC_FAIL: replay command exited $rc"
+    poweroff -f
+    exit 1
+fi
+printf 'REPLAY_%s rc=%d\n' 'VERIFIED' "$rc"
 poweroff -f
 EOF
 
@@ -605,7 +994,7 @@ while True:
         break
     buf.extend(chunk)
     if not sent and b"=== REF-SOC-REPLAY-PROMPT ===" in buf:
-        p.stdin.write(b"echo REPLAY-OK && ref_soc_mmio r32 0x0010000c && insmod /lib/modules/ruscv_ref_dma.ko && grep ruscv-ref-dma /proc/interrupts\n")
+        p.stdin.write(b"ref_soc_mmio r32 0x0010000c && insmod /lib/modules/ruscv_ref_dma.ko && cat /proc/interrupts\n")
         p.stdin.flush()
         sent = True
 p.wait()
@@ -627,16 +1016,13 @@ for pass in 1 2; do
     cmp "$WORKDIR/replay_rec.log" "$WORKDIR/replay_pass${pass}.log"
 done
 
-grep -q "REPLAY-OK" "$WORKDIR/replay_rec.log"
-grep -q "0x00000001" "$WORKDIR/replay_rec.log"
-grep -q "ruscv_ref_dma: SELFTEST PASS" "$WORKDIR/replay_rec.log"
-grep -q "ruscv-ref-dma" "$WORKDIR/replay_rec.log"
-grep -q "Status:     SUCCESS" "$WORKDIR/replay_rec.log"
+validate_replay_log "$WORKDIR/replay_rec.log"
 REC_CYCLES="$(grep -E '^Cycles:' "$WORKDIR/replay_rec.log" | awk '{print $2}')"
 EVENTS_COUNT="$(python3 -c 'import pathlib, sys; print(sum(1 for l in pathlib.Path(sys.argv[1]).read_text().splitlines() if "\"event\"" in l))' "$REPLAY_LOG")"
 echo "    PASS: record == replay1 == replay2 (byte-identical, $REC_CYCLES turns, $EVENTS_COUNT recorded UART RX events)"
 
-# Preserve last verified logs under target/ref-soc/ for documentation inspection.
+# Preserve last verified logs & trace under target/ref-soc/ for documentation inspection.
 cp -f "$WORKDIR/ref_soc_lifecycle.log" "$BUILD_DIR/out/last-lifecycle.log"
+cp -f "$CRG_TRACE_JSONL" "$BUILD_DIR/out/last-crg-trace.jsonl"
 cp -f "$WORKDIR/replay_rec.log" "$BUILD_DIR/out/last-replay.log"
 echo "==> ALL RUSCV-REF-SOC M8-B CHECKS PASSED"

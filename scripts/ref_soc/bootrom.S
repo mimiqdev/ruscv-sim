@@ -14,7 +14,7 @@
  *      (boot_hart = 0) and a 16-byte (dtb_paddr, fw_dynamic_info_paddr)
  *      shared handoff block at 0x8710_0100.
  *   6. Executes FENCE + FENCE.I and releases secondary harts 1..num_harts-1
- *      (num_harts = straps & 0xff, defaulting to 1 when 0) via CrgSyscon into
+ *      (num_harts = straps & 0xff, validated in 1..=32) via CrgSyscon into
  *      secondary_trampoline.
  *   7. Seeds Hart 0 (a0 = 0, a1 = dtb_paddr, a2 = fw_dynamic_info_paddr) and
  *      jumps to OpenSBI fw_dynamic.bin at 0x8000_0000.
@@ -57,10 +57,16 @@
 .equ FLASH_VER_EXPECTED,      1
 
 .equ DRAM_BASE,               0x80000000
+.equ DRAM_SIZE,               0x08000000          /* 128 MiB */
+.equ INITRD_LOAD_OFF,         0x05000000
+.equ DTB_LOAD_OFF,            0x07000000
+.equ FWDYN_INFO_OFF,          0x07100000
+.equ HANDOFF_END_OFF,         0x07100110          /* 48B fw_dynamic_info + 16B handoff @ +0x100 */
 .equ INITRD_LOAD_ADDR,        0x85000000
 .equ DTB_LOAD_ADDR,           0x87000000
 .equ FWDYN_INFO_ADDR,         0x87100000
 .equ HANDOFF_BLOCK_ADDR,      0x87100100
+.equ MAX_SMP_HARTS,           32
 
 .equ FWDYN_MAGIC,             0x4942534F          /* "OSBI" LE */
 .equ FWDYN_VERSION,           2
@@ -152,8 +158,10 @@ print_cause:
     lwu     s10, FLASH_HDR_KERNEL_SZ(s4)
     lwu     s11, FLASH_HDR_KLOAD_OFF(s4)
 
+    /* Require non-empty OpenSBI, DTB, and kernel payloads. */
     beqz    s6, bad_flash
     beqz    s8, bad_flash
+    beqz    s10, bad_flash
 
     /* Check flash bounds for OpenSBI, DTB, kernel, and initrd. */
     li      t2, FLASH_WINDOW_SIZE
@@ -172,6 +180,100 @@ print_cause:
     add     t0, t3, t4
     bltu    t0, t3, bad_flash
     bgtu    t0, t2, bad_flash
+
+    /* Check kernel destination 8-byte alignment and all DRAM bounds/disjointness
+     * BEFORE copying a single byte. */
+    andi    t0, s11, 7
+    bnez    t0, bad_flash
+
+    li      t2, DRAM_SIZE
+    /* OpenSBI: [0, s6) */
+    bgtu    s6, t2, bad_flash
+    /* Kernel: [s11, s11 + s10) */
+    add     t0, s11, s10
+    bltu    t0, s11, bad_flash
+    bgtu    t0, t2, bad_flash
+    /* DTB: [DTB_LOAD_OFF, DTB_LOAD_OFF + s8) */
+    li      t1, DTB_LOAD_OFF
+    add     t0, t1, s8
+    bltu    t0, t1, bad_flash
+    bgtu    t0, t2, bad_flash
+    /* Handoff: [FWDYN_INFO_OFF, HANDOFF_END_OFF) */
+    li      t0, HANDOFF_END_OFF
+    bgtu    t0, t2, bad_flash
+    /* Initrd (if present): [INITRD_LOAD_OFF, INITRD_LOAD_OFF + t4) */
+    beqz    t4, dram_initrd_bounds_ok
+    li      t1, INITRD_LOAD_OFF
+    add     t0, t1, t4
+    bltu    t0, t1, bad_flash
+    bgtu    t0, t2, bad_flash
+dram_initrd_bounds_ok:
+
+    /* Pairwise disjointness checks (re-read initrd_sz via s4 when needed). */
+    /* OpenSBI vs Kernel */
+    li      a0, 0
+    mv      a1, s6
+    mv      a2, s11
+    add     a3, s11, s10
+    jal     ra, check_disjoint
+    /* OpenSBI vs DTB */
+    li      a0, 0
+    mv      a1, s6
+    li      a2, DTB_LOAD_OFF
+    add     a3, a2, s8
+    jal     ra, check_disjoint
+    /* OpenSBI vs Handoff */
+    li      a0, 0
+    mv      a1, s6
+    li      a2, FWDYN_INFO_OFF
+    li      a3, HANDOFF_END_OFF
+    jal     ra, check_disjoint
+    /* Kernel vs DTB */
+    mv      a0, s11
+    add     a1, s11, s10
+    li      a2, DTB_LOAD_OFF
+    add     a3, a2, s8
+    jal     ra, check_disjoint
+    /* Kernel vs Handoff */
+    mv      a0, s11
+    add     a1, s11, s10
+    li      a2, FWDYN_INFO_OFF
+    li      a3, HANDOFF_END_OFF
+    jal     ra, check_disjoint
+    /* DTB vs Handoff */
+    li      a0, DTB_LOAD_OFF
+    add     a1, a0, s8
+    li      a2, FWDYN_INFO_OFF
+    li      a3, HANDOFF_END_OFF
+    jal     ra, check_disjoint
+    /* Checks involving optional Initrd */
+    lwu     t4, FLASH_HDR_INITRD_SZ(s4)
+    beqz    t4, dram_disjoint_ok
+    /* OpenSBI vs Initrd */
+    li      a0, 0
+    mv      a1, s6
+    li      a2, INITRD_LOAD_OFF
+    add     a3, a2, t4
+    jal     ra, check_disjoint
+    /* Kernel vs Initrd */
+    mv      a0, s11
+    add     a1, s11, s10
+    li      a2, INITRD_LOAD_OFF
+    add     a3, a2, t4
+    jal     ra, check_disjoint
+    /* Initrd vs DTB */
+    li      a0, INITRD_LOAD_OFF
+    add     a1, a0, t4
+    li      a2, DTB_LOAD_OFF
+    add     a3, a2, s8
+    jal     ra, check_disjoint
+    /* Initrd vs Handoff */
+    li      a0, INITRD_LOAD_OFF
+    add     a1, a0, t4
+    li      a2, FWDYN_INFO_OFF
+    li      a3, HANDOFF_END_OFF
+    jal     ra, check_disjoint
+dram_disjoint_ok:
 
     /* 4. Copy payloads from BootFlash into DRAM. */
     add     a0, s4, s5
@@ -246,12 +348,10 @@ skip_initrd:
     fence   rw, rw
     fence.i
 
-    /* 6. Determine num_harts from straps[7:0] (0 defaults to 1) and release 1..N-1. */
+    /* 6. Determine num_harts from straps[7:0] and enforce 1 <= num_harts <= 32. */
     andi    s5, s2, 0xFF
-    bnez    s5, have_harts
-    li      s5, 1
-have_harts:
-    li      t0, 64
+    beqz    s5, bad_harts
+    li      t0, MAX_SMP_HARTS
     bgtu    s5, t0, bad_harts
 
     la      a0, str_jumping
@@ -307,6 +407,14 @@ fail_poweroff:
     sw      t1, CRG_SYSCON_POWEROFF(t0)
 1:  wfi
     j       1b
+
+/* check_disjoint(a0=a_start, a1=a_end, a2=b_start, a3=b_end)
+ * Fails closed to bad_flash if [a0, a1) and [a2, a3) overlap. */
+check_disjoint:
+    bgeu    a0, a3, 1f
+    bgeu    a2, a1, 1f
+    j       bad_flash
+1:  ret
 
 /*
  * copy_mem(src = a0, dst = a1, len = a2)
@@ -433,5 +541,5 @@ str_loaded_initrd:  .asciz " initrd="
 str_jumping:        .asciz "[BootROM] jumping to OpenSBI fw_dynamic @ 0x80000000 (harts="
 str_rparen_nl:      .asciz ")\n"
 str_nl:             .asciz "\n"
-str_err_flash:      .asciz "[BootROM] ERROR: invalid BootFlash header or bounds\n"
-str_err_harts:      .asciz "[BootROM] ERROR: boot_straps hart count out of range (1..64)\n"
+str_err_flash:      .asciz "[BootROM] BOOTROM_FAIL: invalid_flash\n"
+str_err_harts:      .asciz "[BootROM] BOOTROM_FAIL: invalid_harts (expected 1..32)\n"

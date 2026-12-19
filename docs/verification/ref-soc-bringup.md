@@ -15,7 +15,7 @@ All software artifacts reuse the exact existing SHA-256 pins (zero new external 
 
 | Artifact | Purpose | Source Script / Location |
 | --- | --- | --- |
-| Bare-metal RV64 `BootROM` (`1,426` bytes `<= 64 KiB`) | Cold/warm/watchdog entry at `0x0001_0000`, `CrgSyscon` init & strap readout, `BootFlash` loader, `struct fw_dynamic_info`, secondary hart release trampoline | [`scripts/ref_soc/bootrom.S`](../../scripts/ref_soc/bootrom.S), [`scripts/ref_soc/bootrom.ld`](../../scripts/ref_soc/bootrom.ld) |
+| Bare-metal RV64 `BootROM` (`<= 64 KiB`) | Cold/warm/watchdog entry at `0x0001_0000`, `CrgSyscon` init & strap readout (`1 <= num_harts <= 32`), strict `BootFlash` bounds/alignment/disjointness validation, `struct fw_dynamic_info`, secondary hart release trampoline | [`scripts/ref_soc/bootrom.S`](../../scripts/ref_soc/bootrom.S), [`scripts/ref_soc/bootrom.ld`](../../scripts/ref_soc/bootrom.ld) |
 | `BootFlash` packer (`23,603,096` bytes `<= 32 MiB`) | Deterministic 64-byte `RVSFLASH` v1 header and 64-byte-aligned payload packing | [`scripts/ref_soc/pack_bootflash.py`](../../scripts/ref_soc/pack_bootflash.py) |
 | 4-hart Reference SoC Device Tree | Zero-warning `dtc` DTS (`riscv,ndev = <63>`, `/chosen/opensbi-config`, `syscon-poweroff` / `syscon-reboot`, `dma-accel@10010000` IRQ `16`, `boot-flash@20000000`, `4` `sv57` CPUs) | [`docs/platforms/ruscv-ref-soc-4cpu.dts`](../platforms/ruscv-ref-soc-4cpu.dts) |
 | Out-of-tree DMA/IRQ kernel module (`ruscv_ref_dma.ko`) | Binds `ruscv,ref-dma-accel` (`0x1001_0000`, PLIC hwirq `16`), runs `COPY`, `XOR_KEY`, and `CRC32_COPY` DMA transfers with `devm_request_irq()` completion wakeup, verifies every byte & hardware IEEE 802.3 CRC32 | [`scripts/ref_soc/kmod/ruscv_ref_dma.c`](../../scripts/ref_soc/kmod/ruscv_ref_dma.c), [`scripts/ref_soc/kmod/Makefile`](../../scripts/ref_soc/kmod/Makefile) |
@@ -41,32 +41,37 @@ Run from the repository root (all build artifacts stay under `target/ref-soc/` a
 TMPDIR="$PWD/target/tmp" ./scripts/verify_ref_soc.sh
 ```
 
-To run only the strict log validator (including negative testing):
+To run only the strict log (and optional simulator-side `crg-syscon` trace) validator (including negative testing):
 
 ```bash
-./scripts/verify_ref_soc.sh --validate-log target/ref-soc/out/last-lifecycle.log
+./scripts/verify_ref_soc.sh --validate-log target/ref-soc/out/last-lifecycle.log --validate-trace target/ref-soc/out/last-crg-trace.jsonl
 ```
+
+### `--boot-straps`, `--cpus`, and DTB CPU Count
+
+On `ruscv-ref-soc`, the lower byte (`straps[7:0]`) of `--boot-straps` encodes the number of architectural harts (`num_harts`) that `BootROM` releases into OpenSBI. `BootROM` enforces `1 <= num_harts <= 32` (`MAX_SMP_HARTS`) and fails closed with `BOOTROM_FAIL: invalid_harts` and non-zero `SYSCON_POWEROFF` (`0x00013333`) for `0` or values `> 32` without touching unmapped `HART_BOOT_ADDR[h]` registers. Always keep `straps[7:0]`, `--cpus`, and the number of `/cpus/cpu@*` nodes in the DTB equal (e.g., `--boot-straps 0x4 --cpus 4` with `docs/platforms/ruscv-ref-soc-4cpu.dts`).
 
 Cross-compilation uses host `riscv64-linux-gnu-gcc` + kernel build prerequisites when available, or falls back automatically to Docker image `ruscv-sim-kvm-builder:local` (`RUSCV_REF_SOC_DOCKER_IMAGE`).
 
 ## Verified Results
 
-Observed output from `TMPDIR="$PWD/target/tmp" ./scripts/verify_ref_soc.sh` (`feat/m8-b-ref-soc-bringup`):
+Observed output from `TMPDIR="$PWD/target/tmp" ./scripts/verify_ref_soc.sh` (`feat/m8-b-ref-soc-bringup-v2`):
 
 ```text
 reference vermagic (bfq.ko.gz): vermagic=6.12.120-0-lts SMP preempt mod_unload riscv
-bootrom.bin: 1426 bytes
+bootrom.bin: 1702 bytes
 built vermagic (ruscv_ref_dma.ko): vermagic=6.12.120-0-lts SMP preempt mod_unload riscv
-packed .../bootflash_lifecycle.bin: 23603096 bytes (opensbi=277880@0x40, dtb=5864@0x43dc0, kernel=22359552@0x454c0, initrd=959704@0x15982c0)
-    BootROM banners:  ['POR', 'SW_RESET', 'WDT_RESET'] (straps=['0x4', '0x4', '0x4'], rom_mtimes=['0xb', '0xb', '0xb'])
-    Linux mtimes:     boot1=0x188d8cd8 boot2=0x18893d57 boot3=0x188b5170
+packed .../bootflash_lifecycle.bin: 23603094 bytes (opensbi=277880@0x40, dtb=5864@0x43dc0, kernel=22359552@0x454c0, initrd=959702@0x15982c0)
+    BootROM banners:  ['POR', 'SW_RESET', 'WDT_RESET'] (codes=['0x1', '0x2', '0x3'], straps=['0x4', '0x4', '0x4'], rom_mtimes=['0xb', '0xb', '0xb'])
+    Linux mtimes:     boot1=0x188c8e70 boot2=0x188cb1bd boot3=0x187e2342
+    crg-syscon trace: POR(vt=7,mt=7) -> REBOOT(vt=424879135,mt=424879135) -> SW_RESET(vt=424879143,mt=7) -> WDT_ARM(vt=839471008,mt=414591872) -> WDT_RESET(vt=849471015,mt=7) -> POWEROFF(vt=1262436208,mt=412965200) (36 crg-syscon records)
     /proc/cpuinfo:    processors=['0', '1', '2', '3'] mmu=['sv57', 'sv57', 'sv57', 'sv57']
-    riscv-timer:      [218, 175, 162, 287]
-    IPI resched/call: [55, 51, 84, 34] / [77, 151, 138, 56]
+    riscv-timer:      [170, 184, 217, 296]
+    IPI resched/call: [108, 53, 38, 58] / [80, 155, 138, 65]
     ruscv_ref_dma:    xfers=3 irqs=3 virq=14 crcs=(0x401175e6, 0x44f7520d, 0x3814f010)
     /proc/interrupts: 14:          3          0          0          0  SiFive PLIC  16 Edge      ruscv-ref-dma
-    PASS: continuous 3-boot POR -> SW_RESET -> WDT_RESET -> poweroff lifecycle verified
-    PASS: record == replay1 == replay2 (byte-identical, 413533728 turns, 125 recorded UART RX events)
+    PASS: continuous 3-boot POR -> SW_RESET -> WDT_RESET -> poweroff lifecycle verified (with crg-syscon virtual_time trace)
+    PASS: record == replay1 == replay2 (byte-identical, 413530676 turns, 92 recorded UART RX events)
 ==> ALL RUSCV-REF-SOC M8-B CHECKS PASSED
 ```
 
@@ -74,36 +79,36 @@ Key kernel module and lifecycle log lines from Session 1 (`target/ref-soc/out/la
 
 ```text
 [BootROM] ruscv-ref-soc reset_cause=POR (0x1) straps=0x4 mtime=0xb
-[BootROM] loaded opensbi=0x43d78 dtb=0x16e8 kernel=0x1552e00 initrd=0xea4d8
+[BootROM] loaded opensbi=0x43d78 dtb=0x16e8 kernel=0x1552e00 initrd=0xea4d6
 [BootROM] jumping to OpenSBI fw_dynamic @ 0x80000000 (harts=0x4)
 ...
 BOOT1_RESET_CAUSE=0x00000001
-BOOT1_MTIME=0x00000000188d8cd8
-[    0.328887] ruscv_ref_dma 10010000.dma-accel: COPY: OK len=4096 src_dma=0x000000008289b000 dst_dma=0x000000008289a000 crc32=0x401175e6
-[    0.329337] ruscv_ref_dma 10010000.dma-accel: XOR_KEY: OK len=4096 src_dma=0x000000008289b000 dst_dma=0x000000008289a000 crc32=0x44f7520d
-[    0.329778] ruscv_ref_dma 10010000.dma-accel: CRC32_COPY: OK len=4096 src_dma=0x000000008289b000 dst_dma=0x000000008289a000 crc32=0x3814f010
-[    0.329799] ruscv_ref_dma: SELFTEST PASS dev_id=0x5256444d version=0x00010000 transfers=3 xfer_count=3 irqs=3 virq=14 crc_copy=0x401175e6 crc_xor=0x44f7520d crc32=0x3814f010
+BOOT1_MTIME=0x00000000188c8e70
+[    0.328832] ruscv_ref_dma 10010000.dma-accel: COPY: OK len=4096 src_dma=0x00000000828e4000 dst_dma=0x00000000828e3000 crc32=0x401175e6
+[    0.329281] ruscv_ref_dma 10010000.dma-accel: XOR_KEY: OK len=4096 src_dma=0x00000000828e4000 dst_dma=0x00000000828e3000 crc32=0x44f7520d
+[    0.329711] ruscv_ref_dma 10010000.dma-accel: CRC32_COPY: OK len=4096 src_dma=0x00000000828e4000 dst_dma=0x00000000828e3000 crc32=0x3814f010
+[    0.329732] ruscv_ref_dma: SELFTEST PASS dev_id=0x5256444d version=0x00010000 transfers=3 xfer_count=3 irqs=3 virq=14 crc_copy=0x401175e6 crc_xor=0x44f7520d crc32=0x3814f010
  14:          3          0          0          0  SiFive PLIC  16 Edge      ruscv-ref-dma
 ...
 [BootROM] ruscv-ref-soc reset_cause=SW_RESET (0x2) straps=0x4 mtime=0xb
 BOOT2_RESET_CAUSE=0x00000002
-BOOT2_MTIME=0x0000000018893d57
+BOOT2_MTIME=0x00000000188cb1bd
 BOOT2_WDT_ARMED=1
 ...
 [BootROM] ruscv-ref-soc reset_cause=WDT_RESET (0x3) straps=0x4 mtime=0xb
 BOOT3_RESET_CAUSE=0x00000003
-BOOT3_MTIME=0x00000000188b5170
+BOOT3_MTIME=0x00000000187e2342
 === REF-SOC-POWEROFF ===
 Exit Code:  0
-Cycles:     1257159722
+Cycles:     1256970962
 Status:     SUCCESS
 ```
 
-Six synthetic negative controls against `--validate-log` (`bad_cause_order`, `missing_dma_pass`, `zero_dma_irq`, `wrong_hwirq`, `no_mtime_reset`, `missing_wdt_boot`) all failed closed with non-zero exit status.
+Eighteen synthetic negative controls against `--validate-log` / `--validate-trace` / `--validate-replay-log` (`sw_reset_rom_mtime_0x10000000`, `boot3_linux_mtime_0x0`, `bad_crc_deadbeef`, `sw_reset_cause_code_0x1`, `dma_virq_mismatch_21`, `insmod_cant_insert`, `bootrom_fail_marker`, `boot2_after_exit`, `bad_cause_order`, `zero_dma_irq`, `wrong_hwirq`, `missing_dma_pass`, `sw_reset_vt_reset_to_0`, `wdt_reset_vt_reset_to_0`, `replay_missing_verified_line`, `replay_nonzero_rc`, `replay_bad_crc`, `replay_bad_irq_row`) all failed closed with non-zero exit status.
 
-## Debugging Bring-Up with `--trace-mmio` and `--warn-mmio`
+## Debugging Bring-Up with `--trace-mmio`, `--trace-mmio-filter`, and `--warn-mmio`
 
-Enable structured JSONL tracing and stderr warnings when bringing up firmware or custom MMIO peripherals on `ruscv-ref-soc`:
+Enable structured JSONL tracing and stderr warnings when bringing up firmware or custom MMIO peripherals on `ruscv-ref-soc`. Add `--trace-mmio-filter <all|device|start..end>` (for example `crg-syscon`) to keep long multi-boot Linux traces compact while recording exact `(virtual_time, mtime)` pairs at every reset boundary:
 
 ```bash
 ./target/release/ruscv-sim run \
@@ -112,6 +117,7 @@ Enable structured JSONL tracing and stderr warnings when bringing up firmware or
     --boot-straps 0x4 \
     --cpus 4 --isa rva23s64 --ram-size 128M \
     --trace-mmio target/tmp/ref-soc-trace.jsonl \
+    --trace-mmio-filter crg-syscon \
     --warn-mmio --max-cycles 40
 ```
 
