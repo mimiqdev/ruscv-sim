@@ -2694,9 +2694,9 @@ impl Machine {
             } else if installed.num_harts > 1 {
                 let s = installed.settle_wait_smp_public();
                 (s, installed.pending_on_time_failure.take())
-            } else if installed.harts[0].core.in_debug_mode()
-                || !installed.harts[0].core.is_wfi_waiting()
-            {
+            } else if installed.harts[0].core.in_debug_mode() {
+                (WaitSettlement::DebugHalted, None)
+            } else if !installed.harts[0].core.is_wfi_waiting() {
                 (WaitSettlement::NotWaiting, None)
             } else {
                 let s = installed.settle_wait();

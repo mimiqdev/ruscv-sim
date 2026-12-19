@@ -3117,3 +3117,448 @@ fn settle_wait_mixed_debug_halted_and_wfi_returns_debug_halted() {
         );
     }
 }
+
+struct MultiTimedEventDevice {
+    deadline: Option<u64>,
+    events: Vec<PlatformEvent>,
+}
+
+impl MmioDevice for MultiTimedEventDevice {
+    fn name(&self) -> &'static str {
+        "multi-ev"
+    }
+    fn size(&self) -> u64 {
+        0x100
+    }
+    fn reset(&mut self, _kind: ResetKind) {}
+    fn next_deadline(&self) -> Option<u64> {
+        self.deadline
+    }
+    fn on_time(
+        &mut self,
+        _now_tick: u64,
+        ctx: &mut BusAccessContext<'_>,
+    ) -> Result<(), crate::physical::PhysicalBackendError> {
+        for ev in &self.events {
+            ctx.publish_event(ev.clone());
+        }
+        self.deadline = None;
+        Ok(())
+    }
+    fn read(
+        &mut self,
+        _offset: u64,
+        _width: crate::physical::PhysicalWidth,
+        _access: crate::physical::PhysicalAccessKind,
+        _ctx: &mut BusAccessContext<'_>,
+    ) -> Result<crate::physical::PhysicalResponseBytes, crate::physical::PhysicalBackendError> {
+        Ok(crate::physical::PhysicalResponseBytes::from_slice(&[0; 4]))
+    }
+    fn write(
+        &mut self,
+        _offset: u64,
+        _width: crate::physical::PhysicalWidth,
+        _payload: &[u8],
+        _ctx: &mut BusAccessContext<'_>,
+    ) -> Result<(), crate::physical::PhysicalBackendError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn platform_events_survive_debug_halt_continue_in_turn_smp() {
+    let htif_console = PlatformEvent::HtifWrite(0x0101_0000_0000_0041);
+    let watchdog = PlatformEvent::WatchdogReset;
+    let prog = [NOP; 16];
+    let make_owned = |name: &'static str, events: Vec<PlatformEvent>| {
+        let board = BoardDescriptor::custom(name, 32).with_device(BoardDeviceRegistration {
+            name: "multi-ev",
+            base: TEST_CTRL_DEV,
+            size: 0x100,
+            dma_policy: DmaPolicy::None,
+            irq_bindings: Vec::new(),
+            factory: Arc::new(move || {
+                Ok(Box::new(MultiTimedEventDevice {
+                    deadline: Some(5),
+                    events: events.clone(),
+                }))
+            }),
+        });
+        let mut cfg = base_cfg(2, 64).with_board(board);
+        cfg.ram_size_override = Some(RAM_SIZE);
+        OwnedMachine::new(cfg, raw_image(&prog)).unwrap()
+    };
+    let prime_to_tick_5_and_halt_h0 = |owned: &mut OwnedMachine| {
+        for _ in 0..5 {
+            let t = owned.step_request(false, true, false).unwrap();
+            assert_eq!(t.hart_id(), 0);
+            assert!(matches!(
+                t.hart().outcome,
+                StepOutcome::InstructionRetired(_)
+            ));
+            drop(t);
+        }
+        assert_eq!(owned.platform_mtime().unwrap(), 5);
+        // Activate DM and assert haltreq on Hart 0 via DMI.
+        owned.dmi_write(0x10, 0x0000_0001).unwrap();
+        owned.dmi_write(0x10, 0x8000_0001).unwrap();
+    };
+
+    // 1. Non-terminal timed HtifWrite coincident with Hart 0 haltreq must survive
+    //    `continue` onto Hart 1's subsequent execution within the same `turn_smp()`.
+    {
+        let mut owned = make_owned("m7b-p1-1-htif", vec![htif_console.clone()]);
+        prime_to_tick_5_and_halt_h0(&mut owned);
+        let turn = owned.step_request(false, false, false).unwrap();
+        assert_eq!(
+            turn.events(),
+            std::slice::from_ref(&htif_console),
+            "HtifWrite admitted alongside Hart 0 DebugHalted must not be dropped across continue"
+        );
+        assert_eq!(turn.hart_id(), 1);
+        assert!(matches!(
+            turn.hart().outcome,
+            StepOutcome::InstructionRetired(_)
+        ));
+        drop(turn);
+        assert!(owned.test_domain().pending_platform_events.is_empty());
+        assert!(owned.test_domain().harts[0].core.in_debug_mode());
+        assert!(owned.test_domain().harts[0].dm_haltreq);
+    }
+
+    // 2. WatchdogReset coincident with Hart 0 haltreq must deliver [WatchdogReset]
+    //    and keep Hart 0 halted with its surviving dm_haltreq (without running Hart 1).
+    {
+        let mut owned = make_owned("m7b-p1-1-wdt", vec![watchdog.clone()]);
+        prime_to_tick_5_and_halt_h0(&mut owned);
+        let turn = owned.step_request(false, false, false).unwrap();
+        assert_eq!(
+            turn.events(),
+            std::slice::from_ref(&watchdog),
+            "WatchdogReset admitted alongside Hart 0 DebugHalted must be delivered"
+        );
+        assert_eq!(turn.hart_id(), 0);
+        assert!(matches!(
+            turn.hart().outcome,
+            StepOutcome::DebugHalted {
+                completed_turn: false,
+                ..
+            }
+        ));
+        drop(turn);
+        assert!(owned.test_domain().pending_platform_events.is_empty());
+        assert!(owned.test_domain().harts[0].core.in_debug_mode());
+        assert!(owned.test_domain().harts[0].dm_haltreq);
+        assert_eq!(owned.test_domain().harts[1].core.state().pc, RAM_BASE);
+    }
+
+    // 3. Combined HtifWrite + WatchdogReset coincident with Hart 0 haltreq must
+    //    deliver BOTH events on the returned MachineTurn with pending_platform_events empty.
+    {
+        let mut owned = make_owned(
+            "m7b-p1-1-both",
+            vec![htif_console.clone(), watchdog.clone()],
+        );
+        prime_to_tick_5_and_halt_h0(&mut owned);
+        let turn = owned.step_request(false, false, false).unwrap();
+        assert_eq!(
+            turn.events(),
+            &[htif_console, watchdog],
+            "both HtifWrite and WatchdogReset must be delivered on the returned MachineTurn"
+        );
+        assert_eq!(turn.hart_id(), 0);
+        assert!(matches!(
+            turn.hart().outcome,
+            StepOutcome::DebugHalted {
+                completed_turn: false,
+                ..
+            }
+        ));
+        drop(turn);
+        assert!(owned.test_domain().pending_platform_events.is_empty());
+        assert!(owned.test_domain().harts[0].core.in_debug_mode());
+        assert!(owned.test_domain().harts[0].dm_haltreq);
+    }
+}
+
+#[test]
+fn single_hart_settle_wait_returns_debug_halted_and_runnable_not_waiting() {
+    let cfg = base_cfg(1, 1);
+    let machine = Machine::new(cfg);
+    machine.install(raw_image(&[NOP, jal(0, 0)])).unwrap();
+    machine.resume().unwrap();
+    assert_eq!(
+        machine.settle_wait().unwrap(),
+        WaitSettlement::NotWaiting,
+        "runnable single hart must report NotWaiting"
+    );
+
+    machine.set_haltreq(true).unwrap();
+    let t = machine.step(false).unwrap();
+    assert!(matches!(
+        t.hart().outcome,
+        StepOutcome::DebugHalted {
+            completed_turn: false,
+            ..
+        }
+    ));
+    drop(t);
+    assert_eq!(
+        machine.settle_wait().unwrap(),
+        WaitSettlement::DebugHalted,
+        "debug-halted single hart must report DebugHalted"
+    );
+}
+
+fn assert_smp_hfence_invalidates_tlb_without_write_gen_bump(label: &str, fence_insn: u32) {
+    let vs_root = 0x8000_4000u64;
+    let vs_l1 = 0x8000_5000u64;
+    let vs_l0 = 0x8000_6000u64;
+    let page_data = 0x8000_7000u64;
+    let g_root = 0x8001_0000u64; // 16 KiB-aligned Sv39x4 root table
+    let va_code = 0x8000_0200u64;
+    let va_data = 0x4000_0000u64;
+    let hs_nop_pc = RAM_BASE + 0x0400;
+    let hs_fence_pc = RAM_BASE + 0x0500;
+    let stop_pc = RAM_BASE + 0x0600;
+    let ebreak: u32 = 0x0010_0073;
+
+    let vsatp_val = (8u64 << 60) | (5u64 << 44) | (vs_root >> 12);
+    let hgatp_val = (8u64 << 60) | (g_root >> 12);
+
+    let mut bytes = vec![0u8; 0x1_8000];
+    let put_u64 = |buf: &mut [u8], addr: u64, val: u64| {
+        let off = (addr - RAM_BASE) as usize;
+        buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    };
+    let put_words = |buf: &mut [u8], addr: u64, words: &[u32]| {
+        let off = (addr - RAM_BASE) as usize;
+        for (i, w) in words.iter().enumerate() {
+            buf[off + i * 4..off + (i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+    };
+
+    // G-stage: GPA 0x8000_0000.. mapped 1:1 (2 MiB leaf, U=1).
+    put_u64(&mut bytes, g_root + 2 * 8, ((RAM_BASE >> 12) << 10) | 0xDF);
+    // VS-stage: VA 0x8000_0000.. mapped 1:1 (2 MiB leaf), VA 0x4000_0000 -> page_data (4 KiB leaf).
+    put_u64(&mut bytes, vs_root + 2 * 8, ((RAM_BASE >> 12) << 10) | 0xCF);
+    put_u64(&mut bytes, vs_root + 8, ((vs_l1 >> 12) << 10) | 0x01);
+    put_u64(&mut bytes, vs_l1, ((vs_l0 >> 12) << 10) | 0x01);
+    put_u64(&mut bytes, vs_l0, ((page_data >> 12) << 10) | 0xC7);
+    put_u64(&mut bytes, page_data, 0x1111_AAAA_0000_0001);
+
+    // Hart 0 spins forever with zero RAM writes; Hart 1 jumps directly to va_code via setup.
+    put_words(&mut bytes, RAM_BASE, &[jal(0, 0)]);
+    // V=1 guest loop: 8 loads of va_data, then ebreak to stop_pc.
+    put_words(
+        &mut bytes,
+        va_code,
+        &[
+            ld(20, 18, 0),
+            addi(13, 13, 1),
+            addi(14, 0, 8),
+            bne(13, 14, -12),
+            ebreak,
+        ],
+    );
+    put_words(&mut bytes, hs_nop_pc, &[NOP, ebreak]);
+    put_words(&mut bytes, hs_fence_pc, &[fence_insn, ebreak]);
+    put_words(&mut bytes, stop_pc, &[jal(0, 0)]);
+
+    let image = Arc::new(LoadImage::from_raw_binary(RAM_BASE, RAM_BASE, &bytes).unwrap());
+
+    let run_phase =
+        |inst: &mut Installed, gate: &Arc<Mutex<Admission>>, use_fast: bool, pc_stop: u64| {
+            let mut steps = 0u64;
+            while inst.harts[1].core.state().pc != pc_stop && steps < 200 {
+                if use_fast && inst.active_hart_cursor == 1 && inst.fast_batch_configured() {
+                    let out = inst.run_fast_batch(64, TOHOST).unwrap();
+                    if out.executed > 0 {
+                        steps += out.executed;
+                        continue;
+                    }
+                }
+                let lease = Lease::hart(gate).unwrap();
+                let turn = inst.turn(lease, false, true, true).unwrap();
+                drop(turn);
+                steps += 1;
+            }
+            assert_eq!(
+                inst.harts[1].core.state().pc,
+                pc_stop,
+                "{label} (fast={use_fast}): Hart 1 did not reach stop_pc within budget"
+            );
+        };
+    let setup_machine = |use_fast: bool| {
+        let mut cfg = base_cfg(2, 16).with_hypervisor(true);
+        cfg.boot_regs = Some(BootRegs { a0: 0, a1: 0 });
+        let machine = Machine::new(cfg);
+        machine.install(image.clone()).unwrap();
+        machine.resume().unwrap();
+        let mut inst = machine.inner.installed.lock().unwrap().take().unwrap();
+        let write_gen = inst
+            .platform
+            .native_ram()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .write_generation_counter();
+        inst.harts[1].core.enable_fast_stats();
+        inst.harts[1]
+            .core
+            .write_csr(crate::csr::machine::MTVEC, stop_pc)
+            .unwrap();
+        inst.harts[1].core.write_csr(0x680, hgatp_val).unwrap();
+        inst.harts[1].core.write_csr(0x280, vsatp_val).unwrap();
+        inst.harts[1].core.state_mut().privilege = crate::PrivilegeMode::Supervisor;
+        inst.harts[1]
+            .core
+            .state_mut()
+            .csr
+            .set_privilege(crate::PrivilegeMode::Supervisor);
+        inst.harts[1].core.state_mut().virtualized = true;
+        inst.harts[1].core.state_mut().csr.set_virtualized(true);
+        inst.harts[1].core.state_mut().regs[18] = va_data;
+        inst.harts[1].core.state_mut().regs[13] = 0;
+        inst.harts[1].core.state_mut().pc = va_code;
+        inst.active_hart_cursor = 1;
+        inst.slice_turns_completed = 0;
+        if !use_fast {
+            let _ = inst.harts[1].core.state();
+        }
+        (machine, inst, write_gen)
+    };
+    let reenter_v1 = |inst: &mut Installed| {
+        // Re-enter V=1 without rewriting vsatp/hgatp so only the target fence
+        // instruction itself can invalidate the resident SoftwareTlb entry.
+        inst.harts[1].core.state_mut().privilege = crate::PrivilegeMode::Supervisor;
+        inst.harts[1]
+            .core
+            .state_mut()
+            .csr
+            .set_privilege(crate::PrivilegeMode::Supervisor);
+        inst.harts[1].core.state_mut().virtualized = true;
+        inst.harts[1].core.state_mut().csr.set_virtualized(true);
+        inst.harts[1].core.state_mut().regs[18] = va_data;
+        inst.harts[1].core.state_mut().regs[20] = 0;
+        inst.harts[1].core.state_mut().regs[13] = 0;
+        inst.harts[1].core.state_mut().pc = va_code;
+        inst.active_hart_cursor = 1;
+        inst.slice_turns_completed = 0;
+    };
+    let enter_hs = |inst: &mut Installed, pc: u64| {
+        inst.harts[1].core.state_mut().privilege = crate::PrivilegeMode::Supervisor;
+        inst.harts[1]
+            .core
+            .state_mut()
+            .csr
+            .set_privilege(crate::PrivilegeMode::Supervisor);
+        inst.harts[1].core.state_mut().virtualized = false;
+        inst.harts[1].core.state_mut().csr.set_virtualized(false);
+        inst.harts[1].core.state_mut().pc = pc;
+        inst.active_hart_cursor = 1;
+        inst.slice_turns_completed = 0;
+    };
+
+    let (fm, mut fast, f_gen) = setup_machine(true);
+    let (sm, mut slow, s_gen) = setup_machine(false);
+    let f_gen0 = f_gen.load(Ordering::Acquire);
+    let s_gen0 = s_gen.load(Ordering::Acquire);
+
+    // Phase 1: Warm V=1 SoftwareTlb entries with zero RAM writes.
+    run_phase(&mut fast, &fm.inner.gate, true, stop_pc);
+    run_phase(&mut slow, &sm.inner.gate, false, stop_pc);
+    assert_bit_exact_parity(&fast, &slow, &format!("{label}_warm"));
+    assert_eq!(fast.harts[1].core.state().regs[20], 0x1111_AAAA_0000_0001);
+    assert_eq!(f_gen.load(Ordering::Acquire), f_gen0);
+    assert_eq!(s_gen.load(Ordering::Acquire), s_gen0);
+    fast.harts[1].core.sync_tlb_stats_into_fast_stats();
+    slow.harts[1].core.sync_tlb_stats_into_fast_stats();
+    let f_warm = fast.harts[1].core.fast_stats_mut().unwrap().clone();
+    let s_warm = slow.harts[1].core.fast_stats_mut().unwrap().clone();
+    assert!(
+        f_warm.tlb.software_tlb_admissions > 0,
+        "{label}: fast warm phase must admit SoftwareTlb entries"
+    );
+    assert!(
+        s_warm.tlb.software_tlb_admissions > 0,
+        "{label}: slow warm phase must admit SoftwareTlb entries"
+    );
+
+    // Phase 2: No-fence control in HS-mode (NOP; ebreak), then re-enter V=1.
+    enter_hs(&mut fast, hs_nop_pc);
+    enter_hs(&mut slow, hs_nop_pc);
+    run_phase(&mut fast, &fm.inner.gate, true, stop_pc);
+    run_phase(&mut slow, &sm.inner.gate, false, stop_pc);
+    reenter_v1(&mut fast);
+    reenter_v1(&mut slow);
+    run_phase(&mut fast, &fm.inner.gate, true, stop_pc);
+    run_phase(&mut slow, &sm.inner.gate, false, stop_pc);
+    assert_bit_exact_parity(&fast, &slow, &format!("{label}_nop_control"));
+    assert_eq!(f_gen.load(Ordering::Acquire), f_gen0);
+    assert_eq!(s_gen.load(Ordering::Acquire), s_gen0);
+    fast.harts[1].core.sync_tlb_stats_into_fast_stats();
+    slow.harts[1].core.sync_tlb_stats_into_fast_stats();
+    let f_ctrl = fast.harts[1].core.fast_stats_mut().unwrap().clone();
+    let s_ctrl = slow.harts[1].core.fast_stats_mut().unwrap().clone();
+    assert_eq!(
+        f_ctrl.tlb.software_tlb_misses,
+        f_warm.tlb.software_tlb_misses
+    );
+    assert_eq!(
+        f_ctrl.tlb.software_tlb_invalidations,
+        f_warm.tlb.software_tlb_invalidations
+    );
+    assert!(f_ctrl.tlb.software_tlb_hits > f_warm.tlb.software_tlb_hits);
+    assert_eq!(
+        s_ctrl.tlb.software_tlb_misses,
+        s_warm.tlb.software_tlb_misses
+    );
+    assert_eq!(
+        s_ctrl.tlb.software_tlb_invalidations,
+        s_warm.tlb.software_tlb_invalidations
+    );
+    assert!(s_ctrl.tlb.software_tlb_hits > s_warm.tlb.software_tlb_hits);
+
+    // Phase 3: Live fence in HS-mode (fence_insn; ebreak), then re-enter V=1.
+    enter_hs(&mut fast, hs_fence_pc);
+    enter_hs(&mut slow, hs_fence_pc);
+    run_phase(&mut fast, &fm.inner.gate, true, stop_pc);
+    run_phase(&mut slow, &sm.inner.gate, false, stop_pc);
+    reenter_v1(&mut fast);
+    reenter_v1(&mut slow);
+    run_phase(&mut fast, &fm.inner.gate, true, stop_pc);
+    run_phase(&mut slow, &sm.inner.gate, false, stop_pc);
+    assert_bit_exact_parity(&fast, &slow, &format!("{label}_post_fence"));
+    assert_eq!(fast.harts[1].core.state().regs[20], 0x1111_AAAA_0000_0001);
+    assert_eq!(f_gen.load(Ordering::Acquire), f_gen0);
+    assert_eq!(s_gen.load(Ordering::Acquire), s_gen0);
+    let f_post = fast.harts[1].core.take_fast_stats().unwrap();
+    let s_post = slow.harts[1].core.take_fast_stats().unwrap();
+    assert!(
+        f_post.tlb.software_tlb_invalidations > f_ctrl.tlb.software_tlb_invalidations,
+        "{label}: fast fence must invalidate SoftwareTlb with write_generation unchanged"
+    );
+    assert!(
+        f_post.tlb.software_tlb_misses > f_ctrl.tlb.software_tlb_misses,
+        "{label}: fast post-fence guest access must miss SoftwareTlb"
+    );
+    assert!(
+        s_post.tlb.software_tlb_invalidations > s_ctrl.tlb.software_tlb_invalidations,
+        "{label}: slow fence must invalidate SoftwareTlb with write_generation unchanged"
+    );
+    assert!(
+        s_post.tlb.software_tlb_misses > s_ctrl.tlb.software_tlb_misses,
+        "{label}: slow post-fence guest access must miss SoftwareTlb"
+    );
+}
+
+#[test]
+fn hfence_vvma_invalidates_vs_tlb_without_write_gen_bump() {
+    assert_smp_hfence_invalidates_tlb_without_write_gen_bump("hfence_vvma", hfence_vvma(0, 0));
+}
+
+#[test]
+fn hfence_gvma_invalidates_g_tlb_without_write_gen_bump() {
+    assert_smp_hfence_invalidates_tlb_without_write_gen_bump("hfence_gvma", hfence_gvma(0, 0));
+}

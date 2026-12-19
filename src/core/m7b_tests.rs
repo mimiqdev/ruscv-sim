@@ -6,7 +6,7 @@ use super::translation::{AccessKind, SoftwareTlb};
 use super::RiscvCore;
 use crate::csr::machine;
 use crate::isa::IsaProfile;
-use crate::memory::{DirtyLogCursor, SimpleMemory, DIRTY_LOG_SLOTS};
+use crate::memory::{DirtyLogCursor, MemoryInterface, SimpleMemory, DIRTY_LOG_SLOTS};
 use crate::mmu::pte::PagePermissions;
 use std::sync::{Arc, Mutex};
 
@@ -125,4 +125,210 @@ fn dirty_page_log_sync_handles_interval_dedup_overflow_and_unaligned_ram_base() 
         bulk_reason,
         Some(super::fast_stats::CacheInvalidationReason::Full)
     ));
+}
+
+#[test]
+fn slow_store_tracking_consumes_pending_remote_dirty_page_invalidation() {
+    const RAM_BASE: u64 = 0x8000_0000;
+    const RAM_SIZE: usize = 0x4000;
+    const TARGET_PC: u64 = RAM_BASE + 0x1000;
+    const UNRELATED: u64 = RAM_BASE + 0x2000;
+
+    let addi = |rd: u32, rs1: u32, imm12: i32| -> u32 {
+        (((imm12 as u32) & 0xFFF) << 20) | (rs1 << 15) | (rd << 7) | 0x13
+    };
+    let jalr = |rd: u32, rs1: u32, imm12: i32| -> u32 {
+        (((imm12 as u32) & 0xFFF) << 20) | (rs1 << 15) | (rd << 7) | 0x67
+    };
+    let jal = |rd: u32, off: i32| -> u32 {
+        let u = off as u32;
+        (((u >> 20) & 1) << 31)
+            | (((u >> 1) & 0x3FF) << 21)
+            | (((u >> 11) & 1) << 20)
+            | (((u >> 12) & 0xFF) << 12)
+            | (rd << 7)
+            | 0x6F
+    };
+    let amoadd_d = |rd: u32, rs2: u32, rs1: u32| -> u32 {
+        (rs2 << 20) | (rs1 << 15) | (3 << 12) | (rd << 7) | 0x2F
+    };
+
+    let make_core = || {
+        let mem = Arc::new(Mutex::new(SimpleMemory::new(RAM_SIZE)));
+        mem.lock().unwrap().enable_dirty_log();
+        let fetch = Arc::new(Mutex::new(crate::physical::ValidatedPhysicalAccess::new(
+            crate::physical::NativeRamBackend::new(mem.clone(), RAM_BASE, RAM_SIZE),
+        )));
+        let data = Arc::new(Mutex::new(crate::physical::ValidatedPhysicalAccess::new(
+            crate::physical::NativeRamBackend::new(mem.clone(), RAM_BASE, RAM_SIZE),
+        )));
+        let mut core = RiscvCore::new_with_physical_access_and_hart_id(
+            mem.clone(),
+            mem.clone(),
+            fetch,
+            data,
+            0,
+        );
+        core.set_ram_window(RAM_BASE, RAM_SIZE);
+        core.set_physical_storage_alignment(RAM_BASE, RAM_SIZE);
+        let write_gen = mem.lock().unwrap().write_generation_counter();
+        core.enable_native_ram_tlb(write_gen, RAM_BASE, RAM_SIZE);
+        core.attach_native_ram_handle(mem.clone());
+        core.set_smp_mode(true);
+        core.reset(RAM_BASE, 0);
+        {
+            let mut g = mem.lock().unwrap();
+            let put = |g: &mut SimpleMemory, addr: u64, words: &[u32]| {
+                for (i, w) in words.iter().enumerate() {
+                    g.write_word((addr - RAM_BASE) + (i as u64) * 4, *w)
+                        .unwrap();
+                }
+            };
+            put(
+                &mut g,
+                RAM_BASE,
+                &[
+                    amoadd_d(22, 15, 12), // 0x00: slow-path local store to UNRELATED
+                    jalr(1, 13, 0),       // 0x04: call TARGET_PC
+                    jal(0, 0),            // 0x08: halt loop
+                ],
+            );
+            put(
+                &mut g,
+                TARGET_PC,
+                &[
+                    addi(20, 0, 0x11), // patched remotely to 0x99
+                    jalr(0, 1, 0),
+                ],
+            );
+        }
+        core.sync_caches_with_dirty_log();
+        (core, mem)
+    };
+
+    let run_batch = |core: &mut RiscvCore, mem: &Arc<Mutex<SimpleMemory>>, max_steps: u64| {
+        let g = mem.lock().unwrap();
+        let (out, _, _, _) =
+            g.with_fast_slice_for_hart(0, |slice, track_writes, cursor, recorder| {
+                let out = core.run_fast_batch_on_ram(
+                    super::fast::FastRamSlice {
+                        bytes: slice,
+                        base: RAM_BASE,
+                        write_gen: cursor.write_gen,
+                        tohost_offset: None,
+                        track_writes,
+                    },
+                    max_steps,
+                    |off, len| {
+                        let _ = recorder.record_and_check(off, len);
+                    },
+                );
+                (out, out.wrote_ram)
+            });
+        out
+    };
+
+    let prime_and_patch = |core: &mut RiscvCore, mem: &Arc<Mutex<SimpleMemory>>| {
+        // Prime FastBlockCache at TARGET_PC returning x20 = 0x11.
+        core.state_mut().pc = TARGET_PC;
+        core.state_mut().regs[1] = RAM_BASE + 0x08;
+        core.state_mut().regs[20] = 0;
+        let out = run_batch(core, mem, 4);
+        assert!(out.executed >= 2, "must prime TARGET_PC via fast batch");
+        assert_eq!(core.state().regs[20], 0x11);
+        let primed_cursor = mem.lock().unwrap().dirty_log_cursor();
+        core.set_caches_dirty_cursor(primed_cursor, true);
+
+        // Record remote write (hart 1) patching TARGET_PC to return 0x99 WITHOUT
+        // calling sync_caches_with_dirty_log on hart 0.
+        mem.lock()
+            .unwrap()
+            .write_bytes_by(
+                Some(1),
+                TARGET_PC - RAM_BASE,
+                &addi(20, 0, 0x99).to_le_bytes(),
+            )
+            .unwrap();
+        assert_ne!(
+            core.fast_cache.as_ref().unwrap().dirty_cursor(),
+            mem.lock().unwrap().dirty_log_cursor(),
+            "remote dirty-page invalidation must be pending right before slow store"
+        );
+    };
+
+    // 1. Real AMOADD.D instruction hits `finish_hart_store_tlb_tracking` (src/core/mod.rs:5320).
+    {
+        let (mut core, mem) = make_core();
+        prime_and_patch(&mut core, &mem);
+        core.state_mut().pc = RAM_BASE;
+        core.state_mut().regs[12] = UNRELATED;
+        core.state_mut().regs[13] = TARGET_PC;
+        core.state_mut().regs[15] = 1;
+        core.state_mut().regs[20] = 0;
+        core.state_mut().regs[22] = 0;
+        core.step().unwrap();
+        assert_eq!(
+            core.fast_cache.as_ref().unwrap().dirty_cursor(),
+            mem.lock().unwrap().dirty_log_cursor(),
+            "finish_hart_store_tlb_tracking must consume pending remote dirty log"
+        );
+        // Execute `jalr x1, x13, 0` -> TARGET_PC via fast batch: must observe 0x99!
+        run_batch(&mut core, &mem, 4);
+        assert_eq!(
+            core.state().regs[20],
+            0x99,
+            "finish_hart_store_tlb_tracking must not advance cursor past unconsumed remote write"
+        );
+        assert_eq!(core.state().regs[22], 0);
+        assert_eq!(
+            mem.lock()
+                .unwrap()
+                .read_dword(UNRELATED - RAM_BASE)
+                .unwrap(),
+            1
+        );
+    }
+
+    // 2. Direct probe of `finish_hart_multi_store_tlb_tracking` (src/core/mod.rs:5359).
+    {
+        let (mut core, mem) = make_core();
+        prime_and_patch(&mut core, &mem);
+        let pre_gen = core.begin_hart_store_tlb_tracking(Some((true, UNRELATED, 8)));
+        mem.lock()
+            .unwrap()
+            .write_bytes_by(Some(0), UNRELATED - RAM_BASE, &1u64.to_le_bytes())
+            .unwrap();
+        core.finish_hart_multi_store_tlb_tracking(pre_gen, UNRELATED, 8, None, 1);
+        core.state_mut().pc = TARGET_PC;
+        core.state_mut().regs[1] = RAM_BASE + 0x08;
+        core.state_mut().regs[20] = 0;
+        run_batch(&mut core, &mem, 4);
+        assert_eq!(
+            core.state().regs[20],
+            0x99,
+            "finish_hart_multi_store_tlb_tracking must not advance cursor past unconsumed remote write"
+        );
+    }
+
+    // 3. Direct probe of `finish_hart_ext_store_tracking` (src/core/mod.rs:5433).
+    {
+        let (mut core, mem) = make_core();
+        prime_and_patch(&mut core, &mem);
+        let pre_gen = core.begin_hart_ext_store_tracking();
+        mem.lock()
+            .unwrap()
+            .write_bytes_by(Some(0), UNRELATED - RAM_BASE, &1u64.to_le_bytes())
+            .unwrap();
+        let tracked = core.finish_hart_ext_store_tracking(pre_gen, &[(UNRELATED, 8)]);
+        assert!(matches!(tracked, super::ExtStoreTracking::TrackedNativeRam));
+        core.state_mut().pc = TARGET_PC;
+        core.state_mut().regs[1] = RAM_BASE + 0x08;
+        core.state_mut().regs[20] = 0;
+        run_batch(&mut core, &mem, 4);
+        assert_eq!(
+            core.state().regs[20],
+            0x99,
+            "finish_hart_ext_store_tracking must not advance cursor past unconsumed remote write"
+        );
+    }
 }

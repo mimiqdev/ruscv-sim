@@ -194,10 +194,10 @@ impl Installed {
         }
     }
 
-    fn drain_platform_events_with_pending(&mut self) -> Result<Vec<PlatformEvent>, MachineError> {
-        let mut out = std::mem::take(&mut self.pending_platform_events);
+    fn append_platform_events(&mut self, out: &mut Vec<PlatformEvent>) -> Result<(), MachineError> {
+        out.append(&mut self.pending_platform_events);
         out.extend(self.platform.take_events()?);
-        Ok(out)
+        Ok(())
     }
 
     fn event_is_terminal_or_reset(events: &[PlatformEvent]) -> bool {
@@ -619,7 +619,7 @@ impl Installed {
             if self.pending_terminal_event {
                 self.pending_terminal_event = false;
                 synthetic_terminal_boundary = !self.all_non_parked_wfi_waiting();
-                events = self.drain_platform_events_with_pending()?;
+                self.append_platform_events(&mut events)?;
                 break self.non_runnable_transition(
                     StepOutcome::Waiting,
                     self.active_hart_cursor as usize,
@@ -637,7 +637,7 @@ impl Installed {
                 if self.pending_terminal_event {
                     self.pending_terminal_event = false;
                     synthetic_terminal_boundary = !was_all_wfi;
-                    events = self.drain_platform_events_with_pending()?;
+                    self.append_platform_events(&mut events)?;
                     break self.non_runnable_transition(
                         StepOutcome::Waiting,
                         self.active_hart_cursor as usize,
@@ -678,20 +678,19 @@ impl Installed {
                     if matches!(transition.outcome, StepOutcome::InstructionRetired(_)) {
                         self.harts[idx].retired_instructions += 1;
                     }
-                    events = self.drain_platform_events_with_pending()?;
+                    let new_start = events.len();
+                    self.append_platform_events(&mut events)?;
                     if self.has_custom_devices && self.platform.take_pending_watchdog_reset()? {
                         watchdog_reset = true;
                         self.platform.apply_watchdog_reset()?;
                         self.handle_watchdog_reset()?;
                     } else {
-                        self.apply_hart_control_actions(&events, None);
+                        self.apply_hart_control_actions(&events[new_start..], None);
                         self.platform.advance_mtime()?;
                         self.publish_platform_time()?;
                     }
                 } else if !outcome_failed {
-                    events = self.drain_platform_events_with_pending()?;
-                } else {
-                    events = Vec::new();
+                    self.append_platform_events(&mut events)?;
                 }
 
                 let entered_wfi = self.harts[idx].core.is_wfi_waiting();
@@ -719,8 +718,9 @@ impl Installed {
                 }
 
                 // Under multi-hart `run()`, a single hart entering `WfiWaiting`
-                // or `DebugHalted` must not stop other runnable harts.
-                if !single_step && (waiting || debug_without_turn) {
+                // or `DebugHalted` must not stop other runnable harts unless a
+                // terminal or reset event was admitted on this iteration.
+                if !single_step && (waiting || debug_without_turn) && !terminal_or_reset {
                     let (still_runnable, _, _) = self.count_non_runnable_state();
                     if still_runnable {
                         continue;
@@ -728,7 +728,7 @@ impl Installed {
                     // No runnable hart left: fall through to non-runnable handling.
                     let (_, now_wfi, now_debug) = self.count_non_runnable_state();
                     if now_debug && !now_wfi {
-                        events = self.drain_platform_events_with_pending()?;
+                        self.append_platform_events(&mut events)?;
                         break self.non_runnable_transition(
                             StepOutcome::DebugHalted {
                                 cause: DebugCause::HaltReq,
@@ -740,7 +740,7 @@ impl Installed {
                     let was_all_wfi = self.all_non_parked_wfi_waiting();
                     match self.settle_wait_smp() {
                         WaitSettlement::NoProgress | WaitSettlement::DebugHalted => {
-                            events = self.drain_platform_events_with_pending()?;
+                            self.append_platform_events(&mut events)?;
                             if self.pending_terminal_event {
                                 self.pending_terminal_event = false;
                                 synthetic_terminal_boundary = !was_all_wfi;
@@ -759,7 +759,7 @@ impl Installed {
                             break self.non_runnable_transition(StepOutcome::Waiting, idx);
                         }
                         WaitSettlement::Deadline => {
-                            events = self.drain_platform_events_with_pending()?;
+                            self.append_platform_events(&mut events)?;
                             let has_terminal = self.pending_terminal_event
                                 || events.iter().any(|ev| ev.terminal_exit_code().is_some());
                             self.pending_terminal_event = false;
@@ -780,11 +780,11 @@ impl Installed {
                             if self.pending_terminal_event {
                                 self.pending_terminal_event = false;
                                 synthetic_terminal_boundary = !was_all_wfi;
-                                events = self.drain_platform_events_with_pending()?;
+                                self.append_platform_events(&mut events)?;
                                 break self.non_runnable_transition(StepOutcome::Waiting, idx);
                             }
                             if self.reached_virtual_deadline() {
-                                events = self.drain_platform_events_with_pending()?;
+                                self.append_platform_events(&mut events)?;
                                 idle_stop = (false, true);
                                 break self.non_runnable_transition(StepOutcome::Waiting, idx);
                             }
@@ -798,7 +798,7 @@ impl Installed {
             // Zero runnable harts across all N slots.
             let fallback_idx = self.active_hart_cursor as usize;
             if single_step {
-                events = self.drain_platform_events_with_pending()?;
+                self.append_platform_events(&mut events)?;
                 if any_wfi {
                     break self.non_runnable_transition(StepOutcome::Waiting, fallback_idx);
                 }
@@ -815,7 +815,7 @@ impl Installed {
                 break self.non_runnable_transition(StepOutcome::Waiting, fallback_idx);
             }
             if any_debug && !any_wfi {
-                events = self.drain_platform_events_with_pending()?;
+                self.append_platform_events(&mut events)?;
                 break self.non_runnable_transition(
                     StepOutcome::DebugHalted {
                         cause: DebugCause::HaltReq,
@@ -827,7 +827,7 @@ impl Installed {
             let was_all_wfi = self.all_non_parked_wfi_waiting();
             match self.settle_wait_smp() {
                 WaitSettlement::NoProgress | WaitSettlement::DebugHalted => {
-                    events = self.drain_platform_events_with_pending()?;
+                    self.append_platform_events(&mut events)?;
                     if self.pending_terminal_event {
                         self.pending_terminal_event = false;
                         synthetic_terminal_boundary = !was_all_wfi;
@@ -846,7 +846,7 @@ impl Installed {
                     break self.non_runnable_transition(StepOutcome::Waiting, fallback_idx);
                 }
                 WaitSettlement::Deadline => {
-                    events = self.drain_platform_events_with_pending()?;
+                    self.append_platform_events(&mut events)?;
                     let has_terminal = self.pending_terminal_event
                         || events.iter().any(|ev| ev.terminal_exit_code().is_some());
                     self.pending_terminal_event = false;
@@ -866,11 +866,11 @@ impl Installed {
                     if self.pending_terminal_event {
                         self.pending_terminal_event = false;
                         synthetic_terminal_boundary = !was_all_wfi;
-                        events = self.drain_platform_events_with_pending()?;
+                        self.append_platform_events(&mut events)?;
                         break self.non_runnable_transition(StepOutcome::Waiting, fallback_idx);
                     }
                     if self.reached_virtual_deadline() {
-                        events = self.drain_platform_events_with_pending()?;
+                        self.append_platform_events(&mut events)?;
                         idle_stop = (false, true);
                         break self.non_runnable_transition(StepOutcome::Waiting, fallback_idx);
                     }
