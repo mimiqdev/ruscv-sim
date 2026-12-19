@@ -337,6 +337,16 @@ enum Commands {
         #[arg(long = "trace-mmio", value_name = "FILE")]
         trace_mmio: Option<PathBuf>,
 
+        /// Optional filter for `--trace-mmio`: `all`, a device name (e.g.
+        /// `crg-syscon`), or a physical address range (`<start>..<end>`).
+        /// Requires `--trace-mmio`.
+        #[arg(
+            long = "trace-mmio-filter",
+            value_name = "FILTER",
+            requires = "trace_mmio"
+        )]
+        trace_mmio_filter: Option<String>,
+
         /// Emit structured stderr warnings on unmapped or faulted MMIO accesses.
         #[arg(long = "warn-mmio")]
         warn_mmio: bool,
@@ -539,6 +549,7 @@ fn main() {
             hypervisor,
             fast_path_stats,
             trace_mmio,
+            trace_mmio_filter,
             warn_mmio,
             cpus,
             smp_slice,
@@ -761,6 +772,7 @@ fn main() {
                     disk_ro,
                     fast_path_stats,
                     trace_mmio,
+                    trace_mmio_filter,
                     warn_mmio,
                     cpus,
                     smp_slice,
@@ -841,6 +853,7 @@ struct RunOptions {
     disk_ro: bool,
     fast_path_stats: Option<PathBuf>,
     trace_mmio: Option<PathBuf>,
+    trace_mmio_filter: Option<String>,
     warn_mmio: bool,
     cpus: u32,
     smp_slice: Option<u64>,
@@ -983,6 +996,7 @@ fn run_elf(
         && options.hypervisor.is_none()
         && options.fast_path_stats.is_none()
         && options.trace_mmio.is_none()
+        && options.trace_mmio_filter.is_none()
         && !options.warn_mmio
         && options.cpus == 1
         && options.smp_slice.is_none()
@@ -1091,6 +1105,11 @@ fn run_elf(
     config.record_forbidden_inputs = cli_forbidden_inputs;
     config.replay_inputs = options.replay_inputs;
     let trace_sink = if let Some(ref trace_path) = options.trace_mmio {
+        let trace_filter = match options.trace_mmio_filter.as_deref() {
+            Some(spec) => MmioTraceFilter::parse(spec)
+                .map_err(|e| format!("invalid --trace-mmio-filter: {e}"))?,
+            None => MmioTraceFilter::All,
+        };
         let mut input_paths: Vec<&std::path::Path> = config
             .record_forbidden_inputs
             .iter()
@@ -1102,10 +1121,13 @@ fn run_elf(
         let file = open_output_file_no_alias("--trace-mmio", trace_path, &input_paths)
             .map_err(|e| e.to_string())?;
         config.record_forbidden_inputs.push(trace_path.clone());
-        let sink = Arc::new(FileMmioTraceSink::from_file(file, MmioTraceFilter::All));
+        let sink = Arc::new(FileMmioTraceSink::from_file(file, trace_filter));
         config.mmio_trace = Some(sink.clone());
         Some((trace_path.clone(), sink))
     } else {
+        if options.trace_mmio_filter.is_some() {
+            return Err("--trace-mmio-filter requires --trace-mmio".to_string());
+        }
         None
     };
     if options.console {
