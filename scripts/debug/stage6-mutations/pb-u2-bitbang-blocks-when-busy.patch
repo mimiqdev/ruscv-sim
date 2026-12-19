@@ -5,7 +5,7 @@
              );
          }
 -        let block = (wait_for_command || machine.debug_blocked()) && !busy;
-+        let block = wait_for_command || machine.debug_blocked();
++        let block = wait_for_command || machine.debug_blocked() || busy;
          let closed = session
              .poll(&mut MachineDmi { machine }, block)
              .map_err(ExecutorError::ExecutionError)?;

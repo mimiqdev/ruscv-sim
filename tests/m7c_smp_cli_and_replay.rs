@@ -1232,9 +1232,12 @@ fn round2_p1_1_record_inputs_rejects_nonexistent_intermediate_parent_aliases() {
         );
     }
 
-    // Also test nested `absent/nested/../../disk.img` and `absent/../symlink_to_disk.jsonl`.
+    // Also test nested `absent/nested/../../disk.img`, `absent/../symlink_to_disk.jsonl`,
+    // and `absent/../hard_to_disk.img` (hard link behind nonexistent intermediate dir).
     let symlink_disk = tmp.path().join("symlink_to_disk.jsonl");
     std::os::unix::fs::symlink(&disk, &symlink_disk).unwrap();
+    let hardlink_disk = tmp.path().join("hard_to_disk.img");
+    std::fs::hard_link(&disk, &hardlink_disk).unwrap();
     for alias in [
         absent_dir
             .join("nested")
@@ -1242,6 +1245,7 @@ fn round2_p1_1_record_inputs_rejects_nonexistent_intermediate_parent_aliases() {
             .join("..")
             .join("disk.img"),
         absent_dir.join("..").join("symlink_to_disk.jsonl"),
+        absent_dir.join("..").join("hard_to_disk.img"),
     ] {
         cargo_bin_cmd!("ruscv-sim")
             .args(["run", "--raw", "--disk"])
@@ -1251,35 +1255,45 @@ fn round2_p1_1_record_inputs_rejects_nonexistent_intermediate_parent_aliases() {
             .arg(&bin)
             .assert()
             .failure();
-        assert!(!absent_dir.exists());
+        assert!(
+            !absent_dir.exists(),
+            "CLI created absent/ for alias {}",
+            alias.display()
+        );
         assert_eq!(std::fs::read(&disk).unwrap(), blob_orig);
     }
 
-    // Library level: Machine::install with file-backed VirtioBlk and `libabsent/../disk.img`.
+    // Library level: Machine::install with file-backed VirtioBlk and `libabsent/../disk.img`
+    // as well as `libabsent/../hard_to_disk.img`.
     let lib_absent = tmp.path().join("libabsent");
-    let lib_alias = lib_absent.join("..").join("disk.img");
-    let mut cfg = MachineConfig::new(PlatformKind::Native).with_record_inputs(&lib_alias);
-    cfg.ram_size_override = Some(RAM_SIZE);
-    cfg.virtio_blk = Some(VirtioBlkConfig {
-        backend: VirtioBlkBackend::File(disk.clone()),
-        read_only: true,
-    });
-    let m = Machine::new(cfg);
-    let err = m.install(raw_image(&[wfi(), 0x0000_006f])).unwrap_err();
-    assert!(
-        matches!(err, MachineError::Replay(_)),
-        "expected MachineError::Replay for {}, got {err:?}",
-        lib_alias.display()
-    );
-    assert!(
-        !lib_absent.exists(),
-        "library install created nonexistent intermediate dir on aliased record_inputs"
-    );
-    assert_eq!(
-        std::fs::read(&disk).unwrap(),
-        blob_orig,
-        "library install modified disk image via nonexistent intermediate dir alias"
-    );
+    for lib_alias in [
+        lib_absent.join("..").join("disk.img"),
+        lib_absent.join("..").join("hard_to_disk.img"),
+    ] {
+        let mut cfg = MachineConfig::new(PlatformKind::Native).with_record_inputs(&lib_alias);
+        cfg.ram_size_override = Some(RAM_SIZE);
+        cfg.virtio_blk = Some(VirtioBlkConfig {
+            backend: VirtioBlkBackend::File(disk.clone()),
+            read_only: true,
+        });
+        let m = Machine::new(cfg);
+        let err = m.install(raw_image(&[wfi(), 0x0000_006f])).unwrap_err();
+        assert!(
+            matches!(err, MachineError::Replay(_)),
+            "expected MachineError::Replay for {}, got {err:?}",
+            lib_alias.display()
+        );
+        assert!(
+            !lib_absent.exists(),
+            "library install created nonexistent intermediate dir on aliased record_inputs {}",
+            lib_alias.display()
+        );
+        assert_eq!(
+            std::fs::read(&disk).unwrap(),
+            blob_orig,
+            "library install modified disk image via nonexistent intermediate dir alias"
+        );
+    }
 }
 
 #[test]

@@ -256,6 +256,7 @@ pub fn check_record_path_no_alias(
         use std::os::unix::fs::MetadataExt;
         std::fs::metadata(record_path)
             .ok()
+            .or_else(|| resolve_alias_path(record_path).and_then(|p| std::fs::metadata(p).ok()))
             .map(|m| (m.dev(), m.ino()))
     };
     #[cfg(not(unix))]
