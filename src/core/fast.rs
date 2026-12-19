@@ -18,7 +18,7 @@ use super::fast_stats::{
     FastPathStats,
 };
 use super::pmp::pmp_uniform_allowed_span;
-use super::translation::{AccessKind, SoftwareTlb};
+use super::translation::{AccessKind, SoftwareTlb, SoftwareTlbKey, TranslationContext};
 use super::{CoreState, PrivilegeMode, RiscvCore};
 use crate::csr::{mstatus, PmpBank};
 use crate::decode::{
@@ -1184,10 +1184,13 @@ fn lower_decoded(instr: &DecodedInstruction, len: u8, pc_offset: u8) -> Option<F
     })
 }
 
-/// True when Sv39 address translation cannot activate for either fetch or data
-/// accesses in the current state.
+/// True when address translation (VS/S-stage and, under `V = 1`, G-stage)
+/// cannot activate for either fetch or data accesses in the current state.
 #[inline]
 pub(crate) fn translation_inactive(state: &CoreState) -> bool {
+    if state.csr.hypervisor() && state.privilege != PrivilegeMode::Machine && state.virtualized {
+        return (state.csr.vsatp() >> 60) == 0 && (state.csr.hgatp() >> 60) == 0;
+    }
     if state.effective_data_virtualized() {
         return false;
     }
@@ -1285,10 +1288,7 @@ fn slow_translate_fetch<const DIAG: bool>(
     ram_base: u64,
     effective_ram_len: u64,
     ram_page_aligned: bool,
-    asid: u16,
-    fetch_priv: PrivilegeMode,
-    sum: bool,
-    mxr: bool,
+    key: &SoftwareTlbKey,
     fetch_mini: &mut MiniTlbEntry,
     stats: Option<&mut FastPathStats>,
 ) -> Option<u64> {
@@ -1302,7 +1302,20 @@ fn slow_translate_fetch<const DIAG: bool>(
         }
         return None;
     };
-    let Some(hit) = tlb_ref.lookup(pc, asid, fetch_priv, sum, mxr, AccessKind::Fetch) else {
+    let Some(hit) = tlb_ref.lookup_in_mode(
+        pc,
+        key.asid,
+        key.vmid,
+        key.virtualized,
+        key.vsatp_root,
+        key.hgatp_root,
+        key.privilege,
+        key.sum,
+        key.mxr,
+        key.g_mxr,
+        false,
+        AccessKind::Fetch,
+    ) else {
         if let Some(s) = stats.as_deref_mut() {
             s.record_bailout(FastBailoutReason::FetchTlbMiss);
         }
@@ -1326,7 +1339,7 @@ fn slow_translate_fetch<const DIAG: bool>(
                     clip_hi_incl,
                     pa_page,
                     PhysicalAccessKind::Fetch,
-                    fetch_priv,
+                    key.privilege,
                 ) else {
                     if let Some(s) = stats {
                         s.record_bailout(FastBailoutReason::FetchPmpDeny);
@@ -1358,7 +1371,7 @@ fn slow_translate_fetch<const DIAG: bool>(
             pa_page | 0xFFFu64,
             pa_page,
             PhysicalAccessKind::Fetch,
-            fetch_priv,
+            key.privilege,
         )
         .is_none()
         {
@@ -1556,10 +1569,7 @@ fn slow_translate_load<const DIAG: bool>(
     ram_base: u64,
     effective_ram_len: u64,
     ram_page_aligned: bool,
-    asid: u16,
-    data_priv: PrivilegeMode,
-    sum: bool,
-    mxr: bool,
+    key: &SoftwareTlbKey,
     load_mini: &mut [MiniTlbEntry; 2],
     stats: Option<&mut FastPathStats>,
 ) -> Option<u64> {
@@ -1573,7 +1583,20 @@ fn slow_translate_load<const DIAG: bool>(
         }
         return None;
     };
-    let Some(hit) = tlb_ref.lookup(vaddr, asid, data_priv, sum, mxr, AccessKind::Load) else {
+    let Some(hit) = tlb_ref.lookup_in_mode(
+        vaddr,
+        key.asid,
+        key.vmid,
+        key.virtualized,
+        key.vsatp_root,
+        key.hgatp_root,
+        key.privilege,
+        key.sum,
+        key.mxr,
+        key.g_mxr,
+        false,
+        AccessKind::Load,
+    ) else {
         if let Some(s) = stats.as_deref_mut() {
             s.record_bailout(FastBailoutReason::LoadTlbMiss);
         }
@@ -1610,7 +1633,7 @@ fn slow_translate_load<const DIAG: bool>(
                     clip_hi_incl,
                     pa_page,
                     PhysicalAccessKind::DataRead,
-                    data_priv,
+                    key.privilege,
                 ) else {
                     if let Some(s) = stats {
                         s.record_bailout(FastBailoutReason::LoadPmpDeny);
@@ -1647,7 +1670,7 @@ fn slow_translate_load<const DIAG: bool>(
             pa_page | 0xFFFu64,
             pa_page,
             PhysicalAccessKind::DataRead,
-            data_priv,
+            key.privilege,
         )
         .is_none()
         {
@@ -1679,10 +1702,7 @@ fn slow_translate_store<const DIAG: bool>(
     ram_base: u64,
     effective_ram_len: u64,
     ram_page_aligned: bool,
-    asid: u16,
-    data_priv: PrivilegeMode,
-    sum: bool,
-    mxr: bool,
+    key: &SoftwareTlbKey,
     store_mini: &mut [MiniTlbEntry; 2],
     stats: Option<&mut FastPathStats>,
 ) -> Option<(u64, bool)> {
@@ -1696,7 +1716,20 @@ fn slow_translate_store<const DIAG: bool>(
         }
         return None;
     };
-    let Some(hit) = tlb_ref.lookup(vaddr, asid, data_priv, sum, mxr, AccessKind::Store) else {
+    let Some(hit) = tlb_ref.lookup_in_mode(
+        vaddr,
+        key.asid,
+        key.vmid,
+        key.virtualized,
+        key.vsatp_root,
+        key.hgatp_root,
+        key.privilege,
+        key.sum,
+        key.mxr,
+        key.g_mxr,
+        false,
+        AccessKind::Store,
+    ) else {
         if let Some(s) = stats.as_deref_mut() {
             s.record_bailout(FastBailoutReason::StoreTlbMiss);
         }
@@ -1734,7 +1767,7 @@ fn slow_translate_store<const DIAG: bool>(
                     clip_hi_incl,
                     pa_page,
                     PhysicalAccessKind::DataWrite,
-                    data_priv,
+                    key.privilege,
                 ) else {
                     if let Some(s) = stats {
                         s.record_bailout(FastBailoutReason::StorePmpDeny);
@@ -1776,7 +1809,7 @@ fn slow_translate_store<const DIAG: bool>(
             pa_page | 0xFFFu64,
             pa_page,
             PhysicalAccessKind::DataWrite,
-            data_priv,
+            key.privilege,
         )
         .is_none()
         {
@@ -1792,15 +1825,15 @@ fn slow_translate_store<const DIAG: bool>(
 impl RiscvCore {
     /// True when the Hart is in a clean runnable state eligible for a fast
     /// batched execution slice (no observation demand, no debug halt/step/
-    /// request, not in WFI wait, no unresolved physical fault, bare/M-mode OR
-    /// Sv39 with the Hart-owned software TLB enabled, and no pending takeable
-    /// interrupt).
+    /// request, not in WFI wait, no unresolved physical fault, not mixed
+    /// M-mode `MPRV=1, MPP!=M, MPV=1`, bare OR paged via the Hart-owned
+    /// software TLB across `V=0` and `V=1`, and no pending takeable interrupt).
     #[inline]
     pub(crate) fn can_run_fast_batch(&self) -> bool {
         self.unresolved_physical_access.is_none()
             && self.physical_permission_checker.is_none()
-            && !self.state.virtualized
-            && !self.state.effective_data_virtualized()
+            && !(self.state.privilege == PrivilegeMode::Machine
+                && self.state.effective_data_virtualized())
             && !self.observation_demand
             && !self.debug.halted
             && !self.debug.haltreq
@@ -1884,26 +1917,9 @@ impl RiscvCore {
             || self.physical_permission_checker.is_some()
         {
             AdmissionRejectReason::UnresolvedOrWfiOrOther
-        } else if self.state.virtualized {
-            if self.fast_stats.is_some() {
-                let hpm_cy_ir = self.state.csr.sscofpmf_enabled()
-                    && (self.state.csr.mcountinhibit() & 0b101) != 0;
-                let hpm_event_fence = self.state.csr.has_active_event_fence_hpm();
-                let pending_irq = self.accepted_interrupt().is_some();
-                if let Some(stats) = self.fast_stats.as_deref_mut() {
-                    if hpm_cy_ir {
-                        stats.v1_coincident_hpm_cy_ir += 1;
-                    }
-                    if hpm_event_fence {
-                        stats.v1_coincident_hpm_event_fence += 1;
-                    }
-                    if pending_irq {
-                        stats.v1_coincident_pending_interrupt += 1;
-                    }
-                }
-            }
-            AdmissionRejectReason::Virtualized
-        } else if self.state.effective_data_virtualized() {
+        } else if self.state.privilege == PrivilegeMode::Machine
+            && self.state.effective_data_virtualized()
+        {
             AdmissionRejectReason::EffectiveDataVirtualizedMprvMpv
         } else if self.observation_demand
             || self.debug.halted
@@ -1926,6 +1942,22 @@ impl RiscvCore {
         } else {
             AdmissionRejectReason::UnresolvedOrWfiOrOther
         };
+        if self.state.virtualized && self.fast_stats.is_some() {
+            let hpm_cy_ir = (self.state.csr.mcountinhibit() & 0b101) != 0;
+            let hpm_event_fence = self.state.csr.has_active_event_fence_hpm();
+            let pending_irq = self.accepted_interrupt().is_some();
+            if let Some(stats) = self.fast_stats.as_deref_mut() {
+                if hpm_cy_ir {
+                    stats.v1_coincident_hpm_cy_ir += 1;
+                }
+                if hpm_event_fence {
+                    stats.v1_coincident_hpm_event_fence += 1;
+                }
+                if pending_irq {
+                    stats.v1_coincident_pending_interrupt += 1;
+                }
+            }
+        }
         if let Some(stats) = self.fast_stats.as_deref_mut() {
             stats.record_admission_reject(reason);
         }
@@ -1960,7 +1992,10 @@ impl RiscvCore {
         max_steps: u64,
         record_write: F,
     ) -> FastBatchOutcome {
-        if self.physical_permission_checker.is_some() {
+        if self.physical_permission_checker.is_some()
+            || (self.state.privilege == PrivilegeMode::Machine
+                && self.state.effective_data_virtualized())
+        {
             if let Some(s) = self.fast_stats.as_deref_mut() {
                 s.record_bailout(FastBailoutReason::InternalGuard);
             }
@@ -1979,13 +2014,20 @@ impl RiscvCore {
             self.invalidate_fast_cache();
         }
 
+        let fetch_v = self.effective_virtualized(AccessKind::Fetch);
+        let data_v = self.effective_virtualized(AccessKind::Load);
         let fetch_priv = self.translation_privilege(AccessKind::Fetch);
         let data_priv = self.translation_privilege(AccessKind::Load);
-        let fetch_translated = self.translation_active(fetch_priv);
-        let data_translated = self.translation_active(data_priv);
-        let data_pmlen = self.state.csr.effective_data_pmlen(data_priv);
-        let fp_enabled =
-            self.state.csr.has_fp() && (self.state.csr.mstatus() & mstatus::FS != mstatus::FS_OFF);
+        let fetch_vs_paged = self.paging_mode_with_v(fetch_v, fetch_priv).is_paged();
+        let data_vs_paged = self.paging_mode_with_v(data_v, data_priv).is_paged();
+        let g_paged = (fetch_v || data_v) && self.gstage_mode().is_paged();
+        let fetch_translated = fetch_vs_paged || (fetch_v && g_paged);
+        let data_translated = data_vs_paged || (data_v && g_paged);
+        let data_pmlen = self
+            .state
+            .csr
+            .effective_data_pmlen_in_mode(data_priv, data_v);
+        let fp_enabled = self.state.csr.has_fp() && self.state.csr.fp_state_not_off();
         let use_fp_loop = fp_enabled
             && self
                 .fast_cache
@@ -1996,10 +2038,13 @@ impl RiscvCore {
             return self.run_fast_batch_on_ram_diag(
                 ctx,
                 max_steps,
+                fetch_v,
+                data_v,
                 fetch_priv,
                 data_priv,
                 fetch_translated,
                 data_translated,
+                data_vs_paged,
                 data_pmlen,
                 use_fp_loop,
                 record_write,
@@ -2011,48 +2056,66 @@ impl RiscvCore {
                 (false, false, false) => self.run_fast_batch_masked::<false, false, false, _>(
                     ctx,
                     max_steps,
+                    fetch_v,
+                    data_v,
                     fetch_priv,
                     data_priv,
+                    data_vs_paged,
                     data_pmlen,
                     record_write,
                 ),
                 (false, false, true) => self.run_fast_batch_masked::<false, false, true, _>(
                     ctx,
                     max_steps,
+                    fetch_v,
+                    data_v,
                     fetch_priv,
                     data_priv,
+                    data_vs_paged,
                     data_pmlen,
                     record_write,
                 ),
                 (true, true, false) => self.run_fast_batch_masked::<true, true, false, _>(
                     ctx,
                     max_steps,
+                    fetch_v,
+                    data_v,
                     fetch_priv,
                     data_priv,
+                    data_vs_paged,
                     data_pmlen,
                     record_write,
                 ),
                 (true, true, true) => self.run_fast_batch_masked::<true, true, true, _>(
                     ctx,
                     max_steps,
+                    fetch_v,
+                    data_v,
                     fetch_priv,
                     data_priv,
+                    data_vs_paged,
                     data_pmlen,
                     record_write,
                 ),
                 (false, true, false) => self.run_fast_batch_masked::<false, true, false, _>(
                     ctx,
                     max_steps,
+                    fetch_v,
+                    data_v,
                     fetch_priv,
                     data_priv,
+                    data_vs_paged,
                     data_pmlen,
                     record_write,
                 ),
                 (false, true, true) => self.run_fast_batch_masked::<false, true, true, _>(
                     ctx,
                     max_steps,
+                    fetch_v,
+                    data_v,
                     fetch_priv,
                     data_priv,
+                    data_vs_paged,
                     data_pmlen,
                     record_write,
                 ),
@@ -2061,15 +2124,29 @@ impl RiscvCore {
         }
 
         match (fetch_translated, data_translated, use_fp_loop) {
-            (false, false, false) => {
-                self.run_fast_batch_bare_int(ctx, max_steps, fetch_priv, data_priv, record_write)
-            }
-            (false, false, true) => {
-                self.run_fast_batch_bare_fp(ctx, max_steps, fetch_priv, data_priv, record_write)
-            }
+            (false, false, false) => self.run_fast_batch_bare_int(
+                ctx,
+                max_steps,
+                fetch_v,
+                data_v,
+                fetch_priv,
+                data_priv,
+                record_write,
+            ),
+            (false, false, true) => self.run_fast_batch_bare_fp(
+                ctx,
+                max_steps,
+                fetch_v,
+                data_v,
+                fetch_priv,
+                data_priv,
+                record_write,
+            ),
             (true, true, false) => self.run_fast_batch_paged::<true, true, false, _>(
                 ctx,
                 max_steps,
+                fetch_v,
+                data_v,
                 fetch_priv,
                 data_priv,
                 record_write,
@@ -2077,6 +2154,8 @@ impl RiscvCore {
             (true, true, true) => self.run_fast_batch_paged::<true, true, true, _>(
                 ctx,
                 max_steps,
+                fetch_v,
+                data_v,
                 fetch_priv,
                 data_priv,
                 record_write,
@@ -2084,6 +2163,8 @@ impl RiscvCore {
             (false, true, false) => self.run_fast_batch_paged::<false, true, false, _>(
                 ctx,
                 max_steps,
+                fetch_v,
+                data_v,
                 fetch_priv,
                 data_priv,
                 record_write,
@@ -2091,11 +2172,13 @@ impl RiscvCore {
             (false, true, true) => self.run_fast_batch_paged::<false, true, true, _>(
                 ctx,
                 max_steps,
+                fetch_v,
+                data_v,
                 fetch_priv,
                 data_priv,
                 record_write,
             ),
-            // In RISC-V Sv39, `translation_privilege(Fetch)` is only below M
+            // In RISC-V Sv39/Sv48/Sv57, `translation_privilege(Fetch)` is only below M
             // when `privilege != Machine`, in which case data translation is
             // equally active.
             (true, false, _) => FastBatchOutcome::ZERO,
@@ -2109,10 +2192,13 @@ impl RiscvCore {
         &mut self,
         ctx: FastRamSlice<'_>,
         max_steps: u64,
+        fetch_v: bool,
+        data_v: bool,
         fetch_priv: PrivilegeMode,
         data_priv: PrivilegeMode,
         fetch_translated: bool,
         data_translated: bool,
+        data_vs_paged: bool,
         data_pmlen: u8,
         use_fp_loop: bool,
         record_write: F,
@@ -2123,8 +2209,11 @@ impl RiscvCore {
                     .run_fast_batch_impl::<false, false, false, true, true, _>(
                         ctx,
                         max_steps,
+                        fetch_v,
+                        data_v,
                         fetch_priv,
                         data_priv,
+                        data_vs_paged,
                         data_pmlen,
                         record_write,
                     ),
@@ -2132,8 +2221,11 @@ impl RiscvCore {
                     .run_fast_batch_impl::<false, false, true, true, true, _>(
                         ctx,
                         max_steps,
+                        fetch_v,
+                        data_v,
                         fetch_priv,
                         data_priv,
+                        data_vs_paged,
                         data_pmlen,
                         record_write,
                     ),
@@ -2141,16 +2233,22 @@ impl RiscvCore {
                     .run_fast_batch_impl::<true, true, false, true, true, _>(
                         ctx,
                         max_steps,
+                        fetch_v,
+                        data_v,
                         fetch_priv,
                         data_priv,
+                        data_vs_paged,
                         data_pmlen,
                         record_write,
                     ),
                 (true, true, true) => self.run_fast_batch_impl::<true, true, true, true, true, _>(
                     ctx,
                     max_steps,
+                    fetch_v,
+                    data_v,
                     fetch_priv,
                     data_priv,
+                    data_vs_paged,
                     data_pmlen,
                     record_write,
                 ),
@@ -2158,8 +2256,11 @@ impl RiscvCore {
                     .run_fast_batch_impl::<false, true, false, true, true, _>(
                         ctx,
                         max_steps,
+                        fetch_v,
+                        data_v,
                         fetch_priv,
                         data_priv,
+                        data_vs_paged,
                         data_pmlen,
                         record_write,
                     ),
@@ -2167,8 +2268,11 @@ impl RiscvCore {
                     .run_fast_batch_impl::<false, true, true, true, true, _>(
                         ctx,
                         max_steps,
+                        fetch_v,
+                        data_v,
                         fetch_priv,
                         data_priv,
+                        data_vs_paged,
                         data_pmlen,
                         record_write,
                     ),
@@ -2185,48 +2289,66 @@ impl RiscvCore {
                 .run_fast_batch_impl::<false, false, false, false, true, _>(
                     ctx,
                     max_steps,
+                    fetch_v,
+                    data_v,
                     fetch_priv,
                     data_priv,
+                    false,
                     0,
                     record_write,
                 ),
             (false, false, true) => self.run_fast_batch_impl::<false, false, true, false, true, _>(
                 ctx,
                 max_steps,
+                fetch_v,
+                data_v,
                 fetch_priv,
                 data_priv,
+                false,
                 0,
                 record_write,
             ),
             (true, true, false) => self.run_fast_batch_impl::<true, true, false, false, true, _>(
                 ctx,
                 max_steps,
+                fetch_v,
+                data_v,
                 fetch_priv,
                 data_priv,
+                false,
                 0,
                 record_write,
             ),
             (true, true, true) => self.run_fast_batch_impl::<true, true, true, false, true, _>(
                 ctx,
                 max_steps,
+                fetch_v,
+                data_v,
                 fetch_priv,
                 data_priv,
+                false,
                 0,
                 record_write,
             ),
             (false, true, false) => self.run_fast_batch_impl::<false, true, false, false, true, _>(
                 ctx,
                 max_steps,
+                fetch_v,
+                data_v,
                 fetch_priv,
                 data_priv,
+                false,
                 0,
                 record_write,
             ),
             (false, true, true) => self.run_fast_batch_impl::<false, true, true, false, true, _>(
                 ctx,
                 max_steps,
+                fetch_v,
+                data_v,
                 fetch_priv,
                 data_priv,
+                false,
                 0,
                 record_write,
             ),
@@ -2261,10 +2383,13 @@ impl RiscvCore {
     }
 
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     fn run_fast_batch_bare_int<F: FnMut(u64, usize)>(
         &mut self,
         ctx: FastRamSlice<'_>,
         max_steps: u64,
+        fetch_v: bool,
+        data_v: bool,
         fetch_priv: PrivilegeMode,
         data_priv: PrivilegeMode,
         record_write: F,
@@ -2272,18 +2397,24 @@ impl RiscvCore {
         self.run_fast_batch_impl::<false, false, false, false, false, _>(
             ctx,
             max_steps,
+            fetch_v,
+            data_v,
             fetch_priv,
             data_priv,
+            false,
             0,
             record_write,
         )
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn run_fast_batch_bare_fp<F: FnMut(u64, usize)>(
         &mut self,
         ctx: FastRamSlice<'_>,
         max_steps: u64,
+        fetch_v: bool,
+        data_v: bool,
         fetch_priv: PrivilegeMode,
         data_priv: PrivilegeMode,
         record_write: F,
@@ -2291,14 +2422,18 @@ impl RiscvCore {
         self.run_fast_batch_impl::<false, false, true, false, false, _>(
             ctx,
             max_steps,
+            fetch_v,
+            data_v,
             fetch_priv,
             data_priv,
+            false,
             0,
             record_write,
         )
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn run_fast_batch_paged<
         const FETCH_TRANSLATED: bool,
         const DATA_TRANSLATED: bool,
@@ -2308,6 +2443,8 @@ impl RiscvCore {
         &mut self,
         ctx: FastRamSlice<'_>,
         max_steps: u64,
+        fetch_v: bool,
+        data_v: bool,
         fetch_priv: PrivilegeMode,
         data_priv: PrivilegeMode,
         record_write: F,
@@ -2315,14 +2452,18 @@ impl RiscvCore {
         self.run_fast_batch_impl::<FETCH_TRANSLATED, DATA_TRANSLATED, FP_CAPABLE, false, false, _>(
             ctx,
             max_steps,
+            fetch_v,
+            data_v,
             fetch_priv,
             data_priv,
+            false,
             0,
             record_write,
         )
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn run_fast_batch_masked<
         const FETCH_TRANSLATED: bool,
         const DATA_TRANSLATED: bool,
@@ -2332,22 +2473,29 @@ impl RiscvCore {
         &mut self,
         ctx: FastRamSlice<'_>,
         max_steps: u64,
+        fetch_v: bool,
+        data_v: bool,
         fetch_priv: PrivilegeMode,
         data_priv: PrivilegeMode,
+        data_vs_paged: bool,
         data_pmlen: u8,
         record_write: F,
     ) -> FastBatchOutcome {
         self.run_fast_batch_impl::<FETCH_TRANSLATED, DATA_TRANSLATED, FP_CAPABLE, true, false, _>(
             ctx,
             max_steps,
+            fetch_v,
+            data_v,
             fetch_priv,
             data_priv,
+            data_vs_paged,
             data_pmlen,
             record_write,
         )
     }
 
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     fn run_fast_batch_impl<
         const FETCH_TRANSLATED: bool,
         const DATA_TRANSLATED: bool,
@@ -2359,8 +2507,11 @@ impl RiscvCore {
         &mut self,
         ctx: FastRamSlice<'_>,
         max_steps: u64,
+        fetch_v: bool,
+        data_v: bool,
         fetch_priv: PrivilegeMode,
         data_priv: PrivilegeMode,
+        data_vs_paged: bool,
         data_pmlen: u8,
         mut record_write: F,
     ) -> FastBatchOutcome {
@@ -2384,34 +2535,50 @@ impl RiscvCore {
             return FastBatchOutcome::ZERO;
         }
 
-        let (asid, sum, mxr, mut tlb): (u16, bool, bool, Option<Box<SoftwareTlb>>) =
-            if FETCH_TRANSLATED || DATA_TRANSLATED {
-                if !self.software_tlb_enabled() {
-                    if DIAG {
-                        if let Some(s) = self.fast_stats.as_deref_mut() {
-                            s.record_bailout(FastBailoutReason::InternalGuard);
-                        }
+        let (fetch_key, data_key, mut tlb): (
+            SoftwareTlbKey,
+            SoftwareTlbKey,
+            Option<Box<SoftwareTlb>>,
+        ) = if FETCH_TRANSLATED || DATA_TRANSLATED {
+            if !self.software_tlb_enabled() {
+                if DIAG {
+                    if let Some(s) = self.fast_stats.as_deref_mut() {
+                        s.record_bailout(FastBailoutReason::InternalGuard);
                     }
-                    return FastBatchOutcome::ZERO;
                 }
-                self.sync_software_tlb_with_ram_gen(ram_write_gen);
-                let Some(tlb) = self.software_tlb.take() else {
-                    if DIAG {
-                        if let Some(s) = self.fast_stats.as_deref_mut() {
-                            s.record_bailout(FastBailoutReason::InternalGuard);
-                        }
+                return FastBatchOutcome::ZERO;
+            }
+            self.sync_software_tlb_with_ram_gen(ram_write_gen);
+            let fetch_key = self.tlb_key_template(
+                TranslationContext {
+                    effective_v: fetch_v,
+                    privilege: fetch_priv,
+                    is_hlvx: false,
+                    force_gva: false,
+                },
+                AccessKind::Fetch,
+            );
+            let data_key = self.tlb_key_template(
+                TranslationContext {
+                    effective_v: data_v,
+                    privilege: data_priv,
+                    is_hlvx: false,
+                    force_gva: false,
+                },
+                AccessKind::Load,
+            );
+            let Some(tlb) = self.software_tlb.take() else {
+                if DIAG {
+                    if let Some(s) = self.fast_stats.as_deref_mut() {
+                        s.record_bailout(FastBailoutReason::InternalGuard);
                     }
-                    return FastBatchOutcome::ZERO;
-                };
-                let satp = self.state.csr.satp();
-                let asid = ((satp >> 44) & 0xFFFF) as u16;
-                let status = self.state.csr.mstatus();
-                let sum = status & mstatus::SUM != 0;
-                let mxr = status & mstatus::MXR != 0;
-                (asid, sum, mxr, Some(tlb))
-            } else {
-                (0, false, false, None)
+                }
+                return FastBatchOutcome::ZERO;
             };
+            (fetch_key, data_key, Some(tlb))
+        } else {
+            (SoftwareTlbKey::EMPTY, SoftwareTlbKey::EMPTY, None)
+        };
 
         let isa = self.isa;
         let pmp_enabled = self.pmp_entries.is_enabled();
@@ -2492,10 +2659,7 @@ impl RiscvCore {
                         ram_base,
                         effective_ram_len,
                         ram_page_aligned,
-                        asid,
-                        fetch_priv,
-                        sum,
-                        mxr,
+                        &fetch_key,
                         &mut fetch_mini,
                         if DIAG {
                             diag_stats.as_deref_mut()
@@ -2591,11 +2755,7 @@ impl RiscvCore {
                     let raw_vaddr =
                         regs[($op.rs1 & 31) as usize].wrapping_add($op.imm as i64 as u64);
                     let vaddr = if DATA_MASKED {
-                        super::translation::apply_pointer_mask(
-                            raw_vaddr,
-                            data_pmlen,
-                            DATA_TRANSLATED,
-                        )
+                        super::translation::apply_pointer_mask(raw_vaddr, data_pmlen, data_vs_paged)
                     } else {
                         raw_vaddr
                     };
@@ -2624,10 +2784,7 @@ impl RiscvCore {
                                     ram_base,
                                     effective_ram_len,
                                     ram_page_aligned,
-                                    asid,
-                                    data_priv,
-                                    sum,
-                                    mxr,
+                                    &data_key,
                                     &mut load_mini,
                                     if DIAG {
                                         diag_stats.as_deref_mut()
@@ -2682,11 +2839,7 @@ impl RiscvCore {
                     let raw_vaddr =
                         regs[($op.rs1 & 31) as usize].wrapping_add($op.imm as i64 as u64);
                     let vaddr = if DATA_MASKED {
-                        super::translation::apply_pointer_mask(
-                            raw_vaddr,
-                            data_pmlen,
-                            DATA_TRANSLATED,
-                        )
+                        super::translation::apply_pointer_mask(raw_vaddr, data_pmlen, data_vs_paged)
                     } else {
                         raw_vaddr
                     };
@@ -2709,10 +2862,7 @@ impl RiscvCore {
                                     ram_base,
                                     effective_ram_len,
                                     ram_page_aligned,
-                                    asid,
-                                    data_priv,
-                                    sum,
-                                    mxr,
+                                    &data_key,
                                     &mut load_mini,
                                     if DIAG {
                                         diag_stats.as_deref_mut()
@@ -2768,11 +2918,7 @@ impl RiscvCore {
                     let raw_vaddr =
                         regs[($op.rs1 & 31) as usize].wrapping_add($op.imm as i64 as u64);
                     let vaddr = if DATA_MASKED {
-                        super::translation::apply_pointer_mask(
-                            raw_vaddr,
-                            data_pmlen,
-                            DATA_TRANSLATED,
-                        )
+                        super::translation::apply_pointer_mask(raw_vaddr, data_pmlen, data_vs_paged)
                     } else {
                         raw_vaddr
                     };
@@ -2801,10 +2947,7 @@ impl RiscvCore {
                                     ram_base,
                                     effective_ram_len,
                                     ram_page_aligned,
-                                    asid,
-                                    data_priv,
-                                    sum,
-                                    mxr,
+                                    &data_key,
                                     &mut store_mini,
                                     if DIAG {
                                         diag_stats.as_deref_mut()
@@ -2859,11 +3002,7 @@ impl RiscvCore {
                     let raw_vaddr =
                         regs[($op.rs1 & 31) as usize].wrapping_add($op.imm as i64 as u64);
                     let vaddr = if DATA_MASKED {
-                        super::translation::apply_pointer_mask(
-                            raw_vaddr,
-                            data_pmlen,
-                            DATA_TRANSLATED,
-                        )
+                        super::translation::apply_pointer_mask(raw_vaddr, data_pmlen, data_vs_paged)
                     } else {
                         raw_vaddr
                     };
@@ -2886,10 +3025,7 @@ impl RiscvCore {
                                     ram_base,
                                     effective_ram_len,
                                     ram_page_aligned,
-                                    asid,
-                                    data_priv,
-                                    sum,
-                                    mxr,
+                                    &data_key,
                                     &mut store_mini,
                                     if DIAG {
                                         diag_stats.as_deref_mut()
@@ -3276,7 +3412,7 @@ impl RiscvCore {
             && executed == 0
             && cache.fp_hint
             && self.state.csr.has_fp()
-            && (self.state.csr.mstatus() & mstatus::FS != mstatus::FS_OFF)
+            && self.state.csr.fp_state_not_off()
         {
             cache.fp_retry = true;
         }

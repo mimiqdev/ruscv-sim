@@ -141,12 +141,13 @@ fn admission_reject_reasons_follow_mutually_exclusive_priority() {
         .unwrap()
         .record_batch_outcome(BatchOutcomeKind::AdmissionRejected(r.unwrap()));
 
-    // 4. Set V=1 in VS-mode (with allow-all PMP0 so step doesn't trap back to M-mode)
-    //    -> Virtualized wins over everything else.
+    // 4. Set V=1 in VS-mode with allow-all PMP0, no active EVENT_FENCE, and
+    //    no pending IRQ -> M6-C ADMITS V=1 fast batches (no Virtualized reject).
     {
         let st = machine.state_mut();
         st.csr.write(machine::PMPADDR0, (1u64 << 54) - 1).unwrap();
         st.csr.write(machine::PMPCFG0, 0x1F).unwrap();
+        st.csr.write(machine::MHPMEVENT3, 0).unwrap();
         st.privilege = PrivilegeMode::Supervisor;
         st.csr.set_privilege(PrivilegeMode::Supervisor);
         st.virtualized = true;
@@ -154,11 +155,29 @@ fn admission_reject_reasons_follow_mutually_exclusive_priority() {
     }
     let _ = machine.step(false).unwrap();
     let _ = machine.run_fast_batch(16, TOHOST_PA).unwrap();
+    assert!(
+        machine
+            .fast_stats_mut()
+            .unwrap()
+            .take_pending_admission_reject()
+            .is_none(),
+        "V=1 with no active EVENT_FENCE and no pending IRQ must be admitted by M6-C"
+    );
+    // Reset stats tracking for the next explicit admission-reject check.
+    machine.fast_stats_mut().unwrap().clear_pending_batch();
+    // With active EVENT_FENCE in VS-mode (VSINH=0), V=1 rejects with HpmActiveEventFence.
+    machine
+        .state_mut()
+        .csr
+        .write_as_machine(machine::MHPMEVENT3, mhpmevent::EVENT_FENCE)
+        .unwrap();
+    let _ = machine.step(false).unwrap();
+    let _ = machine.run_fast_batch(16, TOHOST_PA).unwrap();
     let r = machine
         .fast_stats_mut()
         .unwrap()
         .take_pending_admission_reject();
-    assert_eq!(r, Some(AdmissionRejectReason::Virtualized));
+    assert_eq!(r, Some(AdmissionRejectReason::HpmActiveEventFence));
     machine
         .fast_stats_mut()
         .unwrap()
@@ -169,14 +188,14 @@ fn admission_reject_reasons_follow_mutually_exclusive_priority() {
     assert_eq!(stats.total_batch_requests, 4);
     assert_eq!(stats.batch_outcomes.admission_rejected, 4);
     assert_eq!(stats.admission_reject_reasons.hpm_mcountinhibit_cy_ir, 0);
-    assert_eq!(stats.admission_reject_reasons.hpm_active_event_fence, 2);
+    assert_eq!(stats.admission_reject_reasons.hpm_active_event_fence, 3);
     assert_eq!(
         stats
             .admission_reject_reasons
             .effective_data_virtualized_mprv_mpv,
         1
     );
-    assert_eq!(stats.admission_reject_reasons.virtualized, 1);
+    assert_eq!(stats.admission_reject_reasons.virtualized, 0);
 }
 
 #[test]
@@ -502,7 +521,7 @@ fn admission_reject_reasons_match_gate_priority_and_record_v1_coincidents() {
     use std::sync::Mutex;
 
     // 1. Overlapping V=1 + mcountinhibit.CY/IR + active EVENT_FENCE + pending IRQ:
-    //    primary reason is Virtualized AND all three coincident V=1 counters increment.
+    //    since M6-C admits V=1, primary reason is HpmActiveEventFence (ahead of PendingInterrupt).
     let mem = Arc::new(Mutex::new(SimpleMemory::new(0x1000)));
     mem.lock().unwrap().write_word(0, 0x1050_0073).unwrap(); // WFI at address 0
     let mut core = RiscvCore::new(mem.clone(), mem);
@@ -533,7 +552,7 @@ fn admission_reject_reasons_match_gate_priority_and_record_v1_coincidents() {
     assert!(!core.can_run_fast_batch());
     assert_eq!(
         core.classify_admission_reject_reason(),
-        AdmissionRejectReason::Virtualized
+        AdmissionRejectReason::HpmActiveEventFence
     );
     {
         let s = core.fast_stats_mut().unwrap();
@@ -541,11 +560,11 @@ fn admission_reject_reasons_match_gate_priority_and_record_v1_coincidents() {
         assert_eq!(s.v1_coincident_hpm_event_fence, 1);
         assert_eq!(s.v1_coincident_pending_interrupt, 1);
         s.record_batch_outcome(BatchOutcomeKind::AdmissionRejected(
-            AdmissionRejectReason::Virtualized,
+            AdmissionRejectReason::HpmActiveEventFence,
         ));
     }
 
-    // 2. physical_permission_checker (top of can_run_fast_batch) wins over Virtualized.
+    // 2. physical_permission_checker (top of can_run_fast_batch) wins over HpmActiveEventFence.
     #[derive(Debug)]
     struct AllowAllChecker;
     impl crate::core::translation::PhysicalPermissionChecker for AllowAllChecker {
@@ -570,8 +589,6 @@ fn admission_reject_reasons_match_gate_priority_and_record_v1_coincidents() {
         .record_batch_outcome(BatchOutcomeKind::AdmissionRejected(
             AdmissionRejectReason::UnresolvedOrWfiOrOther,
         ));
-    // Must not bump v1 coincident counters when primary != Virtualized.
-    assert_eq!(core.fast_stats_mut().unwrap().v1_coincident_hpm_cy_ir, 1);
     core.set_physical_permission_checker(None);
 
     // 3. Clear V=1 -> EffectiveDataVirtualizedMprvMpv wins over debug.step, verbose, HPM, IRQ.
@@ -640,7 +657,8 @@ fn admission_reject_reasons_match_gate_priority_and_record_v1_coincidents() {
     let stats = core.take_fast_stats().unwrap();
     stats.validate_invariants().unwrap();
     assert_eq!(stats.total_batch_requests, 6);
-    assert_eq!(stats.admission_reject_reasons.virtualized, 1);
+    assert_eq!(stats.admission_reject_reasons.virtualized, 0);
+    assert_eq!(stats.admission_reject_reasons.hpm_active_event_fence, 1);
     assert_eq!(
         stats
             .admission_reject_reasons
@@ -651,6 +669,11 @@ fn admission_reject_reasons_match_gate_priority_and_record_v1_coincidents() {
     assert_eq!(stats.admission_reject_reasons.unresolved_or_wfi_or_other, 2);
     assert_eq!(stats.admission_reject_reasons.hpm_mcountinhibit_cy_ir, 0);
     assert_eq!(stats.admission_reject_reasons.pending_interrupt, 0);
+    // Secondary coincident counters fire on every rejected V=1 batch regardless
+    // of which primary reason won (step 1: HpmActiveEventFence, step 2: UnresolvedOrWfiOrOther).
+    assert_eq!(stats.v1_coincident_hpm_cy_ir, 2);
+    assert_eq!(stats.v1_coincident_hpm_event_fence, 2);
+    assert_eq!(stats.v1_coincident_pending_interrupt, 2);
 }
 
 #[test]

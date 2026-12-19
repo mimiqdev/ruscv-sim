@@ -122,3 +122,11 @@ Host cycles and wall time are recorded as **observation only**, with no performa
 - **Guest `/proc/cpuinfo`**: `processor : 0`, `hart : 0`, `mmu : sv57`, `isa : rv64imafdc_zicbom_zicboz_zicntr_zicond_zicsr_zifencei_zihintntl_zihintpause_zihpm_zimop_zawrs_zfa_zfhmin_zca_zcb_zcd_zcmop_zba_zbb_zbs_zvbb_zvfhmin_zvkb_smstateen_sstc_svinval_svnapot_svpbmt`.
 - **Clean teardown**: `Info: KVM session ended normally.`, `LKVM-EXIT-RC:0`, `=== RUSCV-KVM-HOST-AFTER-GUEST ===`, `kvm: exiting hardware virtualization`, `Exit Code:  0`, `Status:     SUCCESS`.
 - **Host cycles & wall time (observation only)**: `366,654,812` cycles, `74.78 s` wall time.
+
+### Post-M6-C `V = 1` Fast-Path Run (2026-12-19, Linux x86-64 release build)
+
+With Milestone 6-C two-stage `V = 1` fast-path enablement active on top of PR #328 (`e6d4d0a`, [m6-c-v1-kvm-recovery.md](m6-c-v1-kvm-recovery.md), [m6-c-v1-results.json](m6-c-v1-results.json)):
+
+- **`scripts/verify_kvm_guest.sh`:** `PASS` (`370,028,731` host cycles, `4.45 s` wall time; `Sv57x4` G-stage, 14-bit VMID, guest `sv57`, clean teardown).
+- **Clean idle-host 5-trial benchmark (`scripts/bench_m6_baseline.py --trials 5 --overhead-trials 5 --skip-tlm --cross-prep-cycle-check --allow-overhead-fail`, `184522b`, `dirty_tree: false`):** `364,652,855` host cycles (`delta = 0` vs. M6-A/M6-B), median `4.538 s` (`80.36M` turns/s, MAD `0.53%`, **`15.44×` faster** than M6-A `70.080 s`); `V = 1` guest phase (`--fast-path-stats`) dropped from `68.215 s` (`1.44M` turns/s, `0` fast retirements) to **`0.980 s`** (`100.24M` turns/s, `97,889,094` / `98,194,980` fast-retired turns = `99.69%`, `0` `virtualized` rejections, `v1_coincident_pending_interrupt = 41`, `0` `superpage_4k_span_clips`, `0` PT-tracking overflows at peak `52 / 512`).
+- **Exit gates (clean `184522b`):** `rva23u64_native` paired 5+5 vs `ef55781` = `0.9824×` (`-1.76%` turns/s, `+1.80%` wall); `rva23s64_native / rva23u64_native` main 5-trial = `0.9056×` (paired 5+5 = `0.8969×`); KVM `V = 1 / rva23u64_native` = `0.9762×`.
