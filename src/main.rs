@@ -10,8 +10,8 @@ use ruscv_sim::machine::{
 };
 use ruscv_sim::{
     load_and_run_file_with_debug_isa, load_and_run_file_with_isa,
-    load_and_run_image_with_config_and_rx, ExecutionResult, IsaProfile, MaxPagingMode, PmpEntries,
-    RemoteBitbangConfig, Transport, ZeroDelayRam,
+    load_and_run_image_with_config_and_stats, ExecutionResult, IsaProfile, MaxPagingMode,
+    PmpEntries, RemoteBitbangConfig, Transport, ZeroDelayRam,
 };
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -300,6 +300,11 @@ enum Commands {
             default_missing_value = "true"
         )]
         hypervisor: Option<BoolFlagArg>,
+
+        /// Write opt-in fast-path diagnostic counters as JSON to `<FILE>`.
+        /// Opt-in diagnostics; default release hot loop runs uninstrumented (verified <= 1% default overhead).
+        #[arg(long = "fast-path-stats", value_name = "FILE")]
+        fast_path_stats: Option<PathBuf>,
     },
 }
 
@@ -440,6 +445,7 @@ fn main() {
             ssstateen,
             sscofpmf,
             hypervisor,
+            fast_path_stats,
         } => {
             if isa.0 != IsaProfile::Rva23S64
                 && (svade.is_some_and(|v| v.0) || svadu.is_some_and(|v| v.0))
@@ -581,6 +587,7 @@ fn main() {
                     load_addr,
                     disk,
                     disk_ro,
+                    fast_path_stats,
                 },
             ) {
                 Ok(result) => {
@@ -648,6 +655,7 @@ struct RunOptions {
     load_addr: Option<u64>,
     disk: Option<PathBuf>,
     disk_ro: bool,
+    fast_path_stats: Option<PathBuf>,
 }
 
 /// Computes a 4 KiB-aligned high-RAM placement address for a boot blob of
@@ -682,6 +690,7 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
         && options.ssstateen.is_none()
         && options.sscofpmf.is_none()
         && options.hypervisor.is_none()
+        && options.fast_path_stats.is_none()
     {
         return match options.rbb_port {
             Some(port) => load_and_run_file_with_debug_isa(
@@ -879,7 +888,7 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
     let debug = options
         .rbb_port
         .map(|port| RemoteBitbangConfig::listen(port).halted(options.halted));
-    load_and_run_image_with_config_and_rx(
+    load_and_run_image_with_config_and_stats(
         image,
         config,
         options.max_cycles,
@@ -888,6 +897,7 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
         options.verbose,
         debug,
         uart_rx,
+        options.fast_path_stats,
     )
     .map_err(|e| format!("Execution failed: {}", e))
 }
@@ -1091,6 +1101,7 @@ mod tests {
         assert!(help.contains("--ssstateen"), "{help}");
         assert!(help.contains("--sscofpmf"), "{help}");
         assert!(help.contains("--hypervisor"), "{help}");
+        assert!(help.contains("--fast-path-stats <FILE>"), "{help}");
     }
 
     #[test]
