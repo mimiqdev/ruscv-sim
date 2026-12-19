@@ -46,6 +46,7 @@ KVM_MAX_CYCLES = 4_000_000_000
 CYCLE_TOLERANCE_NATIVE_ABS = 0
 CYCLE_TOLERANCE_KVM_ABS = 0
 OVERHEAD_GATE_MAX_PCT = 1.0
+KVM_GATE_MIN_TPS_RATIO = 0.97
 
 
 def require(cond: bool, msg: str) -> None:
@@ -991,6 +992,144 @@ def summarize_workload(
     return out
 
 
+def evaluate_kvm_pair(
+    baseline_rev: str,
+    trials_per_side: int,
+    kvm_tol: int,
+    base_kvm_trials: list[dict[str, Any]],
+    cand_kvm_trials: list[dict[str, Any]],
+    base_kvm_diag_trials: list[dict[str, Any]],
+    cand_kvm_diag_trials: list[dict[str, Any]],
+) -> tuple[dict[str, Any], list[str]]:
+    base_full_cycles = [t["cycles"] for t in base_kvm_trials]
+    cand_full_cycles = [t["cycles"] for t in cand_kvm_trials]
+    all_full_cycles = base_full_cycles + cand_full_cycles
+    require(len(all_full_cycles) > 0, "kvm pair requires at least one full-run trial")
+    full_cycle_delta = max(all_full_cycles) - min(all_full_cycles)
+    require(
+        full_cycle_delta <= kvm_tol,
+        f"kvm pair full-run cycle mismatch exceeds tolerance {kvm_tol} "
+        f"(baseline={base_full_cycles}, candidate={cand_full_cycles})",
+    )
+    full_cycle_median = int(round(summarize([float(c) for c in all_full_cycles])["median"]))
+
+    base_diag_cycles = [d["cycles"] for d in base_kvm_diag_trials]
+    cand_diag_cycles = [d["cycles"] for d in cand_kvm_diag_trials]
+    all_diag_cycles = base_diag_cycles + cand_diag_cycles
+    require(len(all_diag_cycles) > 0, "kvm pair requires at least one diagnostic trial")
+    for label, diag_list in (("baseline", base_kvm_diag_trials), ("candidate", cand_kvm_diag_trials)):
+        for idx, d in enumerate(diag_list):
+            delta_abs = abs(d["cycles"] - full_cycle_median)
+            require(
+                delta_abs <= kvm_tol,
+                f"kvm pair {label} diagnostic trial {idx} completed_turns ({d['cycles']}) "
+                f"differs from full-run median ({full_cycle_median}) by {delta_abs} "
+                f"(> tolerance {kvm_tol})",
+            )
+    diag_cycle_delta = max(all_diag_cycles) - min(all_diag_cycles)
+    require(
+        diag_cycle_delta <= kvm_tol,
+        f"kvm pair diagnostic cycle mismatch exceeds tolerance {kvm_tol} "
+        f"(baseline={base_diag_cycles}, candidate={cand_diag_cycles})",
+    )
+
+    def extract_v1_metrics(label: str, diag_list: list[dict[str, Any]]) -> tuple[list[int], list[float], list[float]]:
+        turns: list[int] = []
+        wall_s_list: list[float] = []
+        tps_list: list[float] = []
+        for idx, d in enumerate(diag_list):
+            ex = d["stats"]["execution"]
+            v1_turns = ex["v1_turns"]
+            require(
+                v1_turns > 0,
+                f"kvm pair {label} diagnostic trial {idx} reported non-positive v1_turns: {v1_turns}",
+            )
+            v1_wall_s = ex["v1_wall_ns"] / 1e9
+            require(
+                v1_wall_s > 0,
+                f"kvm pair {label} diagnostic trial {idx} reported zero v1_wall_ns: {ex}",
+            )
+            turns.append(v1_turns)
+            wall_s_list.append(v1_wall_s)
+            tps_list.append(v1_turns / v1_wall_s)
+        return turns, wall_s_list, tps_list
+
+    base_v1_turns, base_v1_wall_s, base_v1_tps_vals = extract_v1_metrics("baseline", base_kvm_diag_trials)
+    cand_v1_turns, cand_v1_wall_s, cand_v1_tps_vals = extract_v1_metrics("candidate", cand_kvm_diag_trials)
+    all_v1_turns = base_v1_turns + cand_v1_turns
+    v1_turns_delta = max(all_v1_turns) - min(all_v1_turns)
+    require(
+        v1_turns_delta == 0,
+        f"kvm pair diagnostic v1_turns mismatch (baseline={base_v1_turns}, candidate={cand_v1_turns})",
+    )
+
+    base_full_tps = summarize([t["turns_per_s"] for t in base_kvm_trials])
+    cand_full_tps = summarize([t["turns_per_s"] for t in cand_kvm_trials])
+    full_ratio = (
+        cand_full_tps["median"] / base_full_tps["median"]
+        if base_full_tps["median"] > 0
+        else 0.0
+    )
+    base_v1_tps = summarize(base_v1_tps_vals)
+    cand_v1_tps = summarize(cand_v1_tps_vals)
+    v1_ratio = (
+        cand_v1_tps["median"] / base_v1_tps["median"]
+        if base_v1_tps["median"] > 0
+        else 0.0
+    )
+
+    full_gate_passed = full_ratio >= KVM_GATE_MIN_TPS_RATIO
+    v1_gate_passed = v1_ratio >= KVM_GATE_MIN_TPS_RATIO
+    all_kvm_gates_passed = full_gate_passed and v1_gate_passed
+    kvm_failures: list[str] = []
+    if not full_gate_passed:
+        kvm_failures.append(
+            f"rva23s64_kvm full ratio {full_ratio:.4f}x below M7 floor {KVM_GATE_MIN_TPS_RATIO:.2f}x"
+        )
+    if not v1_gate_passed:
+        kvm_failures.append(
+            f"rva23s64_kvm V=1 ratio {v1_ratio:.4f}x below M7 floor {KVM_GATE_MIN_TPS_RATIO:.2f}x"
+        )
+
+    summary = {
+        "baseline_rev": baseline_rev,
+        "trials_per_side": trials_per_side,
+        "cycle_tolerance_abs": kvm_tol,
+        "gate_min_tps_ratio": KVM_GATE_MIN_TPS_RATIO,
+        "full_gate_passed": full_gate_passed,
+        "v1_gate_passed": v1_gate_passed,
+        "all_kvm_gates_passed": all_kvm_gates_passed,
+        "full_run": {
+            "baseline_trials": base_kvm_trials,
+            "candidate_trials": cand_kvm_trials,
+            "baseline_cycles": base_full_cycles,
+            "candidate_cycles": cand_full_cycles,
+            "cycle_delta_abs": full_cycle_delta,
+            "baseline_turns_per_s": base_full_tps,
+            "candidate_turns_per_s": cand_full_tps,
+            "candidate_vs_baseline_tps_ratio": full_ratio,
+            "tps_delta_pct": (full_ratio - 1.0) * 100.0,
+            "gate_passed": full_gate_passed,
+        },
+        "v1_diag_guest_phase": {
+            "baseline_cycles": base_diag_cycles,
+            "candidate_cycles": cand_diag_cycles,
+            "diag_cycle_delta_abs": diag_cycle_delta,
+            "v1_turns_delta_abs": v1_turns_delta,
+            "baseline_turns_per_s": base_v1_tps,
+            "candidate_turns_per_s": cand_v1_tps,
+            "candidate_vs_baseline_tps_ratio": v1_ratio,
+            "tps_delta_pct": (v1_ratio - 1.0) * 100.0,
+            "gate_passed": v1_gate_passed,
+            "baseline_v1_turns": base_v1_turns,
+            "candidate_v1_turns": cand_v1_turns,
+            "baseline_v1_wall_s_diag": base_v1_wall_s,
+            "candidate_v1_wall_s_diag": cand_v1_wall_s,
+        },
+    }
+    return summary, kvm_failures
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate-bin", type=pathlib.Path, required=True)
@@ -1001,6 +1140,13 @@ def main() -> int:
     parser.add_argument("--skip-tlm", action="store_true")
     parser.add_argument("--cross-prep-cycle-check", action="store_true")
     parser.add_argument("--allow-overhead-fail", action="store_true")
+    parser.add_argument("--allow-kvm-fail", action="store_true")
+    parser.add_argument(
+        "--pair-kvm",
+        action="store_true",
+        help="When --baseline-bin is given, also run interleaved baseline-vs-candidate "
+        "rva23s64_kvm pairs (uninstrumented full run + --fast-path-stats V=1 diagnostic guest phase).",
+    )
     parser.add_argument("--output-json", type=pathlib.Path, required=True)
     args = parser.parse_args()
 
@@ -1133,6 +1279,7 @@ def main() -> int:
 
         # Optional interleaved baseline (18c10c3) vs candidate overhead check.
         overhead_failures: list[str] = []
+        kvm_failures: list[str] = []
         if args.baseline_bin is not None:
             overhead: dict[str, Any] = {
                 "baseline_rev": args.baseline_rev,
@@ -1194,12 +1341,87 @@ def main() -> int:
             overhead["all_gates_passed"] = len(overhead_failures) == 0
             results["default_build_overhead"] = overhead
 
+            if args.pair_kvm:
+                kvm_wl = "rva23s64_kvm"
+                kvm_tol = cycle_tolerance_for(kvm_wl, workloads[kvm_wl])
+                base_kvm_trials: list[dict[str, Any]] = []
+                cand_kvm_trials: list[dict[str, Any]] = []
+                for i in range(args.overhead_trials):
+                    pair = [
+                        ("baseline", args.baseline_bin, base_kvm_trials),
+                        ("candidate", args.candidate_bin, cand_kvm_trials),
+                    ]
+                    if i % 2 == 1:
+                        pair.reverse()
+                    for label, bpath, dest in pair:
+                        print(
+                            f"==> [kvm-pair {i + 1}/{args.overhead_trials}] {label} {kvm_wl}",
+                            flush=True,
+                        )
+                        res = run_once(
+                            bpath,
+                            workloads[kvm_wl],
+                            workdir / f"kvmpair_{label}_{i}.log",
+                        )
+                        dest.append(res)
+                        print(
+                            f"    {res['cycles']} turns in {res['wall_s']:.3f}s "
+                            f"({res['turns_per_s'] / 1e6:.2f}M turns/s)",
+                            flush=True,
+                        )
+
+                base_kvm_diag_trials: list[dict[str, Any]] = []
+                cand_kvm_diag_trials: list[dict[str, Any]] = []
+                for i in range(args.overhead_trials):
+                    pair = [
+                        ("baseline", args.baseline_bin, base_kvm_diag_trials),
+                        ("candidate", args.candidate_bin, cand_kvm_diag_trials),
+                    ]
+                    if i % 2 == 1:
+                        pair.reverse()
+                    for label, bpath, dest in pair:
+                        print(
+                            f"==> [kvm-v1-diag-pair {i + 1}/{args.overhead_trials}] {label} {kvm_wl} --fast-path-stats",
+                            flush=True,
+                        )
+                        res = run_once(
+                            bpath,
+                            workloads[kvm_wl],
+                            workdir / f"kvmdiag_{label}_{i}.log",
+                            stats_path=workdir / f"kvmdiag_{label}_{i}.json",
+                        )
+                        dest.append(res)
+                        ex = res["stats"]["execution"]
+                        v1_wall_s = ex["v1_wall_ns"] / 1e9
+                        v1_tps = ex["v1_turns"] / v1_wall_s if v1_wall_s > 0 else 0.0
+                        print(
+                            f"    {res['cycles']} turns, v1={ex['v1_turns']} turns in "
+                            f"{v1_wall_s:.3f}s ({v1_tps / 1e6:.2f}M v1 turns/s)",
+                            flush=True,
+                        )
+
+                kvm_summary, kvm_failures = evaluate_kvm_pair(
+                    baseline_rev=args.baseline_rev,
+                    trials_per_side=args.overhead_trials,
+                    kvm_tol=kvm_tol,
+                    base_kvm_trials=base_kvm_trials,
+                    cand_kvm_trials=cand_kvm_trials,
+                    base_kvm_diag_trials=base_kvm_diag_trials,
+                    cand_kvm_diag_trials=cand_kvm_diag_trials,
+                )
+                results["kvm_paired_comparison"] = kvm_summary
+
         args.output_json.parent.mkdir(parents=True, exist_ok=True)
         args.output_json.write_text(json.dumps(results, indent=2) + "\n")
         print(f"==> Wrote baseline results to {args.output_json}", flush=True)
 
+        gate_errors: list[str] = []
         if overhead_failures and not args.allow_overhead_fail:
-            raise RuntimeError("overhead gate failed: " + "; ".join(overhead_failures))
+            gate_errors.append("overhead gate failed: " + "; ".join(overhead_failures))
+        if kvm_failures and not args.allow_kvm_fail:
+            gate_errors.append("kvm gate failed: " + "; ".join(kvm_failures))
+        if gate_errors:
+            raise RuntimeError(" | ".join(gate_errors))
     return 0
 
 

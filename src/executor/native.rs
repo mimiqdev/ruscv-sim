@@ -275,6 +275,11 @@ pub(super) fn run_native_image(
             config
         }
     };
+    if config.has_replay_mode() && hooks.debug.is_some() {
+        return Err(ExecutorError::ExecutionError(
+            "replay error: --rbb-port / --halted / RemoteBitbangConfig cannot be combined with --record-inputs or --replay-inputs".into(),
+        ));
+    }
     let mut machine = OwnedMachine::new(config, image)
         .map_err(|error| ExecutorError::ExecutionError(error.to_string()))?;
     if let Some(prepare) = hooks.prepare.take() {
@@ -387,7 +392,11 @@ fn run_native_loop(
             .request_halt()
             .map_err(|error| ExecutorError::ExecutionError(error.to_string()))?;
     }
-    let mut uart_rx = hooks.uart_rx.take();
+    let mut uart_rx = if machine.is_replaying() {
+        None
+    } else {
+        hooks.uart_rx.take()
+    };
     while matches!(decision, RunDecision::Continue) {
         if let Some(rx) = uart_rx.as_ref() {
             let space = machine.uart_rx_available().map_err(|error| {

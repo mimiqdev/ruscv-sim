@@ -1,7 +1,7 @@
 diff --git i/src/machine/mod.rs w/src/machine/mod.rs
 --- i/src/machine/mod.rs
 +++ w/src/machine/mod.rs
-@@ -1563,12 +1563,6 @@
+@@ -2035,12 +2035,6 @@
                      // offset.  The Runner sets no virtual deadline and has no
                      // external clock, so it keeps the jump and its wake turn in
                      // one `turn()`.
@@ -12,5 +12,5 @@ diff --git i/src/machine/mod.rs w/src/machine/mod.rs
 -                        break hart;
 -                    }
                      // Preserve single-jump NoProgress semantics when no timed
-                     // device is active; when timed devices are active, let the
+                     // device or replay stream is active; otherwise let the
                      // bounded consecutive zero-wake jump guard govern termination.
