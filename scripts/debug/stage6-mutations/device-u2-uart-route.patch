@@ -1,20 +1,12 @@
 diff --git a/src/platform/bus.rs b/src/platform/bus.rs
 --- a/src/platform/bus.rs
 +++ b/src/platform/bus.rs
-@@ -1199,16 +1199,6 @@
-             ));
-         }
- 
--        if self.devices.is_some() {
--            let outcome = self
--                .devices
--                .as_ref()
--                .expect("checked above")
--                .uart()
--                .transact(request, initiator);
--            return self.finish_device(outcome, initiator, descriptor.paddr);
--        }
--
-         let offset = descriptor.paddr - self.uart_base;
-         let mut uart = self
-             .uart
+@@ -1448,7 +1448,7 @@
+
+         // TLM route preserves external device targets for built-in UART and HTIF.
+         if self.devices.is_some() {
+-            if slot_builtin == BuiltinSlotKind::Uart16550 {
++            if false {
+                 let res = self.transact_uart_tlm(request, initiator);
+                 if self.diagnostics_enabled() {
+                     let (val, status) = match &res {

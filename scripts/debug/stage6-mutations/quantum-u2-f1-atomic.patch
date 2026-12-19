@@ -1,11 +1,11 @@
 diff --git a/src/platform/bus.rs b/src/platform/bus.rs
 --- a/src/platform/bus.rs
 +++ b/src/platform/bus.rs
-@@ -1486,7 +1486,6 @@
-         // local offset under this same bus lock and marks the turn, exactly as
-         // the plain path does. Every atomic envelope is Hart-origin.
-         if region_kind.is_device() {
--            self.ledger.flush_local_time(&mut self.clint);
-         }
- 
-         match region_kind {
+@@ -1780,7 +1780,6 @@
+         let offset = descriptor.paddr - ap_base;
+
+         // quantum F1: every atomic envelope is Hart-origin.
+-        self.ledger.flush_local_time(&mut self.clint);
+
+         // Pre-dispatch atomic capability enforcement (ADR-0006 §6.1.2).
+         if slot_builtin == BuiltinSlotKind::Uart16550 {

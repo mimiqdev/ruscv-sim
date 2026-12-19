@@ -538,6 +538,16 @@ fn initial(
                         Event("syscon_poweroff".into(), u64::from(*code))
                     }
                     PlatformEvent::SysconReset => Event("syscon_reset".into(), 0),
+                    PlatformEvent::WatchdogReset => Event("watchdog_reset".into(), 0),
+                    PlatformEvent::HartControl(action) => Event(
+                        "hart_control".into(),
+                        match action {
+                            ruscv_sim::platform::HartControlAction::Start { hart_id, .. }
+                            | ruscv_sim::platform::HartControlAction::Stop { hart_id } => {
+                                u64::from(*hart_id)
+                            }
+                        },
+                    ),
                 })
                 .collect(),
         ),

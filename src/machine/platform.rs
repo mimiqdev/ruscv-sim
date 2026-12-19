@@ -10,26 +10,16 @@ use crate::elf::LoadImage;
 use crate::image::{AddressForm, ImagePlacement};
 use crate::memory::{MemoryInterface, SimpleMemory};
 use crate::peripherals::uart16550::{Uart16550, UartInspection};
-use crate::physical::{NativeRamBackend, ValidatedPhysicalAccess};
+use crate::physical::{NativeRamBackend, PhysicalBackendError, ValidatedPhysicalAccess};
+pub use crate::platform::PlatformEvent;
 use crate::platform::{
-    InboundSystemBusBackend, PresentedInterruptLines, SysconAction, SystemBus,
-    SYSTEM_BUS_HTIF_BASE, SYSTEM_BUS_UART_BASE,
+    InboundSystemBusBackend, PresentedInterruptLines, ResetKind, SysconAction, SystemBus,
+    SystemBusConfig, SYSTEM_BUS_HTIF_BASE, SYSTEM_BUS_UART_BASE,
 };
 use crate::ram::RamSlot;
 use std::sync::{Arc, Mutex};
 
 pub(super) type SharedMemory = Arc<Mutex<dyn MemoryInterface + Send + Sync>>;
-
-/// Raw Platform facts; only Runner decodes/classifies a terminal exit.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PlatformEvent {
-    HtifWrite(u64),
-    UartTransmit(u8),
-    /// SiFive Test Finisher poweroff or failure exit (`0` = clean poweroff).
-    SysconPoweroff(u32),
-    /// SiFive Test Finisher reset request (`0x7777`).
-    SysconReset,
-}
 
 pub(super) struct Platform {
     /// The single selectable guest-RAM slot.  Every RAM user in this Platform
@@ -92,6 +82,15 @@ impl Platform {
         image: &LoadImage,
         extensions: Option<&crate::ext::ExtensionRegistry>,
     ) -> Result<Self, MachineError> {
+        Self::build_with_extensions_and_reset(config, image, extensions, ResetKind::Por)
+    }
+
+    pub(crate) fn build_with_extensions_and_reset(
+        config: &MachineConfig,
+        image: &LoadImage,
+        extensions: Option<&crate::ext::ExtensionRegistry>,
+        reset_kind: ResetKind,
+    ) -> Result<Self, MachineError> {
         let ram_size = match config.ram_size_override {
             Some(override_size) => {
                 if override_size < image.memory_size() {
@@ -142,6 +141,12 @@ impl Platform {
         // A TLM route needs the native Platform's device map; the flat
         // configuration has no device transport and no TLM route.
         if config.platform == PlatformKind::Flat && !config.transport.is_native() {
+            return Err(MachineError::UnsupportedTransport);
+        }
+        // ADR-0006 §6.4.2: custom boards fail closed on TLM and Flat platforms.
+        if !config.board.is_ruscv_virt()
+            && (config.platform == PlatformKind::Flat || !config.transport.is_native())
+        {
             return Err(MachineError::UnsupportedTransport);
         }
         // device D2, htif D2: a device target is a TLM-route selection on the
@@ -380,18 +385,34 @@ impl Platform {
                         })
                     }
                 };
-                let bus = Arc::new(Mutex::new(SystemBus::with_ram_slot(
-                    ram.clone(),
-                    uart.clone(),
-                    image.base_addr(),
-                    ram_size,
-                    devices,
-                )));
+                let virtio_blk_for_bus = if config.board.is_ruscv_virt() {
+                    virtio_blk
+                } else if virtio_blk.is_some() {
+                    return Err(MachineError::UnsupportedTransport);
+                } else {
+                    None
+                };
+                let bus = Arc::new(Mutex::new(
+                    SystemBus::with_board(
+                        SystemBusConfig::new(image.base_addr(), ram_size),
+                        &config.board,
+                        ram.clone(),
+                        uart.clone(),
+                        devices,
+                        virtio_blk_for_bus,
+                        reset_kind,
+                        config.board.is_ruscv_virt(),
+                    )
+                    .map_err(MachineError::Placement)?,
+                ));
                 {
                     let mut bus = bus.lock().map_err(|_| MachineError::Poisoned)?;
-                    if let Some(dev) = virtio_blk {
-                        bus.set_virtio_blk(dev);
-                    }
+                    bus.set_mmio_trace_sink(config.mmio_trace.clone());
+                    bus.set_warn_mmio(config.warn_mmio);
+                    let queue = events.clone();
+                    bus.set_platform_event_sink(move |event| {
+                        queue.lock().expect("Platform event lock").push(event);
+                    });
                     let queue = events.clone();
                     bus.set_syscon_callback(move |action| {
                         let event = match action {
@@ -535,6 +556,61 @@ impl Platform {
     /// Direct handle to the native `SystemBus`, when on the native platform.
     pub(super) fn native_bus(&self) -> Option<&Arc<Mutex<crate::platform::SystemBus>>> {
         self.bus.as_ref()
+    }
+
+    pub(super) fn set_diagnostic_context(
+        &self,
+        pc: Option<u64>,
+        privilege: Option<crate::core::PrivilegeMode>,
+    ) {
+        if let Some(bus) = &self.bus {
+            if let Ok(mut bus) = bus.lock() {
+                bus.set_diagnostic_context(crate::platform::DiagnosticContext { pc, privilege });
+            }
+        }
+    }
+
+    pub(super) fn next_device_deadline(&self) -> Result<Option<u64>, MachineError> {
+        if let Some(bus) = &self.bus {
+            return Ok(bus
+                .lock()
+                .map_err(|_| MachineError::Poisoned)?
+                .next_device_deadline());
+        }
+        Ok(None)
+    }
+
+    pub(super) fn admit_due_events(
+        &self,
+        now_tick: u64,
+    ) -> Result<
+        Result<crate::platform::DueEventOutcome, (&'static str, PhysicalBackendError)>,
+        MachineError,
+    > {
+        if let Some(bus) = &self.bus {
+            let mut bus = bus.lock().map_err(|_| MachineError::Poisoned)?;
+            return Ok(bus.admit_due_events(now_tick));
+        }
+        Ok(Ok(crate::platform::DueEventOutcome::default()))
+    }
+
+    pub(super) fn apply_watchdog_reset(&self) -> Result<(), MachineError> {
+        if let Some(bus) = &self.bus {
+            bus.lock()
+                .map_err(|_| MachineError::Poisoned)?
+                .apply_watchdog_reset();
+        }
+        Ok(())
+    }
+
+    pub(super) fn take_pending_watchdog_reset(&self) -> Result<bool, MachineError> {
+        if let Some(bus) = &self.bus {
+            return Ok(bus
+                .lock()
+                .map_err(|_| MachineError::Poisoned)?
+                .take_pending_watchdog_reset());
+        }
+        Ok(false)
     }
 
     /// True when the queued Platform events buffer is empty.

@@ -8,6 +8,7 @@ use ruscv_sim::ext::rvv::{is_valid_vlen, RvvFeatures, RVV_DEFAULT_VLEN};
 use ruscv_sim::machine::{
     BootBlob, BootRegs, MachineConfig, PlatformKind, VirtioBlkBackend, VirtioBlkConfig,
 };
+use ruscv_sim::platform::{FileMmioTraceSink, MmioTraceFilter};
 use ruscv_sim::{
     load_and_run_file_with_debug_isa, load_and_run_file_with_isa,
     load_and_run_image_with_config_and_stats, ExecutionResult, IsaProfile, MaxPagingMode,
@@ -305,6 +306,16 @@ enum Commands {
         /// Opt-in diagnostics; default release hot loop runs uninstrumented (verified <= 1% default overhead).
         #[arg(long = "fast-path-stats", value_name = "FILE")]
         fast_path_stats: Option<PathBuf>,
+
+        /// Write opt-in structured JSONL MMIO access trace records (Read, Write,
+        /// Fetch, Atomic, and rejections) to `<FILE>`. Intercepted off the native
+        /// RAM fast path.
+        #[arg(long = "trace-mmio", value_name = "FILE")]
+        trace_mmio: Option<PathBuf>,
+
+        /// Emit structured stderr warnings on unmapped or faulted MMIO accesses.
+        #[arg(long = "warn-mmio")]
+        warn_mmio: bool,
     },
 }
 
@@ -446,6 +457,8 @@ fn main() {
             sscofpmf,
             hypervisor,
             fast_path_stats,
+            trace_mmio,
+            warn_mmio,
         } => {
             if isa.0 != IsaProfile::Rva23S64
                 && (svade.is_some_and(|v| v.0) || svadu.is_some_and(|v| v.0))
@@ -588,6 +601,8 @@ fn main() {
                     disk,
                     disk_ro,
                     fast_path_stats,
+                    trace_mmio,
+                    warn_mmio,
                 },
             ) {
                 Ok(result) => {
@@ -656,6 +671,8 @@ struct RunOptions {
     disk: Option<PathBuf>,
     disk_ro: bool,
     fast_path_stats: Option<PathBuf>,
+    trace_mmio: Option<PathBuf>,
+    warn_mmio: bool,
 }
 
 /// Computes a 4 KiB-aligned high-RAM placement address for a boot blob of
@@ -691,6 +708,8 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
         && options.sscofpmf.is_none()
         && options.hypervisor.is_none()
         && options.fast_path_stats.is_none()
+        && options.trace_mmio.is_none()
+        && !options.warn_mmio
     {
         return match options.rbb_port {
             Some(port) => load_and_run_file_with_debug_isa(
@@ -739,6 +758,21 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
     }
     config.verbose = options.verbose;
     config.tohost_override = options.tohost;
+    config.warn_mmio = options.warn_mmio;
+    let trace_sink = if let Some(ref trace_path) = options.trace_mmio {
+        let sink = Arc::new(
+            FileMmioTraceSink::create(trace_path, MmioTraceFilter::All).map_err(|e| {
+                format!(
+                    "Failed to create MMIO trace file '{}': {e}",
+                    trace_path.display()
+                )
+            })?,
+        );
+        config.mmio_trace = Some(sink.clone());
+        Some((trace_path.clone(), sink))
+    } else {
+        None
+    };
     if options.console {
         config.uart_output = Some(Arc::new(|byte| {
             let mut out = std::io::stdout().lock();
@@ -888,7 +922,7 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
     let debug = options
         .rbb_port
         .map(|port| RemoteBitbangConfig::listen(port).halted(options.halted));
-    load_and_run_image_with_config_and_stats(
+    let run_result = load_and_run_image_with_config_and_stats(
         image,
         config,
         options.max_cycles,
@@ -898,8 +932,21 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
         debug,
         uart_rx,
         options.fast_path_stats,
-    )
-    .map_err(|e| format!("Execution failed: {}", e))
+    );
+    let trace_err = trace_sink.and_then(|(trace_path, sink)| {
+        sink.finish().err().map(|e| {
+            format!(
+                "Failed to write MMIO trace file '{}': {e}",
+                trace_path.display()
+            )
+        })
+    });
+    match (run_result, trace_err) {
+        (Ok(_), Some(err)) => Err(err),
+        (Err(e), Some(err)) => Err(format!("Execution failed: {e}; {err}")),
+        (Ok(result), None) => Ok(result),
+        (Err(e), None) => Err(format!("Execution failed: {e}")),
+    }
 }
 
 /// Whether the run is reported as `Status:     SUCCESS`.
