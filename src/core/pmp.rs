@@ -14,6 +14,7 @@ use crate::physical::PhysicalAccessKind;
 pub(crate) const PMP_ENTRIES: usize = 16;
 
 /// Uniform PMP permissions across an entire 4 KiB guest-physical page.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PmpPagePerms {
     pub(crate) r: bool,
@@ -21,6 +22,7 @@ pub(crate) struct PmpPagePerms {
     pub(crate) x: bool,
 }
 
+#[cfg(test)]
 impl PmpPagePerms {
     pub(crate) const ALL: Self = Self {
         r: true,
@@ -133,12 +135,95 @@ pub(crate) fn check_pmp_access(
     }
 }
 
+/// Returns the maximal 4 KiB-aligned inclusive physical address span
+/// `[span_lo, span_hi_incl]` inside `[win_lo, win_hi_incl]` containing
+/// `page_pa` over which PMP evaluation yields a single lowest-index-priority
+/// uniform decision that permits `access` at `privilege`.
+///
+/// The returned span always satisfies `(span_lo & 0xFFF) == 0`,
+/// `(span_hi_incl & 0xFFF) == 0xFFF`, and `span_lo <= page_pa <= span_hi_incl`,
+/// so every non-page-straddling access starting inside `[span_lo, span_hi_incl]`
+/// lies wholly inside one uniform PMP region (never partially overlapping any
+/// entry boundary). Returns `None` if `page_pa` is split by a PMP boundary,
+/// lies outside `[win_lo, win_hi_incl]`, or is denied for `(access, privilege)`.
+///
+/// All interval math runs in `u128` so `u64::MAX` endpoints and 56-bit physical
+/// addresses cannot overflow.
+#[inline]
+pub(crate) fn pmp_uniform_allowed_span(
+    bank: &PmpBank,
+    win_lo: u64,
+    win_hi_incl: u64,
+    page_pa: u64,
+    access: PhysicalAccessKind,
+    privilege: PrivilegeMode,
+) -> Option<(u64, u64)> {
+    let page_start = u128::from(page_pa & !0xFFFu64);
+    let page_end = page_start + 4095;
+    let mut lo = u128::from(win_lo);
+    let mut hi = u128::from(win_hi_incl);
+
+    if page_start < lo || page_end > hi {
+        return None;
+    }
+
+    let mut matched_cfg: Option<u8> = None;
+
+    for i in 0..PMP_ENTRIES {
+        let Some((r_start, r_end)) = entry_range(bank, i) else {
+            continue;
+        };
+        if r_start <= page_end && r_end >= page_start {
+            if r_start > page_start || r_end < page_end {
+                return None;
+            }
+            lo = lo.max(r_start);
+            hi = hi.min(r_end);
+            matched_cfg = Some(bank.entry_cfg(i));
+            break;
+        }
+        if r_end < page_start {
+            lo = lo.max(r_end + 1);
+        } else {
+            hi = hi.min(r_start - 1);
+        }
+    }
+
+    let allowed = match matched_cfg {
+        Some(cfg) => {
+            if (cfg & pmpcfg::L) == 0 && privilege == PrivilegeMode::Machine {
+                true
+            } else {
+                match access {
+                    PhysicalAccessKind::Fetch => (cfg & pmpcfg::X) != 0,
+                    PhysicalAccessKind::DataRead => (cfg & pmpcfg::R) != 0,
+                    PhysicalAccessKind::DataWrite => (cfg & pmpcfg::W) != 0,
+                }
+            }
+        }
+        None => privilege == PrivilegeMode::Machine,
+    };
+    if !allowed {
+        return None;
+    }
+
+    let aligned_lo = (lo + 4095) & !4095u128;
+    let aligned_hi_excl = (hi + 1) & !4095u128;
+    if aligned_lo > page_start || aligned_hi_excl <= page_end {
+        return None;
+    }
+    let span_lo = u64::try_from(aligned_lo).ok()?;
+    let span_hi_incl = u64::try_from(aligned_hi_excl - 1).ok()?;
+    Some((span_lo, span_hi_incl))
+}
+
 /// Returns `Some(perms)` when every byte in the 4 KiB page `[page_pa, page_pa + 4096)`
 /// maps to the same single PMP decision at `privilege` (either wholly covered by
 /// the lowest overlapping PMP entry, or wholly uncovered by all 16 entries).
 ///
 /// Returns `None` when any PMP region boundary splits the 4 KiB page, signaling
 /// the fast path to fall back to single-step for byte-exact enforcement.
+#[cfg(test)]
 #[inline]
 pub(crate) fn pmp_uniform_page_perms(
     bank: &PmpBank,

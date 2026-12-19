@@ -392,7 +392,7 @@ fn fence_variants_hpm_counting_overflow_and_lcofi_priority() {
 }
 
 #[test]
-fn fast_batch_bails_when_hpm_active_or_base_inhibited_and_matches_single_step() {
+fn fast_batch_admits_base_inhibit_bails_on_active_event_fence_and_matches_single_step() {
     let setup_core = || -> (RiscvCore, Arc<Mutex<SimpleMemory>>) {
         let ram = Arc::new(Mutex::new(SimpleMemory::new(RAM_SIZE)));
         {
@@ -425,9 +425,14 @@ fn fast_batch_bails_when_hpm_active_or_base_inhibited_and_matches_single_step() 
     let (mut fast_core, ram) = setup_core();
     assert!(fast_core.can_run_fast_batch());
 
-    // When mcountinhibit inhibits mcycle (bit 0) or minstret (bit 2), fast batch bails.
+    // M6-B: inhibiting base counters mcycle (bit 0) or minstret (bit 2) MUST admit
+    // fast batches because add_retired_counters honors CY/IR and neither raises LCOFI.
     fast_core.write_csr(machine::MCOUNTINHIBIT, 1).unwrap();
-    assert!(!fast_core.can_run_fast_batch());
+    assert!(fast_core.can_run_fast_batch());
+    fast_core.write_csr(machine::MCOUNTINHIBIT, 0b100).unwrap();
+    assert!(fast_core.can_run_fast_batch());
+    fast_core.write_csr(machine::MCOUNTINHIBIT, 0b101).unwrap();
+    assert!(fast_core.can_run_fast_batch());
     fast_core.write_csr(machine::MCOUNTINHIBIT, 0).unwrap();
     assert!(fast_core.can_run_fast_batch());
 
