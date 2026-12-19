@@ -1562,9 +1562,14 @@ fn timed_device_non_advancing_deadline_and_on_time_errors_fail_closed() {
             .as_deref()
             .unwrap_or_else(|| panic!("{label} fast mode must surface SimulatorFailure"));
         let expected_prefix = format!("{expected_kind:?}:");
+        let after_pc = err_msg
+            .strip_prefix("Execution error at PC 0x")
+            .and_then(|rest| rest.split_once(": "))
+            .map(|(_, detail)| detail)
+            .unwrap_or(err_msg);
         assert!(
-            err_msg.contains(&expected_prefix),
-            "{label} fast mode expected '{expected_prefix}' in error, got '{err_msg}'"
+            after_pc.starts_with(&expected_prefix),
+            "{label} fast mode expected failure kind prefix '{expected_prefix}', got '{err_msg}'"
         );
     }
 }
@@ -2148,8 +2153,10 @@ fn timed_terminal_event_on_runnable_hart_stops_before_next_instruction() {
             "{label}: post-terminal sw must never execute"
         );
 
-        // 2. Public native runner check
+        // 2. Public native runner check (with fast-path stats verifying wfi_wait_turns == 0)
         writes.store(0, std::sync::atomic::Ordering::SeqCst);
+        let stats_dir = tempfile::tempdir_in("target").unwrap();
+        let stats_path = stats_dir.path().join(format!("{label}-stats.json"));
         let res = load_and_run_image_with_config_and_stats(
             img,
             cfg,
@@ -2159,10 +2166,18 @@ fn timed_terminal_event_on_runnable_hart_stops_before_next_instruction() {
             false,
             None,
             None,
-            None,
+            Some(stats_path.clone()),
         )
         .unwrap();
         assert_eq!(res.exit_code, 0, "{label}: error={:?}", res.error);
+        let stats: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&stats_path).unwrap()).unwrap();
+        assert_eq!(
+            stats["execution"]["wfi_wait_turns"].as_u64(),
+            Some(0),
+            "{label}: runnable terminal boundary must not increment wfi_wait_turns: {}",
+            stats["execution"]
+        );
         assert!(
             res.error.is_none(),
             "{label}: unexpected error={:?}",

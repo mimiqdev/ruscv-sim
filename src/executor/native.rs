@@ -610,6 +610,7 @@ fn run_native_loop(
         if stats_active {
             let outcome = &turn.hart().outcome;
             let waiting = matches!(outcome, StepOutcome::Waiting);
+            let terminal_boundary_only = waiting && extract_terminal_exit(turn.events()).is_some();
             let debug_without_turn = matches!(
                 outcome,
                 StepOutcome::DebugHalted {
@@ -624,7 +625,9 @@ fn run_native_loop(
             let trapped = control_facts.trap_entered;
             let post_virt = machine.state().virtualized;
             if let Some(s) = machine.fast_stats_mut() {
-                if waiting {
+                if terminal_boundary_only {
+                    // Boundary-only terminal delivery without a guest turn or WFI wait.
+                } else if waiting {
                     s.record_wfi_wait();
                 } else {
                     s.record_single_step_turn(pre_virt, retired, trapped, completed);
