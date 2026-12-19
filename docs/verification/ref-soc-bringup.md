@@ -7,7 +7,7 @@
 ## Verification Level
 
 - **Level reached:** Public CLI + End-to-End Reference SoC Virtual Platform (`ruscv-ref-soc`) with real `BootROM -> OpenSBI v1.9 fw_dynamic.bin -> 4-hart Alpine linux-lts-6.12.120-r0` SMP userspace and out-of-tree Linux kernel module (`ruscv_ref_dma.ko`).
-- **Pending separate idle-host gate:** The formal quiet idle-host Milestone 8 Exit Gate `scripts/bench_m6_baseline.py` paired performance campaign and full `ruscv-virt` ACT4/Sail/Linux/KVM regression campaign are scheduled separately once PR #335 (M8-A) merges and the host is idle.
+- **Milestone 8 exit gate:** Passed on PR #336 Round 5 candidate commit `b6d4d7c7120ada3d46b43730e20c62dba4e03b3c` (`dirty_tree: false`); see [Milestone 8 Exit Gate Verification](#milestone-8-exit-gate-verification) and [`docs/verification/m8-exit-bench-results.json`](m8-exit-bench-results.json).
 
 ## Components and Pinned Artifacts
 
@@ -133,3 +133,66 @@ Practical notes for `BootROM` and Linux driver bring-up:
 - Link bare-metal `BootROM` images with `-fno-pie -no-pie -mcmodel=medany -Wl,--build-id=none` so `la` emits PC-relative `auipc + addi` rather than GOT-indirect loads.
 - On OpenSBI-booted systems, `CLINT.mtime` (`0x0200_BFF8`) is PMP-protected from S/U-mode; read time from Linux userspace via the `rdtime` CSR (`ref_soc_mmio rdtime`).
 - `ruscv_ref_dma.ko` requires `KERNELRELEASE=6.12.120-0-lts` and Alpine's `config-6.12.120-0-lts` (with `CONFIG_MODULE_SIG_ALL` cleared for out-of-tree unsigned builds since `CONFIG_MODULE_SIG_FORCE` and `CONFIG_MODVERSIONS` are both off).
+
+## Milestone 8 Exit Gate Verification
+
+Verified on a quiet idle host with a clean tree (`dirty_tree: false`) against PR #336 Round 5 approved candidate commit `b6d4d7c7120ada3d46b43730e20c62dba4e03b3c` (`origin/feat/m8-b-ref-soc-bringup-main`) and Milestone 6-C baseline `4bb1b8f`. Raw machine-readable provenance is checked in at [`docs/verification/m8-exit-bench-results.json`](m8-exit-bench-results.json).
+
+- **Host:** `WorkOmarchy` (`Intel(R) Core(TM) i9-14900K`, `Linux-7.3.8-1-omarchy-x86_64-with-glibc2.44`, `rustc 1.100.1 (20ddd0171 2026-11-25)`)
+- **Timestamp (UTC):** `2026-12-19T16:32:35Z`
+- **Determinism:** `12/12` generated artifact SHA-256 digests identical across two independent preparations; cross-preparation cycle delta `0` on all three workloads (`rva23u64_native`: `360,255,946`, `rva23s64_native`: `361,446,017`, `rva23s64_kvm`: `364,652,855`).
+
+### Idle-Host 5-Pair `N = 1` Performance Preservation (`ruscv-virt` vs. `4bb1b8f`)
+
+Command:
+
+```bash
+TMPDIR="$PWD/target/tmp" python3 scripts/bench_m6_baseline.py \
+  --trials 5 --overhead-trials 5 --cross-prep-cycle-check \
+  --skip-tlm --pair-kvm \
+  --candidate-bin "$PWD/target/tmp/ruscv-sim-candidate" \
+  --baseline-bin "$PWD/target/tmp/ruscv-sim-4bb1b8f" \
+  --baseline-rev 4bb1b8f \
+  --output-json "$PWD/target/tmp/m8-exit-bench-results.json" \
+  --allow-overhead-fail
+```
+
+**Main 5-trial candidate medians:**
+
+| Workload | Cycles | Wall median (min..max) | Throughput median (min..max) | Exit Gate | Result |
+| --- | --- | --- | --- | --- | --- |
+| `rva23u64_native` | `360,255,946` | `3.5494s` (`3.5316s..3.6572s`) | `101.50M` turns/s (`98.51M..102.01M`) | Cross-prep delta `0` | PASS |
+| `rva23s64_native` (`V = 0`) | `361,446,017` | `3.9330s` (`3.9054s..4.0651s`) | `91.90M` turns/s (`88.91M..92.55M`) | `>= 0.90x` `rva23u64_native` | PASS (`0.9055x`) |
+| `rva23s64_kvm` | `364,652,855` | `4.5267s` (`4.4732s..4.7329s`) | `80.56M` turns/s (`77.05M..81.52M`) | Cross-prep delta `0` | PASS |
+
+**Interleaved 5-pair candidate vs. same-session `4bb1b8f` baseline (all five JSON-verified thresholds):**
+
+| Paired Metric | Baseline `4bb1b8f` Median | Candidate Median | Ratio (Delta) | Cycle / Turn Delta | Gate | Result |
+| --- | --- | --- | --- | --- | --- | --- |
+| `rva23u64_native` (full, 5+5) | `103.43M` turns/s (`3.4830s`) | `102.54M` turns/s (`3.5132s`) | `0.9914x` (`-0.86%` tps, `+0.87%` wall) | `0` cycles | `>= 0.97x` | PASS |
+| `rva23s64_native` (`V = 0`, 5+5) | `93.31M` turns/s (`3.8734s`) | `91.64M` turns/s (`3.9444s`) | `0.9820x` (`-1.80%` tps, `+1.83%` wall) | `0` cycles | `>= 0.97x` | PASS |
+| `rva23s64_native / rva23u64_native` (main 5-trial) | — | `91.90M / 101.50M` turns/s | `0.9055x` | — | `>= 0.90x` | PASS |
+| `rva23s64_kvm` uninstrumented full (5+5) | `81.64M` turns/s | `81.32M` turns/s | `0.9961x` (`-0.39%` tps) | `0` cycles | `>= 0.97x` | PASS |
+| `rva23s64_kvm` `--fast-path-stats` `V = 1` guest phase (`v1_turns / v1_wall_s_diag`, 5+5) | `99.24M` v1 turns/s | `99.40M` v1 turns/s | `1.0017x` (`+0.17%` tps) | `0` cycles, `0` `v1_turns` (`98,194,980`) | `>= 0.97x` | PASS |
+
+The script's internal `1.0%` M6-A native wall-time check reported `overhead_gate_passed: true` for `rva23u64_native` (`+0.87%`) and `overhead_gate_passed: false` for `rva23s64_native` (`+1.83%`); `--allow-overhead-fail` was used per [`docs/dev-plan.md`](../dev-plan.md) §2, and all five Milestone 8 `>= 0.97x` / `>= 0.90x` thresholds were verified directly from [`docs/verification/m8-exit-bench-results.json`](m8-exit-bench-results.json).
+
+### Full Non-Regression Suite (`ruscv-virt` `N = 1` & 4-Hart SMP + `ruscv-ref-soc`)
+
+Executed sequentially against `b6d4d7c7120ada3d46b43730e20c62dba4e03b3c`:
+
+| Suite | Command | Result |
+| --- | --- | --- |
+| Full local quality gate | `TMPDIR="$PWD/target/tmp" ./scripts/check.sh` | PASS (`1m25s`, exit `0`) |
+| Stage 6 mutation controls | `git apply --check scripts/debug/stage6-mutations/*.patch` + `scripts/verify_stage6_mutations.py --plan` | PASS: `183/183` patches apply cleanly; `--plan` lists shards `1..10` (full 10-shard execution runs in CI, not rerun locally) |
+| C API smoke | `TMPDIR="$PWD/target/tmp" ./scripts/test_capi_smoke.sh` | PASS (`C ABI smoke: PASS`) |
+| SystemC `3.0.2` smoke | `docker run --rm ... ruscv-sim-dev:local bash -ceu './scripts/test_systemc_smoke.sh'` | PASS (all baseline, DMI, quantum, NB, UART/HTIF, delay, and fault-control checks matched native) |
+| ACT4 compliance (24 selections) | `scripts/act4/run_act4.py --selection <name> --skip-provision --sim-bin "$PWD/target/release/ruscv-sim"` | PASS: `1,228/1,228` passed, `failed=0`, `excluded=0`, `24/24` `corrupt_control=OK` (`165.5s` sum elapsed) |
+| Sail `0.17.1` RVV 1.0 (`VLEN=128` & `256`) | `scripts/act4/run_rvv_sail_diff.py --vlen all --skip-provision --sim-bin "$PWD/target/release/ruscv-sim"` | PASS: `6/6` (`VLEN=128`, `0.437s`) and `6/6` (`VLEN=256`, `0.465s`), negative controls OK |
+| Sail `0.17.1` M3-B (`Smstateen`/`Ssstateen`/`Sscofpmf`) | `scripts/act4/run_priv_m3b_sail_diff.py --skip-provision --sim-bin "$PWD/target/release/ruscv-sim"` | PASS: `1/1` (`0.267s`), negative control OK |
+| Sail `0.17.1` M4-A (`H` 1.0) | `scripts/act4/run_priv_m4a_sail_diff.py --skip-provision --sim-bin "$PWD/target/release/ruscv-sim"` | PASS: `84` signature words + `10` `hupmm` words exact match, negative controls OK |
+| Sail `0.17.1` M4-B (two-stage G-stage, `hfence`/`hlv`/`hsv`) | `scripts/act4/run_priv_m4b_sail_diff.py --skip-provision --sim-bin "$PWD/target/release/ruscv-sim"` | PASS: `57` signature words exact match, negative control OK |
+| Single-hart Linux `6.12` (`8/8`) | `TMPDIR="$PWD/target/tmp" ./scripts/verify_linux_boot.sh --require-ext4` | PASS: `8/8`, including `[1/8]` OpenSBI v1.9 native (`5,152,278` cycles) == TLM+DMI (`5,152,278` cycles), `[4/8]` ext4 cold-reboot persistence, `[5/8]` RVV `VLEN=128` (`360,172,817` cycles) & `VLEN=256` (`360,038,317` cycles), `[6/8]` `rva23u64` (`360,261,870` cycles), `[7/8]` `rva23s64` (`360,450,925` cycles), and `[8/8]` `rva23s64` TLM+DMI (`354,505,491` cycles, `504.40s`) |
+| Single-vCPU KVM guest boot | `TMPDIR="$PWD/target/tmp" ./scripts/verify_kvm_guest.sh` | PASS: Linux `6.12.120` KVM host + `kvmtool` guest under `--isa rva23s64` (`370,003,106` cycles, `4.48s`) |
+| 4-hart Linux `6.12.120` SMP (`3/3`) | `TMPDIR="$PWD/target/tmp" ./scripts/verify_linux_smp.sh` | PASS: `[1/3]` `fw_dynamic.bin` 4-hart handoff (`15,332,362` turns, `0.57s`), `[2/3]` SMP (`657,191,339` turns, `38.52s`, `futex` `waited=33 woke=32`, RVV `ctx_switches=[5, 4]`, `virtio0` IRQ affinity `0 -> 1 -> 2`), `[3/3]` byte-identical 4-hart record/replay (`392,993,986` turns, `53` UART RX events) |
+| `ruscv-ref-soc` bring-up (`2/2`) | `TMPDIR="$PWD/target/tmp" ./scripts/verify_ref_soc.sh` | PASS: `[1/2]` continuous 3-boot `POR -> SW_RESET -> WDT_RESET -> POWEROFF` lifecycle (`36` `crg-syscon` records: `POR(vt=7,mt=7) -> REBOOT(vt=425227750,mt=425227750) -> SW_RESET(vt=425227758,mt=7) -> WDT_ARM(vt=839664443,mt=414436692) -> WDT_RESET(vt=849664450,mt=7) -> POWEROFF(vt=1262284790,mt=412620347)`), `ruscv_ref_dma` `3` transfers / `3` IRQs on PLIC `16` (`virq=14`, CRCs `0x401175e6`/`0x44f7520d`/`0x3814f010`), `[2/2]` byte-identical 4-hart record/replay (`413,177,091` turns, `92` UART RX events) |
