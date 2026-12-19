@@ -357,13 +357,11 @@ fn m6b_active_event_fence_and_lcofi_semantics_across_all_five_modes() {
             !core.can_run_fast_batch(),
             "{label}: active EVENT_FENCE must reject fast batch"
         );
-        if !v {
-            assert_eq!(
-                core.classify_admission_reject_reason(),
-                AdmissionRejectReason::HpmActiveEventFence,
-                "{label}: wrong reject reason for active EVENT_FENCE"
-            );
-        }
+        assert_eq!(
+            core.classify_admission_reject_reason(),
+            AdmissionRejectReason::HpmActiveEventFence,
+            "{label}: wrong reject reason for active EVENT_FENCE"
+        );
 
         // Inhibiting via the mode's xINH bit clears active EVENT_FENCE.
         core.state_mut()
@@ -373,12 +371,10 @@ fn m6b_active_event_fence_and_lcofi_semantics_across_all_five_modes() {
                 mhpmevent::EVENT_FENCE | mode_inhibit_bit,
             )
             .unwrap();
-        if !v {
-            assert!(
-                core.can_run_fast_batch(),
-                "{label}: mode-inhibited EVENT_FENCE must admit fast batch"
-            );
-        }
+        assert!(
+            core.can_run_fast_batch(),
+            "{label}: mode-inhibited EVENT_FENCE must admit fast batch"
+        );
 
         // Test LCOFI masked vs enabled/delegated in each mode.
         core.state_mut()
@@ -389,12 +385,10 @@ fn m6b_active_event_fence_and_lcofi_semantics_across_all_five_modes() {
             .csr
             .write_as_machine(machine::MIE, 0)
             .unwrap();
-        if !v {
-            assert!(
-                core.can_run_fast_batch(),
-                "{label}: masked LCOFIP (mie=0) must NOT block fast batch"
-            );
-        }
+        assert!(
+            core.can_run_fast_batch(),
+            "{label}: masked LCOFIP (mie=0) must NOT block fast batch"
+        );
 
         // Enable LCOFI locally, test M-mode and HS-mode global masking rules.
         core.state_mut()

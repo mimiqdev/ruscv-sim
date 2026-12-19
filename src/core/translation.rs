@@ -405,6 +405,23 @@ pub(crate) struct SoftwareTlbKey {
     pub(crate) access_kind: AccessKind,
 }
 
+impl SoftwareTlbKey {
+    pub(super) const EMPTY: Self = Self {
+        vpn: 0,
+        asid: 0,
+        vmid: 0,
+        virtualized: false,
+        vsatp_root: 0,
+        hgatp_root: 0,
+        privilege: PrivilegeMode::User,
+        sum: false,
+        mxr: false,
+        g_mxr: false,
+        is_hlvx: false,
+        access_kind: AccessKind::Fetch,
+    };
+}
+
 /// Cached translation value for one verified leaf PTE (dev-plan D2).
 ///
 /// Stores `(ppn, page_shift, perm)` where `ppn` is the leaf PTE's base
@@ -781,6 +798,7 @@ impl SoftwareTlb {
     /// entries regardless of `G`. Over-fencing is architecturally permitted by
     /// the RISC-V Privileged Specification and has no hit-rate cost under the
     /// current `ASIDLEN = 0` profile.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn lookup(
         &mut self,
@@ -1539,6 +1557,7 @@ impl RiscvCore {
     /// Active paging geometry for `privilege`. M-mode effective privilege,
     /// `satp.MODE = Bare`, and any `satp.MODE` exceeding `self.max_paging_mode`
     /// stay untranslated.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn paging_mode(&self, privilege: PrivilegeMode) -> PagingMode {
         let v = self.state.csr.hypervisor()
@@ -1582,13 +1601,6 @@ impl RiscvCore {
             is_hlvx: false,
             force_gva: false,
         }
-    }
-
-    /// True when paged translation applies at the effective privilege. Bare
-    /// mode (`satp` MODE 0) and M-mode effective privilege keep the
-    /// untranslated guest address (D2, D9).
-    pub(crate) fn translation_active(&self, privilege: PrivilegeMode) -> bool {
-        self.paging_mode(privilege).is_paged()
     }
 
     /// True when the Hart may consult and populate its software TLB:
@@ -1713,7 +1725,11 @@ impl RiscvCore {
     }
 
     #[inline]
-    fn tlb_key_template(&self, ctx: TranslationContext, access: AccessKind) -> SoftwareTlbKey {
+    pub(super) fn tlb_key_template(
+        &self,
+        ctx: TranslationContext,
+        access: AccessKind,
+    ) -> SoftwareTlbKey {
         if ctx.effective_v {
             let vsatp = self.state.csr.vsatp();
             let asid = ((vsatp >> 44) & 0xFFFF) as u16;
