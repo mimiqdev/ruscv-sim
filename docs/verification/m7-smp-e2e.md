@@ -61,8 +61,57 @@ Strict negative probes also verified rejection of `EXT4_FAIL`, single RVV worker
   - FIPS 180-4 SHA-256 NIST vectors.
   - White-box `OwnedMachine::{dmi_read, dmi_write, request_halt, write_dcsr, attach_debugger}`, `DebugPort::{dmi_read, dmi_write}`, and pre-attached debugger `Machine::install` rejection under active record/replay.
 
-## 4. Idle-Host M7 Exit Benchmark (Pending Dedicated Quiet-Host Run)
+## 4. Milestone 7 Exit Gate: Idle-Host Benchmarks and `N = 1` Non-Regression
 
-`scripts/bench_m6_baseline.py` has been extended with `--pair-kvm` so a single same-session invocation against Milestone 6-C baseline `4bb1b8f` can run 5 interleaved uninstrumented `rva23s64_kvm` full-run pairs plus 5 paired `--fast-path-stats` `V = 1` diagnostic guest-phase pairs alongside `rva23u64_native` and `rva23s64_native`.
+Verified on a clean tree (`dirty_tree: false`) against PR #333 candidate HEAD `01ceb6589523222cab083f9495da2e10701e4aba` (`feat/m7-c-smp-opensbi-linux-replay-main`) and Milestone 6-C baseline `4bb1b8f`. Raw machine-readable provenance is checked in at [`docs/verification/m7-exit-bench-results.json`](m7-exit-bench-results.json).
 
-> **Status:** Pending dedicated idle-host run (not executed during this M7-C implementation pass while concurrent review work runs on the host).
+- **Host:** `WorkOmarchy` (`Intel(R) Core(TM) i9-14900K`, `Linux-7.3.8-1-omarchy-x86_64-with-glibc2.44`, `rustc 1.100.1 (20ddd0171 2026-11-25)`)
+- **Timestamp (UTC):** `2026-12-19T12:55:51Z`
+- **Determinism:** `12/12` generated artifact SHA-256 digests identical across two independent preparations; cross-preparation cycle delta `0` on all three workloads.
+
+### 4.1 5-Pair Performance Preservation Campaign (Anchored to `4bb1b8f`)
+
+Command:
+
+```bash
+TMPDIR="$PWD/target/tmp" python3 scripts/bench_m6_baseline.py \
+  --trials 5 --overhead-trials 5 --cross-prep-cycle-check --skip-tlm --pair-kvm \
+  --candidate-bin "$PWD/target/release/ruscv-sim" \
+  --baseline-bin "$PWD/target/m7-exit/baseline-4bb1b8f/target/release/ruscv-sim" \
+  --baseline-rev 4bb1b8f \
+  --output-json "$PWD/target/m7-exit/m7-exit-bench-results.json" \
+  --allow-overhead-fail
+```
+
+**Main 5-trial candidate medians:**
+
+| Workload | Cycles | Wall median (min..max) | Throughput median (min..max) | Exit Gate | Result |
+| --- | --- | --- | --- | --- | --- |
+| `rva23u64_native` | `360,255,946` | `3.5469s` (`3.4945s..3.5691s`) | `101.57M` turns/s (`100.94M..103.09M`) | Cross-prep delta `0` | PASS |
+| `rva23s64_native` (`V = 0`) | `361,446,017` | `3.9302s` (`3.8861s..3.9733s`) | `91.97M` turns/s (`90.97M..93.01M`) | `>= 0.90x` `rva23u64_native` | PASS (`0.9055x`) |
+| `rva23s64_kvm` | `364,652,855` | `4.5697s` (`4.4872s..4.5951s`) | `79.80M` turns/s (`79.36M..81.27M`) | Cross-prep delta `0` | PASS |
+
+**Interleaved 5-pair candidate vs. same-session `4bb1b8f` baseline:**
+
+| Paired Metric | Baseline `4bb1b8f` Median | Candidate Median | Ratio (Delta) | Cycle / Turn Delta | Gate | Result |
+| --- | --- | --- | --- | --- | --- | --- |
+| `rva23u64_native` (full, 5+5) | `101.90M` turns/s (`3.5355s`) | `101.94M` turns/s (`3.5340s`) | `1.0004x` (`+0.04%` tps, `-0.04%` wall) | `0` cycles | `>= 0.97x` | PASS |
+| `rva23s64_native` (`V = 0`, 5+5) | `92.62M` turns/s (`3.9026s`) | `92.38M` turns/s (`3.9126s`) | `0.9974x` (`-0.26%` tps, `+0.26%` wall) | `0` cycles | `>= 0.97x` | PASS |
+| `rva23s64_kvm` uninstrumented full (5+5) | `81.92M` turns/s | `79.69M` turns/s | `0.9727x` (`-2.73%` tps) | `0` cycles | `>= 0.97x` | PASS |
+| `rva23s64_kvm` `--fast-path-stats` `V = 1` guest phase (`v1_turns / v1_wall_s_diag`, 5+5) | `98.96M` v1 turns/s | `97.92M` v1 turns/s | `0.9895x` (`-1.05%` tps) | `0` cycles, `0` `v1_turns` (`98,194,980`) | `>= 0.97x` | PASS |
+
+Both native workloads also passed the script's internal `1.0%` M6-A wall-time overhead gate (`overhead_gate_passed: true`).
+
+### 4.2 Single-Hart (`N = 1`) Architectural & Real-OS Non-Regression Suites
+
+Executed sequentially against the same release binary built from `01ceb6589523222cab083f9495da2e10701e4aba`:
+
+| Suite | Command | Result |
+| --- | --- | --- |
+| ACT4 compliance (24 selections) | `scripts/act4/run_act4.py --selection <name> --skip-provision` | PASS: `1,228/1,228` passed, `failed=0`, `excluded=0` (`176.8s`) |
+| Sail `0.17.1` RVV 1.0 (`VLEN=128` & `256`) | `scripts/act4/run_rvv_sail_diff.py --vlen all --skip-provision` | PASS: `6/6` (`VLEN=128`) and `6/6` (`VLEN=256`), negative controls OK |
+| Sail `0.17.1` M3-B (`Smstateen`/`Ssstateen`/`Sscofpmf`) | `scripts/act4/run_priv_m3b_sail_diff.py --skip-provision` | PASS: `1/1`, negative control OK |
+| Sail `0.17.1` M4-A (`H` 1.0) | `scripts/act4/run_priv_m4a_sail_diff.py --skip-provision` | PASS: `84` signature words + `10` `hupmm` words exact match, negative controls OK |
+| Sail `0.17.1` M4-B (two-stage G-stage, `hfence`/`hlv`/`hsv`) | `scripts/act4/run_priv_m4b_sail_diff.py --skip-provision` | PASS: `57` signature words exact match, negative control OK |
+| Single-hart Linux `6.12` (`8/8`) | `scripts/verify_linux_boot.sh --require-ext4` | PASS: `8/8`, including `[1/8]` OpenSBI v1.9 native (`5,152,278` cycles) == TLM+DMI (`5,152,278` cycles) exact parity, `[4/8]` ext4 cold-reboot persistence, `[5/8]` RVV `VLEN=128` (`359,273,152` cycles) & `VLEN=256` (`360,039,553` cycles), `[6/8]` `rva23u64` (`361,260,040` cycles), `[7/8]` `rva23s64` (`360,444,453` cycles), and `[8/8]` `rva23s64` TLM+DMI (`354,440,532` cycles) |
+| KVM guest boot | `scripts/verify_kvm_guest.sh` | PASS: single-vCPU Linux `6.12.120` KVM host + `kvmtool` guest under `--isa rva23s64` (`370,053,069` cycles, `4.52s`) |
