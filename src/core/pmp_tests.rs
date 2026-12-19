@@ -1092,3 +1092,211 @@ fn bare_fast_batch_enforces_pmp_for_u_mode_s_mode_and_mprv() {
         );
     }
 }
+
+#[test]
+fn pmp_uniform_allowed_span_widens_clips_and_handles_edge_cases() {
+    let mut bank = PmpBank::default();
+
+    // 1. Default M-mode allow (no active entries) widens to the entire window,
+    //    including `win_hi_incl == u64::MAX` without overflow.
+    assert_eq!(
+        pmp_uniform_allowed_span(
+            &bank,
+            0x8000_0000,
+            0x801F_FFFF,
+            0x8000_5000,
+            PhysicalAccessKind::DataRead,
+            PrivilegeMode::Machine,
+        ),
+        Some((0x8000_0000, 0x801F_FFFF))
+    );
+    assert_eq!(
+        pmp_uniform_allowed_span(
+            &bank,
+            0xFFFF_FFFF_FFFF_0000,
+            u64::MAX,
+            0xFFFF_FFFF_FFFF_8000,
+            PhysicalAccessKind::Fetch,
+            PrivilegeMode::Machine,
+        ),
+        Some((0xFFFF_FFFF_FFFF_0000, u64::MAX))
+    );
+    // Default S/U-mode deny returns None.
+    assert_eq!(
+        pmp_uniform_allowed_span(
+            &bank,
+            0x8000_0000,
+            0x801F_FFFF,
+            0x8000_5000,
+            PhysicalAccessKind::DataRead,
+            PrivilegeMode::Supervisor,
+        ),
+        None
+    );
+
+    // 2. Degenerate TOR (start >= end) and OFF entries are ignored cleanly.
+    bank.addr[0] = 0x8001_0000 >> 2;
+    bank.cfg[0] = u64::from(pmpcfg::A_OFF);
+    bank.addr[1] = 0x8001_0000 >> 2; // start == end -> empty TOR
+    bank.cfg[0] |= u64::from(pmpcfg::A_TOR | pmpcfg::R) << 8;
+    // Entry 2: NAPOT covering [0x8000_0000, 0x801F_FFFF] (2 MiB, RWX)
+    bank.addr[2] = (0x8000_0000u64 >> 2) | ((0x0020_0000u64 >> 3) - 1);
+    bank.cfg[0] |= u64::from(pmpcfg::A_NAPOT | pmpcfg::R | pmpcfg::W | pmpcfg::X) << 16;
+    assert_eq!(
+        pmp_uniform_allowed_span(
+            &bank,
+            0x8000_0000,
+            0x801F_FFFF,
+            0x8005_0000,
+            PhysicalAccessKind::DataWrite,
+            PrivilegeMode::User,
+        ),
+        Some((0x8000_0000, 0x801F_FFFF))
+    );
+
+    // 3. Higher-priority NA4 at 0x8001_0000..=0x8001_0003 clips entry 2 on both sides!
+    //    (Using entry 0 so it outranks entry 2.)
+    bank.addr[0] = 0x8001_0000 >> 2;
+    bank.cfg[0] = (bank.cfg[0] & !0xFF) | u64::from(pmpcfg::A_NA4 | pmpcfg::L | pmpcfg::R);
+    // Below NA4: [0x8000_0000, 0x8000_FFFF].
+    assert_eq!(
+        pmp_uniform_allowed_span(
+            &bank,
+            0x8000_0000,
+            0x801F_FFFF,
+            0x8000_0000,
+            PhysicalAccessKind::DataWrite,
+            PrivilegeMode::Supervisor,
+        ),
+        Some((0x8000_0000, 0x8000_FFFF))
+    );
+    // Page containing NA4 itself is split -> None (forces single-step fallback).
+    assert_eq!(
+        pmp_uniform_allowed_span(
+            &bank,
+            0x8000_0000,
+            0x801F_FFFF,
+            0x8001_0000,
+            PhysicalAccessKind::DataRead,
+            PrivilegeMode::Supervisor,
+        ),
+        None
+    );
+    // Above NA4: [0x8001_1000, 0x801F_FFFF].
+    assert_eq!(
+        pmp_uniform_allowed_span(
+            &bank,
+            0x8000_0000,
+            0x801F_FFFF,
+            0x8001_1000,
+            PhysicalAccessKind::DataWrite,
+            PrivilegeMode::Supervisor,
+        ),
+        Some((0x8001_1000, 0x801F_FFFF))
+    );
+
+    // 4. Locked (L=1) RO entry covering a full 2 MiB region enforces R/W/X in M-mode.
+    let mut locked_bank = PmpBank::default();
+    locked_bank.addr[0] = (0x8000_0000u64 >> 2) | ((0x0020_0000u64 >> 3) - 1);
+    locked_bank.cfg[0] = u64::from(pmpcfg::A_NAPOT | pmpcfg::L | pmpcfg::R);
+    assert_eq!(
+        pmp_uniform_allowed_span(
+            &locked_bank,
+            0x8000_0000,
+            0x801F_FFFF,
+            0x8000_0000,
+            PhysicalAccessKind::DataRead,
+            PrivilegeMode::Machine,
+        ),
+        Some((0x8000_0000, 0x801F_FFFF))
+    );
+    assert_eq!(
+        pmp_uniform_allowed_span(
+            &locked_bank,
+            0x8000_0000,
+            0x801F_FFFF,
+            0x8000_0000,
+            PhysicalAccessKind::DataWrite,
+            PrivilegeMode::Machine,
+        ),
+        None
+    );
+    assert_eq!(
+        pmp_uniform_allowed_span(
+            &locked_bank,
+            0x8000_0000,
+            0x801F_FFFF,
+            0x8000_0000,
+            PhysicalAccessKind::Fetch,
+            PrivilegeMode::Machine,
+        ),
+        None
+    );
+
+    // 5. Sub-4 KiB TOR entry [0, 0x8000_0800) splits page 0x8000_0000, leaves 0x8000_1000+ clean.
+    let mut tor_bank = PmpBank::default();
+    tor_bank.addr[0] = 0x8000_0800 >> 2;
+    tor_bank.cfg[0] = u64::from(pmpcfg::A_TOR | pmpcfg::R | pmpcfg::W | pmpcfg::X);
+    assert_eq!(
+        pmp_uniform_allowed_span(
+            &tor_bank,
+            0x8000_0000,
+            0x801F_FFFF,
+            0x8000_0000,
+            PhysicalAccessKind::DataRead,
+            PrivilegeMode::Machine,
+        ),
+        None
+    );
+    assert_eq!(
+        pmp_uniform_allowed_span(
+            &tor_bank,
+            0x8000_0000,
+            0x801F_FFFF,
+            0x8000_1000,
+            PhysicalAccessKind::DataRead,
+            PrivilegeMode::Machine,
+        ),
+        Some((0x8000_1000, 0x801F_FFFF))
+    );
+    // In S-mode, default deny rejects 0x8000_1000+ outside the TOR entry.
+    assert_eq!(
+        pmp_uniform_allowed_span(
+            &tor_bank,
+            0x8000_0000,
+            0x801F_FFFF,
+            0x8000_1000,
+            PhysicalAccessKind::DataRead,
+            PrivilegeMode::Supervisor,
+        ),
+        None
+    );
+
+    // 6. Unlocked M-mode entry with R=W=X=0 still allows all, clipped to its boundary.
+    let mut m_allow_bank = PmpBank::default();
+    m_allow_bank.addr[0] = (0x8000_0000u64 >> 2) | ((0x0001_0000u64 >> 3) - 1);
+    m_allow_bank.cfg[0] = u64::from(pmpcfg::A_NAPOT); // L=0, R=W=X=0
+    assert_eq!(
+        pmp_uniform_allowed_span(
+            &m_allow_bank,
+            0x8000_0000,
+            0x801F_FFFF,
+            0x8000_4000,
+            PhysicalAccessKind::DataWrite,
+            PrivilegeMode::Machine,
+        ),
+        Some((0x8000_0000, 0x8000_FFFF))
+    );
+    // Outside entry 0, M-mode default allow covers [0x8001_0000, 0x801F_FFFF].
+    assert_eq!(
+        pmp_uniform_allowed_span(
+            &m_allow_bank,
+            0x8000_0000,
+            0x801F_FFFF,
+            0x8001_0000,
+            PhysicalAccessKind::DataWrite,
+            PrivilegeMode::Machine,
+        ),
+        Some((0x8001_0000, 0x801F_FFFF))
+    );
+}

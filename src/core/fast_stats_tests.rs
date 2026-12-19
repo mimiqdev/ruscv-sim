@@ -71,8 +71,8 @@ fn admission_reject_reasons_follow_mutually_exclusive_priority() {
     let mut machine = OwnedMachine::new(cfg, image).expect("build machine");
     machine.enable_fast_stats();
 
-    // 1. mcountinhibit.IR=1 + active EVENT_FENCE -> primary reason is HpmMcountinhibitCyIr,
-    //    secondary co-occurring counter increments.
+    // 1. mcountinhibit.IR=1 + active EVENT_FENCE -> M6-B admits CY/IR, so primary
+    //    rejection reason is HpmActiveEventFence (no co-occurring CY/IR preemption).
     {
         let st = machine.state_mut();
         st.csr.write(machine::MCOUNTINHIBIT, 0b100).unwrap();
@@ -87,13 +87,13 @@ fn admission_reject_reasons_follow_mutually_exclusive_priority() {
         .fast_stats_mut()
         .unwrap()
         .take_pending_admission_reject();
-    assert_eq!(r, Some(AdmissionRejectReason::HpmMcountinhibitCyIr));
+    assert_eq!(r, Some(AdmissionRejectReason::HpmActiveEventFence));
     assert_eq!(
         machine
             .fast_stats_mut()
             .unwrap()
             .secondary_hpm_event_fence_co_occurring,
-        1
+        0
     );
     machine
         .fast_stats_mut()
@@ -168,8 +168,8 @@ fn admission_reject_reasons_follow_mutually_exclusive_priority() {
     stats.validate_invariants().unwrap();
     assert_eq!(stats.total_batch_requests, 4);
     assert_eq!(stats.batch_outcomes.admission_rejected, 4);
-    assert_eq!(stats.admission_reject_reasons.hpm_mcountinhibit_cy_ir, 1);
-    assert_eq!(stats.admission_reject_reasons.hpm_active_event_fence, 1);
+    assert_eq!(stats.admission_reject_reasons.hpm_mcountinhibit_cy_ir, 0);
+    assert_eq!(stats.admission_reject_reasons.hpm_active_event_fence, 2);
     assert_eq!(
         stats
             .admission_reject_reasons
@@ -263,12 +263,19 @@ fn host_side_retired_count_ignores_guest_mcountinhibit_ir_and_matches_uninstrume
     );
     // All 11 retired instructions (through `sd t2, 0(t1)`) are counted on host side
     // even though `mcountinhibit.CY | IR` kept guest `mcycle`/`minstret` inhibited!
+    // M6-B admits batches with `mcountinhibit.CY | IR` set when no EVENT_FENCE is active.
     assert_eq!(stats["total_retired_instructions"].as_u64(), Some(11));
+    assert_eq!(
+        stats["admission_reject_reasons"]["hpm_mcountinhibit_cy_ir"].as_u64(),
+        Some(0)
+    );
     assert!(
-        stats["admission_reject_reasons"]["hpm_mcountinhibit_cy_ir"]
+        stats["execution"]["fast_retired_instructions_v0"]
             .as_u64()
             .unwrap()
-            >= 6
+            >= 6,
+        "expected fast retirements while mcountinhibit.CY|IR is set: {}",
+        stats["execution"]
     );
     // Mutual exclusivity sum check on serialized JSON.
     let bo = &stats["batch_outcomes"];
@@ -403,12 +410,16 @@ fn pmp_superpage_4k_clip_counter_and_fast_block_diagnostics_work() {
     assert!(code.len() * 4 <= SMODE_OFF as usize);
     code.resize(SMODE_OFF as usize / 4, 0x0000_0013);
 
-    // S-mode code at 0x300: store/load at DATA (page 5) and DATA + SMODE_DATA_OFF (page 6), then ecall.
+    // S-mode code at 0x300: store/load at DATA (page 5), store at DATA + 4 KiB (page 6),
+    // and store at DATA + 8 KiB (page 7) — all inside the same 1 GiB leaf!
     li32(&mut code, 6, DATA);
+    li32(&mut code, 10, DATA + SMODE_DATA_OFF);
+    li32(&mut code, 11, DATA + 2 * SMODE_DATA_OFF);
     code.push(addi(7, 0, 42));
-    code.push(sd(7, 6, 0)); // slow_translate_store -> PMP clips 1 GiB leaf to 4 KiB
-    code.push(ld(8, 6, 0)); // slow_translate_load -> PMP clips 1 GiB leaf to 4 KiB
-    code.push(sd(8, 6, SMODE_DATA_OFF as i32)); // second 4 KiB page inside same 1 GiB leaf!
+    code.push(sd(7, 6, 0)); // TLB miss -> single-step admits 1 GiB store leaf
+    code.push(ld(8, 6, 0)); // TLB miss -> single-step admits 1 GiB load leaf
+    code.push(sd(8, 10, 0)); // fills store_mini with widened span
+    code.push(sd(8, 11, 0)); // MUST hit store_mini across 4 KiB boundary!
     code.push(or_r(9, 8, 7));
     code.push(0x0000_0073); // ecall -> non-fast opcode (SystemCsrOrPriv)
 
@@ -436,15 +447,25 @@ fn pmp_superpage_4k_clip_counter_and_fast_block_diagnostics_work() {
     assert_eq!(res.exit_code, 0, "error={:?}", res.error);
     let stats: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&stats_path).unwrap()).unwrap();
-    assert!(
-        stats["pmp"]["superpage_4k_span_clips"].as_u64().unwrap() >= 2,
-        "expected PMP to clip 1 GiB superpage leaf to 4 KiB: {}",
+    // Uniform allow-all NAPOT PMP0 covering the full 1 GiB leaf intersected with
+    // 2 MiB RAM must NOT clip the superpage to 4 KiB (M6-B span widening).
+    assert_eq!(
+        stats["pmp"]["superpage_4k_span_clips"].as_u64(),
+        Some(0),
+        "uniform PMP must not clip 1 GiB superpage leaf to 4 KiB: {}",
         stats["pmp"]
     );
-    assert!(
-        stats["pmp"]["mini_tlb_4k_inserts"].as_u64().unwrap() >= 2,
-        "expected PMP 4 KiB mini-TLB inserts: {}",
+    assert_eq!(
+        stats["pmp"]["mini_tlb_4k_inserts"].as_u64(),
+        Some(0),
+        "uniform PMP must not insert 4 KiB-clipped mini-TLB spans: {}",
         stats["pmp"]
+    );
+    assert_eq!(
+        stats["tlb"]["mini_tlb_misses_store"].as_u64(),
+        Some(2),
+        "first store misses SoftwareTlb, second fills widened store_mini, third MUST hit across 4 KiB boundary: {}",
+        stats["tlb"]
     );
     assert!(
         stats["tlb"]["mini_tlb_misses_fetch"].as_u64().unwrap() >= 1,

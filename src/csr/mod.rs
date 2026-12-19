@@ -1917,38 +1917,8 @@ impl CsrFile {
         if !self.sscofpmf {
             return false;
         }
-        let inhibit_bit = match (self.privilege, self.virtualized) {
-            (PrivilegeMode::Machine, _) => mhpmevent::MINH,
-            (PrivilegeMode::Supervisor, false) => mhpmevent::SINH,
-            (PrivilegeMode::User, false) => mhpmevent::UINH,
-            (PrivilegeMode::Supervisor, true) => mhpmevent::VSINH,
-            (PrivilegeMode::User, true) => mhpmevent::VUINH,
-        };
-        for i in 0..29 {
-            let counter_num = 3 + i;
-            if ((self.csrs.mcountinhibit >> counter_num) & 1) != 0 {
-                continue;
-            }
-            let ev = self.csrs.mhpmevent[i];
-            if (ev & mhpmevent::EVENT_MASK) == mhpmevent::EVENT_FENCE && (ev & inhibit_bit) == 0 {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// True when `Sscofpmf` is enabled and either a base counter (`mcycle`/`minstret`)
-    /// is inhibited or any HPM counter (`3..=31`) is actively counting an implemented
-    /// event in the current privilege mode (used to keep fast-path and single-step identical).
-    #[inline]
-    pub(crate) fn has_active_hpm_counter(&self) -> bool {
-        if !self.sscofpmf {
-            return false;
-        }
-        if (self.csrs.mcountinhibit & 0b101) != 0 {
-            return true;
-        }
-        let inhibit_bit = match (self.privilege, self.virtualized) {
+        let v = self.hypervisor && self.privilege != PrivilegeMode::Machine && self.virtualized;
+        let inhibit_bit = match (self.privilege, v) {
             (PrivilegeMode::Machine, _) => mhpmevent::MINH,
             (PrivilegeMode::Supervisor, false) => mhpmevent::SINH,
             (PrivilegeMode::User, false) => mhpmevent::UINH,
