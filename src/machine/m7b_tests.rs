@@ -179,17 +179,6 @@ fn run_installed(
     (installed, hart_trace, emitted_events, executed)
 }
 
-const PARITY_CSRS: &[u16] = &[
-    // M-mode
-    0x300, 0x301, 0x302, 0x303, 0x304, 0x305, 0x306, 0x30A, 0x310, 0x340, 0x341, 0x342, 0x343,
-    0x344, 0xB00, 0xB02, 0xF11, 0xF12, 0xF13, 0xF14, // S-mode
-    0x100, 0x104, 0x105, 0x106, 0x10A, 0x140, 0x141, 0x142, 0x143, 0x144, 0x14D, 0x180,
-    // H-mode
-    0x600, 0x602, 0x603, 0x604, 0x605, 0x606, 0x60A, 0x643, 0x644, 0x645, 0x64A, 0x680,
-    // VS-mode
-    0x200, 0x204, 0x205, 0x240, 0x241, 0x242, 0x243, 0x244, 0x24D, 0x280,
-];
-
 fn assert_bit_exact_parity(fast: &Installed, slow: &Installed, label: &str) {
     assert_eq!(fast.num_harts, slow.num_harts, "{label}: num_harts");
     assert_eq!(
@@ -238,18 +227,8 @@ fn assert_bit_exact_parity(fast: &Installed, slow: &Installed, label: &str) {
             sh.csr.minstret_value(),
             "{label}: hart {h} minstret"
         );
-        for &addr in PARITY_CSRS {
-            let fv = fast.harts[h].core.read_csr_as_machine(addr);
-            let sv = slow.harts[h].core.read_csr_as_machine(addr);
-            assert_eq!(
-                fv.is_ok(),
-                sv.is_ok(),
-                "{label}: hart {h} csr {addr:#x} presence mismatch"
-            );
-            if let (Ok(fval), Ok(sval)) = (fv, sv) {
-                assert_eq!(fval, sval, "{label}: hart {h} csr {addr:#x}");
-            }
-        }
+        fh.csr
+            .assert_eq_full(&sh.csr, &format!("{label}: hart {h}"));
         assert_eq!(
             format!("{:?}", fast.harts[h].core.ext_states()),
             format!("{:?}", slow.harts[h].core.ext_states()),
@@ -1999,6 +1978,74 @@ fn guest_mmio_hart_control_start_stop_and_latched_haltreq() {
         h1.hart.regs[20], 0,
         "latched haltreq must halt before executing instruction 0"
     );
+
+    // Stale-cache removal on guest MMIO Stop -> overwrite code -> Start WITHOUT
+    // calling fresh_reset(): prime Hart 1's fast block cache at entry1 returning
+    // 0x11, park via Stop, have Hart 0 overwrite entry1 to return 0x99, restart
+    // via Start, and prove Hart 1 executes the new code (0x99).
+    let fired2 = Arc::new(AtomicU64::new(0));
+    let fired2_dev = fired2.clone();
+    let board2 =
+        BoardDescriptor::custom("m7b-mmio-hc-cache", 32).with_device(BoardDeviceRegistration {
+            name: "hart-ctrl",
+            base: TEST_CTRL_DEV,
+            size: 0x100,
+            dma_policy: DmaPolicy::None,
+            irq_bindings: Vec::new(),
+            factory: Arc::new(move || {
+                Ok(Box::new(HartCtrlDevice {
+                    fired_count: fired2_dev.clone(),
+                    start_deadline: None,
+                }))
+            }),
+        });
+    let [le0, le1, le2] = load_paddr_hi(13, RAM_BASE);
+    let [lpatch0, lpatch1, lpatch2] = load_paddr_hi(14, RAM_BASE);
+    let cache_img = raw_image_with_words(&[
+        (
+            RAM_BASE,
+            &[
+                lc0,
+                lc1,
+                lc2,
+                addi(12, 0, 1),
+                sw(12, 11, 0), // Start hart 1 at entry1 (RAM_BASE + 0x40, returns 0x11)
+                NOP,
+                NOP,
+                NOP,
+                sw(12, 11, 4),      // Stop hart 1
+                jal(0, 0x100 - 36), // jump to RAM_BASE + 0x100 (skip entry1 at 0x40)
+            ],
+        ),
+        (entry1, &[addi(20, 0, 0x11), jal(0, 0)]),
+        (RAM_BASE + 0x80, &[addi(20, 0, 0x99)]),
+        (
+            RAM_BASE + 0x100,
+            &[
+                le0,
+                le1,
+                le2,
+                addi(13, 13, 0x40), // entry1 = RAM_BASE + 0x40
+                lpatch0,
+                lpatch1,
+                lpatch2,
+                addi(14, 14, 0x80), // patch = RAM_BASE + 0x80
+                lw(15, 14, 0),      // load replacement `addi x20, x0, 0x99`
+                sw(15, 13, 0),      // overwrite entry1
+                sw(12, 11, 0),      // Restart hart 1 at entry1 (now 0x99!)
+                jal(0, 0),
+            ],
+        ),
+    ]);
+    let cfg_cache = base_cfg(2, 4)
+        .with_secondary_hart_reset_policy(SecondaryHartResetPolicy::SecondaryParkedAtReset)
+        .with_board(board2);
+    let (inst_cache, _, _, _) = run_installed(&cfg_cache, cache_img, 120, true);
+    assert_eq!(
+        inst_cache.harts[1].core.state().regs[20],
+        0x99,
+        "guest MMIO Stop -> code patch -> Start without fresh_reset must invalidate stale icache"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2175,62 +2222,898 @@ fn cross_hart_pte_update_sfence_vma_tlb_shootdown() {
 
 #[test]
 fn cross_hart_hfence_tlb_shootdown_and_slow_store_matrix() {
-    // 1. Verify HFENCE.VVMA / HFENCE.GVMA execute cleanly with H-extension enabled
-    //    and maintain fast-vs-single-step parity with zero stale state.
-    let prog = [
-        addi(5, 5, 1),
-        hfence_vvma(0, 0),
-        addi(6, 6, 1),
-        hfence_gvma(0, 0),
-        jal(0, 0),
+    // 1. Genuine two-stage (VS-stage + G-stage) translation shootdown across 2 harts:
+    //    - Warm Hart 1's VS-stage TLB (VA 0x4000_0000 -> GPA page_a -> 0x1111)
+    //      and G-stage TLB (VA 0x4000_1000 -> GPA 0x4000_0000 -> HPA page_c -> 0x1111).
+    //    - Hart 0 remotely modifies both the VS-stage PTE (to page_b = 0x2222) and
+    //      the G-stage PTE (to page_d = 0x2222).
+    //    - Hart 1 traps to HS-mode, executes HFENCE.VVMA and HFENCE.GVMA, returns to
+    //      VS-mode, and reloads both VAs, proving it observes 0x2222 on both!
+    let vs_root = 0x8000_4000u64;
+    let vs_l1 = 0x8000_5000u64;
+    let vs_l0 = 0x8000_6000u64;
+    let page_a = 0x8000_7000u64;
+    let page_b = 0x8000_8000u64;
+    let g_l1 = 0x8000_9000u64;
+    let g_l0 = 0x8000_A000u64;
+    let page_c = 0x8000_B000u64;
+    let page_d = 0x8000_C000u64;
+    let g_root = 0x8001_0000u64; // 16 KiB-aligned Sv39x4 root table
+    let flag_addr = 0x8000_2000u64;
+    let va_vs = 0x4000_0000u64;
+    let va_g = 0x4000_1000u64;
+    let gpa_g = 0x4000_0000u64;
+    let handler_pc = RAM_BASE + 0x100;
+
+    let vsatp_val = (8u64 << 60) | (vs_root >> 12);
+    let hgatp_val = (8u64 << 60) | (g_root >> 12);
+
+    let mut bytes = vec![0u8; 0x1_8000];
+    let put_u64 = |buf: &mut [u8], addr: u64, val: u64| {
+        let off = (addr - RAM_BASE) as usize;
+        buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    };
+    // G-stage: GPA 0x8000_0000.. mapped 1:1 (U=1 required for G-stage leaf!).
+    put_u64(&mut bytes, g_root + 2 * 8, ((RAM_BASE >> 12) << 10) | 0xDF);
+    put_u64(&mut bytes, g_root + 8, ((g_l1 >> 12) << 10) | 0x01);
+    put_u64(&mut bytes, g_l1, ((g_l0 >> 12) << 10) | 0x01);
+    put_u64(&mut bytes, g_l0, ((page_c >> 12) << 10) | 0xD7); // V|R|W|U|A|D
+                                                              // VS-stage: VA 0x8000_0000.. mapped 1:1.
+    put_u64(&mut bytes, vs_root + 2 * 8, ((RAM_BASE >> 12) << 10) | 0xCF);
+    put_u64(&mut bytes, vs_root + 8, ((vs_l1 >> 12) << 10) | 0x01);
+    put_u64(&mut bytes, vs_l1, ((vs_l0 >> 12) << 10) | 0x01);
+    put_u64(&mut bytes, vs_l0, ((page_a >> 12) << 10) | 0xC7); // V|R|W|A|D
+    put_u64(&mut bytes, vs_l0 + 8, ((gpa_g >> 12) << 10) | 0xC7); // VA 0x4000_1000 -> GPA 0x4000_0000
+    put_u64(&mut bytes, page_a, 0x1111);
+    put_u64(&mut bytes, page_b, 0x2222);
+    put_u64(&mut bytes, page_c, 0x1111);
+    put_u64(&mut bytes, page_d, 0x2222);
+
+    let [lf0, lf1, lf2] = load_paddr_hi(11, flag_addr);
+    let [lvp0, lvp1, lvp2] = load_paddr_hi(12, vs_l0);
+    let [lgp0, lgp1, lgp2] = load_paddr_hi(13, g_l0);
+    let [lb0, lb1, lb2] = load_paddr_hi(14, page_b);
+    let [ld0, ld1, ld2] = load_paddr_hi(15, page_d);
+    let [lvs0, lvs1, lvs2] = load_paddr_hi(18, va_vs);
+    let [lvg0, lvg1, lvg2] = load_paddr_hi(19, va_g);
+    let ecall: u32 = 0x0000_0073;
+    let sret: u32 = 0x1020_0073;
+    let csrrw = |rd: u32, csr: u32, rs1: u32| -> u32 {
+        ((csr & 0xFFF) << 20) | (rs1 << 15) | (1 << 12) | (rd << 7) | 0x73
+    };
+    let code_full = [
+        NOP,             // 0
+        lf0,             // 1
+        lf1,             // 2
+        lf2,             // 3
+        bne(10, 0, 100), // 4: hart 1 -> word 29 (4 + 25 = 29)
+        // hart 0 (words 5..28):
+        lw(16, 11, 0),      // 5
+        addi(17, 0, 1),     // 6
+        bne(16, 17, -8),    // 7
+        lvp0,               // 8
+        lvp1,               // 9
+        lvp2,               // 10
+        lb0,                // 11
+        lb1,                // 12
+        lb2,                // 13
+        srli(14, 14, 2),    // 14
+        addi(14, 14, 0xC7), // 15
+        sd(14, 12, 0),      // 16
+        lgp0,               // 17
+        lgp1,               // 18
+        lgp2,               // 19
+        ld0,                // 20
+        ld1,                // 21
+        ld2,                // 22
+        srli(15, 15, 2),    // 23
+        addi(15, 15, 0xD7), // 24
+        sd(15, 13, 0),      // 25
+        addi(17, 0, 2),     // 26
+        sw(17, 11, 0),      // 27: flag = 2
+        jal(0, 0),          // 28: hart 0 spin
+        // hart 1 (words 29..43, in VS-mode):
+        lvs0,            // 29
+        lvs1,            // 30
+        lvs2,            // 31: x18 = va_vs (0x4000_0000)
+        lvg0,            // 32
+        lvg1,            // 33
+        lvg2,            // 34: x19 = va_g (0x4000_1000)
+        ld(20, 18, 0),   // 35: warm VS TLB -> x20 = 0x1111
+        ld(21, 19, 0),   // 36: warm G TLB  -> x21 = 0x1111
+        addi(17, 0, 1),  // 37
+        sw(17, 11, 0),   // 38: flag = 1
+        lw(16, 11, 0),   // 39
+        addi(17, 0, 2),  // 40
+        bne(16, 17, -8), // 41: wait flag == 2
+        ecall,           // 42: trap to HS-mode handler for HFENCE.VVMA + HFENCE.GVMA
+        ld(22, 18, 0),   // 43: reload VS VA -> x22 = 0x2222
+        ld(23, 19, 0),   // 44: reload G VA  -> x23 = 0x2222
+        jal(0, 0),       // 45
     ];
-    let cfg = base_cfg(2, 16).with_hypervisor(true);
-    let (fast, f_trace, f_events, _) = run_installed(&cfg, raw_image(&prog), 40, true);
-    let (slow, s_trace, s_events, _) = run_installed(&cfg, raw_image(&prog), 40, false);
-    assert_full_parity(
-        (&fast, &f_trace, &f_events),
-        (&slow, &s_trace, &s_events),
-        "hfence_vvma_gvma_parity",
+    for (i, w) in code_full.iter().enumerate() {
+        bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    // HS-mode trap handler at handler_pc (0x8000_0100):
+    //   hfence.vvma x0, x0
+    //   hfence.gvma x0, x0
+    //   csrr t0, sepc; addi t0, t0, 4; csrw sepc, t0; sret
+    let handler = [
+        hfence_vvma(0, 0),
+        hfence_gvma(0, 0),
+        csrr(5, 0x141),
+        addi(5, 5, 4),
+        csrrw(0, 0x141, 5),
+        sret,
+    ];
+    let hoff = (handler_pc - RAM_BASE) as usize;
+    for (i, w) in handler.iter().enumerate() {
+        bytes[hoff + i * 4..hoff + (i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let hfence_img = Arc::new(LoadImage::from_raw_binary(RAM_BASE, RAM_BASE, &bytes).unwrap());
+
+    let run_hfence = |use_fast: bool| {
+        let mut cfg = base_cfg(2, 16).with_hypervisor(true);
+        cfg.boot_regs = Some(BootRegs { a0: 0, a1: 0 });
+        let machine = Machine::new(cfg);
+        machine.install(hfence_img.clone()).unwrap();
+        machine.resume().unwrap();
+        let mut inst = machine.inner.installed.lock().unwrap().take().unwrap();
+        // Put Hart 1 in VS-mode with both `vsatp` and `hgatp` active, HS handler at `handler_pc`.
+        inst.harts[1].core.write_csr(0x302, 1 << 10).unwrap(); // medeleg: VS ecall -> HS-mode
+        inst.harts[1].core.state_mut().privilege = crate::PrivilegeMode::Supervisor;
+        inst.harts[1].core.write_csr(0x105, handler_pc).unwrap(); // stvec
+        inst.harts[1].core.write_csr(0x680, hgatp_val).unwrap(); // hgatp
+        inst.harts[1].core.write_csr(0x280, vsatp_val).unwrap(); // vsatp
+        inst.harts[1].core.state_mut().virtualized = true;
+        let mut executed = 0u64;
+        let mut trace = Vec::new();
+        while executed < 360 {
+            if use_fast && inst.fast_batch_configured() {
+                let before: Vec<u64> = inst.harts.iter().map(|s| s.completed_turns).collect();
+                let out = inst.run_fast_batch(360 - executed, TOHOST).unwrap();
+                if out.executed > 0 {
+                    let hid = inst
+                        .harts
+                        .iter()
+                        .enumerate()
+                        .find(|(h, s)| s.completed_turns > before[*h])
+                        .unwrap()
+                        .0 as u32;
+                    trace.extend(std::iter::repeat_n(hid, out.executed as usize));
+                    executed += out.executed;
+                    continue;
+                }
+            }
+            let lease = Lease::hart(&machine.inner.gate).unwrap();
+            let turn = inst.turn(lease, false, true, true).unwrap();
+            let hid = turn.hart_id();
+            drop(turn);
+            trace.push(hid);
+            executed += 1;
+        }
+        (inst, trace)
+    };
+    let (fast, f_trace) = run_hfence(true);
+    let (slow, s_trace) = run_hfence(false);
+    assert_bit_exact_parity(&fast, &slow, "hfence_vvma_gvma_two_stage_shootdown");
+    assert_eq!(f_trace, s_trace);
+    assert_eq!(fast.harts[1].core.state().regs[20], 0x1111, "warm VS load");
+    assert_eq!(fast.harts[1].core.state().regs[21], 0x1111, "warm G load");
+    assert_eq!(
+        fast.harts[1].core.state().regs[22],
+        0x2222,
+        "post-HFENCE.VVMA VS load must observe updated VS PTE"
+    );
+    assert_eq!(
+        fast.harts[1].core.state().regs[23],
+        0x2222,
+        "post-HFENCE.GVMA G load must observe updated G PTE"
     );
 
-    // 2. Slow-store-after-remote-write matrix: Hart 1 writes DATA_BASE via fast store,
-    //    then Hart 0 executes an AMO (slow store) on DATA_BASE and reads back the
-    //    updated value while preserving bit-exact fast-vs-single-step parity.
-    let [la0, la1, la2] = load_paddr_hi(11, DATA_BASE);
-    let matrix = [
-        csrr(10, 0xF14),
-        la0,
-        la1,
-        la2,
-        bne(10, 0, 28), // hart 1 -> word 11 (4 + 7 = 11)
-        // hart 0: wait until DATA_BASE != 0, then amoadd.d(+1) (slow store!)
-        ld(12, 11, 0),
-        bne(12, 0, 8),
-        jal(0, -8),
-        addi(13, 0, 1),
-        amoadd_d(20, 13, 11), // x20 = old (100), memory = 101
-        jal(0, 0),
-        // hart 1: write 100
-        addi(14, 0, 100),
-        sd(14, 11, 0),
-        jal(0, 0),
-    ];
+    // 2. Slow-store-after-remote-write icache coherence test:
+    //    - Hart 0 primes its fast block cache at TARGET_PC returning 0x11.
+    //    - Hart 1 remotely patches TARGET_PC in RAM to return 0x99.
+    //    - Hart 0 executes a slow-path local store (amoadd.d) to an unrelated
+    //      address BEFORE calling TARGET_PC again, proving the slow local store's
+    //      write_generation bump does NOT mask the pending remote DirtyPageLog
+    //      invalidation!
+    let target_pc = RAM_BASE + 0x1000;
+    let flag_m = DATA_BASE;
+    let unrelated = DATA_BASE + 0x40;
+    let patch_src = RAM_BASE + 0x100;
+    let [lfm0, lfm1, lfm2] = load_paddr_hi(11, flag_m);
+    let [lun0, lun1, lun2] = load_paddr_hi(12, DATA_BASE);
+    let [ltg0, ltg1, ltg2] = load_paddr_hi(13, target_pc);
+    let [lps0, lps1, lps2] = load_paddr_hi(14, RAM_BASE);
+    let matrix_img = raw_image_with_words(&[
+        (
+            RAM_BASE,
+            &[
+                csrr(10, 0xF14), // 0
+                lfm0,            // 1
+                lfm1,            // 2
+                lfm2,            // 3: x11 = flag_m
+                ltg0,            // 4
+                ltg1,            // 5
+                ltg2,            // 6: x13 = target_pc
+                bne(10, 0, 60),  // 7: hart 1 -> word 22 (7 + 15 = 22)
+                // hart 0 (words 8..20):
+                jalr(1, 13, 0),       // 8: prime icache (x20 = 0x11)
+                addi(15, 0, 1),       // 9
+                sw(15, 11, 0),        // 10: flag = 1
+                lw(16, 11, 0),        // 11
+                addi(15, 0, 2),       // 12
+                bne(16, 15, -8),      // 13: wait flag == 2
+                lun0,                 // 14
+                lun1,                 // 15
+                lun2,                 // 16
+                addi(12, 12, 0x40),   // 17: x12 = unrelated (DATA_BASE + 0x40)
+                addi(15, 0, 1),       // 18
+                amoadd_d(22, 15, 12), // 19: slow-path local store to unrelated address!
+                jalr(1, 13, 0),       // 20: must re-fetch patched target_pc (x20 = 0x99!)
+                jal(0, 0),            // 21: hart 0 spin
+                // hart 1 (words 22..33):
+                lw(16, 11, 0),       // 21
+                addi(15, 0, 1),      // 22
+                bne(16, 15, -8),     // 23: wait flag == 1
+                lps0,                // 24
+                lps1,                // 25
+                lps2,                // 26
+                addi(14, 14, 0x100), // 27: x14 = patch_src (RAM_BASE + 0x100)
+                lw(17, 14, 0),       // 28: load `addi x20, x0, 0x99`
+                sw(17, 13, 0),       // 29: remotely patch target_pc!
+                addi(15, 0, 2),      // 30
+                sw(15, 11, 0),       // 31: flag = 2
+                jal(0, 0),           // 32
+            ],
+        ),
+        (target_pc, &[addi(20, 0, 0x11), jalr(0, 1, 0)]),
+        (patch_src, &[addi(20, 0, 0x99)]),
+    ]);
     let cfg_m = base_cfg(2, 8);
-    let (fm, ft, fe, _) = run_installed(&cfg_m, raw_image(&matrix), 120, true);
-    let (sm, st, se, _) = run_installed(&cfg_m, raw_image(&matrix), 120, false);
+    let (fm, ft, fe, _) = run_installed(&cfg_m, matrix_img.clone(), 200, true);
+    let (sm, st, se, _) = run_installed(&cfg_m, matrix_img, 200, false);
     assert_full_parity(
         (&fm, &ft, &fe),
         (&sm, &st, &se),
         "slow_store_after_remote_write",
     );
-    assert_eq!(fm.harts[0].core.state().regs[20], 100);
-    let final_val = u64::from_le_bytes(
+    assert_eq!(
+        fm.harts[0].core.state().regs[20],
+        0x99,
+        "slow local store must not mask remote DirtyPageLog icache invalidation"
+    );
+    assert_eq!(fm.harts[0].core.state().regs[22], 0);
+    let unrelated_val = u64::from_le_bytes(
         fm.platform
             .ram
-            .host_read(DATA_BASE - RAM_BASE, 8)
+            .host_read(unrelated - RAM_BASE, 8)
             .unwrap()
             .try_into()
             .unwrap(),
     );
-    assert_eq!(final_val, 101);
+    assert_eq!(unrelated_val, 1);
+}
+
+struct OneShotTimedEventDevice {
+    deadline: Option<u64>,
+    event: PlatformEvent,
+    periodic: bool,
+}
+
+impl MmioDevice for OneShotTimedEventDevice {
+    fn name(&self) -> &'static str {
+        "one-shot-ev"
+    }
+    fn size(&self) -> u64 {
+        0x100
+    }
+    fn reset(&mut self, _kind: ResetKind) {}
+    fn next_deadline(&self) -> Option<u64> {
+        self.deadline
+    }
+    fn on_time(
+        &mut self,
+        now_tick: u64,
+        ctx: &mut BusAccessContext<'_>,
+    ) -> Result<(), crate::physical::PhysicalBackendError> {
+        ctx.publish_event(self.event.clone());
+        self.deadline = if self.periodic {
+            Some(now_tick + 5)
+        } else {
+            None
+        };
+        Ok(())
+    }
+    fn read(
+        &mut self,
+        _offset: u64,
+        _width: crate::physical::PhysicalWidth,
+        _access: crate::physical::PhysicalAccessKind,
+        _ctx: &mut BusAccessContext<'_>,
+    ) -> Result<crate::physical::PhysicalResponseBytes, crate::physical::PhysicalBackendError> {
+        Ok(crate::physical::PhysicalResponseBytes::from_slice(&[0; 4]))
+    }
+    fn write(
+        &mut self,
+        _offset: u64,
+        _width: crate::physical::PhysicalWidth,
+        _payload: &[u8],
+        _ctx: &mut BusAccessContext<'_>,
+    ) -> Result<(), crate::physical::PhysicalBackendError> {
+        Ok(())
+    }
+}
+
+fn board_with_one_shot(name: &'static str, deadline: u64, event: PlatformEvent) -> BoardDescriptor {
+    BoardDescriptor::custom(name, 32).with_device(BoardDeviceRegistration {
+        name: "one-shot-ev",
+        base: TEST_CTRL_DEV,
+        size: 0x100,
+        dma_policy: DmaPolicy::None,
+        irq_bindings: Vec::new(),
+        factory: Arc::new(move || {
+            Ok(Box::new(OneShotTimedEventDevice {
+                deadline: Some(deadline),
+                event: event.clone(),
+                periodic: false,
+            }))
+        }),
+    })
+}
+
+fn board_with_periodic(name: &'static str, deadline: u64, event: PlatformEvent) -> BoardDescriptor {
+    BoardDescriptor::custom(name, 32).with_device(BoardDeviceRegistration {
+        name: "one-shot-ev",
+        base: TEST_CTRL_DEV,
+        size: 0x100,
+        dma_policy: DmaPolicy::None,
+        irq_bindings: Vec::new(),
+        factory: Arc::new(move || {
+            Ok(Box::new(OneShotTimedEventDevice {
+                deadline: Some(deadline),
+                event: event.clone(),
+                periodic: true,
+            }))
+        }),
+    })
+}
+
+#[test]
+fn parity_check_catches_mcountinhibit_divergence() {
+    let prog = [NOP, jal(0, 0)];
+    let mut cfg = base_cfg(2, 8);
+    cfg.sscofpmf = Some(true);
+    let (mut fast, _, _, _) = run_installed(&cfg, raw_image(&prog), 10, true);
+    let (slow, _, _, _) = run_installed(&cfg, raw_image(&prog), 10, false);
+    assert_bit_exact_parity(&fast, &slow, "baseline_equal");
+    // Mutate mcountinhibit (0x320) on Hart 1 — assert_bit_exact_parity must catch it.
+    fast.harts[1].core.write_csr(0x320, 0b101).unwrap();
+    assert_eq!(
+        fast.harts[1].core.read_csr_as_machine(0x320).unwrap(),
+        0b101,
+        "mcountinhibit must actually change"
+    );
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_bit_exact_parity(&fast, &slow, "mcountinhibit_neg_ctrl");
+    }));
+    assert!(
+        res.is_err(),
+        "assert_bit_exact_parity must detect mcountinhibit divergence"
+    );
+}
+
+#[test]
+fn timed_terminal_events_coincident_with_virtual_deadline_deliver_on_stop_turn() {
+    let events = [
+        ("syscon_poweroff", PlatformEvent::SysconPoweroff(7), true),
+        ("syscon_reset", PlatformEvent::SysconReset, true),
+        ("htif_exit", PlatformEvent::HtifWrite(15), true),
+        ("watchdog_reset", PlatformEvent::WatchdogReset, false),
+    ];
+    let prog = [WFI, addi(20, 0, 0x55), jal(0, 0)];
+    for (label, ev, is_exit) in &events {
+        for use_fast in [true, false] {
+            let cfg =
+                base_cfg(2, 64).with_board(board_with_one_shot("m7b-deadline-tie", 5, ev.clone()));
+            let machine = Machine::new(cfg);
+            machine.install(raw_image(&prog)).unwrap();
+            machine.resume().unwrap();
+            machine.set_virtual_deadline(Some(5)).unwrap();
+
+            let mut inst = machine.inner.installed.lock().unwrap().take().unwrap();
+            // Retire WFI on Hart 0 (tick 0 -> 1) and Hart 1 (tick 1 -> 2).
+            for h in 0..2u32 {
+                let lease = Lease::hart(&machine.inner.gate).unwrap();
+                let t = inst.turn(lease, false, true, true).unwrap();
+                assert_eq!(t.hart_id(), h);
+                assert!(matches!(
+                    t.hart().outcome,
+                    StepOutcome::InstructionRetired(_)
+                ));
+                drop(t);
+                assert!(inst.harts[h as usize].core.is_wfi_waiting());
+            }
+            if use_fast && inst.fast_batch_configured() {
+                let out = inst.run_fast_batch(64, TOHOST).unwrap();
+                assert_eq!(
+                    out.executed, 0,
+                    "{label}: fast batch must not run sleeping harts"
+                );
+            }
+            // Non-single-step turn settles WFI to tick 5 (coincident with virtual_deadline=5).
+            let lease = Lease::hart(&machine.inner.gate).unwrap();
+            let stop_turn = inst.turn(lease, false, true, false).unwrap();
+            assert_eq!(
+                stop_turn.events(),
+                std::slice::from_ref(ev),
+                "{label} (fast={use_fast}): stopping turn must deliver coincident event"
+            );
+            assert!(
+                matches!(stop_turn.hart().outcome, StepOutcome::Waiting),
+                "{label} (fast={use_fast}): stopping turn must be Waiting"
+            );
+            if *is_exit {
+                assert!(
+                    !stop_turn.boundary().deadline_stop,
+                    "{label} (fast={use_fast}): terminal exit ranks ahead of deadline_stop"
+                );
+                assert!(
+                    !stop_turn.synthetic_terminal_boundary(),
+                    "{label} (fast={use_fast}): genuine WFI wait ending in terminal event must keep synthetic_terminal_boundary=false"
+                );
+            } else {
+                assert!(
+                    stop_turn.boundary().deadline_stop,
+                    "{label} (fast={use_fast}): watchdog reset is not a platform exit"
+                );
+            }
+            drop(stop_turn);
+            assert!(
+                inst.pending_platform_events.is_empty(),
+                "{label} (fast={use_fast}): pending_platform_events must be drained"
+            );
+            assert_eq!(
+                inst.harts[0].core.state().regs[20],
+                0,
+                "{label} (fast={use_fast}): hart 0 must execute zero subsequent instructions"
+            );
+            assert_eq!(
+                inst.harts[1].core.state().regs[20],
+                0,
+                "{label} (fast={use_fast}): hart 1 must execute zero subsequent instructions"
+            );
+            assert_eq!(inst.platform.read_virtual_time().unwrap(), 5);
+        }
+    }
+
+    // Simultaneous WFI wake settlement (armed mtimecmp at tick 5) + terminal device at tick 5.
+    for deadline in [Some(5), None] {
+        let board = BoardDescriptor::ruscv_virt().with_device(BoardDeviceRegistration {
+            name: "one-shot-ev",
+            base: TEST_CTRL_DEV,
+            size: 0x100,
+            dma_policy: DmaPolicy::None,
+            irq_bindings: Vec::new(),
+            factory: Arc::new(|| {
+                Ok(Box::new(OneShotTimedEventDevice {
+                    deadline: Some(5),
+                    event: PlatformEvent::SysconPoweroff(7),
+                    periodic: false,
+                }))
+            }),
+        });
+        let cfg = base_cfg(2, 64).with_board(board);
+        let machine = Machine::new(cfg);
+        machine.install(raw_image(&prog)).unwrap();
+        machine.resume().unwrap();
+        machine.set_virtual_deadline(deadline).unwrap();
+
+        let mut inst = machine.inner.installed.lock().unwrap().take().unwrap();
+        // Arm Hart 0 Sstc stimecmp = 5 (menvcfg.STCE = 1, mie.STIE = 1).
+        inst.harts[0].core.write_csr(0x30A, 1 << 63).unwrap();
+        inst.harts[0].core.write_csr(0x304, 1 << 5).unwrap();
+        inst.harts[0].core.write_csr(0x14D, 5).unwrap();
+        for _ in 0..2 {
+            let lease = Lease::hart(&machine.inner.gate).unwrap();
+            let t = inst.turn(lease, false, true, true).unwrap();
+            drop(t);
+        }
+        let lease = Lease::hart(&machine.inner.gate).unwrap();
+        let stop_turn = inst.turn(lease, false, true, false).unwrap();
+        assert_eq!(stop_turn.events(), &[PlatformEvent::SysconPoweroff(7)]);
+        assert!(!stop_turn.boundary().deadline_stop);
+        assert!(!stop_turn.synthetic_terminal_boundary());
+        drop(stop_turn);
+        assert!(inst.pending_platform_events.is_empty());
+        assert_eq!(inst.harts[0].core.state().regs[20], 0);
+        assert_eq!(inst.harts[1].core.state().regs[20], 0);
+    }
+
+    // N=1 coincident virtual_deadline = Some(5) + timed terminal event at tick 5.
+    {
+        let cfg = base_cfg(1, 64).with_board(board_with_one_shot(
+            "m7b-n1-deadline-tie",
+            5,
+            PlatformEvent::SysconPoweroff(7),
+        ));
+        let machine = Machine::new(cfg);
+        machine.install(raw_image(&prog)).unwrap();
+        machine.resume().unwrap();
+        machine.set_virtual_deadline(Some(5)).unwrap();
+
+        let mut inst = machine.inner.installed.lock().unwrap().take().unwrap();
+        let lease = Lease::hart(&machine.inner.gate).unwrap();
+        drop(inst.turn(lease, false, true, true).unwrap());
+        let lease = Lease::hart(&machine.inner.gate).unwrap();
+        let stop_turn = inst.turn(lease, false, true, false).unwrap();
+        assert_eq!(stop_turn.events(), &[PlatformEvent::SysconPoweroff(7)]);
+        assert!(!stop_turn.boundary().deadline_stop);
+        assert!(!stop_turn.synthetic_terminal_boundary());
+        drop(stop_turn);
+        assert_eq!(inst.harts[0].core.state().regs[20], 0);
+    }
+
+    // Public native runner SMP WFI wait stats parity with N=1:
+    // genuine WFI wait ending in terminal event records wfi_wait_turns == 1,
+    // while runnable terminal-event boundary records wfi_wait_turns == 0.
+    let tmp = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let wfi_stats_path = tmp.join("m7b_smp_wfi_term_stats.json");
+    let run_stats_path = tmp.join("m7b_smp_run_term_stats.json");
+    let wfi_res = crate::executor::load_and_run_image_with_config_and_stats(
+        raw_image(&[WFI, jal(0, 0)]),
+        base_cfg(2, 64).with_board(board_with_one_shot(
+            "m7b-wfi-stats",
+            5,
+            PlatformEvent::SysconPoweroff(0),
+        )),
+        Some(100),
+        None,
+        None,
+        false,
+        None,
+        None,
+        Some(wfi_stats_path.clone()),
+    )
+    .unwrap();
+    assert_eq!(wfi_res.exit_code, 0, "error={:?}", wfi_res.error);
+    let wfi_stats: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&wfi_stats_path).unwrap()).unwrap();
+    assert_eq!(
+        wfi_stats["execution"]["wfi_wait_turns"].as_u64(),
+        Some(1),
+        "genuine SMP WFI wait ending in terminal event must record wfi_wait_turns == 1: {}",
+        wfi_stats["execution"]
+    );
+
+    let run_res = crate::executor::load_and_run_image_with_config_and_stats(
+        raw_image(&[NOP, NOP, NOP, NOP, NOP, NOP, jal(0, 0)]),
+        base_cfg(2, 64).with_board(board_with_one_shot(
+            "m7b-run-stats",
+            5,
+            PlatformEvent::SysconPoweroff(0),
+        )),
+        Some(100),
+        None,
+        None,
+        false,
+        None,
+        None,
+        Some(run_stats_path.clone()),
+    )
+    .unwrap();
+    assert_eq!(run_res.exit_code, 0, "error={:?}", run_res.error);
+    let run_stats: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&run_stats_path).unwrap()).unwrap();
+    assert_eq!(
+        run_stats["execution"]["wfi_wait_turns"].as_u64(),
+        Some(0),
+        "synthetic runnable terminal-event boundary must NOT record wfi_wait_turns: {}",
+        run_stats["execution"]
+    );
+}
+
+#[test]
+fn non_terminal_htif_console_event_at_quiescence_and_runnable_slice() {
+    let console_ev = PlatformEvent::HtifWrite(0x0101_0000_0000_0041);
+    assert!(!console_ev.is_terminal_or_reset());
+    assert!(PlatformEvent::HtifWrite(15).is_terminal_or_reset());
+
+    // 1. Both harts in WFI -> NoProgress boundary delivers the console event
+    //    and leaves pending_platform_events empty (both fast and slow modes).
+    for use_fast in [true, false] {
+        let cfg = base_cfg(2, 64).with_board(board_with_one_shot(
+            "m7b-htif-console-wfi",
+            5,
+            console_ev.clone(),
+        ));
+        let machine = Machine::new(cfg);
+        machine.install(raw_image(&[WFI, jal(0, 0)])).unwrap();
+        machine.resume().unwrap();
+        let mut inst = machine.inner.installed.lock().unwrap().take().unwrap();
+        for _ in 0..2 {
+            let lease = Lease::hart(&machine.inner.gate).unwrap();
+            drop(inst.turn(lease, false, true, true).unwrap());
+        }
+        if use_fast && inst.fast_batch_configured() {
+            assert_eq!(inst.run_fast_batch(64, TOHOST).unwrap().executed, 0);
+        }
+        let lease = Lease::hart(&machine.inner.gate).unwrap();
+        let stop_turn = inst.turn(lease, false, true, false).unwrap();
+        assert!(stop_turn.boundary().no_progress);
+        assert_eq!(
+            stop_turn.events(),
+            std::slice::from_ref(&console_ev),
+            "fast={use_fast}: NoProgress boundary must deliver non-terminal HTIF console event"
+        );
+        drop(stop_turn);
+        assert!(inst.pending_platform_events.is_empty());
+    }
+
+    // 2. Hart 0 runnable with smp_slice_turns = 64 -> console event is delivered
+    //    at tick 5 WITHOUT yielding the slice or resetting slice_turns_completed.
+    for use_fast in [true, false] {
+        let cfg = base_cfg(2, 64).with_board(board_with_one_shot(
+            "m7b-htif-console-slice",
+            5,
+            console_ev.clone(),
+        ));
+        let machine = Machine::new(cfg);
+        machine
+            .install(raw_image(&[addi(5, 5, 1), jal(0, -4)]))
+            .unwrap();
+        machine.resume().unwrap();
+        let mut inst = machine.inner.installed.lock().unwrap().take().unwrap();
+        let mut delivered = false;
+        let mut total_turns = 0u64;
+        while total_turns < 10 {
+            if use_fast && inst.fast_batch_configured() {
+                let out = inst.run_fast_batch(10 - total_turns, TOHOST).unwrap();
+                if out.executed > 0 {
+                    total_turns += out.executed;
+                    continue;
+                }
+            }
+            let lease = Lease::hart(&machine.inner.gate).unwrap();
+            let turn = inst.turn(lease, false, true, false).unwrap();
+            assert_eq!(
+                turn.hart_id(),
+                0,
+                "fast={use_fast}: non-terminal HTIF event must NOT yield hart 0's 64-turn slice"
+            );
+            total_turns += 1;
+            if !turn.events().is_empty() {
+                assert_eq!(turn.events(), std::slice::from_ref(&console_ev));
+                assert_eq!(
+                    inst.active_hart_cursor, 0,
+                    "fast={use_fast}: cursor must remain on hart 0"
+                );
+                assert_eq!(
+                    inst.slice_turns_completed, total_turns,
+                    "fast={use_fast}: slice_turns_completed must not reset"
+                );
+                delivered = true;
+            }
+            drop(turn);
+        }
+        assert!(
+            delivered,
+            "fast={use_fast}: console event must be delivered"
+        );
+        assert_eq!(inst.active_hart_cursor, 0);
+        assert_eq!(inst.slice_turns_completed, 10);
+    }
+}
+
+#[test]
+fn watchdog_reset_preserves_asserted_dm_haltreq_running_and_parked() {
+    // 1. Halt Hart 0, leave Hart 1 runnable, fire one-shot watchdog at tick 5 ->
+    //    Hart 0 must halt at RAM_BASE (0x8000_0000) without retiring instruction 0!
+    {
+        let cfg = base_cfg(2, 64).with_board(board_with_one_shot(
+            "m7b-wdt-halt-running",
+            5,
+            PlatformEvent::WatchdogReset,
+        ));
+        let machine = Machine::new(cfg);
+        machine
+            .install(raw_image(&[addi(20, 0, 0x77), jal(0, 0)]))
+            .unwrap();
+        machine.resume().unwrap();
+        machine.set_haltreq_at(0, true).unwrap();
+
+        let th0 = machine.step(false).unwrap();
+        assert_eq!(th0.hart_id(), 0);
+        assert!(matches!(
+            th0.hart().outcome,
+            StepOutcome::DebugHalted {
+                completed_turn: false,
+                ..
+            }
+        ));
+        drop(th0);
+
+        let mut saw_watchdog = false;
+        let mut watchdog_halted_h0 = false;
+        for _ in 0..8 {
+            let t = machine.step(false).unwrap();
+            if t.events().contains(&PlatformEvent::WatchdogReset) {
+                saw_watchdog = true;
+                watchdog_halted_h0 = t.hart_id() == 0
+                    && matches!(
+                        t.hart().outcome,
+                        StepOutcome::DebugHalted {
+                            completed_turn: false,
+                            ..
+                        }
+                    );
+                drop(t);
+                break;
+            }
+        }
+        assert!(saw_watchdog, "watchdog must fire at tick 5");
+        assert!(
+            watchdog_halted_h0,
+            "watchdog reset must preserve Hart 0 DM haltreq and halt before fetch on the reset turn"
+        );
+        let h0 = machine.inspect_hart(0).unwrap();
+        assert_eq!(h0.hart.pc, RAM_BASE);
+        assert_eq!(h0.hart.regs[20], 0);
+    }
+
+    // 2. SecondaryParkedAtReset: assert Hart 1's haltreq while parked, fire
+    //    watchdog at tick 5, then issue guest MMIO HartControl::Start(1) ->
+    //    Hart 1 must halt at entry1 without retiring instruction 0!
+    {
+        let fired = Arc::new(AtomicU64::new(0));
+        let fired_dev = fired.clone();
+        let entry1 = RAM_BASE + 0x40;
+        let [lc0, lc1, lc2] = load_paddr_hi(11, TEST_CTRL_DEV);
+        let board = BoardDescriptor::custom("m7b-wdt-halt-parked", 32)
+            .with_device(BoardDeviceRegistration {
+                name: "wdt",
+                base: TEST_CTRL_DEV + 0x1000,
+                size: 0x100,
+                dma_policy: DmaPolicy::None,
+                irq_bindings: Vec::new(),
+                factory: Arc::new(|| {
+                    Ok(Box::new(OneShotTimedEventDevice {
+                        deadline: Some(5),
+                        event: PlatformEvent::WatchdogReset,
+                        periodic: false,
+                    }))
+                }),
+            })
+            .with_device(BoardDeviceRegistration {
+                name: "hart-ctrl",
+                base: TEST_CTRL_DEV,
+                size: 0x100,
+                dma_policy: DmaPolicy::None,
+                irq_bindings: Vec::new(),
+                factory: Arc::new(move || {
+                    Ok(Box::new(HartCtrlDevice {
+                        fired_count: fired_dev.clone(),
+                        start_deadline: None,
+                    }))
+                }),
+            });
+        let img = raw_image_with_words(&[
+            (
+                RAM_BASE,
+                &[
+                    NOP,
+                    NOP,
+                    NOP,
+                    NOP,
+                    NOP,
+                    NOP,
+                    lc0,
+                    lc1,
+                    lc2,
+                    addi(12, 0, 1),
+                    sw(12, 11, 0), // MMIO Start hart 1 at entry1
+                    jal(0, 0),
+                ],
+            ),
+            (entry1, &[addi(20, 0, 0x55), jal(0, 0)]),
+        ]);
+        let cfg = base_cfg(2, 4)
+            .with_secondary_hart_reset_policy(SecondaryHartResetPolicy::SecondaryParkedAtReset)
+            .with_board(board);
+        let machine = Machine::new(cfg);
+        machine.install(img).unwrap();
+        machine.resume().unwrap();
+        // Assert haltreq on parked Hart 1 BEFORE watchdog fires.
+        machine.set_haltreq_at(1, true).unwrap();
+
+        let mut saw_watchdog = false;
+        let mut started_hart1 = false;
+        for _ in 0..30 {
+            let t = machine.step(false).unwrap();
+            if t.events().contains(&PlatformEvent::WatchdogReset) {
+                saw_watchdog = true;
+            }
+            if t.events().iter().any(|e| {
+                matches!(
+                    e,
+                    PlatformEvent::HartControl(HartControlAction::Start { hart_id: 1, .. })
+                )
+            }) {
+                started_hart1 = true;
+                drop(t);
+                break;
+            }
+        }
+        assert!(saw_watchdog, "watchdog must fire at tick 5");
+        assert!(started_hart1, "guest MMIO must issue HartControl::Start(1)");
+
+        let th1 = machine.step(false).unwrap();
+        assert_eq!(th1.hart_id(), 1);
+        assert!(
+            matches!(
+                th1.hart().outcome,
+                StepOutcome::DebugHalted {
+                    completed_turn: false,
+                    ..
+                }
+            ),
+            "parked hart with haltreq asserted before watchdog must halt before fetch on Start: {:?}",
+            th1.hart().outcome
+        );
+        drop(th1);
+        let h1 = machine.inspect_hart(1).unwrap();
+        assert_eq!(h1.hart.pc, entry1);
+        assert_eq!(h1.hart.regs[20], 0);
+    }
+}
+
+#[test]
+fn settle_wait_mixed_debug_halted_and_wfi_returns_debug_halted() {
+    // 1. Mixed DebugHalted (hart 0) + WfiWaiting (hart 1) with next_event_tick == None.
+    {
+        let cfg = base_cfg(2, 64);
+        let machine = Machine::new(cfg);
+        machine.install(raw_image(&[WFI, jal(0, 0)])).unwrap();
+        machine.resume().unwrap();
+        machine.set_haltreq_at(0, true).unwrap();
+        let t0 = machine.step(false).unwrap();
+        assert_eq!(t0.hart_id(), 0);
+        assert!(matches!(t0.hart().outcome, StepOutcome::DebugHalted { .. }));
+        drop(t0);
+        let t1 = machine.step(false).unwrap();
+        assert_eq!(t1.hart_id(), 1);
+        assert!(matches!(
+            t1.hart().outcome,
+            StepOutcome::InstructionRetired(_)
+        ));
+        drop(t1);
+        assert_eq!(
+            machine.settle_wait().unwrap(),
+            WaitSettlement::DebugHalted,
+            "mixed DebugHalted + WfiWaiting with no wake event must return DebugHalted"
+        );
+    }
+
+    // 2. Mixed DebugHalted (hart 0) + WfiWaiting (hart 1) with masked periodic
+    //    device exhausting zero-wake budget.
+    {
+        let cfg = base_cfg(2, 64).with_board(board_with_periodic(
+            "m7b-mixed-dbg-periodic",
+            5,
+            PlatformEvent::UartTransmit(b'x'),
+        ));
+        let machine = Machine::new(cfg);
+        machine.install(raw_image(&[WFI, jal(0, 0)])).unwrap();
+        machine.resume().unwrap();
+        machine.set_haltreq_at(0, true).unwrap();
+        drop(machine.step(false).unwrap());
+        drop(machine.step(false).unwrap());
+        assert_eq!(
+            machine.settle_wait().unwrap(),
+            WaitSettlement::DebugHalted,
+            "mixed DebugHalted + WfiWaiting exhausting zero-wake budget must return DebugHalted"
+        );
+    }
 }

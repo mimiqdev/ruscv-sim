@@ -646,6 +646,11 @@ impl DebugModule {
         }
     }
 
+    pub(crate) fn haltreq_for_hart(&self, hart_id: u32) -> bool {
+        let idx = hart_id as usize;
+        idx < MAX_SMP_HARTS && self.haltreq[idx]
+    }
+
     pub(crate) fn terminal_write_allowed(&self, addr: u8, value: u32) -> bool {
         match addr & 0x7f {
             COMMAND => false,

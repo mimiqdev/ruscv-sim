@@ -85,6 +85,10 @@ pub struct HartSlot {
     pub(crate) reset_pc: u64,
     pub(crate) completed_turns: u64,
     pub(crate) retired_instructions: u64,
+    /// Authoritative DM `haltreq` latch mirrored from `DebugModule` so warm
+    /// watchdog resets and parked-hart releases never lose a halt request
+    /// without locking `debug.dm` during a turn.
+    pub(crate) dm_haltreq: bool,
 }
 
 /// Backing storage for an optional VirtIO-MMIO block device (`virtio-blk`).
@@ -712,6 +716,18 @@ pub enum WaitSettlement {
     NoProgress,
     /// `mtime` stopped at the virtual-time deadline, before the next compare.
     Deadline,
+    /// Zero harts are runnable, at least one is `DebugHalted`, and no wake
+    /// event or zero-wake budget remains (ADR-0006 §3.2.2).
+    DebugHalted,
+}
+
+/// Summary of one deterministic round-robin pass from [`Machine::step_round`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoundStepResult {
+    /// `(hart_id, StepOutcome)` for each turn executed in this round.
+    pub turns: Vec<(u32, StepOutcome)>,
+    /// Platform events emitted during this round, in exact emission order.
+    pub events: Vec<PlatformEvent>,
 }
 
 /// Facts from debug service at one Hart boundary.
@@ -1024,6 +1040,7 @@ impl Installed {
                 reset_pc: image.entry_point(),
                 completed_turns: 0,
                 retired_instructions: 0,
+                dm_haltreq: false,
             });
         }
         Ok(Self {
@@ -1508,6 +1525,7 @@ impl Installed {
         for (h, slot) in self.harts.iter_mut().enumerate() {
             let stats = slot.core.take_fast_stats_for_reset();
             slot.core.reset(entry, base);
+            slot.core.set_haltreq(slot.dm_haltreq);
             if let Some(regs) = boot_regs {
                 slot.core.state_mut().regs[10] = if num_harts > 1 { h as u64 } else { regs.a0 };
                 slot.core.state_mut().regs[11] = regs.a1;
@@ -1696,11 +1714,11 @@ impl Installed {
             }
             if self.pending_terminal_event {
                 self.pending_terminal_event = false;
-                synthetic_terminal_boundary = !self.core.is_wfi_waiting();
+                synthetic_terminal_boundary = !self.harts[0].core.is_wfi_waiting();
                 break self.waiting_transition();
             }
             if self.has_custom_devices {
-                let was_wfi_waiting = self.core.is_wfi_waiting();
+                let was_wfi_waiting = self.harts[0].core.is_wfi_waiting();
                 let now_vtime = self.platform.read_virtual_time()?;
                 if let Some((failure, is_unknown)) = self.admit_due_events_or_failure(now_vtime)? {
                     on_time_unknown = is_unknown;
@@ -1762,7 +1780,7 @@ impl Installed {
             let timed_devices_active =
                 self.has_custom_devices && self.platform.next_device_deadline()?.is_some();
             match self.settle_wait() {
-                WaitSettlement::NoProgress => {
+                WaitSettlement::NoProgress | WaitSettlement::DebugHalted => {
                     if self.harts[0].core.in_debug_mode() {
                         break HartTransition {
                             outcome: StepOutcome::DebugHalted {
@@ -2239,7 +2257,13 @@ impl Installed {
                 }
                 (Some(t_delta), _) => (t_delta, WaitSettlement::Jumped),
                 (None, Some(d_delta)) => (d_delta, WaitSettlement::Deadline),
-                (None, None) => return WaitSettlement::NoProgress,
+                (None, None) => {
+                    return if self.harts[0].core.in_debug_mode() {
+                        WaitSettlement::DebugHalted
+                    } else {
+                        WaitSettlement::NoProgress
+                    };
+                }
             }
         };
         // A deadline that is not strictly ahead of the scheduling cursor has
@@ -2250,7 +2274,11 @@ impl Installed {
         // Never report `Jumped` with zero time advance unless a custom device
         // is actually due right now.
         if !has_due_device && settlement == WaitSettlement::Jumped && jump_delta == 0 {
-            return WaitSettlement::NoProgress;
+            return if self.harts[0].core.in_debug_mode() {
+                WaitSettlement::DebugHalted
+            } else {
+                WaitSettlement::NoProgress
+            };
         }
         // ADR-0006 §3.2.2: classify jump *before* destination admission.
         let had_finite_non_device_before =
@@ -2316,7 +2344,11 @@ impl Installed {
                     self.consecutive_idle_jumps_without_turn.saturating_add(1);
                 if self.consecutive_idle_jumps_without_turn >= self.max_consecutive_idle_jumps.get()
                 {
-                    return WaitSettlement::NoProgress;
+                    return if self.harts[0].core.in_debug_mode() {
+                        WaitSettlement::DebugHalted
+                    } else {
+                        WaitSettlement::NoProgress
+                    };
                 }
             }
         }
@@ -2566,6 +2598,7 @@ impl Machine {
         }
         for slot in &mut installed.harts {
             dm.apply_haltreq(&mut slot.core);
+            slot.dm_haltreq = slot.core.haltreq();
         }
         *domain = Some(installed);
         *host = Some(view);
@@ -2718,11 +2751,13 @@ impl Machine {
     /// Execute up to one round-robin pass across all runnable harts in
     /// deterministic cyclic ascending `mhartid` order (one turn per distinct
     /// runnable hart, yielding the slice after each turn regardless of
-    /// `smp_slice_turns`), returning `(hart_id, StepOutcome)` per turn and
-    /// stopping early on `Waiting`, `DebugHalted`, or `SimulatorFailure`.
-    pub fn step_round(&self, observe: bool) -> Result<Vec<(u32, StepOutcome)>, MachineError> {
+    /// `smp_slice_turns`), returning per-hart outcomes and emitted platform
+    /// events and stopping early on any terminal/reset platform event,
+    /// `Waiting`, `DebugHalted`, or `SimulatorFailure`.
+    pub fn step_round(&self, observe: bool) -> Result<RoundStepResult, MachineError> {
         let n = self.inner.config.num_harts;
         let mut turns = Vec::with_capacity(n as usize);
+        let mut events = Vec::new();
         let mut seen = 0u32;
         for _ in 0..n {
             if n > 1 && !turns.is_empty() {
@@ -2749,13 +2784,17 @@ impl Machine {
             let turn = self.step(observe)?;
             let hid = turn.hart_id();
             let outcome = turn.hart().outcome.clone();
-            let stop = matches!(
-                outcome,
-                StepOutcome::Waiting
-                    | StepOutcome::DebugHalted { .. }
-                    | StepOutcome::SimulatorFailure(_)
-            );
+            let turn_events = turn.events().to_vec();
+            let terminal_or_reset = turn_events.iter().any(PlatformEvent::is_terminal_or_reset);
+            let stop = terminal_or_reset
+                || matches!(
+                    outcome,
+                    StepOutcome::Waiting
+                        | StepOutcome::DebugHalted { .. }
+                        | StepOutcome::SimulatorFailure(_)
+                );
             drop(turn);
+            events.extend(turn_events);
             if n > 1 {
                 seen |= 1u32 << hid;
                 if !stop {
@@ -2774,7 +2813,7 @@ impl Machine {
                 break;
             }
         }
-        Ok(turns)
+        Ok(RoundStepResult { turns, events })
     }
 
     fn require_single_hart(&self) -> Result<(), MachineError> {
@@ -2813,15 +2852,24 @@ impl Machine {
 
     /// Set the DM's Hart `hart_id` request and drive its Hart input.
     pub fn set_haltreq_at(&self, hart_id: u32, haltreq: bool) -> Result<(), MachineError> {
-        self.with_core_at_mut(hart_id, |core| {
-            self.inner
-                .debug
-                .dm
-                .lock()
-                .map_err(|_| MachineError::Poisoned)?
-                .set_haltreq_for_hart(hart_id, core, haltreq);
-            Ok(())
-        })?
+        let mut domain = self
+            .inner
+            .installed
+            .lock()
+            .map_err(|_| MachineError::Poisoned)?;
+        let installed = domain.as_mut().ok_or(MachineError::NoImage)?;
+        let slot = installed
+            .harts
+            .get_mut(hart_id as usize)
+            .ok_or(MachineError::InvalidHartId(hart_id))?;
+        self.inner
+            .debug
+            .dm
+            .lock()
+            .map_err(|_| MachineError::Poisoned)?
+            .set_haltreq_for_hart(hart_id, &mut slot.core, haltreq);
+        slot.dm_haltreq = haltreq;
+        Ok(())
     }
 
     /// Set the DM's Hart 0 request and drive its Hart input.

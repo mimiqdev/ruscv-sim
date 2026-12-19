@@ -1076,24 +1076,20 @@ impl SystemBus {
     ) -> DueEventOutcome {
         let mut outcome = DueEventOutcome::default();
         for event in events {
+            if event.terminal_exit_code().is_some() {
+                outcome.has_terminal_event = true;
+            }
             match event {
                 PlatformEvent::UartTransmit(byte) => self.publish_uart(byte),
                 PlatformEvent::HtifWrite(value) => {
-                    if super::htif::try_extract_exit_code(value).is_some_and(|c| c != u32::MAX) {
-                        outcome.has_terminal_event = true;
-                    }
                     self.publish_htif_write(value);
                 }
                 PlatformEvent::SysconPoweroff(code) => {
-                    if code != u32::MAX {
-                        outcome.has_terminal_event = true;
-                    }
                     if let Some(cb) = &self.syscon_callback {
                         cb(SysconAction::Poweroff(code));
                     }
                 }
                 PlatformEvent::SysconReset => {
-                    outcome.has_terminal_event = true;
                     if let Some(cb) = &self.syscon_callback {
                         cb(SysconAction::Reset);
                     }

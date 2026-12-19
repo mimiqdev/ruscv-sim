@@ -830,11 +830,13 @@ impl OwnedMachine {
     /// `--halted`. The next Hart boundary enters Debug Mode before fetch.
     pub(crate) fn request_halt(&mut self) -> Result<(), MachineError> {
         let hub = Arc::clone(&self.control.inner);
+        let slot = &mut self.domain_mut().harts[0];
         hub.debug
             .dm
             .lock()
             .map_err(|_| MachineError::Poisoned)?
-            .set_haltreq(&mut self.domain_mut().harts[0].core, true);
+            .set_haltreq(&mut slot.core, true);
+        slot.dm_haltreq = true;
         Ok(())
     }
 
@@ -1295,6 +1297,12 @@ impl OwnedMachine {
             let unresolved = cores
                 .iter()
                 .find_map(|c| c.unresolved_physical_access().cloned());
+            drop(cores);
+            if write.is_some() {
+                for (h, slot) in installed.harts.iter_mut().enumerate() {
+                    slot.dm_haltreq = dm.haltreq_for_hart(h as u32);
+                }
+            }
             (value, before, after, unresolved)
         };
         // The DM lock is released above. A system bus access this transaction

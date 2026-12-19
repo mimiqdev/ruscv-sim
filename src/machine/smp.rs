@@ -39,6 +39,21 @@ impl Installed {
         (csr.mip() & csr.mie()) != 0
     }
 
+    #[inline]
+    fn all_non_parked_wfi_waiting(&self) -> bool {
+        let mut any = false;
+        for slot in &self.harts {
+            if slot.lifecycle == HartLifecycle::Parked {
+                continue;
+            }
+            if !slot.core.is_wfi_waiting() {
+                return false;
+            }
+            any = true;
+        }
+        any
+    }
+
     /// Refreshes shared `mtime` and presented interrupt lines for one hart.
     #[inline]
     fn publish_single_hart_time(&mut self, hart_id: usize) -> Result<(), MachineError> {
@@ -127,7 +142,6 @@ impl Installed {
                     let Some(slot) = self.harts.get_mut(hart_id as usize) else {
                         continue;
                     };
-                    let saved_haltreq = slot.core.haltreq();
                     let stats = slot.core.take_fast_stats_for_reset();
                     let base = self.platform.form.core_translation_base();
                     slot.core.reset(start_pc, base);
@@ -138,8 +152,9 @@ impl Installed {
                     slot.lifecycle = HartLifecycle::Running;
                     if let Some(dm) = dm {
                         dm.apply_haltreq(&mut slot.core);
-                    } else if saved_haltreq {
-                        slot.core.set_haltreq(true);
+                        slot.dm_haltreq = slot.core.haltreq();
+                    } else {
+                        slot.core.set_haltreq(slot.dm_haltreq);
                     }
                 }
                 HartControlAction::Stop { hart_id } => {
@@ -186,15 +201,7 @@ impl Installed {
     }
 
     fn event_is_terminal_or_reset(events: &[PlatformEvent]) -> bool {
-        events.iter().any(|ev| {
-            matches!(
-                ev,
-                PlatformEvent::HtifWrite(_)
-                    | PlatformEvent::SysconPoweroff(_)
-                    | PlatformEvent::SysconReset
-                    | PlatformEvent::WatchdogReset
-            )
-        })
+        events.iter().any(PlatformEvent::is_terminal_or_reset)
     }
 
     pub(super) fn smp_fast_batch_configured(&self) -> bool {
@@ -478,14 +485,24 @@ impl Installed {
                 (delta, WaitSettlement::Jumped)
             }
         } else {
-            return WaitSettlement::NoProgress;
+            let (_, _, any_debug) = self.count_non_runnable_state();
+            return if any_debug {
+                WaitSettlement::DebugHalted
+            } else {
+                WaitSettlement::NoProgress
+            };
         };
 
         if settlement == WaitSettlement::Deadline && jump_delta == 0 {
             return WaitSettlement::Deadline;
         }
         if !has_due_device && settlement == WaitSettlement::Jumped && jump_delta == 0 {
-            return WaitSettlement::NoProgress;
+            let (_, _, any_debug) = self.count_non_runnable_state();
+            return if any_debug {
+                WaitSettlement::DebugHalted
+            } else {
+                WaitSettlement::NoProgress
+            };
         }
 
         let had_finite_non_device_before =
@@ -546,7 +563,12 @@ impl Installed {
                     self.consecutive_idle_jumps_without_turn.saturating_add(1);
                 if self.consecutive_idle_jumps_without_turn >= self.max_consecutive_idle_jumps.get()
                 {
-                    return WaitSettlement::NoProgress;
+                    let (_, _, any_debug) = self.count_non_runnable_state();
+                    return if any_debug {
+                        WaitSettlement::DebugHalted
+                    } else {
+                        WaitSettlement::NoProgress
+                    };
                 }
             }
         }
@@ -584,6 +606,7 @@ impl Installed {
     ) -> Result<MachineTurn, MachineError> {
         let mut idle_stop = (false, false);
         let mut on_time_unknown = false;
+        let mut synthetic_terminal_boundary = false;
         let mut chosen_hart_id = self.active_hart_cursor;
         let mut events = Vec::new();
 
@@ -595,6 +618,7 @@ impl Installed {
             }
             if self.pending_terminal_event {
                 self.pending_terminal_event = false;
+                synthetic_terminal_boundary = !self.all_non_parked_wfi_waiting();
                 events = self.drain_platform_events_with_pending()?;
                 break self.non_runnable_transition(
                     StepOutcome::Waiting,
@@ -602,6 +626,7 @@ impl Installed {
                 );
             }
             if self.has_custom_devices {
+                let was_all_wfi = self.all_non_parked_wfi_waiting();
                 let now_vtime = self.platform.read_virtual_time()?;
                 if let Some((failure, is_unknown)) = self.admit_due_events_or_failure(now_vtime)? {
                     on_time_unknown = is_unknown;
@@ -611,6 +636,7 @@ impl Installed {
                 self.partition_and_apply_events(due_events, None);
                 if self.pending_terminal_event {
                     self.pending_terminal_event = false;
+                    synthetic_terminal_boundary = !was_all_wfi;
                     events = self.drain_platform_events_with_pending()?;
                     break self.non_runnable_transition(
                         StepOutcome::Waiting,
@@ -662,6 +688,8 @@ impl Installed {
                         self.platform.advance_mtime()?;
                         self.publish_platform_time()?;
                     }
+                } else if !outcome_failed {
+                    events = self.drain_platform_events_with_pending()?;
                 } else {
                     events = Vec::new();
                 }
@@ -700,6 +728,7 @@ impl Installed {
                     // No runnable hart left: fall through to non-runnable handling.
                     let (_, now_wfi, now_debug) = self.count_non_runnable_state();
                     if now_debug && !now_wfi {
+                        events = self.drain_platform_events_with_pending()?;
                         break self.non_runnable_transition(
                             StepOutcome::DebugHalted {
                                 cause: DebugCause::HaltReq,
@@ -708,8 +737,15 @@ impl Installed {
                             idx,
                         );
                     }
+                    let was_all_wfi = self.all_non_parked_wfi_waiting();
                     match self.settle_wait_smp() {
-                        WaitSettlement::NoProgress => {
+                        WaitSettlement::NoProgress | WaitSettlement::DebugHalted => {
+                            events = self.drain_platform_events_with_pending()?;
+                            if self.pending_terminal_event {
+                                self.pending_terminal_event = false;
+                                synthetic_terminal_boundary = !was_all_wfi;
+                                break self.non_runnable_transition(StepOutcome::Waiting, idx);
+                            }
                             if now_debug {
                                 break self.non_runnable_transition(
                                     StepOutcome::DebugHalted {
@@ -723,7 +759,16 @@ impl Installed {
                             break self.non_runnable_transition(StepOutcome::Waiting, idx);
                         }
                         WaitSettlement::Deadline => {
-                            idle_stop = (false, true);
+                            events = self.drain_platform_events_with_pending()?;
+                            let has_terminal = self.pending_terminal_event
+                                || events.iter().any(|ev| ev.terminal_exit_code().is_some());
+                            self.pending_terminal_event = false;
+                            if has_terminal {
+                                synthetic_terminal_boundary = !was_all_wfi;
+                                idle_stop = (false, false);
+                            } else {
+                                idle_stop = (false, true);
+                            }
                             break self.non_runnable_transition(StepOutcome::Waiting, idx);
                         }
                         WaitSettlement::Jumped | WaitSettlement::NotWaiting => {
@@ -734,10 +779,12 @@ impl Installed {
                             }
                             if self.pending_terminal_event {
                                 self.pending_terminal_event = false;
+                                synthetic_terminal_boundary = !was_all_wfi;
                                 events = self.drain_platform_events_with_pending()?;
                                 break self.non_runnable_transition(StepOutcome::Waiting, idx);
                             }
                             if self.reached_virtual_deadline() {
+                                events = self.drain_platform_events_with_pending()?;
                                 idle_stop = (false, true);
                                 break self.non_runnable_transition(StepOutcome::Waiting, idx);
                             }
@@ -751,6 +798,7 @@ impl Installed {
             // Zero runnable harts across all N slots.
             let fallback_idx = self.active_hart_cursor as usize;
             if single_step {
+                events = self.drain_platform_events_with_pending()?;
                 if any_wfi {
                     break self.non_runnable_transition(StepOutcome::Waiting, fallback_idx);
                 }
@@ -767,6 +815,7 @@ impl Installed {
                 break self.non_runnable_transition(StepOutcome::Waiting, fallback_idx);
             }
             if any_debug && !any_wfi {
+                events = self.drain_platform_events_with_pending()?;
                 break self.non_runnable_transition(
                     StepOutcome::DebugHalted {
                         cause: DebugCause::HaltReq,
@@ -775,8 +824,15 @@ impl Installed {
                     fallback_idx,
                 );
             }
+            let was_all_wfi = self.all_non_parked_wfi_waiting();
             match self.settle_wait_smp() {
-                WaitSettlement::NoProgress => {
+                WaitSettlement::NoProgress | WaitSettlement::DebugHalted => {
+                    events = self.drain_platform_events_with_pending()?;
+                    if self.pending_terminal_event {
+                        self.pending_terminal_event = false;
+                        synthetic_terminal_boundary = !was_all_wfi;
+                        break self.non_runnable_transition(StepOutcome::Waiting, fallback_idx);
+                    }
                     if any_debug {
                         break self.non_runnable_transition(
                             StepOutcome::DebugHalted {
@@ -790,7 +846,16 @@ impl Installed {
                     break self.non_runnable_transition(StepOutcome::Waiting, fallback_idx);
                 }
                 WaitSettlement::Deadline => {
-                    idle_stop = (false, true);
+                    events = self.drain_platform_events_with_pending()?;
+                    let has_terminal = self.pending_terminal_event
+                        || events.iter().any(|ev| ev.terminal_exit_code().is_some());
+                    self.pending_terminal_event = false;
+                    if has_terminal {
+                        synthetic_terminal_boundary = !was_all_wfi;
+                        idle_stop = (false, false);
+                    } else {
+                        idle_stop = (false, true);
+                    }
                     break self.non_runnable_transition(StepOutcome::Waiting, fallback_idx);
                 }
                 WaitSettlement::Jumped | WaitSettlement::NotWaiting => {
@@ -800,10 +865,12 @@ impl Installed {
                     }
                     if self.pending_terminal_event {
                         self.pending_terminal_event = false;
+                        synthetic_terminal_boundary = !was_all_wfi;
                         events = self.drain_platform_events_with_pending()?;
                         break self.non_runnable_transition(StepOutcome::Waiting, fallback_idx);
                     }
                     if self.reached_virtual_deadline() {
+                        events = self.drain_platform_events_with_pending()?;
                         idle_stop = (false, true);
                         break self.non_runnable_transition(StepOutcome::Waiting, fallback_idx);
                     }
@@ -844,6 +911,7 @@ impl Installed {
             },
             #[cfg(feature = "capi")]
             wake_blocked: false,
+            synthetic_terminal_boundary,
             _receipt: receipt,
         })
     }

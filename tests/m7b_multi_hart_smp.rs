@@ -11,9 +11,13 @@ use std::sync::Arc;
 use ruscv_sim::core::StepOutcome;
 use ruscv_sim::elf::LoadImage;
 use ruscv_sim::machine::{
-    BootRegs, Machine, MachineConfig, MachineError, PlatformKind, SecondaryHartResetPolicy,
+    BootRegs, Machine, MachineConfig, MachineError, PlatformEvent, PlatformKind,
+    SecondaryHartResetPolicy,
 };
-use ruscv_sim::platform::{SYSTEM_BUS_CLINT_BASE, SYSTEM_BUS_PLIC_BASE};
+use ruscv_sim::platform::{
+    BoardDescriptor, BoardDeviceRegistration, BusAccessContext, DmaPolicy, MmioDevice, ResetKind,
+    SYSTEM_BUS_CLINT_BASE, SYSTEM_BUS_PLIC_BASE,
+};
 
 const RAM_BASE: u64 = 0x8000_0000;
 const RAM_SIZE: usize = 0x2_0000;
@@ -115,10 +119,10 @@ fn boot_regs_mhartid_and_fresh_reset_preserve_identity() {
         assert_eq!(insp.read_csr(0xF14).unwrap(), h as u64);
     }
 
-    // step_round returns (hart_id, StepOutcome) pairs cleanly without holding multiple leases.
-    let turns = machine.step_round(true).unwrap();
-    assert!(!turns.is_empty());
-    assert_eq!(turns[0].0, 0);
+    // step_round returns RoundStepResult cleanly without holding multiple leases.
+    let round = machine.step_round(true).unwrap();
+    assert!(!round.turns.is_empty());
+    assert_eq!(round.turns[0].0, 0);
 
     // Quiesce, mutate hart 2 via set_hart_state_at with wrong mhartid -> enforced!
     machine.request_quiesce().unwrap();
@@ -310,18 +314,112 @@ fn step_round_advances_all_runnable_harts_despite_large_slice() {
     machine.resume().unwrap();
 
     let round1 = machine.step_round(false).unwrap();
-    assert_eq!(round1.len(), 2, "step_round must run both runnable harts");
-    assert_eq!(round1[0].0, 0);
-    assert_eq!(round1[1].0, 1);
+    assert_eq!(
+        round1.turns.len(),
+        2,
+        "step_round must run both runnable harts"
+    );
+    assert_eq!(round1.turns[0].0, 0);
+    assert_eq!(round1.turns[1].0, 1);
     assert_eq!(machine.inspect_hart(0).unwrap().hart.regs[5], 1);
     assert_eq!(machine.inspect_hart(1).unwrap().hart.regs[5], 1);
 
     let round2 = machine.step_round(false).unwrap();
-    assert_eq!(round2.len(), 2);
-    assert_eq!(round2[0].0, 0);
-    assert_eq!(round2[1].0, 1);
+    assert_eq!(round2.turns.len(), 2);
+    assert_eq!(round2.turns[0].0, 0);
+    assert_eq!(round2.turns[1].0, 1);
     assert_eq!(machine.inspect_hart(0).unwrap().hart.regs[5], 2);
     assert_eq!(machine.inspect_hart(1).unwrap().hart.regs[5], 2);
+}
+
+struct PoweroffOnWriteDevice;
+
+impl MmioDevice for PoweroffOnWriteDevice {
+    fn name(&self) -> &'static str {
+        "poweroff-dev"
+    }
+    fn size(&self) -> u64 {
+        0x100
+    }
+    fn reset(&mut self, _kind: ResetKind) {}
+    fn read(
+        &mut self,
+        _offset: u64,
+        _width: ruscv_sim::physical::PhysicalWidth,
+        _access: ruscv_sim::physical::PhysicalAccessKind,
+        _ctx: &mut BusAccessContext<'_>,
+    ) -> Result<ruscv_sim::physical::PhysicalResponseBytes, ruscv_sim::physical::PhysicalBackendError>
+    {
+        Ok(ruscv_sim::physical::PhysicalResponseBytes::from_slice(
+            &[0; 4],
+        ))
+    }
+    fn write(
+        &mut self,
+        _offset: u64,
+        _width: ruscv_sim::physical::PhysicalWidth,
+        payload: &[u8],
+        ctx: &mut BusAccessContext<'_>,
+    ) -> Result<(), ruscv_sim::physical::PhysicalBackendError> {
+        let mut raw = [0u8; 4];
+        raw[..payload.len().min(4)].copy_from_slice(&payload[..payload.len().min(4)]);
+        ctx.publish_event(PlatformEvent::SysconPoweroff(u32::from_le_bytes(raw)));
+        Ok(())
+    }
+}
+
+#[test]
+fn step_round_stops_on_terminal_event_without_running_next_hart() {
+    const POWEROFF_DEV: u64 = 0x1007_0000;
+    let board = BoardDescriptor::custom("m7b-step-round-poweroff", 32).with_device(
+        BoardDeviceRegistration {
+            name: "poweroff-dev",
+            base: POWEROFF_DEV,
+            size: 0x100,
+            dma_policy: DmaPolicy::None,
+            irq_bindings: Vec::new(),
+            factory: Arc::new(|| Ok(Box::new(PoweroffOnWriteDevice))),
+        },
+    );
+    // Hart 0 immediately stores 7 to POWEROFF_DEV (emitting SysconPoweroff(7)).
+    // Hart 1 must NOT execute even a single instruction after Hart 0 emits it.
+    let [lp0, lp1, lp2] = load_paddr_hi(11, POWEROFF_DEV);
+    let image = raw_image(&[lp0, lp1, lp2, addi(12, 0, 7), sw(12, 11, 0), jal(0, 0)]);
+    let mut cfg = MachineConfig::new(PlatformKind::Native)
+        .with_num_harts(2)
+        .with_smp_slice_turns(NonZeroU64::new(64).unwrap())
+        .with_board(board);
+    cfg.ram_size_override = Some(RAM_SIZE);
+    let machine = Machine::new(cfg);
+    machine.install(image).unwrap();
+    machine.resume().unwrap();
+
+    // Advance Hart 0 until the sw instruction (PC == RAM_BASE + 16), then call step_round.
+    for _ in 0..4 {
+        let t = machine.step(false).unwrap();
+        assert_eq!(t.hart_id(), 0);
+        drop(t);
+    }
+    assert_eq!(machine.inspect_hart(0).unwrap().hart.pc, RAM_BASE + 16);
+    assert_eq!(machine.inspect_hart(1).unwrap().hart.pc, RAM_BASE);
+
+    let round = machine.step_round(false).unwrap();
+    assert_eq!(
+        round.events,
+        vec![PlatformEvent::SysconPoweroff(7)],
+        "step_round must surface emitted terminal event"
+    );
+    assert_eq!(
+        round.turns.len(),
+        1,
+        "step_round must stop immediately after terminal event"
+    );
+    assert_eq!(round.turns[0].0, 0);
+    assert_eq!(
+        machine.inspect_hart(1).unwrap().hart.pc,
+        RAM_BASE,
+        "hart 1 must NOT execute after hart 0 emitted SysconPoweroff(7)"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -512,83 +610,72 @@ fn bare_metal_smp_elf_runs_via_public_api_and_matches_spike_commit_log() {
     let log1_path = tmp_dir.join("m7b_smp_commit1.log");
     let log2_path = tmp_dir.join("m7b_smp_commit2.log");
 
-    // Run twice with observe=true and record text-level Spike commit logs (`core   0:` / `core   1:`).
-    let run_with_log = |log_path: &std::path::Path, slice: u64| {
-        let mut cfg = MachineConfig::new(PlatformKind::Native)
-            .with_num_harts(2)
-            .with_smp_slice_turns(NonZeroU64::new(slice).unwrap());
-        cfg.ram_size_override = Some(RAM_SIZE);
-        let machine = Machine::new(cfg);
-        machine.install(image.clone()).unwrap();
-        machine.resume().unwrap();
+    // Run via BOTH the production Machine::step(true) + turn.deliver(&mut logger)
+    // path AND the native runner (load_and_run_image_with_config_and_stats with
+    // log_commits), verifying line-for-line Spike commit-log parity across both!
+    let mut cfg_step = MachineConfig::new(PlatformKind::Native)
+        .with_num_harts(2)
+        .with_smp_slice_turns(NonZeroU64::new(4).unwrap());
+    cfg_step.ram_size_override = Some(RAM_SIZE);
+    let machine = Machine::new(cfg_step.clone());
+    machine.install(image.clone()).unwrap();
+    machine.resume().unwrap();
 
-        let mut logger = ruscv_sim::core::commits::CommitLogger::new_file(log_path).unwrap();
-        let mut tohost_val = 0u64;
-        for _ in 0..80 {
-            let mut before_regs = [[0u64; 32]; 2];
-            for h in 0..2u32 {
-                before_regs[h as usize] = machine.inspect_hart(h).unwrap().hart.regs;
-            }
-            let turn = machine.step(true).unwrap();
-            let hid = turn.hart_id() as usize;
-            let priv_mode = match turn.hart().control.before_privilege {
-                ruscv_sim::PrivilegeMode::User => 0,
-                ruscv_sim::PrivilegeMode::Supervisor => 1,
-                ruscv_sim::PrivilegeMode::Machine => 3,
-            };
-            let pc = turn.hart().control.before_pc;
-            let outcome = turn.hart().outcome.clone();
-            drop(turn);
-            if let StepOutcome::InstructionRetired(info) = outcome {
-                let after_regs = machine.inspect_hart(hid as u32).unwrap().hart.regs;
-                logger
-                    .log_commit(
-                        hid,
-                        priv_mode,
-                        pc,
-                        info.instruction,
-                        &before_regs[hid],
-                        &after_regs,
-                        None,
-                    )
-                    .unwrap();
-            }
-            tohost_val = u64::from_le_bytes(
-                machine
-                    .read_mem(TOHOST - RAM_BASE, 8)
-                    .unwrap()
-                    .try_into()
-                    .unwrap(),
-            );
-            if tohost_val == 1 {
-                break;
-            }
+    let mut logger = ruscv_sim::core::commits::CommitLogger::new_file(&log1_path).unwrap();
+    let mut tohost_val = 0u64;
+    for _ in 0..80 {
+        let turn = machine.step(true).unwrap();
+        turn.deliver(&mut logger).unwrap();
+        drop(turn);
+        tohost_val = u64::from_le_bytes(
+            machine
+                .read_mem(TOHOST - RAM_BASE, 8)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        if tohost_val == 1 {
+            break;
         }
-        assert_eq!(tohost_val, 1, "SMP ELF must write tohost=1 (pass)");
-        let d0 = u64::from_le_bytes(
-            machine
-                .read_mem(DATA_BASE - RAM_BASE, 8)
-                .unwrap()
-                .try_into()
-                .unwrap(),
-        );
-        let d1 = u64::from_le_bytes(
-            machine
-                .read_mem(DATA_BASE - RAM_BASE + 8, 8)
-                .unwrap()
-                .try_into()
-                .unwrap(),
-        );
-        assert_eq!((d0, d1), (7, 7));
-    };
+    }
+    drop(logger);
+    assert_eq!(tohost_val, 1, "SMP ELF must write tohost=1 (pass)");
+    let d0 = u64::from_le_bytes(
+        machine
+            .read_mem(DATA_BASE - RAM_BASE, 8)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    let d1 = u64::from_le_bytes(
+        machine
+            .read_mem(DATA_BASE - RAM_BASE + 8, 8)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!((d0, d1), (7, 7));
 
-    run_with_log(&log1_path, 4);
-    run_with_log(&log2_path, 4);
+    // Production native runner path (also delivers through turn.deliver).
+    let res = ruscv_sim::load_and_run_image_with_config_and_stats(
+        image,
+        cfg_step,
+        Some(80),
+        Some(TOHOST),
+        Some(log2_path.clone()),
+        false,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(res.exit_code, 0, "runner error={:?}", res.error);
+
     let log1 = std::fs::read_to_string(&log1_path).unwrap();
     let log2 = std::fs::read_to_string(&log2_path).unwrap();
     assert_eq!(
         log1, log2,
-        "multi-hart Spike commit log must be bit-exact deterministic"
+        "production turn.deliver Spike commit log must match line-for-line between Machine::step and native runner"
     );
     assert!(
         log1.contains("core   0:"),
@@ -601,49 +688,368 @@ fn bare_metal_smp_elf_runs_via_public_api_and_matches_spike_commit_log() {
 }
 
 #[test]
+fn four_hart_smp_elf_lr_sc_amo_spinlock_public_api() {
+    // 4-hart bare-metal RV64A SMP ELF:
+    //   - Each hart acquires spinlock at DATA_BASE using LR.W / SC.W,
+    //   - increments shared counter at DATA_BASE + 8 using AMOADD.D,
+    //   - releases spinlock with AMOSWAP.W,
+    //   - increments done count at DATA_BASE + 16 with AMOADD.D.
+    //   - Hart 0 waits until done == 4, verifies counter == 4, writes tohost = 1.
+    let lr_w = |rd: u32, rs1: u32| (0b00010 << 27) | (rs1 << 15) | (2 << 12) | (rd << 7) | 0x2F;
+    let sc_w = |rd: u32, rs2: u32, rs1: u32| {
+        (0b00011 << 27) | (rs2 << 20) | (rs1 << 15) | (2 << 12) | (rd << 7) | 0x2F
+    };
+    let amoswap_w_rl = |rd: u32, rs2: u32, rs1: u32| {
+        (0b00001 << 27) | (1 << 25) | (rs2 << 20) | (rs1 << 15) | (2 << 12) | (rd << 7) | 0x2F
+    };
+    let amoadd_d =
+        |rd: u32, rs2: u32, rs1: u32| (rs2 << 20) | (rs1 << 15) | (3 << 12) | (rd << 7) | 0x2F;
+    let [da0, da1, da2] = load_paddr_hi(11, DATA_BASE);
+    let [th0, th1, th2] = load_paddr_hi(12, TOHOST);
+    let prog = [
+        csrr(10, 0xF14), // 0: mhartid
+        da0,             // 1
+        da1,             // 2
+        da2,             // 3: x11 = DATA_BASE (lock)
+        addi(13, 0, 1),  // 4: x13 = 1
+        // acquire lock:
+        lr_w(14, 11),     // 5
+        bne(14, 0, -4),   // 6
+        sc_w(15, 13, 11), // 7
+        bne(15, 0, -12),  // 8
+        // counter += 1
+        addi(16, 11, 8),     // 9
+        amoadd_d(0, 13, 16), // 10
+        // release lock
+        amoswap_w_rl(0, 0, 11), // 11
+        // done += 1
+        addi(17, 11, 16),    // 12
+        amoadd_d(0, 13, 17), // 13
+        bne(10, 0, 48),      // 14: secondary harts -> word 26 (14 + 12 = 26)
+        // hart 0 waits done == 4
+        lw(18, 11, 16),  // 15
+        addi(19, 0, 4),  // 16
+        bne(18, 19, -8), // 17
+        th0,             // 18
+        th1,             // 19
+        th2,             // 20
+        lw(20, 11, 8),   // 21
+        addi(21, 0, 3),  // 22: fail code = 3
+        bne(20, 19, 8),  // 23 -> word 25 (keep fail code 3 if counter != 4)
+        addi(21, 0, 1),  // 24: pass code = 1
+        sd(21, 12, 0),   // 25: tohost = 1 or 3
+        jal(0, 0),       // 26: spin (all harts end here)
+    ];
+    let elf_bytes = build_elf(&prog);
+    let image = Arc::new(LoadImage::parse(&elf_bytes).expect("valid 4-hart SMP ELF"));
+    let mut cfg = MachineConfig::new(PlatformKind::Native)
+        .with_num_harts(4)
+        .with_smp_slice_turns(NonZeroU64::new(3).unwrap());
+    cfg.ram_size_override = Some(RAM_SIZE);
+
+    let res = ruscv_sim::load_and_run_image_with_config_and_stats(
+        image,
+        cfg,
+        Some(1000),
+        Some(TOHOST),
+        None,
+        false,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(res.exit_code, 0, "4-hart SMP ELF failed: {:?}", res.error);
+}
+
+struct RbbDmiClient {
+    stream: std::net::TcpStream,
+    state: ruscv_sim::TapState,
+}
+
+impl RbbDmiClient {
+    fn connect(port: u16) -> Self {
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect RBB");
+        stream.set_nodelay(true).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut client = Self {
+            stream,
+            state: ruscv_sim::TapState::TestLogicReset,
+        };
+        for _ in 0..5 {
+            client.clock(true, false, false);
+        }
+        client
+    }
+
+    fn exchange(&mut self, byte: u8) -> bool {
+        use std::io::{Read, Write};
+        self.stream.write_all(&[byte]).unwrap();
+        let mut reply = [0u8; 1];
+        self.stream.read_exact(&mut reply).unwrap();
+        reply[0] == b'1'
+    }
+
+    fn clock(&mut self, tms: bool, tdi: bool, read_tdo: bool) -> bool {
+        let base = b'0' | u8::from(tdi) | (u8::from(tms) << 1);
+        self.stream_write(base);
+        let tdo = if read_tdo { self.exchange(b'R') } else { false };
+        self.stream_write(base | 4);
+        self.state = Self::next_state(self.state, tms);
+        tdo
+    }
+
+    fn stream_write(&mut self, byte: u8) {
+        use std::io::Write;
+        self.stream.write_all(&[byte]).unwrap();
+    }
+
+    fn next_state(state: ruscv_sim::TapState, tms: bool) -> ruscv_sim::TapState {
+        use ruscv_sim::TapState::*;
+        match (state, tms) {
+            (TestLogicReset, false) => RunTestIdle,
+            (TestLogicReset, true) => TestLogicReset,
+            (RunTestIdle, false) => RunTestIdle,
+            (RunTestIdle, true) => SelectDrScan,
+            (SelectDrScan, false) => CaptureDr,
+            (SelectDrScan, true) => SelectIrScan,
+            (CaptureDr, false) => ShiftDr,
+            (CaptureDr, true) => Exit1Dr,
+            (ShiftDr, false) => ShiftDr,
+            (ShiftDr, true) => Exit1Dr,
+            (Exit1Dr, false) => PauseDr,
+            (Exit1Dr, true) => UpdateDr,
+            (PauseDr, false) => PauseDr,
+            (PauseDr, true) => Exit2Dr,
+            (Exit2Dr, false) => ShiftDr,
+            (Exit2Dr, true) => UpdateDr,
+            (UpdateDr, false) => RunTestIdle,
+            (UpdateDr, true) => SelectDrScan,
+            (SelectIrScan, false) => CaptureIr,
+            (SelectIrScan, true) => TestLogicReset,
+            (CaptureIr, false) => ShiftIr,
+            (CaptureIr, true) => Exit1Ir,
+            (ShiftIr, false) => ShiftIr,
+            (ShiftIr, true) => Exit1Ir,
+            (Exit1Ir, false) => PauseIr,
+            (Exit1Ir, true) => UpdateIr,
+            (PauseIr, false) => PauseIr,
+            (PauseIr, true) => Exit2Ir,
+            (Exit2Ir, false) => ShiftIr,
+            (Exit2Ir, true) => UpdateIr,
+            (UpdateIr, false) => RunTestIdle,
+            (UpdateIr, true) => SelectDrScan,
+        }
+    }
+
+    fn goto(&mut self, target: ruscv_sim::TapState) {
+        if self.state == target {
+            return;
+        }
+        let mut seen = [false; 16];
+        let mut parent: [Option<(ruscv_sim::TapState, bool)>; 16] = [None; 16];
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(self.state);
+        seen[self.state as usize] = true;
+        while let Some(st) = queue.pop_front() {
+            for tms in [false, true] {
+                let nxt = Self::next_state(st, tms);
+                if seen[nxt as usize] {
+                    continue;
+                }
+                seen[nxt as usize] = true;
+                parent[nxt as usize] = Some((st, tms));
+                if nxt == target {
+                    let mut steps = Vec::new();
+                    let mut cur = target;
+                    while cur != self.state {
+                        let (prev, bit) = parent[cur as usize].unwrap();
+                        steps.push(bit);
+                        cur = prev;
+                    }
+                    steps.reverse();
+                    for bit in steps {
+                        self.clock(bit, false, false);
+                    }
+                    return;
+                }
+                queue.push_back(nxt);
+            }
+        }
+    }
+
+    fn shift(&mut self, tdi: u64, bits: usize) -> u64 {
+        let mut out = 0u64;
+        for bit in 0..bits {
+            let tms = bit + 1 == bits;
+            if self.clock(tms, (tdi >> bit) & 1 != 0, true) {
+                out |= 1u64 << bit;
+            }
+        }
+        self.clock(true, false, false);
+        self.clock(false, false, false);
+        out
+    }
+
+    fn dmi_req(addr: u8, data: u32, op: u64) -> u64 {
+        (u64::from(addr) << 34) | (u64::from(data) << 2) | (op & 3)
+    }
+
+    fn dmi_write(&mut self, addr: u8, value: u32) {
+        self.goto(ruscv_sim::TapState::ShiftIr);
+        let _ = self.shift(0x11, 5); // IR_DMI
+        self.goto(ruscv_sim::TapState::ShiftDr);
+        let _ = self.shift(Self::dmi_req(addr, value, 2), 41);
+        self.goto(ruscv_sim::TapState::ShiftDr);
+        let status = self.shift(Self::dmi_req(addr, 0, 0), 41);
+        assert_eq!(status & 3, 0, "DMI write {addr:#x} failed: {status:#x}");
+    }
+
+    fn dmi_write_no_poll(&mut self, addr: u8, value: u32) {
+        self.goto(ruscv_sim::TapState::ShiftIr);
+        let _ = self.shift(0x11, 5); // IR_DMI
+        self.goto(ruscv_sim::TapState::ShiftDr);
+        let _ = self.shift(Self::dmi_req(addr, value, 2), 41);
+    }
+
+    fn dmi_read(&mut self, addr: u8) -> u32 {
+        self.goto(ruscv_sim::TapState::ShiftIr);
+        let _ = self.shift(0x11, 5); // IR_DMI
+        self.goto(ruscv_sim::TapState::ShiftDr);
+        let _ = self.shift(Self::dmi_req(addr, 0, 1), 41);
+        self.goto(ruscv_sim::TapState::ShiftDr);
+        let resp = self.shift(Self::dmi_req(addr, 0, 0), 41);
+        assert_eq!(resp & 3, 0, "DMI read {addr:#x} failed: {resp:#x}");
+        ((resp >> 2) & 0xFFFF_FFFF) as u32
+    }
+}
+
+#[test]
 fn multi_hart_debugger_sba_with_halted_and_running_harts() {
-    let prog = [addi(5, 5, 1), jal(0, -4)];
+    // Public end-to-end multi-hart JTAG remote_bitbang -> DebugPort -> SBA test:
+    //   - Hart 0 waits for SBA write DATA_BASE == 0x1234_5678, then writes tohost = 1.
+    //   - Hart 1 continuously increments counter at DATA_BASE + 8 while Hart 0 is halted.
+    let [da0, da1, da2] = load_paddr_hi(11, DATA_BASE);
+    let [th0, th1, th2] = load_paddr_hi(12, TOHOST);
+    let prog = [
+        csrr(10, 0xF14), // 0
+        da0,             // 1
+        da1,             // 2
+        da2,             // 3: x11 = DATA_BASE
+        bne(10, 0, 44),  // 4: hart 1 -> word 15 (4 + 11 = 15)
+        // hart 0 (words 5..14): wait until *(u32*)DATA_BASE == 0x1234_5678, then write tohost = 1
+        lw(13, 11, 0), // 5
+        lui(14, 0x12345),
+        addi(14, 14, 0x678), // 7: x14 = 0x1234_5678
+        bne(13, 14, -12),    // 8 -> word 5
+        th0,                 // 9
+        th1,                 // 10
+        th2,                 // 11
+        addi(15, 0, 1),      // 12
+        sd(15, 12, 0),       // 13: tohost = 1 (exit 0)
+        jal(0, 0),           // 14
+        // hart 1 (words 15..18): continuously increment DATA_BASE + 8
+        lw(16, 11, 8),   // 15
+        addi(16, 16, 1), // 16
+        sw(16, 11, 8),   // 17
+        jal(0, -12),     // 18 -> word 15
+    ];
     let elf_bytes = build_elf(&prog);
     let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
     let mut cfg = MachineConfig::new(PlatformKind::Native)
         .with_num_harts(2)
         .with_smp_slice_turns(NonZeroU64::new(2).unwrap());
     cfg.ram_size_override = Some(RAM_SIZE);
-    let machine = Machine::new(cfg);
-    machine.install(image).unwrap();
-    machine.resume().unwrap();
 
-    // Halt Hart 0 via public set_haltreq_at while Hart 1 runs.
-    machine.set_haltreq_at(0, true).unwrap();
-    let th = machine.step(false).unwrap();
-    assert_eq!(th.hart_id(), 0);
-    assert!(matches!(th.hart().outcome, StepOutcome::DebugHalted { .. }));
-    drop(th);
+    let bound_port = Arc::new(std::sync::atomic::AtomicU16::new(0));
+    let mut rbb = ruscv_sim::RemoteBitbangConfig::listen(0).halted(true);
+    rbb.bound_port = Some(bound_port.clone());
 
-    // Hart 1 continues executing normally while Hart 0 remains halted.
-    let t1 = machine.step(false).unwrap();
-    assert_eq!(t1.hart_id(), 1);
-    assert!(matches!(
-        t1.hart().outcome,
-        StepOutcome::InstructionRetired(_)
-    ));
-    drop(t1);
-    assert!(machine.inspect_hart(1).unwrap().hart.regs[5] >= 1);
+    let handle = std::thread::spawn(move || {
+        ruscv_sim::load_and_run_image_with_config_and_rx(
+            image,
+            cfg,
+            Some(500_000),
+            Some(TOHOST),
+            None,
+            false,
+            Some(rbb),
+            None,
+        )
+    });
 
-    // Write and read shared RAM via SBA path while Hart 0 stays halted.
-    let addr = DATA_BASE;
-    machine
-        .write_mem(addr - RAM_BASE, &0x1234_5678u32.to_le_bytes())
-        .unwrap();
-    assert_eq!(
-        machine.read_mem(addr - RAM_BASE, 4).unwrap(),
-        0x1234_5678u32.to_le_bytes()
+    let start = std::time::Instant::now();
+    let port = loop {
+        let p = bound_port.load(std::sync::atomic::Ordering::Acquire);
+        if p != 0 {
+            break p;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::yield_now();
+    };
+
+    const DMCONTROL: u8 = 0x10;
+    const DMSTATUS: u8 = 0x11;
+    const SBCS: u8 = 0x38;
+    const SBADDRESS0: u8 = 0x39;
+    const SBADDRESS1: u8 = 0x3A;
+    const SBDATA0: u8 = 0x3C;
+    const SBACCESS_WORD: u32 = 2 << 17;
+    const SBREADONADDR: u32 = 1 << 20;
+
+    let mut client = RbbDmiClient::connect(port);
+    // Activate DM with hart 0 selected and haltreq asserted.
+    client.dmi_write(DMCONTROL, 0x8000_0001);
+    let wait_start = std::time::Instant::now();
+    loop {
+        let status = client.dmi_read(DMSTATUS);
+        if (status & (1 << 9)) != 0 {
+            // allhalted for hart 0
+            break;
+        }
+        assert!(
+            wait_start.elapsed() < std::time::Duration::from_secs(5),
+            "hart 0 did not halt: dmstatus={status:#x}"
+        );
+        std::thread::yield_now();
+    }
+
+    // Read Hart 1's counter via real DMI SBA while Hart 0 stays halted.
+    let sba_read_u32 = |c: &mut RbbDmiClient, addr: u64| -> u32 {
+        c.dmi_write(SBCS, SBACCESS_WORD | SBREADONADDR);
+        c.dmi_write(SBADDRESS1, (addr >> 32) as u32);
+        c.dmi_write(SBADDRESS0, addr as u32);
+        c.dmi_read(SBDATA0)
+    };
+    let sba_write_u32 = |c: &mut RbbDmiClient, addr: u64, val: u32| {
+        c.dmi_write(SBCS, SBACCESS_WORD);
+        c.dmi_write(SBADDRESS1, (addr >> 32) as u32);
+        c.dmi_write(SBADDRESS0, addr as u32);
+        c.dmi_write(SBDATA0, val);
+    };
+
+    let c1 = sba_read_u32(&mut client, DATA_BASE + 8);
+    let mut c2 = c1;
+    let poll_start = std::time::Instant::now();
+    while c2 == c1 && poll_start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        c2 = sba_read_u32(&mut client, DATA_BASE + 8);
+    }
+    assert!(
+        c2 > c1,
+        "hart 1 must continue advancing RAM counter via SBA while hart 0 is halted ({c1} -> {c2})"
     );
 
-    // Resume Hart 0 cleanly (clear haltreq first) and verify both harts advance.
-    machine.set_haltreq_at(0, false).unwrap();
-    machine.debug_resume_at(0).unwrap();
-    let r = machine.step_round(false).unwrap();
-    assert_eq!(r.len(), 2);
-    assert!(machine.inspect_hart(0).unwrap().hart.regs[5] >= 1);
+    // Write 0x1234_5678 to DATA_BASE via real DMI SBA and read it back via SBA.
+    sba_write_u32(&mut client, DATA_BASE, 0x1234_5678);
+    assert_eq!(sba_read_u32(&mut client, DATA_BASE), 0x1234_5678);
+
+    // Resume Hart 0 so it observes DATA_BASE == 0x1234_5678 and writes tohost = 1.
+    // Keep the RBB socket open until the guest finishes exiting cleanly.
+    client.dmi_write_no_poll(DMCONTROL, 0x4000_0001);
+    let res = handle.join().unwrap().unwrap();
+    drop(client);
+    assert_eq!(res.exit_code, 0, "error={:?}", res.error);
 }
