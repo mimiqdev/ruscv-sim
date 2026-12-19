@@ -556,6 +556,9 @@ fn admission_reject_reasons_match_gate_priority_and_record_v1_coincidents() {
     );
     {
         let s = core.fast_stats_mut().unwrap();
+        assert_eq!(s.v1_coincident_hpm_cy_ir, 1);
+        assert_eq!(s.v1_coincident_hpm_event_fence, 1);
+        assert_eq!(s.v1_coincident_pending_interrupt, 1);
         s.record_batch_outcome(BatchOutcomeKind::AdmissionRejected(
             AdmissionRejectReason::HpmActiveEventFence,
         ));
@@ -666,6 +669,11 @@ fn admission_reject_reasons_match_gate_priority_and_record_v1_coincidents() {
     assert_eq!(stats.admission_reject_reasons.unresolved_or_wfi_or_other, 2);
     assert_eq!(stats.admission_reject_reasons.hpm_mcountinhibit_cy_ir, 0);
     assert_eq!(stats.admission_reject_reasons.pending_interrupt, 0);
+    // Secondary coincident counters fire on every rejected V=1 batch regardless
+    // of which primary reason won (step 1: HpmActiveEventFence, step 2: UnresolvedOrWfiOrOther).
+    assert_eq!(stats.v1_coincident_hpm_cy_ir, 2);
+    assert_eq!(stats.v1_coincident_hpm_event_fence, 2);
+    assert_eq!(stats.v1_coincident_pending_interrupt, 2);
 }
 
 #[test]
