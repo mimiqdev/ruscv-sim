@@ -1103,7 +1103,7 @@ fn clearing_adue_invalidates_warm_caches_and_rewalks_under_svade() {
                     track_writes,
                 },
                 1,
-                |off, len| rec.record(off, len),
+                rec,
             );
             (out, out.wrote_ram)
         });

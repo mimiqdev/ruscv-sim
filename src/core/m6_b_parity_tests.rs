@@ -183,7 +183,7 @@ fn run_fast_and_slow(
                             track_writes,
                         },
                         remain.min(4096),
-                        |off, len| rec.record(off, len),
+                        rec,
                     );
                     ((res, write_gen), res.wrote_ram)
                 });
@@ -1354,7 +1354,7 @@ fn m6b_pmp_deny_bailout_records_reason() {
                 track_writes,
             },
             16,
-            |off, len| rec.record(off, len),
+            rec,
         );
         (res, res.wrote_ram)
     });

@@ -2082,31 +2082,15 @@ impl RiscvCore {
     /// out-of-RAM fetch/load/store, 4 KiB page-straddling 32-bit fetch
     /// (`0xFFE`), or misaligned jump target; stops immediately (after retiring
     /// the instruction) on a store touching `ram_tohost_offset`, a cached
-    /// physical code page (including across virtual aliases), or a tracked
-    /// page-table page.
+    /// physical code page (including across virtual aliases), a tracked
+    /// page-table page, or (in SMP mode) a remote hart's active `LR`
+    /// reservation (ADR-0006 §§3.1.4 & 3.4.3).
     #[inline]
-    pub(crate) fn run_fast_batch_on_ram<F: FnMut(u64, usize)>(
+    pub(crate) fn run_fast_batch_on_ram(
         &mut self,
         ctx: FastRamSlice<'_>,
         max_steps: u64,
-        mut record_write: F,
-    ) -> FastBatchOutcome {
-        self.run_fast_batch_on_ram_with_break(ctx, max_steps, |off, len| {
-            record_write(off, len);
-            false
-        })
-    }
-
-    /// Variant of [`Self::run_fast_batch_on_ram`] whose `record_write` hook
-    /// returns `true` when the committed store invalidated a remote hart's `LR`
-    /// reservation, retiring that store cleanly and immediately ending the batch
-    /// so the SMP scheduler yields the slice (ADR-0006 §§3.1.4 & 3.4.3).
-    #[inline]
-    pub(crate) fn run_fast_batch_on_ram_with_break<F: FnMut(u64, usize) -> bool>(
-        &mut self,
-        ctx: FastRamSlice<'_>,
-        max_steps: u64,
-        record_write: F,
+        record_write: &mut crate::memory::FastWriteRecorder<'_>,
     ) -> FastBatchOutcome {
         if self.physical_permission_checker.is_some()
             || (self.state.privilege == PrivilegeMode::Machine
@@ -2169,7 +2153,7 @@ impl RiscvCore {
 
         if data_pmlen != 0 {
             return match (fetch_translated, data_translated, use_fp_loop) {
-                (false, false, false) => self.run_fast_batch_masked::<false, false, false, _>(
+                (false, false, false) => self.run_fast_batch_masked::<false, false, false>(
                     ctx,
                     max_steps,
                     fetch_v,
@@ -2180,7 +2164,7 @@ impl RiscvCore {
                     data_pmlen,
                     record_write,
                 ),
-                (false, false, true) => self.run_fast_batch_masked::<false, false, true, _>(
+                (false, false, true) => self.run_fast_batch_masked::<false, false, true>(
                     ctx,
                     max_steps,
                     fetch_v,
@@ -2191,7 +2175,7 @@ impl RiscvCore {
                     data_pmlen,
                     record_write,
                 ),
-                (true, true, false) => self.run_fast_batch_masked::<true, true, false, _>(
+                (true, true, false) => self.run_fast_batch_masked::<true, true, false>(
                     ctx,
                     max_steps,
                     fetch_v,
@@ -2202,7 +2186,7 @@ impl RiscvCore {
                     data_pmlen,
                     record_write,
                 ),
-                (true, true, true) => self.run_fast_batch_masked::<true, true, true, _>(
+                (true, true, true) => self.run_fast_batch_masked::<true, true, true>(
                     ctx,
                     max_steps,
                     fetch_v,
@@ -2213,7 +2197,7 @@ impl RiscvCore {
                     data_pmlen,
                     record_write,
                 ),
-                (false, true, false) => self.run_fast_batch_masked::<false, true, false, _>(
+                (false, true, false) => self.run_fast_batch_masked::<false, true, false>(
                     ctx,
                     max_steps,
                     fetch_v,
@@ -2224,7 +2208,7 @@ impl RiscvCore {
                     data_pmlen,
                     record_write,
                 ),
-                (false, true, true) => self.run_fast_batch_masked::<false, true, true, _>(
+                (false, true, true) => self.run_fast_batch_masked::<false, true, true>(
                     ctx,
                     max_steps,
                     fetch_v,
@@ -2258,7 +2242,7 @@ impl RiscvCore {
                 data_priv,
                 record_write,
             ),
-            (true, true, false) => self.run_fast_batch_paged::<true, true, false, _>(
+            (true, true, false) => self.run_fast_batch_paged::<true, true, false>(
                 ctx,
                 max_steps,
                 fetch_v,
@@ -2267,7 +2251,7 @@ impl RiscvCore {
                 data_priv,
                 record_write,
             ),
-            (true, true, true) => self.run_fast_batch_paged::<true, true, true, _>(
+            (true, true, true) => self.run_fast_batch_paged::<true, true, true>(
                 ctx,
                 max_steps,
                 fetch_v,
@@ -2276,7 +2260,7 @@ impl RiscvCore {
                 data_priv,
                 record_write,
             ),
-            (false, true, false) => self.run_fast_batch_paged::<false, true, false, _>(
+            (false, true, false) => self.run_fast_batch_paged::<false, true, false>(
                 ctx,
                 max_steps,
                 fetch_v,
@@ -2285,7 +2269,7 @@ impl RiscvCore {
                 data_priv,
                 record_write,
             ),
-            (false, true, true) => self.run_fast_batch_paged::<false, true, true, _>(
+            (false, true, true) => self.run_fast_batch_paged::<false, true, true>(
                 ctx,
                 max_steps,
                 fetch_v,
@@ -2304,7 +2288,7 @@ impl RiscvCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn run_fast_batch_on_ram_diag<F: FnMut(u64, usize) -> bool>(
+    fn run_fast_batch_on_ram_diag(
         &mut self,
         ctx: FastRamSlice<'_>,
         max_steps: u64,
@@ -2317,12 +2301,12 @@ impl RiscvCore {
         data_vs_paged: bool,
         data_pmlen: u8,
         use_fp_loop: bool,
-        record_write: F,
+        record_write: &mut crate::memory::FastWriteRecorder<'_>,
     ) -> FastBatchOutcome {
         if data_pmlen != 0 {
             return match (fetch_translated, data_translated, use_fp_loop) {
                 (false, false, false) => self
-                    .run_fast_batch_impl::<false, false, false, true, true, _>(
+                    .run_fast_batch_impl::<false, false, false, true, true>(
                         ctx,
                         max_steps,
                         fetch_v,
@@ -2333,31 +2317,7 @@ impl RiscvCore {
                         data_pmlen,
                         record_write,
                     ),
-                (false, false, true) => self
-                    .run_fast_batch_impl::<false, false, true, true, true, _>(
-                        ctx,
-                        max_steps,
-                        fetch_v,
-                        data_v,
-                        fetch_priv,
-                        data_priv,
-                        data_vs_paged,
-                        data_pmlen,
-                        record_write,
-                    ),
-                (true, true, false) => self
-                    .run_fast_batch_impl::<true, true, false, true, true, _>(
-                        ctx,
-                        max_steps,
-                        fetch_v,
-                        data_v,
-                        fetch_priv,
-                        data_priv,
-                        data_vs_paged,
-                        data_pmlen,
-                        record_write,
-                    ),
-                (true, true, true) => self.run_fast_batch_impl::<true, true, true, true, true, _>(
+                (false, false, true) => self.run_fast_batch_impl::<false, false, true, true, true>(
                     ctx,
                     max_steps,
                     fetch_v,
@@ -2368,30 +2328,50 @@ impl RiscvCore {
                     data_pmlen,
                     record_write,
                 ),
-                (false, true, false) => self
-                    .run_fast_batch_impl::<false, true, false, true, true, _>(
-                        ctx,
-                        max_steps,
-                        fetch_v,
-                        data_v,
-                        fetch_priv,
-                        data_priv,
-                        data_vs_paged,
-                        data_pmlen,
-                        record_write,
-                    ),
-                (false, true, true) => self
-                    .run_fast_batch_impl::<false, true, true, true, true, _>(
-                        ctx,
-                        max_steps,
-                        fetch_v,
-                        data_v,
-                        fetch_priv,
-                        data_priv,
-                        data_vs_paged,
-                        data_pmlen,
-                        record_write,
-                    ),
+                (true, true, false) => self.run_fast_batch_impl::<true, true, false, true, true>(
+                    ctx,
+                    max_steps,
+                    fetch_v,
+                    data_v,
+                    fetch_priv,
+                    data_priv,
+                    data_vs_paged,
+                    data_pmlen,
+                    record_write,
+                ),
+                (true, true, true) => self.run_fast_batch_impl::<true, true, true, true, true>(
+                    ctx,
+                    max_steps,
+                    fetch_v,
+                    data_v,
+                    fetch_priv,
+                    data_priv,
+                    data_vs_paged,
+                    data_pmlen,
+                    record_write,
+                ),
+                (false, true, false) => self.run_fast_batch_impl::<false, true, false, true, true>(
+                    ctx,
+                    max_steps,
+                    fetch_v,
+                    data_v,
+                    fetch_priv,
+                    data_priv,
+                    data_vs_paged,
+                    data_pmlen,
+                    record_write,
+                ),
+                (false, true, true) => self.run_fast_batch_impl::<false, true, true, true, true>(
+                    ctx,
+                    max_steps,
+                    fetch_v,
+                    data_v,
+                    fetch_priv,
+                    data_priv,
+                    data_vs_paged,
+                    data_pmlen,
+                    record_write,
+                ),
                 (true, false, _) => {
                     if let Some(s) = self.fast_stats.as_deref_mut() {
                         s.record_bailout(FastBailoutReason::InternalGuard);
@@ -2401,19 +2381,7 @@ impl RiscvCore {
             };
         }
         match (fetch_translated, data_translated, use_fp_loop) {
-            (false, false, false) => self
-                .run_fast_batch_impl::<false, false, false, false, true, _>(
-                    ctx,
-                    max_steps,
-                    fetch_v,
-                    data_v,
-                    fetch_priv,
-                    data_priv,
-                    false,
-                    0,
-                    record_write,
-                ),
-            (false, false, true) => self.run_fast_batch_impl::<false, false, true, false, true, _>(
+            (false, false, false) => self.run_fast_batch_impl::<false, false, false, false, true>(
                 ctx,
                 max_steps,
                 fetch_v,
@@ -2424,7 +2392,7 @@ impl RiscvCore {
                 0,
                 record_write,
             ),
-            (true, true, false) => self.run_fast_batch_impl::<true, true, false, false, true, _>(
+            (false, false, true) => self.run_fast_batch_impl::<false, false, true, false, true>(
                 ctx,
                 max_steps,
                 fetch_v,
@@ -2435,7 +2403,7 @@ impl RiscvCore {
                 0,
                 record_write,
             ),
-            (true, true, true) => self.run_fast_batch_impl::<true, true, true, false, true, _>(
+            (true, true, false) => self.run_fast_batch_impl::<true, true, false, false, true>(
                 ctx,
                 max_steps,
                 fetch_v,
@@ -2446,7 +2414,7 @@ impl RiscvCore {
                 0,
                 record_write,
             ),
-            (false, true, false) => self.run_fast_batch_impl::<false, true, false, false, true, _>(
+            (true, true, true) => self.run_fast_batch_impl::<true, true, true, false, true>(
                 ctx,
                 max_steps,
                 fetch_v,
@@ -2457,7 +2425,18 @@ impl RiscvCore {
                 0,
                 record_write,
             ),
-            (false, true, true) => self.run_fast_batch_impl::<false, true, true, false, true, _>(
+            (false, true, false) => self.run_fast_batch_impl::<false, true, false, false, true>(
+                ctx,
+                max_steps,
+                fetch_v,
+                data_v,
+                fetch_priv,
+                data_priv,
+                false,
+                0,
+                record_write,
+            ),
+            (false, true, true) => self.run_fast_batch_impl::<false, true, true, false, true>(
                 ctx,
                 max_steps,
                 fetch_v,
@@ -2500,7 +2479,7 @@ impl RiscvCore {
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn run_fast_batch_bare_int<F: FnMut(u64, usize) -> bool>(
+    fn run_fast_batch_bare_int(
         &mut self,
         ctx: FastRamSlice<'_>,
         max_steps: u64,
@@ -2508,9 +2487,9 @@ impl RiscvCore {
         data_v: bool,
         fetch_priv: PrivilegeMode,
         data_priv: PrivilegeMode,
-        record_write: F,
+        record_write: &mut crate::memory::FastWriteRecorder<'_>,
     ) -> FastBatchOutcome {
-        self.run_fast_batch_impl::<false, false, false, false, false, _>(
+        self.run_fast_batch_impl::<false, false, false, false, false>(
             ctx,
             max_steps,
             fetch_v,
@@ -2525,7 +2504,7 @@ impl RiscvCore {
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn run_fast_batch_bare_fp<F: FnMut(u64, usize) -> bool>(
+    fn run_fast_batch_bare_fp(
         &mut self,
         ctx: FastRamSlice<'_>,
         max_steps: u64,
@@ -2533,9 +2512,9 @@ impl RiscvCore {
         data_v: bool,
         fetch_priv: PrivilegeMode,
         data_priv: PrivilegeMode,
-        record_write: F,
+        record_write: &mut crate::memory::FastWriteRecorder<'_>,
     ) -> FastBatchOutcome {
-        self.run_fast_batch_impl::<false, false, true, false, false, _>(
+        self.run_fast_batch_impl::<false, false, true, false, false>(
             ctx,
             max_steps,
             fetch_v,
@@ -2554,7 +2533,6 @@ impl RiscvCore {
         const FETCH_TRANSLATED: bool,
         const DATA_TRANSLATED: bool,
         const FP_CAPABLE: bool,
-        F: FnMut(u64, usize) -> bool,
     >(
         &mut self,
         ctx: FastRamSlice<'_>,
@@ -2563,9 +2541,9 @@ impl RiscvCore {
         data_v: bool,
         fetch_priv: PrivilegeMode,
         data_priv: PrivilegeMode,
-        record_write: F,
+        record_write: &mut crate::memory::FastWriteRecorder<'_>,
     ) -> FastBatchOutcome {
-        self.run_fast_batch_impl::<FETCH_TRANSLATED, DATA_TRANSLATED, FP_CAPABLE, false, false, _>(
+        self.run_fast_batch_impl::<FETCH_TRANSLATED, DATA_TRANSLATED, FP_CAPABLE, false, false>(
             ctx,
             max_steps,
             fetch_v,
@@ -2584,7 +2562,6 @@ impl RiscvCore {
         const FETCH_TRANSLATED: bool,
         const DATA_TRANSLATED: bool,
         const FP_CAPABLE: bool,
-        F: FnMut(u64, usize) -> bool,
     >(
         &mut self,
         ctx: FastRamSlice<'_>,
@@ -2595,9 +2572,9 @@ impl RiscvCore {
         data_priv: PrivilegeMode,
         data_vs_paged: bool,
         data_pmlen: u8,
-        record_write: F,
+        record_write: &mut crate::memory::FastWriteRecorder<'_>,
     ) -> FastBatchOutcome {
-        self.run_fast_batch_impl::<FETCH_TRANSLATED, DATA_TRANSLATED, FP_CAPABLE, true, false, _>(
+        self.run_fast_batch_impl::<FETCH_TRANSLATED, DATA_TRANSLATED, FP_CAPABLE, true, false>(
             ctx,
             max_steps,
             fetch_v,
@@ -2618,7 +2595,6 @@ impl RiscvCore {
         const FP_CAPABLE: bool,
         const DATA_MASKED: bool,
         const DIAG: bool,
-        F: FnMut(u64, usize) -> bool,
     >(
         &mut self,
         ctx: FastRamSlice<'_>,
@@ -2629,7 +2605,7 @@ impl RiscvCore {
         data_priv: PrivilegeMode,
         data_vs_paged: bool,
         data_pmlen: u8,
-        mut record_write: F,
+        record_write: &mut crate::memory::FastWriteRecorder<'_>,
     ) -> FastBatchOutcome {
         let FastRamSlice {
             bytes: ram,
@@ -3197,14 +3173,9 @@ impl RiscvCore {
             macro_rules! finish_store {
                 ($idx:expr, $op:expr, $off:expr, $width:expr, $pt_write:expr) => {{
                     wrote_ram = true;
-                    let remote_inv = if track_writes {
-                        record_write($off, $width as usize)
-                    } else {
-                        false
-                    };
                     let smc = cache.page_is_cached(($off >> 12) as usize);
                     let tohost = overlaps_tohost($off, $width, tohost_off);
-                    if smc || $pt_write || tohost || remote_inv {
+                    if track_writes && record_write.record_and_check($off, $width as usize) {
                         if DIAG {
                             if let Some(s) = diag_stats.as_deref_mut() {
                                 if tohost {
@@ -3215,6 +3186,27 @@ impl RiscvCore {
                                     s.record_bailout(FastBailoutReason::PtPageStore);
                                 } else {
                                     s.record_bailout(FastBailoutReason::InternalGuard);
+                                }
+                            }
+                        }
+                        pc = block_pc.wrapping_add($op.pc_offset as u64 + $op.len as u64);
+                        executed += ($idx + 1) as u64;
+                        last_branch_taken = false;
+                        last_len = $op.len;
+                        hit_tohost = tohost;
+                        invalidate_after = smc;
+                        touched_pt_page = $pt_write;
+                        break 'batch;
+                    }
+                    if smc || $pt_write || tohost {
+                        if DIAG {
+                            if let Some(s) = diag_stats.as_deref_mut() {
+                                if tohost {
+                                    s.record_bailout(FastBailoutReason::TohostStore);
+                                } else if smc {
+                                    s.record_bailout(FastBailoutReason::SmcAfterStore);
+                                } else {
+                                    s.record_bailout(FastBailoutReason::PtPageStore);
                                 }
                             }
                         }
@@ -3854,7 +3846,7 @@ mod tests {
                         track_writes: track,
                     },
                     16,
-                    |off, len| rec.record(off, len),
+                    rec,
                 );
                 (out, out.wrote_ram)
             });
@@ -3879,7 +3871,7 @@ mod tests {
                         track_writes: track,
                     },
                     16,
-                    |off, len| rec.record(off, len),
+                    rec,
                 );
                 (out, out.wrote_ram)
             });

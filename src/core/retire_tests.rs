@@ -166,7 +166,7 @@ fn warm_fast_cache_block(core: &mut RiscvCore, ram: &Arc<Mutex<SimpleMemory>>) {
                     track_writes,
                 },
                 1,
-                |off, len| rec.record(off, len),
+                rec,
             );
             let wrote = out.wrote_ram;
             (out, wrote)

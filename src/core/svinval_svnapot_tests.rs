@@ -129,7 +129,7 @@ fn warm_block(core: &mut RiscvCore, ram: &Arc<Mutex<SimpleMemory>>, pc: u64) {
                     track_writes,
                 },
                 1,
-                |off, len| rec.record(off, len),
+                rec,
             );
             (out, out.wrote_ram)
         })
@@ -757,7 +757,7 @@ fn svnapot_fast_batch_matches_single_step_with_pmp_4k_clipping() {
                         track_writes,
                     },
                     10,
-                    |off, len| rec.record(off, len),
+                    rec,
                 );
                 (out, out.wrote_ram)
             });

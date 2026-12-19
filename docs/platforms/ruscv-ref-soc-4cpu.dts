@@ -1,0 +1,200 @@
+/dts-v1/;
+
+/*
+ * Canonical 4-hart SMP Device Tree Source for ruscv-sim's Reference SoC
+ * (`--board ruscv-ref-soc --isa rva23s64 --cpus 4 --ram-size 128M`).
+ *
+ * Hardware map matches docs/platforms/ruscv-ref-soc-registers.md:
+ *   0x0001_0000 .. 0x0002_0000  BootRom (64 KiB, executable read-only)
+ *   0x0010_0000 .. 0x0010_1000  CrgSyscon (4 KiB: PLL, reset_cause, straps, WDT, poweroff/reboot, hart ctrl)
+ *   0x0200_0000 .. 0x0200_C000  CLINT (4 harts: msip, mtimecmp, shared mtime @ 1 GHz)
+ *   0x0C00_0000 .. 0x0C40_0000  PLIC 1.0.0 (63 usable external sources 1..=63, 8 M/S contexts)
+ *   0x1000_0000 .. 0x1000_0100  NS16550A UART (PLIC source 10)
+ *   0x1000_1000 .. 0x1000_2000  VirtIO-MMIO v2 block device (PLIC source 8, optional --disk)
+ *   0x1001_0000 .. 0x1001_1000  RefDmaAccel custom vendor DMA/IRQ IP (PLIC source 16)
+ *   0x2000_0000 .. 0x2200_0000  BootFlash (32 MiB, non-executable read-only payload window)
+ *   0x8000_0000 .. 0x8800_0000  Guest RAM (128 MiB)
+ */
+
+/ {
+	#address-cells = <2>;
+	#size-cells = <2>;
+	compatible = "ruscv,ref-soc", "riscv-virtio";
+	model = "ruscv-sim,ref-soc-rva23s64-4cpu";
+
+	chosen {
+		bootargs = "console=ttyS0 earlycon=sbi rdinit=/init";
+		stdout-path = "/soc/serial@10000000";
+
+		opensbi-config {
+			cold-boot-harts = <&cpu0>;
+		};
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		timebase-frequency = <1000000000>;
+
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "riscv";
+			reg = <0>;
+			riscv,isa = "rv64imafdcvh_zicntr_zihpm_zicsr_zifencei_zihintntl_zihintpause_zimop_zicbom_zicbop_zicboz_zicond_zba_zbb_zbs_zcb_zcmop_zfa_zfhmin_zawrs_sstc_zicclsm_zvbb_zvfhmin_smnpm_ssnpm_supm_svpbmt_svinval_svnapot_svade_smstateen_ssstateen_sscofpmf_sscounterenw_shcounterenw_shvstvala_shtvala_shvstvecd_shvsatpa_shgatpa";
+			riscv,isa-base = "rv64i";
+			riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "v", "h", "zicntr", "zihpm", "zicsr", "zifencei", "zihintntl", "zihintpause", "zimop", "zicbom", "zicbop", "zicboz", "zicond", "zba", "zbb", "zbs", "zcb", "zcmop", "zfa", "zfhmin", "zawrs", "sstc", "zicclsm", "zvbb", "zvfhmin", "smnpm", "ssnpm", "supm", "svpbmt", "svinval", "svnapot", "svade", "smstateen", "ssstateen", "sscofpmf", "sscounterenw", "shcounterenw", "shvstvala", "shtvala", "shvstvecd", "shvsatpa", "shgatpa";
+			riscv,cbom-block-size = <64>;
+			riscv,cboz-block-size = <64>;
+			riscv,cbop-block-size = <64>;
+			mmu-type = "riscv,sv57";
+			status = "okay";
+
+			cpu0_intc: interrupt-controller {
+				#interrupt-cells = <1>;
+				compatible = "riscv,cpu-intc";
+				interrupt-controller;
+			};
+		};
+
+		cpu1: cpu@1 {
+			device_type = "cpu";
+			compatible = "riscv";
+			reg = <1>;
+			riscv,isa = "rv64imafdcvh_zicntr_zihpm_zicsr_zifencei_zihintntl_zihintpause_zimop_zicbom_zicbop_zicboz_zicond_zba_zbb_zbs_zcb_zcmop_zfa_zfhmin_zawrs_sstc_zicclsm_zvbb_zvfhmin_smnpm_ssnpm_supm_svpbmt_svinval_svnapot_svade_smstateen_ssstateen_sscofpmf_sscounterenw_shcounterenw_shvstvala_shtvala_shvstvecd_shvsatpa_shgatpa";
+			riscv,isa-base = "rv64i";
+			riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "v", "h", "zicntr", "zihpm", "zicsr", "zifencei", "zihintntl", "zihintpause", "zimop", "zicbom", "zicbop", "zicboz", "zicond", "zba", "zbb", "zbs", "zcb", "zcmop", "zfa", "zfhmin", "zawrs", "sstc", "zicclsm", "zvbb", "zvfhmin", "smnpm", "ssnpm", "supm", "svpbmt", "svinval", "svnapot", "svade", "smstateen", "ssstateen", "sscofpmf", "sscounterenw", "shcounterenw", "shvstvala", "shtvala", "shvstvecd", "shvsatpa", "shgatpa";
+			riscv,cbom-block-size = <64>;
+			riscv,cboz-block-size = <64>;
+			riscv,cbop-block-size = <64>;
+			mmu-type = "riscv,sv57";
+			status = "okay";
+
+			cpu1_intc: interrupt-controller {
+				#interrupt-cells = <1>;
+				compatible = "riscv,cpu-intc";
+				interrupt-controller;
+			};
+		};
+
+		cpu2: cpu@2 {
+			device_type = "cpu";
+			compatible = "riscv";
+			reg = <2>;
+			riscv,isa = "rv64imafdcvh_zicntr_zihpm_zicsr_zifencei_zihintntl_zihintpause_zimop_zicbom_zicbop_zicboz_zicond_zba_zbb_zbs_zcb_zcmop_zfa_zfhmin_zawrs_sstc_zicclsm_zvbb_zvfhmin_smnpm_ssnpm_supm_svpbmt_svinval_svnapot_svade_smstateen_ssstateen_sscofpmf_sscounterenw_shcounterenw_shvstvala_shtvala_shvstvecd_shvsatpa_shgatpa";
+			riscv,isa-base = "rv64i";
+			riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "v", "h", "zicntr", "zihpm", "zicsr", "zifencei", "zihintntl", "zihintpause", "zimop", "zicbom", "zicbop", "zicboz", "zicond", "zba", "zbb", "zbs", "zcb", "zcmop", "zfa", "zfhmin", "zawrs", "sstc", "zicclsm", "zvbb", "zvfhmin", "smnpm", "ssnpm", "supm", "svpbmt", "svinval", "svnapot", "svade", "smstateen", "ssstateen", "sscofpmf", "sscounterenw", "shcounterenw", "shvstvala", "shtvala", "shvstvecd", "shvsatpa", "shgatpa";
+			riscv,cbom-block-size = <64>;
+			riscv,cboz-block-size = <64>;
+			riscv,cbop-block-size = <64>;
+			mmu-type = "riscv,sv57";
+			status = "okay";
+
+			cpu2_intc: interrupt-controller {
+				#interrupt-cells = <1>;
+				compatible = "riscv,cpu-intc";
+				interrupt-controller;
+			};
+		};
+
+		cpu3: cpu@3 {
+			device_type = "cpu";
+			compatible = "riscv";
+			reg = <3>;
+			riscv,isa = "rv64imafdcvh_zicntr_zihpm_zicsr_zifencei_zihintntl_zihintpause_zimop_zicbom_zicbop_zicboz_zicond_zba_zbb_zbs_zcb_zcmop_zfa_zfhmin_zawrs_sstc_zicclsm_zvbb_zvfhmin_smnpm_ssnpm_supm_svpbmt_svinval_svnapot_svade_smstateen_ssstateen_sscofpmf_sscounterenw_shcounterenw_shvstvala_shtvala_shvstvecd_shvsatpa_shgatpa";
+			riscv,isa-base = "rv64i";
+			riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "v", "h", "zicntr", "zihpm", "zicsr", "zifencei", "zihintntl", "zihintpause", "zimop", "zicbom", "zicbop", "zicboz", "zicond", "zba", "zbb", "zbs", "zcb", "zcmop", "zfa", "zfhmin", "zawrs", "sstc", "zicclsm", "zvbb", "zvfhmin", "smnpm", "ssnpm", "supm", "svpbmt", "svinval", "svnapot", "svade", "smstateen", "ssstateen", "sscofpmf", "sscounterenw", "shcounterenw", "shvstvala", "shtvala", "shvstvecd", "shvsatpa", "shgatpa";
+			riscv,cbom-block-size = <64>;
+			riscv,cboz-block-size = <64>;
+			riscv,cbop-block-size = <64>;
+			mmu-type = "riscv,sv57";
+			status = "okay";
+
+			cpu3_intc: interrupt-controller {
+				#interrupt-cells = <1>;
+				compatible = "riscv,cpu-intc";
+				interrupt-controller;
+			};
+		};
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x0 0x08000000>;
+	};
+
+	poweroff {
+		compatible = "syscon-poweroff";
+		regmap = <&crg_syscon>;
+		offset = <0x0>;
+		value = <0x5555>;
+	};
+
+	reboot {
+		compatible = "syscon-reboot";
+		regmap = <&crg_syscon>;
+		offset = <0x4>;
+		value = <0x7777>;
+	};
+
+	soc {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		compatible = "simple-bus";
+		ranges;
+
+		crg_syscon: syscon@100000 {
+			compatible = "syscon", "simple-mfd";
+			reg = <0x0 0x00100000 0x0 0x1000>;
+		};
+
+		clint@2000000 {
+			compatible = "sifive,clint0", "riscv,clint0";
+			reg = <0x0 0x02000000 0x0 0x0000c000>;
+			interrupts-extended =
+				<&cpu0_intc 3>, <&cpu0_intc 7>,
+				<&cpu1_intc 3>, <&cpu1_intc 7>,
+				<&cpu2_intc 3>, <&cpu2_intc 7>,
+				<&cpu3_intc 3>, <&cpu3_intc 7>;
+		};
+
+		plic: plic@c000000 {
+			#address-cells = <0>;
+			#interrupt-cells = <1>;
+			compatible = "sifive,plic-1.0.0", "riscv,plic0";
+			reg = <0x0 0x0c000000 0x0 0x00400000>;
+			interrupt-controller;
+			interrupts-extended =
+				<&cpu0_intc 11>, <&cpu0_intc 9>,
+				<&cpu1_intc 11>, <&cpu1_intc 9>,
+				<&cpu2_intc 11>, <&cpu2_intc 9>,
+				<&cpu3_intc 11>, <&cpu3_intc 9>;
+			riscv,ndev = <63>;
+		};
+
+		serial@10000000 {
+			compatible = "ns16550a";
+			reg = <0x0 0x10000000 0x0 0x100>;
+			clock-frequency = <3686400>;
+			interrupt-parent = <&plic>;
+			interrupts = <10>;
+		};
+
+		virtio_mmio@10001000 {
+			compatible = "virtio,mmio";
+			reg = <0x0 0x10001000 0x0 0x1000>;
+			interrupt-parent = <&plic>;
+			interrupts = <8>;
+		};
+
+		dma-accel@10010000 {
+			compatible = "ruscv,ref-dma-accel";
+			reg = <0x0 0x10010000 0x0 0x1000>;
+			interrupt-parent = <&plic>;
+			interrupts = <16>;
+		};
+
+		boot-flash@20000000 {
+			reg = <0x0 0x20000000 0x0 0x02000000>;
+		};
+	};
+};

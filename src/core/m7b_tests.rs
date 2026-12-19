@@ -219,9 +219,7 @@ fn slow_store_tracking_consumes_pending_remote_dirty_page_invalidation() {
                         track_writes,
                     },
                     max_steps,
-                    |off, len| {
-                        let _ = recorder.record_and_check(off, len);
-                    },
+                    recorder,
                 );
                 (out, out.wrote_ram)
             });

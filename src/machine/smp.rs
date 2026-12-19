@@ -280,6 +280,7 @@ impl Installed {
     ///
     /// Maintains bit-exact parity with `turn_smp` single-step execution at the
     /// same `smp_slice_turns`.
+    #[inline(never)]
     pub(super) fn run_fast_batch_smp(
         &mut self,
         max_steps: u64,
@@ -376,7 +377,7 @@ impl Installed {
                         return (FastBatchOutcome::ZERO, false);
                     }
                 }
-                let out = core.run_fast_batch_on_ram_with_break(
+                let out = core.run_fast_batch_on_ram(
                     crate::core::fast::FastRamSlice {
                         bytes: slice,
                         base: ram_base,
@@ -385,7 +386,7 @@ impl Installed {
                         track_writes,
                     },
                     limit,
-                    |off, len| recorder.record_and_check(off, len),
+                    recorder,
                 );
                 (out, out.wrote_ram)
             });
@@ -406,7 +407,7 @@ impl Installed {
                             return (FastBatchOutcome::ZERO, false);
                         }
                     }
-                    let out = core.run_fast_batch_on_ram_with_break(
+                    let out = core.run_fast_batch_on_ram(
                         crate::core::fast::FastRamSlice {
                             bytes: slice,
                             base: ram_base,
@@ -415,7 +416,7 @@ impl Installed {
                             track_writes,
                         },
                         limit,
-                        |off, len| recorder.record_and_check(off, len),
+                        recorder,
                     );
                     (out, out.wrote_ram)
                 });

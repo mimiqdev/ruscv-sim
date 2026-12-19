@@ -202,7 +202,7 @@ fn run_fast_batch_raw(
                     track_writes: track,
                 },
                 max_steps,
-                |off, len| rec.record(off, len),
+                rec,
             );
             ((out, wgen), out.wrote_ram)
         });

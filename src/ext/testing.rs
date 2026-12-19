@@ -407,7 +407,7 @@ fn run_parity_mode(
                         track_writes,
                     },
                     max_batch,
-                    |off, len| record_write.record(off, len),
+                    record_write,
                 );
                 ((out, write_gen), out.wrote_ram)
             },
@@ -424,7 +424,7 @@ fn run_parity_mode(
                             track_writes,
                         },
                         max_batch,
-                        |off, len| record_write.record(off, len),
+                        record_write,
                     );
                     ((out, write_gen), out.wrote_ram)
                 },
