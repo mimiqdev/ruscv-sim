@@ -822,20 +822,29 @@ fn default_free_high_blob_addr(
 }
 
 fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionResult, String> {
-    if let Some(ref record_path) = options.record_inputs {
-        let mut input_paths: Vec<&std::path::Path> = vec![elf_path];
+    let cli_forbidden_inputs: Vec<PathBuf> = if options.record_inputs.is_some() {
+        let mut paths = vec![elf_path.to_path_buf()];
         if let Some(ref p) = options.dtb {
-            input_paths.push(p.as_path());
+            paths.push(p.clone());
         }
         if let Some(ref p) = options.initrd {
-            input_paths.push(p.as_path());
+            paths.push(p.clone());
         }
         if let Some(ref p) = options.kernel {
-            input_paths.push(p.as_path());
+            paths.push(p.clone());
         }
         if let Some(ref p) = options.disk {
-            input_paths.push(p.as_path());
+            paths.push(p.clone());
         }
+        paths
+    } else {
+        Vec::new()
+    };
+    if let Some(ref record_path) = options.record_inputs {
+        let input_paths: Vec<&std::path::Path> = cli_forbidden_inputs
+            .iter()
+            .map(std::path::PathBuf::as_path)
+            .collect();
         check_record_path_no_alias(record_path, &input_paths).map_err(|e| e.to_string())?;
     }
     let path = elf_path.to_str().unwrap();
@@ -927,6 +936,7 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
     }
     config.boot_a2 = options.boot_a2;
     config.record_inputs = options.record_inputs;
+    config.record_forbidden_inputs = cli_forbidden_inputs;
     config.replay_inputs = options.replay_inputs;
     let trace_sink = if let Some(ref trace_path) = options.trace_mmio {
         let sink = Arc::new(
