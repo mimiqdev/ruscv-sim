@@ -120,7 +120,142 @@ impl MmioDevice for TestSysconDevice {
     }
 }
 
+pub(crate) fn clint_mmio_reset(clint: &mut Clint) {
+    let num_harts = clint.num_harts();
+    clint.write_mtime(0);
+    for h in 0..num_harts {
+        clint.write_msip(h, 0);
+        clint.write_mtimecmp(h, u64::MAX);
+    }
+}
+
+pub(crate) fn clint_mmio_read(
+    clint: &Clint,
+    offset: u64,
+    width: PhysicalWidth,
+    access: PhysicalAccessKind,
+) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
+    if access == PhysicalAccessKind::Fetch {
+        return Err(PhysicalBackendError::target(
+            PhysicalTargetRejectionReason::UnsupportedCategory,
+            "CLINT does not support instruction fetches",
+        ));
+    }
+    let w = width.bytes();
+    if w != 4 && w != 8 {
+        return Err(PhysicalBackendError::target(
+            PhysicalTargetRejectionReason::UnsupportedWidth,
+            "CLINT native accesses are 4 or 8 bytes",
+        ));
+    }
+    if !offset.is_multiple_of(w as u64) {
+        return Err(PhysicalBackendError::target(
+            PhysicalTargetRejectionReason::TargetError,
+            "CLINT access is not naturally aligned",
+        ));
+    }
+    let value = clint.read_mapped(offset, w).map_err(|error| {
+        PhysicalBackendError::target(
+            PhysicalTargetRejectionReason::TargetError,
+            error.to_string(),
+        )
+    })?;
+    let bytes = value.to_le_bytes();
+    Ok(PhysicalResponseBytes::from_slice(&bytes[..w]))
+}
+
+pub(crate) fn clint_mmio_write(
+    clint: &mut Clint,
+    offset: u64,
+    width: PhysicalWidth,
+    payload: &[u8],
+) -> Result<bool, PhysicalBackendError> {
+    let w = width.bytes();
+    if w != 4 && w != 8 {
+        return Err(PhysicalBackendError::target(
+            PhysicalTargetRejectionReason::UnsupportedWidth,
+            "CLINT native accesses are 4 or 8 bytes",
+        ));
+    }
+    if !offset.is_multiple_of(w as u64) {
+        return Err(PhysicalBackendError::target(
+            PhysicalTargetRejectionReason::TargetError,
+            "CLINT access is not naturally aligned",
+        ));
+    }
+    let mut raw = [0u8; 8];
+    raw[..w].copy_from_slice(payload);
+    clint
+        .write_mapped(offset, u64::from_le_bytes(raw), w)
+        .map_err(|error| {
+            PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::TargetError,
+                error.to_string(),
+            )
+        })?;
+    Ok(offset == crate::peripherals::clint::reg_offset::MTIME
+        || offset == crate::peripherals::clint::reg_offset::MTIME + 4)
+}
+
+pub(crate) fn plic_mmio_reset(plic: &mut Plic, base: u64) {
+    let num_sources = plic.num_sources();
+    let num_contexts = plic.num_contexts();
+    *plic = Plic::new(base, num_sources, num_contexts);
+}
+
+pub(crate) fn plic_mmio_read(
+    plic: &mut Plic,
+    offset: u64,
+    width: PhysicalWidth,
+    access: PhysicalAccessKind,
+) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
+    if access == PhysicalAccessKind::Fetch {
+        return Err(PhysicalBackendError::target(
+            PhysicalTargetRejectionReason::UnsupportedCategory,
+            "PLIC does not support instruction fetches",
+        ));
+    }
+    if width.bytes() != 4 {
+        return Err(PhysicalBackendError::target(
+            PhysicalTargetRejectionReason::UnsupportedWidth,
+            "PLIC native accesses are 4 bytes",
+        ));
+    }
+    if !offset.is_multiple_of(4) {
+        return Err(PhysicalBackendError::target(
+            PhysicalTargetRejectionReason::TargetError,
+            "PLIC access is not naturally aligned",
+        ));
+    }
+    let value = plic.read_guest_word(offset);
+    Ok(PhysicalResponseBytes::from_slice(&value.to_le_bytes()))
+}
+
+pub(crate) fn plic_mmio_write(
+    plic: &mut Plic,
+    offset: u64,
+    width: PhysicalWidth,
+    payload: &[u8],
+) -> Result<bool, PhysicalBackendError> {
+    if width.bytes() != 4 {
+        return Err(PhysicalBackendError::target(
+            PhysicalTargetRejectionReason::UnsupportedWidth,
+            "PLIC native accesses are 4 bytes",
+        ));
+    }
+    if !offset.is_multiple_of(4) {
+        return Err(PhysicalBackendError::target(
+            PhysicalTargetRejectionReason::TargetError,
+            "PLIC access is not naturally aligned",
+        ));
+    }
+    let mut raw = [0u8; 4];
+    raw.copy_from_slice(payload);
+    Ok(plic.write_guest_word(offset, u32::from_le_bytes(raw)))
+}
+
 /// SiFive CLINT adapter sharing the bus's [`Clint`] instance.
+#[allow(dead_code)]
 pub(crate) struct ClintDevice {
     clint: Arc<Mutex<Clint>>,
     size: u64,
@@ -128,6 +263,7 @@ pub(crate) struct ClintDevice {
 }
 
 impl ClintDevice {
+    #[allow(dead_code)]
     pub(crate) fn new(
         clint: Arc<Mutex<Clint>>,
         size: usize,
@@ -156,12 +292,7 @@ impl MmioDevice for ClintDevice {
 
     fn reset(&mut self, _kind: ResetKind) {
         if let Ok(mut clint) = self.clint.lock() {
-            let num_harts = clint.num_harts();
-            clint.write_mtime(0);
-            for h in 0..num_harts {
-                clint.write_msip(h, 0);
-                clint.write_mtimecmp(h, u64::MAX);
-            }
+            clint_mmio_reset(&mut clint);
         }
     }
 
@@ -172,37 +303,11 @@ impl MmioDevice for ClintDevice {
         access: PhysicalAccessKind,
         _ctx: &mut BusAccessContext<'_>,
     ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
-        if access == PhysicalAccessKind::Fetch {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::UnsupportedCategory,
-                "CLINT does not support instruction fetches",
-            ));
-        }
-        let w = width.bytes();
-        if w != 4 && w != 8 {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::UnsupportedWidth,
-                "CLINT native accesses are 4 or 8 bytes",
-            ));
-        }
-        if !offset.is_multiple_of(w as u64) {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::TargetError,
-                "CLINT access is not naturally aligned",
-            ));
-        }
         let clint = self
             .clint
             .lock()
             .map_err(|_| PhysicalBackendError::host("CLINT lock poisoned"))?;
-        let value = clint.read_mapped(offset, w).map_err(|error| {
-            PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::TargetError,
-                error.to_string(),
-            )
-        })?;
-        let bytes = value.to_le_bytes();
-        Ok(PhysicalResponseBytes::from_slice(&bytes[..w]))
+        clint_mmio_read(&clint, offset, width, access)
     }
 
     fn write(
@@ -212,36 +317,11 @@ impl MmioDevice for ClintDevice {
         payload: &[u8],
         _ctx: &mut BusAccessContext<'_>,
     ) -> Result<(), PhysicalBackendError> {
-        let w = width.bytes();
-        if w != 4 && w != 8 {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::UnsupportedWidth,
-                "CLINT native accesses are 4 or 8 bytes",
-            ));
-        }
-        if !offset.is_multiple_of(w as u64) {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::TargetError,
-                "CLINT access is not naturally aligned",
-            ));
-        }
-        let mut raw = [0u8; 8];
-        raw[..w].copy_from_slice(payload);
         let mut clint = self
             .clint
             .lock()
             .map_err(|_| PhysicalBackendError::host("CLINT lock poisoned"))?;
-        clint
-            .write_mapped(offset, u64::from_le_bytes(raw), w)
-            .map_err(|error| {
-                PhysicalBackendError::target(
-                    PhysicalTargetRejectionReason::TargetError,
-                    error.to_string(),
-                )
-            })?;
-        if offset == crate::peripherals::clint::reg_offset::MTIME
-            || offset == crate::peripherals::clint::reg_offset::MTIME + 4
-        {
+        if clint_mmio_write(&mut clint, offset, width, payload)? {
             self.mtime_written.store(true, Ordering::Relaxed);
         }
         Ok(())
@@ -249,6 +329,7 @@ impl MmioDevice for ClintDevice {
 }
 
 /// PLIC 1.0.0 adapter sharing the bus's [`Plic`] instance.
+#[allow(dead_code)]
 pub(crate) struct PlicDevice {
     plic: Arc<Mutex<Plic>>,
     base: u64,
@@ -257,6 +338,7 @@ pub(crate) struct PlicDevice {
 }
 
 impl PlicDevice {
+    #[allow(dead_code)]
     pub(crate) fn new(
         plic: Arc<Mutex<Plic>>,
         base: u64,
@@ -287,9 +369,7 @@ impl MmioDevice for PlicDevice {
 
     fn reset(&mut self, _kind: ResetKind) {
         if let Ok(mut plic) = self.plic.lock() {
-            let num_sources = plic.num_sources();
-            let num_contexts = plic.num_contexts();
-            *plic = Plic::new(self.base, num_sources, num_contexts);
+            plic_mmio_reset(&mut plic, self.base);
         }
     }
 
@@ -300,30 +380,11 @@ impl MmioDevice for PlicDevice {
         access: PhysicalAccessKind,
         _ctx: &mut BusAccessContext<'_>,
     ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
-        if access == PhysicalAccessKind::Fetch {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::UnsupportedCategory,
-                "PLIC does not support instruction fetches",
-            ));
-        }
-        if width.bytes() != 4 {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::UnsupportedWidth,
-                "PLIC native accesses are 4 bytes",
-            ));
-        }
-        if !offset.is_multiple_of(4) {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::TargetError,
-                "PLIC access is not naturally aligned",
-            ));
-        }
         let mut plic = self
             .plic
             .lock()
             .map_err(|_| PhysicalBackendError::host("PLIC lock poisoned"))?;
-        let value = plic.read_guest_word(offset);
-        Ok(PhysicalResponseBytes::from_slice(&value.to_le_bytes()))
+        plic_mmio_read(&mut plic, offset, width, access)
     }
 
     fn write(
@@ -333,25 +394,11 @@ impl MmioDevice for PlicDevice {
         payload: &[u8],
         _ctx: &mut BusAccessContext<'_>,
     ) -> Result<(), PhysicalBackendError> {
-        if width.bytes() != 4 {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::UnsupportedWidth,
-                "PLIC native accesses are 4 bytes",
-            ));
-        }
-        if !offset.is_multiple_of(4) {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::TargetError,
-                "PLIC access is not naturally aligned",
-            ));
-        }
-        let mut raw = [0u8; 4];
-        raw.copy_from_slice(payload);
         let mut plic = self
             .plic
             .lock()
             .map_err(|_| PhysicalBackendError::host("PLIC lock poisoned"))?;
-        if plic.write_guest_word(offset, u32::from_le_bytes(raw)) {
+        if plic_mmio_write(&mut plic, offset, width, payload)? {
             self.reconcile_all.store(true, Ordering::Relaxed);
         }
         Ok(())

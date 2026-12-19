@@ -12,7 +12,7 @@ use crate::physical::{
     PhysicalResponseCompletion, PhysicalTargetRejectionReason,
 };
 use crate::ram::RamSlot;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::board::BoardDescriptor;
@@ -24,7 +24,8 @@ use super::diagnostics::{
 use super::ledger::QuantumLedger;
 use super::region::{AddressMap, AddressRegion, IrqBinding, MmioAperture, RegionKind, RegionMap};
 use super::virt_devices::{
-    ClintDevice, HtifDevice, PlicDevice, PlicGatewayDevice, TestSysconDevice, Uart16550Device,
+    clint_mmio_read, clint_mmio_reset, clint_mmio_write, plic_mmio_read, plic_mmio_reset,
+    plic_mmio_write, HtifDevice, PlicGatewayDevice, TestSysconDevice, Uart16550Device,
     VirtioBlkDevice,
 };
 use super::PlatformEvent;
@@ -157,8 +158,14 @@ impl PresentedInterruptLines {
     }
 }
 
+enum SlotBackend {
+    Device(Mutex<Box<dyn MmioDevice>>),
+    DirectClint,
+    DirectPlic,
+}
+
 struct MmioDeviceSlot {
-    device: Mutex<Box<dyn MmioDevice>>,
+    device: SlotBackend,
     base: u64,
     size: u64,
     dma_policy: DmaPolicy,
@@ -168,28 +175,48 @@ struct MmioDeviceSlot {
 
 impl MmioDeviceSlot {
     #[inline]
-    fn device_mut(&mut self) -> &mut dyn MmioDevice {
-        self.device
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_mut()
+    fn device_mut(&mut self) -> Option<&mut dyn MmioDevice> {
+        match &mut self.device {
+            SlotBackend::Device(m) => Some(
+                m.get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_mut(),
+            ),
+            SlotBackend::DirectClint | SlotBackend::DirectPlic => None,
+        }
     }
 
     #[inline]
     fn device_name(&self) -> &'static str {
-        // Only called during setup/diagnostics/cold paths.
-        self.device
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .name()
+        match &self.device {
+            SlotBackend::Device(m) => m
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .name(),
+            SlotBackend::DirectClint => "clint",
+            SlotBackend::DirectPlic => "plic",
+        }
     }
 
     #[inline]
     fn next_deadline(&self) -> Option<u64> {
-        self.device
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .next_deadline()
+        match &self.device {
+            SlotBackend::Device(m) => m
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .next_deadline(),
+            SlotBackend::DirectClint | SlotBackend::DirectPlic => None,
+        }
+    }
+
+    #[inline]
+    fn is_direct_clint(&self) -> bool {
+        matches!(self.device, SlotBackend::DirectClint)
+    }
+
+    #[inline]
+    fn is_direct_plic(&self) -> bool {
+        matches!(self.device, SlotBackend::DirectPlic)
     }
 }
 
@@ -238,12 +265,10 @@ pub struct SystemBus {
     uart_sink: Option<Arc<dyn Fn(u8) + Send + Sync>>,
     /// device D1/D3: selected TLM device targets (`None` on native route).
     devices: Option<DevicePath>,
-    clint: Arc<Mutex<Clint>>,
+    clint: Clint,
     clint_size: usize,
-    clint_mtime_written: Arc<AtomicBool>,
-    plic: Arc<Mutex<Plic>>,
+    plic: Plic,
     plic_base: u64,
-    plic_reconcile_all: Arc<AtomicBool>,
     /// Host/gateway level bitmask for PLIC sources `1..32` (shared with `PlicGatewayDevice`).
     plic_source_levels: Arc<AtomicU32>,
     /// Wrapping delta `virtual_time.wrapping_sub(clint.mtime)`.
@@ -334,18 +359,18 @@ impl SystemBus {
         reset_kind: ResetKind,
         allow_ram_first_match: bool,
     ) -> Result<Self, String> {
-        let clint = Arc::new(Mutex::new(Clint::new(config.clint_base, 1, 0)));
-        let clint_mtime_written = Arc::new(AtomicBool::new(false));
+        let clint = Clint::new(config.clint_base, 1, 0);
         let plic_num_sources = board.plic_num_sources();
-        let plic = Arc::new(Mutex::new(Plic::new(config.plic_base, plic_num_sources, 2)));
-        let plic_reconcile_all = Arc::new(AtomicBool::new(false));
+        let plic = Plic::new(config.plic_base, plic_num_sources, 2);
         let plic_source_levels = Arc::new(AtomicU32::new(0));
         let mut regions = config.build_region_map();
         let mut raw_slots: Vec<MmioDeviceSlot> = Vec::new();
 
         if board.is_ruscv_virt() {
             raw_slots.push(MmioDeviceSlot {
-                device: Mutex::new(Box::new(TestSysconDevice::new(config.syscon_size as u64))),
+                device: SlotBackend::Device(Mutex::new(Box::new(TestSysconDevice::new(
+                    config.syscon_size as u64,
+                )))),
                 base: config.syscon_base,
                 size: config.syscon_size as u64,
                 dma_policy: DmaPolicy::None,
@@ -353,11 +378,7 @@ impl SystemBus {
                 last_irq_mask: 0,
             });
             raw_slots.push(MmioDeviceSlot {
-                device: Mutex::new(Box::new(ClintDevice::new(
-                    clint.clone(),
-                    config.clint_size,
-                    clint_mtime_written.clone(),
-                ))),
+                device: SlotBackend::DirectClint,
                 base: config.clint_base,
                 size: config.clint_size as u64,
                 dma_policy: DmaPolicy::None,
@@ -365,12 +386,7 @@ impl SystemBus {
                 last_irq_mask: 0,
             });
             raw_slots.push(MmioDeviceSlot {
-                device: Mutex::new(Box::new(PlicDevice::new(
-                    plic.clone(),
-                    config.plic_base,
-                    config.plic_size,
-                    plic_reconcile_all.clone(),
-                ))),
+                device: SlotBackend::DirectPlic,
                 base: config.plic_base,
                 size: config.plic_size as u64,
                 dma_policy: DmaPolicy::None,
@@ -378,11 +394,11 @@ impl SystemBus {
                 last_irq_mask: 0,
             });
             raw_slots.push(MmioDeviceSlot {
-                device: Mutex::new(Box::new(Uart16550Device::new(
+                device: SlotBackend::Device(Mutex::new(Box::new(Uart16550Device::new(
                     uart.clone(),
                     config.uart_base,
                     config.uart_size,
-                ))),
+                )))),
                 base: config.uart_base,
                 size: config.uart_size as u64,
                 dma_policy: DmaPolicy::None,
@@ -395,7 +411,10 @@ impl SystemBus {
             if let Some(blk) = virtio_blk {
                 regions.enable_virtio_blk();
                 raw_slots.push(MmioDeviceSlot {
-                    device: Mutex::new(Box::new(VirtioBlkDevice::new(blk, config.virtio_blk_size))),
+                    device: SlotBackend::Device(Mutex::new(Box::new(VirtioBlkDevice::new(
+                        blk,
+                        config.virtio_blk_size,
+                    )))),
                     base: config.virtio_blk_base,
                     size: config.virtio_blk_size as u64,
                     dma_policy: DmaPolicy::RamOnly,
@@ -407,7 +426,9 @@ impl SystemBus {
                 });
             }
             raw_slots.push(MmioDeviceSlot {
-                device: Mutex::new(Box::new(PlicGatewayDevice::new(plic_source_levels.clone()))),
+                device: SlotBackend::Device(Mutex::new(Box::new(PlicGatewayDevice::new(
+                    plic_source_levels.clone(),
+                )))),
                 base: config.gateway_base,
                 size: 4,
                 dma_policy: DmaPolicy::None,
@@ -418,7 +439,7 @@ impl SystemBus {
                 last_irq_mask: 0,
             });
             raw_slots.push(MmioDeviceSlot {
-                device: Mutex::new(Box::new(HtifDevice::new())),
+                device: SlotBackend::Device(Mutex::new(Box::new(HtifDevice::new()))),
                 base: config.htif_base,
                 size: config.htif_size as u64,
                 dma_policy: DmaPolicy::None,
@@ -444,7 +465,7 @@ impl SystemBus {
                     ));
                 }
                 raw_slots.push(MmioDeviceSlot {
-                    device: Mutex::new(device),
+                    device: SlotBackend::Device(Mutex::new(device)),
                     base: reg.base,
                     size: reg.size,
                     dma_policy: reg.dma_policy,
@@ -459,10 +480,12 @@ impl SystemBus {
         // (and `SystemBus::new` callers may have pre-attached callbacks or RX
         // bytes to the passed-in `Arc<Mutex<Uart16550>>`).
         for slot in &mut raw_slots {
-            if !board.is_ruscv_virt() {
-                slot.device_mut().reset(reset_kind);
+            if let Some(dev) = slot.device_mut() {
+                if !board.is_ruscv_virt() {
+                    dev.reset(reset_kind);
+                }
+                slot.last_irq_mask = dev.irq_mask();
             }
-            slot.last_irq_mask = slot.device_mut().irq_mask();
         }
 
         // Sort device slots by ascending base address so `AddressMap` slot
@@ -518,10 +541,8 @@ impl SystemBus {
             devices,
             clint,
             clint_size: config.clint_size,
-            clint_mtime_written,
             plic,
             plic_base: config.plic_base,
-            plic_reconcile_all,
             plic_source_levels,
             virtual_time_bias: 0,
             htif_committed_writes: 0,
@@ -584,15 +605,33 @@ impl SystemBus {
     /// Returns the earliest armed `next_deadline()` across all registered devices.
     #[inline]
     pub fn next_device_deadline(&self) -> Option<u64> {
+        if self.is_ruscv_virt {
+            return None;
+        }
         self.device_slots
             .iter()
             .filter_map(|s| s.next_deadline())
             .min()
     }
 
+    /// Returns the earliest armed `next_deadline()` without taking per-slot mutex locks.
+    #[inline]
+    pub(crate) fn next_device_deadline_mut(&mut self) -> Option<u64> {
+        if self.is_ruscv_virt {
+            return None;
+        }
+        self.device_slots
+            .iter_mut()
+            .filter_map(|s| s.device_mut().and_then(|d| d.next_deadline()))
+            .min()
+    }
+
     /// Returns `true` when any registered device has a deadline `<= now_tick`.
     #[inline]
     pub fn has_due_device_deadline(&self, now_tick: u64) -> bool {
+        if self.is_ruscv_virt {
+            return false;
+        }
         self.device_slots
             .iter()
             .any(|s| s.next_deadline().is_some_and(|d| d <= now_tick))
@@ -605,17 +644,25 @@ impl SystemBus {
         &mut self,
         now_tick: u64,
     ) -> Result<DueEventOutcome, (&'static str, PhysicalBackendError)> {
+        if self.is_ruscv_virt {
+            return Ok(DueEventOutcome::default());
+        }
         let mut outcome = DueEventOutcome::default();
         let num_slots = self.device_slots.len();
         for slot_idx in 0..num_slots {
-            let due = self.device_slots[slot_idx]
+            let Some(due) = self.device_slots[slot_idx]
                 .device_mut()
-                .next_deadline()
-                .is_some_and(|d| d <= now_tick);
+                .map(|d| d.next_deadline().is_some_and(|t| t <= now_tick))
+            else {
+                continue;
+            };
             if !due {
                 continue;
             }
-            let dev_name = self.device_slots[slot_idx].device_mut().name();
+            let dev_name = self.device_slots[slot_idx]
+                .device_mut()
+                .expect("checked above")
+                .name();
             let cur_mtime = self.mtime();
             let cur_vtime = self.virtual_time();
             let dma_policy = self.device_slots[slot_idx].dma_policy;
@@ -627,12 +674,16 @@ impl SystemBus {
                 let mut ctx = BusAccessContext::new(None, cur_mtime, cur_vtime, &mut sink, dma);
                 self.device_slots[slot_idx]
                     .device_mut()
+                    .expect("checked above")
                     .on_time(now_tick, &mut ctx)
             };
             if let Err(err) = res {
                 return Err((dev_name, err));
             }
-            if let Some(next) = self.device_slots[slot_idx].device_mut().next_deadline() {
+            if let Some(next) = self.device_slots[slot_idx]
+                .device_mut()
+                .and_then(|d| d.next_deadline())
+            {
                 if next <= now_tick {
                     return Err((
                         dev_name,
@@ -660,39 +711,29 @@ impl SystemBus {
     /// `CLINT`, `PLIC`, and all registered devices with [`ResetKind::Watchdog`].
     pub(crate) fn apply_watchdog_reset(&mut self) {
         let old_vtime = self.virtual_time();
-        if let Ok(mut clint) = self.clint.lock() {
-            let num_harts = clint.num_harts();
-            clint.write_mtime(0);
-            for h in 0..num_harts {
-                clint.write_msip(h, 0);
-                clint.write_mtimecmp(h, u64::MAX);
-            }
-        }
+        clint_mmio_reset(&mut self.clint);
         self.virtual_time_bias = old_vtime;
         self.ledger.reanchor(0);
-        if let Ok(mut plic) = self.plic.lock() {
-            let num_sources = plic.num_sources();
-            let num_contexts = plic.num_contexts();
-            *plic = Plic::new(self.plic_base, num_sources, num_contexts);
-        }
+        plic_mmio_reset(&mut self.plic, self.plic_base);
         self.plic_source_levels.store(0, Ordering::Relaxed);
         self.htif_committed_writes = 0;
-        self.clint_mtime_written.store(false, Ordering::Relaxed);
-        self.plic_reconcile_all.store(false, Ordering::Relaxed);
         for slot in &mut self.device_slots {
-            let dev = slot.device_mut();
-            dev.reset(ResetKind::Watchdog);
-            slot.last_irq_mask = dev.irq_mask();
+            if let Some(dev) = slot.device_mut() {
+                dev.reset(ResetKind::Watchdog);
+                slot.last_irq_mask = dev.irq_mask();
+            }
         }
         self.reconcile_all_plic_sources();
     }
 
     /// `mtime` in the native CLINT. Reset is 0 (ACLINT 1.0-rc4 line 198).
+    #[inline]
     pub fn mtime(&self) -> u64 {
-        self.clint.lock().map_or(0, |clint| clint.read_mtime())
+        self.clint.read_mtime()
     }
 
     /// Monotonic committed scheduling virtual time in Platform ticks.
+    #[inline]
     pub fn virtual_time(&self) -> u64 {
         self.mtime().wrapping_add(self.virtual_time_bias)
     }
@@ -703,35 +744,27 @@ impl SystemBus {
         self.virtual_time().wrapping_add(self.ledger.local_offset())
     }
 
+    #[inline]
     pub fn machine_interrupt_lines(&self) -> PresentedInterruptLines {
-        let (msip, mtip) = self.clint.lock().map_or((false, false), |clint| {
-            let msip = clint.read_msip(0).is_some_and(|value| value & 1 != 0);
-            let mtime = clint.read_mtime();
-            let mtip = clint
-                .read_mtimecmp(0)
-                .is_some_and(|compare| mtime >= compare);
-            (msip, mtip)
-        });
-        let (meip, seip) = self.plic.lock().map_or((false, false), |plic| {
-            (
-                plic.find_highest_priority_interrupt(0) != 0,
-                plic.find_highest_priority_interrupt(1) != 0,
-            )
-        });
+        let msip = self.clint.read_msip(0).is_some_and(|value| value & 1 != 0);
+        let mtime = self.clint.read_mtime();
+        let mtip = self
+            .clint
+            .read_mtimecmp(0)
+            .is_some_and(|compare| mtime >= compare);
         PresentedInterruptLines {
             msip,
             mtip,
-            meip,
-            seip,
+            meip: self.plic.find_highest_priority_interrupt(0) != 0,
+            seip: self.plic.find_highest_priority_interrupt(1) != 0,
         }
     }
 
     /// Add one tick. Does not touch `mcycle` or `minstret`.
+    #[inline]
     pub fn advance_mtime(&mut self) {
-        if let Ok(mut clint) = self.clint.lock() {
-            clint.advance_one_tick();
-            self.ledger.reanchor(clint.read_mtime());
-        }
+        self.clint.advance_one_tick();
+        self.ledger.reanchor(self.clint.read_mtime());
     }
 
     /// quantum D3: the Hart's local offset `O` in Platform ticks.
@@ -774,9 +807,7 @@ impl SystemBus {
 
     #[cfg(test)]
     pub(crate) fn flush_local_time_for_test(&mut self) {
-        if let Ok(mut clint) = self.clint.lock() {
-            self.ledger.flush_local_time(&mut clint);
-        }
+        self.ledger.flush_local_time(&mut self.clint);
     }
 
     pub(crate) fn quantum_syncs(&self) -> u64 {
@@ -789,45 +820,39 @@ impl SystemBus {
         checked: bool,
     ) -> Result<(), String> {
         let vtime = self.virtual_time();
-        let clint = self
-            .clint
-            .lock()
-            .map_err(|_| "CLINT lock poisoned".to_string())?;
-        self.ledger
-            .accumulate_local_offset(&clint, vtime, self.virtual_time_bias, advance, checked)
+        self.ledger.accumulate_local_offset(
+            &self.clint,
+            vtime,
+            self.virtual_time_bias,
+            advance,
+            checked,
+        )
     }
 
     pub(crate) fn commit_local_time(&mut self, count: bool) -> bool {
-        if let Ok(mut clint) = self.clint.lock() {
-            return self.ledger.commit_local_time(&mut clint, count);
-        }
-        false
+        self.ledger.commit_local_time(&mut self.clint, count)
     }
 
     /// Hart 0 compare. Reset is all-ones.
+    #[inline]
     pub fn mtimecmp(&self) -> Option<u64> {
-        self.clint
-            .lock()
-            .ok()
-            .and_then(|clint| clint.read_mtimecmp(0))
+        self.clint.read_mtimecmp(0)
     }
 
     /// Idle-jump `mtime`. Does not tick `mcycle` or `minstret`.
+    #[inline]
     pub fn set_mtime(&mut self, value: u64) {
-        if let Ok(mut clint) = self.clint.lock() {
-            clint.write_mtime(value);
-            self.ledger.reanchor(clint.read_mtime());
-        }
+        self.clint.write_mtime(value);
+        self.ledger.reanchor(self.clint.read_mtime());
     }
 
     /// Advance committed `mtime` by `ticks` (wrapping) for a native zero-delay
     /// fast-path batch, keeping `anchor` synchronized.
+    #[inline]
     pub(crate) fn advance_mtime_by_wrapping(&mut self, ticks: u64) {
-        if let Ok(mut clint) = self.clint.lock() {
-            let next = clint.read_mtime().wrapping_add(ticks);
-            clint.write_mtime(next);
-            self.ledger.reanchor(next);
-        }
+        let next = self.clint.read_mtime().wrapping_add(ticks);
+        self.clint.write_mtime(next);
+        self.ledger.reanchor(next);
     }
 
     /// Configured guest-RAM physical base address and byte size.
@@ -856,7 +881,10 @@ impl SystemBus {
     pub fn set_virtio_blk(&mut self, device: VirtioMmioBlk) {
         self.regions.enable_virtio_blk();
         let slot = MmioDeviceSlot {
-            device: Mutex::new(Box::new(VirtioBlkDevice::new(device, self.virtio_blk_size))),
+            device: SlotBackend::Device(Mutex::new(Box::new(VirtioBlkDevice::new(
+                device,
+                self.virtio_blk_size,
+            )))),
             base: self.virtio_blk_base,
             size: self.virtio_blk_size as u64,
             dma_policy: DmaPolicy::RamOnly,
@@ -1027,13 +1055,11 @@ impl SystemBus {
     }
 
     fn plic_source_in_service(&self, source_id: u32) -> bool {
-        self.plic
-            .lock()
-            .is_ok_and(|plic| plic.is_in_service(source_id))
+        self.plic.is_in_service(source_id)
     }
 
     fn plic_source_effective_level(&self, source_id: u32) -> bool {
-        let num_sources = self.plic.lock().map_or(0, |p| p.num_sources());
+        let num_sources = self.plic.num_sources();
         if source_id == 0 || source_id >= num_sources {
             return false;
         }
@@ -1062,23 +1088,24 @@ impl SystemBus {
     }
 
     fn reconcile_plic_source(&mut self, source_id: u32) {
-        let num_sources = self.plic.lock().map_or(0, |p| p.num_sources());
+        let num_sources = self.plic.num_sources();
         if source_id == 0 || source_id >= num_sources {
             return;
         }
         if self.plic_source_in_service(source_id)
             || !self.plic_source_effective_level(source_id)
-            || self.plic.lock().is_ok_and(|p| p.is_pending(source_id))
+            || self.plic.is_pending(source_id)
         {
             return;
         }
-        if let Ok(mut plic) = self.plic.lock() {
-            plic.trigger_interrupt(source_id);
-        }
+        self.plic.trigger_interrupt(source_id);
     }
 
     fn reconcile_device_irqs(&mut self, slot_idx: usize) {
-        let mask = self.device_slots[slot_idx].device_mut().irq_mask();
+        let Some(dev) = self.device_slots[slot_idx].device_mut() else {
+            return;
+        };
+        let mask = dev.irq_mask();
         self.device_slots[slot_idx].last_irq_mask = mask;
         let bindings_len = self.device_slots[slot_idx].irq_bindings.len();
         for i in 0..bindings_len {
@@ -1088,7 +1115,7 @@ impl SystemBus {
     }
 
     fn reconcile_all_plic_sources(&mut self) {
-        let num_sources = self.plic.lock().map_or(0, |p| p.num_sources());
+        let num_sources = self.plic.num_sources();
         for source_id in 1..num_sources {
             self.reconcile_plic_source(source_id);
         }
@@ -1097,7 +1124,7 @@ impl SystemBus {
     /// Sets the host/gateway level for PLIC external interrupt `source_id`
     /// (`1..num_sources`) and reconciles its level gateway.
     pub fn set_plic_source_level(&mut self, source_id: u32, level: bool) -> bool {
-        let num_sources = self.plic.lock().map_or(0, |p| p.num_sources());
+        let num_sources = self.plic.num_sources();
         if source_id == 0 || source_id >= num_sources || source_id >= 32 {
             return false;
         }
@@ -1119,8 +1146,9 @@ impl SystemBus {
 
     fn reconcile_in_tree_uart_irq(&mut self) {
         if let Some(idx) = self.uart_slot_index {
-            let mask = self.device_slots[idx].device_mut().irq_mask();
-            self.device_slots[idx].last_irq_mask = mask;
+            if let Some(dev) = self.device_slots[idx].device_mut() {
+                self.device_slots[idx].last_irq_mask = dev.irq_mask();
+            }
         }
         self.reconcile_plic_source(SYSTEM_BUS_PLIC_UART_SOURCE);
     }
@@ -1367,9 +1395,7 @@ impl SystemBus {
 
         // quantum F1: Hart-origin access to a device window flushes local offset.
         if initiator == BlockingInitiator::Hart {
-            if let Ok(mut clint) = self.clint.lock() {
-                self.ledger.flush_local_time(&mut clint);
-            }
+            self.ledger.flush_local_time(&mut self.clint);
         }
 
         // TLM route preserves external device targets for UART and HTIF.
@@ -1435,12 +1461,15 @@ impl SystemBus {
         }
 
         // Enforce `supports_fetch()` pre-dispatch for non-executable MMIO windows.
-        if descriptor.category == PhysicalAccessKind::Fetch
-            && !self.device_slots[slot_idx].device_mut().supports_fetch()
-        {
+        let supports_fetch = self.device_slots[slot_idx]
+            .device_mut()
+            .is_some_and(|d| d.supports_fetch());
+        if descriptor.category == PhysicalAccessKind::Fetch && !supports_fetch {
             let label = match ap_name {
                 "uart16550" => "UART",
                 "htif" => "HTIF",
+                "clint" => "CLINT",
+                "plic" => "PLIC",
                 other => other,
             };
             let err = PhysicalBackendError::target(
@@ -1465,69 +1494,135 @@ impl SystemBus {
 
         let old_vtime = self.virtual_time();
         let cur_mtime = self.mtime();
-        let dma_policy = self.device_slots[slot_idx].dma_policy;
+        let is_direct_clint = self.device_slots[slot_idx].is_direct_clint();
+        let is_direct_plic = self.device_slots[slot_idx].is_direct_plic();
+        let mut clint_mtime_written = false;
+        let mut plic_reconcile_all = false;
         let mut emitted = Vec::new();
-        let result: PhysicalBackendResult = match descriptor.category {
-            PhysicalAccessKind::Fetch | PhysicalAccessKind::DataRead => {
-                let res = {
-                    let dma = (dma_policy == DmaPolicy::RamOnly)
-                        .then(|| DmaPort::new(&self.ram, self.ram_base, self.ram_size));
-                    let mut sink = |ev: PlatformEvent| emitted.push(ev);
-                    let mut ctx =
-                        BusAccessContext::new(initiator_hart, cur_mtime, old_vtime, &mut sink, dma);
-                    self.device_slots[slot_idx].device_mut().read(
-                        offset,
-                        descriptor.width,
-                        descriptor.category,
-                        &mut ctx,
-                    )
-                };
-                res.map(|bytes| {
+        let result: PhysicalBackendResult = if is_direct_clint {
+            match descriptor.category {
+                PhysicalAccessKind::Fetch | PhysicalAccessKind::DataRead => clint_mmio_read(
+                    &self.clint,
+                    offset,
+                    descriptor.width,
+                    descriptor.category,
+                )
+                .map(|bytes| {
                     PhysicalResponse::new(descriptor, PhysicalResponseCompletion::Read(bytes))
-                })
+                }),
+                PhysicalAccessKind::DataWrite => {
+                    let payload = request.write_payload().ok_or_else(|| {
+                        PhysicalBackendError::protocol(format!(
+                            "validated native {ap_name} write was missing its payload"
+                        ))
+                    })?;
+                    clint_mmio_write(&mut self.clint, offset, descriptor.width, payload).map(
+                        |wrote_mtime| {
+                            clint_mtime_written = wrote_mtime;
+                            PhysicalResponse::new(
+                                descriptor,
+                                PhysicalResponseCompletion::WriteAcknowledgement,
+                            )
+                        },
+                    )
+                }
             }
-            PhysicalAccessKind::DataWrite => {
-                let payload = request.write_payload().ok_or_else(|| {
-                    PhysicalBackendError::protocol(format!(
-                        "validated native {ap_name} write was missing its payload"
-                    ))
-                })?;
-                let res = {
-                    let dma = (dma_policy == DmaPolicy::RamOnly)
-                        .then(|| DmaPort::new(&self.ram, self.ram_base, self.ram_size));
-                    let mut sink = |ev: PlatformEvent| emitted.push(ev);
-                    let mut ctx =
-                        BusAccessContext::new(initiator_hart, cur_mtime, old_vtime, &mut sink, dma);
-                    self.device_slots[slot_idx].device_mut().write(
-                        offset,
-                        descriptor.width,
-                        payload,
-                        &mut ctx,
+        } else if is_direct_plic {
+            match descriptor.category {
+                PhysicalAccessKind::Fetch | PhysicalAccessKind::DataRead => plic_mmio_read(
+                    &mut self.plic,
+                    offset,
+                    descriptor.width,
+                    descriptor.category,
+                )
+                .map(|bytes| {
+                    PhysicalResponse::new(descriptor, PhysicalResponseCompletion::Read(bytes))
+                }),
+                PhysicalAccessKind::DataWrite => {
+                    let payload = request.write_payload().ok_or_else(|| {
+                        PhysicalBackendError::protocol(format!(
+                            "validated native {ap_name} write was missing its payload"
+                        ))
+                    })?;
+                    plic_mmio_write(&mut self.plic, offset, descriptor.width, payload).map(
+                        |reconcile| {
+                            plic_reconcile_all = reconcile;
+                            PhysicalResponse::new(
+                                descriptor,
+                                PhysicalResponseCompletion::WriteAcknowledgement,
+                            )
+                        },
                     )
-                };
-                res.map(|()| {
-                    PhysicalResponse::new(
-                        descriptor,
-                        PhysicalResponseCompletion::WriteAcknowledgement,
-                    )
-                })
+                }
+            }
+        } else {
+            let dma_policy = self.device_slots[slot_idx].dma_policy;
+            match descriptor.category {
+                PhysicalAccessKind::Fetch | PhysicalAccessKind::DataRead => {
+                    let res = {
+                        let dma = (dma_policy == DmaPolicy::RamOnly)
+                            .then(|| DmaPort::new(&self.ram, self.ram_base, self.ram_size));
+                        let mut sink = |ev: PlatformEvent| emitted.push(ev);
+                        let mut ctx = BusAccessContext::new(
+                            initiator_hart,
+                            cur_mtime,
+                            old_vtime,
+                            &mut sink,
+                            dma,
+                        );
+                        self.device_slots[slot_idx]
+                            .device_mut()
+                            .expect("non-direct slot")
+                            .read(offset, descriptor.width, descriptor.category, &mut ctx)
+                    };
+                    res.map(|bytes| {
+                        PhysicalResponse::new(descriptor, PhysicalResponseCompletion::Read(bytes))
+                    })
+                }
+                PhysicalAccessKind::DataWrite => {
+                    let payload = request.write_payload().ok_or_else(|| {
+                        PhysicalBackendError::protocol(format!(
+                            "validated native {ap_name} write was missing its payload"
+                        ))
+                    })?;
+                    let res = {
+                        let dma = (dma_policy == DmaPolicy::RamOnly)
+                            .then(|| DmaPort::new(&self.ram, self.ram_base, self.ram_size));
+                        let mut sink = |ev: PlatformEvent| emitted.push(ev);
+                        let mut ctx = BusAccessContext::new(
+                            initiator_hart,
+                            cur_mtime,
+                            old_vtime,
+                            &mut sink,
+                            dma,
+                        );
+                        self.device_slots[slot_idx]
+                            .device_mut()
+                            .expect("non-direct slot")
+                            .write(offset, descriptor.width, payload, &mut ctx)
+                    };
+                    res.map(|()| {
+                        PhysicalResponse::new(
+                            descriptor,
+                            PhysicalResponseCompletion::WriteAcknowledgement,
+                        )
+                    })
+                }
             }
         };
 
-        if self.clint_mtime_written.swap(false, Ordering::Relaxed) {
+        if clint_mtime_written {
             let committed = self.mtime();
             self.virtual_time_bias = old_vtime.wrapping_sub(committed);
             self.ledger.store_anchors_mtime(committed);
         }
         if result.is_ok() {
-            if self.plic_reconcile_all.swap(false, Ordering::Relaxed) {
+            if plic_reconcile_all {
                 self.reconcile_all_plic_sources();
-            } else {
+            } else if !is_direct_clint && !is_direct_plic {
                 self.reconcile_device_irqs(slot_idx);
             }
             self.publish_emitted_events(emitted);
-        } else {
-            self.plic_reconcile_all.store(false, Ordering::Relaxed);
         }
 
         if self.diagnostics_enabled() {
@@ -1636,9 +1731,7 @@ impl SystemBus {
         let offset = descriptor.paddr - ap_base;
 
         // quantum F1: every atomic envelope is Hart-origin.
-        if let Ok(mut clint) = self.clint.lock() {
-            self.ledger.flush_local_time(&mut clint);
-        }
+        self.ledger.flush_local_time(&mut self.clint);
 
         // Pre-dispatch atomic capability enforcement (ADR-0006 §6.1.2).
         if ap_name == "uart16550" {
@@ -1726,10 +1819,10 @@ impl SystemBus {
             }
             return Err(err);
         }
-        if !self.device_slots[slot_idx]
+        let supports_atomic_rmw = self.device_slots[slot_idx]
             .device_mut()
-            .supports_atomic_rmw()
-        {
+            .is_some_and(|d| d.supports_atomic_rmw());
+        if !supports_atomic_rmw {
             let err = PhysicalBackendError::target(
                 PhysicalTargetRejectionReason::UnsupportedCategory,
                 format!("{ap_name} window accepts plain loads and stores only"),
@@ -1761,6 +1854,7 @@ impl SystemBus {
             let mut ctx = BusAccessContext::new(Some(0), cur_mtime, old_vtime, &mut sink, dma);
             self.device_slots[slot_idx]
                 .device_mut()
+                .expect("non-direct atomic slot")
                 .atomic_rmw(request, offset, &mut ctx)
         };
 

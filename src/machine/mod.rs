@@ -800,6 +800,8 @@ struct Installed {
     consecutive_idle_jumps_without_turn: u64,
     /// Whether `--trace-mmio` or `--warn-mmio` diagnostics are enabled.
     diagnostics_enabled: bool,
+    /// Whether a non-`ruscv-virt` custom board is installed (timed hooks / watchdog reset).
+    has_custom_devices: bool,
     /// Initial boot handoff registers re-applied on in-run watchdog resets.
     boot_regs: Option<BootRegs>,
     #[cfg(test)]
@@ -909,6 +911,7 @@ impl Installed {
             max_consecutive_idle_jumps: config.max_consecutive_idle_jumps,
             consecutive_idle_jumps_without_turn: 0,
             diagnostics_enabled: config.mmio_trace.is_some() || config.warn_mmio,
+            has_custom_devices: !config.board.is_ruscv_virt(),
             boot_regs: config.boot_regs,
             #[cfg(test)]
             before_turn: None,
@@ -1033,17 +1036,23 @@ impl Installed {
         }
 
         let mut bus = bus_arc.lock().map_err(|_| MachineError::Poisoned)?;
-        let vtime = bus.virtual_time();
-        if bus.has_due_device_deadline(vtime) {
-            if stats_active {
-                if let Some(s) = self.core.fast_stats_mut() {
-                    s.record_admission_reject(
-                        crate::core::fast_stats::AdmissionRejectReason::UnresolvedOrWfiOrOther,
-                    );
+        let custom_dev_deadline = if self.has_custom_devices {
+            let vtime = bus.virtual_time();
+            let dev_deadline = bus.next_device_deadline_mut();
+            if dev_deadline.is_some_and(|d| d <= vtime) {
+                if stats_active {
+                    if let Some(s) = self.core.fast_stats_mut() {
+                        s.record_admission_reject(
+                            crate::core::fast_stats::AdmissionRejectReason::UnresolvedOrWfiOrOther,
+                        );
+                    }
                 }
+                return Ok(FastBatchOutcome::ZERO);
             }
-            return Ok(FastBatchOutcome::ZERO);
-        }
+            dev_deadline.map(|d| (vtime, d))
+        } else {
+            None
+        };
         let mtime = bus.mtime();
         let lines = bus.machine_interrupt_lines();
         self.core.state_mut().csr.set_time(mtime);
@@ -1107,7 +1116,7 @@ impl Installed {
         }
         // Cap fast batch at any future armed MmioDevice deadline so `on_time`
         // runs at the exact `virtual_time` tick matching single-step mode.
-        if let Some(dev_deadline) = bus.next_device_deadline() {
+        if let Some((vtime, dev_deadline)) = custom_dev_deadline {
             if dev_deadline > vtime {
                 let delta = dev_deadline - vtime;
                 if delta < limit {
@@ -1468,10 +1477,12 @@ impl Installed {
                     Some(self.core.state().privilege),
                 );
             }
-            let now_vtime = self.platform.read_virtual_time()?;
-            if let Some((failure, is_unknown)) = self.admit_due_events_or_failure(now_vtime)? {
-                on_time_unknown = is_unknown;
-                break self.failure_transition(failure);
+            if self.has_custom_devices {
+                let now_vtime = self.platform.read_virtual_time()?;
+                if let Some((failure, is_unknown)) = self.admit_due_events_or_failure(now_vtime)? {
+                    on_time_unknown = is_unknown;
+                    break self.failure_transition(failure);
+                }
             }
             // quantum D3: each turn start presents the Hart's local time `L`,
             // which is committed time when the quantum is off.
@@ -1511,7 +1522,8 @@ impl Installed {
             if self.quantum != 0 {
                 synced |= self.platform.commit_local_time(!synced)?;
             }
-            let timed_devices_active = self.platform.next_device_deadline()?.is_some();
+            let timed_devices_active =
+                self.has_custom_devices && self.platform.next_device_deadline()?.is_some();
             match self.settle_wait() {
                 WaitSettlement::NoProgress => {
                     if self.core.in_debug_mode() {
@@ -1590,7 +1602,7 @@ impl Installed {
         let completed_turn = !(outcome_failed || waiting || debug_without_turn);
         if completed_turn {
             self.consecutive_idle_jumps_without_turn = 0;
-            if self.platform.take_pending_watchdog_reset()? {
+            if self.has_custom_devices && self.platform.take_pending_watchdog_reset()? {
                 self.handle_watchdog_reset()?;
             }
         }
@@ -1924,9 +1936,13 @@ impl Installed {
         let Ok(vtime) = self.platform.read_virtual_time() else {
             return WaitSettlement::NoProgress;
         };
-        let dev_deadline = match self.platform.next_device_deadline() {
-            Ok(d) => d,
-            Err(_) => return WaitSettlement::NoProgress,
+        let dev_deadline = if self.has_custom_devices {
+            match self.platform.next_device_deadline() {
+                Ok(d) => d,
+                Err(_) => return WaitSettlement::NoProgress,
+            }
+        } else {
+            None
         };
         let timed_devices_active = dev_deadline.is_some();
         let device_delta = dev_deadline.and_then(|d| (d > vtime).then(|| d - vtime));
@@ -1977,10 +1993,10 @@ impl Installed {
                 self.ledger.set(ledger);
             }
         }
-        let target_vtime = self.platform.read_virtual_time().unwrap_or(vtime);
         let mut watchdog_reset = false;
-        if timed_devices_active {
-            match self.platform.admit_due_events(target_vtime) {
+        let target_vtime = if timed_devices_active {
+            let tv = self.platform.read_virtual_time().unwrap_or(vtime);
+            match self.platform.admit_due_events(tv) {
                 Ok(Ok(reset)) => {
                     watchdog_reset = reset;
                     if watchdog_reset && self.handle_watchdog_reset().is_err() {
@@ -1994,7 +2010,10 @@ impl Installed {
                 }
                 Err(_) => return WaitSettlement::NoProgress,
             }
-        }
+            tv
+        } else {
+            vtime
+        };
         let _ = self.publish_platform_time();
         if timed_devices_active && !watchdog_reset && matches!(settlement, WaitSettlement::Jumped) {
             let new_mtime = self.platform.read_mtime().unwrap_or(0);
