@@ -7,6 +7,8 @@ pub(super) const DATA0: u8 = 0x04;
 pub(super) const DMCONTROL: u8 = 0x10;
 pub(super) const DMSTATUS: u8 = 0x11;
 pub(super) const HARTINFO: u8 = 0x12;
+pub(super) const HAWINDOWSEL: u8 = 0x14;
+pub(super) const HAWINDOW: u8 = 0x15;
 pub(super) const ABSTRACTCS: u8 = 0x16;
 pub(super) const COMMAND: u8 = 0x17;
 pub(super) const ABSTRACTAUTO: u8 = 0x18;
@@ -22,6 +24,7 @@ pub(super) const HALTSUM0: u8 = 0x40;
 pub(super) const HALTREQ: u32 = 1 << 31;
 pub(super) const RESUMEREQ: u32 = 1 << 30;
 pub(super) const ACKHAVERESET: u32 = 1 << 28;
+pub(super) const HASEL: u32 = 1 << 26;
 pub(super) const NDMRESET: u32 = 1 << 1;
 pub(super) const DMACTIVE: u32 = 1;
 

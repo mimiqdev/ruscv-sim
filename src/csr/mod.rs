@@ -762,7 +762,6 @@ impl CsrStorage {
     #[inline]
     fn set(&mut self, addr: u16, value: u64) {
         match addr {
-            machine::MHARTID => self.mhartid = value,
             machine::MSTATUS => self.mstatus = value,
             machine::MISA => self.misa = value,
             machine::MEDELEG => self.medeleg = value,
@@ -3581,6 +3580,13 @@ impl CsrFile {
 
     pub(crate) fn hart_id(&self) -> u64 {
         self.hart_id
+    }
+
+    /// Re-applies the owning Hart's immutable `mhartid` outside `CoreState`
+    /// (used when replacing `CoreState` via host APIs).
+    pub(crate) fn enforce_hart_id(&mut self, hart_id: u64) {
+        self.hart_id = hart_id;
+        self.csrs.mhartid = hart_id;
     }
 
     pub(crate) fn architectural_value(&self, addr: u16) -> u64 {

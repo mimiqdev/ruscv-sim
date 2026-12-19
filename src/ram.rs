@@ -23,9 +23,10 @@ use crate::blocking::{
 };
 use crate::memory::{contains_range, MemoryError, MemoryInterface, SimpleMemory};
 use crate::physical::{
-    native_ram_atomic_transact, AtomicBackend, AtomicBackendResult, AtomicRequest, PhysicalBackend,
-    PhysicalBackendError, PhysicalBackendResult, PhysicalRequest, PhysicalResponse,
-    PhysicalResponseBytes, PhysicalResponseCompletion, PhysicalTargetRejectionReason,
+    native_ram_atomic_transact_for_hart, AtomicBackend, AtomicBackendResult, AtomicRequest,
+    PhysicalBackend, PhysicalBackendError, PhysicalBackendResult, PhysicalRequest,
+    PhysicalResponse, PhysicalResponseBytes, PhysicalResponseCompletion,
+    PhysicalTargetRejectionReason,
 };
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -363,6 +364,23 @@ impl RamSlot {
         initiator: BlockingInitiator,
         local_base_ticks: u64,
     ) -> PhysicalBackendResult {
+        self.raw_by(
+            request,
+            offset,
+            initiator,
+            (initiator == BlockingInitiator::Hart).then_some(0),
+            local_base_ticks,
+        )
+    }
+
+    pub(crate) fn raw_by(
+        &self,
+        request: &PhysicalRequest<'_>,
+        offset: u64,
+        initiator: BlockingInitiator,
+        initiator_hart: Option<u32>,
+        local_base_ticks: u64,
+    ) -> PhysicalBackendResult {
         let width = request.width().bytes();
         self.check_span(offset, width)
             .map_err(|error| physical_target_error(error, request))?;
@@ -392,7 +410,7 @@ impl RamSlot {
                             )
                         })?;
                         memory
-                            .write_bytes(offset, payload)
+                            .write_bytes_by(initiator_hart, offset, payload)
                             .map_err(crate::physical::map_native_memory_error)?;
                         Ok(PhysicalResponse::new(
                             request.descriptor(),
@@ -406,15 +424,29 @@ impl RamSlot {
     }
 
     /// One atomic RAM envelope at the request's physical address.
+    #[allow(dead_code)]
     pub(crate) fn atomic(
         &self,
         request: &AtomicRequest<'_>,
         local_base_ticks: u64,
     ) -> AtomicBackendResult {
+        self.atomic_by(request, Some(0), local_base_ticks)
+    }
+
+    pub(crate) fn atomic_by(
+        &self,
+        request: &AtomicRequest<'_>,
+        initiator_hart: Option<u32>,
+        local_base_ticks: u64,
+    ) -> AtomicBackendResult {
         match &self.inner.kind {
-            RamKind::Native(memory) => {
-                native_ram_atomic_transact(memory, self.inner.base, self.inner.size, request)
-            }
+            RamKind::Native(memory) => native_ram_atomic_transact_for_hart(
+                memory,
+                self.inner.base,
+                self.inner.size,
+                request,
+                initiator_hart,
+            ),
             RamKind::Tlm(adapter) => adapter.transact_atomic(request, local_base_ticks),
         }
     }

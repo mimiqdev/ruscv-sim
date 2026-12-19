@@ -12,7 +12,7 @@ use crate::physical::{
     PhysicalResponseCompletion, PhysicalTargetRejectionReason,
 };
 use crate::ram::RamSlot;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::board::BoardDescriptor;
@@ -285,12 +285,16 @@ pub struct SystemBus {
     uart_sink: Option<Arc<dyn Fn(u8) + Send + Sync>>,
     /// device D1/D3: selected TLM device targets (`None` on native route).
     devices: Option<DevicePath>,
+    /// Configured hart count (`1..=MAX_SMP_HARTS`).
+    num_harts: u32,
     clint: Clint,
     clint_size: usize,
     plic: Plic,
     plic_base: u64,
-    /// Host/gateway level bitmask for PLIC sources `1..32` (shared with `PlicGatewayDevice`).
-    plic_source_levels: Arc<AtomicU32>,
+    /// Host/gateway level bitmask for PLIC sources `1..=63` (shared with `PlicGatewayDevice`).
+    plic_source_levels: Arc<AtomicU64>,
+    /// Set when a Hart-origin MMIO write (or non-RAM AMO RMW) committed during the current turn.
+    last_mmio_write_committed: bool,
     /// Wrapping delta `virtual_time.wrapping_sub(clint.mtime)`.
     virtual_time_bias: u64,
     /// Committed-write bookkeeping for the HTIF endpoint.
@@ -379,10 +383,41 @@ impl SystemBus {
         reset_kind: ResetKind,
         allow_ram_first_match: bool,
     ) -> Result<Self, String> {
-        let clint = Clint::new(config.clint_base, 1, 0);
+        Self::with_board_and_harts(
+            config,
+            board,
+            ram,
+            uart,
+            devices,
+            virtio_blk,
+            reset_kind,
+            allow_ram_first_match,
+            1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_board_and_harts(
+        config: SystemBusConfig,
+        board: &BoardDescriptor,
+        ram: RamSlot,
+        uart: Arc<Mutex<Uart16550>>,
+        devices: Option<DevicePath>,
+        virtio_blk: Option<VirtioMmioBlk>,
+        reset_kind: ResetKind,
+        allow_ram_first_match: bool,
+        num_harts: u32,
+    ) -> Result<Self, String> {
+        if num_harts == 0 || num_harts as usize > crate::memory::MAX_SMP_HARTS {
+            return Err(format!(
+                "invalid hart count {num_harts}; expected 1..={}",
+                crate::memory::MAX_SMP_HARTS
+            ));
+        }
+        let clint = Clint::new(config.clint_base, num_harts, 0);
         let plic_num_sources = board.plic_num_sources();
-        let plic = Plic::new(config.plic_base, plic_num_sources, 2);
-        let plic_source_levels = Arc::new(AtomicU32::new(0));
+        let plic = Plic::new(config.plic_base, plic_num_sources, num_harts * 2);
+        let plic_source_levels = Arc::new(AtomicU64::new(0));
         let mut regions = config.build_region_map();
         let mut raw_slots: Vec<MmioDeviceSlot> = Vec::new();
 
@@ -569,11 +604,13 @@ impl SystemBus {
             platform_event_sink: None,
             uart_sink: None,
             devices,
+            num_harts,
             clint,
             clint_size: config.clint_size,
             plic,
             plic_base: config.plic_base,
             plic_source_levels,
+            last_mmio_write_committed: false,
             virtual_time_bias: 0,
             htif_committed_writes: 0,
             ledger: QuantumLedger::new(),
@@ -736,6 +773,11 @@ impl SystemBus {
                 break;
             }
         }
+        if let Some(mem) = self.ram.native_memory() {
+            if let Ok(ram) = mem.lock() {
+                ram.clear_remote_reservation_invalidated();
+            }
+        }
         Ok(outcome)
     }
 
@@ -777,20 +819,50 @@ impl SystemBus {
         self.virtual_time().wrapping_add(self.ledger.local_offset())
     }
 
+    /// Interrupt lines presented to `hart_id` (`0..num_harts`).
     #[inline]
-    pub fn machine_interrupt_lines(&self) -> PresentedInterruptLines {
-        let msip = self.clint.read_msip(0).is_some_and(|value| value & 1 != 0);
+    pub fn interrupt_lines_for_hart(&self, hart_id: u32) -> PresentedInterruptLines {
+        let msip = self
+            .clint
+            .read_msip(hart_id)
+            .is_some_and(|value| value & 1 != 0);
         let mtime = self.clint.read_mtime();
         let mtip = self
             .clint
-            .read_mtimecmp(0)
+            .read_mtimecmp(hart_id)
             .is_some_and(|compare| mtime >= compare);
+        let m_ctx = hart_id.saturating_mul(2);
+        let s_ctx = m_ctx.saturating_add(1);
         PresentedInterruptLines {
             msip,
             mtip,
-            meip: self.plic.find_highest_priority_interrupt(0) != 0,
-            seip: self.plic.find_highest_priority_interrupt(1) != 0,
+            meip: self.plic.find_highest_priority_interrupt(m_ctx) != 0,
+            seip: self.plic.find_highest_priority_interrupt(s_ctx) != 0,
         }
+    }
+
+    #[inline]
+    pub fn machine_interrupt_lines(&self) -> PresentedInterruptLines {
+        self.interrupt_lines_for_hart(0)
+    }
+
+    /// Configured hart count on this bus.
+    #[inline]
+    pub fn num_harts(&self) -> u32 {
+        self.num_harts
+    }
+
+    /// `mtimecmp` register for `hart_id`. Reset is all-ones.
+    #[inline]
+    pub fn mtimecmp_for_hart(&self, hart_id: u32) -> Option<u64> {
+        self.clint.read_mtimecmp(hart_id)
+    }
+
+    /// Drains whether a Hart-origin MMIO write (or non-RAM AMO RMW) committed
+    /// since the last turn start.
+    #[inline]
+    pub(crate) fn take_mmio_write_committed(&mut self) -> bool {
+        std::mem::take(&mut self.last_mmio_write_committed)
     }
 
     /// Add one tick. Does not touch `mcycle` or `minstret`.
@@ -816,6 +888,7 @@ impl SystemBus {
     }
 
     pub(crate) fn begin_transport_turn(&mut self) {
+        self.last_mmio_write_committed = false;
         self.ledger.begin_transport_turn();
     }
 
@@ -1115,7 +1188,7 @@ impl SystemBus {
         if source_id == 0 || source_id >= num_sources {
             return false;
         }
-        let host_or_gw = source_id < 32
+        let host_or_gw = source_id < 64
             && ((self.plic_source_levels.load(Ordering::Relaxed) >> source_id) & 1 != 0);
         if host_or_gw {
             return true;
@@ -1177,14 +1250,14 @@ impl SystemBus {
     /// (`1..num_sources`) and reconciles its level gateway.
     pub fn set_plic_source_level(&mut self, source_id: u32, level: bool) -> bool {
         let num_sources = self.plic.num_sources();
-        if source_id == 0 || source_id >= num_sources || source_id >= 32 {
+        if source_id == 0 || source_id >= num_sources || source_id >= 64 {
             return false;
         }
         let mut cur = self.plic_source_levels.load(Ordering::Relaxed);
         if level {
-            cur |= 1u32 << source_id;
+            cur |= 1u64 << source_id;
         } else {
-            cur &= !(1u32 << source_id);
+            cur &= !(1u64 << source_id);
         }
         self.plic_source_levels.store(cur, Ordering::Relaxed);
         self.reconcile_plic_source(source_id);
@@ -1360,12 +1433,24 @@ impl SystemBus {
         request: &PhysicalRequest<'_>,
         initiator: BlockingInitiator,
     ) -> PhysicalBackendResult {
+        self.native_transact_from_hart(
+            request,
+            initiator,
+            (initiator == BlockingInitiator::Hart).then_some(0),
+        )
+    }
+
+    fn native_transact_from_hart(
+        &mut self,
+        request: &PhysicalRequest<'_>,
+        initiator: BlockingInitiator,
+        initiator_hart: Option<u32>,
+    ) -> PhysicalBackendResult {
         request
             .validate()
             .map_err(|error| PhysicalBackendError::protocol(error.to_string()))?;
 
         let descriptor = request.descriptor();
-        let initiator_hart = (initiator == BlockingInitiator::Hart).then_some(0);
         let trace_access = match descriptor.category {
             PhysicalAccessKind::Fetch => MmioTraceAccess::Fetch,
             PhysicalAccessKind::DataRead => MmioTraceAccess::Read,
@@ -1409,7 +1494,9 @@ impl SystemBus {
             } else {
                 0
             };
-            return self.ram.raw(request, offset, initiator, local_base_ticks);
+            return self
+                .ram
+                .raw_by(request, offset, initiator, initiator_hart, local_base_ticks);
         }
 
         let Some(ap) = self
@@ -1670,6 +1757,11 @@ impl SystemBus {
             self.ledger.store_anchors_mtime(committed);
         }
         if result.is_ok() {
+            if initiator == BlockingInitiator::Hart
+                && descriptor.category == PhysicalAccessKind::DataWrite
+            {
+                self.last_mmio_write_committed = true;
+            }
             if plic_reconcile_all {
                 self.reconcile_all_plic_sources();
             } else if !is_direct_clint && !is_direct_plic {
@@ -1708,6 +1800,14 @@ impl SystemBus {
     }
 
     fn native_transact_atomic(&mut self, request: &AtomicRequest<'_>) -> AtomicBackendResult {
+        self.native_transact_atomic_by(request, Some(0))
+    }
+
+    fn native_transact_atomic_by(
+        &mut self,
+        request: &AtomicRequest<'_>,
+        initiator_hart: Option<u32>,
+    ) -> AtomicBackendResult {
         request
             .validate()
             .map_err(|error| PhysicalBackendError::protocol(error.to_string()))?;
@@ -1728,7 +1828,7 @@ impl SystemBus {
             );
             if self.diagnostics_enabled() {
                 self.emit_mmio_diag(
-                    Some(0),
+                    initiator_hart,
                     "overflow",
                     descriptor.paddr,
                     0,
@@ -1747,7 +1847,9 @@ impl SystemBus {
             .address_map
             .contains_ram(descriptor.paddr, descriptor.width.bytes())
         {
-            return self.ram.atomic(request, self.turn_local_base());
+            return self
+                .ram
+                .atomic_by(request, initiator_hart, self.turn_local_base());
         }
 
         let Some(ap) = self
@@ -1765,7 +1867,7 @@ impl SystemBus {
             );
             if self.diagnostics_enabled() {
                 self.emit_mmio_diag(
-                    Some(0),
+                    initiator_hart,
                     "unmapped",
                     descriptor.paddr,
                     0,
@@ -1795,7 +1897,7 @@ impl SystemBus {
             );
             if self.diagnostics_enabled() {
                 self.emit_mmio_diag(
-                    Some(0),
+                    initiator_hart,
                     ap_name,
                     descriptor.paddr,
                     offset,
@@ -1839,7 +1941,7 @@ impl SystemBus {
                 );
                 if self.diagnostics_enabled() {
                     self.emit_mmio_diag(
-                        Some(0),
+                        initiator_hart,
                         ap_name,
                         descriptor.paddr,
                         offset,
@@ -1859,7 +1961,7 @@ impl SystemBus {
                 );
                 if self.diagnostics_enabled() {
                     self.emit_mmio_diag(
-                        Some(0),
+                        initiator_hart,
                         ap_name,
                         descriptor.paddr,
                         offset,
@@ -1873,6 +1975,29 @@ impl SystemBus {
                 return Err(err);
             }
         }
+        if matches!(
+            descriptor.kind,
+            AtomicAccessKind::LoadReserved | AtomicAccessKind::StoreConditional
+        ) {
+            let err = PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::UnsupportedCategory,
+                format!("{ap_name} does not support load-reserved or store-conditional"),
+            );
+            if self.diagnostics_enabled() {
+                self.emit_mmio_diag(
+                    initiator_hart,
+                    ap_name,
+                    descriptor.paddr,
+                    offset,
+                    trace_access,
+                    width_u8,
+                    operand_u64,
+                    None,
+                    MmioTraceResult::Fault(PhysicalTargetRejectionReason::UnsupportedCategory),
+                );
+            }
+            return Err(err);
+        }
         let supports_atomic_rmw = self.device_slots[slot_idx]
             .device_mut()
             .is_some_and(|d| d.supports_atomic_rmw());
@@ -1883,7 +2008,7 @@ impl SystemBus {
             );
             if self.diagnostics_enabled() {
                 self.emit_mmio_diag(
-                    Some(0),
+                    initiator_hart,
                     ap_name,
                     descriptor.paddr,
                     offset,
@@ -1905,7 +2030,8 @@ impl SystemBus {
             let dma = (dma_policy == DmaPolicy::RamOnly)
                 .then(|| DmaPort::new(&self.ram, self.ram_base, self.ram_size));
             let mut sink = |ev: PlatformEvent| emitted.push(ev);
-            let mut ctx = BusAccessContext::new(Some(0), cur_mtime, old_vtime, &mut sink, dma);
+            let mut ctx =
+                BusAccessContext::new(initiator_hart, cur_mtime, old_vtime, &mut sink, dma);
             self.device_slots[slot_idx]
                 .device_mut()
                 .expect("non-direct atomic slot")
@@ -1913,6 +2039,9 @@ impl SystemBus {
         };
 
         if result.is_ok() {
+            if initiator_hart.is_some() && descriptor.kind == AtomicAccessKind::Rmw {
+                self.last_mmio_write_committed = true;
+            }
             self.reconcile_device_irqs(slot_idx);
             let _ = self.publish_emitted_events(emitted, false);
         }
@@ -1934,7 +2063,7 @@ impl SystemBus {
                 Err(e) => (None, operand_u64, Self::backend_err_to_trace(e)),
             };
             self.emit_mmio_diag(
-                Some(0),
+                initiator_hart,
                 ap_name,
                 descriptor.paddr,
                 offset,
@@ -2146,6 +2275,37 @@ impl NativeAtomicTarget for SystemBus {
 impl PhysicalBackend for SystemBus {
     fn transact(&mut self, request: &PhysicalRequest<'_>) -> PhysicalBackendResult {
         self.native_transact(request)
+    }
+}
+
+/// Per-hart physical backend view over the shared [`SystemBus`], tagging
+/// every request and atomic envelope with `initiator_hart = Some(hart_id)`.
+pub(crate) struct HartSystemBusBackend {
+    bus: Arc<Mutex<SystemBus>>,
+    hart_id: u32,
+}
+
+impl HartSystemBusBackend {
+    pub(crate) const fn new(bus: Arc<Mutex<SystemBus>>, hart_id: u32) -> Self {
+        Self { bus, hart_id }
+    }
+}
+
+impl PhysicalBackend for HartSystemBusBackend {
+    fn transact(&mut self, request: &PhysicalRequest<'_>) -> PhysicalBackendResult {
+        self.bus
+            .lock()
+            .map_err(|_| PhysicalBackendError::host("System bus lock poisoned"))?
+            .native_transact_from_hart(request, BlockingInitiator::Hart, Some(self.hart_id))
+    }
+}
+
+impl AtomicBackend for HartSystemBusBackend {
+    fn transact_atomic(&mut self, request: &AtomicRequest<'_>) -> AtomicBackendResult {
+        self.bus
+            .lock()
+            .map_err(|_| PhysicalBackendError::host("System bus lock poisoned"))?
+            .native_transact_atomic_by(request, Some(self.hart_id))
     }
 }
 

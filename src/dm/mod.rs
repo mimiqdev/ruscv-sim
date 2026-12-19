@@ -23,11 +23,12 @@ mod regs;
 mod sba;
 
 use crate::core::RiscvCore;
+use crate::memory::MAX_SMP_HARTS;
 use regs::{
     hartsel_field, hartsel_of, ABSTRACTAUTO, ABSTRACTAUTO_MASK, ABSTRACTCS, ACKHAVERESET, COMMAND,
-    DATA0, DMACTIVE, DMCONTROL, DMSTATUS, HALTREQ, HALTSUM0, HARTINFO, IMPEBREAK, NDMRESET,
-    PROGBUF0, PROGBUF_LAST, PROGBUF_WORDS, RESUMEREQ, SBADDRESS0, SBADDRESS1, SBCS, SBDATA0,
-    SBDATA1,
+    DATA0, DMACTIVE, DMCONTROL, DMSTATUS, HALTREQ, HALTSUM0, HARTINFO, HASEL, HAWINDOW,
+    HAWINDOWSEL, IMPEBREAK, NDMRESET, PROGBUF0, PROGBUF_LAST, PROGBUF_WORDS, RESUMEREQ, SBADDRESS0,
+    SBADDRESS1, SBCS, SBDATA0, SBDATA1,
 };
 use sba::SbaState;
 pub use sba::{SbaAccessSize, SbaFault, SbaRequest};
@@ -40,12 +41,18 @@ const CMDERR_BUSY: u8 = 1;
 /// [`Self::dmi_write`], which are the only paths that sample or change its
 /// debug latch.
 pub struct DebugModule {
+    /// Total number of architectural harts in the owning Machine (`1..=MAX_SMP_HARTS`).
+    num_harts: u32,
     dmactive: bool,
     /// `hartsel`, 20 bits. `HARTSELLEN` is 20 (§3.14).
     hartsel: u32,
+    /// `dmcontrol.hasel` (bit 26): enables `hawindow` hart-array selection.
+    hasel: bool,
+    /// `hawindow` (DMI `0x15`): 32-bit hart-array mask (`hawindowsel` hardwired 0).
+    hawindow: u32,
     ndmreset: bool,
-    /// Hart 0's request survives non-DM reset; the Hart latch is its input.
-    haltreq: bool,
+    /// Per-hart halt requests surviving non-DM reset; each Hart latch is its input.
+    haltreq: [bool; MAX_SMP_HARTS],
     /// `abstractcs.cmderr`, three bits.
     cmderr: u8,
     data: [u32; 4],
@@ -64,18 +71,18 @@ pub struct DebugModule {
     /// it walks the contiguous 8-byte parcel stream (contract D8). Cursor
     /// `PROGBUF_WORDS * 2` is the implicit EBREAK. `None` is idle.
     exec: Option<u8>,
+    /// Hart index latched when a multi-grant program-buffer command starts,
+    /// so mid-command `hartsel` changes never redirect remaining parcels.
+    exec_hart: Option<u32>,
     /// Halfwords occupied by the grant [`Self::next_word`] selected last:
     /// 1 for a compressed parcel, 2 for a whole word. The grant only
     /// advances the cursor when it completes.
     grant_halves: u8,
-    /// §3.5 allows the reset value 0 or 1. The hart is already running, so
-    /// this module resets resume ack to 1.
-    resumeack: bool,
-    /// Set at construction for the hart's power-on reset (§3.2). Cleared
-    /// only by `ackhavereset` for hart 0. A standalone DMI write does not
-    /// change it on `dmactive` or `ndmreset` edges. The Machine sets it when
-    /// `ndmreset` releases the hart from [`crate::machine::Machine::fresh_reset`].
-    havereset: bool,
+    /// Per-hart resume acknowledgement (§3.5). Resets to `true` (harts run).
+    resumeack: [bool; MAX_SMP_HARTS],
+    /// Per-hart `havereset` (§3.2). Set at power-on and `ndmreset` release;
+    /// cleared per selected hart by `ackhavereset`.
+    havereset: [bool; MAX_SMP_HARTS],
     /// `dmstatus.version`. Conforming runs report 3. The U5 mutation reports 4.
     version: u8,
     /// Implemented `data0`–`dataN` registers. Conforming runs report 4.
@@ -91,16 +98,27 @@ impl DebugModule {
     /// item 5 negative mutations. They are not CLI flags. Unset, or any other
     /// value, keeps version 3 and `datacount` 4.
     pub fn new() -> Self {
+        Self::new_for_harts(1)
+    }
+
+    /// Creates a Debug Module managing `num_harts` (`1..=MAX_SMP_HARTS`).
+    pub fn new_for_harts(num_harts: u32) -> Self {
+        let clamped = num_harts.clamp(1, MAX_SMP_HARTS as u32);
         let (version, datacount) = u5_discovery_from_env();
-        Self::with_discovery(version, datacount)
+        let mut dm = Self::with_discovery(version, datacount);
+        dm.num_harts = clamped;
+        dm
     }
 
     fn with_discovery(version: u8, datacount: u8) -> Self {
         Self {
+            num_harts: 1,
             dmactive: false,
             hartsel: 0,
+            hasel: false,
+            hawindow: 0,
             ndmreset: false,
-            haltreq: false,
+            haltreq: [false; MAX_SMP_HARTS],
             cmderr: 0,
             data: [0; 4],
             progbuf: [0; PROGBUF_WORDS],
@@ -108,11 +126,97 @@ impl DebugModule {
             last_command: None,
             sba: SbaState::default(),
             exec: None,
+            exec_hart: None,
             grant_halves: 2,
-            resumeack: true,
-            havereset: true,
+            resumeack: [true; MAX_SMP_HARTS],
+            havereset: [true; MAX_SMP_HARTS],
             version,
             datacount,
+        }
+    }
+
+    /// Returns the currently selected hart indices in ascending order:
+    /// `{hartsel}` when `hasel == 0`, or `{hartsel} ∪ {h ∈ 0..32 | hawindow[h]}`
+    /// when `hasel == 1` (Debug Spec 1.0 §3.14).
+    fn selected_harts(&self) -> Vec<u32> {
+        if !self.hasel {
+            return vec![self.hartsel];
+        }
+        let mut mask = self.hawindow;
+        let mut out = Vec::with_capacity(mask.count_ones() as usize + 1);
+        let mut inserted_sel = false;
+        while mask != 0 {
+            let h = mask.trailing_zeros();
+            mask &= mask - 1;
+            if !inserted_sel && self.hartsel <= h {
+                if self.hartsel < h {
+                    out.push(self.hartsel);
+                }
+                inserted_sel = true;
+            }
+            out.push(h);
+        }
+        if !inserted_sel {
+            out.push(self.hartsel);
+        }
+        out
+    }
+
+    #[inline]
+    fn is_parked(parked_mask: u32, hart_id: u32) -> bool {
+        hart_id < (MAX_SMP_HARTS as u32) && ((parked_mask >> hart_id) & 1) != 0
+    }
+
+    /// Returns the hart index latched for the currently executing multi-grant
+    /// program-buffer command, if any.
+    pub fn exec_hart(&self) -> Option<u32> {
+        self.exec_hart
+    }
+
+    /// Read one DMI register against a slice of harts (`parked_mask` bit `h` = 1
+    /// marks Hart `h` as `unavailable` per ADR-0006 §3.3.3).
+    pub fn dmi_read_harts(&mut self, harts: &mut [RiscvCore], parked_mask: u32, addr: u8) -> u32 {
+        let mut refs: Vec<&mut RiscvCore> = harts.iter_mut().collect();
+        self.dmi_read_refs(&mut refs, parked_mask, addr)
+    }
+
+    pub fn dmi_read_refs(
+        &mut self,
+        harts: &mut [&mut RiscvCore],
+        parked_mask: u32,
+        addr: u8,
+    ) -> u32 {
+        if !self.dmactive {
+            return 0;
+        }
+        match addr & 0x7f {
+            addr @ DATA0..=0x07 => match self.data_slot(addr) {
+                Some(index) => {
+                    let value = self.data[index];
+                    self.buffer_access_refs(harts, parked_mask, index as u32);
+                    value
+                }
+                None => 0,
+            },
+            DMCONTROL => self.read_dmcontrol(),
+            DMSTATUS => self.read_dmstatus_refs(harts, parked_mask),
+            HARTINFO => self.read_hartinfo(),
+            HAWINDOWSEL => 0,
+            HAWINDOW => self.hawindow,
+            ABSTRACTCS => self.read_abstractcs(),
+            COMMAND => 0,
+            ABSTRACTAUTO => self.abstractauto,
+            addr @ PROGBUF0..=PROGBUF_LAST => {
+                let index = usize::from(addr - PROGBUF0);
+                let value = self.progbuf[index];
+                self.buffer_access_refs(harts, parked_mask, 16 + index as u32);
+                value
+            }
+            SBCS => self.sba.read_cs(),
+            addr @ (SBADDRESS0 | SBADDRESS1) => self.sba.read_address(addr),
+            addr @ (SBDATA0 | SBDATA1) => self.sba.read_data(addr),
+            HALTSUM0 => self.read_haltsum0_refs(harts, parked_mask),
+            _ => 0,
         }
     }
 
@@ -128,35 +232,60 @@ impl DebugModule {
     /// access the same way: the value is sampled first, and `sbcs.sbbusy`
     /// then stays set until [`Self::complete_sba_access`].
     pub fn dmi_read(&mut self, hart: &mut RiscvCore, addr: u8) -> u32 {
-        if !self.dmactive {
-            return 0;
+        self.dmi_read_harts(std::slice::from_mut(hart), 0, addr)
+    }
+
+    /// Write one DMI register against a slice of harts (`parked_mask` bit `h` = 1
+    /// marks Hart `h` as `unavailable` per ADR-0006 §3.3.3).
+    pub fn dmi_write_harts(
+        &mut self,
+        harts: &mut [RiscvCore],
+        parked_mask: u32,
+        addr: u8,
+        value: u32,
+    ) {
+        let mut refs: Vec<&mut RiscvCore> = harts.iter_mut().collect();
+        self.dmi_write_refs(&mut refs, parked_mask, addr, value);
+    }
+
+    pub fn dmi_write_refs(
+        &mut self,
+        harts: &mut [&mut RiscvCore],
+        parked_mask: u32,
+        addr: u8,
+        value: u32,
+    ) {
+        let addr = addr & 0x7f;
+        if addr == DMCONTROL {
+            self.write_dmcontrol_refs(harts, parked_mask, value);
+            return;
         }
-        match addr & 0x7f {
-            addr @ DATA0..=0x07 => match self.data_slot(addr) {
-                Some(index) => {
-                    let value = self.data[index];
-                    self.buffer_access(hart, index as u32);
-                    value
+        if !self.dmactive {
+            return;
+        }
+        match addr {
+            addr @ DATA0..=0x07 => self.write_data_refs(harts, parked_mask, addr, value),
+            HAWINDOWSEL => {} // hardwired 0 for MAX_SMP_HARTS = 32
+            HAWINDOW => self.hawindow = value,
+            ABSTRACTCS => {
+                if self.busy_error() {
+                    return;
                 }
-                None => 0,
-            },
-            DMCONTROL => self.read_dmcontrol(),
-            DMSTATUS => self.read_dmstatus(hart),
-            HARTINFO => self.read_hartinfo(),
-            ABSTRACTCS => self.read_abstractcs(),
-            COMMAND => 0,
-            ABSTRACTAUTO => self.abstractauto,
-            addr @ PROGBUF0..=PROGBUF_LAST => {
-                let index = usize::from(addr - PROGBUF0);
-                let value = self.progbuf[index];
-                self.buffer_access(hart, 16 + index as u32);
-                value
+                // §3.14 `cmderr` is R/W1C. §1.3.3 leaves a partial write
+                // undefined. This module clears each bit that is written 1,
+                // which is Spike's behavior. `relaxedpriv` is hardwired 0.
+                let clear = ((value >> 8) & 0b111) as u8;
+                self.cmderr &= !clear;
             }
-            SBCS => self.sba.read_cs(),
-            addr @ (SBADDRESS0 | SBADDRESS1) => self.sba.read_address(addr),
-            addr @ (SBDATA0 | SBDATA1) => self.sba.read_data(addr),
-            HALTSUM0 => self.read_haltsum0(hart),
-            _ => 0,
+            COMMAND => self.write_command_refs(harts, parked_mask, value),
+            ABSTRACTAUTO => self.write_abstractauto(value),
+            addr @ PROGBUF0..=PROGBUF_LAST => {
+                self.write_progbuf_refs(harts, parked_mask, addr, value)
+            }
+            SBCS => self.sba.write_cs(value),
+            addr @ (SBADDRESS0 | SBADDRESS1) => self.sba.write_address(addr, value),
+            addr @ (SBDATA0 | SBDATA1) => self.sba.write_data(addr, value),
+            _ => {}
         }
     }
 
@@ -170,57 +299,42 @@ impl DebugModule {
     /// command (`abstractauto`). An SBA write updates `sbaddress` or `sbdata`
     /// and can start a bus access.
     pub fn dmi_write(&mut self, hart: &mut RiscvCore, addr: u8, value: u32) {
-        let addr = addr & 0x7f;
-        if addr == DMCONTROL {
-            self.write_dmcontrol(hart, value);
-            return;
-        }
-        if !self.dmactive {
-            return;
-        }
-        match addr {
-            addr @ DATA0..=0x07 => self.write_data(hart, addr, value),
-            ABSTRACTCS => {
-                if self.busy_error() {
-                    return;
-                }
-                // §3.14 `cmderr` is R/W1C. §1.3.3 leaves a partial write
-                // undefined. This module clears each bit that is written 1,
-                // which is Spike's behavior. `relaxedpriv` is hardwired 0.
-                let clear = ((value >> 8) & 0b111) as u8;
-                self.cmderr &= !clear;
-            }
-            COMMAND => self.write_command(hart, value),
-            ABSTRACTAUTO => self.write_abstractauto(value),
-            addr @ PROGBUF0..=PROGBUF_LAST => self.write_progbuf(hart, addr, value),
-            SBCS => self.sba.write_cs(value),
-            addr @ (SBADDRESS0 | SBADDRESS1) => self.sba.write_address(addr, value),
-            addr @ (SBDATA0 | SBDATA1) => self.sba.write_data(addr, value),
-            _ => {}
-        }
+        self.dmi_write_harts(std::slice::from_mut(hart), 0, addr, value);
     }
 
     /// Stage a `data` write, then let `abstractauto` decide whether to start
     /// the last command. A busy access stages nothing.
-    fn write_data(&mut self, hart: &mut RiscvCore, addr: u8, value: u32) {
+    fn write_data_refs(
+        &mut self,
+        harts: &mut [&mut RiscvCore],
+        parked_mask: u32,
+        addr: u8,
+        value: u32,
+    ) {
         if self.busy_error() {
             return;
         }
         if let Some(index) = self.data_slot(addr) {
             self.data[index] = value;
-            self.buffer_access(hart, index as u32);
+            self.buffer_access_refs(harts, parked_mask, index as u32);
         }
     }
 
     /// Stage a `progbuf` write, then let `abstractauto` decide whether to
     /// start the last command. A busy access stages nothing.
-    fn write_progbuf(&mut self, hart: &mut RiscvCore, addr: u8, value: u32) {
+    fn write_progbuf_refs(
+        &mut self,
+        harts: &mut [&mut RiscvCore],
+        parked_mask: u32,
+        addr: u8,
+        value: u32,
+    ) {
         if self.busy_error() {
             return;
         }
         let index = usize::from(addr - PROGBUF0);
         self.progbuf[index] = value;
-        self.buffer_access(hart, 16 + index as u32);
+        self.buffer_access_refs(harts, parked_mask, 16 + index as u32);
     }
 
     /// `abstractauto`: only the implemented bits are writable, and a busy
@@ -246,12 +360,12 @@ impl DebugModule {
     /// Tail of a `data` or `progbuf` access. `bit` is the `abstractauto` bit
     /// that selects this register. A busy access is an error and never starts
     /// a command. A nonzero `cmderr` also suppresses it.
-    fn buffer_access(&mut self, hart: &mut RiscvCore, bit: u32) {
+    fn buffer_access_refs(&mut self, harts: &mut [&mut RiscvCore], parked_mask: u32, bit: u32) {
         if self.busy_error() || self.abstractauto & (1 << bit) == 0 || self.cmderr != 0 {
             return;
         }
         if let Some(command) = self.last_command {
-            self.run_command(hart, command);
+            self.run_command_refs(harts, parked_mask, command);
         }
     }
 
@@ -275,48 +389,69 @@ impl DebugModule {
         self.exec.is_some()
     }
 
-    fn write_dmcontrol(&mut self, hart: &mut RiscvCore, value: u32) {
+    fn write_dmcontrol_refs(&mut self, harts: &mut [&mut RiscvCore], parked_mask: u32, value: u32) {
         let active = value & DMACTIVE != 0;
         if !active {
             if self.dmactive {
-                self.reset_module(hart);
+                self.reset_module_refs(harts);
             }
             return;
         }
         self.dmactive = true;
         // Writes of haltreq, resumereq, and ackhavereset apply to the new
-        // hartsel (§3.14).
+        // selected hart set (§3.14).
         self.hartsel = hartsel_of(value) & 0x000f_ffff;
+        self.hasel = (value & HASEL) != 0;
+        let selected = self.selected_harts();
         let haltreq = value & HALTREQ != 0;
-        if self.hartsel == 0 {
-            self.set_haltreq(hart, haltreq);
-        }
-        if value & ACKHAVERESET != 0 && self.hartsel == 0 {
-            self.havereset = false;
-        }
-        // resumereq is ignored when haltreq is set after this same write.
-        // The call below sees the previous ndmreset. The new ndmreset bit
-        // is stored after that judgment (Debug Spec 1.0 §3.14). A resume
-        // cannot preempt an unfinished command: the command's completion or
-        // error must be visible first.
-        if value & RESUMEREQ != 0 && !haltreq && !self.busy() {
-            self.resume_selected(hart);
+        let ackhavereset = value & ACKHAVERESET != 0;
+        let resumereq = value & RESUMEREQ != 0;
+        for h in selected {
+            if h >= self.num_harts {
+                continue;
+            }
+            let idx = h as usize;
+            self.haltreq[idx] = haltreq;
+            if let Some(hart) = harts.get_mut(idx) {
+                hart.set_haltreq(haltreq);
+            }
+            if ackhavereset {
+                self.havereset[idx] = false;
+            }
+            // resumereq is ignored when haltreq is set after this same write.
+            // Uses the previous ndmreset bit (Debug Spec 1.0 §3.14).
+            if resumereq && !haltreq && !self.busy() {
+                self.resumeack[idx] = false;
+                if !self.ndmreset && !Self::is_parked(parked_mask, h) {
+                    if let Some(hart) = harts.get_mut(idx) {
+                        if hart.in_debug_mode() {
+                            hart.debug_resume();
+                            self.resumeack[idx] = true;
+                        }
+                    }
+                }
+            }
         }
         let ndmreset = value & NDMRESET != 0;
-        if ndmreset && !self.ndmreset && self.exec.take().is_some() && self.cmderr == 0 {
-            // A non-DM reset aborts the active command. The buffer, data and
-            // autoexec bits survive.
-            self.cmderr = abstract_cmd::CMDERR_HALT_RESUME;
+        if ndmreset && !self.ndmreset && self.exec.take().is_some() {
+            self.exec_hart = None;
+            if self.cmderr == 0 {
+                // A non-DM reset aborts the active command. The buffer, data and
+                // autoexec bits survive.
+                self.cmderr = abstract_cmd::CMDERR_HALT_RESUME;
+            }
         }
         self.ndmreset = ndmreset;
     }
 
-    fn reset_module(&mut self, hart: &mut RiscvCore) {
+    fn reset_module_refs(&mut self, harts: &mut [&mut RiscvCore]) {
         // `version` and `datacount` are implementation identity, not DM
         // state. `dmactive` 1-to-0 does not change them, and it does not
         // clear `havereset` (that stays the pre-reset behavior).
         self.dmactive = false;
         self.hartsel = 0;
+        self.hasel = false;
+        self.hawindow = 0;
         self.ndmreset = false;
         self.cmderr = 0;
         self.data = [0; 4];
@@ -325,8 +460,12 @@ impl DebugModule {
         self.last_command = None;
         self.sba = SbaState::default();
         self.exec = None;
-        self.resumeack = true;
-        self.set_haltreq(hart, false);
+        self.exec_hart = None;
+        self.resumeack = [true; MAX_SMP_HARTS];
+        self.haltreq = [false; MAX_SMP_HARTS];
+        for hart in harts.iter_mut().take(self.num_harts as usize) {
+            hart.set_haltreq(false);
+        }
     }
 
     /// `data0` is DMI `0x04`. A register at or above `datacount` is absent.
@@ -339,35 +478,18 @@ impl DebugModule {
         }
     }
 
-    fn resume_selected(&mut self, hart: &mut RiscvCore) {
-        // Debug Spec 1.0 §3.5 and dm_registers.xml `dmcontrol.resumereq`:
-        // writing 1 clears the resume ack of each selected hart. hartsel
-        // other than 0 does not touch hart 0. The ack is set again only
-        // after an actual resume completes, before dmi_write returns.
-        // A hart under the previous ndmreset is unavailable, not halted
-        // (§3.2, §3.4), so that bit blocks the resume after the clear.
-        if self.hartsel != 0 {
-            return;
-        }
-        self.resumeack = false;
-        if self.ndmreset {
-            return;
-        }
-        if hart.in_debug_mode() {
-            hart.debug_resume();
-            self.resumeack = true;
-        }
-    }
-
     fn read_dmcontrol(&self) -> u32 {
         let mut value = hartsel_field(self.hartsel) | DMACTIVE;
+        if self.hasel {
+            value |= HASEL;
+        }
         if self.ndmreset {
             value |= NDMRESET;
         }
         value
     }
 
-    fn read_dmstatus(&self, hart: &RiscvCore) -> u32 {
+    fn read_dmstatus_refs(&self, harts: &[&mut RiscvCore], parked_mask: u32) -> u32 {
         // version is 3, authenticated is 1, impebreak is 1. authbusy,
         // hasresethaltreq, confstrptrvalid, and stickyunavail stay 0. The U5
         // mutation reports 4.
@@ -375,24 +497,92 @@ impl DebugModule {
         if self.ndmreset {
             value |= 1 << 24;
         }
-        if self.hartsel == 0 {
-            if self.havereset {
-                value |= (1 << 19) | (1 << 18);
+        let selected = self.selected_harts();
+        let mut any_halted = false;
+        let mut all_halted = !selected.is_empty();
+        let mut any_running = false;
+        let mut all_running = !selected.is_empty();
+        let mut any_unavail = false;
+        let mut all_unavail = !selected.is_empty();
+        let mut any_nonexistent = false;
+        let mut all_nonexistent = !selected.is_empty();
+        let mut any_resumeack = false;
+        let mut all_resumeack = !selected.is_empty();
+        let mut any_havereset = false;
+        let mut all_havereset = !selected.is_empty();
+
+        for h in selected {
+            if h >= self.num_harts {
+                any_nonexistent = true;
+                all_halted = false;
+                all_running = false;
+                all_unavail = false;
+                all_resumeack = false;
+                all_havereset = false;
+                continue;
             }
-            if self.resumeack {
-                value |= (1 << 17) | (1 << 16);
-            }
-            // Exactly one of nonexistent, unavailable, running, halted (§3.4).
-            // An unavailable hart is not halted (§3.14).
-            if self.ndmreset {
-                value |= (1 << 13) | (1 << 12);
-            } else if self.hart_halted(hart) {
-                value |= (1 << 9) | (1 << 8);
+            all_nonexistent = false;
+            let idx = h as usize;
+            if self.havereset[idx] {
+                any_havereset = true;
             } else {
-                value |= (1 << 11) | (1 << 10);
+                all_havereset = false;
             }
-        } else {
-            value |= (1 << 15) | (1 << 14);
+            if self.resumeack[idx] {
+                any_resumeack = true;
+            } else {
+                all_resumeack = false;
+            }
+            if self.ndmreset || Self::is_parked(parked_mask, h) {
+                any_unavail = true;
+                all_halted = false;
+                all_running = false;
+            } else if harts.get(idx).is_some_and(|h| h.in_debug_mode()) {
+                any_halted = true;
+                all_running = false;
+                all_unavail = false;
+            } else {
+                any_running = true;
+                all_halted = false;
+                all_unavail = false;
+            }
+        }
+
+        if any_havereset {
+            value |= 1 << 18;
+        }
+        if all_havereset {
+            value |= 1 << 19;
+        }
+        if any_resumeack {
+            value |= 1 << 16;
+        }
+        if all_resumeack {
+            value |= 1 << 17;
+        }
+        if any_nonexistent {
+            value |= 1 << 14;
+        }
+        if all_nonexistent {
+            value |= 1 << 15;
+        }
+        if any_unavail {
+            value |= 1 << 12;
+        }
+        if all_unavail {
+            value |= 1 << 13;
+        }
+        if any_running {
+            value |= 1 << 10;
+        }
+        if all_running {
+            value |= 1 << 11;
+        }
+        if any_halted {
+            value |= 1 << 8;
+        }
+        if all_halted {
+            value |= 1 << 9;
         }
         value
     }
@@ -400,7 +590,7 @@ impl DebugModule {
     fn read_hartinfo(&self) -> u32 {
         // nscratch = 2 at bits 23:20. dataaccess, datasize, and dataaddr are 0.
         // No CSR shadows data0–data3 (§3.14).
-        if self.hartsel == 0 {
+        if self.hartsel < self.num_harts {
             2 << 20
         } else {
             0
@@ -416,27 +606,44 @@ impl DebugModule {
             | u32::from(self.datacount)
     }
 
-    fn read_haltsum0(&self, hart: &RiscvCore) -> u32 {
-        // The LSB is the halt status of hart {hartsel[19:5], 5'b0} (§3.14).
-        // Only hart 0 exists, and an unavailable hart is not halted.
-        if self.hartsel < 32 && self.hart_halted(hart) {
-            1
-        } else {
-            0
+    fn read_haltsum0_refs(&self, harts: &[&mut RiscvCore], parked_mask: u32) -> u32 {
+        // Window anchored at `{hartsel[19:5], 5'b0}` (§3.14). With MAX_SMP_HARTS = 32,
+        // `hartsel >= 32` reads as 0.
+        if self.hartsel >= (MAX_SMP_HARTS as u32) || self.ndmreset {
+            return 0;
         }
-    }
-
-    fn hart_halted(&self, hart: &RiscvCore) -> bool {
-        hart.in_debug_mode() && !self.ndmreset
+        let mut sum = 0u32;
+        let limit = (self.num_harts as usize).min(harts.len());
+        for (h, hart) in harts.iter().enumerate().take(limit) {
+            if !Self::is_parked(parked_mask, h as u32) && hart.in_debug_mode() {
+                sum |= 1u32 << h;
+            }
+        }
+        sum
     }
 
     pub(crate) fn set_haltreq(&mut self, hart: &mut RiscvCore, haltreq: bool) {
-        self.haltreq = haltreq;
-        self.apply_haltreq(hart);
+        self.set_haltreq_for_hart(hart.hart_id(), hart, haltreq);
+    }
+
+    pub(crate) fn set_haltreq_for_hart(
+        &mut self,
+        hart_id: u32,
+        hart: &mut RiscvCore,
+        haltreq: bool,
+    ) {
+        let idx = hart_id as usize;
+        if idx < MAX_SMP_HARTS {
+            self.haltreq[idx] = haltreq;
+        }
+        hart.set_haltreq(haltreq);
     }
 
     pub(crate) fn apply_haltreq(&self, hart: &mut RiscvCore) {
-        hart.set_haltreq(self.haltreq);
+        let idx = hart.hart_id() as usize;
+        if idx < MAX_SMP_HARTS {
+            hart.set_haltreq(self.haltreq[idx]);
+        }
     }
 
     pub(crate) fn terminal_write_allowed(&self, addr: u8, value: u32) -> bool {
@@ -453,11 +660,13 @@ impl DebugModule {
         self.ndmreset
     }
 
-    /// Debug Spec 1.0 §3.2. The selected hart has come out of reset.
+    /// Debug Spec 1.0 §3.2. All harts have come out of reset.
     /// `havereset` sticks until `ackhavereset`. Called by the Machine when
     /// `ndmreset` falls after the reload, not by [`Self::dmi_write`].
     pub(crate) fn note_reset_release(&mut self) {
-        self.havereset = true;
+        for h in 0..(self.num_harts as usize) {
+            self.havereset[h] = true;
+        }
     }
 }
 
@@ -511,6 +720,10 @@ pub(crate) fn u5_discovery(version: Option<&str>, datacount: Option<&str>) -> (u
     };
     (version, datacount)
 }
+
+#[cfg(test)]
+#[path = "m7b_tests.rs"]
+mod m7b_tests;
 
 #[cfg(test)]
 mod tests {

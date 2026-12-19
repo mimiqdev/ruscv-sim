@@ -1115,6 +1115,12 @@ pub trait IsaExtension: Any + Send + Sync + fmt::Debug {
         None
     }
 
+    /// Returns `true` when executing this instruction yields the remainder of
+    /// the executing hart's SMP scheduling slice under `num_harts > 1` (ADR-0006 §3.4.2).
+    fn yields_smp_slice(&self, _instr: ExtensionInstruction) -> bool {
+        false
+    }
+
     /// Executes one matched instruction inside the Hart's staged transition boundary.
     fn execute(
         &self,
@@ -1613,6 +1619,27 @@ impl ExtensionRegistry {
         }
         let matched = self.lookup_instruction(raw, length_bytes)?;
         self.lower_fast_matched(matched, raw)
+    }
+
+    /// Returns `true` when a pre-matched extension instruction yields the
+    /// remainder of the executing hart's SMP slice under `num_harts > 1`.
+    #[inline]
+    pub(crate) fn yields_smp_slice_matched(&self, matched: MatchedExtension, raw: u32) -> bool {
+        self.extensions[matched.ext_index].yields_smp_slice(ExtensionInstruction {
+            raw,
+            length: matched.claim.length,
+            claim_index: matched.claim_index,
+        })
+    }
+
+    /// Returns `true` when an extension instruction matching `(raw, length_bytes)`
+    /// yields the remainder of the executing hart's SMP slice under `num_harts > 1`.
+    #[inline]
+    pub(crate) fn yields_smp_slice(&self, raw: u32, length_bytes: u8) -> bool {
+        let Some(matched) = self.lookup_instruction(raw, length_bytes) else {
+            return false;
+        };
+        self.yields_smp_slice_matched(matched, raw)
     }
 
     /// Returns `true` when a pre-matched extension instruction is eligible for in-batch
