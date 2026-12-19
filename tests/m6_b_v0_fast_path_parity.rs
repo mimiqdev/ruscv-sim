@@ -234,6 +234,37 @@ fn build_elf_two_segments(seg0: &[u32], seg1: &[u32]) -> Vec<u8> {
     elf
 }
 
+struct CommitRecord<'a> {
+    priv_level: u8,
+    pc: u64,
+    tail: &'a str,
+}
+
+fn parse_commit_line(line: &str) -> CommitRecord<'_> {
+    let rest = line
+        .strip_prefix("core   0: ")
+        .unwrap_or_else(|| panic!("unexpected commit-log line prefix: {line}"));
+    let (priv_str, rest) = rest
+        .split_once(' ')
+        .unwrap_or_else(|| panic!("missing privilege field in commit-log line: {line}"));
+    let priv_level: u8 = priv_str.parse().unwrap_or_else(|e| {
+        panic!("invalid privilege '{priv_str}' in commit-log line: {line}: {e}")
+    });
+    let (pc_str, tail) = rest
+        .split_once(' ')
+        .unwrap_or_else(|| panic!("missing pc field in commit-log line: {line}"));
+    let pc_hex = pc_str
+        .strip_prefix("0x")
+        .unwrap_or_else(|| panic!("expected 0x-prefixed pc '{pc_str}' in commit-log line: {line}"));
+    let pc = u64::from_str_radix(pc_hex, 16)
+        .unwrap_or_else(|e| panic!("invalid pc '{pc_str}' in commit-log line: {line}: {e}"));
+    CommitRecord {
+        priv_level,
+        pc,
+        tail,
+    }
+}
+
 fn parse_summary_u64(stdout: &str, prefix: &str) -> u64 {
     stdout
         .lines()
@@ -268,6 +299,7 @@ fn m6b_public_elf_inhibit_and_event_fence_parity() {
     push_li64(&mut u_code, 12, u_data2);
     u_code.push(addi(8, 0, 0));
     u_code.push(addi(6, 0, u_iters as i32));
+    let u_loop_pc = U_BASE + (u_code.len() as u64) * 4;
     u_code.push(addi(8, 8, 2));
     u_code.push(sd(8, 11, 0));
     u_code.push(sd(8, 12, 0));
@@ -344,6 +376,7 @@ fn m6b_public_elf_inhibit_and_event_fence_parity() {
     code.push(ori(29, 29, 3));
     code.push(sd(29, 28, 0));
     code.push(jal(0, 0));
+    let trap_mepc_read_pc = RAM_BASE + (code.len() as u64) * 4;
     code.push(csrr(27, machine::MEPC));
     emit_assert_reg_eq(&mut code, 27, expected_ecall_pc, 0x05);
     emit_assert_reg_eq(&mut code, 7, expected_x7, 0x07);
@@ -369,6 +402,7 @@ fn m6b_public_elf_inhibit_and_event_fence_parity() {
     push_li64(&mut code, 12, s_data2);
     code.push(addi(13, 0, 0));
     code.push(addi(6, 0, s_iters as i32));
+    let s_loop_pc = RAM_BASE + (code.len() as u64) * 4;
     code.push(addi(13, 13, 3));
     code.push(sd(13, 11, 0));
     code.push(sd(13, 12, 0));
@@ -476,23 +510,67 @@ fn m6b_public_elf_inhibit_and_event_fence_parity() {
     assert_eq!(stats["pmp"]["superpage_4k_span_clips"].as_u64(), Some(0));
 
     let log_text = std::fs::read_to_string(&log_path).unwrap();
-    let log_lines = log_text.lines().count() as u64;
+    let records: Vec<CommitRecord<'_>> = log_text.lines().map(parse_commit_line).collect();
     assert_eq!(
         stats["total_retired_instructions"].as_u64(),
-        Some(log_lines),
+        Some(records.len() as u64),
         "fast-path host-retired instructions must equal --log-commits count"
     );
-    assert!(
-        log_text.contains(&format!("0x{:016x}", RAM_BASE + s_off)),
-        "expected S-mode entry PC in --log-commits trace"
+    let s_entry_pc = RAM_BASE + s_off;
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r.priv_level == 1 && r.pc == s_entry_pc)
+            .count(),
+        1,
+        "expected S-mode (priv=1) to retire entry PC {s_entry_pc:#018x} exactly once"
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r.priv_level == 1 && r.pc == s_loop_pc)
+            .count(),
+        s_iters as usize,
+        "expected S-mode (priv=1) to retire loop PC {s_loop_pc:#018x} {s_iters} times"
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r.priv_level == 0 && r.pc == U_BASE)
+            .count(),
+        1,
+        "expected U-mode (priv=0) to retire entry PC {U_BASE:#018x} exactly once"
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r.priv_level == 0 && r.pc == u_loop_pc)
+            .count(),
+        u_iters as usize,
+        "expected U-mode (priv=0) to retire loop PC {u_loop_pc:#018x} {u_iters} times"
     );
     assert!(
-        log_text.contains(&format!("0x{U_BASE:016x}")),
-        "expected U-mode entry PC in --log-commits trace"
+        !records.iter().any(|r| r.pc == expected_ecall_pc),
+        "trapping U-mode ecall at {expected_ecall_pc:#018x} must not appear as a retired instruction"
     );
+    // Trap metadata verification (not a retired ecall): M-mode handler reads mepc == expected_ecall_pc.
+    let expected_mepc_hex = format!("0x{expected_ecall_pc:016x}");
+    let mepc_read_records: Vec<&CommitRecord<'_>> = records
+        .iter()
+        .filter(|r| r.priv_level == 3 && r.pc == trap_mepc_read_pc)
+        .collect();
+    assert_eq!(
+        mepc_read_records.len(),
+        1,
+        "expected M-mode (priv=3) trap handler mepc read at {trap_mepc_read_pc:#018x} exactly once"
+    );
+    let mepc_tokens: Vec<&str> = mepc_read_records[0].tail.split_whitespace().collect();
     assert!(
-        log_text.contains(&format!("0x{expected_ecall_pc:016x}")),
-        "expected U-mode ecall PC in --log-commits trace"
+        mepc_tokens
+            .windows(2)
+            .any(|w| w[0] == "x27" && w[1] == expected_mepc_hex),
+        "trap metadata verification failed: M-mode csrr x27, mepc at {trap_mepc_read_pc:#018x} did not report {expected_mepc_hex}: '{}'",
+        mepc_read_records[0].tail
     );
 
     // Negative control ELF: active EVENT_FENCE rejects fast batching.

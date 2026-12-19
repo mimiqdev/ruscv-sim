@@ -1440,6 +1440,93 @@ fn m6b_pt_page_at_end_of_ram_tail_store_does_not_attribute_pmp_clip() {
 }
 
 #[test]
+fn m6b_pmp_4k_napot_clips_superpage_and_records_diagnostics() {
+    // Positive diagnostic control: a genuine 4 KiB NAPOT PMP entry inside a translated
+    // 2 MiB Sv39 superpage narrows store, load, and fetch mini-TLB spans to 4 KiB,
+    // preserving full fast-vs-single-step parity while incrementing both
+    // `pmp.superpage_4k_span_clips` and `pmp.mini_tlb_4k_inserts`.
+    let s_off = 0x200u64;
+    let root_pa = RAM_BASE + 0x2000;
+    let l1_pa = RAM_BASE + 0x3000;
+    let narrow_page_pa = RAM_BASE + 0x10_0000;
+    let stub_off = 0x10u64;
+    let stub_pa = narrow_page_pa + stub_off;
+
+    let mut code: Vec<u32> = Vec::new();
+    // PMP0: 4 KiB NAPOT covering [narrow_page_pa, narrow_page_pa + 0x1000), RWX.
+    push_li64(&mut code, 5, napot_addr(narrow_page_pa, 0x1000));
+    code.push(csrw(machine::PMPADDR0, 5));
+    // PMP1: allow-all NAPOT, RWX.
+    push_li64(&mut code, 5, ALLOW_ALL_NAPOT);
+    code.push(csrw(machine::PMPADDR0 + 1, 5));
+    // PMPCFG0: entry0 = 0x1F (NAPOT|RWX), entry1 = 0x1F (NAPOT|RWX).
+    push_li64(&mut code, 5, 0x1F1Fu64);
+    code.push(csrw(machine::PMPCFG0, 5));
+
+    // Write tiny fetch stub at narrow_page_pa + stub_off before enabling Sv39.
+    push_li64(&mut code, 10, stub_pa);
+    push_li64(&mut code, 5, u64::from(addi(14, 0, 77)));
+    code.push(sw(5, 10, 0));
+    push_li64(&mut code, 5, u64::from(ebreak()));
+    code.push(sw(5, 10, 4));
+    push_li64(&mut code, 5, u64::from(jal(0, 0)));
+    code.push(sw(5, 10, 8));
+
+    // Sv39: L2[2] -> non-leaf L1; L1[0] -> 2 MiB leaf [0x8000_0000, 0x8020_0000).
+    push_li64(&mut code, 10, root_pa);
+    push_li64(&mut code, 5, ((l1_pa >> 12) << 10) | flags::V);
+    code.push(sd(5, 10, 2 * 8));
+    push_li64(&mut code, 10, l1_pa);
+    push_li64(
+        &mut code,
+        5,
+        ((RAM_BASE >> 12) << 10) | flags::V | flags::R | flags::W | flags::X | flags::A | flags::D,
+    );
+    code.push(sd(5, 10, 0));
+    push_li64(&mut code, 5, (SATP_MODE_SV39 << 60) | (root_pa >> 12));
+    code.push(csrw(supervisor::SATP, 5));
+    code.push(sfence_vma());
+    code.push(addi(5, 0, 0b101));
+    code.push(csrw(machine::MCOUNTINHIBIT, 5));
+    push_li64(&mut code, 5, 1u64 << 11); // MPP = S
+    code.push(csrw(machine::MSTATUS, 5));
+    push_li64(&mut code, 5, RAM_BASE + s_off);
+    code.push(csrw(machine::MEPC, 5));
+    code.push(mret());
+
+    assert!(code.len() * 4 <= s_off as usize);
+    code.resize(s_off as usize / 4, addi(0, 0, 0));
+    push_li64(&mut code, 11, narrow_page_pa);
+    code.push(addi(12, 0, 0x5AA));
+    // Each access kind warms its own SoftwareTlb slot on the first miss; the
+    // second store, second load, and jump into the stub each hit the fast-path
+    // mini-TLB miss handler and clip the 2 MiB superpage down to the 4 KiB PMP0 region.
+    code.push(sd(12, 11, 0));
+    code.push(sd(12, 11, 8));
+    code.push(ld(13, 11, 8));
+    code.push(ld(15, 11, 0));
+    code.push(enc_i(stub_off as i32, 11, 0, 0, 0x67)); // jalr x0, stub_off(x11)
+    let stop_pc = stub_pa + 4;
+
+    let (fc, fram) = new_rva23s64_core(&code);
+    let (sc, sram) = new_rva23s64_core(&code);
+    let (_, stats, fc, _) = run_fast_and_slow(fc, fram, sc, sram, 200, stop_pc);
+    assert_eq!(fc.state().regs[13], 0x5AA);
+    assert_eq!(fc.state().regs[15], 0x5AA);
+    assert_eq!(fc.state().regs[14], 77);
+    assert_eq!(
+        stats.pmp.superpage_4k_span_clips, 3,
+        "expected store, load, and fetch inside 4 KiB PMP0 region to clip the 2 MiB superpage 3 times: {:?}",
+        stats.pmp
+    );
+    assert_eq!(
+        stats.pmp.mini_tlb_4k_inserts, 3,
+        "expected store, load, and fetch inside 4 KiB PMP0 region to record 3 mini-TLB 4 KiB inserts: {:?}",
+        stats.pmp
+    );
+}
+
+#[test]
 fn m6b_owned_machine_mtime_and_cycle_parity() {
     // Machine-level modeled-time (`mtime`) and turn-count parity via `OwnedMachine`
     // for RVA23S64 V=0 with mcountinhibit.CY|IR and uniform allow-all PMP.
