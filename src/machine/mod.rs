@@ -677,6 +677,10 @@ pub struct MachineTurn {
     /// configured virtual deadline (ADR-0004 §7.2).
     #[cfg(feature = "capi")]
     wake_blocked: bool,
+    /// True when this boundary delivered a pending timed terminal event on a
+    /// runnable hart via a synthetic `StepOutcome::Waiting` transition without
+    /// entering or advancing a genuine WFI wait.
+    synthetic_terminal_boundary: bool,
     _receipt: Lease,
 }
 impl MachineTurn {
@@ -688,6 +692,11 @@ impl MachineTurn {
     #[cfg(feature = "capi")]
     pub(crate) const fn wake_blocked(&self) -> bool {
         self.wake_blocked
+    }
+    /// True when this turn is a synthetic runnable terminal-event boundary
+    /// rather than a genuine WFI wait turn.
+    pub(crate) const fn synthetic_terminal_boundary(&self) -> bool {
+        self.synthetic_terminal_boundary
     }
     /// Attach downstream reporting context and the lifecycle facts now visible
     /// after delivery, without changing the immutable completed Hart record.
@@ -1498,6 +1507,7 @@ impl Installed {
         let mut idle_stop = (false, false);
         let mut jumped = false;
         let mut on_time_unknown = false;
+        let mut synthetic_terminal_boundary = false;
         #[cfg(feature = "capi")]
         let mut wake_blocked = false;
         // Whether a boundary sync moved committed time during this exchange,
@@ -1516,9 +1526,11 @@ impl Installed {
             }
             if self.pending_terminal_event {
                 self.pending_terminal_event = false;
+                synthetic_terminal_boundary = !self.core.is_wfi_waiting();
                 break self.waiting_transition();
             }
             if self.has_custom_devices {
+                let was_wfi_waiting = self.core.is_wfi_waiting();
                 let now_vtime = self.platform.read_virtual_time()?;
                 if let Some((failure, is_unknown)) = self.admit_due_events_or_failure(now_vtime)? {
                     on_time_unknown = is_unknown;
@@ -1526,6 +1538,7 @@ impl Installed {
                 }
                 if self.pending_terminal_event {
                     self.pending_terminal_event = false;
+                    synthetic_terminal_boundary = !was_wfi_waiting;
                     break self.waiting_transition();
                 }
             }
@@ -1853,6 +1866,7 @@ impl Installed {
             },
             #[cfg(feature = "capi")]
             wake_blocked,
+            synthetic_terminal_boundary,
             _receipt: receipt,
         })
     }

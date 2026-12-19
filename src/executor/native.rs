@@ -610,7 +610,7 @@ fn run_native_loop(
         if stats_active {
             let outcome = &turn.hart().outcome;
             let waiting = matches!(outcome, StepOutcome::Waiting);
-            let terminal_boundary_only = waiting && extract_terminal_exit(turn.events()).is_some();
+            let terminal_boundary_only = turn.synthetic_terminal_boundary();
             let debug_without_turn = matches!(
                 outcome,
                 StepOutcome::DebugHalted {

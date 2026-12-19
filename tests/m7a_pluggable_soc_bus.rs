@@ -1884,7 +1884,10 @@ fn timed_terminal_events_deliver_during_wfi_settle_wait() {
         );
         drop(t2);
 
-        // Verify via public native runner (clean exit_code = 0, error = None).
+        // Verify via public native runner (clean exit_code = 0, error = None,
+        // and genuine WFI wait accounting preserved).
+        let stats_dir = tempfile::tempdir_in("target").unwrap();
+        let stats_path = stats_dir.path().join(format!("{label}-wfi-stats.json"));
         let res = load_and_run_image_with_config_and_stats(
             img,
             cfg,
@@ -1894,7 +1897,7 @@ fn timed_terminal_events_deliver_during_wfi_settle_wait() {
             false,
             None,
             None,
-            None,
+            Some(stats_path.clone()),
         )
         .unwrap();
         assert_eq!(res.exit_code, 0, "{label}: error={:?}", res.error);
@@ -1902,6 +1905,26 @@ fn timed_terminal_events_deliver_during_wfi_settle_wait() {
             res.error.is_none(),
             "{label}: unexpected error={:?}",
             res.error
+        );
+        let stats: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&stats_path).unwrap()).unwrap();
+        assert_eq!(
+            stats["execution"]["wfi_wait_turns"].as_u64(),
+            Some(1),
+            "{label}: genuine WFI wait ending in terminal event must record wfi_wait_turns == 1: {}",
+            stats["execution"]
+        );
+        assert_eq!(
+            stats["execution"]["wfi_idle_jumps"].as_u64(),
+            Some(1),
+            "{label}: expected 1 idle jump: {}",
+            stats["execution"]
+        );
+        assert_eq!(
+            stats["execution"]["wfi_idle_jump_ticks"].as_u64(),
+            Some(9),
+            "{label}: expected 9 idle jump ticks: {}",
+            stats["execution"]
         );
     }
 }
