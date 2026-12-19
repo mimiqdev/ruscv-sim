@@ -625,6 +625,9 @@ def run_once(
     return out
 
 
+U64_MAX = (1 << 64) - 1
+
+
 def _require_dict(obj: dict[str, Any], key: str, label: str) -> dict[str, Any]:
     val = obj.get(key)
     require(isinstance(val, dict), f"missing or non-object {label}.{key} in fast-path stats JSON")
@@ -634,70 +637,125 @@ def _require_dict(obj: dict[str, Any], key: str, label: str) -> dict[str, Any]:
 def _require_u64(obj: dict[str, Any], key: str, label: str) -> int:
     require(key in obj, f"missing expected diagnostic field '{label}.{key}' in fast-path stats JSON")
     val = obj[key]
+    if not isinstance(val, int) or isinstance(val, bool):
+        raise RuntimeError(
+            f"expected u64 integer (0..={U64_MAX}) for '{label}.{key}' in fast-path stats JSON, got {type(val).__name__}"
+        )
+    if val < 0 or val > U64_MAX:
+        raise RuntimeError(
+            f"expected u64 integer (0..={U64_MAX}) for '{label}.{key}' in fast-path stats JSON, got out-of-range int ({val.bit_length()} bits)"
+        )
+    return val
+
+
+def _require_bool(obj: dict[str, Any], key: str, label: str) -> bool:
+    require(key in obj, f"missing expected diagnostic field '{label}.{key}' in fast-path stats JSON")
+    val = obj[key]
     require(
-        isinstance(val, int) and not isinstance(val, bool) and val >= 0,
-        f"expected non-negative integer for '{label}.{key}' in fast-path stats JSON, got {type(val).__name__}",
+        isinstance(val, bool),
+        f"expected boolean for '{label}.{key}' in fast-path stats JSON, got {type(val).__name__}",
     )
     return val
 
 
+def _validate_u64_group(
+    stats: dict[str, Any],
+    group_key: str,
+    required_keys: tuple[str, ...],
+) -> dict[str, Any]:
+    grp = _require_dict(stats, group_key, "stats")
+    label = f"stats.{group_key}"
+    for key in required_keys:
+        _require_u64(grp, key, label)
+    for key in grp:
+        _require_u64(grp, key, label)
+    return grp
+
+
 def validate_stats_json(stats: Any, expected_cycles: int) -> None:
     require(isinstance(stats, dict), f"fast-path stats JSON root must be an object, got {type(stats).__name__}")
+    schema_version = _require_u64(stats, "schema_version", "stats")
+    require(schema_version == 1, f"unsupported fast-path stats schema_version {schema_version} (expected 1)")
     total_batch_requests = _require_u64(stats, "total_batch_requests", "stats")
-    _require_u64(stats, "total_retired_instructions", "stats")
     for key in (
+        "fp_retries",
+        "extension_calls",
+        "extension_call_bailouts",
+        "pending_interrupt_stops",
+        "secondary_hpm_event_fence_co_occurring",
         "v1_coincident_hpm_cy_ir",
         "v1_coincident_hpm_event_fence",
         "v1_coincident_pending_interrupt",
+        "fast_blocks_built",
+        "fast_ops_built",
+        "execution_result_cycles",
+        "total_retired_instructions",
     ):
         _require_u64(stats, key, "stats")
+    require(
+        stats["execution_result_cycles"] == expected_cycles,
+        f"execution_result_cycles {stats['execution_result_cycles']} != cycles {expected_cycles}",
+    )
 
-    bo = _require_dict(stats, "batch_outcomes", "stats")
+    bo = _validate_u64_group(
+        stats,
+        "batch_outcomes",
+        (
+            "admission_rejected",
+            "zero_retire_after_retry",
+            "boundary_shortened",
+            "full_limit",
+        ),
+    )
     bo_sum = (
-        _require_u64(bo, "admission_rejected", "stats.batch_outcomes")
-        + _require_u64(bo, "zero_retire_after_retry", "stats.batch_outcomes")
-        + _require_u64(bo, "boundary_shortened", "stats.batch_outcomes")
-        + _require_u64(bo, "full_limit", "stats.batch_outcomes")
+        bo["admission_rejected"]
+        + bo["zero_retire_after_retry"]
+        + bo["boundary_shortened"]
+        + bo["full_limit"]
     )
     require(bo_sum == total_batch_requests, f"batch_outcomes sum {bo_sum} != total_batch_requests {total_batch_requests}")
 
-    rr = _require_dict(stats, "admission_reject_reasons", "stats")
-    rr_keys = (
-        "virtualized",
-        "effective_data_virtualized_mprv_mpv",
-        "hpm_mcountinhibit_cy_ir",
-        "hpm_active_event_fence",
-        "pending_interrupt",
-        "observation_or_debug",
-        "unresolved_or_wfi_or_other",
+    rr = _validate_u64_group(
+        stats,
+        "admission_reject_reasons",
+        (
+            "virtualized",
+            "effective_data_virtualized_mprv_mpv",
+            "hpm_mcountinhibit_cy_ir",
+            "hpm_active_event_fence",
+            "pending_interrupt",
+            "observation_or_debug",
+            "unresolved_or_wfi_or_other",
+        ),
     )
-    for key in rr_keys:
-        _require_u64(rr, key, "stats.admission_reject_reasons")
-    for key, val in rr.items():
-        require(
-            isinstance(val, int) and not isinstance(val, bool) and val >= 0,
-            f"expected non-negative integer for 'stats.admission_reject_reasons.{key}' in fast-path stats JSON, got {type(val).__name__}",
-        )
     rr_sum = sum(rr.values())
     require(rr_sum == bo["admission_rejected"], f"admission_reject_reasons sum {rr_sum} != admission_rejected {bo['admission_rejected']}")
 
-    ex = _require_dict(stats, "execution", "stats")
-    for key in (
-        "v0_turns",
-        "v1_turns",
-        "total_completed_turns",
-        "fast_retired_instructions_v0",
-        "fast_retired_instructions_v1",
-        "single_step_turns_v0",
-        "single_step_turns_v1",
-        "single_step_retired_instructions_v0",
-        "single_step_retired_instructions_v1",
-        "v0_wall_ns",
-        "v1_wall_ns",
-        "v1_transitions_in",
-        "v1_transitions_out",
-    ):
-        _require_u64(ex, key, "stats.execution")
+    ex = _validate_u64_group(
+        stats,
+        "execution",
+        (
+            "fast_retired_instructions_v0",
+            "fast_retired_instructions_v1",
+            "single_step_turns_v0",
+            "single_step_turns_v1",
+            "single_step_retired_instructions_v0",
+            "single_step_retired_instructions_v1",
+            "single_step_traps_v0",
+            "single_step_traps_v1",
+            "wfi_wait_turns",
+            "wfi_idle_jumps",
+            "wfi_idle_jump_ticks",
+            "total_completed_turns",
+            "v0_turns",
+            "v1_turns",
+            "total_wall_ns",
+            "v0_wall_ns",
+            "v1_wall_ns",
+            "v1_transitions_in",
+            "v1_transitions_out",
+        ),
+    )
     require(ex["v0_turns"] + ex["v1_turns"] == ex["total_completed_turns"], "v0+v1 != total_completed_turns")
     require(ex["total_completed_turns"] == expected_cycles, f"total_completed_turns {ex['total_completed_turns']} != cycles {expected_cycles}")
     parts = (
@@ -707,6 +765,105 @@ def validate_stats_json(stats: Any, expected_cycles: int) -> None:
         + ex["single_step_turns_v1"]
     )
     require(parts == ex["total_completed_turns"], f"fast+single_step {parts} != total_completed_turns {ex['total_completed_turns']}")
+
+    _validate_u64_group(
+        stats,
+        "pmp",
+        (
+            "superpage_4k_span_clips",
+            "mini_tlb_4k_inserts",
+            "bare_fetch_checks",
+            "bare_data_checks",
+            "bare_denies",
+        ),
+    )
+
+    tlb = _require_dict(stats, "tlb", "stats")
+    tlb_u64_keys = (
+        "mini_tlb_misses_fetch",
+        "mini_tlb_misses_load",
+        "mini_tlb_misses_store",
+        "software_tlb_hits",
+        "software_tlb_misses",
+        "software_tlb_admissions",
+        "software_tlb_invalidations",
+        "pt_tracking_overflows",
+        "pt_pages_tracked_peak",
+    )
+    for key in tlb_u64_keys:
+        _require_u64(tlb, key, "stats.tlb")
+    _require_bool(tlb, "pt_pages_overflow_active", "stats.tlb")
+    for key in tlb:
+        if key != "pt_pages_overflow_active":
+            _require_u64(tlb, key, "stats.tlb")
+
+    _validate_u64_group(
+        stats,
+        "timer_caps",
+        (
+            "mtimecmp",
+            "stimecmp",
+            "vstimecmp",
+            "u64_max",
+            "batches_clamped_below_requested",
+            "batches_completed_at_timer_limit",
+        ),
+    )
+    _validate_u64_group(
+        stats,
+        "block_cache_invalidations",
+        (
+            "full_invalidate",
+            "page_scoped",
+            "csr_requested",
+            "smc_after_batch",
+            "write_gen_mismatch",
+            "pmp_epoch_mismatch",
+            "config_changed",
+        ),
+    )
+    _validate_u64_group(
+        stats,
+        "fast_bailout_reasons",
+        (
+            "fetch_align",
+            "fetch_tlb_miss",
+            "fetch_pmp_deny",
+            "block_build_non_fast_opcode",
+            "block_build_out_of_ram",
+            "block_build_straddle_4k",
+            "block_build_align_or_other",
+            "load_tlb_miss",
+            "load_align_or_ram",
+            "load_pmp_deny",
+            "store_tlb_miss",
+            "store_align_or_ram",
+            "store_pmp_deny",
+            "fp_not_capable",
+            "fp_compute_bail",
+            "ext_scalar_bail",
+            "ext_call_bail",
+            "ext_call_end_batch",
+            "jump_target_misaligned",
+            "smc_after_store",
+            "pt_page_store",
+            "tohost_store",
+            "internal_guard",
+        ),
+    )
+    _validate_u64_group(
+        stats,
+        "block_build_opcode_categories",
+        (
+            "system_csr_or_priv",
+            "amo",
+            "fence_i_or_cbo",
+            "fp_unsupported",
+            "ext_unclaimed_or_mem",
+            "decode_or_illegal",
+            "other",
+        ),
+    )
 
 
 def summarize(values: list[float]) -> dict[str, float]:
