@@ -299,6 +299,40 @@ impl BoardDescriptor {
         self.is_builtin_ruscv_ref_soc
     }
 
+    /// Validates the fixed ADR-0006 §6.2 contract for the built-in
+    /// `ruscv-ref-soc` board against public setter overrides.
+    pub(crate) fn validate_builtin_ruscv_ref_soc(&self) -> Result<(), String> {
+        if !self.is_builtin_ruscv_ref_soc {
+            return Ok(());
+        }
+        if self.boot_rom.is_none() {
+            return Err("ruscv-ref-soc requires a BootRom image".into());
+        }
+        if self.reset_vector != Some(super::REF_SOC_BOOT_ROM_BASE) {
+            return Err(format!(
+                "ruscv-ref-soc requires fixed reset_vector {:#018x}, got {:?}; use BoardDescriptor::custom(...) for custom reset addresses",
+                super::REF_SOC_BOOT_ROM_BASE,
+                self.reset_vector
+            ));
+        }
+        if self.fixed_ram_base != Some(super::REF_SOC_RAM_BASE) {
+            return Err(format!(
+                "ruscv-ref-soc requires fixed DRAM base {:#018x}, got {:?}; use BoardDescriptor::custom(...) for custom RAM bases",
+                super::REF_SOC_RAM_BASE,
+                self.fixed_ram_base
+            ));
+        }
+        if self.secondary_hart_reset_policy != SecondaryHartResetPolicy::SecondaryParkedAtReset {
+            return Err(
+                "ruscv-ref-soc requires SecondaryHartResetPolicy::SecondaryParkedAtReset".into(),
+            );
+        }
+        if !self.warm_reboot_on_syscon_reset {
+            return Err("ruscv-ref-soc requires warm_reboot_on_syscon_reset == true".into());
+        }
+        Ok(())
+    }
+
     /// Total number of PLIC source slots (`0` reserved; usable IDs are `1..num_sources`).
     pub fn plic_num_sources(&self) -> u32 {
         self.plic_num_sources

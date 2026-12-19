@@ -554,6 +554,7 @@ impl SystemBus {
                 last_irq_mask: 0,
             });
         } else if board.is_ruscv_ref_soc() {
+            board.validate_builtin_ruscv_ref_soc()?;
             let boot_rom_bytes = board
                 .boot_rom()
                 .cloned()

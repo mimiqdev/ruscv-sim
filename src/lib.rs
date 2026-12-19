@@ -66,10 +66,11 @@ pub use hart_amods::{AmoArithmeticError, AmoOperation};
 pub use isa::{InvalidPmpEntriesError, IsaProfile, MaxPagingMode, PmpEntries};
 pub use jtag::{BitbangReply, DmiBus, DmiFault, JtagDtm, RemoteBitbangConfig, TapState};
 pub use machine::{
-    check_record_path_no_alias, BootBlob, BootRegs, DebugPort, FwDynamicInfo, ReplayEvent,
-    ReplayHeader, ReplayPayload, SecondaryHartResetPolicy, VirtioBlkBackend, VirtioBlkConfig,
-    OPENSBI_FW_DYNAMIC_INFO_MAGIC, OPENSBI_FW_DYNAMIC_INFO_VERSION, REPLAY_FORMAT_VERSION,
-    REPLAY_SOURCE_EXTERNAL_IRQ, REPLAY_SOURCE_FROMHOST, REPLAY_SOURCE_UART_RX,
+    check_output_path_no_alias, check_record_path_no_alias, open_output_file_no_alias, BootBlob,
+    BootRegs, DebugPort, FwDynamicInfo, ReplayEvent, ReplayHeader, ReplayPayload,
+    SecondaryHartResetPolicy, VirtioBlkBackend, VirtioBlkConfig, OPENSBI_FW_DYNAMIC_INFO_MAGIC,
+    OPENSBI_FW_DYNAMIC_INFO_VERSION, REPLAY_FORMAT_VERSION, REPLAY_SOURCE_EXTERNAL_IRQ,
+    REPLAY_SOURCE_FROMHOST, REPLAY_SOURCE_UART_RX,
 };
 pub use memory::{MemoryError, MemoryInterface, SimpleMemory};
 pub use mmu::{AccessType, MmuError, Satp, TranslationMode};

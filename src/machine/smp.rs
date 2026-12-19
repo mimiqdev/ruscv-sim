@@ -727,13 +727,17 @@ impl Installed {
                     };
                     let dominated = self.warm_reboot_on_syscon_reset
                         && events.iter().any(PlatformEvent::is_poweroff_or_htif_exit);
+                    // Charge the originating completed turn's tick BEFORE
+                    // capturing the warm-reset virtual_time bias so post-reset
+                    // `mtime` starts at `0` while `virtual_time` retains this
+                    // turn's tick (matching single-hart `turn()` and ADR-0006 §3.2.1).
+                    self.platform.advance_mtime()?;
                     if let Some(kind) = pending_reset.filter(|_| !dominated) {
                         warm_reset = true;
                         self.platform.apply_warm_reset(kind)?;
                         self.handle_warm_reset(kind)?;
                     } else {
                         self.apply_hart_control_actions(&events[new_start..], None);
-                        self.platform.advance_mtime()?;
                         self.publish_platform_time()?;
                     }
                 } else if !outcome_failed {

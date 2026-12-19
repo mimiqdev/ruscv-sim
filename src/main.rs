@@ -6,8 +6,9 @@ use clap::{Parser, Subcommand};
 use ruscv_sim::elf::LoadImage;
 use ruscv_sim::ext::rvv::{is_valid_vlen, RvvFeatures, RVV_DEFAULT_VLEN};
 use ruscv_sim::machine::{
-    check_record_path_no_alias, BootBlob, BootRegs, FwDynamicInfo, MachineConfig, PlatformKind,
-    VirtioBlkBackend, VirtioBlkConfig, MAX_SMP_HARTS,
+    check_output_path_no_alias, check_record_path_no_alias, open_output_file_no_alias, BootBlob,
+    BootRegs, FwDynamicInfo, MachineConfig, PlatformKind, VirtioBlkBackend, VirtioBlkConfig,
+    MAX_SMP_HARTS,
 };
 use ruscv_sim::platform::{
     BoardDescriptor, FileMmioTraceSink, MmioTraceFilter, REF_SOC_BOOT_FLASH_SIZE,
@@ -907,39 +908,46 @@ fn run_elf(
     elf_path: Option<&std::path::Path>,
     options: RunOptions,
 ) -> Result<ExecutionResult, String> {
-    let cli_forbidden_inputs: Vec<PathBuf> = if options.record_inputs.is_some() {
-        let mut paths = Vec::new();
-        if let Some(p) = elf_path {
-            paths.push(p.to_path_buf());
-        }
-        if let Some(ref p) = options.bootrom {
-            paths.push(p.clone());
-        }
-        if let Some(ref p) = options.boot_flash {
-            paths.push(p.clone());
-        }
-        if let Some(ref p) = options.dtb {
-            paths.push(p.clone());
-        }
-        if let Some(ref p) = options.initrd {
-            paths.push(p.clone());
-        }
-        if let Some(ref p) = options.kernel {
-            paths.push(p.clone());
-        }
-        if let Some(ref p) = options.disk {
-            paths.push(p.clone());
-        }
-        paths
-    } else {
-        Vec::new()
-    };
-    if let Some(ref record_path) = options.record_inputs {
+    let cli_forbidden_inputs: Vec<PathBuf> =
+        if options.record_inputs.is_some() || options.trace_mmio.is_some() {
+            let mut paths = Vec::new();
+            if let Some(p) = elf_path {
+                paths.push(p.to_path_buf());
+            }
+            if let Some(ref p) = options.bootrom {
+                paths.push(p.clone());
+            }
+            if let Some(ref p) = options.boot_flash {
+                paths.push(p.clone());
+            }
+            if let Some(ref p) = options.dtb {
+                paths.push(p.clone());
+            }
+            if let Some(ref p) = options.initrd {
+                paths.push(p.clone());
+            }
+            if let Some(ref p) = options.kernel {
+                paths.push(p.clone());
+            }
+            if let Some(ref p) = options.disk {
+                paths.push(p.clone());
+            }
+            paths
+        } else {
+            Vec::new()
+        };
+    if !cli_forbidden_inputs.is_empty() {
         let input_paths: Vec<&std::path::Path> = cli_forbidden_inputs
             .iter()
             .map(std::path::PathBuf::as_path)
             .collect();
-        check_record_path_no_alias(record_path, &input_paths).map_err(|e| e.to_string())?;
+        if let Some(ref record_path) = options.record_inputs {
+            check_record_path_no_alias(record_path, &input_paths).map_err(|e| e.to_string())?;
+        }
+        if let Some(ref trace_path) = options.trace_mmio {
+            check_output_path_no_alias("--trace-mmio", trace_path, &input_paths)
+                .map_err(|e| e.to_string())?;
+        }
     }
     let has_boot_options = options.ram_size.is_some()
         || options.dtb.is_some()
@@ -1074,14 +1082,14 @@ fn run_elf(
     config.record_forbidden_inputs = cli_forbidden_inputs;
     config.replay_inputs = options.replay_inputs;
     let trace_sink = if let Some(ref trace_path) = options.trace_mmio {
-        let sink = Arc::new(
-            FileMmioTraceSink::create(trace_path, MmioTraceFilter::All).map_err(|e| {
-                format!(
-                    "Failed to create MMIO trace file '{}': {e}",
-                    trace_path.display()
-                )
-            })?,
-        );
+        let input_paths: Vec<&std::path::Path> = config
+            .record_forbidden_inputs
+            .iter()
+            .map(std::path::PathBuf::as_path)
+            .collect();
+        let file = open_output_file_no_alias("--trace-mmio", trace_path, &input_paths)
+            .map_err(|e| e.to_string())?;
+        let sink = Arc::new(FileMmioTraceSink::from_file(file, MmioTraceFilter::All));
         config.mmio_trace = Some(sink.clone());
         Some((trace_path.clone(), sink))
     } else {

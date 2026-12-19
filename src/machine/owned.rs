@@ -1240,6 +1240,43 @@ impl OwnedMachine {
         if let Some(kind) = pending_reset.filter(|_| !dominated) {
             self.domain().platform.apply_warm_reset(kind)?;
             self.domain_mut().handle_warm_reset(kind)?;
+        } else if raw_events
+            .iter()
+            .any(|ev| matches!(ev, PlatformEvent::HartControl(_)))
+        {
+            let dm = self
+                .control
+                .inner
+                .debug
+                .dm
+                .lock()
+                .map_err(|_| MachineError::Poisoned)?;
+            let installed = self
+                .installed
+                .as_mut()
+                .expect("exclusive installed Machine");
+            installed.apply_hart_control_actions(&raw_events, Some(&dm));
+            drop(dm);
+            let mut started_mask = 0u32;
+            for ev in &raw_events {
+                if let PlatformEvent::HartControl(HartControlAction::Start { hart_id, .. }) = *ev {
+                    if (hart_id as usize) < crate::memory::MAX_SMP_HARTS {
+                        started_mask |= 1u32 << hart_id;
+                    }
+                }
+            }
+            while started_mask != 0 {
+                let h = started_mask.trailing_zeros() as usize;
+                started_mask &= started_mask - 1;
+                if let Some(slot) = installed.harts.get_mut(h) {
+                    if slot.lifecycle != HartLifecycle::Parked
+                        && slot.core.haltreq()
+                        && !slot.core.in_debug_mode()
+                    {
+                        let _ = slot.core.step_outcome();
+                    }
+                }
+            }
         }
         self.debug_events.extend(raw_events);
         self.domain().platform.discard_transport_turn_delay();

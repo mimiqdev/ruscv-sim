@@ -1796,3 +1796,535 @@ fn ruscv_virt_n1_and_smp_remain_unchanged() {
         assert!(res.error.is_none());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Round 1 PR #335 review regression tests (P1-1, P1-2, P2-1..P2-4)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn p1_1_smp_warm_reboot_charges_originating_tick_before_reset_bias() {
+    // Part A: 4-instruction ROM writing 0x7777 to SYSCON_REBOOT across 1, 2, 4 harts.
+    // Every hart count must charge the 4th instruction's tick before capturing
+    // the warm-reset virtual_time bias: virtual_time == 4, mtime == 0, pc == 0x0001_0000.
+    let rom_4 = encode_words(&[
+        lui(10, 0x00100),    // 0x0001_0000: a0 = CRG_SYSCON_BASE (0x0010_0000)
+        lui(11, 0x7),        // 0x0001_0004: a1 = 0x7000
+        addi(11, 11, 0x777), // 0x0001_0008: a1 = 0x7777
+        sw(10, 11, crg_reg::SYSCON_REBOOT as i32), // 0x0001_000c: trigger SW reboot
+    ]);
+    assert_eq!(rom_4.len(), 16);
+
+    for cpus in [1u32, 2, 4] {
+        let board = BoardDescriptor::ruscv_ref_soc(Arc::from(rom_4.clone()), None, 0).unwrap();
+        let mut cfg = MachineConfig::new(PlatformKind::Native)
+            .with_num_harts(cpus)
+            .with_board(board);
+        cfg.ram_size_override = Some(0x10000);
+        let m = Machine::new(cfg);
+        m.install(Arc::new(LoadImage::empty_at(REF_SOC_RAM_BASE)))
+            .unwrap();
+        m.resume().unwrap();
+        for _ in 0..4 {
+            let _ = m.step(false).unwrap();
+        }
+        assert_eq!(
+            m.virtual_time().unwrap(),
+            4,
+            "cpus={cpus}: originating reboot turn tick must be charged before warm-reset bias"
+        );
+        assert_eq!(m.mtime().unwrap(), 0, "cpus={cpus}: mtime must reset to 0");
+        assert_eq!(
+            m.inspect().unwrap().hart.pc,
+            REF_SOC_BOOT_ROM_BASE,
+            "cpus={cpus}: pc must reset to BootRom base"
+        );
+    }
+
+    // Part B: 8-instruction ROM arming watchdog deadline at virtual_time == 8
+    // and issuing SYSCON_REBOOT on instruction 8 (deadline collision).
+    // During instruction 5 (WDT_CTRL write), ctx.virtual_time() == 4, so
+    // WDT_LOAD = 4 sets wdt_deadline = 8.
+    let rom_8_tie = encode_words(&[
+        lui(10, 0x00100),                          // 1: a0 = CRG_SYSCON_BASE
+        addi(11, 0, 4),                            // 2: a1 = 4
+        sw(10, 11, crg_reg::WDT_LOAD as i32),      // 3: WDT_LOAD = 4
+        addi(11, 0, 1),                            // 4: a1 = WDT_CTRL_ENABLE
+        sw(10, 11, crg_reg::WDT_CTRL as i32),      // 5: arm watchdog (vtime=4 -> deadline=8)
+        lui(12, 0x7),                              // 6: a2 = 0x7000
+        addi(12, 12, 0x777),                       // 7: a2 = 0x7777
+        sw(10, 12, crg_reg::SYSCON_REBOOT as i32), // 8: SW reboot at vtime=7->8
+    ]);
+    assert_eq!(rom_8_tie.len(), 32);
+
+    for cpus in [1u32, 2] {
+        let board = BoardDescriptor::ruscv_ref_soc(Arc::from(rom_8_tie.clone()), None, 0).unwrap();
+        let mut cfg = MachineConfig::new(PlatformKind::Native)
+            .with_num_harts(cpus)
+            .with_board(board);
+        cfg.ram_size_override = Some(0x10000);
+        let m = Machine::new(cfg);
+        m.install(Arc::new(LoadImage::empty_at(REF_SOC_RAM_BASE)))
+            .unwrap();
+        m.resume().unwrap();
+        for _ in 0..8 {
+            let _ = m.step(false).unwrap();
+        }
+        assert_eq!(
+            m.virtual_time().unwrap(),
+            8,
+            "cpus={cpus}: watchdog-deadline tie reboot must retain virtual_time == 8"
+        );
+        assert_eq!(m.mtime().unwrap(), 0, "cpus={cpus}: mtime must reset to 0");
+        assert_eq!(
+            m.inspect().unwrap().hart.pc,
+            REF_SOC_BOOT_ROM_BASE,
+            "cpus={cpus}: pc must reset to BootRom base"
+        );
+    }
+
+    // Part C: Watchdog boundary on_time(8) firing after 8 completed instructions
+    // preserves virtual_time == 8 without losing or double-counting a tick.
+    let rom_8_wdt = encode_words(&[
+        lui(10, 0x00100),                     // 1
+        addi(11, 0, 4),                       // 2
+        sw(10, 11, crg_reg::WDT_LOAD as i32), // 3
+        addi(11, 0, 1),                       // 4
+        sw(10, 11, crg_reg::WDT_CTRL as i32), // 5: deadline = 4 + 4 = 8
+        addi(0, 0, 0),                        // 6: nop
+        addi(0, 0, 0),                        // 7: nop
+        addi(0, 0, 0),                        // 8: nop -> vtime = 8
+        jal(0, 0),                            // 9: boundary admits on_time(8) before fetch
+    ]);
+    for cpus in [1u32, 2] {
+        let board = BoardDescriptor::ruscv_ref_soc(Arc::from(rom_8_wdt.clone()), None, 0).unwrap();
+        let mut cfg = MachineConfig::new(PlatformKind::Native)
+            .with_num_harts(cpus)
+            .with_board(board);
+        cfg.ram_size_override = Some(0x10000);
+        let m = Machine::new(cfg);
+        m.install(Arc::new(LoadImage::empty_at(REF_SOC_RAM_BASE)))
+            .unwrap();
+        m.resume().unwrap();
+        for _ in 0..8 {
+            let _ = m.step(false).unwrap();
+        }
+        assert_eq!(m.virtual_time().unwrap(), 8);
+        assert_eq!(m.mtime().unwrap(), 8);
+        // Next turn admits on_time(8) WatchdogReset, resets to BootRom at vtime=8,
+        // and then executes instruction 1 (advancing vtime 8 -> 9, mtime 0 -> 1).
+        let _ = m.step(false).unwrap();
+        assert_eq!(m.virtual_time().unwrap(), 9, "cpus={cpus}");
+        assert_eq!(m.mtime().unwrap(), 1, "cpus={cpus}");
+        assert_eq!(
+            m.inspect().unwrap().hart.pc,
+            REF_SOC_BOOT_ROM_BASE + 4,
+            "cpus={cpus}"
+        );
+    }
+}
+
+#[test]
+fn p1_2_debugger_sba_and_progbuf_hart_control_lifecycle() {
+    const DMI_DATA0: u8 = 0x04;
+    const DMI_DATA1: u8 = 0x05;
+    const DMI_DMCONTROL: u8 = 0x10;
+    const DMI_DMSTATUS: u8 = 0x11;
+    const DMI_ABSTRACTCS: u8 = 0x16;
+    const DMI_COMMAND: u8 = 0x17;
+    const DMI_PROGBUF0: u8 = 0x20;
+    const DMI_PROGBUF1: u8 = 0x21;
+    const HART1_CTRL_ADDR: u64 = REF_SOC_CRG_SYSCON_BASE + 0x118;
+    const DMSTATUS_ANYHALTED: u32 = 1 << 8;
+    const DMSTATUS_ALLHALTED: u32 = 1 << 9;
+    const DMSTATUS_ANYUNAVAIL: u32 = 1 << 12;
+    const DMSTATUS_ALLUNAVAIL: u32 = 1 << 13;
+
+    // Helper: spawn a 2-hart ruscv-ref-soc running `jal x0, 0` under RBB.
+    let spawn_ref_soc = || {
+        let board =
+            BoardDescriptor::ruscv_ref_soc(Arc::from(encode_words(&[jal(0, 0)])), None, 0).unwrap();
+        let mut cfg = MachineConfig::new(PlatformKind::Native)
+            .with_num_harts(2)
+            .with_board(board);
+        cfg.ram_size_override = Some(0x10000);
+        let port = free_tcp_port();
+        let handle = std::thread::spawn(move || {
+            load_and_run_image_with_config_and_stats(
+                Arc::new(LoadImage::empty_at(REF_SOC_RAM_BASE)),
+                cfg,
+                Some(10_000),
+                None,
+                None,
+                false,
+                Some(ruscv_sim::RemoteBitbangConfig::listen(port).halted(true)),
+                None,
+                None,
+            )
+            .unwrap()
+        });
+        (handle, RbbDmiClient::connect(port))
+    };
+
+    // Subtest A: SBA START and STOP on Hart 1 via CRG.HART_CTRL[1].
+    let (handle_sba, mut cli) = spawn_ref_soc();
+    cli.dmi_write(DMI_DMCONTROL, 0x8001_0001); // dmactive=1, hartsel=1, haltreq=1
+    let status_before = cli.dmi_read(DMI_DMSTATUS);
+    assert_ne!(
+        status_before & (DMSTATUS_ALLUNAVAIL | DMSTATUS_ANYUNAVAIL),
+        0,
+        "Hart 1 must initially be unavailable: dmstatus={status_before:#x}"
+    );
+    cli.sba_write32(HART1_CTRL_ADDR, crg_reg::HART_CTRL_START);
+    assert_eq!(cli.sba_read32(HART1_CTRL_ADDR), 1);
+    let status_started = cli.dmi_read(DMI_DMSTATUS);
+    assert_eq!(
+        status_started & (DMSTATUS_ALLUNAVAIL | DMSTATUS_ANYUNAVAIL),
+        0,
+        "SBA START must transition Hart 1 out of unavailable: dmstatus={status_started:#x}"
+    );
+    assert_eq!(
+        status_started & (DMSTATUS_ALLHALTED | DMSTATUS_ANYHALTED),
+        DMSTATUS_ALLHALTED | DMSTATUS_ANYHALTED,
+        "SBA START with latched haltreq must report Hart 1 halted: dmstatus={status_started:#x}"
+    );
+    cli.sba_write32(HART1_CTRL_ADDR, crg_reg::HART_CTRL_STOP);
+    assert_eq!(cli.sba_read32(HART1_CTRL_ADDR), 0);
+    let status_stopped = cli.dmi_read(DMI_DMSTATUS);
+    assert_eq!(
+        status_stopped & (DMSTATUS_ALLUNAVAIL | DMSTATUS_ANYUNAVAIL),
+        DMSTATUS_ALLUNAVAIL | DMSTATUS_ANYUNAVAIL,
+        "SBA STOP must return Hart 1 to unavailable: dmstatus={status_stopped:#x}"
+    );
+    assert_eq!(
+        status_stopped & (DMSTATUS_ALLHALTED | DMSTATUS_ANYHALTED),
+        0,
+        "SBA STOP must clear halted state for unavailable Hart 1: dmstatus={status_stopped:#x}"
+    );
+    cli.sba_write32_no_poll(
+        REF_SOC_CRG_SYSCON_BASE + crg_reg::SYSCON_POWEROFF,
+        (7 << 16) | 0x3333,
+    );
+    let res_sba = handle_sba.join().unwrap();
+    assert_eq!(res_sba.exit_code, 7, "SBA subtest failed: {res_sba:?}");
+
+    // Subtest B: Program-buffer START and STOP on Hart 1 executed from Hart 0.
+    let (handle_pb, mut cli) = spawn_ref_soc();
+    // Latch haltreq on Hart 1 and confirm unavailable.
+    cli.dmi_write(DMI_DMCONTROL, 0x8001_0001); // dmactive=1, hartsel=1, haltreq=1
+    let status_before = cli.dmi_read(DMI_DMSTATUS);
+    assert_ne!(status_before & DMSTATUS_ALLUNAVAIL, 0);
+    // Select Hart 0 (halted at boot) to run program buffer.
+    cli.dmi_write(DMI_DMCONTROL, 0x8000_0001); // dmactive=1, hartsel=0, haltreq=1
+    assert_ne!(cli.dmi_read(DMI_DMSTATUS) & DMSTATUS_ALLHALTED, 0);
+
+    // Helper: write 64-bit value to GPR on Hart 0 via Access Register command.
+    let write_gpr = |cli: &mut RbbDmiClient, reg: u32, val: u64| {
+        cli.dmi_write(DMI_DATA0, val as u32);
+        cli.dmi_write(DMI_DATA1, (val >> 32) as u32);
+        // cmdtype=0, aarsize=3 (64-bit), transfer=1, write=1, regno=0x1000+reg
+        let cmd = (3u32 << 20) | (1 << 17) | (1 << 16) | (0x1000 + reg);
+        cli.dmi_write(DMI_COMMAND, cmd);
+        let acs = cli.dmi_read(DMI_ABSTRACTCS);
+        assert_eq!((acs >> 8) & 0x7, 0, "abstractcs cmderr={acs:#x}");
+    };
+    let exec_progbuf_sw = |cli: &mut RbbDmiClient, val: u32| {
+        write_gpr(cli, 5, HART1_CTRL_ADDR); // t0 = HART_CTRL[1]
+        write_gpr(cli, 6, u64::from(val)); // t1 = command
+        cli.dmi_write(DMI_PROGBUF0, sw(5, 6, 0));
+        cli.dmi_write(DMI_PROGBUF1, 0x0010_0073); // ebreak
+                                                  // cmdtype=0, aarsize=3 (64-bit), postexec=1, transfer=0
+        cli.dmi_write(DMI_COMMAND, (3u32 << 20) | (1 << 18));
+        let acs = cli.dmi_read(DMI_ABSTRACTCS);
+        assert_eq!((acs >> 8) & 0x7, 0, "progbuf abstractcs cmderr={acs:#x}");
+    };
+
+    // Execute START via program buffer.
+    exec_progbuf_sw(&mut cli, crg_reg::HART_CTRL_START);
+    assert_eq!(cli.sba_read32(HART1_CTRL_ADDR), 1);
+    cli.dmi_write(DMI_DMCONTROL, 0x8001_0001); // select Hart 1 with haltreq=1
+    let status_started = cli.dmi_read(DMI_DMSTATUS);
+    assert_eq!(
+        status_started & (DMSTATUS_ALLUNAVAIL | DMSTATUS_ANYUNAVAIL),
+        0,
+        "progbuf START must transition Hart 1 out of unavailable: dmstatus={status_started:#x}"
+    );
+    assert_eq!(
+        status_started & (DMSTATUS_ALLHALTED | DMSTATUS_ANYHALTED),
+        DMSTATUS_ALLHALTED | DMSTATUS_ANYHALTED,
+        "progbuf START with latched haltreq must report Hart 1 halted: dmstatus={status_started:#x}"
+    );
+
+    // Switch back to Hart 0 and execute STOP via program buffer.
+    cli.dmi_write(DMI_DMCONTROL, 0x8000_0001); // select Hart 0
+    exec_progbuf_sw(&mut cli, crg_reg::HART_CTRL_STOP);
+    assert_eq!(cli.sba_read32(HART1_CTRL_ADDR), 0);
+    cli.dmi_write(DMI_DMCONTROL, 0x8001_0001); // select Hart 1
+    let status_stopped = cli.dmi_read(DMI_DMSTATUS);
+    assert_eq!(
+        status_stopped & (DMSTATUS_ALLUNAVAIL | DMSTATUS_ANYUNAVAIL),
+        DMSTATUS_ALLUNAVAIL | DMSTATUS_ANYUNAVAIL,
+        "progbuf STOP must return Hart 1 to unavailable: dmstatus={status_stopped:#x}"
+    );
+    assert_eq!(
+        status_stopped & (DMSTATUS_ALLHALTED | DMSTATUS_ANYHALTED),
+        0,
+        "progbuf STOP must clear halted state for unavailable Hart 1: dmstatus={status_stopped:#x}"
+    );
+
+    cli.sba_write32_no_poll(
+        REF_SOC_CRG_SYSCON_BASE + crg_reg::SYSCON_POWEROFF,
+        (9 << 16) | 0x3333,
+    );
+    let res_pb = handle_pb.join().unwrap();
+    assert_eq!(res_pb.exit_code, 9, "progbuf subtest failed: {res_pb:?}");
+}
+
+#[test]
+fn p2_1_ref_soc_rejects_all_runnable_reset_policy_override() {
+    let rom: Arc<[u8]> = Arc::from(encode_words(&[jal(0, 0)]));
+    let ref_soc = BoardDescriptor::ruscv_ref_soc(rom.clone(), None, 0).unwrap();
+
+    // Override on MachineConfig after with_board(ref_soc).
+    let mut cfg = MachineConfig::new(PlatformKind::Native)
+        .with_num_harts(2)
+        .with_board(ref_soc)
+        .with_secondary_hart_reset_policy(SecondaryHartResetPolicy::AllRunnableAtReset);
+    cfg.ram_size_override = Some(0x10000);
+    let m = Machine::new(cfg);
+    assert!(matches!(
+        m.install(Arc::new(LoadImage::empty_at(REF_SOC_RAM_BASE))),
+        Err(MachineError::Placement(_))
+    ));
+
+    // Override directly on BoardDescriptor before with_board.
+    let bad_board = BoardDescriptor::ruscv_ref_soc(rom, None, 0)
+        .unwrap()
+        .with_secondary_hart_reset_policy(SecondaryHartResetPolicy::AllRunnableAtReset);
+    let mut cfg2 = MachineConfig::new(PlatformKind::Native)
+        .with_num_harts(2)
+        .with_board(bad_board);
+    cfg2.ram_size_override = Some(0x10000);
+    let m2 = Machine::new(cfg2);
+    assert!(matches!(
+        m2.install(Arc::new(LoadImage::empty_at(REF_SOC_RAM_BASE))),
+        Err(MachineError::Placement(_))
+    ));
+}
+
+#[test]
+fn p2_2_ref_soc_rejects_reset_vector_and_ram_base_overrides() {
+    let rom: Arc<[u8]> = Arc::from(encode_words(&[jal(0, 0)]));
+
+    let bad_rv = BoardDescriptor::ruscv_ref_soc(rom.clone(), None, 0)
+        .unwrap()
+        .with_reset_vector(Some(0x8100_0000));
+    let mut cfg_rv = MachineConfig::new(PlatformKind::Native).with_board(bad_rv);
+    cfg_rv.ram_size_override = Some(0x10000);
+    let m_rv = Machine::new(cfg_rv);
+    assert!(matches!(
+        m_rv.install(Arc::new(LoadImage::empty_at(REF_SOC_RAM_BASE))),
+        Err(MachineError::Placement(_))
+    ));
+
+    let bad_ram = BoardDescriptor::ruscv_ref_soc(rom.clone(), None, 0)
+        .unwrap()
+        .with_fixed_ram_base(Some(0x8100_0000));
+    let mut cfg_ram = MachineConfig::new(PlatformKind::Native).with_board(bad_ram);
+    cfg_ram.ram_size_override = Some(0x10000);
+    let m_ram = Machine::new(cfg_ram);
+    assert!(matches!(
+        m_ram.install(Arc::new(LoadImage::empty_at(0x8100_0000))),
+        Err(MachineError::Placement(_))
+    ));
+
+    let bad_wr = BoardDescriptor::ruscv_ref_soc(rom, None, 0)
+        .unwrap()
+        .with_warm_reboot_on_syscon_reset(false);
+    let mut cfg_wr = MachineConfig::new(PlatformKind::Native).with_board(bad_wr);
+    cfg_wr.ram_size_override = Some(0x10000);
+    let m_wr = Machine::new(cfg_wr);
+    assert!(matches!(
+        m_wr.install(Arc::new(LoadImage::empty_at(REF_SOC_RAM_BASE))),
+        Err(MachineError::Placement(_))
+    ));
+}
+
+#[test]
+fn p2_3_ruscv_virt_replay_board_hash_backward_compatible() {
+    const LEGACY_RUSCV_VIRT_HASH: &str =
+        "a58d9ac5803962091c6b88e6937679275f32eba0677514e64f4a55c8742dc89d";
+    let tmp = tempfile::Builder::new()
+        .prefix("m8a-p23-")
+        .tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp"))
+        .unwrap();
+    let rec_path = tmp.path().join("legacy_virt.jsonl");
+
+    let mut prog = Vec::new();
+    emit_poweroff(&mut prog, 0);
+    let img = Arc::new(
+        LoadImage::from_raw_binary(REF_SOC_RAM_BASE, REF_SOC_RAM_BASE, &encode_words(&prog))
+            .unwrap(),
+    );
+
+    let mut rec_cfg = MachineConfig::new(PlatformKind::Native);
+    rec_cfg.isa = IsaProfile::Rva23S64;
+    rec_cfg.ram_size_override = Some(0x10000);
+    rec_cfg.record_inputs = Some(rec_path.clone());
+    let rec = Machine::new(rec_cfg);
+    rec.install(img.clone()).unwrap();
+    rec.resume().unwrap();
+    let _ = rec.step(false).unwrap();
+    drop(rec);
+
+    let hdr = read_replay_header(&rec_path);
+    assert_eq!(hdr.board_id, "ruscv-virt");
+    assert_eq!(
+        hdr.board_rom_flash_straps_sha256, LEGACY_RUSCV_VIRT_HASH,
+        "default ruscv-virt board_rom_flash_straps_sha256 must match M7-C v1"
+    );
+
+    // Replay the exact pinned v1 header back through Machine::install().
+    let mut rep_cfg = MachineConfig::new(PlatformKind::Native);
+    rep_cfg.isa = IsaProfile::Rva23S64;
+    rep_cfg.ram_size_override = Some(0x10000);
+    rep_cfg.replay_inputs = Some(rec_path);
+    let rep = Machine::new(rep_cfg);
+    rep.install(img).unwrap();
+    rep.resume().unwrap();
+    let _ = rep.step(false).unwrap();
+}
+
+#[test]
+fn p2_4_trace_mmio_alias_guard_refuses_to_truncate_inputs() {
+    let tmp = tempfile::Builder::new()
+        .prefix("m8a-p24-")
+        .tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp"))
+        .unwrap();
+    let mut rom = Vec::new();
+    emit_poweroff(&mut rom, 0);
+    let rom_bytes = encode_words(&rom);
+    let flash_bytes = b"BOOTFLASH-KEEP-INTACT".to_vec();
+    let elf_bytes = build_elf(REF_SOC_RAM_BASE, REF_SOC_RAM_BASE, &rom_bytes);
+
+    let rom_path = tmp.path().join("rom.bin");
+    let flash_path = tmp.path().join("flash.bin");
+    let elf_path = tmp.path().join("guest.elf");
+    std::fs::write(&rom_path, &rom_bytes).unwrap();
+    std::fs::write(&flash_path, &flash_bytes).unwrap();
+    std::fs::write(&elf_path, &elf_bytes).unwrap();
+
+    let absent_dir = tmp.path().join("absent");
+    let absent_rom = absent_dir.join("..").join("rom.bin");
+    #[cfg(unix)]
+    let sym_rom = tmp.path().join("sym_rom.bin");
+    #[cfg(unix)]
+    let hard_rom = tmp.path().join("hard_rom.bin");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&rom_path, &sym_rom).unwrap();
+        std::fs::hard_link(&rom_path, &hard_rom).unwrap();
+    }
+
+    let assert_refused = |args: &[&str], err_substr: &str| {
+        let out = Command::new(bin_path())
+            .args(args)
+            .output()
+            .expect("spawn ruscv-sim");
+        assert!(
+            !out.status.success(),
+            "expected refusal for {args:?}, got success"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(err_substr),
+            "expected '{err_substr}' in stderr for {args:?}, got: {stderr}"
+        );
+    };
+
+    let rom_s = rom_path.to_str().unwrap();
+    let flash_s = flash_path.to_str().unwrap();
+    let elf_s = elf_path.to_str().unwrap();
+    let absent_rom_s = absent_rom.to_str().unwrap();
+
+    // Direct --bootrom alias
+    assert_refused(
+        &[
+            "run",
+            "--board",
+            "ruscv-ref-soc",
+            "--bootrom",
+            rom_s,
+            "--trace-mmio",
+            rom_s,
+        ],
+        "--trace-mmio",
+    );
+    // absent/../rom.bin alias (must NOT create `absent/`)
+    assert_refused(
+        &[
+            "run",
+            "--board",
+            "ruscv-ref-soc",
+            "--bootrom",
+            rom_s,
+            "--trace-mmio",
+            absent_rom_s,
+        ],
+        "--trace-mmio",
+    );
+    assert!(
+        !absent_dir.exists(),
+        "alias guard must fail before creating nonexistent intermediate directory"
+    );
+    // --boot-flash alias
+    assert_refused(
+        &[
+            "run",
+            "--board",
+            "ruscv-ref-soc",
+            "--bootrom",
+            rom_s,
+            "--boot-flash",
+            flash_s,
+            "--trace-mmio",
+            flash_s,
+        ],
+        "--trace-mmio",
+    );
+    // ELF input alias on ruscv-virt
+    assert_refused(&["run", elf_s, "--trace-mmio", elf_s], "--trace-mmio");
+
+    #[cfg(unix)]
+    {
+        let sym_s = sym_rom.to_str().unwrap();
+        let hard_s = hard_rom.to_str().unwrap();
+        assert_refused(
+            &[
+                "run",
+                "--board",
+                "ruscv-ref-soc",
+                "--bootrom",
+                rom_s,
+                "--trace-mmio",
+                sym_s,
+            ],
+            "--trace-mmio",
+        );
+        assert_refused(
+            &[
+                "run",
+                "--board",
+                "ruscv-ref-soc",
+                "--bootrom",
+                rom_s,
+                "--trace-mmio",
+                hard_s,
+            ],
+            "--trace-mmio",
+        );
+    }
+
+    assert_eq!(std::fs::read(&rom_path).unwrap(), rom_bytes);
+    assert_eq!(std::fs::read(&flash_path).unwrap(), flash_bytes);
+    assert_eq!(std::fs::read(&elf_path).unwrap(), elf_bytes);
+}

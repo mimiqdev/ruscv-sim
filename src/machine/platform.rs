@@ -14,7 +14,8 @@ use crate::physical::{NativeRamBackend, PhysicalBackendError, ValidatedPhysicalA
 pub use crate::platform::PlatformEvent;
 use crate::platform::{
     HartSystemBusBackend, InboundSystemBusBackend, PresentedInterruptLines, ResetKind,
-    SysconAction, SystemBus, SystemBusConfig, SYSTEM_BUS_HTIF_BASE, SYSTEM_BUS_UART_BASE,
+    SecondaryHartResetPolicy, SysconAction, SystemBus, SystemBusConfig, SYSTEM_BUS_HTIF_BASE,
+    SYSTEM_BUS_UART_BASE,
 };
 use crate::ram::RamSlot;
 use std::sync::{Arc, Mutex};
@@ -99,11 +100,21 @@ impl Platform {
         extensions: Option<&crate::ext::ExtensionRegistry>,
         reset_kind: ResetKind,
     ) -> Result<Self, MachineError> {
-        // Validate `ruscv-ref-soc` BootRom requirement and fixed RAM base.
-        if config.board.is_ruscv_ref_soc() && config.board.boot_rom().is_none() {
-            return Err(MachineError::Placement(
-                "ruscv-ref-soc requires a BootRom image".into(),
-            ));
+        // Validate built-in `ruscv-ref-soc` fixed ADR-0006 §6.2 contract and
+        // ensure scheduler and `CrgSyscon` reset policy never diverge.
+        if config.board.is_ruscv_ref_soc() {
+            config
+                .board
+                .validate_builtin_ruscv_ref_soc()
+                .map_err(MachineError::Placement)?;
+            if config.secondary_hart_reset_policy
+                != SecondaryHartResetPolicy::SecondaryParkedAtReset
+            {
+                return Err(MachineError::Placement(
+                    "ruscv-ref-soc requires SecondaryHartResetPolicy::SecondaryParkedAtReset"
+                        .into(),
+                ));
+            }
         }
         let ram_base = config
             .board

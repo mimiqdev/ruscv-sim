@@ -16,8 +16,9 @@ pub(crate) use owned::OwnedMachine;
 #[cfg(test)]
 pub(crate) use owned::SignalOperation;
 pub use replay::{
-    check_record_path_no_alias, ReplayEvent, ReplayHeader, ReplayPayload, REPLAY_FORMAT_VERSION,
-    REPLAY_SOURCE_EXTERNAL_IRQ, REPLAY_SOURCE_FROMHOST, REPLAY_SOURCE_UART_RX,
+    check_output_path_no_alias, check_record_path_no_alias, open_output_file_no_alias, ReplayEvent,
+    ReplayHeader, ReplayPayload, REPLAY_FORMAT_VERSION, REPLAY_SOURCE_EXTERNAL_IRQ,
+    REPLAY_SOURCE_FROMHOST, REPLAY_SOURCE_UART_RX,
 };
 
 use crate::blocking::{DeviceTargets, TickPeriod, Transport};
