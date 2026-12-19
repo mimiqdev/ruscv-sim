@@ -2089,6 +2089,23 @@ impl RiscvCore {
         &mut self,
         ctx: FastRamSlice<'_>,
         max_steps: u64,
+        mut record_write: F,
+    ) -> FastBatchOutcome {
+        self.run_fast_batch_on_ram_with_break(ctx, max_steps, |off, len| {
+            record_write(off, len);
+            false
+        })
+    }
+
+    /// Variant of [`Self::run_fast_batch_on_ram`] whose `record_write` hook
+    /// returns `true` when the committed store invalidated a remote hart's `LR`
+    /// reservation, retiring that store cleanly and immediately ending the batch
+    /// so the SMP scheduler yields the slice (ADR-0006 §§3.1.4 & 3.4.3).
+    #[inline]
+    pub(crate) fn run_fast_batch_on_ram_with_break<F: FnMut(u64, usize) -> bool>(
+        &mut self,
+        ctx: FastRamSlice<'_>,
+        max_steps: u64,
         record_write: F,
     ) -> FastBatchOutcome {
         if self.physical_permission_checker.is_some()
@@ -2287,7 +2304,7 @@ impl RiscvCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn run_fast_batch_on_ram_diag<F: FnMut(u64, usize)>(
+    fn run_fast_batch_on_ram_diag<F: FnMut(u64, usize) -> bool>(
         &mut self,
         ctx: FastRamSlice<'_>,
         max_steps: u64,
@@ -2483,7 +2500,7 @@ impl RiscvCore {
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn run_fast_batch_bare_int<F: FnMut(u64, usize)>(
+    fn run_fast_batch_bare_int<F: FnMut(u64, usize) -> bool>(
         &mut self,
         ctx: FastRamSlice<'_>,
         max_steps: u64,
@@ -2508,7 +2525,7 @@ impl RiscvCore {
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn run_fast_batch_bare_fp<F: FnMut(u64, usize)>(
+    fn run_fast_batch_bare_fp<F: FnMut(u64, usize) -> bool>(
         &mut self,
         ctx: FastRamSlice<'_>,
         max_steps: u64,
@@ -2537,7 +2554,7 @@ impl RiscvCore {
         const FETCH_TRANSLATED: bool,
         const DATA_TRANSLATED: bool,
         const FP_CAPABLE: bool,
-        F: FnMut(u64, usize),
+        F: FnMut(u64, usize) -> bool,
     >(
         &mut self,
         ctx: FastRamSlice<'_>,
@@ -2567,7 +2584,7 @@ impl RiscvCore {
         const FETCH_TRANSLATED: bool,
         const DATA_TRANSLATED: bool,
         const FP_CAPABLE: bool,
-        F: FnMut(u64, usize),
+        F: FnMut(u64, usize) -> bool,
     >(
         &mut self,
         ctx: FastRamSlice<'_>,
@@ -2601,7 +2618,7 @@ impl RiscvCore {
         const FP_CAPABLE: bool,
         const DATA_MASKED: bool,
         const DIAG: bool,
-        F: FnMut(u64, usize),
+        F: FnMut(u64, usize) -> bool,
     >(
         &mut self,
         ctx: FastRamSlice<'_>,
@@ -3175,24 +3192,29 @@ impl RiscvCore {
 
             // Post-store coherency check: retire the store and stop cleanly on
             // cached code-page SMC (including across virtual aliases), tracked
-            // page-table page writes, or RAM `tohost` writes.
+            // page-table page writes, RAM `tohost` writes, or remote LR
+            // reservation invalidations (ADR-0006 §§3.1.4 & 3.4.3).
             macro_rules! finish_store {
                 ($idx:expr, $op:expr, $off:expr, $width:expr, $pt_write:expr) => {{
                     wrote_ram = true;
-                    if track_writes {
-                        record_write($off, $width as usize);
-                    }
+                    let remote_inv = if track_writes {
+                        record_write($off, $width as usize)
+                    } else {
+                        false
+                    };
                     let smc = cache.page_is_cached(($off >> 12) as usize);
                     let tohost = overlaps_tohost($off, $width, tohost_off);
-                    if smc || $pt_write || tohost {
+                    if smc || $pt_write || tohost || remote_inv {
                         if DIAG {
                             if let Some(s) = diag_stats.as_deref_mut() {
                                 if tohost {
                                     s.record_bailout(FastBailoutReason::TohostStore);
                                 } else if smc {
                                     s.record_bailout(FastBailoutReason::SmcAfterStore);
-                                } else {
+                                } else if $pt_write {
                                     s.record_bailout(FastBailoutReason::PtPageStore);
+                                } else {
+                                    s.record_bailout(FastBailoutReason::InternalGuard);
                                 }
                             }
                         }

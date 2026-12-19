@@ -880,6 +880,9 @@ struct Installed {
     /// Set when a timed device emitted a terminal/reset event (`SysconPoweroff`,
     /// `SysconReset`, or terminal `HtifWrite`) outside a completed guest turn.
     pending_terminal_event: bool,
+    /// Non-`HartControl` platform events drained during SMP due-event admission
+    /// so they are never dropped before being returned in `MachineTurn::events`.
+    pending_platform_events: Vec<PlatformEvent>,
     /// Maximum consecutive device-only zero-wake idle jumps allowed.
     max_consecutive_idle_jumps: NonZeroU64,
     /// Consecutive device-only zero-wake idle jumps without a completed turn.
@@ -1028,6 +1031,7 @@ impl Installed {
             virtual_deadline: None,
             pending_on_time_failure: None,
             pending_terminal_event: false,
+            pending_platform_events: Vec::new(),
             max_consecutive_idle_jumps: config.max_consecutive_idle_jumps,
             consecutive_idle_jumps_without_turn: 0,
             diagnostics_enabled: config.mmio_trace.is_some() || config.warn_mmio,
@@ -1156,6 +1160,7 @@ impl Installed {
         };
         if self.pending_terminal_event
             || self.pending_on_time_failure.is_some()
+            || !self.pending_platform_events.is_empty()
             || !self.platform.events_empty()?
         {
             if stats_active {
@@ -1543,9 +1548,10 @@ impl Installed {
             if (csr.mie() & MTIE) != 0 {
                 if let Ok(Some(compare)) = self.platform.read_mtimecmp_for_hart(h as u32) {
                     if compare < u64::MAX && mtime < compare {
-                        let target = now_tick.saturating_add(compare - mtime);
-                        if target < u64::MAX {
-                            return true;
+                        if let Some(target) = now_tick.checked_add(compare - mtime) {
+                            if target < u64::MAX {
+                                return true;
+                            }
                         }
                     }
                 }
@@ -1553,9 +1559,10 @@ impl Installed {
             if csr.sstc_enabled() && (csr.mie() & STIE) != 0 {
                 let compare = csr.stimecmp();
                 if compare < u64::MAX && mtime < compare {
-                    let target = now_tick.saturating_add(compare - mtime);
-                    if target < u64::MAX {
-                        return true;
+                    if let Some(target) = now_tick.checked_add(compare - mtime) {
+                        if target < u64::MAX {
+                            return true;
+                        }
                     }
                 }
             }
@@ -1563,9 +1570,10 @@ impl Installed {
                 let vtime = mtime.wrapping_add(csr.htimedelta());
                 let compare = csr.vstimecmp();
                 if compare < u64::MAX && vtime < compare {
-                    let target = now_tick.saturating_add(compare - vtime);
-                    if target < u64::MAX {
-                        return true;
+                    if let Some(target) = now_tick.checked_add(compare - vtime) {
+                        if target < u64::MAX {
+                            return true;
+                        }
                     }
                 }
             }
@@ -2149,25 +2157,38 @@ impl Installed {
         let Ok(mtime) = self.platform.read_mtime() else {
             return WaitSettlement::NoProgress;
         };
+        let Ok(vtime) = self.platform.read_virtual_time() else {
+            return WaitSettlement::NoProgress;
+        };
         let csr = &self.harts[0].core.state().csr;
+        let finite_delta = |delta: u64| {
+            vtime
+                .checked_add(delta)
+                .is_some_and(|t| t > vtime)
+                .then_some(delta)
+        };
         let mtimer_delta = if csr.mie() & MTIE == 0 {
             None
         } else {
             match self.platform.read_mtimecmp() {
-                Ok(Some(compare)) if compare > mtime => Some(compare - mtime),
+                Ok(Some(compare)) if compare > mtime => finite_delta(compare - mtime),
                 _ => None,
             }
         };
         let stimer_delta = if csr.sstc_enabled() && (csr.mie() & STIE) != 0 {
             let compare = csr.stimecmp();
-            (compare > mtime).then(|| compare - mtime)
+            (compare > mtime)
+                .then(|| compare - mtime)
+                .and_then(finite_delta)
         } else {
             None
         };
         let vstimer_delta = if csr.vsstc_enabled() && (csr.mie() & VSTIE) != 0 {
-            let vtime = mtime.wrapping_add(csr.htimedelta());
+            let vtime_guest = mtime.wrapping_add(csr.htimedelta());
             let compare = csr.vstimecmp();
-            (compare > vtime).then(|| compare - vtime)
+            (compare > vtime_guest)
+                .then(|| compare - vtime_guest)
+                .and_then(finite_delta)
         } else {
             None
         };
@@ -2175,9 +2196,6 @@ impl Installed {
             .into_iter()
             .flatten()
             .min();
-        let Ok(vtime) = self.platform.read_virtual_time() else {
-            return WaitSettlement::NoProgress;
-        };
         let dev_deadline = if self.has_custom_devices {
             match self.platform.next_device_deadline() {
                 Ok(d) => d,
@@ -2214,6 +2232,11 @@ impl Installed {
         // already arrived. Stop there without advancing or rewinding clocks.
         if settlement == WaitSettlement::Deadline && jump_delta == 0 {
             return WaitSettlement::Deadline;
+        }
+        // Never report `Jumped` with zero time advance unless a custom device
+        // is actually due right now.
+        if !has_due_device && settlement == WaitSettlement::Jumped && jump_delta == 0 {
+            return WaitSettlement::NoProgress;
         }
         // ADR-0006 §3.2.2: classify jump *before* destination admission.
         let had_finite_non_device_before =
@@ -2678,13 +2701,37 @@ impl Machine {
             .map_err(|_| MachineError::Poisoned)?;
         acknowledge_drain(&mut admission, domain.as_ref())
     }
-    /// Execute up to one round-robin pass across all harts (`0..num_harts`),
-    /// returning `(hart_id, StepOutcome)` per turn and stopping early on
-    /// `Waiting`/`DebugHalted`/`SimulatorFailure`.
+    /// Execute up to one round-robin pass across all runnable harts in
+    /// deterministic cyclic ascending `mhartid` order (one turn per distinct
+    /// runnable hart, yielding the slice after each turn regardless of
+    /// `smp_slice_turns`), returning `(hart_id, StepOutcome)` per turn and
+    /// stopping early on `Waiting`, `DebugHalted`, or `SimulatorFailure`.
     pub fn step_round(&self, observe: bool) -> Result<Vec<(u32, StepOutcome)>, MachineError> {
         let n = self.inner.config.num_harts;
         let mut turns = Vec::with_capacity(n as usize);
+        let mut seen = 0u32;
         for _ in 0..n {
+            if n > 1 && !turns.is_empty() {
+                let mut domain = self
+                    .inner
+                    .installed
+                    .lock()
+                    .map_err(|_| MachineError::Poisoned)?;
+                if let Some(installed) = domain.as_mut() {
+                    let next_runnable = (0..n)
+                        .map(|off| (installed.active_hart_cursor + off) % n)
+                        .find(|&h| {
+                            let s = &installed.harts[h as usize];
+                            s.lifecycle != HartLifecycle::Parked
+                                && !s.core.in_debug_mode()
+                                && (!s.core.is_wfi_waiting()
+                                    || installed.hart_wfi_can_wake(h as usize))
+                        });
+                    if next_runnable.is_some_and(|h| (seen & (1u32 << h)) != 0) {
+                        break;
+                    }
+                }
+            }
             let turn = self.step(observe)?;
             let hid = turn.hart_id();
             let outcome = turn.hart().outcome.clone();
@@ -2695,6 +2742,19 @@ impl Machine {
                     | StepOutcome::SimulatorFailure(_)
             );
             drop(turn);
+            if n > 1 {
+                seen |= 1u32 << hid;
+                if !stop {
+                    let mut domain = self
+                        .inner
+                        .installed
+                        .lock()
+                        .map_err(|_| MachineError::Poisoned)?;
+                    if let Some(installed) = domain.as_mut() {
+                        installed.advance_slice_cursor(hid);
+                    }
+                }
+            }
             turns.push((hid, outcome));
             if stop {
                 break;

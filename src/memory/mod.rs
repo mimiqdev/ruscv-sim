@@ -642,6 +642,13 @@ pub(crate) struct FastWriteRecorder<'a> {
 impl FastWriteRecorder<'_> {
     #[inline(always)]
     pub(crate) fn record(&mut self, offset: u64, len: usize) {
+        let _ = self.record_and_check(offset, len);
+    }
+
+    /// Records a committed fast-path RAM write span and returns `true` when it
+    /// invalidated a remote hart's active `LR` reservation.
+    #[inline(always)]
+    pub(crate) fn record_and_check(&mut self, offset: u64, len: usize) -> bool {
         if self.dirty_tracking {
             self.dirty_log.record_span(offset, len, &mut self.last_page);
         }
@@ -651,7 +658,9 @@ impl FastWriteRecorder<'_> {
                 .commit_by(Some(self.initiator_hart), offset, len)
         {
             self.invalidated_remote = true;
+            return true;
         }
+        false
     }
 }
 
