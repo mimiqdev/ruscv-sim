@@ -79,3 +79,46 @@ Note on OpenSBI `fw_jump.bin` FDT relocation: upstream `fw_jump.bin` copies the 
 | Linux 6.12.120 + `Sv57` + RVV 1.0 (`VLEN=128`) | `rva23u64` / native | 361,263,386 | 3.41 s | 105.99 MIPS | `Exit Code: 0`, `mmu : sv57`, exact `/proc/cpuinfo` (incl. `svpbmt`) + `rvv_user_test` |
 | Linux 6.12.120 + `Sv57` + `Svade` + RVV 1.0 (`VLEN=128`) | `rva23s64` / native | 361,445,869 | 34.36 s | 10.52 MIPS | `Exit Code: 0`, `mmu : sv57`, `Svade` probe + `PMP(16)` + `31` HW PMU counters + `rvv_user_test` |
 | Linux 6.12.120 + `Sv57` + `Svade` | `rva23s64` / `tlm --dmi` | 354,273,071 | 494.85 s | 0.72 MIPS | `Exit Code: 0`, `mmu : sv57`, `Svade` probe + exact `/proc/cpuinfo` |
+
+## 5. Linux KVM Guest Verification (Milestone 5-D)
+
+[`scripts/verify_kvm_guest.sh`](../../scripts/verify_kvm_guest.sh) boots a custom-built, SHA-pinned Linux `6.12.120` LTS (`CONFIG_KVM=y`) host kernel under `--isa rva23s64` (default `Svade` active, `256M` host RAM via a temporary copy of `docs/platforms/ruscv-virt-rva23s64.dts` with `memory@80000000` resized to `0x10000000`; the canonical `128M` M5-C DTS is untouched) and launches a single-vCPU (`-c 1 -m 64`) guest running the same `Image` through a statically linked `kvmtool` (`lkvm`).
+
+### Pinned Sources & Reproducible Build
+
+[`scripts/kvm/build_kvm_artifacts.sh`](../../scripts/kvm/build_kvm_artifacts.sh) caches sources and build outputs outside the checkout under `RUSCV_LINUX_KVM_CACHE` (default `${XDG_CACHE_HOME:-$HOME/.cache}/ruscv-sim/linux-kvm`), failing closed on any checksum or commit mismatch:
+
+- **Linux 6.12 LTS**: `linux-6.12.120.tar.xz` (`https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.120.tar.xz`), SHA-256 `00cef364529fbbb19aa0b69b28292af615d60d395caff411c76c753e3292ac24`.
+- **Kernel config fragment**: [`scripts/kvm/linux-6.12-kvm.config`](../../scripts/kvm/linux-6.12-kvm.config) (applied on top of `ARCH=riscv allnoconfig` for a `3.1 MiB` uncompressed `Image` with `CONFIG_KVM=y`, `CONFIG_SMP=n`, `CONFIG_SERIAL_8250_CONSOLE=y`, `CONFIG_SIFIVE_PLIC=y`, `CONFIG_RISCV_TIMER=y`, `CONFIG_POWER_RESET_SYSCON_POWEROFF=y`, and `CONFIG_NET`/`CONFIG_UNIX` for `lkvm`).
+- **`kvmtool` (`lkvm`)**: `https://git.kernel.org/pub/scm/linux/kernel/git/will/kvmtool.git`, commit `9d878d91b34fd091339ef2b3f5166ead6dd93593`, linked statically (`LDFLAGS="-static"`) against `libfdt.a` compiled from the pinned Linux tarball (`linux-6.12.120/scripts/dtc/libfdt/`) (no multiarch `libfdt-dev:riscv64` package required).
+- **OpenSBI & BusyBox**: reuses the exact M5-C pins (`opensbi-1.9-rv-bin.tar.xz` and `busybox-static-1.37.0-r15.apk`) from `RUSCV_LINUX_BOOT_CACHE`.
+
+Build the cached artifacts inside the development container (pass `-w /tmp` when mounting a git worktree whose `.git` file points outside the mount) and run the verification script:
+
+```bash
+./scripts/kvm/build_kvm_artifacts.sh
+./scripts/verify_kvm_guest.sh
+```
+
+`scripts/verify_kvm_guest.sh` verifies that `build.stamp` matches `scripts/kvm/build_kvm_artifacts.sh --print-source-stamp` (`linux_version`, `linux_sha256`, `kvmtool_sha`, `config_sha256`) before reusing cached artifacts, and validates the console log with `python3 -E` and explicit exception checks (never `assert`, so `PYTHONOPTIMIZE=1` cannot bypass validation). Offline verifier self-tests and log checks run via:
+
+```bash
+./scripts/verify_kvm_guest.sh --self-test
+./scripts/verify_kvm_guest.sh --verify-log <log>
+```
+
+> Note: `Warning: KVM_SET_ONE_REG failed (sbi_ext 11)` in the `lkvm` output comes from pinned `kvmtool` probing optional SBI System Suspend (extension 11), which Linux 6.12 does not expose to KVM guests. This warning is expected and benign.
+
+### Observed KVM Host & Guest Run (2026-12-19, Linux x86-64 release build)
+
+Host cycles and wall time are recorded as **observation only**, with no performance claim (single-vCPU guest, `V = 1` fast-batch exclusion retained per `docs/dev-plan.md` §3):
+
+- **Host OpenSBI**: `Boot HART Base ISA          : rv64imafdcvh`
+- **Host KVM init**:
+  - `kvm [1]: hypervisor extension available`
+  - `kvm [1]: using Sv57x4 G-stage page table format`
+  - `kvm [1]: VMID 14 bits available`
+- **Guest boot**: `SBI implementation ID=0x3 Version=0x60c78` (KVM), `kvm [1]: hypervisor extension not available` (non-nested), console marker `=== RUSCV-KVM-GUEST-READY ===`.
+- **Guest `/proc/cpuinfo`**: `processor : 0`, `hart : 0`, `mmu : sv57`, `isa : rv64imafdc_zicbom_zicboz_zicntr_zicond_zicsr_zifencei_zihintntl_zihintpause_zihpm_zimop_zawrs_zfa_zfhmin_zca_zcb_zcd_zcmop_zba_zbb_zbs_zvbb_zvfhmin_zvkb_smstateen_sstc_svinval_svnapot_svpbmt`.
+- **Clean teardown**: `Info: KVM session ended normally.`, `LKVM-EXIT-RC:0`, `=== RUSCV-KVM-HOST-AFTER-GUEST ===`, `kvm: exiting hardware virtualization`, `Exit Code:  0`, `Status:     SUCCESS`.
+- **Host cycles & wall time (observation only)**: `366,654,812` cycles, `74.78 s` wall time.

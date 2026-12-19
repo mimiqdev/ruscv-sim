@@ -10,6 +10,9 @@
 #   7. RVA23S64 preset (`--isa rva23s64`, Svade default) Linux 6.12 LTS + Sv57 + /proc/cpuinfo + RVV test
 #   8. RVA23S64 preset (`--isa rva23s64 --transport tlm --dmi`) Linux 6.12 LTS + Sv57 + /proc/cpuinfo
 #
+# For Milestone 5-D (Linux 6.12 KVM host + single-vCPU kvmtool guest under
+# `--isa rva23s64`), see the sibling script `scripts/verify_kvm_guest.sh`.
+#
 # Upstream artifacts are downloaded once into RUSCV_LINUX_BOOT_CACHE (outside
 # the checkout) and verified against pinned SHA-256 digests.
 
