@@ -598,14 +598,14 @@ impl FastBlockCache {
         extensions: Option<&crate::ext::ExtensionRegistry>,
         is_illegal: impl Fn(&DecodedInstruction) -> bool,
     ) -> bool {
-        self.build_block_inner(
+        self.build_block_inner::<false>(
             slot_idx, start_pa, ram, decoder, extensions, is_illegal, None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    fn build_block_inner(
+    fn build_block_inner<const DIAG: bool>(
         &mut self,
         slot_idx: usize,
         start_pa: u64,
@@ -613,8 +613,9 @@ impl FastBlockCache {
         decoder: &InstructionDecoder,
         extensions: Option<&crate::ext::ExtensionRegistry>,
         is_illegal: impl Fn(&DecodedInstruction) -> bool,
-        mut stats: Option<&mut FastPathStats>,
+        stats: Option<&mut FastPathStats>,
     ) -> bool {
+        let mut stats = if DIAG { stats } else { None };
         let Some(start_off) = start_pa.checked_sub(self.ram_base) else {
             if let Some(s) = stats.as_deref_mut() {
                 s.record_bailout(FastBailoutReason::BlockBuildOutOfRam);
@@ -666,7 +667,7 @@ impl FastBlockCache {
                 || start_off_page_off + byte_off + 2 > 4096
                 || cur_off + 2 > eff_len
             {
-                if count == 0 {
+                if DIAG && count == 0 {
                     fail_reason = Some(if cur_off + 2 > eff_len {
                         FastBailoutReason::BlockBuildOutOfRam
                     } else {
@@ -680,7 +681,7 @@ impl FastBlockCache {
                 match compressed_decoder.decode_16bit(parcel) {
                     Ok(decoded) if !is_illegal(&decoded) => {
                         let Some(op) = lower_decoded(&decoded, 2, byte_off as u8) else {
-                            if count == 0 {
+                            if DIAG && count == 0 {
                                 fail_reason = Some(FastBailoutReason::BlockBuildNonFastOpcode);
                                 fail_cat = Some(classify_decoded_opcode(&decoded));
                             }
@@ -692,7 +693,7 @@ impl FastBlockCache {
                         let Some(op) =
                             self.try_build_ext_op(extensions, u32::from(parcel), 2, byte_off as u8)
                         else {
-                            if count == 0 {
+                            if DIAG && count == 0 {
                                 fail_reason = Some(FastBailoutReason::BlockBuildNonFastOpcode);
                                 fail_cat = Some(classify_non_decoded_opcode(
                                     extensions,
@@ -713,7 +714,7 @@ impl FastBlockCache {
                     || start_off_page_off + byte_off + 4 > 4096
                     || cur_off + 4 > eff_len
                 {
-                    if count == 0 {
+                    if DIAG && count == 0 {
                         fail_reason = Some(if cur_off + 4 > eff_len {
                             FastBailoutReason::BlockBuildOutOfRam
                         } else {
@@ -731,7 +732,7 @@ impl FastBlockCache {
                 match decoder.decode_with_rva23(word, rva23_scalar) {
                     Ok(decoded) if !is_illegal(&decoded) => {
                         let Some(op) = lower_decoded(&decoded, 4, byte_off as u8) else {
-                            if count == 0 {
+                            if DIAG && count == 0 {
                                 fail_reason = Some(FastBailoutReason::BlockBuildNonFastOpcode);
                                 fail_cat = Some(classify_decoded_opcode(&decoded));
                             }
@@ -742,7 +743,7 @@ impl FastBlockCache {
                     _ => {
                         let Some(op) = self.try_build_ext_op(extensions, word, 4, byte_off as u8)
                         else {
-                            if count == 0 {
+                            if DIAG && count == 0 {
                                 fail_reason = Some(FastBailoutReason::BlockBuildNonFastOpcode);
                                 fail_cat = Some(classify_non_decoded_opcode(extensions, word, 4));
                             }
@@ -1264,7 +1265,7 @@ fn classify_non_decoded_opcode(
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn slow_translate_fetch(
+fn slow_translate_fetch<const DIAG: bool>(
     tlb: &mut Option<Box<SoftwareTlb>>,
     pmp_bank: Option<&PmpBank>,
     pc: u64,
@@ -1273,8 +1274,9 @@ fn slow_translate_fetch(
     sum: bool,
     mxr: bool,
     fetch_mini: &mut MiniTlbEntry,
-    mut stats: Option<&mut FastPathStats>,
+    stats: Option<&mut FastPathStats>,
 ) -> Option<u64> {
+    let mut stats = if DIAG { stats } else { None };
     if let Some(s) = stats.as_deref_mut() {
         s.tlb.mini_tlb_misses_fetch += 1;
     }
@@ -1438,7 +1440,7 @@ fn fast_ram_access_allowed(
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn slow_translate_load(
+fn slow_translate_load<const DIAG: bool>(
     tlb: &mut Option<Box<SoftwareTlb>>,
     pmp_bank: Option<&PmpBank>,
     vaddr: u64,
@@ -1453,8 +1455,9 @@ fn slow_translate_load(
     sum: bool,
     mxr: bool,
     load_mini: &mut [MiniTlbEntry; 2],
-    mut stats: Option<&mut FastPathStats>,
+    stats: Option<&mut FastPathStats>,
 ) -> Option<u64> {
+    let mut stats = if DIAG { stats } else { None };
     if let Some(s) = stats.as_deref_mut() {
         s.tlb.mini_tlb_misses_load += 1;
     }
@@ -1546,7 +1549,7 @@ fn slow_translate_load(
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn slow_translate_store(
+fn slow_translate_store<const DIAG: bool>(
     tlb: &mut Option<Box<SoftwareTlb>>,
     pmp_bank: Option<&PmpBank>,
     vaddr: u64,
@@ -1561,8 +1564,9 @@ fn slow_translate_store(
     sum: bool,
     mxr: bool,
     store_mini: &mut [MiniTlbEntry; 2],
-    mut stats: Option<&mut FastPathStats>,
+    stats: Option<&mut FastPathStats>,
 ) -> Option<(u64, bool)> {
+    let mut stats = if DIAG { stats } else { None };
     if let Some(s) = stats.as_deref_mut() {
         s.tlb.mini_tlb_misses_store += 1;
     }
@@ -1704,35 +1708,87 @@ impl RiscvCore {
         self.fast_stats.take()
     }
 
+    pub(crate) fn take_fast_stats_for_reset(&mut self) -> Option<Box<FastPathStats>> {
+        self.sync_tlb_stats_into_fast_stats();
+        let mut stats = self.fast_stats.take()?;
+        stats.prepare_for_reset();
+        Some(stats)
+    }
+
+    pub(crate) fn restore_fast_stats_after_reset(&mut self, mut stats: Box<FastPathStats>) {
+        stats.observe_virtualization(self.state.virtualized);
+        self.fast_stats = Some(stats);
+    }
+
     pub(crate) fn sync_tlb_stats_into_fast_stats(&mut self) {
         let Some(stats) = self.fast_stats.as_deref_mut() else {
             return;
         };
         if let Some(tlb) = self.software_tlb.as_deref() {
             let (tlb_stats, overflow_count, overflow_active, peak) = tlb.diag_snapshot();
-            stats.tlb.software_tlb_hits = tlb_stats.hits;
-            stats.tlb.software_tlb_misses = tlb_stats.misses;
-            stats.tlb.software_tlb_admissions = tlb_stats.admissions;
-            stats.tlb.software_tlb_invalidations = tlb_stats.invalidations;
-            stats.tlb.pt_tracking_overflows = overflow_count;
-            stats.tlb.pt_pages_overflow_active = overflow_active;
-            stats.tlb.pt_pages_tracked_peak = peak;
+            let base = &stats.tlb_offset;
+            stats.tlb.software_tlb_hits = base.software_tlb_hits + tlb_stats.hits;
+            stats.tlb.software_tlb_misses = base.software_tlb_misses + tlb_stats.misses;
+            stats.tlb.software_tlb_admissions = base.software_tlb_admissions + tlb_stats.admissions;
+            stats.tlb.software_tlb_invalidations =
+                base.software_tlb_invalidations + tlb_stats.invalidations;
+            stats.tlb.pt_tracking_overflows = base.pt_tracking_overflows + overflow_count;
+            stats.tlb.pt_pages_overflow_active = base.pt_pages_overflow_active || overflow_active;
+            stats.tlb.pt_pages_tracked_peak = base.pt_pages_tracked_peak.max(peak);
         }
     }
 
     /// Classifies the mutually exclusive primary reason `can_run_fast_batch()`
-    /// rejected admission (checked in the same priority order as the gate).
+    /// rejected admission (checked in the exact same priority order as the gate).
     #[cold]
     pub(crate) fn classify_admission_reject_reason(&mut self) -> AdmissionRejectReason {
-        let reason = if self.state.virtualized {
+        let reason = if self.unresolved_physical_access.is_some()
+            || self.physical_permission_checker.is_some()
+        {
+            AdmissionRejectReason::UnresolvedOrWfiOrOther
+        } else if self.state.virtualized {
+            if self.fast_stats.is_some() {
+                let hpm_cy_ir = self.state.csr.sscofpmf_enabled()
+                    && (self.state.csr.mcountinhibit() & 0b101) != 0;
+                let hpm_event_fence = self.state.csr.has_active_event_fence_hpm();
+                let pending_irq = self.accepted_interrupt().is_some();
+                if let Some(stats) = self.fast_stats.as_deref_mut() {
+                    if hpm_cy_ir {
+                        stats.v1_coincident_hpm_cy_ir += 1;
+                    }
+                    if hpm_event_fence {
+                        stats.v1_coincident_hpm_event_fence += 1;
+                    }
+                    if pending_irq {
+                        stats.v1_coincident_pending_interrupt += 1;
+                    }
+                }
+            }
             AdmissionRejectReason::Virtualized
         } else if self.state.effective_data_virtualized() {
             AdmissionRejectReason::EffectiveDataVirtualizedMprvMpv
+        } else if self.observation_demand
+            || self.debug.halted
+            || self.debug.haltreq
+            || self.debug.step
+        {
+            AdmissionRejectReason::ObservationOrDebug
+        } else if self.wfi_wait {
+            AdmissionRejectReason::UnresolvedOrWfiOrOther
+        } else if self.verbose || self.debug_word.is_some() {
+            AdmissionRejectReason::ObservationOrDebug
+        } else if self.base_addr != 0
+            || !(translation_inactive(&self.state) || self.software_tlb_enabled())
+        {
+            AdmissionRejectReason::UnresolvedOrWfiOrOther
         } else if self.state.csr.sscofpmf_enabled() && (self.state.csr.mcountinhibit() & 0b101) != 0
         {
-            if let Some(stats) = self.fast_stats.as_deref_mut() {
-                if self.state.csr.has_active_event_fence_hpm() {
-                    stats.secondary_hpm_event_fence_co_occurring += 1;
+            if self.fast_stats.is_some() {
+                let ev_fence = self.state.csr.has_active_event_fence_hpm();
+                if let Some(stats) = self.fast_stats.as_deref_mut() {
+                    if ev_fence {
+                        stats.secondary_hpm_event_fence_co_occurring += 1;
+                    }
                 }
             }
             AdmissionRejectReason::HpmMcountinhibitCyIr
@@ -1740,14 +1796,6 @@ impl RiscvCore {
             AdmissionRejectReason::HpmActiveEventFence
         } else if self.accepted_interrupt().is_some() {
             AdmissionRejectReason::PendingInterrupt
-        } else if self.observation_demand
-            || self.debug.halted
-            || self.debug.haltreq
-            || self.debug.step
-            || self.verbose
-            || self.debug_word.is_some()
-        {
-            AdmissionRejectReason::ObservationOrDebug
         } else {
             AdmissionRejectReason::UnresolvedOrWfiOrOther
         };
@@ -2066,7 +2114,7 @@ impl RiscvCore {
 
     #[cold]
     #[inline(never)]
-    fn build_fast_block(
+    fn build_fast_block<const DIAG: bool>(
         &self,
         cache: &mut FastBlockCache,
         slot_idx: usize,
@@ -2074,7 +2122,7 @@ impl RiscvCore {
         ram: &[u8],
         stats: Option<&mut FastPathStats>,
     ) -> bool {
-        cache.build_block_inner(
+        cache.build_block_inner::<DIAG>(
             slot_idx,
             fetch_pa,
             ram,
@@ -2310,7 +2358,7 @@ impl RiscvCore {
                     fetch_mini.out_base + rel
                 } else {
                     let pmp_opt = pmp_enabled.then(|| self.state.csr.pmp_bank());
-                    let Some(pa) = slow_translate_fetch(
+                    let Some(pa) = slow_translate_fetch::<DIAG>(
                         &mut tlb,
                         pmp_opt,
                         pc,
@@ -2353,7 +2401,7 @@ impl RiscvCore {
 
             let slot_idx = FastBlockCache::slot_index(fetch_pa);
             if !cache.slot_matches(slot_idx, fetch_pa)
-                && !self.build_fast_block(
+                && !self.build_fast_block::<DIAG>(
                     &mut cache,
                     slot_idx,
                     fetch_pa,
@@ -2435,7 +2483,7 @@ impl RiscvCore {
                             if rel1 < load_mini[1].span_len {
                                 load_mini[1].out_base + rel1
                             } else {
-                                let Some(off) = slow_translate_load(
+                                let Some(off) = slow_translate_load::<DIAG>(
                                     &mut tlb,
                                     pmp_enabled.then_some(pmp_bank),
                                     vaddr,
@@ -2519,7 +2567,7 @@ impl RiscvCore {
                             if rel1 < load_mini[1].span_len {
                                 load_mini[1].out_base + rel1
                             } else {
-                                let Some(off) = slow_translate_load(
+                                let Some(off) = slow_translate_load::<DIAG>(
                                     &mut tlb,
                                     pmp_enabled.then_some(pmp_bank),
                                     vaddr,
@@ -2610,7 +2658,7 @@ impl RiscvCore {
                             if rel1 < store_mini[1].span_len {
                                 (store_mini[1].out_base + rel1, false)
                             } else {
-                                let Some(res) = slow_translate_store(
+                                let Some(res) = slow_translate_store::<DIAG>(
                                     &mut tlb,
                                     pmp_enabled.then_some(pmp_bank),
                                     vaddr,
@@ -2694,7 +2742,7 @@ impl RiscvCore {
                             if rel1 < store_mini[1].span_len {
                                 (store_mini[1].out_base + rel1, false)
                             } else {
-                                let Some(res) = slow_translate_store(
+                                let Some(res) = slow_translate_store::<DIAG>(
                                     &mut tlb,
                                     pmp_enabled.then_some(pmp_bank),
                                     vaddr,

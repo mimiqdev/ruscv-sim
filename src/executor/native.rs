@@ -607,8 +607,9 @@ fn run_native_loop(
             );
             let failed = matches!(outcome, StepOutcome::SimulatorFailure(_));
             let completed = !(failed || waiting || debug_without_turn);
-            let retired = matches!(outcome, StepOutcome::InstructionRetired(_));
-            let trapped = matches!(outcome, StepOutcome::TrapEntered(_));
+            let control_facts = &turn.hart().control;
+            let retired = control_facts.retired;
+            let trapped = control_facts.trap_entered;
             let post_virt = machine.state().virtualized;
             if let Some(s) = machine.fast_stats_mut() {
                 if waiting {

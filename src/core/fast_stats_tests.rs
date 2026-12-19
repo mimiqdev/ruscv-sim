@@ -472,3 +472,236 @@ fn pmp_superpage_4k_clip_counter_and_fast_block_diagnostics_work() {
         stats["fast_bailout_reasons"]
     );
 }
+
+#[test]
+fn admission_reject_reasons_match_gate_priority_and_record_v1_coincidents() {
+    use crate::core::RiscvCore;
+    use crate::isa::IsaProfile;
+    use crate::memory::{MemoryInterface, SimpleMemory};
+    use std::sync::Mutex;
+
+    // 1. Overlapping V=1 + mcountinhibit.CY/IR + active EVENT_FENCE + pending IRQ:
+    //    primary reason is Virtualized AND all three coincident V=1 counters increment.
+    let mem = Arc::new(Mutex::new(SimpleMemory::new(0x1000)));
+    mem.lock().unwrap().write_word(0, 0x1050_0073).unwrap(); // WFI at address 0
+    let mut core = RiscvCore::new(mem.clone(), mem);
+    core.set_isa_profile(IsaProfile::Rva23S64).unwrap();
+    core.set_sscofpmf(true).unwrap();
+    core.set_hypervisor(true).unwrap();
+    core.enable_fast_stats();
+    core.state_mut()
+        .csr
+        .write(machine::MCOUNTINHIBIT, 0b101)
+        .unwrap();
+    core.state_mut()
+        .csr
+        .write(machine::MHPMEVENT3, mhpmevent::EVENT_FENCE)
+        .unwrap();
+    // Make M-mode software interrupt takeable while in V=1 (M-mode IRQ preempts V=1).
+    core.state_mut().csr.set_mstatus(mstatus::MIE);
+    core.state_mut().csr.write(machine::MIE, 1 << 3).unwrap();
+    core.state_mut()
+        .csr
+        .set_machine_interrupt_lines(true, false, false);
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut()
+        .csr
+        .set_privilege(PrivilegeMode::Supervisor);
+    core.state_mut().virtualized = true;
+    core.state_mut().csr.set_virtualized(true);
+    assert!(!core.can_run_fast_batch());
+    assert_eq!(
+        core.classify_admission_reject_reason(),
+        AdmissionRejectReason::Virtualized
+    );
+    {
+        let s = core.fast_stats_mut().unwrap();
+        assert_eq!(s.v1_coincident_hpm_cy_ir, 1);
+        assert_eq!(s.v1_coincident_hpm_event_fence, 1);
+        assert_eq!(s.v1_coincident_pending_interrupt, 1);
+        s.record_batch_outcome(BatchOutcomeKind::AdmissionRejected(
+            AdmissionRejectReason::Virtualized,
+        ));
+    }
+
+    // 2. physical_permission_checker (top of can_run_fast_batch) wins over Virtualized.
+    #[derive(Debug)]
+    struct AllowAllChecker;
+    impl crate::core::translation::PhysicalPermissionChecker for AllowAllChecker {
+        fn check_physical(
+            &self,
+            _paddr: u64,
+            _len: usize,
+            _access: crate::physical::PhysicalAccessKind,
+            _privilege: PrivilegeMode,
+        ) -> Result<(), crate::core::translation::PhysicalPermissionFault> {
+            Ok(())
+        }
+    }
+    core.set_physical_permission_checker(Some(Arc::new(AllowAllChecker)));
+    assert!(!core.can_run_fast_batch());
+    assert_eq!(
+        core.classify_admission_reject_reason(),
+        AdmissionRejectReason::UnresolvedOrWfiOrOther
+    );
+    core.fast_stats_mut()
+        .unwrap()
+        .record_batch_outcome(BatchOutcomeKind::AdmissionRejected(
+            AdmissionRejectReason::UnresolvedOrWfiOrOther,
+        ));
+    // Must not bump v1 coincident counters when primary != Virtualized.
+    assert_eq!(core.fast_stats_mut().unwrap().v1_coincident_hpm_cy_ir, 1);
+    core.set_physical_permission_checker(None);
+
+    // 3. Clear V=1 -> EffectiveDataVirtualizedMprvMpv wins over debug.step, verbose, HPM, IRQ.
+    core.state_mut().privilege = PrivilegeMode::Machine;
+    core.state_mut().csr.set_privilege(PrivilegeMode::Machine);
+    core.state_mut().virtualized = false;
+    core.state_mut().csr.set_virtualized(false);
+    core.state_mut()
+        .csr
+        .set_mstatus(mstatus::MIE | mstatus::MPRV | (1 << mstatus::MPP_SHIFT) | mstatus::MPV);
+    core.write_dcsr(1 << 2); // step=1
+    core.set_verbose(true);
+    assert!(!core.can_run_fast_batch());
+    assert_eq!(
+        core.classify_admission_reject_reason(),
+        AdmissionRejectReason::EffectiveDataVirtualizedMprvMpv
+    );
+    core.fast_stats_mut()
+        .unwrap()
+        .record_batch_outcome(BatchOutcomeKind::AdmissionRejected(
+            AdmissionRejectReason::EffectiveDataVirtualizedMprvMpv,
+        ));
+
+    // 4. Clear MPRV/MPV -> debug.step (ObservationOrDebug) wins over HPM and pending IRQ.
+    core.state_mut().csr.set_mstatus(mstatus::MIE);
+    assert!(!core.can_run_fast_batch());
+    assert_eq!(
+        core.classify_admission_reject_reason(),
+        AdmissionRejectReason::ObservationOrDebug
+    );
+    core.fast_stats_mut()
+        .unwrap()
+        .record_batch_outcome(BatchOutcomeKind::AdmissionRejected(
+            AdmissionRejectReason::ObservationOrDebug,
+        ));
+
+    // 5. Clear debug.step, keep verbose=true -> ObservationOrDebug still wins over HPM and IRQ.
+    core.write_dcsr(0);
+    assert!(!core.can_run_fast_batch());
+    assert_eq!(
+        core.classify_admission_reject_reason(),
+        AdmissionRejectReason::ObservationOrDebug
+    );
+    core.fast_stats_mut()
+        .unwrap()
+        .record_batch_outcome(BatchOutcomeKind::AdmissionRejected(
+            AdmissionRejectReason::ObservationOrDebug,
+        ));
+
+    // 6. Execute WFI with verbose=true -> WFI is checked BEFORE verbose in can_run_fast_batch!
+    core.state_mut().csr.write(machine::MIE, 0).unwrap();
+    core.state_mut().pc = 0;
+    let _ = core.step_outcome();
+    assert!(core.is_wfi_waiting());
+    assert!(!core.can_run_fast_batch());
+    assert_eq!(
+        core.classify_admission_reject_reason(),
+        AdmissionRejectReason::UnresolvedOrWfiOrOther
+    );
+    core.fast_stats_mut()
+        .unwrap()
+        .record_batch_outcome(BatchOutcomeKind::AdmissionRejected(
+            AdmissionRejectReason::UnresolvedOrWfiOrOther,
+        ));
+
+    let stats = core.take_fast_stats().unwrap();
+    stats.validate_invariants().unwrap();
+    assert_eq!(stats.total_batch_requests, 6);
+    assert_eq!(stats.admission_reject_reasons.virtualized, 1);
+    assert_eq!(
+        stats
+            .admission_reject_reasons
+            .effective_data_virtualized_mprv_mpv,
+        1
+    );
+    assert_eq!(stats.admission_reject_reasons.observation_or_debug, 2);
+    assert_eq!(stats.admission_reject_reasons.unresolved_or_wfi_or_other, 2);
+    assert_eq!(stats.admission_reject_reasons.hpm_mcountinhibit_cy_ir, 0);
+    assert_eq!(stats.admission_reject_reasons.pending_interrupt, 0);
+}
+
+#[test]
+fn ndmreset_and_fresh_reset_preserve_fast_stats_and_close_active_v1_span() {
+    const DM_DMCONTROL: u8 = 0x10;
+    const DM_DMACTIVE: u32 = 1;
+    const DM_NDMRESET: u32 = 1 << 1;
+
+    let image = build_raw_image(&[
+        0x0010_8093, // addi x1, x1, 1
+        0x0000_006F, // jal x0, 0
+    ]);
+    let mut cfg = MachineConfig::new(PlatformKind::Native);
+    cfg.isa = IsaProfile::Rva23S64;
+    cfg.ram_size_override = Some(2 * 1024 * 1024);
+    let mut owned = OwnedMachine::new(cfg, image).expect("build machine");
+    owned.enable_fast_stats();
+    {
+        let s = owned.fast_stats_mut().unwrap();
+        s.start_run();
+        s.record_fast_retired(5, false, 16);
+        s.tlb_offset.software_tlb_hits = 123;
+        s.tlb_offset.pt_pages_tracked_peak = 7;
+        s.observe_virtualization(true);
+        assert!(s.is_in_v1_for_test());
+        assert!(s.has_open_v1_span_for_test());
+    }
+
+    // Trigger a real Debug Module ndmreset while a V=1 span is open.
+    owned
+        .dmi_write(DM_DMCONTROL, DM_DMACTIVE | DM_NDMRESET)
+        .expect("assert ndmreset");
+    assert!(
+        owned.has_fast_stats(),
+        "ndmreset must preserve fast_stats on the replacement core"
+    );
+    {
+        let s = owned.fast_stats_mut().unwrap();
+        assert!(
+            !s.is_in_v1_for_test(),
+            "active V=1 span must close on reset"
+        );
+        assert!(!s.has_open_v1_span_for_test());
+        assert_eq!(s.execution.v1_transitions_in, 1);
+        assert_eq!(s.execution.v1_transitions_out, 1);
+        assert_eq!(s.execution.fast_retired_instructions_v0, 5);
+    }
+
+    // Release ndmreset, open another V=1 span, and verify OwnedMachine::fresh_reset() as well.
+    owned.dmi_write(DM_DMCONTROL, DM_DMACTIVE).unwrap();
+    {
+        let s = owned.fast_stats_mut().unwrap();
+        s.observe_virtualization(true);
+        assert!(s.is_in_v1_for_test());
+    }
+    owned.fresh_reset().expect("fresh_reset");
+    assert!(
+        owned.has_fast_stats(),
+        "fresh_reset must preserve fast_stats"
+    );
+    let mut stats = owned.take_fast_stats().expect("stats survived both resets");
+    assert!(!stats.is_in_v1_for_test());
+    assert!(!stats.has_open_v1_span_for_test());
+    assert_eq!(stats.execution.v1_transitions_in, 2);
+    assert_eq!(stats.execution.v1_transitions_out, 2);
+    assert_eq!(stats.execution.fast_retired_instructions_v0, 5);
+    assert_eq!(stats.tlb.pt_pages_tracked_peak, 7);
+    assert_eq!(stats.tlb.software_tlb_hits, 123);
+    stats.finish_run(5);
+    stats.validate_invariants().unwrap();
+    assert_eq!(
+        stats.execution.v0_wall_ns + stats.execution.v1_wall_ns,
+        stats.execution.total_wall_ns
+    );
+}

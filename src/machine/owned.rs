@@ -729,6 +729,13 @@ impl OwnedMachine {
         acknowledge_drain(&mut state, self.installed.as_ref())
     }
     pub(crate) fn install(&mut self, image: Arc<LoadImage>) -> Result<(), MachineError> {
+        self.install_inner(image, false)
+    }
+    fn install_inner(
+        &mut self,
+        image: Arc<LoadImage>,
+        preserve_fast_stats: bool,
+    ) -> Result<(), MachineError> {
         // Validate/build before closing current admission: bad input must retain
         // the complete current association and ordinary writable behavior.
         if self.control.status()?.uncertain {
@@ -736,17 +743,33 @@ impl OwnedMachine {
         }
         let candidate = Installed::build(&self.control.inner.config, image)?;
         self.quiesce()?;
-        {
+        let saved_stats = if preserve_fast_stats {
+            self.installed
+                .as_mut()
+                .and_then(|d| d.core.take_fast_stats_for_reset())
+        } else {
+            None
+        };
+        let published = {
             let mut admission = lock(&self.control.inner.gate)?;
-            self.control.publish(&mut admission, candidate)?;
+            self.control.publish(&mut admission, candidate, false)
+        };
+        if let Err(err) = published {
+            if let (Some(stats), Some(domain)) = (saved_stats, self.installed.as_mut()) {
+                domain.core.restore_fast_stats_after_reset(stats);
+            }
+            return Err(err);
         }
-        let installed = self
+        let mut installed = self
             .control
             .inner
             .installed
             .lock()
             .map_err(|_| MachineError::Poisoned)?
             .take();
+        if let (Some(stats), Some(domain)) = (saved_stats, installed.as_mut()) {
+            domain.core.restore_fast_stats_after_reset(stats);
+        }
         self.installed = installed;
         // Held debug effects belong to the replaced generation. A reset
         // inside a debug boundary retains them; an explicit new image does not.
@@ -759,7 +782,7 @@ impl OwnedMachine {
     }
     pub(crate) fn fresh_reset(&mut self) -> Result<(), MachineError> {
         let image = self.domain().image.clone();
-        self.install(image)
+        self.install_inner(image, true)
     }
 
     /// The Machine owns the Debug Module. A later [`Machine::fresh_reset`]

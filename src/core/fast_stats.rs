@@ -276,6 +276,15 @@ pub struct FastPathStats {
     /// Secondary non-exclusive count of rejected batches where `mcountinhibit.CY/IR`
     /// was already the primary reason AND an active `EVENT_FENCE` counter was also present.
     pub secondary_hpm_event_fence_co_occurring: u64,
+    /// Secondary non-exclusive count of `V = 1` rejected batches where
+    /// `Sscofpmf` was enabled and `mcountinhibit.CY/IR` was also set.
+    pub v1_coincident_hpm_cy_ir: u64,
+    /// Secondary non-exclusive count of `V = 1` rejected batches where
+    /// an active `EVENT_FENCE` HPM counter was also enabled in current mode.
+    pub v1_coincident_hpm_event_fence: u64,
+    /// Secondary non-exclusive count of `V = 1` rejected batches where
+    /// a takeable pending interrupt was also present.
+    pub v1_coincident_pending_interrupt: u64,
     pub block_cache_invalidations: BlockCacheInvalidationCounts,
     pub fast_bailout_reasons: FastBailoutCounts,
     pub block_build_opcode_categories: BlockBuildOpcodeCategoryCounts,
@@ -296,6 +305,8 @@ pub struct FastPathStats {
     pending_admission_reject: Option<AdmissionRejectReason>,
     #[serde(skip)]
     pending_timer_clamped: bool,
+    #[serde(skip)]
+    pub(crate) tlb_offset: TlbDiagnosticCounts,
 }
 
 impl FastPathStats {
@@ -361,6 +372,24 @@ impl FastPathStats {
         self.pending_timer_clamped = false;
     }
 
+    /// Rebase TLB snapshots, close any active `V = 1` wall-time span, and
+    /// clear pending per-batch flags before replacing the core on reset.
+    pub(crate) fn prepare_for_reset(&mut self) {
+        self.tlb_offset = self.tlb.clone();
+        self.observe_virtualization(false);
+        self.clear_pending_batch();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_in_v1_for_test(&self) -> bool {
+        self.in_v1
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_open_v1_span_for_test(&self) -> bool {
+        self.v1_span_start.is_some()
+    }
+
     pub(crate) fn record_admission_reject(&mut self, reason: AdmissionRejectReason) {
         self.pending_admission_reject = Some(reason);
         if reason == AdmissionRejectReason::PendingInterrupt {
@@ -370,6 +399,33 @@ impl FastPathStats {
 
     pub(crate) fn take_pending_admission_reject(&mut self) -> Option<AdmissionRejectReason> {
         self.pending_admission_reject.take()
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn record_timer_caps(
+        &mut self,
+        mtimecmp: bool,
+        stimecmp: bool,
+        vstimecmp: bool,
+        u64_max: bool,
+        clamped: bool,
+    ) {
+        if mtimecmp {
+            self.timer_caps.mtimecmp += 1;
+        }
+        if stimecmp {
+            self.timer_caps.stimecmp += 1;
+        }
+        if vstimecmp {
+            self.timer_caps.vstimecmp += 1;
+        }
+        if u64_max {
+            self.timer_caps.u64_max += 1;
+        }
+        if clamped {
+            self.mark_timer_clamped();
+        }
     }
 
     pub(crate) fn mark_timer_clamped(&mut self) {

@@ -1027,21 +1027,13 @@ impl Installed {
         }
         if stats_active {
             if let Some(s) = self.core.fast_stats_mut() {
-                if mtimecmp_capped {
-                    s.timer_caps.mtimecmp += 1;
-                }
-                if stimecmp_capped {
-                    s.timer_caps.stimecmp += 1;
-                }
-                if vstimecmp_capped {
-                    s.timer_caps.vstimecmp += 1;
-                }
-                if u64_max_capped {
-                    s.timer_caps.u64_max += 1;
-                }
-                if limit < requested_limit {
-                    s.mark_timer_clamped();
-                }
+                s.record_timer_caps(
+                    mtimecmp_capped,
+                    stimecmp_capped,
+                    vstimecmp_capped,
+                    u64_max_capped,
+                    limit < requested_limit,
+                );
             }
         }
         if limit == 0 {
@@ -1793,20 +1785,22 @@ impl Machine {
     pub fn install(&self, image: Arc<LoadImage>) -> Result<(), MachineError> {
         let mut admission = lock(&self.inner.gate)?;
         admission.mutation_allowed()?;
-        self.replace(&mut admission, image)
+        self.replace(&mut admission, image, false)
     }
     fn replace(
         &self,
         admission: &mut Admission,
         image: Arc<LoadImage>,
+        preserve_fast_stats: bool,
     ) -> Result<(), MachineError> {
         let installed = Installed::build(&self.inner.config, image)?;
-        self.publish(admission, installed)
+        self.publish(admission, installed, preserve_fast_stats)
     }
     fn publish(
         &self,
         admission: &mut Admission,
         mut installed: Installed,
+        preserve_fast_stats: bool,
     ) -> Result<(), MachineError> {
         admission.mutation_allowed()?;
         let generation = admission
@@ -1845,6 +1839,14 @@ impl Machine {
             .lock()
             .map_err(|_| MachineError::Poisoned)?;
         let mut host = self.inner.host.lock().map_err(|_| MachineError::Poisoned)?;
+        if preserve_fast_stats {
+            if let Some(stats) = domain
+                .as_mut()
+                .and_then(|old| old.core.take_fast_stats_for_reset())
+            {
+                installed.core.restore_fast_stats_after_reset(stats);
+            }
+        }
         dm.apply_haltreq(&mut installed.core);
         *domain = Some(installed);
         *host = Some(view);
@@ -1868,7 +1870,7 @@ impl Machine {
             .ok_or(MachineError::NoImage)?
             .image
             .clone();
-        self.replace(&mut admission, image)
+        self.replace(&mut admission, image, true)
     }
     pub fn resume(&self) -> Result<(), MachineError> {
         let mut admission = lock(&self.inner.gate)?;

@@ -2,27 +2,31 @@
 """Reproducible Milestone 6-A same-host performance baseline harness.
 
 Runs pinned Milestone 5 workloads (OpenSBI v1.9 + Linux 6.12.120 + BusyBox +
-optional static kvmtool/lkvm) with interleaved uninstrumented release trials,
-optional baseline-vs-candidate overhead checks against an uninstrumented build
-of 18c10c3, and one separate --fast-path-stats diagnostic run per native
-workload so diagnostic counters never contaminate timing measurements.
+optional static kvmtool/lkvm) with deterministic newc CPIO+gzip initramfs
+generation, cross-preparation SHA-256 verification, interleaved uninstrumented
+release trials, optional baseline-vs-candidate overhead checks against an
+uninstrumented build of 18c10c3, and one separate --fast-path-stats diagnostic
+run per native workload so diagnostic counters never contaminate timing
+measurements.
 """
 
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
+import io
 import json
 import os
 import pathlib
 import platform
 import re
 import shutil
+import stat
 import statistics
 import struct
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 from typing import Any
@@ -38,10 +42,20 @@ KVM_DTB_ADDR = "0x8f000000"
 STD_MAX_CYCLES = 2_000_000_000
 KVM_MAX_CYCLES = 4_000_000_000
 
+# Explicit cycle-count tolerances (absolute completed turns) and overhead gate.
+CYCLE_TOLERANCE_NATIVE_ABS = 0
+CYCLE_TOLERANCE_KVM_ABS = 0
+OVERHEAD_GATE_MAX_PCT = 1.0
+
 
 def require(cond: bool, msg: str) -> None:
     if not cond:
         raise RuntimeError(msg)
+
+
+def cycle_tolerance_for(workload_name: str, spec: dict[str, Any]) -> int:
+    _ = workload_name
+    return CYCLE_TOLERANCE_KVM_ABS if spec.get("is_kvm") else CYCLE_TOLERANCE_NATIVE_ABS
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -85,7 +99,26 @@ def verify_boot_cache(boot_cache: pathlib.Path) -> dict[str, pathlib.Path]:
     return out
 
 
-def verify_kvm_cache(kvm_cache: pathlib.Path) -> tuple[dict[str, pathlib.Path], dict[str, str]]:
+def validate_riscv_image_header(path: pathlib.Path) -> None:
+    size = path.stat().st_size
+    require(size >= 64, f"KVM Image too small ({size} bytes): {path}")
+    with path.open("rb") as f:
+        head = f.read(64)
+    require(
+        head[0:2] == b"MZ" and head[48:56] == b"RISCV\x00\x00\x00" and head[56:60] == b"RSC\x05",
+        f"invalid RISC-V Linux Image header in {path}",
+    )
+
+
+def validate_elf_header(path: pathlib.Path) -> None:
+    size = path.stat().st_size
+    require(size >= 64, f"ELF binary too small ({size} bytes): {path}")
+    with path.open("rb") as f:
+        head = f.read(64)
+    require(head[0:4] == b"\x7fELF", f"invalid ELF magic in {path}")
+
+
+def verify_kvm_cache(kvm_cache: pathlib.Path) -> tuple[dict[str, pathlib.Path], dict[str, str], dict[str, str]]:
     out_dir = kvm_cache / "out"
     image = out_dir / "Image"
     lkvm = out_dir / "lkvm"
@@ -93,6 +126,9 @@ def verify_kvm_cache(kvm_cache: pathlib.Path) -> tuple[dict[str, pathlib.Path], 
     require(image.is_file(), f"missing KVM Image: {image}")
     require(lkvm.is_file() and os.access(lkvm, os.X_OK), f"missing executable lkvm: {lkvm}")
     require(stamp_path.is_file(), f"missing KVM build.stamp: {stamp_path}")
+
+    validate_riscv_image_header(image)
+    validate_elf_header(lkvm)
 
     expected_text = subprocess.check_output(
         [str(REPO_ROOT / "scripts/kvm/build_kvm_artifacts.sh"), "--print-source-stamp"],
@@ -102,7 +138,11 @@ def verify_kvm_cache(kvm_cache: pathlib.Path) -> tuple[dict[str, pathlib.Path], 
     actual = parse_kv(stamp_path.read_text(errors="replace"), str(stamp_path))
     for k, v in expected.items():
         require(actual.get(k) == v, f"stale KVM stamp for {k}: got {actual.get(k)!r}, expected {v!r}")
-    return {"kvm_image": image, "lkvm": lkvm, "stamp": stamp_path}, actual
+    digests = {
+        "kvm_image_sha256": sha256_file(image),
+        "lkvm_sha256": sha256_file(lkvm),
+    }
+    return {"kvm_image": image, "lkvm": lkvm, "stamp": stamp_path}, actual, digests
 
 
 def extract_rvv_user_test_asm() -> str:
@@ -155,29 +195,120 @@ def compile_rvv_user_test(workdir: pathlib.Path) -> pathlib.Path:
     return elf_path
 
 
+def _pad4(buf: io.BytesIO, n: int) -> None:
+    rem = n & 3
+    if rem:
+        buf.write(b"\x00" * (4 - rem))
+
+
+def _write_cpio_newc_entry(
+    buf: io.BytesIO,
+    name: str,
+    ino: int,
+    mode: int,
+    nlink: int,
+    data: bytes,
+) -> None:
+    name_bytes = name.encode("utf-8") + b"\x00"
+    header = (
+        f"070701"
+        f"{ino:08x}"
+        f"{mode:08x}"
+        f"{0:08x}"
+        f"{0:08x}"
+        f"{nlink:08x}"
+        f"{0:08x}"
+        f"{len(data):08x}"
+        f"{0:08x}"
+        f"{0:08x}"
+        f"{0:08x}"
+        f"{0:08x}"
+        f"{len(name_bytes):08x}"
+        f"{0:08x}"
+    ).encode("ascii")
+    buf.write(header)
+    buf.write(name_bytes)
+    _pad4(buf, 110 + len(name_bytes))
+    if data:
+        buf.write(data)
+        _pad4(buf, len(data))
+
+
 def make_cpio_gz(root: pathlib.Path, out_path: pathlib.Path) -> None:
-    find_proc = subprocess.Popen(
-        ["find", ".", "-print0"], cwd=root, stdout=subprocess.PIPE
+    """Build a byte-deterministic newc CPIO + gzip archive.
+
+    Normalizes mtime=0, uid=0, gid=0, permissions, sorted traversal order,
+    sequential inode numbers starting at 1, and gzip header filename="" / mtime=0.
+    """
+    entries: list[tuple[str, pathlib.Path]] = [(".", root)]
+
+    def walk_sorted(dir_path: pathlib.Path, rel_prefix: str) -> None:
+        children = sorted(dir_path.iterdir(), key=lambda p: p.name.encode("utf-8"))
+        for child in children:
+            rel = f"{rel_prefix}/{child.name}" if rel_prefix else child.name
+            entries.append((rel, child))
+            st = child.lstat()
+            if stat.S_ISDIR(st.st_mode):
+                walk_sorted(child, rel)
+
+    walk_sorted(root, "")
+
+    cpio_buf = io.BytesIO()
+    ino = 1
+    for rel, path in entries:
+        st = path.lstat()
+        if stat.S_ISDIR(st.st_mode):
+            subdirs = sum(1 for c in path.iterdir() if stat.S_ISDIR(c.lstat().st_mode))
+            _write_cpio_newc_entry(
+                cpio_buf,
+                rel,
+                ino,
+                stat.S_IFDIR | 0o755,
+                2 + subdirs,
+                b"",
+            )
+        elif stat.S_ISLNK(st.st_mode):
+            target = os.readlink(path).encode("utf-8")
+            _write_cpio_newc_entry(
+                cpio_buf,
+                rel,
+                ino,
+                stat.S_IFLNK | 0o777,
+                1,
+                target,
+            )
+        elif stat.S_ISREG(st.st_mode):
+            perm = 0o755 if (st.st_mode & 0o111) else 0o644
+            _write_cpio_newc_entry(
+                cpio_buf,
+                rel,
+                ino,
+                stat.S_IFREG | perm,
+                1,
+                path.read_bytes(),
+            )
+        else:
+            raise RuntimeError(f"unsupported file type in initramfs: {path} (mode={oct(st.st_mode)})")
+        ino += 1
+
+    _write_cpio_newc_entry(cpio_buf, "TRAILER!!!", 0, 0, 1, b"")
+
+    gz_buf = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=gz_buf, compresslevel=9, mtime=0) as gz:
+        gz.write(cpio_buf.getvalue())
+    out_path.write_bytes(gz_buf.getvalue())
+
+
+def extract_apk(apk_path: pathlib.Path, dest_dir: pathlib.Path) -> None:
+    proc = subprocess.run(
+        ["tar", "-xzf", str(apk_path), "-C", str(dest_dir)],
+        capture_output=True,
+        text=True,
     )
-    cpio_proc = subprocess.Popen(
-        ["cpio", "--null", "-o", "--format=newc"],
-        cwd=root,
-        stdin=find_proc.stdout,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+    require(
+        proc.returncode == 0,
+        f"tar extraction failed for {apk_path} (rc={proc.returncode}): {proc.stderr.strip()}",
     )
-    assert_none = find_proc.stdout
-    if assert_none is not None:
-        assert_none.close()
-    gzip_proc = subprocess.Popen(["gzip", "-9"], stdin=cpio_proc.stdout, stdout=subprocess.PIPE)
-    if cpio_proc.stdout is not None:
-        cpio_proc.stdout.close()
-    data, _ = gzip_proc.communicate()
-    rc_gzip = gzip_proc.returncode
-    rc_cpio = cpio_proc.wait()
-    rc_find = find_proc.wait()
-    require(rc_find == 0 and rc_cpio == 0 and rc_gzip == 0, f"initramfs build failed: find={rc_find} cpio={rc_cpio} gzip={rc_gzip}")
-    out_path.write_bytes(data)
 
 
 def build_std_initramfs(
@@ -255,7 +386,7 @@ def compile_dtb(
 
 def prepare_workloads(workdir: pathlib.Path, boot_cache: pathlib.Path, kvm_cache: pathlib.Path) -> tuple[dict[str, Any], dict[str, Any]]:
     boot_files = verify_boot_cache(boot_cache)
-    kvm_files, kvm_stamp = verify_kvm_cache(kvm_cache)
+    kvm_files, kvm_stamp, kvm_digests = verify_kvm_cache(kvm_cache)
 
     subprocess.run(["tar", "-xf", str(boot_files["opensbi_tar"]), "-C", str(workdir)], check=True)
     fw_jump = workdir / "opensbi-1.9-rv-bin/share/opensbi/lp64/generic/firmware/fw_jump.bin"
@@ -265,12 +396,13 @@ def prepare_workloads(workdir: pathlib.Path, boot_cache: pathlib.Path, kvm_cache
     lx_dir = workdir / "linux_pkg"
     bb_dir.mkdir()
     lx_dir.mkdir()
-    subprocess.run(["tar", "-xzf", str(boot_files["busybox_apk"]), "-C", str(bb_dir)], stderr=subprocess.DEVNULL)
-    subprocess.run(["tar", "-xzf", str(boot_files["linux_apk"]), "-C", str(lx_dir)], stderr=subprocess.DEVNULL)
+    extract_apk(boot_files["busybox_apk"], bb_dir)
+    extract_apk(boot_files["linux_apk"], lx_dir)
     busybox = bb_dir / "bin/busybox.static"
     require(busybox.is_file(), f"missing busybox.static at {busybox}")
     std_image = workdir / "Image"
     std_image.write_bytes(subprocess.check_output(["gzip", "-dc", str(lx_dir / "boot/vmlinuz-lts")]))
+    validate_riscv_image_header(std_image)
     modbases = list(lx_dir.glob("lib/modules/*/kernel/drivers"))
     require(len(modbases) == 1, f"expected 1 module base, got {modbases}")
     modbase = modbases[0]
@@ -400,13 +532,30 @@ def prepare_workloads(workdir: pathlib.Path, boot_cache: pathlib.Path, kvm_cache
             "is_tlm": True,
         },
     }
+    generated_artifacts = {
+        "fw_jump_sha256": sha256_file(fw_jump),
+        "std_image_sha256": sha256_file(std_image),
+        "rvv_user_test_sha256": sha256_file(rvv_test),
+        "initramfs_rva23u64_sha256": sha256_file(init_u64),
+        "dtb_rva23u64_sha256": sha256_file(dtb_u64),
+        "initramfs_rva23s64_sha256": sha256_file(init_s64),
+        "dtb_rva23s64_sha256": sha256_file(dtb_s64),
+        "initramfs_rva23s64_tlm_sha256": sha256_file(init_s64_tlm),
+        "dtb_rva23s64_tlm_sha256": sha256_file(dtb_s64_tlm),
+        "initramfs_kvm_guest_sha256": sha256_file(guest_cpio),
+        "initramfs_kvm_host_sha256": sha256_file(host_cpio),
+        "dtb_kvm_host_sha256": sha256_file(dtb_kvm),
+    }
     pins = {
         "opensbi_sha256": OPENSBI_SHA,
         "busybox_sha256": BUSYBOX_SHA,
         "linux_apk_sha256": LINUX_SHA,
+        "kvm_image_sha256": kvm_digests["kvm_image_sha256"],
+        "lkvm_sha256": kvm_digests["lkvm_sha256"],
         "kvm_stamp": kvm_stamp,
         "dts_rva23u64_sha256": sha256_file(REPO_ROOT / "docs/platforms/ruscv-virt-rva23u64.dts"),
         "dts_rva23s64_sha256": sha256_file(REPO_ROOT / "docs/platforms/ruscv-virt-rva23s64.dts"),
+        "generated_artifacts": generated_artifacts,
     }
     return workloads, pins
 
@@ -473,6 +622,12 @@ def validate_stats_json(stats: dict[str, Any], expected_cycles: int) -> None:
     rr = stats["admission_reject_reasons"]
     rr_sum = sum(rr.values())
     require(rr_sum == bo["admission_rejected"], f"admission_reject_reasons sum {rr_sum} != admission_rejected {bo['admission_rejected']}")
+    for key in (
+        "v1_coincident_hpm_cy_ir",
+        "v1_coincident_hpm_event_fence",
+        "v1_coincident_pending_interrupt",
+    ):
+        require(key in stats, f"missing expected diagnostic field {key!r} in fast-path stats JSON")
     ex = stats["execution"]
     require(ex["v0_turns"] + ex["v1_turns"] == ex["total_completed_turns"], "v0+v1 != total_completed_turns")
     require(ex["total_completed_turns"] == expected_cycles, f"total_completed_turns {ex['total_completed_turns']} != cycles {expected_cycles}")
@@ -510,7 +665,7 @@ def summarize(values: list[float]) -> dict[str, float]:
     }
 
 
-def host_info() -> dict[str, str]:
+def host_info(baseline_rev: str | None) -> dict[str, Any]:
     cpu_model = "unknown"
     try:
         for line in pathlib.Path("/proc/cpuinfo").read_text().splitlines():
@@ -520,22 +675,37 @@ def host_info() -> dict[str, str]:
     except OSError:
         pass
     rustc = subprocess.check_output(["rustc", "--version"], text=True).strip()
-    head_sha = subprocess.check_output(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], text=True).strip()
+    candidate_head_sha = subprocess.check_output(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], text=True).strip()
+    dirty_output = subprocess.check_output(["git", "-C", str(REPO_ROOT), "status", "--porcelain"], text=True)
     return {
         "hostname": platform.node(),
         "kernel": platform.platform(),
         "cpu_model": cpu_model,
         "rustc": rustc,
-        "head_sha": head_sha,
+        "candidate_head_sha": candidate_head_sha,
+        "baseline_head_sha": baseline_rev,
+        "dirty_tree": bool(dirty_output.strip()),
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
 
 
-def summarize_workload(trials: list[dict[str, Any]], diag: dict[str, Any] | None) -> dict[str, Any]:
+def summarize_workload(
+    workload_name: str,
+    trials: list[dict[str, Any]],
+    diag: dict[str, Any] | None,
+    cycle_tolerance_abs: int,
+) -> dict[str, Any]:
     wall_stats = summarize([t["wall_s"] for t in trials])
     tps_stats = summarize([t["turns_per_s"] for t in trials])
-    cyc_stats = summarize([float(t["cycles"]) for t in trials])
+    cyc_values = [t["cycles"] for t in trials]
+    cyc_stats = summarize([float(c) for c in cyc_values])
+    trial_spread = max(cyc_values) - min(cyc_values)
+    require(
+        trial_spread <= cycle_tolerance_abs,
+        f"{workload_name}: cycle spread across trials ({trial_spread}) exceeds tolerance ({cycle_tolerance_abs}): {cyc_values}",
+    )
     out: dict[str, Any] = {
+        "cycle_tolerance_abs": cycle_tolerance_abs,
         "trials": trials,
         "wall_s": wall_stats,
         "completed_turns": cyc_stats,
@@ -546,17 +716,31 @@ def summarize_workload(trials: list[dict[str, Any]], diag: dict[str, Any] | None
         ex = st["execution"]
         retired = st["total_retired_instructions"]
         diag_wall_s = diag["wall_s"]
+        diag_delta_abs = abs(diag["cycles"] - int(round(cyc_stats["median"])))
+        within_tol = diag_delta_abs <= cycle_tolerance_abs
+        require(
+            within_tol,
+            f"{workload_name}: diagnostic cycles ({diag['cycles']}) differ from uninstrumented median "
+            f"({cyc_stats['median']}) by {diag_delta_abs} (> tolerance {cycle_tolerance_abs})",
+        )
         v1_wall_s = ex["v1_wall_ns"] / 1e9
         v0_wall_s = ex["v0_wall_ns"] / 1e9
         v1_retired = ex["fast_retired_instructions_v1"] + ex["single_step_retired_instructions_v1"]
         v0_retired = ex["fast_retired_instructions_v0"] + ex["single_step_retired_instructions_v0"]
+        derived_retired_per_s = summarize([retired / t["wall_s"] for t in trials])
+        out["host_retired_per_s_method"] = (
+            "derived_by_pairing_uninstrumented_trial_wall_s_with_cycle_equivalent_diag_host_retired_instructions"
+        )
+        out["host_retired_per_s_derived"] = derived_retired_per_s
         out["diagnostic"] = {
             "diag_wall_s": diag_wall_s,
             "diag_cycles": diag["cycles"],
+            "diag_cycles_delta_from_median_abs": diag_delta_abs,
             "diag_cycles_delta_from_median_pct": (
                 ((diag["cycles"] - cyc_stats["median"]) / cyc_stats["median"] * 100.0)
                 if cyc_stats["median"] > 0 else 0.0
             ),
+            "diag_cycles_within_tolerance": within_tol,
             "host_retired_instructions": retired,
             "host_retired_per_s_using_diag_wall": retired / diag_wall_s if diag_wall_s > 0 else 0.0,
             "host_retired_per_s_using_median_wall": retired / wall_stats["median"] if wall_stats["median"] > 0 else 0.0,
@@ -581,7 +765,7 @@ def summarize_workload(trials: list[dict[str, Any]], diag: dict[str, Any] | None
     return out
 
 
-def main() -> None:
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate-bin", type=pathlib.Path, required=True)
     parser.add_argument("--baseline-bin", type=pathlib.Path, default=None)
@@ -589,10 +773,13 @@ def main() -> None:
     parser.add_argument("--trials", type=int, default=5)
     parser.add_argument("--overhead-trials", type=int, default=5)
     parser.add_argument("--skip-tlm", action="store_true")
+    parser.add_argument("--cross-prep-cycle-check", action="store_true")
+    parser.add_argument("--allow-overhead-fail", action="store_true")
     parser.add_argument("--output-json", type=pathlib.Path, required=True)
     args = parser.parse_args()
 
     require(args.trials >= 1, "--trials must be >= 1")
+    require(args.overhead_trials >= 1, "--overhead-trials must be >= 1")
     require(args.candidate_bin.is_file(), f"missing candidate binary: {args.candidate_bin}")
     if args.baseline_bin is not None:
         require(args.baseline_bin.is_file(), f"missing baseline binary: {args.baseline_bin}")
@@ -600,13 +787,37 @@ def main() -> None:
     boot_cache = pathlib.Path(os.environ.get("RUSCV_LINUX_BOOT_CACHE", pathlib.Path.home() / ".cache/ruscv-sim/linux-boot"))
     kvm_cache = pathlib.Path(os.environ.get("RUSCV_LINUX_KVM_CACHE", pathlib.Path.home() / ".cache/ruscv-sim/linux-kvm"))
 
-    with tempfile.TemporaryDirectory(prefix="ruscv-m6-baseline-") as tmp_str:
-        workdir = pathlib.Path(tmp_str)
-        print("==> Preparing pinned workloads", flush=True)
+    with (
+        tempfile.TemporaryDirectory(prefix="ruscv-m6-prep1-") as tmp1,
+        tempfile.TemporaryDirectory(prefix="ruscv-m6-prep2-") as tmp2,
+    ):
+        workdir = pathlib.Path(tmp1)
+        workdir2 = pathlib.Path(tmp2)
+
+        print("==> Preparing pinned workloads (preparation 1)", flush=True)
         workloads, pins = prepare_workloads(workdir, boot_cache, kvm_cache)
+        print("==> Preparing pinned workloads (preparation 2, determinism check)", flush=True)
+        workloads2, pins2 = prepare_workloads(workdir2, boot_cache, kvm_cache)
+
+        gen1 = pins["generated_artifacts"]
+        gen2 = pins2["generated_artifacts"]
+        mismatches = {
+            k: {"prep1": gen1.get(k), "prep2": gen2.get(k)}
+            for k in sorted(set(gen1) | set(gen2))
+            if gen1.get(k) != gen2.get(k)
+        }
+        require(not mismatches, f"non-deterministic workload preparation detected: {mismatches}")
+        print(f"==> Determinism verified: all {len(gen1)} generated artifact SHA-256 digests match identically", flush=True)
+
+        native_order = ["rva23u64_native", "rva23s64_native", "rva23s64_kvm"]
+        determinism_report: dict[str, Any] = {
+            "two_independent_preparations_identical": True,
+            "verified_artifact_count": len(gen1),
+            "artifact_sha256_prep1": gen1,
+            "artifact_sha256_prep2": gen2,
+        }
 
         # Interleaved uninstrumented timing trials for the 3 native workloads.
-        native_order = ["rva23u64_native", "rva23s64_native", "rva23s64_kvm"]
         trials_by_wl: dict[str, list[dict[str, Any]]] = {k: [] for k in native_order}
         for i in range(args.trials):
             order = native_order if i % 2 == 0 else list(reversed(native_order))
@@ -615,6 +826,30 @@ def main() -> None:
                 res = run_once(args.candidate_bin, workloads[wl], workdir / f"cand_{wl}_{i}.log")
                 trials_by_wl[wl].append(res)
                 print(f"    {res['cycles']} turns in {res['wall_s']:.3f}s ({res['turns_per_s'] / 1e6:.2f}M turns/s)", flush=True)
+
+        # Optional cross-preparation cycle check using preparation 2's independently built artifacts.
+        if args.cross_prep_cycle_check:
+            cross_checks: dict[str, Any] = {}
+            for wl in native_order:
+                print(f"==> [cross-prep] candidate {wl} (preparation 2)", flush=True)
+                res2 = run_once(args.candidate_bin, workloads2[wl], workdir2 / f"cross_{wl}.log")
+                prep1_cycles = int(round(statistics.median([t["cycles"] for t in trials_by_wl[wl]])))
+                tol = cycle_tolerance_for(wl, workloads[wl])
+                delta_abs = abs(res2["cycles"] - prep1_cycles)
+                require(
+                    delta_abs <= tol,
+                    f"{wl}: cross-preparation cycle delta {delta_abs} exceeds tolerance {tol} "
+                    f"(prep1={prep1_cycles}, prep2={res2['cycles']})",
+                )
+                cross_checks[wl] = {
+                    "prep1_cycles": prep1_cycles,
+                    "prep2_cycles": res2["cycles"],
+                    "delta_abs": delta_abs,
+                    "tolerance_abs": tol,
+                    "matched": delta_abs <= tol,
+                }
+                print(f"    prep1={prep1_cycles} prep2={res2['cycles']} delta={delta_abs} (tol={tol})", flush=True)
+            determinism_report["cross_preparation_cycles"] = cross_checks
 
         # Separate diagnostic run per native workload (never mixed into timing trials).
         diag_by_wl: dict[str, dict[str, Any]] = {}
@@ -627,37 +862,60 @@ def main() -> None:
                 stats_path=workdir / f"diag_{wl}.json",
             )
             diag_by_wl[wl] = res
-            ex = res["stats"]["execution"]
+            st = res["stats"]
+            ex = st["execution"]
             print(
-                f"    diag: {res['cycles']} turns, {res['stats']['total_retired_instructions']} host-retired, "
+                f"    diag: {res['cycles']} turns, {st['total_retired_instructions']} host-retired, "
                 f"fast_v0={ex['fast_retired_instructions_v0']}, ss_v0={ex['single_step_turns_v0']}, "
-                f"ss_v1={ex['single_step_turns_v1']}, v1_wall={ex['v1_wall_ns'] / 1e9:.3f}s",
+                f"ss_v1={ex['single_step_turns_v1']}, v1_wall={ex['v1_wall_ns'] / 1e9:.3f}s, "
+                f"v1_coincident=(cy_ir={st['v1_coincident_hpm_cy_ir']},"
+                f"ev_fence={st['v1_coincident_hpm_event_fence']},"
+                f"irq={st['v1_coincident_pending_interrupt']})",
                 flush=True,
             )
 
         results: dict[str, Any] = {
-            "schema_version": 1,
-            "host": host_info(),
+            "schema_version": 2,
+            "host": host_info(args.baseline_rev if args.baseline_bin is not None else None),
             "pins": pins,
+            "gates": {
+                "cycle_tolerance_native_abs": CYCLE_TOLERANCE_NATIVE_ABS,
+                "cycle_tolerance_kvm_abs": CYCLE_TOLERANCE_KVM_ABS,
+                "overhead_gate_max_pct": OVERHEAD_GATE_MAX_PCT,
+            },
+            "determinism": determinism_report,
             "workloads": {},
         }
         for wl in native_order:
-            results["workloads"][wl] = summarize_workload(trials_by_wl[wl], diag_by_wl[wl])
+            results["workloads"][wl] = summarize_workload(
+                wl,
+                trials_by_wl[wl],
+                diag_by_wl[wl],
+                cycle_tolerance_for(wl, workloads[wl]),
+            )
 
         if not args.skip_tlm:
             print("==> [obs] candidate rva23s64_tlm_dmi (1 run, observation only)", flush=True)
             tlm_res = run_once(args.candidate_bin, workloads["rva23s64_tlm_dmi"], workdir / "tlm.log")
             print(f"    {tlm_res['cycles']} turns in {tlm_res['wall_s']:.3f}s ({tlm_res['turns_per_s'] / 1e6:.2f}M turns/s)", flush=True)
-            results["workloads"]["rva23s64_tlm_dmi"] = summarize_workload([tlm_res], None)
+            results["workloads"]["rva23s64_tlm_dmi"] = summarize_workload(
+                "rva23s64_tlm_dmi",
+                [tlm_res],
+                None,
+                cycle_tolerance_for("rva23s64_tlm_dmi", workloads["rva23s64_tlm_dmi"]),
+            )
 
         # Optional interleaved baseline (18c10c3) vs candidate overhead check.
+        overhead_failures: list[str] = []
         if args.baseline_bin is not None:
             overhead: dict[str, Any] = {
                 "baseline_rev": args.baseline_rev,
                 "trials_per_side": args.overhead_trials,
+                "overhead_gate_limit_pct": OVERHEAD_GATE_MAX_PCT,
                 "workloads": {},
             }
             for wl in ("rva23u64_native", "rva23s64_native"):
+                tol = cycle_tolerance_for(wl, workloads[wl])
                 base_trials: list[dict[str, Any]] = []
                 cand_trials: list[dict[str, Any]] = []
                 for i in range(args.overhead_trials):
@@ -669,26 +927,59 @@ def main() -> None:
                         res = run_once(bpath, workloads[wl], workdir / f"ov_{wl}_{label}_{i}.log")
                         dest.append(res)
                         print(f"    {res['cycles']} turns in {res['wall_s']:.3f}s ({res['turns_per_s'] / 1e6:.2f}M turns/s)", flush=True)
+                base_cycles = [t["cycles"] for t in base_trials]
+                cand_cycles = [t["cycles"] for t in cand_trials]
+                all_cycles = base_cycles + cand_cycles
+                cycle_delta_abs = max(all_cycles) - min(all_cycles)
+                cycle_equivalent = cycle_delta_abs <= tol
+                require(
+                    cycle_equivalent,
+                    f"overhead check {wl}: cycle mismatch exceeds tolerance {tol} "
+                    f"(baseline={base_cycles}, candidate={cand_cycles})",
+                )
                 base_wall = summarize([t["wall_s"] for t in base_trials])
                 cand_wall = summarize([t["wall_s"] for t in cand_trials])
                 base_tps = summarize([t["turns_per_s"] for t in base_trials])
                 cand_tps = summarize([t["turns_per_s"] for t in cand_trials])
                 wall_delta_pct = (cand_wall["median"] - base_wall["median"]) / base_wall["median"] * 100.0
                 tps_delta_pct = (cand_tps["median"] - base_tps["median"]) / base_tps["median"] * 100.0
+                gate_passed = wall_delta_pct <= OVERHEAD_GATE_MAX_PCT
+                if not gate_passed:
+                    overhead_failures.append(
+                        f"{wl}: wall overhead {wall_delta_pct:+.2f}% exceeds {OVERHEAD_GATE_MAX_PCT:.2f}% gate"
+                    )
                 overhead["workloads"][wl] = {
+                    "baseline_trials": base_trials,
+                    "candidate_trials": cand_trials,
+                    "baseline_cycles": base_cycles,
+                    "candidate_cycles": cand_cycles,
+                    "cycle_tolerance_abs": tol,
+                    "cycle_delta_abs": cycle_delta_abs,
+                    "cycle_equivalent": cycle_equivalent,
                     "baseline_wall_s": base_wall,
                     "candidate_wall_s": cand_wall,
                     "baseline_turns_per_s": base_tps,
                     "candidate_turns_per_s": cand_tps,
                     "wall_overhead_pct": wall_delta_pct,
                     "tps_delta_pct": tps_delta_pct,
+                    "overhead_gate_limit_pct": OVERHEAD_GATE_MAX_PCT,
+                    "overhead_gate_passed": gate_passed,
                 }
+            overhead["all_gates_passed"] = len(overhead_failures) == 0
             results["default_build_overhead"] = overhead
 
         args.output_json.parent.mkdir(parents=True, exist_ok=True)
         args.output_json.write_text(json.dumps(results, indent=2) + "\n")
         print(f"==> Wrote baseline results to {args.output_json}", flush=True)
 
+        if overhead_failures and not args.allow_overhead_fail:
+            raise RuntimeError("overhead gate failed: " + "; ".join(overhead_failures))
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    try:
+        sys.exit(main())
+    except (RuntimeError, OSError, subprocess.CalledProcessError, ValueError, KeyError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)

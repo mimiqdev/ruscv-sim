@@ -893,3 +893,64 @@ fn a_virtual_deadline_stop_reports_deadline_reached() {
     assert_eq!(result.error.as_deref(), Some("DeadlineReached"));
     assert_eq!(result.cycles, 8);
 }
+
+#[test]
+fn fast_path_stats_records_debugger_single_step_retirement_and_trap() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Case 1: debugger single-step wraps an InstructionRetired outcome.
+    let retire_bytes =
+        elf::elf_with_code(&[elf::addi(1, 0, 1), 0x0000_006f], 0, true, false, 0x4000);
+    let retire_stats_path = dir.path().join("step_retire.json");
+    let hooks = NativeHooks {
+        prepare: Some(Box::new(|machine| {
+            machine.write_dcsr(1 << 2); // dcsr.step = 1
+        })),
+        fast_path_stats: Some(retire_stats_path.clone()),
+        ..NativeHooks::default()
+    };
+    let res = run_native_inner(&retire_bytes, Some(1), None, None, false, None, hooks).unwrap();
+    assert_eq!(res.cycles, 1);
+    let stats: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&retire_stats_path).unwrap()).unwrap();
+    assert_eq!(
+        stats["execution"]["total_completed_turns"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(stats["execution"]["single_step_turns_v0"].as_u64(), Some(1));
+    assert_eq!(
+        stats["execution"]["single_step_retired_instructions_v0"].as_u64(),
+        Some(1),
+        "DebugHalted wrapping InstructionRetired must count retired instruction"
+    );
+    assert_eq!(stats["execution"]["single_step_traps_v0"].as_u64(), Some(0));
+
+    // Case 2: debugger single-step wraps a TrapEntered outcome (ecall).
+    let trap_bytes = elf::elf_with_code(&[0x0000_0073, 0x0000_006f], 0, true, false, 0x4000);
+    let trap_stats_path = dir.path().join("step_trap.json");
+    let hooks = NativeHooks {
+        prepare: Some(Box::new(|machine| {
+            machine.write_dcsr(1 << 2); // dcsr.step = 1
+        })),
+        fast_path_stats: Some(trap_stats_path.clone()),
+        ..NativeHooks::default()
+    };
+    let res = run_native_inner(&trap_bytes, Some(1), None, None, false, None, hooks).unwrap();
+    assert_eq!(res.cycles, 1);
+    let stats: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&trap_stats_path).unwrap()).unwrap();
+    assert_eq!(
+        stats["execution"]["total_completed_turns"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(stats["execution"]["single_step_turns_v0"].as_u64(), Some(1));
+    assert_eq!(
+        stats["execution"]["single_step_retired_instructions_v0"].as_u64(),
+        Some(0)
+    );
+    assert_eq!(
+        stats["execution"]["single_step_traps_v0"].as_u64(),
+        Some(1),
+        "DebugHalted wrapping TrapEntered must count trap"
+    );
+}
