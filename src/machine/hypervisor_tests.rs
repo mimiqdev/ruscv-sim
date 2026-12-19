@@ -665,7 +665,9 @@ fn m6_c_vstimecmp_htimedelta_wraparound_hvip_delegation_and_priority() {
 
     // 5. Genuine VS-mode (V = 1) WFI idle jump (settle_wait) wakes at vstimecmp with
     //    htimedelta wraparound (mtime = 100, htimedelta = u64::MAX - 49 -> wrapped vtime = 50,
-    //    vstimecmp = 120 -> delta = 70), asserting exact mtime and v1_turns.
+    //    vstimecmp = 120 -> delta = 70), asserting exact mtime, wfi_idle_jumps,
+    //    wfi_idle_jump_ticks, and zero fast_retired_instructions_v1 (single-step
+    //    executor v1_turns is populated by src/executor/native.rs, not OwnedMachine::step).
     {
         let mut m = make_owned();
         m.enable_fast_stats();
@@ -757,7 +759,8 @@ fn m6_c_vstimecmp_htimedelta_wraparound_hvip_delegation_and_priority() {
     }
 
     // 7. Fast-vs-single-step parity at VSTI, VSSI, VSEI, and competing M/HS/VS interrupt
-    //    delivery boundaries, including modeled time (platform_mtime) and guest-turn accounting.
+    //    delivery boundaries, including modeled time (platform_mtime) and machine-level
+    //    fast accounting (executor-level single-step v1_turns is tracked in src/executor/native.rs).
     for (label, setup_fn, run_limit, expect_v, expect_priv, expect_cause_csr, expect_cause) in [
         (
             "parity_vsti_cap",
@@ -828,6 +831,8 @@ fn m6_c_vstimecmp_htimedelta_wraparound_hvip_delegation_and_priority() {
             "parity_competing_m_hs_vs_irq",
             |m: &mut OwnedMachine| {
                 let st = m.state_mut();
+                // Write MIP before HVIP because writing MIP aliases/clears hvip.VSSIP (bit 2).
+                st.csr.write_as_machine(machine::MIP, 1 << 13).unwrap();
                 st.csr
                     .write_as_machine(hypervisor::HVIP, (1 << 2) | (1 << 10))
                     .unwrap();
@@ -838,8 +843,8 @@ fn m6_c_vstimecmp_htimedelta_wraparound_hvip_delegation_and_priority() {
                 st.csr
                     .write_as_machine(machine::MIE, (1 << 2) | (1 << 10) | (1 << 13))
                     .unwrap();
-                st.csr.write_as_machine(machine::MIP, 1 << 13).unwrap();
-                st.csr.set_vsstatus(0);
+                // Enable VS interrupts so M, HS, and VS tiers are simultaneously takeable.
+                st.csr.set_vsstatus(mstatus::SIE);
                 st.privilege = PrivilegeMode::Supervisor;
                 st.csr.set_privilege(PrivilegeMode::Supervisor);
                 st.virtualized = true;
@@ -850,6 +855,61 @@ fn m6_c_vstimecmp_htimedelta_wraparound_hvip_delegation_and_priority() {
             PrivilegeMode::Machine,
             machine::MCAUSE,
             (1u64 << 63) | 13,
+        ),
+        (
+            "parity_competing_hs_over_vs_irq",
+            |m: &mut OwnedMachine| {
+                let st = m.state_mut();
+                // Write MIP before HVIP so hvip.VSSIP (bit 2) stays set for HS-mode delivery.
+                st.csr.write_as_machine(machine::MIP, 1 << 13).unwrap();
+                st.csr
+                    .write_as_machine(hypervisor::HVIP, (1 << 2) | (1 << 10))
+                    .unwrap();
+                st.csr
+                    .write_as_machine(hypervisor::HIDELEG, 1 << 10)
+                    .unwrap();
+                st.csr.write_as_machine(machine::MIDELEG, 0).unwrap();
+                // Mask M-mode LCOFI (mie[13]=0) while HS (VSSI) and VS (VSEI) remain takeable.
+                st.csr
+                    .write_as_machine(machine::MIE, (1 << 2) | (1 << 10))
+                    .unwrap();
+                st.csr.set_vsstatus(mstatus::SIE);
+                st.privilege = PrivilegeMode::Supervisor;
+                st.csr.set_privilege(PrivilegeMode::Supervisor);
+                st.virtualized = true;
+                st.csr.set_virtualized(true);
+            },
+            1u64,
+            false,
+            PrivilegeMode::Supervisor,
+            supervisor::SCAUSE,
+            (1u64 << 63) | 2,
+        ),
+        (
+            "parity_competing_vs_when_m_hs_masked",
+            |m: &mut OwnedMachine| {
+                let st = m.state_mut();
+                st.csr.write_as_machine(machine::MIP, 1 << 13).unwrap();
+                st.csr
+                    .write_as_machine(hypervisor::HVIP, (1 << 2) | (1 << 10))
+                    .unwrap();
+                st.csr
+                    .write_as_machine(hypervisor::HIDELEG, 1 << 10)
+                    .unwrap();
+                st.csr.write_as_machine(machine::MIDELEG, 0).unwrap();
+                // Mask both M-mode LCOFI (mie[13]=0) and HS-targeted VSSI (mie[2]=0).
+                st.csr.write_as_machine(machine::MIE, 1 << 10).unwrap();
+                st.csr.set_vsstatus(mstatus::SIE);
+                st.privilege = PrivilegeMode::Supervisor;
+                st.csr.set_privilege(PrivilegeMode::Supervisor);
+                st.virtualized = true;
+                st.csr.set_virtualized(true);
+            },
+            1u64,
+            true,
+            PrivilegeMode::Supervisor,
+            virtualization::VSCAUSE,
+            (1u64 << 63) | 9,
         ),
     ] {
         let mut fm = make_owned();
@@ -884,10 +944,10 @@ fn m6_c_vstimecmp_htimedelta_wraparound_hvip_delegation_and_priority() {
             let _ = sm.step(false).unwrap();
             f_turns += 1;
             s_turns += 1;
-        } else if label == "parity_competing_m_hs_vs_irq" {
+        } else if label.starts_with("parity_competing_") {
             assert!(
                 !fm.test_can_run_fast_batch(),
-                "{label}: M-mode LCOFI must reject"
+                "{label}: takeable interrupt must reject"
             );
             let _ = fm.step(false).unwrap();
             let _ = sm.step(false).unwrap();
@@ -948,11 +1008,14 @@ fn m6_c_vstimecmp_htimedelta_wraparound_hvip_delegation_and_priority() {
         let stats = fm.take_fast_stats().unwrap();
         assert_eq!(
             stats.execution.fast_retired_instructions_v1, f_fast_retired,
-            "{label}: fast V=1 retired count mismatch"
+            "{label}: machine-level fast V=1 retired count mismatch"
         );
+        // At OwnedMachine level, only fast-batch retirements increment execution.v1_turns;
+        // executor-level completed guest turns (including single-step turns) are populated
+        // by src/executor/native.rs.
         assert_eq!(
             stats.execution.v1_turns, f_fast_retired,
-            "{label}: OwnedMachine v1_turns mismatch"
+            "{label}: OwnedMachine fast-only v1_turns mismatch"
         );
     }
 }

@@ -95,6 +95,8 @@ Measured on `WorkOmarchy` (`Intel(R) Core(TM) i9-14900K`, `rustc 1.100.1`, load 
    - `100.24M / 102.68M` = **`0.9762×`** (`0.980s` `v1_wall_s_diag`, **`69.6×` faster** than M6-A `1.44M` turns/s, **`1.95×` above** the pre-registered `0.50×` target) — **PASS**.
    - Full KVM host+guest run time: **`4.538s`** (`80.36M` turns/s, **`15.44×` faster** than M6-A `70.080s`).
 
+**Benchmark protocol distinction:** The three Milestone 6 exit-gate criteria in [docs/dev-plan.md](../dev-plan.md) are evaluated independently from the earlier M6-A diagnostic-only overhead protocol in [m6-fast-path-baseline.md](m6-fast-path-baseline.md) (line 179). Specifically, Milestone 6 requires (1) `rva23u64_native` non-regression `≤ 3.0%` vs. `ef55781` (**PASS**: `-1.76%` turns/s / `+1.80%` wall), (2) `rva23s64_native / rva23u64_native ≥ 0.90×` (**PASS**: `0.9056×` in the main 5-trial series, while noting `0.8969×` in the paired 5+5 overhead block), and (3) KVM `V = 1 / rva23u64_native ≥ 0.50×` (**PASS**: `0.9762×`). By contrast, the M6-A `≤ 1.0%` default-build overhead check in [m6-fast-path-baseline.md](m6-fast-path-baseline.md) measured M6-A's opt-in diagnostic instrumentation against the pre-instrumentation commit `18c10c3`; this M6-C run compares against M6-A `ef55781` and records `-1.76%` turns/s / `+1.80%` wall on `rva23u64_native`, which is why the script's hardcoded `1.0%` limit reports `overhead_gate_passed: false` even though the `≤ 3.0%` Milestone 6 non-regression gate passes.
+
 ## 4. Verification Summary
 
 - **`./scripts/check.sh`:** Passed (exit 0; `cargo fmt`, `cargo check`, `cargo clippy --all-targets -- -D warnings`, all `1,187` unit tests, all integration tests including `tests/repo_policy.rs`, doc tests, and `cargo doc`).

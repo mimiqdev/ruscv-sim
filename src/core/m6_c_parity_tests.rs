@@ -2041,24 +2041,15 @@ fn parity_pmp_gstage_denial_hfence_and_ram_gen_invalidation() {
     }
 
     // 3. hfence.vvma, hfence.gvma, hinval.vvma, hinval.gvma live TLB-invalidation parity.
-    //    Mutate the PTE via an HS-mode `sd` instruction (NOT external RAM write) so no
-    //    write_generation bump occurs and the fence/inval instruction itself proves invalidation!
-    for (label, is_gstage, fence_seq) in [
-        (
-            "hfence_vvma",
-            false,
-            vec![sd(12, 11, 0), hfence_vvma(0, 0), ebreak()],
-        ),
-        (
-            "hfence_gvma",
-            true,
-            vec![sd(12, 11, 0), hfence_gvma(0, 0), ebreak()],
-        ),
+    //    Keep the mapping and SimpleMemory::write_generation completely unchanged (zero RAM
+    //    stores during both the no-fence control and the live fence phase) so only the
+    //    fence/inval instruction itself can invalidate the resident SoftwareTlb entry.
+    for (label, fence_seq) in [
+        ("hfence_vvma", vec![hfence_vvma(0, 0), ebreak()]),
+        ("hfence_gvma", vec![hfence_gvma(0, 0), ebreak()]),
         (
             "hinval_vvma",
-            false,
             vec![
-                sd(12, 11, 0),
                 sfence_w_inval(),
                 hinval_vvma(0, 0),
                 sfence_inval_ir(),
@@ -2067,9 +2058,7 @@ fn parity_pmp_gstage_denial_hfence_and_ram_gen_invalidation() {
         ),
         (
             "hinval_gvma",
-            true,
             vec![
-                sd(12, 11, 0),
                 sfence_w_inval(),
                 hinval_gvma(0, 0),
                 sfence_inval_ir(),
@@ -2085,11 +2074,9 @@ fn parity_pmp_gstage_denial_hfence_and_ram_gen_invalidation() {
         let va_code = 0x0040_0000u64;
         let va_data = 0x0040_1000u64;
         let data_a_gpa = 0x0022_0000u64;
-        let data_b_gpa = 0x0022_1000u64;
         let data_a_hpa = RAM_BASE + 0x0022_0000;
-        let data_b_hpa = RAM_BASE + 0x0022_1000;
-        let g_alt_hpa = RAM_BASE + 0x0040_0000; // alt 2 MiB HPA for G-stage remap
-        let hs_fence_hpa = RAM_BASE + 0x0050_0000;
+        let hs_nop_hpa = RAM_BASE + 0x0050_0000;
+        let hs_fence_hpa = RAM_BASE + 0x0050_1000;
         let vsatp = (SATP_MODE_SV39 << 60) | (5u64 << 44) | (vs_root_gpa >> 12);
         let guest_prog = [
             ld(11, 10, 0),
@@ -2100,13 +2087,9 @@ fn parity_pmp_gstage_denial_hfence_and_ram_gen_invalidation() {
         ];
         for mem in [&fram, &sram] {
             write_words(mem, code_hpa, &guest_prog);
+            write_words(mem, hs_nop_hpa, &[addi(0, 0, 0), ebreak()]);
             write_words(mem, hs_fence_hpa, &fence_seq);
             write_u64(mem, data_a_hpa, 0x1111_AAAA_0000_0001);
-            write_u64(mem, data_b_hpa, 0x2222_BBBB_0000_0002);
-            // Prepare alt 2 MiB G-stage target ahead of time (before warming) so step 2
-            // performs NO external RAM writes. (code_gpa is 0x0020_0000 -> offset 0!)
-            write_words(mem, g_alt_hpa, &guest_prog);
-            write_u64(mem, g_alt_hpa + 0x20000, 0x3333_CCCC_0000_0003);
             install_gstage_2m(mem, g_root, 0x0020_0000, RAM_BASE + 0x0020_0000, rwxu);
             install_vs_4k(
                 mem,
@@ -2122,24 +2105,12 @@ fn parity_pmp_gstage_denial_hfence_and_ram_gen_invalidation() {
                 vs_root_hpa + 0x2000 + (((va_data >> 12) & 0x1FF) * 8),
                 make_pte(data_a_gpa >> 12, rwx | flags::A | flags::D),
             );
-            // Copy VS tables into g_alt_hpa + 0x10000 ahead of time.
-            let mut vs_bytes = [0u8; 0x3000];
-            {
-                let g = mem.lock().unwrap();
-                for (i, b) in vs_bytes.iter_mut().enumerate() {
-                    *b = g.read_byte((vs_root_hpa - RAM_BASE) + i as u64).unwrap();
-                }
-            }
-            {
-                let mut g = mem.lock().unwrap();
-                for (i, b) in vs_bytes.iter().enumerate() {
-                    g.write_byte((g_alt_hpa + 0x10000 - RAM_BASE) + i as u64, *b)
-                        .unwrap();
-                }
-            }
             write_words(mem, RAM_BASE + 0x0060_0000, &[jal(0, 0)]);
         }
-        // Step 1: Enter V=1 and warm guest TLB (must read old value 0x1111_AAAA_0000_0001).
+        let write_gen = fram.lock().unwrap().write_generation_counter();
+        let gen_after_setup = write_gen.load(std::sync::atomic::Ordering::Acquire);
+
+        // Phase 1: Enter V=1 and warm resident SoftwareTlb entries.
         for core in [&mut fast, &mut ss] {
             core.state_mut()
                 .csr
@@ -2158,29 +2129,24 @@ fn parity_pmp_gstage_denial_hfence_and_ram_gen_invalidation() {
             "{label}: warm load"
         );
         assert_cores_equal(&format!("{label}_warm"), &fast, &fram, &ss, &sram);
-        let warm_stats = fast
-            .fast_stats_mut()
-            .unwrap()
-            .execution
-            .fast_retired_instructions_v1;
+        assert_eq!(
+            write_gen.load(std::sync::atomic::Ordering::Acquire),
+            gen_after_setup,
+            "{label}: warm phase must not write RAM"
+        );
+        fast.sync_tlb_stats_into_fast_stats();
+        let warm = fast.fast_stats_mut().unwrap().clone();
         assert!(
-            warm_stats >= 24,
+            warm.tlb.software_tlb_admissions > 0,
+            "{label}: expected SoftwareTlb admissions during warm phase"
+        );
+        assert!(
+            warm.execution.fast_retired_instructions_v1 >= 24,
             "{label}: expected warmed V=1 fast retirements"
         );
 
-        // Step 2: Mutate VS PTE or G PTE using an HS-mode `sd` instruction, then execute hfence.*/hinval.*.
-        let (pte_addr, new_pte) = if is_gstage {
-            let l1_pa = g_root + 0x4000;
-            (
-                l1_pa + 8, // VPN1(0x0020_0000) == 1 -> slot 1 (byte offset 8)
-                make_pte(g_alt_hpa >> 12, rwxu | flags::A | flags::D),
-            )
-        } else {
-            (
-                vs_root_hpa + 0x2000 + (((va_data >> 12) & 0x1FF) * 8),
-                make_pte(data_b_gpa >> 12, rwx | flags::A | flags::D),
-            )
-        };
+        // Phase 2 (no-fence control): Exit to HS-mode, run a NOP (no fence, zero RAM writes),
+        // re-enter V=1, and prove the resident SoftwareTlb entry is retained.
         for core in [&mut fast, &mut ss] {
             core.state_mut().privilege = PrivilegeMode::Supervisor;
             core.state_mut()
@@ -2188,40 +2154,121 @@ fn parity_pmp_gstage_denial_hfence_and_ram_gen_invalidation() {
                 .set_privilege(PrivilegeMode::Supervisor);
             core.state_mut().virtualized = false;
             core.state_mut().csr.set_virtualized(false);
-            core.state_mut().regs[11] = pte_addr;
-            core.state_mut().regs[12] = new_pte;
-            core.state_mut().pc = hs_fence_hpa;
+            core.state_mut().pc = hs_nop_hpa;
         }
-        // Single-step HS fence sequence (note: HS-mode `sd` to a tracked PT page also triggers
-        // in-core invalidation on fast path, while hfence/hinval handles full architectural flush).
         run_until_stop(&mut fast, &fram, &mut ss, &sram, 20, |c| {
             c.state().pc == RAM_BASE + 0x0060_0000
         });
-        assert_cores_equal(&format!("{label}_after_fence"), &fast, &fram, &ss, &sram);
-
-        // Step 3: Re-enter V=1 and verify the NEW mapping takes effect with fast retirements!
-        let expect_new = if is_gstage {
-            0x3333_CCCC_0000_0003u64
-        } else {
-            0x2222_BBBB_0000_0002u64
-        };
+        assert_cores_equal(&format!("{label}_after_nop"), &fast, &fram, &ss, &sram);
         for core in [&mut fast, &mut ss] {
+            // Re-enter V=1 without rewriting VSATP/HGATP (those CSR writes bump
+            // tlb_vs_epoch/tlb_hgatp_epoch even when the value is unchanged).
+            core.state_mut().privilege = PrivilegeMode::Supervisor;
+            core.state_mut()
+                .csr
+                .set_privilege(PrivilegeMode::Supervisor);
+            core.state_mut().virtualized = true;
+            core.state_mut().csr.set_virtualized(true);
             core.state_mut().regs[10] = va_data;
             core.state_mut().regs[11] = 0;
             core.state_mut().regs[13] = 0;
-            enter_v1(core, PrivilegeMode::Supervisor, va_code, vsatp, hgatp);
+            core.state_mut().pc = va_code;
         }
         run_until_stop(&mut fast, &fram, &mut ss, &sram, 100, |c| {
             c.state().pc == RAM_BASE + 0x0060_0000
         });
         assert_eq!(
             fast.state().regs[11],
-            expect_new,
-            "{label}: stale TLB survived fence/inval!"
+            0x1111_AAAA_0000_0001,
+            "{label}: no-fence control load"
+        );
+        assert_cores_equal(&format!("{label}_nop_control"), &fast, &fram, &ss, &sram);
+        assert_eq!(
+            write_gen.load(std::sync::atomic::Ordering::Acquire),
+            gen_after_setup,
+            "{label}: no-fence control must not write RAM"
+        );
+        fast.sync_tlb_stats_into_fast_stats();
+        let ctrl = fast.fast_stats_mut().unwrap().clone();
+        assert_eq!(
+            ctrl.tlb.software_tlb_misses, warm.tlb.software_tlb_misses,
+            "{label}: no-fence control must not miss SoftwareTlb"
+        );
+        assert_eq!(
+            ctrl.tlb.software_tlb_invalidations, warm.tlb.software_tlb_invalidations,
+            "{label}: no-fence control must not invalidate SoftwareTlb"
+        );
+        assert!(
+            ctrl.tlb.software_tlb_hits > warm.tlb.software_tlb_hits,
+            "{label}: no-fence control must hit retained SoftwareTlb entry"
+        );
+        assert!(
+            ctrl.execution.fast_retired_instructions_v1
+                >= warm.execution.fast_retired_instructions_v1 + 24,
+            "{label}: no-fence control must retire V=1 instructions fast"
+        );
+
+        // Phase 3 (live fence path): Exit to HS-mode, execute the target fence/inval with
+        // zero RAM writes, re-enter V=1, and prove the fence itself invalidated the TLB.
+        for core in [&mut fast, &mut ss] {
+            core.state_mut().privilege = PrivilegeMode::Supervisor;
+            core.state_mut()
+                .csr
+                .set_privilege(PrivilegeMode::Supervisor);
+            core.state_mut().virtualized = false;
+            core.state_mut().csr.set_virtualized(false);
+            core.state_mut().pc = hs_fence_hpa;
+        }
+        run_until_stop(&mut fast, &fram, &mut ss, &sram, 20, |c| {
+            c.state().pc == RAM_BASE + 0x0060_0000
+        });
+        assert_cores_equal(&format!("{label}_after_fence"), &fast, &fram, &ss, &sram);
+        assert_eq!(
+            write_gen.load(std::sync::atomic::Ordering::Acquire),
+            gen_after_setup,
+            "{label}: fence phase must not write RAM"
+        );
+        for core in [&mut fast, &mut ss] {
+            // Re-enter V=1 without rewriting VSATP/HGATP so only the fence/inval
+            // instruction executed in HS-mode can invalidate SoftwareTlb entries.
+            core.state_mut().privilege = PrivilegeMode::Supervisor;
+            core.state_mut()
+                .csr
+                .set_privilege(PrivilegeMode::Supervisor);
+            core.state_mut().virtualized = true;
+            core.state_mut().csr.set_virtualized(true);
+            core.state_mut().regs[10] = va_data;
+            core.state_mut().regs[11] = 0;
+            core.state_mut().regs[13] = 0;
+            core.state_mut().pc = va_code;
+        }
+        run_until_stop(&mut fast, &fram, &mut ss, &sram, 100, |c| {
+            c.state().pc == RAM_BASE + 0x0060_0000
+        });
+        assert_eq!(
+            fast.state().regs[11],
+            0x1111_AAAA_0000_0001,
+            "{label}: post-fence load"
         );
         assert_cores_equal(&format!("{label}_reentered"), &fast, &fram, &ss, &sram);
+        assert_eq!(
+            write_gen.load(std::sync::atomic::Ordering::Acquire),
+            gen_after_setup,
+            "{label}: post-fence re-entry must not write RAM"
+        );
         let stats = fast.take_fast_stats().unwrap();
-        assert!(stats.execution.fast_retired_instructions_v1 >= warm_stats + 24);
-        assert!(stats.tlb.software_tlb_hits > 0);
+        assert!(
+            stats.tlb.software_tlb_invalidations > ctrl.tlb.software_tlb_invalidations,
+            "{label}: fence must increment software_tlb_invalidations with write_generation unchanged"
+        );
+        assert!(
+            stats.tlb.software_tlb_misses > ctrl.tlb.software_tlb_misses,
+            "{label}: re-entered guest access after fence must miss SoftwareTlb"
+        );
+        assert!(
+            stats.execution.fast_retired_instructions_v1
+                >= ctrl.execution.fast_retired_instructions_v1 + 24,
+            "{label}: post-fence guest loop must retire V=1 instructions fast"
+        );
     }
 }
