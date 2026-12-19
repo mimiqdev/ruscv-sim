@@ -125,8 +125,8 @@ Host cycles and wall time are recorded as **observation only**, with no performa
 
 ### Post-M6-C `V = 1` Fast-Path Run (2026-12-19, Linux x86-64 release build)
 
-With Milestone 6-C two-stage `V = 1` fast-path enablement active ([m6-c-v1-kvm-recovery.md](m6-c-v1-kvm-recovery.md), [m6-c-v1-results.json](m6-c-v1-results.json)):
+With Milestone 6-C two-stage `V = 1` fast-path enablement active on top of PR #328 (`e6d4d0a`, [m6-c-v1-kvm-recovery.md](m6-c-v1-kvm-recovery.md), [m6-c-v1-results.json](m6-c-v1-results.json)):
 
-- **`scripts/verify_kvm_guest.sh`:** `PASS` (`368,034,334` host cycles, `4.55 s` wall time; `Sv57x4` G-stage, 14-bit VMID, guest `sv57`, clean teardown).
-- **5-trial benchmark (`scripts/bench_m6_baseline.py --trials 5 --skip-tlm --cross-prep-cycle-check`):** `364,652,855` host cycles (`delta = 0` vs. M6-A/M6-B), median `4.445 s` (`82.04M` turns/s, **`15.77×` faster** than M6-A `70.080 s`); `V = 1` guest phase (`--fast-path-stats`) dropped from `68.215 s` (`1.44M` turns/s, `0` fast retirements) to **`1.021 s`** (`96.14M` turns/s, `97,889,094` / `98,194,980` fast-retired turns = `99.69%`, `0` `virtualized` rejections, `0` PT-tracking overflows at peak `52 / 512`).
-- **`scripts/verify_linux_boot.sh --require-ext4`:** `8/8 PASS` (`[6/8]` `rva23u64` `3.60 s` / `100.24 MIPS`, `[7/8]` `rva23s64` `3.86 s` / `93.31 MIPS`, `[8/8]` `rva23s64` TLM+DMI `512.53 s` / `0.69 MIPS`).
+- **`scripts/verify_kvm_guest.sh`:** `PASS` (`370,028,731` host cycles, `4.45 s` wall time; `Sv57x4` G-stage, 14-bit VMID, guest `sv57`, clean teardown).
+- **Clean idle-host 5-trial benchmark (`scripts/bench_m6_baseline.py --trials 5 --overhead-trials 5 --skip-tlm --cross-prep-cycle-check --allow-overhead-fail`, `184522b`, `dirty_tree: false`):** `364,652,855` host cycles (`delta = 0` vs. M6-A/M6-B), median `4.538 s` (`80.36M` turns/s, MAD `0.53%`, **`15.44×` faster** than M6-A `70.080 s`); `V = 1` guest phase (`--fast-path-stats`) dropped from `68.215 s` (`1.44M` turns/s, `0` fast retirements) to **`0.980 s`** (`100.24M` turns/s, `97,889,094` / `98,194,980` fast-retired turns = `99.69%`, `0` `virtualized` rejections, `v1_coincident_pending_interrupt = 41`, `0` `superpage_4k_span_clips`, `0` PT-tracking overflows at peak `52 / 512`).
+- **Exit gates (clean `184522b`):** `rva23u64_native` paired 5+5 vs `ef55781` = `0.9824×` (`-1.76%` turns/s, `+1.80%` wall); `rva23s64_native / rva23u64_native` main 5-trial = `0.9056×` (paired 5+5 = `0.8969×`); KVM `V = 1 / rva23u64_native` = `0.9762×`.
