@@ -1905,11 +1905,6 @@ impl CsrFile {
         self.csrs.mcountinhibit
     }
 
-    #[inline]
-    pub(crate) const fn sscofpmf_enabled(&self) -> bool {
-        self.sscofpmf
-    }
-
     /// True when `Sscofpmf` is enabled and an uninhibited HPM counter (`3..=31`)
     /// is actively counting `EVENT_FENCE` in the current `(privilege, virtualized)` mode.
     #[inline]
@@ -2011,6 +2006,7 @@ impl CsrFile {
     /// Effective pointer-masking `PMLEN` (`0`, `7`, or `16`) for explicit data
     /// accesses at `data_priv` (Pointer Masking Spec §17.1.2.6 disables pointer
     /// masking whenever `mstatus.MXR = 1`, including in Bare mode).
+    #[cfg(test)]
     #[inline]
     pub(crate) fn effective_data_pmlen(&self, data_priv: PrivilegeMode) -> u8 {
         self.effective_data_pmlen_in_mode(data_priv, self.virtualized)

@@ -207,13 +207,27 @@ fn virtualized_fast_batch_exclusion_and_interrupt_priority_in_v_mode() {
     core.set_sscofpmf(true).unwrap();
     core.reset(0x0, 0x0);
 
-    // In V=0 (bare/unobserved), fast batch eligibility is allowed; in V=1, forced single-step.
+    // In V=0 and bare V=1 (unobserved, no active IRQ), fast batch eligibility is allowed (M6-C);
+    // mixed M-mode MPRV=1, MPP!=M, MPV=1 remains excluded.
     assert!(core.can_run_fast_batch());
     core.state_mut().privilege = PrivilegeMode::Supervisor;
     core.state_mut().virtualized = true;
     core.sync_csr_extension_metadata();
-    assert!(!core.can_run_fast_batch());
+    assert!(core.can_run_fast_batch());
     assert!(!core.software_tlb_enabled());
+
+    core.state_mut().privilege = PrivilegeMode::Machine;
+    core.state_mut().virtualized = false;
+    core.state_mut()
+        .csr
+        .set_mstatus(mstatus::MPRV | (1 << mstatus::MPP_SHIFT) | mstatus::MPV);
+    core.sync_csr_extension_metadata();
+    assert!(!core.can_run_fast_batch());
+
+    core.state_mut().csr.set_mstatus(0);
+    core.state_mut().privilege = PrivilegeMode::Supervisor;
+    core.state_mut().virtualized = true;
+    core.sync_csr_extension_metadata();
 
     // Priority in V=1: VSEI > VSSI > VSTI > LCOFI, HS interrupts always globally enabled in V=1.
     core.write_csr_as_machine(

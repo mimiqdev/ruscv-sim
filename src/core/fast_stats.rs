@@ -23,6 +23,9 @@ pub(crate) enum BatchOutcomeKind {
 /// Mutually exclusive primary reason a batch request was rejected at admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AdmissionRejectReason {
+    /// Retained for M6-A diagnostic schema compatibility (always 0 since M6-C
+    /// admits `V = 1` hypervisor guests on native RAM).
+    #[allow(dead_code)]
     Virtualized,
     EffectiveDataVirtualizedMprvMpv,
     /// Retained for M6-A diagnostic schema compatibility (always 0 since M6-B
