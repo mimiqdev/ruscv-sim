@@ -249,7 +249,13 @@ pub(crate) struct DeviceTimes {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct DueEventOutcome {
     pub(crate) watchdog_reset: bool,
-    pub(crate) terminal_or_reset: bool,
+    pub(crate) has_terminal_event: bool,
+}
+
+impl DueEventOutcome {
+    pub(crate) fn terminal_or_reset(self) -> bool {
+        self.has_terminal_event || self.watchdog_reset
+    }
 }
 
 /// System Bus connecting CPU, RAM, and pluggable [`MmioDevice`] peripherals.
@@ -719,8 +725,8 @@ impl SystemBus {
             }
             self.reconcile_device_irqs(slot_idx);
             let emitted_outcome = self.publish_emitted_events(emitted, true);
-            if emitted_outcome.terminal_or_reset {
-                outcome.terminal_or_reset = true;
+            if emitted_outcome.has_terminal_event {
+                outcome.has_terminal_event = true;
             }
             if emitted_outcome.watchdog_reset {
                 outcome.watchdog_reset = true;
@@ -1001,27 +1007,26 @@ impl SystemBus {
                 PlatformEvent::UartTransmit(byte) => self.publish_uart(byte),
                 PlatformEvent::HtifWrite(value) => {
                     if super::htif::try_extract_exit_code(value).is_some_and(|c| c != u32::MAX) {
-                        outcome.terminal_or_reset = true;
+                        outcome.has_terminal_event = true;
                     }
                     self.publish_htif_write(value);
                 }
                 PlatformEvent::SysconPoweroff(code) => {
                     if code != u32::MAX {
-                        outcome.terminal_or_reset = true;
+                        outcome.has_terminal_event = true;
                     }
                     if let Some(cb) = &self.syscon_callback {
                         cb(SysconAction::Poweroff(code));
                     }
                 }
                 PlatformEvent::SysconReset => {
-                    outcome.terminal_or_reset = true;
+                    outcome.has_terminal_event = true;
                     if let Some(cb) = &self.syscon_callback {
                         cb(SysconAction::Reset);
                     }
                 }
                 PlatformEvent::WatchdogReset => {
                     outcome.watchdog_reset = true;
-                    outcome.terminal_or_reset = true;
                     if let Some(sink) = &self.platform_event_sink {
                         sink(PlatformEvent::WatchdogReset);
                     }

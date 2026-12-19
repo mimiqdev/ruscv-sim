@@ -1030,7 +1030,10 @@ impl Installed {
             }
             return Ok(FastBatchOutcome::ZERO);
         };
-        if self.pending_on_time_failure.is_some() || !self.platform.events_empty()? {
+        if self.pending_terminal_event
+            || self.pending_on_time_failure.is_some()
+            || !self.platform.events_empty()?
+        {
             if stats_active {
                 if let Some(s) = self.core.fast_stats_mut() {
                     s.record_admission_reject(
@@ -1417,7 +1420,7 @@ impl Installed {
     ) -> Result<Option<(crate::core::SimulatorFailure, bool)>, MachineError> {
         match self.platform.admit_due_events(now_tick)? {
             Ok(outcome) => {
-                if outcome.terminal_or_reset && !outcome.watchdog_reset {
+                if outcome.has_terminal_event {
                     self.pending_terminal_event = true;
                 }
                 if outcome.watchdog_reset {
@@ -1430,6 +1433,26 @@ impl Installed {
                 device,
                 err,
             ))),
+        }
+    }
+
+    fn waiting_transition(&self) -> HartTransition {
+        let state = self.core.state();
+        let minstret = state.csr.minstret_value();
+        HartTransition {
+            outcome: StepOutcome::Waiting,
+            control: crate::core::observation::ControlFacts {
+                before_pc: state.pc,
+                after_pc: state.pc,
+                before_privilege: state.privilege,
+                after_privilege: state.privilege,
+                instruction_attempted: false,
+                retired: false,
+                trap_entered: false,
+                minstret_before: minstret,
+                minstret_after: minstret,
+            },
+            observation: None,
         }
     }
 
@@ -1491,11 +1514,19 @@ impl Installed {
                 on_time_unknown = is_unknown;
                 break self.failure_transition(failure);
             }
+            if self.pending_terminal_event {
+                self.pending_terminal_event = false;
+                break self.waiting_transition();
+            }
             if self.has_custom_devices {
                 let now_vtime = self.platform.read_virtual_time()?;
                 if let Some((failure, is_unknown)) = self.admit_due_events_or_failure(now_vtime)? {
                     on_time_unknown = is_unknown;
                     break self.failure_transition(failure);
+                }
+                if self.pending_terminal_event {
+                    self.pending_terminal_event = false;
+                    break self.waiting_transition();
                 }
             }
             // quantum D3: each turn start presents the Hart's local time `L`,
@@ -2033,8 +2064,8 @@ impl Installed {
             match self.platform.admit_due_events(tv) {
                 Ok(Ok(outcome)) => {
                     watchdog_reset = outcome.watchdog_reset;
-                    terminal_or_reset = outcome.terminal_or_reset;
-                    if terminal_or_reset && !watchdog_reset {
+                    terminal_or_reset = outcome.terminal_or_reset();
+                    if outcome.has_terminal_event {
                         self.pending_terminal_event = true;
                     }
                     if watchdog_reset && self.handle_watchdog_reset().is_err() {
@@ -2383,13 +2414,19 @@ impl Machine {
     /// ahead of the current `mtime`. A deadline that has already arrived
     /// stops the wait and leaves `mtime` where it is.
     pub fn settle_wait(&self) -> Result<WaitSettlement, MachineError> {
+        let lease = Lease::hart(&self.inner.gate)?;
         let (settlement, pending) = {
-            let mut domain = self
-                .inner
-                .installed
-                .lock()
-                .map_err(|_| MachineError::Poisoned)?;
-            let installed = domain.as_mut().ok_or(MachineError::NoImage)?;
+            let mut domain = match self.inner.installed.lock() {
+                Ok(domain) => domain,
+                Err(_) => {
+                    drop(lease.boundary(false, None));
+                    return Err(MachineError::Poisoned);
+                }
+            };
+            let Some(installed) = domain.as_mut() else {
+                drop(lease.boundary(false, None));
+                return Err(MachineError::NoImage);
+            };
             if let Some(pending) = installed.pending_on_time_failure.take() {
                 (WaitSettlement::NotWaiting, Some(pending))
             } else if installed.core.in_debug_mode() || !installed.core.is_wfi_waiting() {
@@ -2400,12 +2437,10 @@ impl Machine {
             }
         };
         if let Some((failure, is_unknown)) = pending {
-            let mut admission = lock(&self.inner.gate)?;
-            admission.failed = true;
-            admission.failure = Some(failure.clone());
-            admission.uncertain |= is_unknown;
+            drop(lease.boundary(is_unknown, Some(failure.clone()))?);
             return Err(MachineError::SimulatorFailure(failure));
         }
+        drop(lease.boundary(false, None)?);
         Ok(settlement)
     }
 

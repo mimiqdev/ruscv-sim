@@ -1527,6 +1527,10 @@ fn timed_device_non_advancing_deadline_and_on_time_errors_fail_closed() {
         }
 
         // Fast mode
+        let target_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let stats_dir = tempfile::tempdir_in(&target_dir).unwrap();
+        let stats_path = stats_dir.path().join(format!("{label}.json"));
         let res = load_and_run_image_with_config_and_stats(
             img,
             cfg,
@@ -1536,14 +1540,22 @@ fn timed_device_non_advancing_deadline_and_on_time_errors_fail_closed() {
             false,
             None,
             None,
-            None,
+            Some(stats_path.clone()),
         )
         .unwrap();
         assert_eq!(res.exit_code, 1, "{label} fast mode");
-        assert!(
-            res.cycles >= 5,
-            "{label} fast mode must execute >= 5 fast-retired instructions before tick-5 error, got {}",
+        assert_eq!(
+            res.cycles, 5,
+            "{label} fast mode must stop at exact tick-5 boundary, got {}",
             res.cycles
+        );
+        let stats: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&stats_path).unwrap()).unwrap();
+        assert_eq!(
+            stats["execution"]["fast_retired_instructions_v0"].as_u64(),
+            Some(5),
+            "{label} fast mode must execute 5 fast-retired instructions before tick-5 error: {}",
+            stats["execution"]
         );
         let err_msg = res
             .error
@@ -1890,7 +1902,423 @@ fn timed_terminal_events_deliver_during_wfi_settle_wait() {
 }
 
 #[test]
+fn timed_non_terminal_events_preserve_wfi_no_progress() {
+    struct NonTerminalTimedDevice {
+        event: PlatformEvent,
+        next: Option<u64>,
+    }
+
+    impl MmioDevice for NonTerminalTimedDevice {
+        fn name(&self) -> &'static str {
+            "non-terminal-timer"
+        }
+
+        fn size(&self) -> u64 {
+            0x100
+        }
+
+        fn reset(&mut self, _kind: ResetKind) {
+            self.next = Some(10);
+        }
+
+        fn next_deadline(&self) -> Option<u64> {
+            self.next
+        }
+
+        fn on_time(
+            &mut self,
+            _now_tick: u64,
+            ctx: &mut BusAccessContext<'_>,
+        ) -> Result<(), PhysicalBackendError> {
+            self.next = None;
+            ctx.publish_event(self.event.clone());
+            Ok(())
+        }
+
+        fn read(
+            &mut self,
+            _offset: u64,
+            width: PhysicalWidth,
+            _access: PhysicalAccessKind,
+            _ctx: &mut BusAccessContext<'_>,
+        ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
+            Ok(PhysicalResponseBytes::from_slice(
+                &[0u8; 8][..width.bytes()],
+            ))
+        }
+
+        fn write(
+            &mut self,
+            _offset: u64,
+            _width: PhysicalWidth,
+            _payload: &[u8],
+            _ctx: &mut BusAccessContext<'_>,
+        ) -> Result<(), PhysicalBackendError> {
+            Ok(())
+        }
+    }
+
+    for (label, event) in [
+        (
+            "syscon-poweroff-max",
+            PlatformEvent::SysconPoweroff(u32::MAX),
+        ),
+        ("htif-non-terminal-0", PlatformEvent::HtifWrite(0)),
+    ] {
+        let ev_factory = event.clone();
+        let board = BoardDescriptor::custom(label, 32).with_device(BoardDeviceRegistration::new(
+            "non-terminal-timer",
+            TEST_DEV_BASE,
+            0x100,
+            move || {
+                Ok(Box::new(NonTerminalTimedDevice {
+                    event: ev_factory.clone(),
+                    next: Some(10),
+                }))
+            },
+        ));
+        let img = raw_image(&[encode_wfi(), encode_jal(0, -4)]);
+        let mut cfg = MachineConfig::new(PlatformKind::Native)
+            .with_board(board)
+            .with_max_consecutive_idle_jumps(NonZeroU64::new(1).unwrap());
+        cfg.ram_size_override = Some(0x10000);
+
+        let m = Machine::new(cfg);
+        m.install(img).unwrap();
+        m.resume().unwrap();
+        let t1 = m.step(false).unwrap();
+        assert!(matches!(
+            t1.hart().outcome,
+            StepOutcome::InstructionRetired(_)
+        ));
+        drop(t1);
+        assert_eq!(
+            m.settle_wait().unwrap(),
+            WaitSettlement::NoProgress,
+            "{label}: non-terminal event must still consume zero-wake NoProgress budget"
+        );
+    }
+}
+
+#[test]
+fn timed_terminal_event_on_runnable_hart_stops_before_next_instruction() {
+    struct RunnableTerminalDevice {
+        events: Vec<PlatformEvent>,
+        deadline: u64,
+        next: Option<u64>,
+        writes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl MmioDevice for RunnableTerminalDevice {
+        fn name(&self) -> &'static str {
+            "runnable-terminal"
+        }
+
+        fn size(&self) -> u64 {
+            0x100
+        }
+
+        fn reset(&mut self, _kind: ResetKind) {
+            self.next = Some(self.deadline);
+        }
+
+        fn next_deadline(&self) -> Option<u64> {
+            self.next
+        }
+
+        fn on_time(
+            &mut self,
+            _now_tick: u64,
+            ctx: &mut BusAccessContext<'_>,
+        ) -> Result<(), PhysicalBackendError> {
+            self.next = None;
+            for ev in &self.events {
+                ctx.publish_event(ev.clone());
+            }
+            Ok(())
+        }
+
+        fn read(
+            &mut self,
+            _offset: u64,
+            width: PhysicalWidth,
+            _access: PhysicalAccessKind,
+            _ctx: &mut BusAccessContext<'_>,
+        ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
+            Ok(PhysicalResponseBytes::from_slice(
+                &[0u8; 8][..width.bytes()],
+            ))
+        }
+
+        fn write(
+            &mut self,
+            _offset: u64,
+            _width: PhysicalWidth,
+            _payload: &[u8],
+            _ctx: &mut BusAccessContext<'_>,
+        ) -> Result<(), PhysicalBackendError> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(PhysicalBackendError::host(
+                "post-terminal sw must never execute",
+            ))
+        }
+    }
+
+    for (label, events, expect_mtime_after) in [
+        (
+            "runnable-poweroff-only",
+            vec![PlatformEvent::SysconPoweroff(0)],
+            1u64,
+        ),
+        (
+            "runnable-poweroff-and-watchdog",
+            vec![
+                PlatformEvent::SysconPoweroff(0),
+                PlatformEvent::WatchdogReset,
+            ],
+            0u64,
+        ),
+    ] {
+        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writes_cb = writes.clone();
+        let evs = events.clone();
+        let board = BoardDescriptor::custom(label, 32).with_device(BoardDeviceRegistration::new(
+            "runnable-terminal",
+            TEST_DEV_BASE,
+            0x100,
+            move || {
+                Ok(Box::new(RunnableTerminalDevice {
+                    events: evs.clone(),
+                    deadline: 1,
+                    next: Some(1),
+                    writes: writes_cb.clone(),
+                }))
+            },
+        ));
+        // Instruction 0: lui x1, 0x10020 (tick 0 -> 1)
+        // Instruction 1: sw x0, 0(x1)    (would trigger Host error if executed!)
+        let img = raw_image(&[encode_lui(1, 0x10020), encode_sw(0, 1, 0), encode_nop()]);
+        let mut cfg = MachineConfig::new(PlatformKind::Native).with_board(board);
+        cfg.ram_size_override = Some(0x10000);
+
+        // 1. Machine API check
+        let m = Machine::new(cfg.clone());
+        m.install(img.clone()).unwrap();
+        m.resume().unwrap();
+        let t1 = m.step(false).unwrap();
+        assert!(matches!(
+            t1.hart().outcome,
+            StepOutcome::InstructionRetired(_)
+        ));
+        drop(t1);
+        assert_eq!(m.virtual_time().unwrap(), 1, "{label}");
+
+        let t2 = m.step(false).unwrap();
+        assert!(
+            matches!(t2.hart().outcome, StepOutcome::Waiting),
+            "{label}: expected Waiting terminal boundary, got {:?}",
+            t2.hart().outcome
+        );
+        assert!(
+            !t2.hart().control.instruction_attempted,
+            "{label}: post-terminal instruction must not be attempted"
+        );
+        assert!(
+            !t2.hart().control.retired,
+            "{label}: post-terminal instruction must not retire"
+        );
+        for ev in &events {
+            assert!(
+                t2.events().contains(ev),
+                "{label}: expected {ev:?} in turn events, got {:?}",
+                t2.events()
+            );
+        }
+        drop(t2);
+        assert_eq!(
+            m.mtime().unwrap(),
+            expect_mtime_after,
+            "{label}: mtime mismatch after terminal boundary"
+        );
+        assert_eq!(m.virtual_time().unwrap(), 1, "{label}: virtual_time");
+        assert_eq!(
+            writes.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{label}: post-terminal sw must never execute"
+        );
+
+        // 2. Public native runner check
+        writes.store(0, std::sync::atomic::Ordering::SeqCst);
+        let res = load_and_run_image_with_config_and_stats(
+            img,
+            cfg,
+            Some(20),
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.exit_code, 0, "{label}: error={:?}", res.error);
+        assert!(
+            res.error.is_none(),
+            "{label}: unexpected error={:?}",
+            res.error
+        );
+        assert_eq!(res.cycles, 1, "{label}: expected exactly 1 cycle");
+        assert_eq!(
+            writes.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{label}: post-terminal sw must never execute in runner"
+        );
+    }
+
+    // 3. WFI hart + simultaneous SysconPoweroff(0) and WatchdogReset at tick 10
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let writes_cb = writes.clone();
+    let board = BoardDescriptor::custom("wfi-poweroff-and-watchdog", 32).with_device(
+        BoardDeviceRegistration::new("runnable-terminal", TEST_DEV_BASE, 0x100, move || {
+            Ok(Box::new(RunnableTerminalDevice {
+                events: vec![
+                    PlatformEvent::SysconPoweroff(0),
+                    PlatformEvent::WatchdogReset,
+                ],
+                deadline: 10,
+                next: Some(10),
+                writes: writes_cb.clone(),
+            }))
+        }),
+    );
+    let img = raw_image(&[encode_wfi(), encode_jal(0, -4)]);
+    let mut cfg = MachineConfig::new(PlatformKind::Native).with_board(board);
+    cfg.ram_size_override = Some(0x10000);
+
+    let m = Machine::new(cfg.clone());
+    m.install(img.clone()).unwrap();
+    m.resume().unwrap();
+    let t1 = m.step(false).unwrap();
+    assert!(matches!(
+        t1.hart().outcome,
+        StepOutcome::InstructionRetired(_)
+    ));
+    drop(t1);
+    assert_eq!(m.settle_wait().unwrap(), WaitSettlement::Jumped);
+    assert_eq!(m.mtime().unwrap(), 0);
+    assert_eq!(m.virtual_time().unwrap(), 10);
+    let t2 = m.step(false).unwrap();
+    assert!(matches!(t2.hart().outcome, StepOutcome::Waiting));
+    assert!(!t2.hart().control.instruction_attempted);
+    assert!(t2.events().contains(&PlatformEvent::SysconPoweroff(0)));
+    assert!(t2.events().contains(&PlatformEvent::WatchdogReset));
+    drop(t2);
+    assert_eq!(m.mtime().unwrap(), 0);
+
+    let res = load_and_run_image_with_config_and_stats(
+        img,
+        cfg,
+        Some(50),
+        None,
+        None,
+        false,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(res.exit_code, 0, "error={:?}", res.error);
+    assert!(res.error.is_none(), "error={:?}", res.error);
+    assert_eq!(
+        res.cycles, 1,
+        "only wfi may retire; no post-reset instruction may retire"
+    );
+}
+
+#[test]
 fn public_machine_settle_wait_propagates_on_time_errors_and_quarantines_unknown() {
+    struct RearmingFailDevice {
+        mode: TimedMode,
+        next: Option<u64>,
+        callbacks: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl MmioDevice for RearmingFailDevice {
+        fn name(&self) -> &'static str {
+            "rearming-bad-timer"
+        }
+
+        fn size(&self) -> u64 {
+            0x100
+        }
+
+        fn reset(&mut self, _kind: ResetKind) {
+            self.next = Some(5);
+        }
+
+        fn next_deadline(&self) -> Option<u64> {
+            self.next
+        }
+
+        fn on_time(
+            &mut self,
+            now_tick: u64,
+            ctx: &mut BusAccessContext<'_>,
+        ) -> Result<(), PhysicalBackendError> {
+            let n = self
+                .callbacks
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if n >= 2 {
+                self.next = None;
+                ctx.publish_event(PlatformEvent::WatchdogReset);
+                return Ok(());
+            }
+            // Remain armed for tick 6 so a buggy repeat settle_wait() executes
+            // WatchdogReset and mutates clocks/callbacks.
+            self.next = Some(now_tick + 1);
+            match self.mode {
+                TimedMode::NonAdvancing { .. } => {
+                    self.next = Some(now_tick);
+                    Ok(())
+                }
+                TimedMode::ReturnErr { kind, .. } => Err(match kind {
+                    ErrKind::Target => PhysicalBackendError::target(
+                        PhysicalTargetRejectionReason::TargetError,
+                        "synthetic target error",
+                    ),
+                    ErrKind::Protocol => PhysicalBackendError::protocol("synthetic protocol error"),
+                    ErrKind::Host => PhysicalBackendError::host("synthetic host error"),
+                    ErrKind::Unknown => PhysicalBackendError::unknown("synthetic unknown error"),
+                }),
+                _ => panic!("unexpected TimedMode"),
+            }
+        }
+
+        fn read(
+            &mut self,
+            _offset: u64,
+            width: PhysicalWidth,
+            _access: PhysicalAccessKind,
+            _ctx: &mut BusAccessContext<'_>,
+        ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
+            Ok(PhysicalResponseBytes::from_slice(
+                &[0u8; 8][..width.bytes()],
+            ))
+        }
+
+        fn write(
+            &mut self,
+            _offset: u64,
+            _width: PhysicalWidth,
+            _payload: &[u8],
+            _ctx: &mut BusAccessContext<'_>,
+        ) -> Result<(), PhysicalBackendError> {
+            Ok(())
+        }
+    }
+
     for (label, mode, expected_kind, expect_unknown) in [
         (
             "settle-non-advancing",
@@ -1935,17 +2363,18 @@ fn public_machine_settle_wait_propagates_on_time_errors_and_quarantines_unknown(
             true,
         ),
     ] {
+        let callbacks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let callbacks_cb = callbacks.clone();
         let board = BoardDescriptor::custom(label, 32).with_device(BoardDeviceRegistration::new(
-            "bad-timer",
+            "rearming-bad-timer",
             TEST_DEV_BASE,
             0x100,
             move || {
-                Ok(Box::new(TimedTestDevice::new(
-                    "bad-timer",
+                Ok(Box::new(RearmingFailDevice {
                     mode,
-                    Arc::new(Mutex::new(Vec::new())),
-                    Arc::new(Mutex::new(Vec::new())),
-                )))
+                    next: Some(5),
+                    callbacks: callbacks_cb.clone(),
+                }))
             },
         ));
         let img = raw_image(&[encode_wfi(), encode_jal(0, -4)]);
@@ -1953,13 +2382,18 @@ fn public_machine_settle_wait_propagates_on_time_errors_and_quarantines_unknown(
         cfg.ram_size_override = Some(0x10000);
 
         let m = Machine::new(cfg);
+        // Uninitialized / not-running machine rejects settle_wait via AdmissionGate.
+        assert!(matches!(m.settle_wait(), Err(MachineError::NotRunning)));
         m.install(img).unwrap();
+        assert!(matches!(m.settle_wait(), Err(MachineError::NotRunning)));
         m.resume().unwrap();
         let t = m.step(false).unwrap();
         assert!(matches!(
             t.hart().outcome,
             StepOutcome::InstructionRetired(_)
         ));
+        // Busy boundary receipt rejects settle_wait via AdmissionGate.
+        assert!(matches!(m.settle_wait(), Err(MachineError::Busy)));
         drop(t);
 
         let err = m
@@ -1972,12 +2406,57 @@ fn public_machine_settle_wait_propagates_on_time_errors_and_quarantines_unknown(
             }
             other => panic!("{label}: expected MachineError::SimulatorFailure, got {other:?}"),
         }
+        let vtime_after = m.virtual_time().unwrap();
+        let mtime_after = m.mtime().unwrap();
+        assert_eq!(
+            callbacks.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{label}: expected exactly 1 callback"
+        );
         let status = m.status().unwrap();
         assert!(status.failed, "{label}: status.failed must be true");
         assert_eq!(
             status.uncertain, expect_unknown,
             "{label}: status.uncertain mismatch"
         );
+
+        // Repeat public settle_wait() must fail closed WITHOUT invoking device callbacks or advancing clocks.
+        let repeat_err = m
+            .settle_wait()
+            .err()
+            .unwrap_or_else(|| panic!("{label}: repeat settle_wait must fail closed"));
+        if expect_unknown {
+            assert!(
+                matches!(repeat_err, MachineError::UnknownCompletion),
+                "{label}: expected UnknownCompletion, got {repeat_err:?}"
+            );
+        } else {
+            assert!(
+                matches!(repeat_err, MachineError::NeedsFreshReset),
+                "{label}: expected NeedsFreshReset, got {repeat_err:?}"
+            );
+        }
+        assert_eq!(
+            m.virtual_time().unwrap(),
+            vtime_after,
+            "{label}: virtual_time must not advance on rejected repeat settle_wait"
+        );
+        assert_eq!(
+            m.mtime().unwrap(),
+            mtime_after,
+            "{label}: mtime must not advance on rejected repeat settle_wait"
+        );
+        assert_eq!(
+            callbacks.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{label}: repeat settle_wait must not invoke on_time"
+        );
+        assert_eq!(
+            m.status().unwrap().uncertain,
+            expect_unknown,
+            "{label}: status.uncertain must persist after repeat settle_wait"
+        );
+
         let step_err = m
             .step(false)
             .err()
