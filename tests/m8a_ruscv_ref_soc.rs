@@ -2327,4 +2327,187 @@ fn p2_4_trace_mmio_alias_guard_refuses_to_truncate_inputs() {
     assert_eq!(std::fs::read(&rom_path).unwrap(), rom_bytes);
     assert_eq!(std::fs::read(&flash_path).unwrap(), flash_bytes);
     assert_eq!(std::fs::read(&elf_path).unwrap(), elf_bytes);
+
+    // Also guard `--replay-inputs` against `--trace-mmio` (exact, symlink, hard link,
+    // and nonexistent intermediate dir) and guard `--record-inputs` vs `--trace-mmio`
+    // output aliasing before opening either file.
+    let rec_path = tmp.path().join("valid_rec.jsonl");
+    let rec_out = Command::new(bin_path())
+        .args([
+            "run",
+            "--board",
+            "ruscv-ref-soc",
+            "--bootrom",
+            rom_s,
+            "--boot-flash",
+            flash_s,
+            "--ram-size",
+            "65536",
+            "--max-cycles",
+            "30",
+            "--record-inputs",
+            rec_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rec_out.status.success(),
+        "recording setup failed: {}",
+        String::from_utf8_lossy(&rec_out.stderr)
+    );
+    let rec_bytes = std::fs::read(&rec_path).unwrap();
+    assert!(!rec_bytes.is_empty());
+
+    let rec_s = rec_path.to_str().unwrap();
+    let absent_rec = absent_dir.join("..").join("valid_rec.jsonl");
+    let absent_rec_s = absent_rec.to_str().unwrap();
+    assert_refused(
+        &[
+            "run",
+            "--board",
+            "ruscv-ref-soc",
+            "--bootrom",
+            rom_s,
+            "--boot-flash",
+            flash_s,
+            "--ram-size",
+            "65536",
+            "--max-cycles",
+            "30",
+            "--replay-inputs",
+            rec_s,
+            "--trace-mmio",
+            rec_s,
+        ],
+        "--trace-mmio",
+    );
+    assert_refused(
+        &[
+            "run",
+            "--board",
+            "ruscv-ref-soc",
+            "--bootrom",
+            rom_s,
+            "--boot-flash",
+            flash_s,
+            "--ram-size",
+            "65536",
+            "--max-cycles",
+            "30",
+            "--replay-inputs",
+            rec_s,
+            "--trace-mmio",
+            absent_rec_s,
+        ],
+        "--trace-mmio",
+    );
+    assert!(!absent_dir.exists());
+
+    // `--record-inputs` and `--trace-mmio` aliasing the same output (exact & `absent/../`)
+    let shared_out = tmp.path().join("shared_out.jsonl");
+    let shared_out_s = shared_out.to_str().unwrap();
+    let absent_shared = absent_dir.join("..").join("shared_out.jsonl");
+    assert_refused(
+        &[
+            "run",
+            "--board",
+            "ruscv-ref-soc",
+            "--bootrom",
+            rom_s,
+            "--ram-size",
+            "65536",
+            "--max-cycles",
+            "30",
+            "--record-inputs",
+            shared_out_s,
+            "--trace-mmio",
+            shared_out_s,
+        ],
+        "--trace-mmio",
+    );
+    assert!(
+        !shared_out.exists(),
+        "must fail before creating shared output"
+    );
+    assert_refused(
+        &[
+            "run",
+            "--board",
+            "ruscv-ref-soc",
+            "--bootrom",
+            rom_s,
+            "--ram-size",
+            "65536",
+            "--max-cycles",
+            "30",
+            "--record-inputs",
+            shared_out_s,
+            "--trace-mmio",
+            absent_shared.to_str().unwrap(),
+        ],
+        "--trace-mmio",
+    );
+    assert!(!absent_dir.exists());
+    assert!(!shared_out.exists());
+
+    #[cfg(unix)]
+    {
+        let sym_rec = tmp.path().join("sym_rec.jsonl");
+        let hard_rec = tmp.path().join("hard_rec.jsonl");
+        std::os::unix::fs::symlink(&rec_path, &sym_rec).unwrap();
+        std::fs::hard_link(&rec_path, &hard_rec).unwrap();
+        let absent_hard_rec = absent_dir.join("..").join("hard_rec.jsonl");
+        for alias in [
+            sym_rec.to_str().unwrap(),
+            hard_rec.to_str().unwrap(),
+            absent_hard_rec.to_str().unwrap(),
+        ] {
+            assert_refused(
+                &[
+                    "run",
+                    "--board",
+                    "ruscv-ref-soc",
+                    "--bootrom",
+                    rom_s,
+                    "--boot-flash",
+                    flash_s,
+                    "--ram-size",
+                    "65536",
+                    "--max-cycles",
+                    "30",
+                    "--replay-inputs",
+                    rec_s,
+                    "--trace-mmio",
+                    alias,
+                ],
+                "--trace-mmio",
+            );
+            assert!(!absent_dir.exists());
+        }
+        // Symlink/hard-link collision between --record-inputs and --trace-mmio
+        assert_refused(
+            &[
+                "run",
+                "--board",
+                "ruscv-ref-soc",
+                "--bootrom",
+                rom_s,
+                "--ram-size",
+                "65536",
+                "--max-cycles",
+                "30",
+                "--record-inputs",
+                rec_s,
+                "--trace-mmio",
+                hard_rec.to_str().unwrap(),
+            ],
+            "--trace-mmio",
+        );
+    }
+
+    assert_eq!(
+        std::fs::read(&rec_path).unwrap(),
+        rec_bytes,
+        "valid replay recording must remain untouched after refused --trace-mmio aliases"
+    );
 }
