@@ -101,6 +101,14 @@ impl OwnedMachine {
             .expect("exclusive installed Machine")
     }
     #[cfg(test)]
+    pub(super) fn test_domain(&self) -> &Installed {
+        self.domain()
+    }
+    #[cfg(test)]
+    pub(super) fn test_domain_mut(&mut self) -> &mut Installed {
+        self.domain_mut()
+    }
+    #[cfg(test)]
     pub(crate) fn test_advance_idle_jump(&mut self, delta: u64) -> Result<u64, MachineError> {
         self.domain_mut().platform.advance_idle_jump(delta)
     }
@@ -841,23 +849,64 @@ impl OwnedMachine {
         self.control.inner.debug.publish_turns(turns);
     }
 
-    /// `ndmreset` is set, or the hart is already in Debug Mode. The run loop
-    /// waits for a DMI command instead of fetching.
+    /// Returns `true` when the runner must block for DMI traffic instead of
+    /// advancing guest execution or time (ADR-0006 §§3.2.2 & 3.3.3).
+    ///
+    /// - `ndmreset` always blocks.
+    /// - Pending DM abstract/progbuf command or SBA work never blocks.
+    /// - If any hart is runnable, other harts continue executing.
+    /// - If zero harts are runnable, at least one is `DebugHalted`, and at
+    ///   least one is `WfiWaiting`, block only when no strictly future event
+    ///   (or due custom device) exists to advance shared time.
+    /// - If zero harts are runnable and all non-`Parked` harts are
+    ///   `DebugHalted`, `dcsr.stoptime == 1` freezes time and blocks.
     pub(crate) fn debug_blocked(&self) -> bool {
-        let ndmreset = self
+        let (ndmreset, dm_busy) = self
             .control
             .inner
             .debug
             .dm
             .lock()
-            .map(|dm| dm.ndmreset())
-            .unwrap_or(true);
-        ndmreset
-            || self
-                .domain()
-                .harts
-                .iter()
-                .any(|s| s.lifecycle != HartLifecycle::Parked && s.core.in_debug_mode())
+            .map(|dm| (dm.ndmreset(), dm.busy() || dm.has_pending_sba()))
+            .unwrap_or((true, false));
+        if ndmreset {
+            return true;
+        }
+        if dm_busy {
+            return false;
+        }
+        let domain = self.domain();
+        let (any_runnable, any_wfi, any_debug) = domain.count_non_runnable_state();
+        if any_runnable || !any_debug {
+            return false;
+        }
+        if !any_wfi {
+            return true;
+        }
+        if domain.consecutive_idle_jumps_without_turn >= domain.max_consecutive_idle_jumps.get() {
+            return true;
+        }
+        let Ok(mtime) = domain.platform.read_mtime() else {
+            return true;
+        };
+        let Ok(now_tick) = domain.platform.read_virtual_time() else {
+            return true;
+        };
+        if domain.has_custom_devices
+            && domain
+                .platform
+                .next_device_deadline()
+                .ok()
+                .flatten()
+                .is_some_and(|d| d <= now_tick)
+        {
+            return false;
+        }
+        if domain.num_harts > 1 {
+            domain.next_event_tick_smp(now_tick, mtime).is_none()
+        } else {
+            true
+        }
     }
 
     /// Apply queued DMI transactions. A transaction posted during an

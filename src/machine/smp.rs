@@ -30,7 +30,7 @@ impl Installed {
     }
 
     #[inline]
-    fn hart_wfi_can_wake(&self, hart_id: usize) -> bool {
+    pub(super) fn hart_wfi_can_wake(&self, hart_id: usize) -> bool {
         let core = &self.harts[hart_id].core;
         if core.haltreq() {
             return true;
@@ -71,21 +71,33 @@ impl Installed {
             if (csr.mie() & MTIE) != 0 {
                 if let Ok(Some(compare)) = self.platform.read_mtimecmp_for_hart(h as u32) {
                     if mtime < compare {
-                        consider(now_tick.saturating_add(compare - mtime));
+                        if let Some(target) = now_tick.checked_add(compare - mtime) {
+                            if target > now_tick {
+                                consider(target);
+                            }
+                        }
                     }
                 }
             }
             if csr.sstc_enabled() && (csr.mie() & STIE) != 0 {
                 let compare = csr.stimecmp();
                 if mtime < compare {
-                    consider(now_tick.saturating_add(compare - mtime));
+                    if let Some(target) = now_tick.checked_add(compare - mtime) {
+                        if target > now_tick {
+                            consider(target);
+                        }
+                    }
                 }
             }
             if csr.vsstc_enabled() && (csr.mie() & VSTIE) != 0 {
                 let vtime = mtime.wrapping_add(csr.htimedelta());
                 let compare = csr.vstimecmp();
                 if vtime < compare {
-                    consider(now_tick.saturating_add(compare - vtime));
+                    if let Some(target) = now_tick.checked_add(compare - vtime) {
+                        if target > now_tick {
+                            consider(target);
+                        }
+                    }
                 }
             }
         }
@@ -141,6 +153,36 @@ impl Installed {
                 }
             }
         }
+    }
+
+    /// Partitions platform events so `HartControl` actions execute immediately
+    /// while all other events (`SysconPoweroff`, `SysconReset`, `WatchdogReset`,
+    /// `HtifWrite`, `UartTransmit`) are retained for delivery in `MachineTurn`.
+    fn partition_and_apply_events(
+        &mut self,
+        due_events: Vec<PlatformEvent>,
+        dm: Option<&crate::dm::DebugModule>,
+    ) {
+        if due_events.is_empty() {
+            return;
+        }
+        let mut hart_control = Vec::new();
+        for ev in due_events {
+            if matches!(ev, PlatformEvent::HartControl(_)) {
+                hart_control.push(ev);
+            } else {
+                self.pending_platform_events.push(ev);
+            }
+        }
+        if !hart_control.is_empty() {
+            self.apply_hart_control_actions(&hart_control, dm);
+        }
+    }
+
+    fn drain_platform_events_with_pending(&mut self) -> Result<Vec<PlatformEvent>, MachineError> {
+        let mut out = std::mem::take(&mut self.pending_platform_events);
+        out.extend(self.platform.take_events()?);
+        Ok(out)
     }
 
     fn event_is_terminal_or_reset(events: &[PlatformEvent]) -> bool {
@@ -203,7 +245,7 @@ impl Installed {
         Ok((None, any_wfi, any_debug))
     }
 
-    fn count_non_runnable_state(&self) -> (bool, bool, bool) {
+    pub(super) fn count_non_runnable_state(&self) -> (bool, bool, bool) {
         let mut any_runnable = false;
         let mut any_wfi = false;
         let mut any_debug = false;
@@ -241,7 +283,11 @@ impl Installed {
         ) else {
             return Ok(FastBatchOutcome::ZERO);
         };
-        if !self.platform.events_empty()? {
+        if self.pending_terminal_event
+            || self.pending_on_time_failure.is_some()
+            || !self.pending_platform_events.is_empty()
+            || !self.platform.events_empty()?
+        {
             return Ok(FastBatchOutcome::ZERO);
         }
         // Check for due custom device deadlines before entering the batch.
@@ -312,7 +358,7 @@ impl Installed {
                         return (FastBatchOutcome::ZERO, false);
                     }
                 }
-                let out = core.run_fast_batch_on_ram(
+                let out = core.run_fast_batch_on_ram_with_break(
                     crate::core::fast::FastRamSlice {
                         bytes: slice,
                         base: ram_base,
@@ -321,7 +367,7 @@ impl Installed {
                         track_writes,
                     },
                     limit,
-                    |off, len| recorder.record(off, len),
+                    |off, len| recorder.record_and_check(off, len),
                 );
                 (out, out.wrote_ram)
             });
@@ -342,7 +388,7 @@ impl Installed {
                             return (FastBatchOutcome::ZERO, false);
                         }
                     }
-                    let out = core.run_fast_batch_on_ram(
+                    let out = core.run_fast_batch_on_ram_with_break(
                         crate::core::fast::FastRamSlice {
                             bytes: slice,
                             base: ram_base,
@@ -351,7 +397,7 @@ impl Installed {
                             track_writes,
                         },
                         limit,
-                        |off, len| recorder.record(off, len),
+                        |off, len| recorder.record_and_check(off, len),
                     );
                     (out, out.wrote_ram)
                 });
@@ -438,6 +484,9 @@ impl Installed {
         if settlement == WaitSettlement::Deadline && jump_delta == 0 {
             return WaitSettlement::Deadline;
         }
+        if !has_due_device && settlement == WaitSettlement::Jumped && jump_delta == 0 {
+            return WaitSettlement::NoProgress;
+        }
 
         let had_finite_non_device_before =
             timed_devices_active && self.has_finite_non_device_wake(now_tick, mtime);
@@ -453,22 +502,21 @@ impl Installed {
         }
 
         let mut watchdog_reset = false;
+        let mut terminal_event = false;
         let target_vtime = self.platform.read_virtual_time().unwrap_or(now_tick);
         if self.has_custom_devices {
             match self.platform.admit_due_events(target_vtime) {
                 Ok(Ok(outcome)) => {
                     watchdog_reset = outcome.watchdog_reset;
-                    if outcome.has_terminal_event {
+                    terminal_event = outcome.has_terminal_event;
+                    if terminal_event {
                         self.pending_terminal_event = true;
                     }
-                    if watchdog_reset {
-                        if self.handle_watchdog_reset().is_err() {
-                            return WaitSettlement::NoProgress;
-                        }
-                    } else if let Ok(due_events) = self.platform.take_events() {
-                        if !due_events.is_empty() {
-                            self.apply_hart_control_actions(&due_events, None);
-                        }
+                    if watchdog_reset && self.handle_watchdog_reset().is_err() {
+                        return WaitSettlement::NoProgress;
+                    }
+                    if let Ok(due_events) = self.platform.take_events() {
+                        self.partition_and_apply_events(due_events, None);
                     }
                 }
                 Ok(Err((device, err))) => {
@@ -483,7 +531,11 @@ impl Installed {
         let _ = self.publish_platform_time();
         let _ = self.platform.clear_remote_reservation_invalidated();
 
-        if timed_devices_active && !watchdog_reset && matches!(settlement, WaitSettlement::Jumped) {
+        if timed_devices_active
+            && !watchdog_reset
+            && !terminal_event
+            && matches!(settlement, WaitSettlement::Jumped)
+        {
             let new_mtime = self.platform.read_mtime().unwrap_or(0);
             let has_finite_non_device_after =
                 self.has_finite_non_device_wake(target_vtime, new_mtime);
@@ -537,11 +589,33 @@ impl Installed {
 
         let hart = loop {
             self.platform.begin_transport_turn()?;
+            if let Some((failure, is_unknown)) = self.pending_on_time_failure.take() {
+                on_time_unknown = is_unknown;
+                break self.failure_transition(failure);
+            }
+            if self.pending_terminal_event {
+                self.pending_terminal_event = false;
+                events = self.drain_platform_events_with_pending()?;
+                break self.non_runnable_transition(
+                    StepOutcome::Waiting,
+                    self.active_hart_cursor as usize,
+                );
+            }
             if self.has_custom_devices {
                 let now_vtime = self.platform.read_virtual_time()?;
                 if let Some((failure, is_unknown)) = self.admit_due_events_or_failure(now_vtime)? {
                     on_time_unknown = is_unknown;
                     break self.failure_transition(failure);
+                }
+                let due_events = self.platform.take_events()?;
+                self.partition_and_apply_events(due_events, None);
+                if self.pending_terminal_event {
+                    self.pending_terminal_event = false;
+                    events = self.drain_platform_events_with_pending()?;
+                    break self.non_runnable_transition(
+                        StepOutcome::Waiting,
+                        self.active_hart_cursor as usize,
+                    );
                 }
                 let _ = self.platform.clear_remote_reservation_invalidated();
             }
@@ -578,9 +652,10 @@ impl Installed {
                     if matches!(transition.outcome, StepOutcome::InstructionRetired(_)) {
                         self.harts[idx].retired_instructions += 1;
                     }
-                    events = self.platform.take_events()?;
+                    events = self.drain_platform_events_with_pending()?;
                     if self.has_custom_devices && self.platform.take_pending_watchdog_reset()? {
                         watchdog_reset = true;
+                        self.platform.apply_watchdog_reset()?;
                         self.handle_watchdog_reset()?;
                     } else {
                         self.apply_hart_control_actions(&events, None);
@@ -591,6 +666,7 @@ impl Installed {
                     events = Vec::new();
                 }
 
+                let entered_wfi = self.harts[idx].core.is_wfi_waiting();
                 let spin_wait_yield = match &transition.outcome {
                     StepOutcome::InstructionRetired(info) => self.harts[idx]
                         .core
@@ -604,6 +680,7 @@ impl Installed {
                     || mmio_write_committed
                     || remote_res_invalidated
                     || spin_wait_yield
+                    || entered_wfi
                     || waiting
                     || entered_debug
                     || parked_now
@@ -655,6 +732,11 @@ impl Installed {
                                 on_time_unknown = is_unknown;
                                 break self.failure_transition(failure);
                             }
+                            if self.pending_terminal_event {
+                                self.pending_terminal_event = false;
+                                events = self.drain_platform_events_with_pending()?;
+                                break self.non_runnable_transition(StepOutcome::Waiting, idx);
+                            }
                             if self.reached_virtual_deadline() {
                                 idle_stop = (false, true);
                                 break self.non_runnable_transition(StepOutcome::Waiting, idx);
@@ -669,6 +751,9 @@ impl Installed {
             // Zero runnable harts across all N slots.
             let fallback_idx = self.active_hart_cursor as usize;
             if single_step {
+                if any_wfi {
+                    break self.non_runnable_transition(StepOutcome::Waiting, fallback_idx);
+                }
                 if any_debug {
                     break self.non_runnable_transition(
                         StepOutcome::DebugHalted {
@@ -678,9 +763,7 @@ impl Installed {
                         fallback_idx,
                     );
                 }
-                if !any_wfi {
-                    idle_stop = (true, false);
-                }
+                idle_stop = (true, false);
                 break self.non_runnable_transition(StepOutcome::Waiting, fallback_idx);
             }
             if any_debug && !any_wfi {
@@ -714,6 +797,11 @@ impl Installed {
                     if let Some((failure, is_unknown)) = self.pending_on_time_failure.take() {
                         on_time_unknown = is_unknown;
                         break self.failure_transition(failure);
+                    }
+                    if self.pending_terminal_event {
+                        self.pending_terminal_event = false;
+                        events = self.drain_platform_events_with_pending()?;
+                        break self.non_runnable_transition(StepOutcome::Waiting, fallback_idx);
                     }
                     if self.reached_virtual_deadline() {
                         idle_stop = (false, true);
