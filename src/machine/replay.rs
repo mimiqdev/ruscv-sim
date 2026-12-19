@@ -9,9 +9,9 @@ use super::{MachineConfig, MachineError, SecondaryHartResetPolicy, VirtioBlkBack
 use crate::elf::LoadImage;
 use crate::ext::ExtensionRegistry;
 use serde::{Deserialize, Serialize};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 /// Current deterministic replay stream format version.
 pub const REPLAY_FORMAT_VERSION: u32 = 1;
@@ -147,25 +147,72 @@ enum ReplayLine {
     Event { event: ReplayEvent },
 }
 
-/// Checks fail-closed that `record_path` does not alias any attached input
-/// artifact path (exact match, canonical path match, or Unix `(st_dev, st_ino)`
-/// match catching symlinks and hard links) BEFORE opening/truncating the file.
-pub fn check_record_path_no_alias(
+/// Resolves a path without creating any directories, collapsing `<nonexistent>/..`
+/// lexically while respecting existing symlinks and parent directories, then
+/// canonicalizing the longest existing prefix and re-attaching any missing tail.
+fn resolve_alias_path(path: &Path) -> Option<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+
+    let mut cur = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(name) => cur.push(name),
+            Component::ParentDir => {
+                if cur.symlink_metadata().is_ok() {
+                    let mut with_parent = cur.clone();
+                    with_parent.push(Component::ParentDir.as_os_str());
+                    cur = std::fs::canonicalize(&with_parent).ok()?;
+                } else {
+                    cur.pop();
+                }
+            }
+        }
+    }
+
+    if let Ok(canon) = std::fs::canonicalize(&cur) {
+        return Some(canon);
+    }
+
+    let mut tail = Vec::new();
+    let mut prefix = cur;
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(&prefix) {
+            let mut resolved = canon;
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return Some(resolved);
+        }
+        let name = prefix.file_name()?;
+        tail.push(name.to_os_string());
+        if !prefix.pop() {
+            return None;
+        }
+    }
+}
+
+fn check_record_identity_no_alias(
     record_path: &Path,
+    #[cfg_attr(not(unix), allow(unused_variables))] record_id: Option<(u64, u64)>,
     input_paths: &[&Path],
 ) -> Result<(), MachineError> {
     let record_canon = std::fs::canonicalize(record_path).ok();
-    #[cfg(unix)]
-    let record_id = {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(record_path)
-            .ok()
-            .map(|m| (m.dev(), m.ino()))
-    };
+    let record_resolved = resolve_alias_path(record_path);
 
     for &input_path in input_paths {
         let same_raw = record_path == input_path;
         let same_canon = match (&record_canon, std::fs::canonicalize(input_path).ok()) {
+            (Some(a), Some(b)) => a == &b,
+            _ => false,
+        };
+        let same_resolved = match (&record_resolved, resolve_alias_path(input_path)) {
             (Some(a), Some(b)) => a == &b,
             _ => false,
         };
@@ -185,7 +232,7 @@ pub fn check_record_path_no_alias(
         #[cfg(not(unix))]
         let same_inode = false;
 
-        if same_raw || same_canon || same_inode {
+        if same_raw || same_canon || same_resolved || same_inode {
             return Err(MachineError::Replay(format!(
                 "--record-inputs destination '{}' aliases input artifact '{}' — refusing to truncate",
                 record_path.display(),
@@ -194,6 +241,47 @@ pub fn check_record_path_no_alias(
         }
     }
     Ok(())
+}
+
+/// Checks fail-closed that `record_path` does not alias any attached input
+/// artifact path (exact match, canonical path match, nonexistent-intermediate
+/// `absent/../input` match, or Unix `(st_dev, st_ino)` match catching symlinks
+/// and hard links) BEFORE creating directories or opening/truncating the file.
+pub fn check_record_path_no_alias(
+    record_path: &Path,
+    input_paths: &[&Path],
+) -> Result<(), MachineError> {
+    #[cfg(unix)]
+    let record_id = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(record_path)
+            .ok()
+            .map(|m| (m.dev(), m.ino()))
+    };
+    #[cfg(not(unix))]
+    let record_id = None;
+    check_record_identity_no_alias(record_path, record_id, input_paths)
+}
+
+/// Verifies an already-opened (non-truncated) replay destination handle against
+/// every forbidden input path by file descriptor inode (Unix), canonical path,
+/// and resolved alias path BEFORE calling `set_len(0)`.
+fn verify_opened_record_file_no_alias(
+    file: &File,
+    record_path: &Path,
+    input_paths: &[&Path],
+) -> Result<(), MachineError> {
+    #[cfg(unix)]
+    let record_id = {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().ok().map(|m| (m.dev(), m.ino()))
+    };
+    #[cfg(not(unix))]
+    let record_id = {
+        let _ = file;
+        None
+    };
+    check_record_identity_no_alias(record_path, record_id, input_paths)
 }
 
 /// Active recorder writing header + flushed JSONL events.
@@ -217,9 +305,23 @@ impl ReplayRecorder {
                 ))
             })?;
         }
-        let file = File::create(path).map_err(|e| {
+        // Open WITHOUT `.truncate(true)` so an aliased input can never be
+        // truncated before its opened file identity is verified.
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|e| {
+                MachineError::Replay(format!(
+                    "failed to create replay file '{}': {e}",
+                    path.display()
+                ))
+            })?;
+        verify_opened_record_file_no_alias(&file, path, input_paths)?;
+        file.set_len(0).map_err(|e| {
             MachineError::Replay(format!(
-                "failed to create replay file '{}': {e}",
+                "failed to truncate replay file '{}': {e}",
                 path.display()
             ))
         })?;
@@ -270,6 +372,98 @@ impl ReplayRecorder {
     }
 }
 
+struct NoDupJsonValue(serde_json::Value);
+
+impl<'de> serde::Deserialize<'de> for NoDupJsonValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ValueVisitor;
+        impl<'de> serde::de::Visitor<'de> for ValueVisitor {
+            type Value = serde_json::Value;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a valid JSON value with unique object keys")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(serde_json::Value::Bool(v))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(serde_json::Value::Number(v.into()))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(serde_json::Value::Number(v.into()))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                serde_json::Number::from_f64(v)
+                    .map(serde_json::Value::Number)
+                    .ok_or_else(|| serde::de::Error::custom("non-finite JSON number"))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(serde_json::Value::String(v.to_owned()))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(serde_json::Value::String(v))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(serde_json::Value::Null)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(serde_json::Value::Null)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut out = Vec::new();
+                while let Some(elem) = seq.next_element::<NoDupJsonValue>()? {
+                    out.push(elem.0);
+                }
+                Ok(serde_json::Value::Array(out))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut out = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if out.contains_key(&key) {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate JSON key: {key}"
+                        )));
+                    }
+                    let val = map.next_value::<NoDupJsonValue>()?;
+                    out.insert(key, val.0);
+                }
+                Ok(serde_json::Value::Object(out))
+            }
+        }
+
+        deserializer.deserialize_any(ValueVisitor).map(Self)
+    }
+}
+
+fn parse_json_no_duplicate_keys(input: &str) -> Result<serde_json::Value, serde_json::Error> {
+    let mut de = serde_json::Deserializer::from_str(input);
+    let val = <NoDupJsonValue as serde::Deserialize>::deserialize(&mut de)?.0;
+    de.end()?;
+    Ok(val)
+}
+
 /// Active player serving validated replay events in canonical
 /// `(virtual_time, source_id, admission_seq)` order.
 pub(super) struct ReplayPlayer {
@@ -303,7 +497,7 @@ impl ReplayPlayer {
             if trimmed.is_empty() {
                 continue;
             }
-            let raw_val: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+            let raw_val = parse_json_no_duplicate_keys(trimmed).map_err(|e| {
                 MachineError::Replay(format!(
                     "malformed replay record in '{}' line {}: {e}",
                     path.display(),

@@ -1147,6 +1147,212 @@ fn p2_1_strict_replay_header_keys_and_admission_sequence_validation() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Round 2 review regression tests (P1-1, P2-2)
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn round2_p1_1_record_inputs_rejects_nonexistent_intermediate_parent_aliases() {
+    let tmp = TempDir::new().unwrap();
+    let bin = tmp.path().join("boot.bin");
+    let dtb = tmp.path().join("board.dtb");
+    let initrd = tmp.path().join("initrd.cpio");
+    let kernel = tmp.path().join("kernel.bin");
+    let disk = tmp.path().join("disk.img");
+
+    write_syscon_exit_bin(&bin);
+    let bin_orig = std::fs::read(&bin).unwrap();
+    let blob_orig: Vec<u8> = (0..4096usize)
+        .map(|i| (i.wrapping_mul(29) ^ 0x5A) as u8)
+        .collect();
+    std::fs::write(&dtb, &blob_orig).unwrap();
+    std::fs::write(&initrd, &blob_orig).unwrap();
+    std::fs::write(&kernel, &blob_orig).unwrap();
+    std::fs::write(&disk, &blob_orig).unwrap();
+
+    let absent_dir = tmp.path().join("absent");
+    assert!(!absent_dir.exists());
+
+    // CLI level: nonexistent `absent/../disk` must fail closed without creating `absent/` or truncating `disk`.
+    let disk_alias = absent_dir.join("..").join("disk.img");
+    cargo_bin_cmd!("ruscv-sim")
+        .args(["run", "--raw", "--disk"])
+        .arg(&disk)
+        .args(["--disk-ro", "--record-inputs"])
+        .arg(&disk_alias)
+        .arg(&bin)
+        .assert()
+        .failure();
+    assert!(
+        !absent_dir.exists(),
+        "CLI created nonexistent intermediate dir on aliased --record-inputs"
+    );
+    assert_eq!(std::fs::read(&disk).unwrap(), blob_orig);
+
+    // CLI level: also test `absent/../boot`, `absent/../dtb`, `absent/../initrd`, `absent/../kernel`.
+    let cli_cases: [(&str, &std::path::Path, &[u8]); 4] = [
+        ("boot", &bin, &bin_orig),
+        ("dtb", &dtb, &blob_orig),
+        ("initrd", &initrd, &blob_orig),
+        ("kernel", &kernel, &blob_orig),
+    ];
+    for (kind, target, expected_bytes) in cli_cases {
+        let alias = absent_dir.join("..").join(target.file_name().unwrap());
+        let mut cmd = cargo_bin_cmd!("ruscv-sim");
+        cmd.args(["run", "--raw", "--ram-size", "16M"]);
+        match kind {
+            "boot" => {}
+            "dtb" => {
+                cmd.args(["--dtb"]).arg(target);
+            }
+            "initrd" => {
+                cmd.args(["--initrd"]).arg(target);
+            }
+            "kernel" => {
+                cmd.args(["--kernel"]).arg(target);
+            }
+            _ => unreachable!(),
+        }
+        cmd.args(["--record-inputs"])
+            .arg(&alias)
+            .arg(&bin)
+            .assert()
+            .failure();
+        assert!(
+            !absent_dir.exists(),
+            "CLI created absent/ for {kind} alias {}",
+            alias.display()
+        );
+        assert_eq!(
+            std::fs::read(target).unwrap(),
+            expected_bytes,
+            "CLI modified {kind} artifact via {}",
+            alias.display()
+        );
+    }
+
+    // Also test nested `absent/nested/../../disk.img` and `absent/../symlink_to_disk.jsonl`.
+    let symlink_disk = tmp.path().join("symlink_to_disk.jsonl");
+    std::os::unix::fs::symlink(&disk, &symlink_disk).unwrap();
+    for alias in [
+        absent_dir
+            .join("nested")
+            .join("..")
+            .join("..")
+            .join("disk.img"),
+        absent_dir.join("..").join("symlink_to_disk.jsonl"),
+    ] {
+        cargo_bin_cmd!("ruscv-sim")
+            .args(["run", "--raw", "--disk"])
+            .arg(&disk)
+            .args(["--disk-ro", "--record-inputs"])
+            .arg(&alias)
+            .arg(&bin)
+            .assert()
+            .failure();
+        assert!(!absent_dir.exists());
+        assert_eq!(std::fs::read(&disk).unwrap(), blob_orig);
+    }
+
+    // Library level: Machine::install with file-backed VirtioBlk and `libabsent/../disk.img`.
+    let lib_absent = tmp.path().join("libabsent");
+    let lib_alias = lib_absent.join("..").join("disk.img");
+    let mut cfg = MachineConfig::new(PlatformKind::Native).with_record_inputs(&lib_alias);
+    cfg.ram_size_override = Some(RAM_SIZE);
+    cfg.virtio_blk = Some(VirtioBlkConfig {
+        backend: VirtioBlkBackend::File(disk.clone()),
+        read_only: true,
+    });
+    let m = Machine::new(cfg);
+    let err = m.install(raw_image(&[wfi(), 0x0000_006f])).unwrap_err();
+    assert!(
+        matches!(err, MachineError::Replay(_)),
+        "expected MachineError::Replay for {}, got {err:?}",
+        lib_alias.display()
+    );
+    assert!(
+        !lib_absent.exists(),
+        "library install created nonexistent intermediate dir on aliased record_inputs"
+    );
+    assert_eq!(
+        std::fs::read(&disk).unwrap(),
+        blob_orig,
+        "library install modified disk image via nonexistent intermediate dir alias"
+    );
+}
+
+#[test]
+fn round2_p2_2_replay_rejects_duplicate_json_keys_and_trailing_tokens() {
+    let tmp = TempDir::new().unwrap();
+    let base_rec = tmp.path().join("base.jsonl");
+    let img = raw_image(&[wfi(), 0x0000_006f]);
+
+    {
+        let mut cfg = MachineConfig::new(PlatformKind::Native).with_record_inputs(&base_rec);
+        cfg.ram_size_override = Some(RAM_SIZE);
+        let m = Machine::new(cfg);
+        m.install(img.clone()).unwrap();
+    }
+    let base_header_line = std::fs::read_to_string(&base_rec)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+
+    let try_replay = |name: &str, content: &str| -> Result<(), MachineError> {
+        let p = tmp.path().join(name);
+        std::fs::write(&p, content).unwrap();
+        let mut cfg = MachineConfig::new(PlatformKind::Native).with_replay_inputs(&p);
+        cfg.ram_size_override = Some(RAM_SIZE);
+        Machine::new(cfg).install(img.clone())
+    };
+
+    // 1. Header with conflicting duplicate key `"num_harts":4,"num_harts":1`.
+    let dup_header = base_header_line.replace("\"num_harts\":1", "\"num_harts\":4,\"num_harts\":1");
+    assert_ne!(dup_header, base_header_line);
+    let err = try_replay("dup_header_num_harts.jsonl", &format!("{dup_header}\n")).unwrap_err();
+    assert!(
+        matches!(err, MachineError::Replay(ref msg) if msg.contains("duplicate JSON key")),
+        "expected duplicate JSON key error for header, got {err:?}"
+    );
+
+    // 2. Event with conflicting duplicate key `"admission_seq":2,"admission_seq":0`.
+    let dup_event = format!(
+        "{base_header_line}\n{{\"kind\":\"event\",\"event\":{{\"virtual_time\":10,\"source_id\":1,\"admission_seq\":2,\"admission_seq\":0,\"payload\":{{\"UartRx\":65}}}}}}\n"
+    );
+    let err = try_replay("dup_event_seq.jsonl", &dup_event).unwrap_err();
+    assert!(
+        matches!(err, MachineError::Replay(ref msg) if msg.contains("duplicate JSON key")),
+        "expected duplicate JSON key error for event, got {err:?}"
+    );
+
+    // 3. Nested duplicate key inside `payload` object.
+    let dup_nested = format!(
+        "{base_header_line}\n{{\"kind\":\"event\",\"event\":{{\"virtual_time\":10,\"source_id\":2,\"admission_seq\":0,\"payload\":{{\"ExternalIrqLevel\":{{\"source\":1,\"source\":2,\"high\":true}}}}}}}}\n"
+    );
+    let err = try_replay("dup_nested_payload.jsonl", &dup_nested).unwrap_err();
+    assert!(
+        matches!(err, MachineError::Replay(ref msg) if msg.contains("duplicate JSON key")),
+        "expected duplicate JSON key error for nested payload, got {err:?}"
+    );
+
+    // 4. Trailing token after JSON object must fail closed.
+    let trailing = format!("{base_header_line} {{}}\n");
+    let err = try_replay("trailing_token.jsonl", &trailing).unwrap_err();
+    assert!(
+        matches!(err, MachineError::Replay(_)),
+        "expected Replay error for trailing token, got {err:?}"
+    );
+
+    // 5. Valid shuffled events with unique keys still load cleanly.
+    let shuffled = format!(
+        "{base_header_line}\n{{\"kind\":\"event\",\"event\":{{\"virtual_time\":20,\"source_id\":1,\"admission_seq\":1,\"payload\":{{\"UartRx\":66}}}}}}\n{{\"kind\":\"event\",\"event\":{{\"virtual_time\":10,\"source_id\":1,\"admission_seq\":0,\"payload\":{{\"UartRx\":65}}}}}}\n"
+    );
+    assert!(try_replay("shuffled_unique_ok.jsonl", &shuffled).is_ok());
+}
+
 #[test]
 fn p2_5_fw_dynamic_info_auto_placement_avoids_kernel_while_explicit_collision_fails() {
     let tmp = TempDir::new().unwrap();

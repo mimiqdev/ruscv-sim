@@ -313,6 +313,8 @@ pub struct MachineConfig {
     pub secondary_hart_reset_policy: SecondaryHartResetPolicy,
     /// Optional deterministic input recording destination path (ADR-0006 §6.3.3).
     pub record_inputs: Option<std::path::PathBuf>,
+    /// Additional input artifact paths that `--record-inputs` must refuse to alias/truncate.
+    pub record_forbidden_inputs: Vec<std::path::PathBuf>,
     /// Optional deterministic input replay source path (ADR-0006 §6.3.3).
     pub replay_inputs: Option<std::path::PathBuf>,
 }
@@ -357,6 +359,7 @@ impl MachineConfig {
             boot_a2: None,
             secondary_hart_reset_policy: SecondaryHartResetPolicy::AllRunnableAtReset,
             record_inputs: None,
+            record_forbidden_inputs: Vec::new(),
             replay_inputs: None,
         }
     }
@@ -1160,7 +1163,11 @@ impl Installed {
             let misa = harts[0].core.read_csr(crate::csr::machine::MISA).ok();
             let rvv_vlen_bytes = harts[0].core.read_csr(crate::ext::rvv::CSR_VLENB).ok();
             let selected_fromhost = config.fromhost_override.or_else(|| image.fromhost());
-            let mut input_paths: Vec<&std::path::Path> = Vec::new();
+            let mut input_paths: Vec<&std::path::Path> = config
+                .record_forbidden_inputs
+                .iter()
+                .map(std::path::PathBuf::as_path)
+                .collect();
             if let Some(ref blk) = config.virtio_blk {
                 if let VirtioBlkBackend::File(ref disk_path) = blk.backend {
                     input_paths.push(disk_path.as_path());

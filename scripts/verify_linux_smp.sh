@@ -56,11 +56,16 @@ for i in range(4):
 
 futex_matches = [
     m for l in lines
-    if (m := re.fullmatch(r"FUTEX_PASS:rounds=16:final=32:parent_cpu=(\d+):child_cpu=(\d+)", l))
+    if (m := re.fullmatch(
+        r"FUTEX_PASS:rounds=16:final=32:parent_cpu=(\d+):child_cpu=(\d+):waited=(\d+):woke=(\d+)",
+        l,
+    ))
 ]
 require(len(futex_matches) == 1, f"expected exactly 1 FUTEX_PASS line, got {len(futex_matches)}")
-f_parent, f_child = int(futex_matches[0].group(1)), int(futex_matches[0].group(2))
+f_parent, f_child, f_waited, f_woke = (int(futex_matches[0].group(i)) for i in range(1, 5))
 require(f_parent != f_child, f"futex threads did not execute on distinct CPUs: parent={f_parent} child={f_child}")
+require(f_waited >= 1, f"futex test recorded zero kernel sleeps (waited={f_waited})")
+require(f_woke >= 1, f"futex test recorded zero kernel wakes (woke={f_woke})")
 
 for cpu in (1, 2, 3):
     require(f"CPU{cpu}_OFFLINE=0" in lines, f"cpu{cpu} failed to offline")
@@ -155,7 +160,7 @@ require(
     f"expected non-zero IPIs across all 4 CPUs: resched={ipi_resched} call={ipi_call}",
 )
 print(f"    /proc/cpuinfo: processors={procs} mmu={mmus}")
-print(f"    futex CPUs:    parent={f_parent} child={f_child} (rounds=16 final=32)")
+print(f"    futex CPUs:    parent={f_parent} child={f_child} (rounds=16 final=32 waited={f_waited} woke={f_woke})")
 print(f"    RVV workers:   cpus={rvv_cpus} ctx_switches={rvv_ctx_counts}")
 print(f"    distinct CPUs: {sorted(distinct_cpus)}")
 print(f"    riscv-timer:   {timer_final}")
@@ -346,6 +351,8 @@ cat > "$WORKDIR/futex_cpu_test.s" <<'ASM'
 
 .equ FUTEX_WAIT_PRIVATE,    128
 .equ FUTEX_WAKE_PRIVATE,    129
+.equ ERR_EINTR,             -4
+.equ ERR_EAGAIN,            -11
 .equ CLONE_THREAD_FLAGS,    0x00010f00  # VM|FS|FILES|SIGHAND|THREAD
 
 # Fixed writable data layout inside PT_LOAD (0x10000..0x20000)
@@ -355,14 +362,23 @@ cat > "$WORKDIR/futex_cpu_test.s" <<'ASM'
 .equ OFF_PARENT_CPU,        8
 .equ OFF_CHILD_CPU,         12
 .equ OFF_MASK,              16
-.equ OFF_OUTBUF,            32
+.equ OFF_CHILD_READY,       24
+.equ OFF_CHILD_WAITED,      32
+.equ OFF_CHILD_WAKES,       40
+.equ OFF_OUTBUF,            64
+.equ OFF_CHILD_OUTBUF,      320
+.equ OFF_NUMBUF,            576
+.equ OFF_CHILD_NUMBUF,      608
 .equ CHILD_STACK_TOP,       0x1f000
 
 .equ ROUNDS,                16
+.equ SPIN_DELAY,            50000
 
 _start:
     # Pin parent thread to CPU 0
     li      s0, DATA_BASE
+    li      s6, 0                   # parent waited (a0 == 0 from FUTEX_WAIT)
+    li      s7, 0                   # parent wakes (sum of a0 > 0 from FUTEX_WAKE)
     li      t0, 1
     sd      t0, OFF_MASK(s0)
     li      a0, 0
@@ -383,6 +399,9 @@ _start:
     # Initialize shared futex state
     sw      zero, OFF_FUTEX_WORD(s0)
     sw      zero, OFF_DONE_FLAG(s0)
+    sw      zero, OFF_CHILD_READY(s0)
+    sd      zero, OFF_CHILD_WAITED(s0)
+    sd      zero, OFF_CHILD_WAKES(s0)
     fence   rw, rw
 
     # Spawn child thread sharing address space
@@ -396,6 +415,33 @@ _start:
     bltz    a0, fail_exit
     beqz    a0, child_entry
 
+    # Wait until child finishes pinning & getcpu via FUTEX_WAIT_PRIVATE
+wait_child_ready:
+    fence   rw, rw
+    lw      t1, OFF_CHILD_READY(s0)
+    li      t2, 1
+    beq     t1, t2, parent_start
+    li      t2, 2
+    beq     t1, t2, fail_exit
+    addi    a0, s0, OFF_CHILD_READY
+    li      a1, FUTEX_WAIT_PRIVATE
+    li      a2, 0
+    li      a3, 0
+    li      a4, 0
+    li      a5, 0
+    li      a7, SYS_futex
+    ecall
+    beqz    a0, parent_ready_slept
+    li      t3, ERR_EAGAIN
+    beq     a0, t3, wait_child_ready
+    li      t3, ERR_EINTR
+    beq     a0, t3, wait_child_ready
+    j       parent_futex_wait_fail
+parent_ready_slept:
+    addi    s6, s6, 1
+    j       wait_child_ready
+
+parent_start:
     # Parent loop: for i in 0..ROUNDS: wait until word == 2*i, set 2*i+1, wake
     li      s1, 0
 parent_loop:
@@ -414,8 +460,21 @@ parent_wait:
     li      a5, 0
     li      a7, SYS_futex
     ecall
+    beqz    a0, parent_wait_slept
+    li      t3, ERR_EAGAIN
+    beq     a0, t3, parent_wait
+    li      t3, ERR_EINTR
+    beq     a0, t3, parent_wait
+    j       parent_futex_wait_fail
+parent_wait_slept:
+    addi    s6, s6, 1
     j       parent_wait
 parent_step:
+    # Short deterministic delay so the peer enters kernel FUTEX_WAIT before wake
+    li      t3, SPIN_DELAY
+parent_spin:
+    addi    t3, t3, -1
+    bnez    t3, parent_spin
     addi    t2, s2, 1               # next = 2*i + 1
     sw      t2, OFF_FUTEX_WORD(s0)
     fence   rw, rw
@@ -427,6 +486,8 @@ parent_step:
     li      a5, 0
     li      a7, SYS_futex
     ecall
+    bltz    a0, parent_futex_wake_fail
+    add     s7, s7, a0
     addi    s1, s1, 1
     j       parent_loop
 
@@ -444,6 +505,14 @@ wait_child_done:
     li      a5, 0
     li      a7, SYS_futex
     ecall
+    beqz    a0, parent_done_slept
+    li      t3, ERR_EAGAIN
+    beq     a0, t3, wait_child_done
+    li      t3, ERR_EINTR
+    beq     a0, t3, wait_child_done
+    j       parent_futex_wait_fail
+parent_done_slept:
+    addi    s6, s6, 1
     j       wait_child_done
 
 verify_result:
@@ -457,35 +526,47 @@ verify_result:
     lw      s4, OFF_CHILD_CPU(s0)
     beq     s3, s4, fail_exit
 
-    # Format: "FUTEX_PASS:rounds=16:final=32:parent_cpu=<d>:child_cpu=<d>\n"
+    # Combine parent and child kernel-mediated sleep/wake counts
+    ld      t0, OFF_CHILD_WAITED(s0)
+    add     s6, s6, t0
+    ld      t1, OFF_CHILD_WAKES(s0)
+    add     s7, s7, t1
+    beqz    s6, fail_no_activity
+    beqz    s7, fail_no_activity
+
+    # Format: "FUTEX_PASS:rounds=16:final=32:parent_cpu=<d>:child_cpu=<d>:waited=<N>:woke=<M>\n"
     addi    s5, s0, OFF_OUTBUF
-    la      t0, msg_prefix
-    mv      t1, s5
-copy_prefix:
-    lbu     t2, 0(t0)
-    beqz    t2, write_pcpu
-    sb      t2, 0(t1)
-    addi    t0, t0, 1
-    addi    t1, t1, 1
-    j       copy_prefix
-write_pcpu:
-    addi    t2, s3, 48
-    sb      t2, 0(t1)
-    addi    t1, t1, 1
-    la      t0, msg_mid
-copy_mid:
-    lbu     t2, 0(t0)
-    beqz    t2, write_ccpu
-    sb      t2, 0(t1)
-    addi    t0, t0, 1
-    addi    t1, t1, 1
-    j       copy_mid
-write_ccpu:
-    addi    t2, s4, 48
-    sb      t2, 0(t1)
+    la      a0, msg_prefix
+    mv      a1, s5
+    jal     ra, copy_cstr
+    mv      a1, a0
+    mv      a0, s3
+    addi    a2, s0, OFF_NUMBUF
+    jal     ra, write_i64_dec
+    mv      a1, a0
+    la      a0, msg_mid
+    jal     ra, copy_cstr
+    mv      a1, a0
+    mv      a0, s4
+    addi    a2, s0, OFF_NUMBUF
+    jal     ra, write_i64_dec
+    mv      a1, a0
+    la      a0, msg_waited
+    jal     ra, copy_cstr
+    mv      a1, a0
+    mv      a0, s6
+    addi    a2, s0, OFF_NUMBUF
+    jal     ra, write_i64_dec
+    mv      a1, a0
+    la      a0, msg_woke
+    jal     ra, copy_cstr
+    mv      a1, a0
+    mv      a0, s7
+    addi    a2, s0, OFF_NUMBUF
+    jal     ra, write_i64_dec
     li      t2, 10
-    sb      t2, 1(t1)
-    addi    t1, t1, 2
+    sb      t2, 0(a0)
+    addi    t1, a0, 1
     sub     a2, t1, s5
     li      a0, 1
     mv      a1, s5
@@ -496,8 +577,68 @@ write_ccpu:
     li      a7, SYS_exit_group
     ecall
 
+parent_futex_wait_fail:
+    mv      s8, a0
+    addi    s5, s0, OFF_OUTBUF
+    la      a0, msg_fail_wait
+    j       parent_emit_errno
+
+parent_futex_wake_fail:
+    mv      s8, a0
+    addi    s5, s0, OFF_OUTBUF
+    la      a0, msg_fail_wake
+
+parent_emit_errno:
+    mv      a1, s5
+    jal     ra, copy_cstr
+    mv      a1, a0
+    mv      a0, s8
+    addi    a2, s0, OFF_NUMBUF
+    jal     ra, write_i64_dec
+    li      t2, 10
+    sb      t2, 0(a0)
+    addi    t1, a0, 1
+    sub     a2, t1, s5
+    li      a0, 1
+    mv      a1, s5
+    li      a7, SYS_write
+    ecall
+    li      a0, 1
+    li      a7, SYS_exit_group
+    ecall
+
+fail_no_activity:
+    addi    s5, s0, OFF_OUTBUF
+    la      a0, msg_fail_no_act
+    mv      a1, s5
+    jal     ra, copy_cstr
+    mv      a1, a0
+    mv      a0, s6
+    addi    a2, s0, OFF_NUMBUF
+    jal     ra, write_i64_dec
+    mv      a1, a0
+    la      a0, msg_fail_woke_sep
+    jal     ra, copy_cstr
+    mv      a1, a0
+    mv      a0, s7
+    addi    a2, s0, OFF_NUMBUF
+    jal     ra, write_i64_dec
+    li      t2, 10
+    sb      t2, 0(a0)
+    addi    t1, a0, 1
+    sub     a2, t1, s5
+    li      a0, 1
+    mv      a1, s5
+    li      a7, SYS_write
+    ecall
+    li      a0, 1
+    li      a7, SYS_exit_group
+    ecall
+
 child_entry:
     li      s0, DATA_BASE
+    li      s6, 0                   # child waited
+    li      s7, 0                   # child wakes
     li      t0, 4                   # CPU 2 mask (1 << 2)
     sd      t0, OFF_MASK(s0)
     li      a0, 0
@@ -513,6 +654,22 @@ child_entry:
     li      a7, SYS_getcpu
     ecall
     bltz    a0, child_fail
+
+    # Notify parent that child is pinned and CPU ID is recorded
+    fence   rw, rw
+    li      t0, 1
+    sw      t0, OFF_CHILD_READY(s0)
+    fence   rw, rw
+    addi    a0, s0, OFF_CHILD_READY
+    li      a1, FUTEX_WAKE_PRIVATE
+    li      a2, 1
+    li      a3, 0
+    li      a4, 0
+    li      a5, 0
+    li      a7, SYS_futex
+    ecall
+    bltz    a0, child_futex_wake_fail
+    add     s7, s7, a0
 
     # Child loop: for i in 0..ROUNDS: wait until word == 2*i+1, set 2*i+2, wake
     li      s1, 0
@@ -533,8 +690,20 @@ child_wait:
     li      a5, 0
     li      a7, SYS_futex
     ecall
+    beqz    a0, child_wait_slept
+    li      t3, ERR_EAGAIN
+    beq     a0, t3, child_wait
+    li      t3, ERR_EINTR
+    beq     a0, t3, child_wait
+    j       child_futex_wait_fail
+child_wait_slept:
+    addi    s6, s6, 1
     j       child_wait
 child_step:
+    li      t3, SPIN_DELAY
+child_spin:
+    addi    t3, t3, -1
+    bnez    t3, child_spin
     addi    t2, s2, 1               # next = 2*i + 2
     sw      t2, OFF_FUTEX_WORD(s0)
     fence   rw, rw
@@ -546,10 +715,15 @@ child_step:
     li      a5, 0
     li      a7, SYS_futex
     ecall
+    bltz    a0, child_futex_wake_fail
+    add     s7, s7, a0
     addi    s1, s1, 1
     j       child_loop
 
 child_done:
+    sd      s6, OFF_CHILD_WAITED(s0)
+    sd      s7, OFF_CHILD_WAKES(s0)
+    fence   rw, rw
     li      t0, 1
     sw      t0, OFF_DONE_FLAG(s0)
     fence   rw, rw
@@ -561,14 +735,66 @@ child_done:
     li      a5, 0
     li      a7, SYS_futex
     ecall
+    bltz    a0, child_futex_wake_fail
     li      a0, 0
+    li      a7, SYS_exit
+    ecall
+
+child_futex_wait_fail:
+    mv      s8, a0
+    addi    s5, s0, OFF_CHILD_OUTBUF
+    la      a0, msg_fail_wait
+    j       child_emit_errno
+
+child_futex_wake_fail:
+    mv      s8, a0
+    addi    s5, s0, OFF_CHILD_OUTBUF
+    la      a0, msg_fail_wake
+
+child_emit_errno:
+    mv      a1, s5
+    jal     ra, copy_cstr
+    mv      a1, a0
+    mv      a0, s8
+    addi    a2, s0, OFF_CHILD_NUMBUF
+    jal     ra, write_i64_dec
+    li      t2, 10
+    sb      t2, 0(a0)
+    addi    t1, a0, 1
+    sub     a2, t1, s5
+    li      a0, 1
+    mv      a1, s5
+    li      a7, SYS_write
+    ecall
+    li      t0, 2
+    sw      t0, OFF_CHILD_READY(s0)
+    sw      t0, OFF_DONE_FLAG(s0)
+    fence   rw, rw
+    addi    a0, s0, OFF_DONE_FLAG
+    li      a1, FUTEX_WAKE_PRIVATE
+    li      a2, 1
+    li      a3, 0
+    li      a4, 0
+    li      a5, 0
+    li      a7, SYS_futex
+    ecall
+    li      a0, 1
     li      a7, SYS_exit
     ecall
 
 child_fail:
     li      t0, 2
+    sw      t0, OFF_CHILD_READY(s0)
     sw      t0, OFF_DONE_FLAG(s0)
     fence   rw, rw
+    addi    a0, s0, OFF_CHILD_READY
+    li      a1, FUTEX_WAKE_PRIVATE
+    li      a2, 1
+    li      a3, 0
+    li      a4, 0
+    li      a5, 0
+    li      a7, SYS_futex
+    ecall
     addi    a0, s0, OFF_DONE_FLAG
     li      a1, FUTEX_WAKE_PRIVATE
     li      a2, 1
@@ -582,14 +808,81 @@ child_fail:
     ecall
 
 fail_exit:
+    addi    s5, s0, OFF_OUTBUF
+    la      a0, msg_fail_verify
+    mv      a1, s5
+    jal     ra, copy_cstr
+    sub     a2, a0, s5
+    li      a0, 1
+    mv      a1, s5
+    li      a7, SYS_write
+    ecall
     li      a0, 1
     li      a7, SYS_exit_group
     ecall
+
+# a0 = src nul-terminated string, a1 = dst -> returns a0 = updated dst
+copy_cstr:
+    lbu     t0, 0(a0)
+    beqz    t0, 1f
+    sb      t0, 0(a1)
+    addi    a0, a0, 1
+    addi    a1, a1, 1
+    j       copy_cstr
+1:
+    mv      a0, a1
+    ret
+
+# a0 = signed i64, a1 = dst, a2 = 32-byte scratch -> returns a0 = updated dst
+write_i64_dec:
+    bgez    a0, 1f
+    li      t0, 45                  # '-'
+    sb      t0, 0(a1)
+    addi    a1, a1, 1
+    neg     a0, a0
+1:
+    bnez    a0, 2f
+    li      t0, 48                  # '0'
+    sb      t0, 0(a1)
+    addi    a0, a1, 1
+    ret
+2:
+    mv      t0, a2
+    li      t1, 10
+3:
+    remu    t2, a0, t1
+    divu    a0, a0, t1
+    addi    t2, t2, 48
+    sb      t2, 0(t0)
+    addi    t0, t0, 1
+    bnez    a0, 3b
+4:
+    addi    t0, t0, -1
+    lbu     t2, 0(t0)
+    sb      t2, 0(a1)
+    addi    a1, a1, 1
+    bne     t0, a2, 4b
+    mv      a0, a1
+    ret
 
 msg_prefix:
     .asciz "FUTEX_PASS:rounds=16:final=32:parent_cpu="
 msg_mid:
     .asciz ":child_cpu="
+msg_waited:
+    .asciz ":waited="
+msg_woke:
+    .asciz ":woke="
+msg_fail_wait:
+    .asciz "FUTEX_FAIL: wait_errno="
+msg_fail_wake:
+    .asciz "FUTEX_FAIL: wake_errno="
+msg_fail_no_act:
+    .asciz "FUTEX_FAIL: zero_kernel_activity waited="
+msg_fail_woke_sep:
+    .asciz " woke="
+msg_fail_verify:
+    .asciz "FUTEX_FAIL: verification_failed\n"
 ASM
 assemble_static_elf "$WORKDIR/futex_cpu_test.s" "$WORKDIR/futex_cpu_test" 65536
 
