@@ -474,6 +474,8 @@ pub enum MachineError {
     NoRamTohost,
     #[error("no RAM-backed fromhost")]
     NoRamFromhost,
+    #[error("simulator failure at PC {:#018x} ({:?}): {}", .0.pc, .0.kind, .0.message)]
+    SimulatorFailure(crate::core::SimulatorFailure),
     #[error("{0}")]
     Debug(String),
     #[error(transparent)]
@@ -794,6 +796,9 @@ struct Installed {
     virtual_deadline: Option<u64>,
     /// Pending `on_time` failure captured inside `settle_wait`.
     pending_on_time_failure: Option<(crate::core::SimulatorFailure, bool)>,
+    /// Set when a timed device emitted a terminal/reset event (`SysconPoweroff`,
+    /// `SysconReset`, or terminal `HtifWrite`) outside a completed guest turn.
+    pending_terminal_event: bool,
     /// Maximum consecutive device-only zero-wake idle jumps allowed.
     max_consecutive_idle_jumps: NonZeroU64,
     /// Consecutive device-only zero-wake idle jumps without a completed turn.
@@ -908,6 +913,7 @@ impl Installed {
             quantum: config.quantum,
             virtual_deadline: None,
             pending_on_time_failure: None,
+            pending_terminal_event: false,
             max_consecutive_idle_jumps: config.max_consecutive_idle_jumps,
             consecutive_idle_jumps_without_turn: 0,
             diagnostics_enabled: config.mmio_trace.is_some() || config.warn_mmio,
@@ -1024,7 +1030,7 @@ impl Installed {
             }
             return Ok(FastBatchOutcome::ZERO);
         };
-        if !self.platform.events_empty()? {
+        if self.pending_on_time_failure.is_some() || !self.platform.events_empty()? {
             if stats_active {
                 if let Some(s) = self.core.fast_stats_mut() {
                     s.record_admission_reject(
@@ -1410,11 +1416,15 @@ impl Installed {
         now_tick: u64,
     ) -> Result<Option<(crate::core::SimulatorFailure, bool)>, MachineError> {
         match self.platform.admit_due_events(now_tick)? {
-            Ok(true) => {
-                self.handle_watchdog_reset()?;
+            Ok(outcome) => {
+                if outcome.terminal_or_reset && !outcome.watchdog_reset {
+                    self.pending_terminal_event = true;
+                }
+                if outcome.watchdog_reset {
+                    self.handle_watchdog_reset()?;
+                }
                 Ok(None)
             }
-            Ok(false) => Ok(None),
             Err((device, err)) => Ok(Some(Self::on_time_error_to_failure(
                 self.core.state().pc,
                 device,
@@ -1477,6 +1487,10 @@ impl Installed {
                     Some(self.core.state().privilege),
                 );
             }
+            if let Some((failure, is_unknown)) = self.pending_on_time_failure.take() {
+                on_time_unknown = is_unknown;
+                break self.failure_transition(failure);
+            }
             if self.has_custom_devices {
                 let now_vtime = self.platform.read_virtual_time()?;
                 if let Some((failure, is_unknown)) = self.admit_due_events_or_failure(now_vtime)? {
@@ -1501,6 +1515,10 @@ impl Installed {
                 hook(&self.platform);
             }
             let hart = self.core.step_transition(observe);
+            if matches!(hart.outcome, StepOutcome::Waiting) && self.pending_terminal_event {
+                self.pending_terminal_event = false;
+                break hart;
+            }
             if !matches!(hart.outcome, StepOutcome::Waiting) || single_step || jumped {
                 if jumped && matches!(hart.outcome, StepOutcome::Waiting) {
                     if self.core.in_debug_mode() {
@@ -1546,6 +1564,10 @@ impl Installed {
                     if let Some((failure, is_unknown)) = self.pending_on_time_failure.take() {
                         on_time_unknown = is_unknown;
                         break self.failure_transition(failure);
+                    }
+                    if self.pending_terminal_event {
+                        self.pending_terminal_event = false;
+                        break hart;
                     }
                     // A settlement at or after the inclusive deadline admits the
                     // event due there but starts no normal turn (ADR-0004 §7.2),
@@ -1602,9 +1624,6 @@ impl Installed {
         let completed_turn = !(outcome_failed || waiting || debug_without_turn);
         if completed_turn {
             self.consecutive_idle_jumps_without_turn = 0;
-            if self.has_custom_devices && self.platform.take_pending_watchdog_reset()? {
-                self.handle_watchdog_reset()?;
-            }
         }
         // A completed turn contributes one framework `iss_tick` plus the
         // converted transport delay; a started failed turn contributes only
@@ -1616,7 +1635,8 @@ impl Installed {
         // starts the identity at the stored value, before this turn's charges.
         #[cfg(test)]
         self.reconcile_ledger()?;
-        let events = if completed_turn {
+        let events = if completed_turn || waiting {
+            self.pending_terminal_event = false;
             self.platform.take_events()?
         } else {
             Vec::new()
@@ -1740,6 +1760,19 @@ impl Installed {
             let mut ledger = self.ledger.get();
             ledger.charge_turn(fallback_ticks, false);
             self.ledger.set(ledger);
+        }
+        // Apply deferred MMIO-triggered watchdog reset after the originating
+        // turn's tick has been charged so post-reset `mtime` starts at `0`
+        // while `virtual_time` retains the originating turn's tick.
+        if completed_turn
+            && self.has_custom_devices
+            && self.platform.take_pending_watchdog_reset()?
+        {
+            if self.quantum != 0 {
+                let _ = self.platform.commit_local_time(!synced)?;
+            }
+            self.platform.apply_watchdog_reset()?;
+            self.handle_watchdog_reset()?;
         }
         if let Some(error) = clock_failure {
             // Preserve a transport-failure diagnostic already produced
@@ -1994,11 +2027,16 @@ impl Installed {
             }
         }
         let mut watchdog_reset = false;
+        let mut terminal_or_reset = false;
         let target_vtime = if timed_devices_active {
             let tv = self.platform.read_virtual_time().unwrap_or(vtime);
             match self.platform.admit_due_events(tv) {
-                Ok(Ok(reset)) => {
-                    watchdog_reset = reset;
+                Ok(Ok(outcome)) => {
+                    watchdog_reset = outcome.watchdog_reset;
+                    terminal_or_reset = outcome.terminal_or_reset;
+                    if terminal_or_reset && !watchdog_reset {
+                        self.pending_terminal_event = true;
+                    }
                     if watchdog_reset && self.handle_watchdog_reset().is_err() {
                         return WaitSettlement::NoProgress;
                     }
@@ -2015,7 +2053,11 @@ impl Installed {
             vtime
         };
         let _ = self.publish_platform_time();
-        if timed_devices_active && !watchdog_reset && matches!(settlement, WaitSettlement::Jumped) {
+        if timed_devices_active
+            && !watchdog_reset
+            && !terminal_or_reset
+            && matches!(settlement, WaitSettlement::Jumped)
+        {
             let new_mtime = self.platform.read_mtime().unwrap_or(0);
             let has_finite_non_device_after =
                 self.has_finite_non_device_wake(target_vtime, new_mtime);
@@ -2146,6 +2188,46 @@ impl Machine {
             failed: state.failed,
             last_failure: state.failure.clone(),
         })
+    }
+
+    /// Reads the platform's committed `mtime` register.
+    pub fn mtime(&self) -> Result<u64, MachineError> {
+        let domain = self
+            .inner
+            .installed
+            .lock()
+            .map_err(|_| MachineError::Poisoned)?;
+        let installed = domain.as_ref().ok_or(MachineError::NoImage)?;
+        installed.platform.read_mtime()
+    }
+
+    /// Reads the platform's monotonic scheduling `virtual_time`.
+    pub fn virtual_time(&self) -> Result<u64, MachineError> {
+        let domain = self
+            .inner
+            .installed
+            .lock()
+            .map_err(|_| MachineError::Poisoned)?;
+        let installed = domain.as_ref().ok_or(MachineError::NoImage)?;
+        installed.platform.read_virtual_time()
+    }
+
+    /// Reads the native RAM backing's monotonic `write_generation` counter.
+    pub fn ram_write_generation(&self) -> Result<Option<u64>, MachineError> {
+        let domain = self
+            .inner
+            .installed
+            .lock()
+            .map_err(|_| MachineError::Poisoned)?;
+        let installed = domain.as_ref().ok_or(MachineError::NoImage)?;
+        match installed.platform.native_ram() {
+            Some(ram) => Ok(Some(
+                ram.lock()
+                    .map_err(|_| MachineError::Poisoned)?
+                    .write_generation(),
+            )),
+            None => Ok(None),
+        }
     }
     /// Explicit image placement while drained; validation failure is atomic with
     /// respect to the existing composition. Replacing RAM isolates stale handles.
@@ -2301,16 +2383,30 @@ impl Machine {
     /// ahead of the current `mtime`. A deadline that has already arrived
     /// stops the wait and leaves `mtime` where it is.
     pub fn settle_wait(&self) -> Result<WaitSettlement, MachineError> {
-        let mut domain = self
-            .inner
-            .installed
-            .lock()
-            .map_err(|_| MachineError::Poisoned)?;
-        let installed = domain.as_mut().ok_or(MachineError::NoImage)?;
-        if installed.core.in_debug_mode() || !installed.core.is_wfi_waiting() {
-            return Ok(WaitSettlement::NotWaiting);
+        let (settlement, pending) = {
+            let mut domain = self
+                .inner
+                .installed
+                .lock()
+                .map_err(|_| MachineError::Poisoned)?;
+            let installed = domain.as_mut().ok_or(MachineError::NoImage)?;
+            if let Some(pending) = installed.pending_on_time_failure.take() {
+                (WaitSettlement::NotWaiting, Some(pending))
+            } else if installed.core.in_debug_mode() || !installed.core.is_wfi_waiting() {
+                (WaitSettlement::NotWaiting, None)
+            } else {
+                let s = installed.settle_wait();
+                (s, installed.pending_on_time_failure.take())
+            }
+        };
+        if let Some((failure, is_unknown)) = pending {
+            let mut admission = lock(&self.inner.gate)?;
+            admission.failed = true;
+            admission.failure = Some(failure.clone());
+            admission.uncertain |= is_unknown;
+            return Err(MachineError::SimulatorFailure(failure));
         }
-        Ok(installed.settle_wait())
+        Ok(settlement)
     }
 
     /// Execute exactly one existing Hart transition; no Runner budget/exit policy.

@@ -430,7 +430,10 @@ impl MmioDevice for PlicGatewayDevice {
     }
 
     fn irq_mask(&self) -> u32 {
-        u32::from((self.levels.load(Ordering::Relaxed) >> 1) & 1 != 0)
+        // `SystemBus::plic_source_levels` is the single authoritative state for
+        // source 1 so host deassertions via `set_plic_source_level(1, false)`
+        // cannot be resurrected by a stale cached `last_irq_mask`.
+        0
     }
 
     fn read(

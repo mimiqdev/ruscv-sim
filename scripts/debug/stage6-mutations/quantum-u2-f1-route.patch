@@ -1,12 +1,11 @@
 diff --git a/src/platform/bus.rs b/src/platform/bus.rs
 --- a/src/platform/bus.rs
 +++ b/src/platform/bus.rs
-@@ -1390,7 +1390,6 @@
- 
+@@ -1444,7 +1444,6 @@
          // quantum F1: Hart-origin access to a device window flushes local offset.
          if initiator == BlockingInitiator::Hart {
 -            self.ledger.flush_local_time(&mut self.clint);
          }
- 
-         // TLM route preserves external device targets for UART and HTIF.
- 
+
+         // TLM route preserves external device targets for built-in UART and HTIF.
+         if self.devices.is_some() {

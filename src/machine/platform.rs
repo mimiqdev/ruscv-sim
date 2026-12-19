@@ -583,14 +583,24 @@ impl Platform {
     pub(super) fn admit_due_events(
         &self,
         now_tick: u64,
-    ) -> Result<Result<bool, (&'static str, PhysicalBackendError)>, MachineError> {
+    ) -> Result<
+        Result<crate::platform::DueEventOutcome, (&'static str, PhysicalBackendError)>,
+        MachineError,
+    > {
         if let Some(bus) = &self.bus {
             let mut bus = bus.lock().map_err(|_| MachineError::Poisoned)?;
-            return Ok(bus
-                .admit_due_events(now_tick)
-                .map(|outcome| outcome.watchdog_reset));
+            return Ok(bus.admit_due_events(now_tick));
         }
-        Ok(Ok(false))
+        Ok(Ok(crate::platform::DueEventOutcome::default()))
+    }
+
+    pub(super) fn apply_watchdog_reset(&self) -> Result<(), MachineError> {
+        if let Some(bus) = &self.bus {
+            bus.lock()
+                .map_err(|_| MachineError::Poisoned)?
+                .apply_watchdog_reset();
+        }
+        Ok(())
     }
 
     pub(super) fn take_pending_watchdog_reset(&self) -> Result<bool, MachineError> {

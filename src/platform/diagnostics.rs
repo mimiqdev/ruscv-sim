@@ -160,9 +160,14 @@ pub trait MmioTraceSink: Send + Sync {
     fn record(&self, record: &MmioTraceRecord);
 }
 
+struct FileMmioTraceState {
+    writer: BufWriter<File>,
+    first_error: Option<std::io::Error>,
+}
+
 /// JSONL file-backed [`MmioTraceSink`] used by `--trace-mmio <FILE>`.
 pub struct FileMmioTraceSink {
-    writer: Mutex<BufWriter<File>>,
+    state: Mutex<FileMmioTraceState>,
     filter: MmioTraceFilter,
 }
 
@@ -171,18 +176,36 @@ impl FileMmioTraceSink {
     pub fn create(path: &Path, filter: MmioTraceFilter) -> Result<Self, std::io::Error> {
         let file = File::create(path)?;
         Ok(Self {
-            writer: Mutex::new(BufWriter::new(file)),
+            state: Mutex::new(FileMmioTraceState {
+                writer: BufWriter::new(file),
+                first_error: None,
+            }),
             filter,
         })
     }
 
-    /// Flushes buffered trace lines to the underlying file.
+    /// Flushes buffered trace lines to the underlying file and returns any
+    /// retained write/flush error encountered earlier.
     pub fn flush(&self) -> Result<(), std::io::Error> {
-        let mut writer = self
-            .writer
+        let mut state = self
+            .state
             .lock()
             .map_err(|_| std::io::Error::other("MMIO trace sink lock poisoned"))?;
-        writer.flush()
+        if let Some(err) = state.first_error.take() {
+            return Err(err);
+        }
+        state.writer.flush()
+    }
+
+    /// Flushes the trace writer and returns the first write/flush error seen.
+    pub fn finish(&self) -> Result<(), std::io::Error> {
+        self.flush()
+    }
+
+    /// Takes the first retained write/flush error formatted as a string.
+    pub fn take_error(&self) -> Option<String> {
+        let mut state = self.state.lock().ok()?;
+        state.first_error.take().map(|err| err.to_string())
     }
 }
 
@@ -192,9 +215,17 @@ impl MmioTraceSink for FileMmioTraceSink {
     }
 
     fn record(&self, record: &MmioTraceRecord) {
-        if let Ok(mut writer) = self.writer.lock() {
-            let _ = writeln!(writer, "{}", record.to_json_line());
-            let _ = writer.flush();
+        if let Ok(mut state) = self.state.lock() {
+            if state.first_error.is_some() {
+                return;
+            }
+            if let Err(err) = writeln!(state.writer, "{}", record.to_json_line()) {
+                state.first_error = Some(err);
+                return;
+            }
+            if let Err(err) = state.writer.flush() {
+                state.first_error = Some(err);
+            }
         }
     }
 }

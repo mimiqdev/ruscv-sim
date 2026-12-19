@@ -831,7 +831,7 @@ fn htif_d_c_rejects_lr_and_sc_without_callback_and_allows_one_amo_envelope() {
         .unwrap()
         .set_htif_write_callback(move |value| callback_copy.lock().unwrap().push(value));
 
-    // LR.D and LR.W at the endpoint reject on category/width before any
+    // LR.D and LR.W at the endpoint reject on category before any
     // callback or mutation.
     assert_atomic_target(
         &mut port,
@@ -842,7 +842,7 @@ fn htif_d_c_rejects_lr_and_sc_without_callback_and_allows_one_amo_envelope() {
     assert_atomic_target(
         &mut port,
         AtomicRequest::load_reserved(SYSTEM_BUS_HTIF_BASE, AccessWidth::Word, ORDERING).unwrap(),
-        PhysicalTargetRejectionReason::UnsupportedWidth,
+        PhysicalTargetRejectionReason::UnsupportedCategory,
     );
     // SC.D at the endpoint rejects on category even with a well-formed
     // reservation context; no callback fires.

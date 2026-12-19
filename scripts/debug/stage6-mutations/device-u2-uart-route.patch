@@ -1,11 +1,11 @@
 diff --git a/src/platform/bus.rs b/src/platform/bus.rs
 --- a/src/platform/bus.rs
 +++ b/src/platform/bus.rs
-@@ -1377,7 +1377,7 @@
- 
-         // TLM route preserves external device targets for UART and HTIF.
+@@ -1448,7 +1448,7 @@
+
+         // TLM route preserves external device targets for built-in UART and HTIF.
          if self.devices.is_some() {
--            if ap_name == "uart16550" {
+-            if slot_builtin == BuiltinSlotKind::Uart16550 {
 +            if false {
                  let res = self.transact_uart_tlm(request, initiator);
                  if self.diagnostics_enabled() {

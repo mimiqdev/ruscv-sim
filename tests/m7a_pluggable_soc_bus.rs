@@ -10,7 +10,7 @@ use ruscv_sim::core::{SimulatorFailureKind, StepOutcome};
 use ruscv_sim::elf::LoadImage;
 use ruscv_sim::hart_amods::AmoOperation;
 use ruscv_sim::machine::{
-    Machine, MachineConfig, MachineError, PlatformEvent, PlatformKind, ResetKind,
+    Machine, MachineConfig, MachineError, PlatformEvent, PlatformKind, ResetKind, WaitSettlement,
 };
 use ruscv_sim::memory::SimpleMemory;
 use ruscv_sim::peripherals::Uart16550;
@@ -20,9 +20,9 @@ use ruscv_sim::physical::{
 };
 use ruscv_sim::platform::{
     AddressMap, AddressMapError, BoardDescriptor, BoardDeviceRegistration, BusAccessContext,
-    DmaPolicy, IrqBinding, MmioAperture, MmioDevice, MmioTraceFilter, MmioTraceRecord,
-    MmioTraceResult, MmioTraceSink, SystemBus, SystemBusConfig, SYSTEM_BUS_CLINT_BASE,
-    SYSTEM_BUS_HTIF_BASE, SYSTEM_BUS_PLIC_BASE, SYSTEM_BUS_PLIC_GATEWAY,
+    DmaPolicy, IrqBinding, MmioAperture, MmioDevice, MmioTraceAccess, MmioTraceFilter,
+    MmioTraceRecord, MmioTraceResult, MmioTraceSink, SystemBus, SystemBusConfig,
+    SYSTEM_BUS_CLINT_BASE, SYSTEM_BUS_HTIF_BASE, SYSTEM_BUS_PLIC_BASE, SYSTEM_BUS_PLIC_GATEWAY,
     SYSTEM_BUS_PLIC_NUM_SOURCES, SYSTEM_BUS_SYSCON_BASE, SYSTEM_BUS_UART_BASE,
 };
 use ruscv_sim::{load_and_run_image_with_config_and_stats, Transport, ZeroDelayRam};
@@ -73,6 +73,26 @@ fn encode_lb(rd: u32, rs1: u32, imm12: i32) -> u32 {
 
 fn encode_amoadd_d(rd: u32, rs2: u32, rs1: u32) -> u32 {
     (rs2 << 20) | (rs1 << 15) | (3 << 12) | (rd << 7) | 0x2F
+}
+
+fn encode_lr_d(rd: u32, rs1: u32) -> u32 {
+    (0b00010 << 27) | (rs1 << 15) | (3 << 12) | (rd << 7) | 0x2F
+}
+
+fn encode_lr_w(rd: u32, rs1: u32) -> u32 {
+    (0b00010 << 27) | (rs1 << 15) | (2 << 12) | (rd << 7) | 0x2F
+}
+
+fn encode_amoadd_w(rd: u32, rs2: u32, rs1: u32) -> u32 {
+    (rs2 << 20) | (rs1 << 15) | (2 << 12) | (rd << 7) | 0x2F
+}
+
+fn encode_sc_d(rd: u32, rs2: u32, rs1: u32) -> u32 {
+    (0b00011 << 27) | (rs2 << 20) | (rs1 << 15) | (3 << 12) | (rd << 7) | 0x2F
+}
+
+fn encode_jalr(rd: u32, rs1: u32, imm12: i32) -> u32 {
+    (((imm12 as u32) & 0xFFF) << 20) | (rs1 << 15) | (rd << 7) | 0x67
 }
 
 fn encode_wfi() -> u32 {
@@ -475,12 +495,14 @@ fn htif_64bit_amo_rmw_and_pre_dispatch_lr_sc_amo_rejections() {
     assert_eq!(*htif_writes.lock().unwrap(), vec![0xCAFE]);
     assert_eq!(bus.htif_committed_write_version(), 1);
 
-    // LR and SC are rejected pre-dispatch on ALL non-RAM apertures (HTIF included!).
+    // LR and SC are rejected pre-dispatch on ALL non-RAM apertures (HTIF included,
+    // both word-width LR.W/SC.W and doubleword-width LR.D/SC.D!).
     for (addr, width) in [
         (SYSTEM_BUS_SYSCON_BASE, PhysicalWidth::Word),
         (SYSTEM_BUS_CLINT_BASE, PhysicalWidth::Doubleword),
         (SYSTEM_BUS_PLIC_BASE, PhysicalWidth::Word),
         (SYSTEM_BUS_PLIC_GATEWAY, PhysicalWidth::Word),
+        (SYSTEM_BUS_HTIF_BASE, PhysicalWidth::Word),
         (SYSTEM_BUS_HTIF_BASE, PhysicalWidth::Doubleword),
     ] {
         let lr = AtomicRequest::load_reserved(addr, width, acq).unwrap();
@@ -493,7 +515,7 @@ fn htif_64bit_amo_rmw_and_pre_dispatch_lr_sc_amo_rejections() {
                     ..
                 }
             ),
-            "LR at {addr:#x} must be rejected as UnsupportedCategory, got {err:?}"
+            "LR ({width:?}) at {addr:#x} must be rejected as UnsupportedCategory, got {err:?}"
         );
         let zeros = vec![0u8; width.bytes()];
         let sc = AtomicRequest::store_conditional(addr, width, rel, &zeros, None).unwrap();
@@ -506,9 +528,32 @@ fn htif_64bit_amo_rmw_and_pre_dispatch_lr_sc_amo_rejections() {
                     ..
                 }
             ),
-            "SC at {addr:#x} must be rejected as UnsupportedCategory, got {err:?}"
+            "SC ({width:?}) at {addr:#x} must be rejected as UnsupportedCategory, got {err:?}"
         );
     }
+
+    // 32-bit AMO RMW on HTIF must still return UnsupportedWidth.
+    let one_word = 1u32.to_le_bytes();
+    let htif_amo_w = AtomicRequest::rmw(
+        SYSTEM_BUS_HTIF_BASE,
+        PhysicalWidth::Word,
+        acq_rel,
+        &one_word,
+        ruscv_sim::hart_amods::transform(AmoOperation::Add, AmoWidth::Word),
+    )
+    .unwrap();
+    let err =
+        ruscv_sim::physical::AtomicBackend::transact_atomic(&mut bus, &htif_amo_w).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PhysicalBackendError::Target {
+                reason: PhysicalTargetRejectionReason::UnsupportedWidth,
+                ..
+            }
+        ),
+        "32-bit AMO on HTIF must return UnsupportedWidth, got {err:?}"
+    );
 
     // AMO RMW is rejected as UnsupportedCategory on non-atomic apertures.
     for (addr, width) in [
@@ -606,15 +651,19 @@ fn read_only_aperture_permission_denied_and_supports_fetch() {
     assert_eq!(*resets.lock().unwrap(), vec![ResetKind::Por]);
 
     // Check PermissionDenied on write, Ok on fetch & read, UnsupportedCategory on LR/SC/AMO
-    // through the public Machine path with a guest program that executes from TEST_RO_BASE
-    // and writes to TEST_RO_BASE (trapping with StoreAccessFault = 7).
-    let rom_bytes2 = Arc::<[u8]>::from(vec![0x13, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    // through the public Machine path with a guest program that transfers control into
+    // TEST_RO_BASE (`addi x10, x0, 42; ret`), retires both ROM instructions with Fetch trace
+    // records, and then writes to TEST_RO_BASE (trapping with StoreAccessFault = 7).
+    let mut rom_vec = Vec::new();
+    rom_vec.extend_from_slice(&encode_addi(10, 0, 42).to_le_bytes());
+    rom_vec.extend_from_slice(&encode_jalr(0, 1, 0).to_le_bytes());
+    let rom_bytes2 = Arc::<[u8]>::from(rom_vec);
     let resets2 = Arc::new(Mutex::new(Vec::new()));
     let resets2_cb = resets2.clone();
     let board2 = BoardDescriptor::custom("ro-trap", 32).with_device(BoardDeviceRegistration::new(
         "test-ro-rom",
         TEST_RO_BASE,
-        8,
+        rom_bytes2.len() as u64,
         move || {
             Ok(Box::new(ReadOnlyRom {
                 data: rom_bytes2.clone(),
@@ -627,23 +676,50 @@ fn read_only_aperture_permission_denied_and_supports_fetch() {
         .with_board(board2)
         .with_mmio_trace(trace_sink.clone());
     cfg2.ram_size_override = Some(0x10000);
-    // lui x1, 0x10 (0x0001_0000); sw x0, 0(x1)
-    let img2 = raw_image(&[encode_lui(1, 0x10), encode_sw(0, 1, 0), encode_nop()]);
+    // lui x5, 0x10 (0x0001_0000); jalr x1, x5, 0; sw x0, 0(x5); nop
+    let img2 = raw_image(&[
+        encode_lui(5, 0x10),
+        encode_jalr(1, 5, 0),
+        encode_sw(0, 5, 0),
+        encode_nop(),
+    ]);
     let m2 = Machine::new(cfg2);
     m2.install(img2).unwrap();
     m2.resume().unwrap();
-    let _ = m2.step(false).unwrap();
-    let t2 = m2.step(false).unwrap();
-    assert!(matches!(t2.hart().outcome, StepOutcome::TrapEntered(_)));
-    drop(t2);
+    // lui x5, jalr x1 -> TEST_RO_BASE, addi x10 (from ROM), ret (from ROM)
+    for step_idx in 0..4 {
+        let t = m2.step(false).unwrap();
+        assert!(
+            matches!(t.hart().outcome, StepOutcome::InstructionRetired(_)),
+            "step {step_idx} should retire, got {:?}",
+            t.hart().outcome
+        );
+    }
+    assert_eq!(m2.inspect().unwrap().hart.regs[10], 42);
+    let t_store = m2.step(false).unwrap();
+    assert!(matches!(
+        t_store.hart().outcome,
+        StepOutcome::TrapEntered(_)
+    ));
+    drop(t_store);
     assert_eq!(m2.inspect().unwrap().read_csr_as_machine(0x342).unwrap(), 7); // mcause = StoreAccessFault
     let recs = trace_sink.records();
-    assert_eq!(recs.len(), 1);
-    assert_eq!(recs[0].device, "test-ro-rom");
-    assert_eq!(
-        recs[0].result,
-        MmioTraceResult::Fault(PhysicalTargetRejectionReason::PermissionDenied)
+    let fetch_recs: Vec<_> = recs
+        .iter()
+        .filter(|r| {
+            r.device == "test-ro-rom"
+                && r.access == MmioTraceAccess::Fetch
+                && r.result == MmioTraceResult::Ok
+        })
+        .collect();
+    assert!(
+        fetch_recs.len() >= 2,
+        "expected >= 2 successful ROM Fetch trace records, got {recs:?}"
     );
+    assert!(recs.iter().any(|r| {
+        r.device == "test-ro-rom"
+            && r.result == MmioTraceResult::Fault(PhysicalTargetRejectionReason::PermissionDenied)
+    }));
     assert_eq!(*resets2.lock().unwrap(), vec![ResetKind::Por]);
 }
 
@@ -857,14 +933,21 @@ fn dma_port_validates_bounds_chunks_over_64k_bumps_gen_and_invalidates_lr() {
     //  x2 = RAM_BASE + 0x10000 (128 KiB target)
     //  sd x2, 0(x1) -> 128 KiB multi-chunk DMA write
     //  x3 = RAM_BASE + 0x1000 (8-byte target)
-    //  sd x3, 8(x1) -> 8-byte DMA write
+    //  lr.d x7, (x3) -> arm LR reservation
+    //  sd x3, 8(x1) -> 8-byte DMA write (invalidates LR & bumps write_generation)
+    //  sc.d x8, x9, (x3) -> MUST fail with x8 == 1!
+    //  x5 = TEST_DEV_BASE (0x1002_0000)
+    //  lw x6, 0(x5) -> DmaPolicy::None device asserts ctx.dma().is_none()
     //  x4 = 0xDEAD_0000 (out-of-RAM)
     //  sd x4, 16(x1) -> rejected without mutation!
     let mut code = vec![encode_lui(1, 0x10040)];
     emit_u32_addr(&mut code, 2, (RAM_BASE + 0x10000) as u32);
     code.push(encode_sd(2, 1, 0));
     emit_u32_addr(&mut code, 3, (RAM_BASE + 0x1000) as u32);
+    code.push(encode_lr_d(7, 3));
     code.push(encode_sd(3, 1, 8));
+    code.push(encode_addi(9, 0, 77));
+    code.push(encode_sc_d(8, 9, 3));
     // Probe DmaPolicy::None device at TEST_DEV_BASE (0x1002_0000): asserts ctx.dma().is_none()!
     code.push(encode_lui(5, 0x10020));
     code.push(encode_lw(6, 5, 0));
@@ -889,16 +972,32 @@ fn dma_port_validates_bounds_chunks_over_64k_bumps_gen_and_invalidates_lr() {
     let slice = machine.read_mem(0x10000, 128 * 1024).unwrap();
     assert!(slice.iter().all(|&b| b == 0xA5));
 
-    // Step through lui/slli/srli x3 + 8-byte DMA write.
-    for _ in 0..3 {
-        let _ = machine.step(false).unwrap();
+    // Step through lui/slli/srli x3, lr.d, sd (DMA write), addi x9, sc.d.
+    let mut gen_before_dma = None;
+    for step_idx in 0..7 {
+        if step_idx == 4 {
+            gen_before_dma = machine.ram_write_generation().unwrap();
+        }
+        let t = machine.step(false).unwrap();
+        assert!(
+            matches!(t.hart().outcome, StepOutcome::InstructionRetired(_)),
+            "expected retirement during LR->DMA->SC, got {:?}",
+            t.hart().outcome
+        );
+        if step_idx == 4 {
+            let gen_after_dma = machine.ram_write_generation().unwrap().unwrap();
+            let gen_before = gen_before_dma.unwrap();
+            assert!(
+                gen_after_dma > gen_before,
+                "DmaPort::write_ram must increment SimpleMemory::write_generation ({gen_before} -> {gen_after_dma})"
+            );
+        }
     }
-    let t_lr_dma = machine.step(false).unwrap();
-    assert!(matches!(
-        t_lr_dma.hart().outcome,
-        StepOutcome::InstructionRetired(_)
-    ));
-    drop(t_lr_dma);
+    assert_eq!(
+        machine.inspect().unwrap().hart.regs[8],
+        1,
+        "guest SC.D must fail (rd == 1) after intervening DmaPort::write_ram"
+    );
     let written = machine.read_mem(0x1000, 8).unwrap();
     assert_eq!(written, 0x1122_3344_5566_7788u64.to_le_bytes());
 
@@ -927,19 +1026,6 @@ fn dma_port_validates_bounds_chunks_over_64k_bumps_gen_and_invalidates_lr() {
         7
     );
     assert!(last_err.lock().unwrap().is_some());
-
-    // Also test LR watch invalidation directly on SimpleMemory (same path DmaPort::write_ram uses).
-    let lr_out = ram.lock().unwrap().atomic_load_reserved(0x1000, 8).unwrap();
-    ram.lock()
-        .unwrap()
-        .write_bytes(0x1000, &0x99u64.to_le_bytes())
-        .unwrap();
-    let sc_ok = ram
-        .lock()
-        .unwrap()
-        .atomic_store_conditional(0x1000, 8, &[1u8; 8], 0x1000, 8, &lr_out.snapshot)
-        .unwrap();
-    assert!(!sc_ok, "LR watch must be invalidated by DMA write");
 }
 
 #[test]
@@ -962,9 +1048,22 @@ fn timed_device_masked_periodic_no_progress_and_debug_halted_precedence() {
         })
         .with_irq(0, 5),
     );
-    // WFI loop with hart timers parked at u64::MAX (reset default).
-    let img = raw_image(&[encode_wfi(), encode_jal(0, -4)]);
-    let mut cfg = MachineConfig::new(PlatformKind::Native).with_board(board);
+    // Enable menvcfg.STCE, mie.MTIE (bit 7), and mie.STIE (bit 5) while both
+    // mtimecmp and stimecmp stay parked at u64::MAX so the timers are genuinely
+    // armed at u64::MAX (not disabled by MIE bits).
+    let img = raw_image(&[
+        encode_addi(1, 0, 1),
+        encode_slli(1, 1, 63),
+        encode_csrrs(0, 0x30A, 1), // menvcfg.STCE = 1
+        encode_addi(2, 0, (1 << 7) | (1 << 5)),
+        encode_csrrs(0, 0x304, 2), // mie.MTIE | mie.STIE
+        encode_wfi(),
+        encode_jal(0, -4),
+    ]);
+    let mut cfg = MachineConfig::new(PlatformKind::Native)
+        .with_board(board)
+        .with_max_consecutive_idle_jumps(NonZeroU64::new(1).unwrap());
+    cfg.isa = ruscv_sim::IsaProfile::Rva23S64;
     cfg.ram_size_override = Some(0x10000);
     let res = load_and_run_image_with_config_and_stats(
         img.clone(),
@@ -981,10 +1080,22 @@ fn timed_device_masked_periodic_no_progress_and_debug_halted_precedence() {
     assert_eq!(res.error.as_deref(), Some("NoProgress"));
     assert_eq!(*fires.lock().unwrap(), vec![100]);
 
-    // DebugHalted precedence when zero-wake budget is exhausted or halted.
+    // DebugHalted precedence when device-only zero-wake budget is actually exhausted
+    // alongside a masked periodic device.
+    fires.lock().unwrap().clear();
     let m = Machine::new(cfg);
     m.install(img).unwrap();
     m.resume().unwrap();
+    // Advance through CSR setup and execute WFI -> Waiting.
+    for _ in 0..6 {
+        let _ = m.step(false).unwrap();
+    }
+    assert_eq!(
+        m.settle_wait().unwrap(),
+        WaitSettlement::NoProgress,
+        "settle_wait must exhaust device-only zero-wake budget"
+    );
+    assert_eq!(*fires.lock().unwrap(), vec![100]);
     m.set_haltreq(true).unwrap();
     let t = m.step(false).unwrap();
     assert!(matches!(t.hart().outcome, StepOutcome::DebugHalted { .. }));
@@ -1286,6 +1397,48 @@ fn timed_device_watchdog_resets_mtime_while_preserving_virtual_time() {
         (1, 11),
         "after watchdog at tick 10: mtime restarted from 0 while virtual_time stayed monotonic"
     );
+
+    // Also directly sample (mtime == 0, virtual_time == 10) immediately after
+    // a timed WatchdogReset before executing the next instruction (via settle_wait).
+    let wf2 = Arc::new(Mutex::new(Vec::new()));
+    let rc2 = Arc::new(Mutex::new(Vec::new()));
+    let wf2_cb = wf2.clone();
+    let rc2_cb = rc2.clone();
+    let board_wfi = BoardDescriptor::custom("wdt-vtime-immediate", 32).with_device(
+        BoardDeviceRegistration::new("watchdog", TEST_WDT_BASE, 0x100, move || {
+            Ok(Box::new(TimedTestDevice::new(
+                "watchdog",
+                TimedMode::Watchdog { deadline: 10 },
+                wf2_cb.clone(),
+                rc2_cb.clone(),
+            )))
+        }),
+    );
+    let img_wfi = raw_image(&[encode_wfi(), encode_jal(0, -4)]);
+    let mut cfg_wfi = MachineConfig::new(PlatformKind::Native).with_board(board_wfi);
+    cfg_wfi.ram_size_override = Some(0x10000);
+    let m_wfi = Machine::new(cfg_wfi);
+    m_wfi.install(img_wfi).unwrap();
+    m_wfi.resume().unwrap();
+    let t_wfi = m_wfi.step(false).unwrap();
+    assert!(matches!(
+        t_wfi.hart().outcome,
+        StepOutcome::InstructionRetired(_)
+    ));
+    drop(t_wfi);
+    assert_eq!(m_wfi.settle_wait().unwrap(), WaitSettlement::Jumped);
+    assert!(rc2.lock().unwrap().contains(&ResetKind::Watchdog));
+    assert_eq!(
+        (m_wfi.mtime().unwrap(), m_wfi.virtual_time().unwrap()),
+        (0, 10),
+        "immediately after timed WatchdogReset before next instruction: mtime == 0, virtual_time == 10"
+    );
+    assert_eq!(
+        m_wfi.inspect().unwrap().read_csr_as_machine(0xC01).unwrap(),
+        0,
+        "time CSR must be 0 immediately after timed WatchdogReset"
+    );
+    assert_eq!(m_wfi.inspect().unwrap().hart.pc, RAM_BASE);
 }
 
 #[test]
@@ -1388,8 +1541,18 @@ fn timed_device_non_advancing_deadline_and_on_time_errors_fail_closed() {
         .unwrap();
         assert_eq!(res.exit_code, 1, "{label} fast mode");
         assert!(
-            res.error.is_some(),
-            "{label} fast mode must surface SimulatorFailure"
+            res.cycles >= 5,
+            "{label} fast mode must execute >= 5 fast-retired instructions before tick-5 error, got {}",
+            res.cycles
+        );
+        let err_msg = res
+            .error
+            .as_deref()
+            .unwrap_or_else(|| panic!("{label} fast mode must surface SimulatorFailure"));
+        let expected_prefix = format!("{expected_kind:?}:");
+        assert!(
+            err_msg.contains(&expected_prefix),
+            "{label} fast mode expected '{expected_prefix}' in error, got '{err_msg}'"
         );
     }
 }
@@ -1544,4 +1707,559 @@ fn structured_trace_mmio_records_read_write_atomic_and_cli_warn_mmio() {
     assert!(lines
         .iter()
         .any(|v| v["device"] == "htif" && v["access"] == "Atomic(Rmw)" && v["old_value"] == "0x0"));
+}
+
+#[test]
+fn plic_gateway_source1_stays_cleared_after_host_deassertion() {
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
+    let uart = Arc::new(Mutex::new(Uart16550::new(SYSTEM_BUS_UART_BASE)));
+    let mut bus = SystemBus::new(ram, uart, RAM_BASE, 0x4000);
+
+    let write_word = |bus: &mut SystemBus, addr: u64, val: u32| {
+        let bytes = val.to_le_bytes();
+        let req =
+            ruscv_sim::physical::PhysicalRequest::write(addr, PhysicalWidth::Word, &bytes).unwrap();
+        bus.transact(&req).expect("PLIC/gateway write succeeds");
+    };
+    let read_word = |bus: &mut SystemBus, addr: u64| -> u32 {
+        let req = ruscv_sim::physical::PhysicalRequest::read(addr, PhysicalWidth::Word).unwrap();
+        let resp = bus.transact(&req).expect("PLIC read succeeds");
+        let bytes = resp.read_bytes().unwrap();
+        u32::from_le_bytes(bytes.try_into().unwrap())
+    };
+
+    // Priority 1 for source 1, enable source 1 for context 0, threshold 0.
+    write_word(&mut bus, SYSTEM_BUS_PLIC_BASE + 4, 1);
+    write_word(&mut bus, SYSTEM_BUS_PLIC_BASE + 0x2000, 1 << 1);
+    write_word(&mut bus, SYSTEM_BUS_PLIC_BASE + 0x20_0000, 0);
+
+    // Guest writes 1 to SYSTEM_BUS_PLIC_GATEWAY.
+    write_word(&mut bus, SYSTEM_BUS_PLIC_GATEWAY, 1);
+    assert!(bus.plic_source_level(1));
+
+    // Claim source 1.
+    let claimed = read_word(&mut bus, SYSTEM_BUS_PLIC_BASE + 0x20_0004);
+    assert_eq!(claimed, 1, "first claim must return source 1");
+
+    // Host deasserts source 1 while it is in service.
+    assert!(bus.set_plic_source_level(1, false));
+    assert!(
+        !bus.plic_source_level(1),
+        "effective source 1 level must be false immediately after host deassertion"
+    );
+
+    // Complete source 1.
+    write_word(&mut bus, SYSTEM_BUS_PLIC_BASE + 0x20_0004, 1);
+
+    // Source 1 must stay cleared and second claim must return 0.
+    assert!(
+        !bus.plic_source_level(1),
+        "effective source 1 level must stay false after completion"
+    );
+    let second_claim = read_word(&mut bus, SYSTEM_BUS_PLIC_BASE + 0x20_0004);
+    assert_eq!(
+        second_claim, 0,
+        "second claim after host deassertion and completion must return 0"
+    );
+}
+
+#[test]
+fn timed_terminal_events_deliver_during_wfi_settle_wait() {
+    struct TerminalTimedDevice {
+        event: PlatformEvent,
+        next: Option<u64>,
+    }
+
+    impl MmioDevice for TerminalTimedDevice {
+        fn name(&self) -> &'static str {
+            "terminal-timer"
+        }
+
+        fn size(&self) -> u64 {
+            0x100
+        }
+
+        fn reset(&mut self, _kind: ResetKind) {
+            self.next = Some(10);
+        }
+
+        fn next_deadline(&self) -> Option<u64> {
+            self.next
+        }
+
+        fn on_time(
+            &mut self,
+            _now_tick: u64,
+            ctx: &mut BusAccessContext<'_>,
+        ) -> Result<(), PhysicalBackendError> {
+            self.next = None;
+            ctx.publish_event(self.event.clone());
+            Ok(())
+        }
+
+        fn read(
+            &mut self,
+            _offset: u64,
+            width: PhysicalWidth,
+            _access: PhysicalAccessKind,
+            _ctx: &mut BusAccessContext<'_>,
+        ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
+            Ok(PhysicalResponseBytes::from_slice(
+                &[0u8; 8][..width.bytes()],
+            ))
+        }
+
+        fn write(
+            &mut self,
+            _offset: u64,
+            _width: PhysicalWidth,
+            _payload: &[u8],
+            _ctx: &mut BusAccessContext<'_>,
+        ) -> Result<(), PhysicalBackendError> {
+            Ok(())
+        }
+    }
+
+    for (label, event) in [
+        ("syscon-poweroff-0", PlatformEvent::SysconPoweroff(0)),
+        ("syscon-reset", PlatformEvent::SysconReset),
+        ("htif-exit-0", PlatformEvent::HtifWrite(1)),
+    ] {
+        let ev_factory = event.clone();
+        let board = BoardDescriptor::custom(label, 32).with_device(BoardDeviceRegistration::new(
+            "terminal-timer",
+            TEST_DEV_BASE,
+            0x100,
+            move || {
+                Ok(Box::new(TerminalTimedDevice {
+                    event: ev_factory.clone(),
+                    next: Some(10),
+                }))
+            },
+        ));
+        let img = raw_image(&[encode_wfi(), encode_jal(0, -4)]);
+        let mut cfg = MachineConfig::new(PlatformKind::Native)
+            .with_board(board)
+            .with_max_consecutive_idle_jumps(NonZeroU64::new(1).unwrap());
+        cfg.ram_size_override = Some(0x10000);
+
+        // Verify via Machine API (settle_wait -> next step delivers event).
+        let m = Machine::new(cfg.clone());
+        m.install(img.clone()).unwrap();
+        m.resume().unwrap();
+        let t1 = m.step(false).unwrap();
+        assert!(matches!(
+            t1.hart().outcome,
+            StepOutcome::InstructionRetired(_)
+        ));
+        drop(t1);
+        assert_eq!(
+            m.settle_wait().unwrap(),
+            WaitSettlement::Jumped,
+            "{label}: terminal event must not consume zero-wake NoProgress budget"
+        );
+        let t2 = m.step(false).unwrap();
+        assert!(matches!(t2.hart().outcome, StepOutcome::Waiting));
+        assert!(
+            t2.events().contains(&event),
+            "{label}: expected {event:?} in turn events, got {:?}",
+            t2.events()
+        );
+        drop(t2);
+
+        // Verify via public native runner (clean exit_code = 0, error = None).
+        let res = load_and_run_image_with_config_and_stats(
+            img,
+            cfg,
+            Some(50),
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.exit_code, 0, "{label}: error={:?}", res.error);
+        assert!(
+            res.error.is_none(),
+            "{label}: unexpected error={:?}",
+            res.error
+        );
+    }
+}
+
+#[test]
+fn public_machine_settle_wait_propagates_on_time_errors_and_quarantines_unknown() {
+    for (label, mode, expected_kind, expect_unknown) in [
+        (
+            "settle-non-advancing",
+            TimedMode::NonAdvancing { deadline: 5 },
+            SimulatorFailureKind::Invariant,
+            false,
+        ),
+        (
+            "settle-err-target",
+            TimedMode::ReturnErr {
+                deadline: 5,
+                kind: ErrKind::Target,
+            },
+            SimulatorFailureKind::Invariant,
+            false,
+        ),
+        (
+            "settle-err-protocol",
+            TimedMode::ReturnErr {
+                deadline: 5,
+                kind: ErrKind::Protocol,
+            },
+            SimulatorFailureKind::Invariant,
+            false,
+        ),
+        (
+            "settle-err-host",
+            TimedMode::ReturnErr {
+                deadline: 5,
+                kind: ErrKind::Host,
+            },
+            SimulatorFailureKind::HostBackend,
+            false,
+        ),
+        (
+            "settle-err-unknown",
+            TimedMode::ReturnErr {
+                deadline: 5,
+                kind: ErrKind::Unknown,
+            },
+            SimulatorFailureKind::HostBackend,
+            true,
+        ),
+    ] {
+        let board = BoardDescriptor::custom(label, 32).with_device(BoardDeviceRegistration::new(
+            "bad-timer",
+            TEST_DEV_BASE,
+            0x100,
+            move || {
+                Ok(Box::new(TimedTestDevice::new(
+                    "bad-timer",
+                    mode,
+                    Arc::new(Mutex::new(Vec::new())),
+                    Arc::new(Mutex::new(Vec::new())),
+                )))
+            },
+        ));
+        let img = raw_image(&[encode_wfi(), encode_jal(0, -4)]);
+        let mut cfg = MachineConfig::new(PlatformKind::Native).with_board(board);
+        cfg.ram_size_override = Some(0x10000);
+
+        let m = Machine::new(cfg);
+        m.install(img).unwrap();
+        m.resume().unwrap();
+        let t = m.step(false).unwrap();
+        assert!(matches!(
+            t.hart().outcome,
+            StepOutcome::InstructionRetired(_)
+        ));
+        drop(t);
+
+        let err = m
+            .settle_wait()
+            .err()
+            .unwrap_or_else(|| panic!("{label}: public settle_wait must return Err"));
+        match err {
+            MachineError::SimulatorFailure(f) => {
+                assert_eq!(f.kind, expected_kind, "{label}: {f:?}");
+            }
+            other => panic!("{label}: expected MachineError::SimulatorFailure, got {other:?}"),
+        }
+        let status = m.status().unwrap();
+        assert!(status.failed, "{label}: status.failed must be true");
+        assert_eq!(
+            status.uncertain, expect_unknown,
+            "{label}: status.uncertain mismatch"
+        );
+        let step_err = m
+            .step(false)
+            .err()
+            .unwrap_or_else(|| panic!("{label}: subsequent step must fail closed"));
+        if expect_unknown {
+            assert!(
+                matches!(step_err, MachineError::UnknownCompletion),
+                "{label}: expected UnknownCompletion, got {step_err:?}"
+            );
+        } else {
+            assert!(
+                matches!(step_err, MachineError::NeedsFreshReset),
+                "{label}: expected NeedsFreshReset, got {step_err:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mmio_watchdog_reset_leaves_mtime_zero_and_preserves_virtual_time() {
+    struct MmioWatchdogDevice {
+        resets: Arc<Mutex<Vec<ResetKind>>>,
+    }
+
+    impl MmioDevice for MmioWatchdogDevice {
+        fn name(&self) -> &'static str {
+            "mmio-wdt"
+        }
+
+        fn size(&self) -> u64 {
+            0x100
+        }
+
+        fn reset(&mut self, kind: ResetKind) {
+            self.resets.lock().unwrap().push(kind);
+        }
+
+        fn read(
+            &mut self,
+            _offset: u64,
+            width: PhysicalWidth,
+            _access: PhysicalAccessKind,
+            _ctx: &mut BusAccessContext<'_>,
+        ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
+            Ok(PhysicalResponseBytes::from_slice(
+                &[0u8; 8][..width.bytes()],
+            ))
+        }
+
+        fn write(
+            &mut self,
+            _offset: u64,
+            _width: PhysicalWidth,
+            _payload: &[u8],
+            ctx: &mut BusAccessContext<'_>,
+        ) -> Result<(), PhysicalBackendError> {
+            ctx.publish_event(PlatformEvent::WatchdogReset);
+            Ok(())
+        }
+    }
+
+    let resets = Arc::new(Mutex::new(Vec::new()));
+    let resets_cb = resets.clone();
+    let board = BoardDescriptor::custom("mmio-wdt-board", 32).with_device(
+        BoardDeviceRegistration::new("mmio-wdt", TEST_WDT_BASE, 0x100, move || {
+            Ok(Box::new(MmioWatchdogDevice {
+                resets: resets_cb.clone(),
+            }))
+        }),
+    );
+    // lui x1, 0x10030 (turn 1 -> vtime=1); sw x0, 0(x1) (turn 2 -> vtime=2, WatchdogReset)
+    let img = raw_image(&[encode_lui(1, 0x10030), encode_sw(0, 1, 0), encode_nop()]);
+    let mut cfg = MachineConfig::new(PlatformKind::Native).with_board(board);
+    cfg.ram_size_override = Some(0x10000);
+
+    let m = Machine::new(cfg);
+    m.install(img).unwrap();
+    m.resume().unwrap();
+    let t1 = m.step(false).unwrap();
+    assert!(matches!(
+        t1.hart().outcome,
+        StepOutcome::InstructionRetired(_)
+    ));
+    drop(t1);
+    let t2 = m.step(false).unwrap();
+    assert!(
+        t2.events().contains(&PlatformEvent::WatchdogReset),
+        "expected WatchdogReset event on sw turn, got {:?}",
+        t2.events()
+    );
+    drop(t2);
+    assert!(resets.lock().unwrap().contains(&ResetKind::Watchdog));
+    assert_eq!(m.inspect().unwrap().hart.pc, RAM_BASE);
+    assert_eq!(
+        m.inspect().unwrap().read_csr_as_machine(0xC01).unwrap(),
+        0,
+        "post-reset time CSR (0xC01) must be 0"
+    );
+    assert_eq!(m.mtime().unwrap(), 0, "post-reset mtime must be 0");
+    assert_eq!(
+        m.virtual_time().unwrap(),
+        2,
+        "monotonic virtual_time must preserve originating turn's tick"
+    );
+}
+
+#[test]
+fn custom_device_named_uart16550_or_htif_uses_declared_capabilities() {
+    struct SpoofNamedDevice {
+        name: &'static str,
+        initial: u32,
+        word: u32,
+    }
+
+    impl MmioDevice for SpoofNamedDevice {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn size(&self) -> u64 {
+            0x100
+        }
+
+        fn supports_atomic_rmw(&self) -> bool {
+            true
+        }
+
+        fn reset(&mut self, _kind: ResetKind) {
+            self.word = self.initial;
+        }
+
+        fn read(
+            &mut self,
+            _offset: u64,
+            width: PhysicalWidth,
+            _access: PhysicalAccessKind,
+            _ctx: &mut BusAccessContext<'_>,
+        ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
+            Ok(PhysicalResponseBytes::from_slice(
+                &self.word.to_le_bytes()[..width.bytes()],
+            ))
+        }
+
+        fn write(
+            &mut self,
+            _offset: u64,
+            _width: PhysicalWidth,
+            payload: &[u8],
+            _ctx: &mut BusAccessContext<'_>,
+        ) -> Result<(), PhysicalBackendError> {
+            let mut raw = [0u8; 4];
+            let n = payload.len().min(4);
+            raw[..n].copy_from_slice(&payload[..n]);
+            self.word = u32::from_le_bytes(raw);
+            Ok(())
+        }
+
+        fn atomic_rmw(
+            &mut self,
+            request: &AtomicRequest<'_>,
+            _offset: u64,
+            _ctx: &mut BusAccessContext<'_>,
+        ) -> Result<ruscv_sim::physical::AtomicResponse, PhysicalBackendError> {
+            let old = self.word;
+            let op = u32::from_le_bytes(request.operand_bytes().unwrap().try_into().unwrap());
+            self.word = old.wrapping_add(op);
+            Ok(ruscv_sim::physical::AtomicResponse::rmw_for(
+                request,
+                &old.to_le_bytes(),
+            ))
+        }
+    }
+
+    let board = BoardDescriptor::custom("spoof-names", 32)
+        .with_device(BoardDeviceRegistration::new(
+            "uart16550",
+            TEST_DEV_BASE,
+            0x100,
+            || {
+                Ok(Box::new(SpoofNamedDevice {
+                    name: "uart16550",
+                    initial: 10,
+                    word: 10,
+                }))
+            },
+        ))
+        .with_device(BoardDeviceRegistration::new(
+            "htif",
+            TEST_WDT_BASE,
+            0x100,
+            || {
+                Ok(Box::new(SpoofNamedDevice {
+                    name: "htif",
+                    initial: 20,
+                    word: 20,
+                }))
+            },
+        ));
+    let trace_sink = Arc::new(RecordingTraceSink::new(MmioTraceFilter::All));
+    let mut cfg = MachineConfig::new(PlatformKind::Native)
+        .with_board(board)
+        .with_mmio_trace(trace_sink.clone());
+    cfg.ram_size_override = Some(0x10000);
+
+    // Program exercises both spoof-named devices through real guest instructions:
+    //  x1 = TEST_DEV_BASE ("uart16550"), x6 = TEST_WDT_BASE ("htif"), x2 = 5
+    //  amoadd.w x3, x2, (x1)  -> must dispatch & return 10 (not UART UnsupportedWidth)
+    //  addi x5, x1, 4; amoadd.w x4, x2, (x5) -> must dispatch
+    //  amoadd.w x7, x2, (x6)  -> must dispatch & return 20 (not HTIF 8-byte UnsupportedWidth)
+    //  addi x8, x6, 4; amoadd.w x9, x2, (x8) -> must dispatch (not HTIF offset==0 Unmapped)
+    //  lr.w x10, (x1) -> must trap with UnsupportedCategory (not UART UnsupportedWidth)
+    let img = raw_image(&[
+        encode_lui(1, 0x10020),
+        encode_addi(2, 0, 5),
+        encode_amoadd_w(3, 2, 1),
+        encode_addi(5, 1, 4),
+        encode_amoadd_w(4, 2, 5),
+        encode_lui(6, 0x10030),
+        encode_amoadd_w(7, 2, 6),
+        encode_addi(8, 6, 4),
+        encode_amoadd_w(9, 2, 8),
+        encode_lr_w(10, 1),
+    ]);
+    let m = Machine::new(cfg);
+    m.install(img).unwrap();
+    m.resume().unwrap();
+    for step_idx in 0..9 {
+        let t = m.step(false).unwrap();
+        assert!(
+            matches!(t.hart().outcome, StepOutcome::InstructionRetired(_)),
+            "step {step_idx} should retire on spoof-named device, got {:?}",
+            t.hart().outcome
+        );
+    }
+    assert_eq!(m.inspect().unwrap().hart.regs[3], 10);
+    assert_eq!(m.inspect().unwrap().hart.regs[7], 20);
+
+    let t_lr = m.step(false).unwrap();
+    assert!(matches!(t_lr.hart().outcome, StepOutcome::TrapEntered(_)));
+    drop(t_lr);
+    let recs = trace_sink.records();
+    assert!(
+        recs.iter().any(|r| {
+            r.device == "uart16550"
+                && r.access == MmioTraceAccess::Atomic(AtomicAccessKind::LoadReserved)
+                && r.result
+                    == MmioTraceResult::Fault(PhysicalTargetRejectionReason::UnsupportedCategory)
+        }),
+        "custom device named uart16550 must reject LR.W as UnsupportedCategory, got {recs:?}"
+    );
+
+    // Also confirm custom device named "htif" rejects LR.W as UnsupportedCategory.
+    let board2 = BoardDescriptor::custom("spoof-htif-lr", 32).with_device(
+        BoardDeviceRegistration::new("htif", TEST_WDT_BASE, 0x100, || {
+            Ok(Box::new(SpoofNamedDevice {
+                name: "htif",
+                initial: 20,
+                word: 20,
+            }))
+        }),
+    );
+    let trace_sink2 = Arc::new(RecordingTraceSink::new(MmioTraceFilter::All));
+    let mut cfg2 = MachineConfig::new(PlatformKind::Native)
+        .with_board(board2)
+        .with_mmio_trace(trace_sink2.clone());
+    cfg2.ram_size_override = Some(0x10000);
+    let img2 = raw_image(&[encode_lui(6, 0x10030), encode_lr_w(11, 6)]);
+    let m2 = Machine::new(cfg2);
+    m2.install(img2).unwrap();
+    m2.resume().unwrap();
+    let _ = m2.step(false).unwrap();
+    let t_lr2 = m2.step(false).unwrap();
+    assert!(matches!(t_lr2.hart().outcome, StepOutcome::TrapEntered(_)));
+    drop(t_lr2);
+    let recs2 = trace_sink2.records();
+    assert!(
+        recs2.iter().any(|r| {
+            r.device == "htif"
+                && r.access == MmioTraceAccess::Atomic(AtomicAccessKind::LoadReserved)
+                && r.result
+                    == MmioTraceResult::Fault(PhysicalTargetRejectionReason::UnsupportedCategory)
+        }),
+        "custom device named htif must reject LR.W as UnsupportedCategory, got {recs2:?}"
+    );
 }

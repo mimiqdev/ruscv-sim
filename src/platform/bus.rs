@@ -158,6 +158,18 @@ impl PresentedInterruptLines {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuiltinSlotKind {
+    None,
+    Clint,
+    Plic,
+    Uart16550,
+    Htif,
+    TestSyscon,
+    PlicGateway,
+    VirtioBlk,
+}
+
 enum SlotBackend {
     Device(Mutex<Box<dyn MmioDevice>>),
     DirectClint,
@@ -166,6 +178,7 @@ enum SlotBackend {
 
 struct MmioDeviceSlot {
     device: SlotBackend,
+    builtin: BuiltinSlotKind,
     base: u64,
     size: u64,
     dma_policy: DmaPolicy,
@@ -236,6 +249,7 @@ pub(crate) struct DeviceTimes {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct DueEventOutcome {
     pub(crate) watchdog_reset: bool,
+    pub(crate) terminal_or_reset: bool,
 }
 
 /// System Bus connecting CPU, RAM, and pluggable [`MmioDevice`] peripherals.
@@ -371,6 +385,7 @@ impl SystemBus {
                 device: SlotBackend::Device(Mutex::new(Box::new(TestSysconDevice::new(
                     config.syscon_size as u64,
                 )))),
+                builtin: BuiltinSlotKind::TestSyscon,
                 base: config.syscon_base,
                 size: config.syscon_size as u64,
                 dma_policy: DmaPolicy::None,
@@ -379,6 +394,7 @@ impl SystemBus {
             });
             raw_slots.push(MmioDeviceSlot {
                 device: SlotBackend::DirectClint,
+                builtin: BuiltinSlotKind::Clint,
                 base: config.clint_base,
                 size: config.clint_size as u64,
                 dma_policy: DmaPolicy::None,
@@ -387,6 +403,7 @@ impl SystemBus {
             });
             raw_slots.push(MmioDeviceSlot {
                 device: SlotBackend::DirectPlic,
+                builtin: BuiltinSlotKind::Plic,
                 base: config.plic_base,
                 size: config.plic_size as u64,
                 dma_policy: DmaPolicy::None,
@@ -399,6 +416,7 @@ impl SystemBus {
                     config.uart_base,
                     config.uart_size,
                 )))),
+                builtin: BuiltinSlotKind::Uart16550,
                 base: config.uart_base,
                 size: config.uart_size as u64,
                 dma_policy: DmaPolicy::None,
@@ -415,6 +433,7 @@ impl SystemBus {
                         blk,
                         config.virtio_blk_size,
                     )))),
+                    builtin: BuiltinSlotKind::VirtioBlk,
                     base: config.virtio_blk_base,
                     size: config.virtio_blk_size as u64,
                     dma_policy: DmaPolicy::RamOnly,
@@ -429,6 +448,7 @@ impl SystemBus {
                 device: SlotBackend::Device(Mutex::new(Box::new(PlicGatewayDevice::new(
                     plic_source_levels.clone(),
                 )))),
+                builtin: BuiltinSlotKind::PlicGateway,
                 base: config.gateway_base,
                 size: 4,
                 dma_policy: DmaPolicy::None,
@@ -440,6 +460,7 @@ impl SystemBus {
             });
             raw_slots.push(MmioDeviceSlot {
                 device: SlotBackend::Device(Mutex::new(Box::new(HtifDevice::new()))),
+                builtin: BuiltinSlotKind::Htif,
                 base: config.htif_base,
                 size: config.htif_size as u64,
                 dma_policy: DmaPolicy::None,
@@ -466,6 +487,7 @@ impl SystemBus {
                 }
                 raw_slots.push(MmioDeviceSlot {
                     device: SlotBackend::Device(Mutex::new(device)),
+                    builtin: BuiltinSlotKind::None,
                     base: reg.base,
                     size: reg.size,
                     dma_policy: reg.dma_policy,
@@ -515,8 +537,10 @@ impl SystemBus {
 
         let uart_slot_index = raw_slots
             .iter()
-            .position(|s| s.device_name() == "uart16550");
-        let htif_slot_index = raw_slots.iter().position(|s| s.device_name() == "htif");
+            .position(|s| s.builtin == BuiltinSlotKind::Uart16550);
+        let htif_slot_index = raw_slots
+            .iter()
+            .position(|s| s.builtin == BuiltinSlotKind::Htif);
 
         let mut bus = Self {
             ram,
@@ -694,8 +718,11 @@ impl SystemBus {
                 }
             }
             self.reconcile_device_irqs(slot_idx);
-            let saw_watchdog = self.publish_emitted_events(emitted);
-            if saw_watchdog {
+            let emitted_outcome = self.publish_emitted_events(emitted, true);
+            if emitted_outcome.terminal_or_reset {
+                outcome.terminal_or_reset = true;
+            }
+            if emitted_outcome.watchdog_reset {
                 outcome.watchdog_reset = true;
                 // `publish_emitted_events` already ran `apply_watchdog_reset`;
                 // remaining slots belong to the pre-reset instant.
@@ -885,6 +912,7 @@ impl SystemBus {
                 device,
                 self.virtio_blk_size,
             )))),
+            builtin: BuiltinSlotKind::VirtioBlk,
             base: self.virtio_blk_base,
             size: self.virtio_blk_size as u64,
             dma_policy: DmaPolicy::RamOnly,
@@ -897,7 +925,7 @@ impl SystemBus {
         if let Some(existing) = self
             .device_slots
             .iter_mut()
-            .find(|s| s.device_name() == "virtio-blk")
+            .find(|s| s.builtin == BuiltinSlotKind::VirtioBlk)
         {
             *existing = slot;
         } else {
@@ -906,11 +934,11 @@ impl SystemBus {
             self.uart_slot_index = self
                 .device_slots
                 .iter()
-                .position(|s| s.device_name() == "uart16550");
+                .position(|s| s.builtin == BuiltinSlotKind::Uart16550);
             self.htif_slot_index = self
                 .device_slots
                 .iter()
-                .position(|s| s.device_name() == "htif");
+                .position(|s| s.builtin == BuiltinSlotKind::Htif);
             let apertures: Vec<MmioAperture> = self
                 .device_slots
                 .iter()
@@ -935,7 +963,7 @@ impl SystemBus {
         if let Some(idx) = self
             .device_slots
             .iter()
-            .position(|s| s.device_name() == "virtio-blk")
+            .position(|s| s.builtin == BuiltinSlotKind::VirtioBlk)
         {
             self.reconcile_device_irqs(idx);
         }
@@ -962,24 +990,38 @@ impl SystemBus {
         self.htif_committed_writes += 1;
     }
 
-    fn publish_emitted_events(&mut self, events: Vec<PlatformEvent>) -> bool {
-        let mut saw_watchdog = false;
+    fn publish_emitted_events(
+        &mut self,
+        events: Vec<PlatformEvent>,
+        reset_immediately: bool,
+    ) -> DueEventOutcome {
+        let mut outcome = DueEventOutcome::default();
         for event in events {
             match event {
                 PlatformEvent::UartTransmit(byte) => self.publish_uart(byte),
-                PlatformEvent::HtifWrite(value) => self.publish_htif_write(value),
+                PlatformEvent::HtifWrite(value) => {
+                    if super::htif::try_extract_exit_code(value).is_some_and(|c| c != u32::MAX) {
+                        outcome.terminal_or_reset = true;
+                    }
+                    self.publish_htif_write(value);
+                }
                 PlatformEvent::SysconPoweroff(code) => {
+                    if code != u32::MAX {
+                        outcome.terminal_or_reset = true;
+                    }
                     if let Some(cb) = &self.syscon_callback {
                         cb(SysconAction::Poweroff(code));
                     }
                 }
                 PlatformEvent::SysconReset => {
+                    outcome.terminal_or_reset = true;
                     if let Some(cb) = &self.syscon_callback {
                         cb(SysconAction::Reset);
                     }
                 }
                 PlatformEvent::WatchdogReset => {
-                    saw_watchdog = true;
+                    outcome.watchdog_reset = true;
+                    outcome.terminal_or_reset = true;
                     if let Some(sink) = &self.platform_event_sink {
                         sink(PlatformEvent::WatchdogReset);
                     }
@@ -991,11 +1033,16 @@ impl SystemBus {
                 }
             }
         }
-        if saw_watchdog {
-            self.apply_watchdog_reset();
-            self.pending_watchdog_reset = true;
+        if outcome.watchdog_reset {
+            if reset_immediately {
+                self.apply_watchdog_reset();
+            } else {
+                // Defer the bus reset until the originating guest turn finishes
+                // charging its tick so post-reset `mtime` starts at `0`.
+                self.pending_watchdog_reset = true;
+            }
         }
-        saw_watchdog
+        outcome
     }
 
     fn finish_device(
@@ -1389,6 +1436,7 @@ impl SystemBus {
             return Err(err);
         };
         let slot_idx = ap.slot_index;
+        let slot_builtin = self.device_slots[slot_idx].builtin;
         let ap_base = ap.base;
         let ap_name = ap.name;
         let offset = descriptor.paddr - ap_base;
@@ -1398,9 +1446,9 @@ impl SystemBus {
             self.ledger.flush_local_time(&mut self.clint);
         }
 
-        // TLM route preserves external device targets for UART and HTIF.
+        // TLM route preserves external device targets for built-in UART and HTIF.
         if self.devices.is_some() {
-            if ap_name == "uart16550" {
+            if slot_builtin == BuiltinSlotKind::Uart16550 {
                 let res = self.transact_uart_tlm(request, initiator);
                 if self.diagnostics_enabled() {
                     let (val, status) = match &res {
@@ -1429,7 +1477,7 @@ impl SystemBus {
                 }
                 return res;
             }
-            if ap_name == "htif" {
+            if slot_builtin == BuiltinSlotKind::Htif {
                 let res = self.transact_htif_tlm(request, initiator);
                 if self.diagnostics_enabled() {
                     let (val, status) = match &res {
@@ -1465,12 +1513,12 @@ impl SystemBus {
             .device_mut()
             .is_some_and(|d| d.supports_fetch());
         if descriptor.category == PhysicalAccessKind::Fetch && !supports_fetch {
-            let label = match ap_name {
-                "uart16550" => "UART",
-                "htif" => "HTIF",
-                "clint" => "CLINT",
-                "plic" => "PLIC",
-                other => other,
+            let label = match slot_builtin {
+                BuiltinSlotKind::Uart16550 => "UART",
+                BuiltinSlotKind::Htif => "HTIF",
+                BuiltinSlotKind::Clint => "CLINT",
+                BuiltinSlotKind::Plic => "PLIC",
+                _ => ap_name,
             };
             let err = PhysicalBackendError::target(
                 PhysicalTargetRejectionReason::UnsupportedCategory,
@@ -1622,7 +1670,7 @@ impl SystemBus {
             } else if !is_direct_clint && !is_direct_plic {
                 self.reconcile_device_irqs(slot_idx);
             }
-            self.publish_emitted_events(emitted);
+            let _ = self.publish_emitted_events(emitted, false);
         }
 
         if self.diagnostics_enabled() {
@@ -1726,6 +1774,7 @@ impl SystemBus {
             return Err(err);
         };
         let slot_idx = ap.slot_index;
+        let slot_builtin = self.device_slots[slot_idx].builtin;
         let ap_base = ap.base;
         let ap_name = ap.name;
         let offset = descriptor.paddr - ap_base;
@@ -1734,7 +1783,7 @@ impl SystemBus {
         self.ledger.flush_local_time(&mut self.clint);
 
         // Pre-dispatch atomic capability enforcement (ADR-0006 §6.1.2).
-        if ap_name == "uart16550" {
+        if slot_builtin == BuiltinSlotKind::Uart16550 {
             let err = PhysicalBackendError::target(
                 PhysicalTargetRejectionReason::UnsupportedWidth,
                 "UART native accesses are byte-only; no atomic width is supported",
@@ -1754,7 +1803,30 @@ impl SystemBus {
             }
             return Err(err);
         }
-        if ap_name == "htif" {
+        if matches!(
+            descriptor.kind,
+            AtomicAccessKind::LoadReserved | AtomicAccessKind::StoreConditional
+        ) {
+            let err = PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::UnsupportedCategory,
+                format!("{ap_name} does not support load-reserved or store-conditional"),
+            );
+            if self.diagnostics_enabled() {
+                self.emit_mmio_diag(
+                    Some(0),
+                    ap_name,
+                    descriptor.paddr,
+                    offset,
+                    trace_access,
+                    width_u8,
+                    operand_u64,
+                    None,
+                    MmioTraceResult::Fault(PhysicalTargetRejectionReason::UnsupportedCategory),
+                );
+            }
+            return Err(err);
+        }
+        if slot_builtin == BuiltinSlotKind::Htif {
             if descriptor.width != crate::physical::PhysicalWidth::Doubleword {
                 let err = PhysicalBackendError::target(
                     PhysicalTargetRejectionReason::UnsupportedWidth,
@@ -1795,29 +1867,6 @@ impl SystemBus {
                 }
                 return Err(err);
             }
-        }
-        if matches!(
-            descriptor.kind,
-            AtomicAccessKind::LoadReserved | AtomicAccessKind::StoreConditional
-        ) {
-            let err = PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::UnsupportedCategory,
-                format!("{ap_name} does not support load-reserved or store-conditional"),
-            );
-            if self.diagnostics_enabled() {
-                self.emit_mmio_diag(
-                    Some(0),
-                    ap_name,
-                    descriptor.paddr,
-                    offset,
-                    trace_access,
-                    width_u8,
-                    operand_u64,
-                    None,
-                    MmioTraceResult::Fault(PhysicalTargetRejectionReason::UnsupportedCategory),
-                );
-            }
-            return Err(err);
         }
         let supports_atomic_rmw = self.device_slots[slot_idx]
             .device_mut()
@@ -1860,7 +1909,7 @@ impl SystemBus {
 
         if result.is_ok() {
             self.reconcile_device_irqs(slot_idx);
-            self.publish_emitted_events(emitted);
+            let _ = self.publish_emitted_events(emitted, false);
         }
 
         if self.diagnostics_enabled() {

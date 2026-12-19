@@ -1,11 +1,11 @@
 diff --git a/src/platform/bus.rs b/src/platform/bus.rs
 --- a/src/platform/bus.rs
 +++ b/src/platform/bus.rs
-@@ -1729,7 +1729,6 @@
+@@ -1780,7 +1780,6 @@
          let offset = descriptor.paddr - ap_base;
- 
+
          // quantum F1: every atomic envelope is Hart-origin.
 -        self.ledger.flush_local_time(&mut self.clint);
- 
+
          // Pre-dispatch atomic capability enforcement (ADR-0006 §6.1.2).
-         if ap_name == "uart16550" {
+         if slot_builtin == BuiltinSlotKind::Uart16550 {

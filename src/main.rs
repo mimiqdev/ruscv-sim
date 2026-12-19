@@ -759,15 +759,20 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
     config.verbose = options.verbose;
     config.tohost_override = options.tohost;
     config.warn_mmio = options.warn_mmio;
-    if let Some(ref trace_path) = options.trace_mmio {
-        let sink = FileMmioTraceSink::create(trace_path, MmioTraceFilter::All).map_err(|e| {
-            format!(
-                "Failed to create MMIO trace file '{}': {e}",
-                trace_path.display()
-            )
-        })?;
-        config.mmio_trace = Some(Arc::new(sink));
-    }
+    let trace_sink = if let Some(ref trace_path) = options.trace_mmio {
+        let sink = Arc::new(
+            FileMmioTraceSink::create(trace_path, MmioTraceFilter::All).map_err(|e| {
+                format!(
+                    "Failed to create MMIO trace file '{}': {e}",
+                    trace_path.display()
+                )
+            })?,
+        );
+        config.mmio_trace = Some(sink.clone());
+        Some((trace_path.clone(), sink))
+    } else {
+        None
+    };
     if options.console {
         config.uart_output = Some(Arc::new(|byte| {
             let mut out = std::io::stdout().lock();
@@ -917,7 +922,7 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
     let debug = options
         .rbb_port
         .map(|port| RemoteBitbangConfig::listen(port).halted(options.halted));
-    load_and_run_image_with_config_and_stats(
+    let run_result = load_and_run_image_with_config_and_stats(
         image,
         config,
         options.max_cycles,
@@ -927,8 +932,21 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
         debug,
         uart_rx,
         options.fast_path_stats,
-    )
-    .map_err(|e| format!("Execution failed: {}", e))
+    );
+    let trace_err = trace_sink.and_then(|(trace_path, sink)| {
+        sink.finish().err().map(|e| {
+            format!(
+                "Failed to write MMIO trace file '{}': {e}",
+                trace_path.display()
+            )
+        })
+    });
+    match (run_result, trace_err) {
+        (Ok(_), Some(err)) => Err(err),
+        (Err(e), Some(err)) => Err(format!("Execution failed: {e}; {err}")),
+        (Ok(result), None) => Ok(result),
+        (Err(e), None) => Err(format!("Execution failed: {e}")),
+    }
 }
 
 /// Whether the run is reported as `Status:     SUCCESS`.
