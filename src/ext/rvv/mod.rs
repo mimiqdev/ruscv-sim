@@ -195,6 +195,13 @@ impl IsaExtension for RvvExtension {
         &self.descriptor
     }
 
+    fn replay_capability_fingerprint(&self) -> String {
+        format!(
+            "vlen={},zvbb={},zvfhmin={}",
+            self.vlen, self.features.zvbb, self.features.zvfhmin
+        )
+    }
+
     fn init_state(&self) -> Box<dyn ExtensionState> {
         Box::new(RvvState::new_validated(self.vlen))
     }

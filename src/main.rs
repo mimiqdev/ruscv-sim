@@ -6,7 +6,8 @@ use clap::{Parser, Subcommand};
 use ruscv_sim::elf::LoadImage;
 use ruscv_sim::ext::rvv::{is_valid_vlen, RvvFeatures, RVV_DEFAULT_VLEN};
 use ruscv_sim::machine::{
-    BootBlob, BootRegs, MachineConfig, PlatformKind, VirtioBlkBackend, VirtioBlkConfig,
+    check_record_path_no_alias, BootBlob, BootRegs, FwDynamicInfo, MachineConfig, PlatformKind,
+    VirtioBlkBackend, VirtioBlkConfig, MAX_SMP_HARTS,
 };
 use ruscv_sim::platform::{FileMmioTraceSink, MmioTraceFilter};
 use ruscv_sim::{
@@ -316,6 +317,39 @@ enum Commands {
         /// Emit structured stderr warnings on unmapped or faulted MMIO accesses.
         #[arg(long = "warn-mmio")]
         warn_mmio: bool,
+
+        /// Number of architectural harts (`1..=32`, default `1`).
+        /// Requires `--transport native`.
+        #[arg(long, value_name = "COUNT", default_value_t = 1)]
+        cpus: u32,
+
+        /// Round-robin SMP slice grant in completed guest turns when `--cpus > 1`
+        /// (default `64`, must be `>= 1`).
+        #[arg(long = "smp-slice", value_name = "TURNS")]
+        smp_slice: Option<u64>,
+
+        /// Optional `a2` (`x12`) boot handoff register value (e.g. OpenSBI
+        /// `fw_dynamic_info` physical address).
+        #[arg(long = "boot-a2", value_name = "ADDR", value_parser = parse_addr)]
+        boot_a2: Option<u64>,
+
+        /// Emit a 48-byte OpenSBI v1.9 `struct fw_dynamic_info` blob in guest RAM
+        /// (`next_addr = --kernel-addr` or `ram_base + 0x200000`, `next_mode = S`,
+        /// `boot_hart = 0`) and pass its address in `a2` (or at `--boot-a2` if given).
+        #[arg(long = "fw-dynamic-info")]
+        fw_dynamic_info: bool,
+
+        /// Record boundary-admitted host inputs (`UartRx`, `ExternalIrqLevel`,
+        /// `FromhostWrite`) and config header digest to `<FILE>`.
+        /// Requires `--transport native` and excludes `--rbb-port` / `--halted`.
+        #[arg(long = "record-inputs", value_name = "FILE")]
+        record_inputs: Option<PathBuf>,
+
+        /// Replay boundary-admitted host inputs from `<FILE>`, validating the full
+        /// boot/machine config header and failing closed on any mismatch.
+        /// Requires `--transport native` and excludes `--rbb-port` / `--halted`.
+        #[arg(long = "replay-inputs", value_name = "FILE")]
+        replay_inputs: Option<PathBuf>,
     },
 }
 
@@ -459,7 +493,53 @@ fn main() {
             fast_path_stats,
             trace_mmio,
             warn_mmio,
+            cpus,
+            smp_slice,
+            boot_a2,
+            fw_dynamic_info,
+            record_inputs,
+            replay_inputs,
         } => {
+            if cpus == 0 || cpus as usize > MAX_SMP_HARTS {
+                eprintln!("error: invalid --cpus '{cpus}': expected 1..={MAX_SMP_HARTS}");
+                std::process::exit(2);
+            }
+            if cpus > 1 && transport == TransportArg::Tlm {
+                eprintln!(
+                    "error: --cpus > 1 requires --transport native (TLM-2.0 is single-hart only)"
+                );
+                std::process::exit(2);
+            }
+            if let Some(turns) = smp_slice {
+                if turns == 0 {
+                    eprintln!("error: invalid --smp-slice '0': must be >= 1");
+                    std::process::exit(2);
+                }
+            }
+            if record_inputs.is_some() && replay_inputs.is_some() {
+                eprintln!("error: --record-inputs and --replay-inputs cannot be used together");
+                std::process::exit(2);
+            }
+            if (record_inputs.is_some() || replay_inputs.is_some())
+                && transport == TransportArg::Tlm
+            {
+                eprintln!(
+                    "error: --record-inputs/--replay-inputs require --transport native (incompatible with --transport tlm / --dmi)"
+                );
+                std::process::exit(2);
+            }
+            if (record_inputs.is_some() || replay_inputs.is_some())
+                && (rbb_port.is_some() || halted)
+            {
+                eprintln!(
+                    "error: --record-inputs/--replay-inputs cannot be combined with --rbb-port or --halted"
+                );
+                std::process::exit(2);
+            }
+            if fw_dynamic_info && kernel.is_none() && !raw {
+                eprintln!("error: --fw-dynamic-info requires --kernel (and typically --raw fw_dynamic.bin)");
+                std::process::exit(2);
+            }
             if isa.0 != IsaProfile::Rva23S64
                 && (svade.is_some_and(|v| v.0) || svadu.is_some_and(|v| v.0))
             {
@@ -603,6 +683,12 @@ fn main() {
                     fast_path_stats,
                     trace_mmio,
                     warn_mmio,
+                    cpus,
+                    smp_slice,
+                    boot_a2,
+                    fw_dynamic_info,
+                    record_inputs,
+                    replay_inputs,
                 },
             ) {
                 Ok(result) => {
@@ -673,6 +759,12 @@ struct RunOptions {
     fast_path_stats: Option<PathBuf>,
     trace_mmio: Option<PathBuf>,
     warn_mmio: bool,
+    cpus: u32,
+    smp_slice: Option<u64>,
+    boot_a2: Option<u64>,
+    fw_dynamic_info: bool,
+    record_inputs: Option<PathBuf>,
+    replay_inputs: Option<PathBuf>,
 }
 
 /// Computes a 4 KiB-aligned high-RAM placement address for a boot blob of
@@ -683,7 +775,69 @@ fn default_high_blob_addr(ram_base: u64, high_cursor: u64, len: usize) -> Option
     (addr >= ram_base).then_some(addr)
 }
 
+/// Finds the highest `align`-aligned slot of `len` bytes in `[ram_base, ram_end)`
+/// that does not overlap any occupied `(start, end)` half-open span.
+fn find_free_high_addr_aligned(
+    ram_base: u64,
+    ram_end: u64,
+    len: usize,
+    occupied: &[(u64, u64)],
+    align: u64,
+) -> Option<u64> {
+    let len_u64 = len as u64;
+    let align_mask = !(align - 1);
+    let mut candidate = ram_end.checked_sub(len_u64)? & align_mask;
+    while candidate >= ram_base {
+        let cand_end = candidate.checked_add(len_u64)?;
+        let conflict = occupied
+            .iter()
+            .filter(|&&(start, end)| start < cand_end && candidate < end)
+            .map(|&(start, _)| start)
+            .min();
+        match conflict {
+            None => return Some(candidate),
+            Some(conflict_start) => {
+                let next = conflict_start.checked_sub(len_u64)? & align_mask;
+                if next >= candidate {
+                    return None;
+                }
+                candidate = next;
+            }
+        }
+    }
+    None
+}
+
+/// Computes a high-RAM placement address for a boot blob avoiding all occupied
+/// spans (primary image segments, kernel, initrd, DTB, and any other blobs).
+/// Prefers 4 KiB alignment and falls back to 8-byte alignment if tightly packed.
+fn default_free_high_blob_addr(
+    ram_base: u64,
+    ram_end: u64,
+    len: usize,
+    occupied: &[(u64, u64)],
+) -> Option<u64> {
+    find_free_high_addr_aligned(ram_base, ram_end, len, occupied, 0x1000)
+        .or_else(|| find_free_high_addr_aligned(ram_base, ram_end, len, occupied, 8))
+}
+
 fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionResult, String> {
+    if let Some(ref record_path) = options.record_inputs {
+        let mut input_paths: Vec<&std::path::Path> = vec![elf_path];
+        if let Some(ref p) = options.dtb {
+            input_paths.push(p.as_path());
+        }
+        if let Some(ref p) = options.initrd {
+            input_paths.push(p.as_path());
+        }
+        if let Some(ref p) = options.kernel {
+            input_paths.push(p.as_path());
+        }
+        if let Some(ref p) = options.disk {
+            input_paths.push(p.as_path());
+        }
+        check_record_path_no_alias(record_path, &input_paths).map_err(|e| e.to_string())?;
+    }
     let path = elf_path.to_str().unwrap();
     let has_boot_options = options.ram_size.is_some()
         || options.dtb.is_some()
@@ -710,6 +864,12 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
         && options.fast_path_stats.is_none()
         && options.trace_mmio.is_none()
         && !options.warn_mmio
+        && options.cpus == 1
+        && options.smp_slice.is_none()
+        && options.boot_a2.is_none()
+        && !options.fw_dynamic_info
+        && options.record_inputs.is_none()
+        && options.replay_inputs.is_none()
     {
         return match options.rbb_port {
             Some(port) => load_and_run_file_with_debug_isa(
@@ -759,6 +919,15 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
     config.verbose = options.verbose;
     config.tohost_override = options.tohost;
     config.warn_mmio = options.warn_mmio;
+    config.num_harts = options.cpus;
+    if let Some(turns) = options.smp_slice {
+        let nz = std::num::NonZeroU64::new(turns)
+            .ok_or_else(|| "Invalid --smp-slice '0': must be >= 1".to_string())?;
+        config = config.with_smp_slice_turns(nz);
+    }
+    config.boot_a2 = options.boot_a2;
+    config.record_inputs = options.record_inputs;
+    config.replay_inputs = options.replay_inputs;
     let trace_sink = if let Some(ref trace_path) = options.trace_mmio {
         let sink = Arc::new(
             FileMmioTraceSink::create(trace_path, MmioTraceFilter::All).map_err(|e| {
@@ -816,6 +985,7 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
         || options.kernel.is_some()
         || options.initrd.is_some()
         || options.raw
+        || options.fw_dynamic_info
     {
         let ram_base = image.base_addr();
         let default_os_ram = (128usize * 1024 * 1024).max(image.memory_size());
@@ -894,6 +1064,42 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
                 paddr: kernel_addr,
                 bytes: kernel_bytes,
             });
+        }
+        if options.fw_dynamic_info {
+            let next_addr = options
+                .kernel_addr
+                .unwrap_or_else(|| ram_base.saturating_add(0x0020_0000));
+            let info = FwDynamicInfo::new_supervisor(next_addr);
+            let info_bytes = info.to_bytes();
+            let info_addr = match options.boot_a2 {
+                Some(addr) => addr,
+                None => {
+                    let mut occupied: Vec<(u64, u64)> = Vec::new();
+                    for seg in image.segments() {
+                        let seg_len = seg.file_bytes.len().saturating_add(seg.zero_fill) as u64;
+                        if seg_len > 0 {
+                            let end = seg.guest_address.saturating_add(seg_len);
+                            occupied.push((seg.guest_address, end));
+                        }
+                    }
+                    for blob in &config.boot_blobs {
+                        if !blob.bytes.is_empty() {
+                            let end = blob.paddr.saturating_add(blob.bytes.len() as u64);
+                            occupied.push((blob.paddr, end));
+                        }
+                    }
+                    default_free_high_blob_addr(ram_base, ram_end, info_bytes.len(), &occupied)
+                        .ok_or_else(|| "fw_dynamic_info does not fit in guest RAM".to_string())?
+                }
+            };
+            if options.verbose {
+                eprintln!(
+                    "[DEBUG] Loading OpenSBI fw_dynamic_info (48 bytes, next_addr=0x{:016x}) at 0x{:016x}",
+                    next_addr, info_addr
+                );
+            }
+            config.boot_blobs.push(info.into_boot_blob(info_addr));
+            config.boot_a2 = Some(info_addr);
         }
     }
 

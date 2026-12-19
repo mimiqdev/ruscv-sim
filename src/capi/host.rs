@@ -761,7 +761,7 @@ impl Session {
         let result = {
             let machine = self
                 .machine
-                .as_ref()
+                .as_mut()
                 .ok_or(ApiError::status(Status::NoImage))?;
             machine.set_external_irq(source_id, level)
         };
@@ -777,7 +777,7 @@ impl Session {
         let result = {
             let machine = self
                 .machine
-                .as_ref()
+                .as_mut()
                 .ok_or(ApiError::status(Status::NoImage))?;
             machine.receive_uart(byte)
         };
@@ -793,7 +793,7 @@ impl Session {
         let result = {
             let machine = self
                 .machine
-                .as_ref()
+                .as_mut()
                 .ok_or(ApiError::status(Status::NoImage))?;
             machine.write_fromhost(value)
         };

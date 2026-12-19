@@ -54,6 +54,15 @@ cargo run --release -- run rva23s64_guest.elf --isa rva23s64
 cargo run --release -- run fw_jump.bin --raw --ram-size 128M \
   --kernel Image --dtb virt.dtb --disk rootfs.img --console
 
+# 启动 4 核 SMP OpenSBI v1.9 + Linux 6.12 并录制确定性宿主输入
+cargo run --release -- run fw_jump.bin --raw --cpus 4 --smp-slice 64 --isa rva23s64 \
+  --ram-size 128M --kernel Image --dtb docs/platforms/ruscv-virt-4cpu.dts \
+  --disk rootfs.img --console --record-inputs smp_inputs.jsonl
+
+# 启动 OpenSBI fw_dynamic.bin 并自动生成 48 字节 fw_dynamic_info（通过 `a2` 传入）
+cargo run --release -- run fw_dynamic.bin --raw --cpus 4 --isa rva23s64 \
+  --ram-size 128M --kernel Image --fw-dynamic-info --dtb virt.dtb --console
+
 # 复位暂停并启动 OpenOCD remote_bitbang 调试端口
 cargo run --release -- run program.elf --rbb-port 9824 --halted
 ```
@@ -90,6 +99,12 @@ cargo run --release -- run program.elf --rbb-port 9824 --halted
 | `--initrd <FILE>` / `--initrd-addr <ADDR>` | 装载 initrd/initramfs 镜像（默认位于 DTB 之下 4 KiB 对齐） |
 | `--console` | 将宿主 `stdin`/`stdout` 桥接到 UART 16550A（输入可唤醒 `WFI`） |
 | `--disk <FILE>` / `--disk-ro` | 将 512 字节整数倍原始磁盘镜像挂载为 VirtIO-MMIO `virtio-blk`（`--disk-ro` 为只读） |
+| `--cpus <COUNT>` | 架构 hart 数量（`1..=32`，默认 `1`；需搭配 `--transport native`） |
+| `--smp-slice <TURNS>` | `--cpus > 1` 时的轮转 SMP 时间片长度（单位为已完成 turn，默认 `64`，须 `>= 1`） |
+| `--boot-a2 <ADDR>` | 设置初始 `a2`（`x12`）启动交接寄存器（如 OpenSBI `fw_dynamic_info` 地址） |
+| `--fw-dynamic-info` | 在 Guest RAM 中生成 48 字节 OpenSBI v1.9 `struct fw_dynamic_info`（`next_addr = --kernel-addr` 或 `ram_base + 0x200000`，`next_mode = S`，`boot_hart = 0`）并通过 `a2` 传入地址 |
+| `--record-inputs <FILE>` | 将边界准入的异步宿主输入（`UartRx`、`ExternalIrqLevel`、`FromhostWrite`）与完整启动/机器配置头摘要记录到 `<FILE>`（仅限原生传输；排斥 `--transport tlm`、`--rbb-port`、`--halted`） |
+| `--replay-inputs <FILE>` | 从 `<FILE>` 回放已记录输入，严格校验完整配置头并在任意不匹配时 fail closed（仅限原生传输；排斥 `--transport tlm`、`--rbb-port`、`--halted`） |
 
 进程退出码为 `0` 当且仅当执行结果为 `Status:     SUCCESS`。
 
@@ -120,7 +135,7 @@ machine.teardown()?;
 ## 测试与合规验证
 
 - **本地与 CI 门禁**：[`scripts/check.sh`](scripts/check.sh) 执行 `cargo fmt --check`、`cargo clippy -- -D warnings`、全部单元/集成/策略/文档测试与 `cargo doc`。
-- **真实 OpenSBI + Linux 端到端启动**：[`scripts/verify_linux_boot.sh`](scripts/verify_linux_boot.sh) 基于 [`docs/platforms/`](docs/platforms/) 设备树与 SHA-256 固定的上游 OpenSBI v1.9 + Linux 6.12 LTS（`riscv64`）+ BusyBox，验证 RV64GC、`--isa rva23-scalar`、`--isa rva23u64`、`--isa rva23s64`、`--transport tlm --dmi`、交互式串口 stdin、ext4 VirtIO-blk 冷重启持久化与 RVV 1.0 用户态上下文切换/信号恢复，详见 [`docs/verification/linux-boot.md`](docs/verification/linux-boot.md)。Milestone 5-D（`--isa rva23s64` 下 Linux 6.12 KVM 宿主机与单 vCPU `kvmtool` 客户机验证）见 [`scripts/verify_kvm_guest.sh`](scripts/verify_kvm_guest.sh) 与 [`scripts/kvm/build_kvm_artifacts.sh`](scripts/kvm/build_kvm_artifacts.sh)。
+- **真实 OpenSBI + Linux 端到端启动**：[`scripts/verify_linux_boot.sh`](scripts/verify_linux_boot.sh) 基于 [`docs/platforms/`](docs/platforms/) 设备树与 SHA-256 固定的上游 OpenSBI v1.9 + Linux 6.12 LTS（`riscv64`）+ BusyBox，验证 RV64GC、`--isa rva23-scalar`、`--isa rva23u64`、`--isa rva23s64`、`--transport tlm --dmi`、交互式串口 stdin、ext4 VirtIO-blk 冷重启持久化与 RVV 1.0 用户态上下文切换/信号恢复，详见 [`docs/verification/linux-boot.md`](docs/verification/linux-boot.md)。4 核 SMP OpenSBI v1.9（`fw_jump.bin` 与 `fw_dynamic.bin`）+ Alpine `linux-lts-6.12.120-r0` 验证（PLIC 中断亲和性迁移、并行 RVV/ext4 压测、CPU 热插拔与确定性输入回放）见 [`scripts/verify_linux_smp.sh`](scripts/verify_linux_smp.sh) 及设备树 [`docs/platforms/ruscv-virt-2cpu.dts`](docs/platforms/ruscv-virt-2cpu.dts) / [`docs/platforms/ruscv-virt-4cpu.dts`](docs/platforms/ruscv-virt-4cpu.dts)。Milestone 5-D（`--isa rva23s64` 下 Linux 6.12 KVM 宿主机与单 vCPU `kvmtool` 客户机验证）见 [`scripts/verify_kvm_guest.sh`](scripts/verify_kvm_guest.sh) 与 [`scripts/kvm/build_kvm_artifacts.sh`](scripts/kvm/build_kvm_artifacts.sh)。
 - **裸机 ELF 套件**：[`scripts/run_elf_tests.sh`](scripts/run_elf_tests.sh) 现场编译并运行 107 个 RISC-V 裸机 ELF 用例（覆盖 RV64I/M/A/F/D/C、陷阱、特权与 Sv39），每例验证 5 遍（`native`、`tlm`、`tlm --dmi`、`tlm --quantum 1`、`tlm --quantum 1024`）并逐字节校验 commit log 一致性，详见 [`tests/bare-metal-riscv-test/README.md`](tests/bare-metal-riscv-test/README.md)。
 - **ACT4 `0c9b3c9` + Sail `0.17.1` 合规验证**：手动触发的 [ACT4 工作流](.github/workflows/act4-compliance.yml) 和[声明式测试工具](scripts/act4/)覆盖全部 24 个[选择集](scripts/act4/selections.json)，**1,228/1,228 个用例通过**，无排除项。其中 M5-A 的 `svade` 通过 6/6、非 H `svadu` 通过 9/9，M5-B 的 5 个 `rva23s64` Hypervisor 1.0 选择集通过 253/253（`h-sv` 196/196、`h-svinval` 6/6、`h-svnapot` 15/15、`h-svpbmt` 18/18、`h-svadu` 18/18，覆盖 `docs/dev-plan.md` 所列全部 78 个 RV64 `H` 用例及 `Sv_HSm`/`Sv_HZicbo`，这五个套件共含 92 个依赖 RV64 `H` 的用例）。
 - **ACT4 4.0.0（固定基线 `a7c9930`）**：手动触发的 [`.github/workflows/a5-feasibility.yml`](.github/workflows/a5-feasibility.yml) 与 [`scripts/a5/`](scripts/a5/) 在 fail-closed 记账下覆盖 7 个冻结选择集（`proposal`、`m`、`a`、`zca`、`fd`、`zcd`、`priv`）。
