@@ -25,6 +25,8 @@
 
 **2026-11-04 default-profile amendment:** The [default-profile amendment](#2026-11-04-amendment-default-profile) changes the default selection for the approved [successor contract](../../dev-plan.md). It changes no implementation claim or guest-execution ownership.
 
+**2026-12-19 amendment (ADR-0006):** Accepted [ADR-0006](0006-multi-hart-smp-and-pluggable-soc-bus.md) (§§2, 3.3.2, 6.1.3–6.2) amends §§2–3 for homogeneous `1..=32`-hart `Machine` composition (`Vec<HartSlot>`), typed `ResetKind` transitions, declarative `BoardDescriptor` composition, and moving `PlatformEvent` (alongside new `HartControlAction` and `ResetKind`) into `src/platform/mod.rs` with `src/machine/mod.rs` re-exports under the [Milestone 7 contract](../../dev-plan.md).
+
 ## Context
 
 The product must provide a standalone instruction set simulator (ISS) now and a
