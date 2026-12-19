@@ -100,6 +100,18 @@ impl OwnedMachine {
             .as_mut()
             .expect("exclusive installed Machine")
     }
+    #[cfg(test)]
+    pub(crate) fn test_advance_idle_jump(&mut self, delta: u64) -> Result<u64, MachineError> {
+        self.domain_mut().platform.advance_idle_jump(delta)
+    }
+    #[cfg(test)]
+    pub(crate) fn test_read_mtime(&mut self) -> Result<u64, MachineError> {
+        self.domain_mut().platform.read_mtime()
+    }
+    #[cfg(test)]
+    pub(crate) fn test_can_run_fast_batch(&self) -> bool {
+        self.domain().core.can_run_fast_batch()
+    }
     pub(crate) fn state(&self) -> &CoreState {
         self.domain().core.state()
     }
