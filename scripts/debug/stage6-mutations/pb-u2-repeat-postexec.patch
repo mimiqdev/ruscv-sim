@@ -1,10 +1,12 @@
+diff --git a/src/dm/abstract_cmd.rs b/src/dm/abstract_cmd.rs
 --- a/src/dm/abstract_cmd.rs
 +++ b/src/dm/abstract_cmd.rs
-@@ -108,8 +108,8 @@
+@@ -188,9 +188,8 @@
                  true
              }
              DebugExecOutcome::Ebreak => {
 -                self.exec = None;
+-                self.exec_hart = None;
 -                false
 +                self.exec = Some(0);
 +                true

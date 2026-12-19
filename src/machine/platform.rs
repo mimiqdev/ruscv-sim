@@ -13,8 +13,8 @@ use crate::peripherals::uart16550::{Uart16550, UartInspection};
 use crate::physical::{NativeRamBackend, PhysicalBackendError, ValidatedPhysicalAccess};
 pub use crate::platform::PlatformEvent;
 use crate::platform::{
-    InboundSystemBusBackend, PresentedInterruptLines, ResetKind, SysconAction, SystemBus,
-    SystemBusConfig, SYSTEM_BUS_HTIF_BASE, SYSTEM_BUS_UART_BASE,
+    HartSystemBusBackend, InboundSystemBusBackend, PresentedInterruptLines, ResetKind,
+    SysconAction, SystemBus, SystemBusConfig, SYSTEM_BUS_HTIF_BASE, SYSTEM_BUS_UART_BASE,
 };
 use crate::ram::RamSlot;
 use std::sync::{Arc, Mutex};
@@ -26,8 +26,14 @@ pub(super) struct Platform {
     /// reaches memory through this object.
     pub ram: RamSlot,
     pub typed: SharedMemory,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fetch: SharedPhysicalAccess,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub data: SharedDataAccess,
+    /// Per-hart fetch ports tagged with `initiator_hart = Some(h)` (`0..num_harts`).
+    pub hart_fetch: Vec<SharedPhysicalAccess>,
+    /// Per-hart data ports tagged with `initiator_hart = Some(h)` (`0..num_harts`).
+    pub hart_data: Vec<SharedDataAccess>,
     /// The DM's inbound physical port (ADR-0002 §9). A separate validated
     /// view over the same RAM/device backend as `data`, never the Hart's own
     /// port: no translation, PMP, trap or atomic envelope.
@@ -143,6 +149,20 @@ impl Platform {
         if config.platform == PlatformKind::Flat && !config.transport.is_native() {
             return Err(MachineError::UnsupportedTransport);
         }
+        // Validate hart count (`1..=MAX_SMP_HARTS`).
+        if config.num_harts == 0 || config.num_harts as usize > crate::memory::MAX_SMP_HARTS {
+            return Err(MachineError::Placement(format!(
+                "invalid num_harts {}; expected 1..={}",
+                config.num_harts,
+                crate::memory::MAX_SMP_HARTS
+            )));
+        }
+        // ADR-0006 §6.4.2: multi-hart SMP fails closed on TLM and Flat platforms.
+        if config.num_harts > 1
+            && (config.platform == PlatformKind::Flat || !config.transport.is_native())
+        {
+            return Err(MachineError::UnsupportedTransport);
+        }
         // ADR-0006 §6.4.2: custom boards fail closed on TLM and Flat platforms.
         if !config.board.is_ruscv_virt()
             && (config.platform == PlatformKind::Flat || !config.transport.is_native())
@@ -256,6 +276,9 @@ impl Platform {
             Transport::Native => {
                 let mem = SimpleMemory::try_new(ram_size)
                     .map_err(|error| MachineError::Placement(error.to_string()))?;
+                if config.num_harts > 1 {
+                    mem.enable_dirty_log();
+                }
                 RamSlot::native(Arc::new(Mutex::new(mem)), image.base_addr(), ram_size)
             }
             Transport::Tlm(target) => RamSlot::tlm_for_composition_with_paging_and_hypervisor(
@@ -340,10 +363,12 @@ impl Platform {
         // in-tree target.
         let host_uart = config.devices.uart().cloned();
         let host_htif = config.devices.htif().cloned();
-        let (typed, fetch, data, uart, bus): (
+        let (typed, fetch, data, hart_fetch, hart_data, uart, bus): (
             SharedMemory,
             SharedPhysicalAccess,
             SharedDataAccess,
+            Vec<SharedPhysicalAccess>,
+            Vec<SharedDataAccess>,
             _,
             _,
         ) = match config.platform {
@@ -358,7 +383,15 @@ impl Platform {
                 };
                 let fetch = port();
                 let data = port();
-                (memory, fetch, data, None, None)
+                (
+                    memory,
+                    fetch.clone(),
+                    data.clone(),
+                    vec![fetch],
+                    vec![data],
+                    None,
+                    None,
+                )
             }
             PlatformKind::Native => {
                 // The bus always holds one UART register file.  A host-served
@@ -392,8 +425,9 @@ impl Platform {
                 } else {
                     None
                 };
+                let allow_ram_first_match = config.board.is_ruscv_virt() && config.num_harts == 1;
                 let bus = Arc::new(Mutex::new(
-                    SystemBus::with_board(
+                    SystemBus::with_board_and_harts(
                         SystemBusConfig::new(image.base_addr(), ram_size),
                         &config.board,
                         ram.clone(),
@@ -401,7 +435,8 @@ impl Platform {
                         devices,
                         virtio_blk_for_bus,
                         reset_kind,
-                        config.board.is_ruscv_virt(),
+                        allow_ram_first_match,
+                        config.num_harts,
                     )
                     .map_err(MachineError::Placement)?,
                 ));
@@ -448,18 +483,35 @@ impl Platform {
                         }
                     });
                 }
-                let port = || {
-                    Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
-                        SystemBus::physical_backend(bus.clone()),
-                    )))
-                };
+                let mut hart_fetch = Vec::with_capacity(config.num_harts as usize);
+                let mut hart_data = Vec::with_capacity(config.num_harts as usize);
+                for h in 0..config.num_harts {
+                    let f: SharedPhysicalAccess = Arc::new(Mutex::new(
+                        ValidatedPhysicalAccess::new(HartSystemBusBackend::new(bus.clone(), h)),
+                    ));
+                    let d: SharedDataAccess = Arc::new(Mutex::new(ValidatedPhysicalAccess::new(
+                        HartSystemBusBackend::new(bus.clone(), h),
+                    )));
+                    hart_fetch.push(f);
+                    hart_data.push(d);
+                }
+                let fetch = hart_fetch[0].clone();
+                let data = hart_data[0].clone();
                 // device D5: a host-served window has no Rust state to view.
                 let state = if host_uart.is_some() {
                     None
                 } else {
                     Some(uart)
                 };
-                (bus.clone(), port(), port(), state, Some(bus))
+                (
+                    bus.clone(),
+                    fetch,
+                    data,
+                    hart_fetch,
+                    hart_data,
+                    state,
+                    Some(bus),
+                )
             }
         };
         // The inbound master is the DM, not the Hart. It shares the routing,
@@ -506,6 +558,8 @@ impl Platform {
             typed,
             fetch,
             data,
+            hart_fetch,
+            hart_data,
             inbound: InboundPort::new(inbound_port),
             form,
             placement,
@@ -769,20 +823,65 @@ impl Platform {
 
     /// Hart 0 lines. Flat has no CLINT or PLIC, so every line stays clear.
     pub(super) fn machine_interrupt_lines(&self) -> Result<PresentedInterruptLines, MachineError> {
+        self.interrupt_lines_for_hart(0)
+    }
+
+    /// Per-hart presented interrupt lines (`msip`, `mtip`, `meip`, `seip`).
+    pub(super) fn interrupt_lines_for_hart(
+        &self,
+        hart_id: u32,
+    ) -> Result<PresentedInterruptLines, MachineError> {
         if let Some(bus) = &self.bus {
             let bus = bus.lock().map_err(|_| MachineError::Poisoned)?;
-            return Ok(bus.machine_interrupt_lines());
+            return Ok(bus.interrupt_lines_for_hart(hart_id));
         }
         Ok(PresentedInterruptLines::clear())
     }
 
     /// Hart 0 `mtimecmp`, if this platform has a CLINT.
     pub(super) fn read_mtimecmp(&self) -> Result<Option<u64>, MachineError> {
+        self.read_mtimecmp_for_hart(0)
+    }
+
+    /// `mtimecmp` for `hart_id`, if this platform has a CLINT.
+    pub(super) fn read_mtimecmp_for_hart(&self, hart_id: u32) -> Result<Option<u64>, MachineError> {
         if let Some(bus) = &self.bus {
             let bus = bus.lock().map_err(|_| MachineError::Poisoned)?;
-            return Ok(bus.mtimecmp());
+            return Ok(bus.mtimecmp_for_hart(hart_id));
         }
         Ok(None)
+    }
+
+    /// Drains whether a Hart-origin MMIO write committed since turn start.
+    pub(super) fn take_mmio_write_committed(&self) -> Result<bool, MachineError> {
+        if let Some(bus) = &self.bus {
+            return Ok(bus
+                .lock()
+                .map_err(|_| MachineError::Poisoned)?
+                .take_mmio_write_committed());
+        }
+        Ok(false)
+    }
+
+    /// Drains whether a guest-hart slow-path RAM write invalidated a remote reservation.
+    pub(super) fn take_remote_reservation_invalidated(&self) -> Result<bool, MachineError> {
+        if let Some(ram) = self.ram.native_memory() {
+            return Ok(ram
+                .lock()
+                .map_err(|_| MachineError::Poisoned)?
+                .take_remote_reservation_invalidated());
+        }
+        Ok(false)
+    }
+
+    /// Clears any latched remote-reservation invalidation flag.
+    pub(super) fn clear_remote_reservation_invalidated(&self) -> Result<(), MachineError> {
+        if let Some(ram) = self.ram.native_memory() {
+            ram.lock()
+                .map_err(|_| MachineError::Poisoned)?
+                .clear_remote_reservation_invalidated();
+        }
+        Ok(())
     }
 
     /// Replace `mtime`. Does not tick `mcycle` or `minstret`.

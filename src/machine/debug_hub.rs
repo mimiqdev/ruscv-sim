@@ -29,9 +29,14 @@ pub(crate) struct DebugHub {
 }
 
 impl DebugHub {
+    #[allow(dead_code)]
     pub(crate) fn new() -> Self {
+        Self::new_for_harts(1)
+    }
+
+    pub(crate) fn new_for_harts(num_harts: u32) -> Self {
         Self {
-            dm: Mutex::new(DebugModule::new()),
+            dm: Mutex::new(DebugModule::new_for_harts(num_harts)),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
             in_instruction: AtomicBool::new(false),

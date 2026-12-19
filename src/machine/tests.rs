@@ -186,11 +186,12 @@ fn unknown_delayed_ram_write_or_native_callback_never_permits_new_generation_or_
                 calls: requests.clone(),
                 before: None,
             })));
-            installed
+            installed.harts[0]
                 .core
                 .set_physical_access(installed.platform.fetch.clone(), data);
-            installed.core.state_mut().regs[1] = if htif { 0x4000_8000 } else { elf::BASE + 0x200 };
-            installed.core.state_mut().regs[2] = if htif { 7 } else { 77 };
+            installed.harts[0].core.state_mut().regs[1] =
+                if htif { 0x4000_8000 } else { elf::BASE + 0x200 };
+            installed.harts[0].core.state_mut().regs[2] = if htif { 7 } else { 77 };
         }
         owner.resume().unwrap();
         let generation = owner.status().unwrap().generation;
@@ -285,7 +286,7 @@ fn unknown_delayed_ram_write_or_native_callback_never_permits_new_generation_or_
             "joining a test thread is not an adapter proof API"
         );
         let domain = owner.inner.installed.lock().unwrap();
-        let core = &domain.as_ref().unwrap().core;
+        let core = &domain.as_ref().unwrap().harts[0].core;
         assert_eq!(core.state().pc, elf::BASE);
         assert_eq!(core.state().csr.read(machine::MINSTRET).unwrap(), 0);
         assert!(core.unresolved_physical_access().is_some());
@@ -344,7 +345,7 @@ fn unwound_native_callback_cannot_be_claimed_drained_or_restorable() {
     owner.install(image(elf::sd(2, 1, 0))).unwrap();
     {
         let mut domain = owner.inner.installed.lock().unwrap();
-        let core = &mut domain.as_mut().unwrap().core;
+        let core = &mut domain.as_mut().unwrap().harts[0].core;
         core.state_mut().regs[1] = 0x4000_8000;
         core.state_mut().regs[2] = 7;
     }
@@ -558,7 +559,7 @@ fn shared_halt_setter_and_dm_control_use_the_same_request_across_reset() {
         let owner = owner(PlatformKind::Native);
         {
             let mut domain = owner.inner.installed.lock().unwrap();
-            let core = &mut domain.as_mut().unwrap().core;
+            let core = &mut domain.as_mut().unwrap().harts[0].core;
             owner
                 .inner
                 .debug

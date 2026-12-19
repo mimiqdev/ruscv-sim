@@ -254,6 +254,9 @@ pub(crate) struct FastBlockCache {
     ram_base: u64,
     ram_size: usize,
     ram_write_gen: u64,
+    synced_dirty_seq: u64,
+    synced_bulk_gen: u64,
+    pub(super) smp_mode: bool,
     pmp_epoch: u64,
     isa: IsaProfile,
     /// Latches true once an FP instruction is encountered with `mstatus.FS != Off`,
@@ -280,6 +283,9 @@ impl FastBlockCache {
             ram_base,
             ram_size,
             ram_write_gen,
+            synced_dirty_seq: 0,
+            synced_bulk_gen: 0,
+            smp_mode: false,
             pmp_epoch: 0,
             isa,
             fp_hint: false,
@@ -490,6 +496,89 @@ impl FastBlockCache {
         reason
     }
 
+    /// Returns the last synchronized `(write_gen, dirty_seq, bulk_gen)` cursor.
+    #[inline]
+    pub(crate) fn dirty_cursor(&self) -> crate::memory::DirtyLogCursor {
+        crate::memory::DirtyLogCursor {
+            write_gen: self.ram_write_gen,
+            dirty_seq: self.synced_dirty_seq,
+            bulk_gen: self.synced_bulk_gen,
+        }
+    }
+
+    /// Updates the synchronized `(write_gen, dirty_seq, bulk_gen)` cursor.
+    #[inline]
+    pub(crate) fn set_dirty_cursor(&mut self, cursor: crate::memory::DirtyLogCursor) {
+        self.ram_write_gen = cursor.write_gen;
+        self.synced_dirty_seq = cursor.dirty_seq;
+        self.synced_bulk_gen = cursor.bulk_gen;
+    }
+
+    /// Invalidates cached blocks on one 4 KiB storage page if present.
+    fn invalidate_storage_page(&mut self, page_idx: usize) -> bool {
+        if !self.page_is_cached(page_idx) {
+            return false;
+        }
+        if (self.ram_base & 1) != 0 {
+            self.invalidate();
+            return true;
+        }
+        let word = page_idx >> 6;
+        if let Some(slot) = self.cached_pages.get_mut(word) {
+            *slot &= !(1u64 << (page_idx & 63));
+        }
+        let Some(page_start) = self.ram_base.checked_add((page_idx as u64) << 12) else {
+            self.invalidate();
+            return true;
+        };
+        let page_last = page_start.saturating_add(4095);
+        for off in (0..4096u64).step_by(2) {
+            let Some(pa) = page_start.checked_add(off) else {
+                break;
+            };
+            let idx = Self::slot_index(pa);
+            let block = &mut self.blocks[idx];
+            if block.epoch == self.epoch && block.tag_pa >= page_start && block.tag_pa <= page_last
+            {
+                block.epoch = 0;
+            }
+        }
+        true
+    }
+
+    /// Incrementally synchronizes cached code pages against `SimpleMemory`'s
+    /// circular [`crate::memory::DirtyPageLog`] (ADR-0006 §4.3.3).
+    pub(crate) fn sync_with_dirty_log(
+        &mut self,
+        sync: crate::memory::DirtyLogSync<'_>,
+    ) -> Option<CacheInvalidationReason> {
+        use crate::memory::{DirtyLogSync, DIRTY_LOG_SLOTS};
+        match sync {
+            DirtyLogSync::Clean => None,
+            DirtyLogSync::FullInvalidate { new_cursor } => {
+                self.invalidate();
+                self.set_dirty_cursor(new_cursor);
+                Some(CacheInvalidationReason::Full)
+            }
+            DirtyLogSync::Pages {
+                new_cursor,
+                ring,
+                start_seq,
+                end_seq,
+            } => {
+                let mut invalidated_any = false;
+                for seq in start_seq..end_seq {
+                    let page_idx = ring[(seq as usize) & (DIRTY_LOG_SLOTS - 1)] as usize;
+                    if self.invalidate_storage_page(page_idx) {
+                        invalidated_any = true;
+                    }
+                }
+                self.set_dirty_cursor(new_cursor);
+                invalidated_any.then_some(CacheInvalidationReason::PageScoped)
+            }
+        }
+    }
+
     #[inline]
     fn ensure_valid(
         &mut self,
@@ -552,6 +641,9 @@ impl FastBlockCache {
     ) -> Option<FastOp> {
         let reg = extensions?;
         let matched = reg.lookup_instruction(raw_bits, instr_len)?;
+        if self.smp_mode && reg.yields_smp_slice_matched(matched, raw_bits) {
+            return None;
+        }
         if let Some(lowered) = reg.lower_fast_matched(matched, raw_bits) {
             let (rd, rs1, rs2, rm, imm) = lowered.into_compact_parts();
             return Some(FastOp {
@@ -732,6 +824,13 @@ impl FastBlockCache {
                 ]);
                 match decoder.decode_with_rva23(word, rva23_scalar) {
                     Ok(decoded) if !is_illegal(&decoded) => {
+                        if self.smp_mode && word == 0x0100_000F {
+                            if DIAG && count == 0 {
+                                fail_reason = Some(FastBailoutReason::BlockBuildNonFastOpcode);
+                                fail_cat = Some(classify_decoded_opcode(&decoded));
+                            }
+                            break;
+                        }
                         let Some(op) = lower_decoded(&decoded, 4, byte_off as u8) else {
                             if DIAG && count == 0 {
                                 fail_reason = Some(FastBailoutReason::BlockBuildNonFastOpcode);
@@ -2593,8 +2692,11 @@ impl RiscvCore {
         let tohost_off = ram_tohost_offset.unwrap_or(u64::MAX - 32);
 
         let mut cache = self.fast_cache.take().unwrap_or_else(|| {
-            Box::new(FastBlockCache::new(isa, ram_base, ram_len, ram_write_gen))
+            let mut c = Box::new(FastBlockCache::new(isa, ram_base, ram_len, ram_write_gen));
+            c.smp_mode = self.smp_mode;
+            c
         });
+        cache.smp_mode = self.smp_mode;
         if DIAG {
             if let Some(s) = self.fast_stats.as_deref_mut() {
                 if cache.isa != isa || cache.ram_base != ram_base || cache.ram_size != ram_len {

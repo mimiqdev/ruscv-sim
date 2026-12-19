@@ -260,6 +260,16 @@ pub(crate) fn native_ram_atomic_transact(
     ram_size: usize,
     request: &AtomicRequest<'_>,
 ) -> AtomicBackendResult {
+    native_ram_atomic_transact_for_hart(memory, ram_base, ram_size, request, Some(0))
+}
+
+pub(crate) fn native_ram_atomic_transact_for_hart(
+    memory: &Arc<Mutex<SimpleMemory>>,
+    ram_base: u64,
+    ram_size: usize,
+    request: &AtomicRequest<'_>,
+    initiator_hart: Option<u32>,
+) -> AtomicBackendResult {
     request
         .validate()
         .map_err(|error| PhysicalBackendError::protocol(error.to_string()))?;
@@ -329,7 +339,7 @@ pub(crate) fn native_ram_atomic_transact(
                 PhysicalBackendError::protocol("validated RMW envelope was missing its operand")
             })?;
             let old = ram
-                .atomic_rmw(offset, width, operand, |old, operand| {
+                .atomic_rmw_by(initiator_hart, offset, width, operand, |old, operand| {
                     transform.apply(old, operand)
                 })
                 .map_err(map_native_memory_error)?;
@@ -337,7 +347,7 @@ pub(crate) fn native_ram_atomic_transact(
         }
         AtomicAccessKind::LoadReserved => {
             let outcome = ram
-                .atomic_load_reserved(offset, width)
+                .atomic_load_reserved_by(initiator_hart.unwrap_or(0), offset, width)
                 .map_err(map_native_memory_error)?;
             let snapshot =
                 CommittedWriteSnapshot::from_bytes(&outcome.snapshot).map_err(|error| {
@@ -381,7 +391,8 @@ pub(crate) fn native_ram_atomic_transact(
                             context.reserved
                         )));
                     }
-                    ram.atomic_store_conditional(
+                    ram.atomic_store_conditional_by(
+                        initiator_hart.unwrap_or(0),
                         offset,
                         width,
                         payload,

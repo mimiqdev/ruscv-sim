@@ -1,11 +1,11 @@
 diff --git a/src/memory/mod.rs b/src/memory/mod.rs
 --- a/src/memory/mod.rs
 +++ b/src/memory/mod.rs
-@@ -408,7 +408,6 @@ impl SimpleMemory {
+@@ -1011,7 +1011,6 @@
              .ok_or(MemoryError::InvalidAddress(addr))?;
          let mut storage = self.storage.write().unwrap();
          storage.data[index..end].copy_from_slice(bytes);
--        self.record_commit(&mut storage, index as u64, bytes.len());
+-        self.record_commit_by(&mut storage, writer_hart, index as u64, bytes.len());
          Ok(())
      }
  

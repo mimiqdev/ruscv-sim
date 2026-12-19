@@ -73,16 +73,20 @@ pub(super) fn attach(installed: &mut Installed, memory: SharedMemory, kind: Plat
     // Preserve flat memory() mutex serialization; native callbacks must retain
     // their independent RAM writer path while the device/bus request is active.
     let serial = kind == PlatformKind::Flat;
-    installed.core.set_physical_access(
-        Arc::new(Mutex::new(Fetch {
-            memory: memory.clone(),
-            port: installed.platform.fetch.clone(),
-            serial,
-        })),
-        Arc::new(Mutex::new(Data {
-            memory,
-            port: installed.platform.data.clone(),
-            serial,
-        })),
-    );
+    for (h, slot) in installed.harts.iter_mut().enumerate() {
+        let fetch_port = installed.platform.hart_fetch[h].clone();
+        let data_port = installed.platform.hart_data[h].clone();
+        slot.core.set_physical_access(
+            Arc::new(Mutex::new(Fetch {
+                memory: memory.clone(),
+                port: fetch_port,
+                serial,
+            })),
+            Arc::new(Mutex::new(Data {
+                memory: memory.clone(),
+                port: data_port,
+                serial,
+            })),
+        );
+    }
 }
