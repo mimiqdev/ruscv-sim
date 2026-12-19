@@ -705,3 +705,102 @@ fn ndmreset_and_fresh_reset_preserve_fast_stats_and_close_active_v1_span() {
         stats.execution.total_wall_ns
     );
 }
+
+#[test]
+fn pt_pages_overflow_active_resets_across_consecutive_resets() {
+    use crate::core::RiscvCore;
+    use crate::memory::SimpleMemory;
+    use std::sync::Mutex;
+
+    fn make_core_with_tlb() -> RiscvCore {
+        let mem = Arc::new(Mutex::new(SimpleMemory::new(0x1000)));
+        let mut core = RiscvCore::new(mem.clone(), mem);
+        core.set_isa_profile(IsaProfile::Rva23S64).unwrap();
+        core.software_tlb = Some(Box::new(SoftwareTlb::new()));
+        core
+    }
+
+    fn admit_overflow_pages(core: &mut RiscvCore, va_base: u64, pt_ppn_base: u64) {
+        let tlb = core.software_tlb.as_deref_mut().unwrap();
+        let pte = PageTableEntry::from_raw(
+            ((0x80000u64) << 10) | flags::V | flags::R | flags::W | flags::X | flags::A | flags::D,
+        );
+        for i in 0..515u64 {
+            tlb.admit(
+                va_base + (i << 12),
+                0,
+                PrivilegeMode::Supervisor,
+                false,
+                false,
+                AccessKind::Load,
+                pte,
+                12,
+                &[pt_ppn_base + i],
+            );
+        }
+    }
+
+    // Initial TLB overflows the 512-page PT tracking cap.
+    let mut core1 = make_core_with_tlb();
+    core1.enable_fast_stats();
+    admit_overflow_pages(&mut core1, 0x4000_0000, 0x90000);
+    core1.sync_tlb_stats_into_fast_stats();
+    {
+        let s = core1.fast_stats_mut().unwrap();
+        assert!(s.tlb.pt_pages_overflow_active);
+        assert_eq!(s.tlb.pt_tracking_overflows, 1);
+        assert_eq!(s.tlb.pt_pages_tracked_peak, 512);
+        assert!(s.tlb.software_tlb_admissions >= 515);
+    }
+
+    // Reset 1: prepared stats must clear active overflow flag immediately, and
+    // restoring onto a fresh TLB must keep it false while preserving cumulative counts.
+    let stats_after_r1 = core1.take_fast_stats_for_reset().unwrap();
+    assert!(!stats_after_r1.tlb.pt_pages_overflow_active);
+    assert!(!stats_after_r1.tlb_offset.pt_pages_overflow_active);
+    assert_eq!(stats_after_r1.tlb.pt_tracking_overflows, 1);
+    assert_eq!(stats_after_r1.tlb.pt_pages_tracked_peak, 512);
+    assert!(stats_after_r1.tlb.software_tlb_admissions >= 515);
+
+    let mut core2 = make_core_with_tlb();
+    core2.restore_fast_stats_after_reset(stats_after_r1);
+    core2.sync_tlb_stats_into_fast_stats();
+    {
+        let s = core2.fast_stats_mut().unwrap();
+        assert!(
+            !s.tlb.pt_pages_overflow_active,
+            "fresh TLB after reset 1 must not inherit stale pt_pages_overflow_active"
+        );
+        assert_eq!(s.tlb.pt_tracking_overflows, 1);
+        assert_eq!(s.tlb.pt_pages_tracked_peak, 512);
+        assert!(s.tlb.software_tlb_admissions >= 515);
+    }
+
+    // Reset 2: consecutive reset with a fresh TLB keeps active=false and cumulative counts intact.
+    let stats_after_r2 = core2.take_fast_stats_for_reset().unwrap();
+    assert!(!stats_after_r2.tlb.pt_pages_overflow_active);
+    assert!(!stats_after_r2.tlb_offset.pt_pages_overflow_active);
+
+    let mut core3 = make_core_with_tlb();
+    core3.restore_fast_stats_after_reset(stats_after_r2);
+    core3.sync_tlb_stats_into_fast_stats();
+    {
+        let s = core3.fast_stats_mut().unwrap();
+        assert!(
+            !s.tlb.pt_pages_overflow_active,
+            "fresh TLB after reset 2 must not inherit stale pt_pages_overflow_active"
+        );
+        assert_eq!(s.tlb.pt_tracking_overflows, 1);
+        assert_eq!(s.tlb.pt_pages_tracked_peak, 512);
+        assert!(s.tlb.software_tlb_admissions >= 515);
+    }
+
+    // A subsequent overflow on the fresh TLB sets active back to true and increments the count.
+    admit_overflow_pages(&mut core3, 0x5000_0000, 0xA0000);
+    core3.sync_tlb_stats_into_fast_stats();
+    let final_stats = core3.take_fast_stats().unwrap();
+    assert!(final_stats.tlb.pt_pages_overflow_active);
+    assert_eq!(final_stats.tlb.pt_tracking_overflows, 2);
+    assert_eq!(final_stats.tlb.pt_pages_tracked_peak, 512);
+    assert!(final_stats.tlb.software_tlb_admissions >= 1030);
+}

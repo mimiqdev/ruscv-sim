@@ -1733,7 +1733,7 @@ impl RiscvCore {
             stats.tlb.software_tlb_invalidations =
                 base.software_tlb_invalidations + tlb_stats.invalidations;
             stats.tlb.pt_tracking_overflows = base.pt_tracking_overflows + overflow_count;
-            stats.tlb.pt_pages_overflow_active = base.pt_pages_overflow_active || overflow_active;
+            stats.tlb.pt_pages_overflow_active = overflow_active;
             stats.tlb.pt_pages_tracked_peak = base.pt_pages_tracked_peak.max(peak);
         }
     }

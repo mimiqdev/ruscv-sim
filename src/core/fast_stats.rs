@@ -376,6 +376,8 @@ impl FastPathStats {
     /// clear pending per-batch flags before replacing the core on reset.
     pub(crate) fn prepare_for_reset(&mut self) {
         self.tlb_offset = self.tlb.clone();
+        self.tlb.pt_pages_overflow_active = false;
+        self.tlb_offset.pt_pages_overflow_active = false;
         self.observe_virtualization(false);
         self.clear_pending_batch();
     }

@@ -116,6 +116,21 @@ def validate_elf_header(path: pathlib.Path) -> None:
     with path.open("rb") as f:
         head = f.read(64)
     require(head[0:4] == b"\x7fELF", f"invalid ELF magic in {path}")
+    ei_class = head[4]
+    ei_data = head[5]
+    require(
+        ei_class == 2,
+        f"expected ELF64 binary (EI_CLASS=2) in {path}, got EI_CLASS={ei_class}",
+    )
+    require(
+        ei_data == 1,
+        f"expected little-endian ELF binary (EI_DATA=1) in {path}, got EI_DATA={ei_data}",
+    )
+    e_machine = struct.unpack_from("<H", head, 18)[0]
+    require(
+        e_machine == 243,
+        f"expected RISC-V ELF64 binary (EM_RISCV=243) in {path}, got e_machine={e_machine}",
+    )
 
 
 def verify_kvm_cache(kvm_cache: pathlib.Path) -> tuple[dict[str, pathlib.Path], dict[str, str], dict[str, str]]:
@@ -610,25 +625,79 @@ def run_once(
     return out
 
 
-def validate_stats_json(stats: dict[str, Any], expected_cycles: int) -> None:
-    bo = stats["batch_outcomes"]
-    bo_sum = (
-        bo["admission_rejected"]
-        + bo["zero_retire_after_retry"]
-        + bo["boundary_shortened"]
-        + bo["full_limit"]
+def _require_dict(obj: dict[str, Any], key: str, label: str) -> dict[str, Any]:
+    val = obj.get(key)
+    require(isinstance(val, dict), f"missing or non-object {label}.{key} in fast-path stats JSON")
+    return val
+
+
+def _require_u64(obj: dict[str, Any], key: str, label: str) -> int:
+    require(key in obj, f"missing expected diagnostic field '{label}.{key}' in fast-path stats JSON")
+    val = obj[key]
+    require(
+        isinstance(val, int) and not isinstance(val, bool) and val >= 0,
+        f"expected non-negative integer for '{label}.{key}' in fast-path stats JSON, got {type(val).__name__}",
     )
-    require(bo_sum == stats["total_batch_requests"], f"batch_outcomes sum {bo_sum} != total_batch_requests {stats['total_batch_requests']}")
-    rr = stats["admission_reject_reasons"]
-    rr_sum = sum(rr.values())
-    require(rr_sum == bo["admission_rejected"], f"admission_reject_reasons sum {rr_sum} != admission_rejected {bo['admission_rejected']}")
+    return val
+
+
+def validate_stats_json(stats: Any, expected_cycles: int) -> None:
+    require(isinstance(stats, dict), f"fast-path stats JSON root must be an object, got {type(stats).__name__}")
+    total_batch_requests = _require_u64(stats, "total_batch_requests", "stats")
+    _require_u64(stats, "total_retired_instructions", "stats")
     for key in (
         "v1_coincident_hpm_cy_ir",
         "v1_coincident_hpm_event_fence",
         "v1_coincident_pending_interrupt",
     ):
-        require(key in stats, f"missing expected diagnostic field {key!r} in fast-path stats JSON")
-    ex = stats["execution"]
+        _require_u64(stats, key, "stats")
+
+    bo = _require_dict(stats, "batch_outcomes", "stats")
+    bo_sum = (
+        _require_u64(bo, "admission_rejected", "stats.batch_outcomes")
+        + _require_u64(bo, "zero_retire_after_retry", "stats.batch_outcomes")
+        + _require_u64(bo, "boundary_shortened", "stats.batch_outcomes")
+        + _require_u64(bo, "full_limit", "stats.batch_outcomes")
+    )
+    require(bo_sum == total_batch_requests, f"batch_outcomes sum {bo_sum} != total_batch_requests {total_batch_requests}")
+
+    rr = _require_dict(stats, "admission_reject_reasons", "stats")
+    rr_keys = (
+        "virtualized",
+        "effective_data_virtualized_mprv_mpv",
+        "hpm_mcountinhibit_cy_ir",
+        "hpm_active_event_fence",
+        "pending_interrupt",
+        "observation_or_debug",
+        "unresolved_or_wfi_or_other",
+    )
+    for key in rr_keys:
+        _require_u64(rr, key, "stats.admission_reject_reasons")
+    for key, val in rr.items():
+        require(
+            isinstance(val, int) and not isinstance(val, bool) and val >= 0,
+            f"expected non-negative integer for 'stats.admission_reject_reasons.{key}' in fast-path stats JSON, got {type(val).__name__}",
+        )
+    rr_sum = sum(rr.values())
+    require(rr_sum == bo["admission_rejected"], f"admission_reject_reasons sum {rr_sum} != admission_rejected {bo['admission_rejected']}")
+
+    ex = _require_dict(stats, "execution", "stats")
+    for key in (
+        "v0_turns",
+        "v1_turns",
+        "total_completed_turns",
+        "fast_retired_instructions_v0",
+        "fast_retired_instructions_v1",
+        "single_step_turns_v0",
+        "single_step_turns_v1",
+        "single_step_retired_instructions_v0",
+        "single_step_retired_instructions_v1",
+        "v0_wall_ns",
+        "v1_wall_ns",
+        "v1_transitions_in",
+        "v1_transitions_out",
+    ):
+        _require_u64(ex, key, "stats.execution")
     require(ex["v0_turns"] + ex["v1_turns"] == ex["total_completed_turns"], "v0+v1 != total_completed_turns")
     require(ex["total_completed_turns"] == expected_cycles, f"total_completed_turns {ex['total_completed_turns']} != cycles {expected_cycles}")
     parts = (
