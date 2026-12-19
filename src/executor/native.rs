@@ -182,6 +182,8 @@ pub(super) struct NativeHooks {
     pub(super) debug: Option<RemoteBitbangConfig>,
     /// Optional host-to-guest console RX byte stream (`--console`).
     pub(super) uart_rx: Option<std::sync::mpsc::Receiver<u8>>,
+    /// Optional path to write opt-in fast-path diagnostic statistics JSON (`--fast-path-stats`).
+    pub(super) fast_path_stats: Option<PathBuf>,
     /// Machine-owned ISA profile forwarded into `MachineConfig` (contract D3).
     pub(super) isa: IsaProfile,
 }
@@ -275,6 +277,54 @@ pub(super) fn run_native_image(
     if let Some(prepare) = hooks.prepare.take() {
         prepare(&mut machine);
     }
+    let stats_path = hooks.fast_path_stats.take();
+    let stats_active = stats_path.is_some();
+    if stats_active {
+        machine.enable_fast_stats();
+        if let Some(stats) = machine.fast_stats_mut() {
+            stats.start_run();
+        }
+    }
+    let res = run_native_loop(
+        &mut machine,
+        placement,
+        max_cycles,
+        tohost_addr,
+        log_commits,
+        verbose,
+        logger_override,
+        &mut hooks,
+        tohost,
+        entry_point,
+        stats_active,
+    );
+    if let Some(path) = stats_path {
+        if let Some(mut stats) = machine.take_fast_stats() {
+            let final_cycles = res.as_ref().map(|r| r.cycles).unwrap_or(0);
+            stats.finish_run(final_cycles);
+            if let Err(err) = stats.write_json(&path) {
+                return Err(ExecutorError::ExecutionError(err));
+            }
+        }
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_native_loop(
+    machine: &mut OwnedMachine,
+    placement: ImagePlacement,
+    max_cycles: u64,
+    _tohost_addr: Option<u64>,
+    log_commits: Option<&Path>,
+    verbose: bool,
+    logger_override: Option<CommitLogger>,
+    hooks: &mut NativeHooks,
+    tohost: u64,
+    entry_point: u64,
+    stats_active: bool,
+) -> Result<ExecutionResult, ExecutorError> {
+    let machine = &mut *machine;
 
     // Create commit logger if requested
     let mut commit_logger: Option<CommitLogger> = if let Some(logger) = logger_override {
@@ -326,7 +376,7 @@ pub(super) fn run_native_image(
         control.start::<String>()
     };
     let mut bitbang = match hooks.debug.as_ref() {
-        Some(config) => Some(open_bitbang(&mut machine, config)?),
+        Some(config) => Some(open_bitbang(machine, config)?),
         None => None,
     };
     if hooks.debug.as_ref().is_some_and(|config| config.halted) {
@@ -346,7 +396,7 @@ pub(super) fn run_native_image(
                     Ok(byte) => {
                         if let Err(error) = machine.receive_uart(byte) {
                             return Ok(cli_result(
-                                &machine,
+                                machine,
                                 &placement,
                                 1,
                                 control.cycles(),
@@ -367,11 +417,10 @@ pub(super) fn run_native_image(
                 uart_rx = None;
             }
         }
-        let (hold, boundary) =
-            hold_for_debugger(&mut machine, &mut control, bitbang.as_mut(), false)?;
+        let (hold, boundary) = hold_for_debugger(machine, &mut control, bitbang.as_mut(), false)?;
         if let Some((code, error)) = debug_stop(&boundary) {
             return Ok(cli_result(
-                &machine,
+                machine,
                 &placement,
                 code,
                 control.cycles(),
@@ -384,7 +433,7 @@ pub(super) fn run_native_image(
             DebugHold::Wait => continue,
             DebugHold::Closed => {
                 return Ok(cli_result(
-                    &machine,
+                    machine,
                     &placement,
                     1,
                     control.cycles(),
@@ -410,58 +459,77 @@ pub(super) fn run_native_image(
             let requested = remaining.min(4096);
             if requested > 0 {
                 match machine.run_fast_batch(requested, tohost_pa) {
-                    Ok(batch) if batch.outcome.executed > 0 => {
-                        let executed = batch.outcome.executed;
-                        let hit_tohost = batch.outcome.hit_tohost;
-                        control.advance_fast_batch(executed);
-                        if hit_tohost {
-                            let (exit_code, tohost_err) =
-                                machine.read_and_clear_tohost_if_exit(&batch, tohost_pa, verbose);
-                            drop(batch);
-                            let host_err = tohost_err.filter(is_host_view_failure);
-                            if let Some(err) = host_err {
-                                let (code, context) = match exit_code {
-                                    Some(code) => (
-                                        code,
-                                        format!("tohost clear failed: {err}; guest exit code {code} retained"),
-                                    ),
-                                    None => (1, format!("tohost read failed: {err}")),
+                    Ok(batch) => {
+                        if stats_active {
+                            if let Some(stats) = machine.fast_stats_mut() {
+                                let kind = if let Some(reason) =
+                                    stats.take_pending_admission_reject()
+                                {
+                                    crate::core::fast_stats::BatchOutcomeKind::AdmissionRejected(
+                                        reason,
+                                    )
+                                } else if batch.outcome.executed == 0 {
+                                    crate::core::fast_stats::BatchOutcomeKind::ZeroRetireAfterRetry
+                                } else if batch.outcome.executed < requested {
+                                    crate::core::fast_stats::BatchOutcomeKind::BoundaryShortened
+                                } else {
+                                    crate::core::fast_stats::BatchOutcomeKind::FullLimit
                                 };
-                                return Ok(cli_result(
-                                    &machine,
-                                    &placement,
-                                    code,
-                                    control.cycles(),
-                                    machine.state().pc,
-                                    false,
-                                    Some(context),
-                                ));
+                                stats.record_batch_outcome(kind);
                             }
-                            if let Some(code) = exit_code {
-                                return Ok(cli_result(
-                                    &machine,
-                                    &placement,
-                                    code,
-                                    control.cycles(),
-                                    machine.state().pc,
-                                    false,
-                                    None,
-                                ));
+                        }
+                        if batch.outcome.executed > 0 {
+                            let executed = batch.outcome.executed;
+                            let hit_tohost = batch.outcome.hit_tohost;
+                            control.advance_fast_batch(executed);
+                            if hit_tohost {
+                                let (exit_code, tohost_err) = machine
+                                    .read_and_clear_tohost_if_exit(&batch, tohost_pa, verbose);
+                                drop(batch);
+                                let host_err = tohost_err.filter(is_host_view_failure);
+                                if let Some(err) = host_err {
+                                    let (code, context) = match exit_code {
+                                        Some(code) => (
+                                            code,
+                                            format!("tohost clear failed: {err}; guest exit code {code} retained"),
+                                        ),
+                                        None => (1, format!("tohost read failed: {err}")),
+                                    };
+                                    return Ok(cli_result(
+                                        machine,
+                                        &placement,
+                                        code,
+                                        control.cycles(),
+                                        machine.state().pc,
+                                        false,
+                                        Some(context),
+                                    ));
+                                }
+                                if let Some(code) = exit_code {
+                                    return Ok(cli_result(
+                                        machine,
+                                        &placement,
+                                        code,
+                                        control.cycles(),
+                                        machine.state().pc,
+                                        false,
+                                        None,
+                                    ));
+                                }
+                            } else {
+                                drop(batch);
                             }
-                        } else {
-                            drop(batch);
+                            if !control.may_execute() {
+                                break;
+                            }
+                            if executed == requested || hit_tohost {
+                                continue;
+                            }
+                            // Stopped early at a non-fast-path instruction (e.g.
+                            // MMIO, CSR, trap, AMO, WFI): fall directly into the
+                            // exact single-step engine below for that instruction.
                         }
-                        if !control.may_execute() {
-                            break;
-                        }
-                        if executed == requested || hit_tohost {
-                            continue;
-                        }
-                        // Stopped early at a non-fast-path instruction (e.g.
-                        // MMIO, CSR, trap, AMO, WFI): fall directly into the
-                        // exact single-step engine below for that instruction.
                     }
-                    Ok(_) => {}
                     Err(error) => {
                         let current_pc = machine.state().pc;
                         let detail = machine
@@ -469,7 +537,7 @@ pub(super) fn run_native_image(
                             .map(format_failure)
                             .unwrap_or_else(|| error.to_string());
                         return Ok(cli_result(
-                            &machine,
+                            machine,
                             &placement,
                             1,
                             control.cycles(),
@@ -494,6 +562,15 @@ pub(super) fn run_native_image(
         // Execute one Hart turn.  Only an InstructionRetired fact is a commit;
         // TrapEntered consumes a completed turn but is not an instruction
         // retirement.
+        let pre_virt = if stats_active {
+            let v = machine.state().virtualized;
+            if let Some(s) = machine.fast_stats_mut() {
+                s.observe_virtualization(v);
+            }
+            v
+        } else {
+            false
+        };
         let mut turn = match machine.step_request(
             commit_logger.is_some() || hooks.observer.is_some(),
             false,
@@ -506,7 +583,7 @@ pub(super) fn run_native_image(
                     .map(format_failure)
                     .unwrap_or_else(|| error.to_string());
                 return Ok(cli_result(
-                    &machine,
+                    machine,
                     &placement,
                     1,
                     control.cycles(),
@@ -518,6 +595,30 @@ pub(super) fn run_native_image(
                 ));
             }
         };
+        if stats_active {
+            let outcome = &turn.hart().outcome;
+            let waiting = matches!(outcome, StepOutcome::Waiting);
+            let debug_without_turn = matches!(
+                outcome,
+                StepOutcome::DebugHalted {
+                    completed_turn: false,
+                    ..
+                }
+            );
+            let failed = matches!(outcome, StepOutcome::SimulatorFailure(_));
+            let completed = !(failed || waiting || debug_without_turn);
+            let retired = matches!(outcome, StepOutcome::InstructionRetired(_));
+            let trapped = matches!(outcome, StepOutcome::TrapEntered(_));
+            let post_virt = machine.state().virtualized;
+            if let Some(s) = machine.fast_stats_mut() {
+                if waiting {
+                    s.record_wfi_wait();
+                } else {
+                    s.record_single_step_turn(pre_virt, retired, trapped, completed);
+                }
+                s.observe_virtualization(post_virt);
+            }
+        }
         // Delivery is after completed Hart execution. It cannot roll back or
         // change the Hart outcome. Causal exit polling/accounting still runs.
         let mut reporting_error = commit_logger
@@ -562,10 +663,10 @@ pub(super) fn run_native_image(
                     let mut stdin_eof = false;
                     loop {
                         let (hold, boundary) =
-                            hold_for_debugger(&mut machine, &mut control, bitbang.as_mut(), false)?;
+                            hold_for_debugger(machine, &mut control, bitbang.as_mut(), false)?;
                         if let Some((code, error)) = debug_stop(&boundary) {
                             return Ok(cli_result(
-                                &machine,
+                                machine,
                                 &placement,
                                 code,
                                 control.cycles(),
@@ -577,7 +678,7 @@ pub(super) fn run_native_image(
                         match hold {
                             DebugHold::Closed => {
                                 return Ok(cli_result(
-                                    &machine,
+                                    machine,
                                     &placement,
                                     1,
                                     control.cycles(),
@@ -599,7 +700,7 @@ pub(super) fn run_native_image(
                             Ok(byte) => {
                                 if let Err(error) = machine.receive_uart(byte) {
                                     return Ok(cli_result(
-                                        &machine,
+                                        machine,
                                         &placement,
                                         1,
                                         control.cycles(),
@@ -618,7 +719,7 @@ pub(super) fn run_native_image(
                                         Ok(more) => {
                                             if let Err(error) = machine.receive_uart(more) {
                                                 return Ok(cli_result(
-                                                    &machine,
+                                                    machine,
                                                     &placement,
                                                     1,
                                                     control.cycles(),
@@ -651,10 +752,10 @@ pub(super) fn run_native_image(
                         // Console closed while debugger remains attached: block
                         // on the debugger instead of returning `NoProgress`.
                         let (hold, boundary) =
-                            hold_for_debugger(&mut machine, &mut control, bitbang.as_mut(), true)?;
+                            hold_for_debugger(machine, &mut control, bitbang.as_mut(), true)?;
                         if let Some((code, error)) = debug_stop(&boundary) {
                             return Ok(cli_result(
-                                &machine,
+                                machine,
                                 &placement,
                                 code,
                                 control.cycles(),
@@ -665,7 +766,7 @@ pub(super) fn run_native_image(
                         }
                         if matches!(hold, DebugHold::Closed) {
                             return Ok(cli_result(
-                                &machine,
+                                machine,
                                 &placement,
                                 1,
                                 control.cycles(),
@@ -689,7 +790,7 @@ pub(super) fn run_native_image(
                     if let Ok(byte) = rx.recv() {
                         if let Err(error) = machine.receive_uart(byte) {
                             return Ok(cli_result(
-                                &machine,
+                                machine,
                                 &placement,
                                 1,
                                 control.cycles(),
@@ -709,7 +810,7 @@ pub(super) fn run_native_image(
                                 Ok(more) => {
                                     if let Err(error) = machine.receive_uart(more) {
                                         return Ok(cli_result(
-                                            &machine,
+                                            machine,
                                             &placement,
                                             1,
                                             control.cycles(),
@@ -733,7 +834,7 @@ pub(super) fn run_native_image(
                     }
                     // Stdin closed with no other wake source: report NoProgress.
                     return Ok(cli_result(
-                        &machine,
+                        machine,
                         &placement,
                         1,
                         control.cycles(),
@@ -749,10 +850,10 @@ pub(super) fn run_native_image(
                     control.refund_uncompleted_slot();
                     drop(turn);
                     let (hold, boundary) =
-                        hold_for_debugger(&mut machine, &mut control, bitbang.as_mut(), true)?;
+                        hold_for_debugger(machine, &mut control, bitbang.as_mut(), true)?;
                     if let Some((code, error)) = debug_stop(&boundary) {
                         return Ok(cli_result(
-                            &machine,
+                            machine,
                             &placement,
                             code,
                             control.cycles(),
@@ -764,7 +865,7 @@ pub(super) fn run_native_image(
                     match hold {
                         DebugHold::Closed => {
                             return Ok(cli_result(
-                                &machine,
+                                machine,
                                 &placement,
                                 1,
                                 control.cycles(),
@@ -783,7 +884,7 @@ pub(super) fn run_native_image(
                 "NoProgress"
             };
             return Ok(cli_result(
-                &machine,
+                machine,
                 &placement,
                 1,
                 control.cycles(),
@@ -816,7 +917,7 @@ pub(super) fn run_native_image(
             let pc = turn.hart().control.after_pc;
             drop(turn);
             return Ok(cli_result(
-                &machine,
+                machine,
                 &placement,
                 1,
                 control.cycles(),
@@ -948,7 +1049,7 @@ pub(super) fn run_native_image(
             };
             drop(turn);
             return Ok(cli_result(
-                &machine,
+                machine,
                 &placement,
                 code,
                 control.cycles(),
@@ -961,7 +1062,7 @@ pub(super) fn run_native_image(
         match &decision {
             RunDecision::GuestExit(code) => {
                 return Ok(cli_result(
-                    &machine,
+                    machine,
                     &placement,
                     *code,
                     control.cycles(),
@@ -977,7 +1078,7 @@ pub(super) fn run_native_image(
                         continue;
                     }
                     return Ok(cli_result(
-                        &machine,
+                        machine,
                         &placement,
                         1,
                         control.cycles(),
@@ -1001,7 +1102,7 @@ pub(super) fn run_native_image(
             }
             RunDecision::ExecutionError(error) => {
                 return Ok(cli_result(
-                    &machine,
+                    machine,
                     &placement,
                     1,
                     control.cycles(),
@@ -1024,7 +1125,7 @@ pub(super) fn run_native_image(
     }
 
     Ok(cli_result(
-        &machine,
+        machine,
         &placement,
         1, // Non-zero indicates abnormal termination
         control.cycles(),
@@ -1203,6 +1304,34 @@ pub fn load_and_run_image_with_config_and_rx(
     debug: Option<RemoteBitbangConfig>,
     uart_rx: Option<std::sync::mpsc::Receiver<u8>>,
 ) -> Result<ExecutionResult, ExecutorError> {
+    load_and_run_image_with_config_and_stats(
+        image,
+        config,
+        max_cycles,
+        tohost_addr,
+        log_commits,
+        verbose,
+        debug,
+        uart_rx,
+        None,
+    )
+}
+
+/// Runs a pre-constructed [`LoadImage`] (ELF or raw binary firmware) under an
+/// explicit [`MachineConfig`], optional UART RX stream, and optional JSON
+/// destination path for opt-in fast-path diagnostics.
+#[allow(clippy::too_many_arguments)]
+pub fn load_and_run_image_with_config_and_stats(
+    image: Arc<LoadImage>,
+    config: MachineConfig,
+    max_cycles: Option<u64>,
+    tohost_addr: Option<u64>,
+    log_commits: Option<PathBuf>,
+    verbose: bool,
+    debug: Option<RemoteBitbangConfig>,
+    uart_rx: Option<std::sync::mpsc::Receiver<u8>>,
+    fast_path_stats: Option<PathBuf>,
+) -> Result<ExecutionResult, ExecutorError> {
     let mut config = config;
     let tohost_addr = tohost_addr.or(config.tohost_override);
     config.tohost_override = tohost_addr;
@@ -1210,6 +1339,7 @@ pub fn load_and_run_image_with_config_and_rx(
         config: Some(config),
         debug,
         uart_rx,
+        fast_path_stats,
         ..NativeHooks::default()
     };
     run_native_image(

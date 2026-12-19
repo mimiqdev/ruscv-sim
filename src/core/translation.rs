@@ -544,6 +544,10 @@ pub(crate) struct SoftwareTlb {
     /// True if more than `MAX_TRACKED_PT_PAGES` distinct PT pages were seen
     /// since the last full invalidation.
     pt_pages_overflow: bool,
+    /// Number of times `pt_pages_overflow` transitioned `false -> true`.
+    pt_pages_overflow_count: u64,
+    /// Peak number of tracked PT pages observed before overflow.
+    pt_pages_tracked_peak: usize,
     /// Last synchronized `SimpleMemory::write_generation`.
     ram_write_gen: u64,
     /// Last synchronized `CsrFile::translation_epoch` (for legacy 6-arg sync API).
@@ -592,6 +596,8 @@ impl SoftwareTlb {
             pt_bloom: 0,
             pt_pages: Vec::new(),
             pt_pages_overflow: false,
+            pt_pages_overflow_count: 0,
+            pt_pages_tracked_peak: 0,
             ram_write_gen,
             #[cfg(test)]
             csr_epoch,
@@ -1060,8 +1066,12 @@ impl SoftwareTlb {
         if !self.pt_pages.contains(&pt_ppn) {
             if self.pt_pages.len() < MAX_TRACKED_PT_PAGES {
                 self.pt_pages.push(pt_ppn);
+                if self.pt_pages.len() > self.pt_pages_tracked_peak {
+                    self.pt_pages_tracked_peak = self.pt_pages.len();
+                }
             } else {
                 self.pt_pages_overflow = true;
+                self.pt_pages_overflow_count += 1;
             }
         }
     }
@@ -1350,6 +1360,15 @@ impl SoftwareTlb {
     #[cfg(test)]
     pub(crate) fn stats(&self) -> SoftwareTlbStats {
         self.stats
+    }
+
+    pub(crate) fn diag_snapshot(&self) -> (SoftwareTlbStats, u64, bool, u64) {
+        (
+            self.stats,
+            self.pt_pages_overflow_count,
+            self.pt_pages_overflow,
+            self.pt_pages_tracked_peak as u64,
+        )
     }
 }
 

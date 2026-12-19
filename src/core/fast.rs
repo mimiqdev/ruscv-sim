@@ -13,6 +13,10 @@
 
 use super::ext_exec::{ExtAttempt, HostMemory};
 use super::fast_fp::{exec_fp_compute, FpSubOp};
+use super::fast_stats::{
+    AdmissionRejectReason, BlockBuildOpcodeCategory, CacheInvalidationReason, FastBailoutReason,
+    FastPathStats,
+};
 use super::pmp::pmp_uniform_page_perms;
 use super::translation::{AccessKind, SoftwareTlb};
 use super::{CoreState, PrivilegeMode, RiscvCore};
@@ -396,17 +400,22 @@ impl FastBlockCache {
         width: u64,
         pre_gen: u64,
         post_gen: u64,
-    ) {
+    ) -> Option<CacheInvalidationReason> {
         if post_gen == pre_gen {
-            return;
+            return None;
         }
         let expected = pre_gen == self.ram_write_gen && post_gen == pre_gen.wrapping_add(1);
-        if !expected {
+        let reason = if !expected {
             self.invalidate();
+            Some(CacheInvalidationReason::Full)
         } else if self.span_overlaps_cached_page(paddr, width) {
             self.invalidate_overlapping_cached_pages(paddr, width);
-        }
+            Some(CacheInvalidationReason::PageScoped)
+        } else {
+            None
+        };
         self.ram_write_gen = post_gen;
+        reason
     }
 
     /// Accounts for one Hart-originated multi-write RAM store (`cbo.zero` or a
@@ -421,24 +430,30 @@ impl FastBlockCache {
         writes: u64,
         pre_gen: u64,
         post_gen: u64,
-    ) {
+    ) -> Option<CacheInvalidationReason> {
         if post_gen == pre_gen {
-            return;
+            return None;
         }
         let expected = pre_gen == self.ram_write_gen && post_gen == pre_gen.wrapping_add(writes);
-        if !expected {
+        let reason = if !expected {
             self.invalidate();
+            Some(CacheInvalidationReason::Full)
         } else {
+            let mut hit = false;
             if self.span_overlaps_cached_page(first_pa, first_len as u64) {
                 self.invalidate_overlapping_cached_pages(first_pa, first_len as u64);
+                hit = true;
             }
             if let Some((pa, len)) = second_span {
                 if self.span_overlaps_cached_page(pa, len as u64) {
                     self.invalidate_overlapping_cached_pages(pa, len as u64);
+                    hit = true;
                 }
             }
-        }
+            hit.then_some(CacheInvalidationReason::PageScoped)
+        };
         self.ram_write_gen = post_gen;
+        reason
     }
 
     /// Accounts for a batch of Hart-originated committed RAM stores whose
@@ -449,24 +464,29 @@ impl FastBlockCache {
         spans: &[(u64, usize)],
         pre_gen: u64,
         post_gen: u64,
-    ) {
+    ) -> Option<CacheInvalidationReason> {
         if post_gen == pre_gen {
-            return;
+            return None;
         }
         let writes = spans.len() as u64;
         let expected = pre_gen == self.ram_write_gen
             && post_gen == pre_gen.wrapping_add(writes)
             && spans.iter().all(|&(_, len)| len > 0);
-        if !expected {
+        let reason = if !expected {
             self.invalidate();
+            Some(CacheInvalidationReason::Full)
         } else {
+            let mut hit = false;
             for &(paddr, len) in spans {
                 if self.span_overlaps_cached_page(paddr, len as u64) {
                     self.invalidate_overlapping_cached_pages(paddr, len as u64);
+                    hit = true;
                 }
             }
-        }
+            hit.then_some(CacheInvalidationReason::PageScoped)
+        };
         self.ram_write_gen = post_gen;
+        reason
     }
 
     #[inline]
@@ -567,6 +587,7 @@ impl FastBlockCache {
         })
     }
 
+    #[cfg(test)]
     #[inline(never)]
     fn build_block(
         &mut self,
@@ -577,7 +598,27 @@ impl FastBlockCache {
         extensions: Option<&crate::ext::ExtensionRegistry>,
         is_illegal: impl Fn(&DecodedInstruction) -> bool,
     ) -> bool {
+        self.build_block_inner(
+            slot_idx, start_pa, ram, decoder, extensions, is_illegal, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn build_block_inner(
+        &mut self,
+        slot_idx: usize,
+        start_pa: u64,
+        ram: &[u8],
+        decoder: &InstructionDecoder,
+        extensions: Option<&crate::ext::ExtensionRegistry>,
+        is_illegal: impl Fn(&DecodedInstruction) -> bool,
+        mut stats: Option<&mut FastPathStats>,
+    ) -> bool {
         let Some(start_off) = start_pa.checked_sub(self.ram_base) else {
+            if let Some(s) = stats.as_deref_mut() {
+                s.record_bailout(FastBailoutReason::BlockBuildOutOfRam);
+            }
             return false;
         };
         let eff_len = (u64::MAX - self.ram_base)
@@ -586,10 +627,18 @@ impl FastBlockCache {
                 max_span.min(ram.len() as u64) as usize
             });
         let fetch_align_mask = (self.isa.ialign_bytes() - 1) as usize;
-        if start_off >= eff_len as u64
-            || (start_pa as usize & fetch_align_mask) != 0
+        if start_off >= eff_len as u64 {
+            if let Some(s) = stats.as_deref_mut() {
+                s.record_bailout(FastBailoutReason::BlockBuildOutOfRam);
+            }
+            return false;
+        }
+        if (start_pa as usize & fetch_align_mask) != 0
             || (start_off as usize & fetch_align_mask) != 0
         {
+            if let Some(s) = stats.as_deref_mut() {
+                s.record_bailout(FastBailoutReason::BlockBuildAlignOrOther);
+            }
             return false;
         }
         let allows_compressed = self.isa.allows_compressed();
@@ -606,6 +655,8 @@ impl FastBlockCache {
         let mut ops = [FastOp::NOP; MAX_BLOCK_OPS];
         let mut count = 0usize;
         let mut byte_off = 0usize;
+        let mut fail_reason: Option<FastBailoutReason> = None;
+        let mut fail_cat: Option<BlockBuildOpcodeCategory> = None;
 
         while count < MAX_BLOCK_OPS {
             let cur_off = start_off as usize + byte_off;
@@ -615,6 +666,13 @@ impl FastBlockCache {
                 || start_off_page_off + byte_off + 2 > 4096
                 || cur_off + 2 > eff_len
             {
+                if count == 0 {
+                    fail_reason = Some(if cur_off + 2 > eff_len {
+                        FastBailoutReason::BlockBuildOutOfRam
+                    } else {
+                        FastBailoutReason::BlockBuildStraddle4k
+                    });
+                }
                 break;
             }
             let parcel = u16::from_le_bytes([ram[cur_off], ram[cur_off + 1]]);
@@ -622,6 +680,10 @@ impl FastBlockCache {
                 match compressed_decoder.decode_16bit(parcel) {
                     Ok(decoded) if !is_illegal(&decoded) => {
                         let Some(op) = lower_decoded(&decoded, 2, byte_off as u8) else {
+                            if count == 0 {
+                                fail_reason = Some(FastBailoutReason::BlockBuildNonFastOpcode);
+                                fail_cat = Some(classify_decoded_opcode(&decoded));
+                            }
                             break;
                         };
                         (op, 2u8)
@@ -630,6 +692,14 @@ impl FastBlockCache {
                         let Some(op) =
                             self.try_build_ext_op(extensions, u32::from(parcel), 2, byte_off as u8)
                         else {
+                            if count == 0 {
+                                fail_reason = Some(FastBailoutReason::BlockBuildNonFastOpcode);
+                                fail_cat = Some(classify_non_decoded_opcode(
+                                    extensions,
+                                    u32::from(parcel),
+                                    2,
+                                ));
+                            }
                             break;
                         };
                         (op, 2u8)
@@ -643,6 +713,13 @@ impl FastBlockCache {
                     || start_off_page_off + byte_off + 4 > 4096
                     || cur_off + 4 > eff_len
                 {
+                    if count == 0 {
+                        fail_reason = Some(if cur_off + 4 > eff_len {
+                            FastBailoutReason::BlockBuildOutOfRam
+                        } else {
+                            FastBailoutReason::BlockBuildStraddle4k
+                        });
+                    }
                     break;
                 }
                 let word = u32::from_le_bytes([
@@ -654,6 +731,10 @@ impl FastBlockCache {
                 match decoder.decode_with_rva23(word, rva23_scalar) {
                     Ok(decoded) if !is_illegal(&decoded) => {
                         let Some(op) = lower_decoded(&decoded, 4, byte_off as u8) else {
+                            if count == 0 {
+                                fail_reason = Some(FastBailoutReason::BlockBuildNonFastOpcode);
+                                fail_cat = Some(classify_decoded_opcode(&decoded));
+                            }
                             break;
                         };
                         (op, 4u8)
@@ -661,6 +742,10 @@ impl FastBlockCache {
                     _ => {
                         let Some(op) = self.try_build_ext_op(extensions, word, 4, byte_off as u8)
                         else {
+                            if count == 0 {
+                                fail_reason = Some(FastBailoutReason::BlockBuildNonFastOpcode);
+                                fail_cat = Some(classify_non_decoded_opcode(extensions, word, 4));
+                            }
                             break;
                         };
                         (op, 4u8)
@@ -686,7 +771,17 @@ impl FastBlockCache {
         }
 
         if count == 0 {
+            if let Some(s) = stats.as_deref_mut() {
+                s.record_bailout(fail_reason.unwrap_or(FastBailoutReason::BlockBuildAlignOrOther));
+                if let Some(cat) = fail_cat {
+                    s.record_block_build_opcode_category(cat);
+                }
+            }
             return false;
+        }
+        if let Some(s) = stats {
+            s.fast_blocks_built += 1;
+            s.fast_ops_built += count as u64;
         }
 
         self.blocks[slot_idx] = FastBlock {
@@ -1130,6 +1225,38 @@ impl MiniTlbEntry {
     };
 }
 
+/// Cold opcode classifier for `build_block_inner` when `count == 0` under diagnostics.
+#[cold]
+fn classify_decoded_opcode(instr: &DecodedInstruction) -> BlockBuildOpcodeCategory {
+    match instr.opcode {
+        Opcode::System => BlockBuildOpcodeCategory::SystemCsrOrPriv,
+        Opcode::Amo => BlockBuildOpcodeCategory::Amo,
+        Opcode::MiscMem => BlockBuildOpcodeCategory::FenceIOrCbo,
+        Opcode::LoadFp
+        | Opcode::StoreFp
+        | Opcode::Madd
+        | Opcode::Msub
+        | Opcode::Nmsub
+        | Opcode::Nmadd
+        | Opcode::OpFp => BlockBuildOpcodeCategory::FpUnsupported,
+        _ => BlockBuildOpcodeCategory::Other,
+    }
+}
+
+#[cold]
+fn classify_non_decoded_opcode(
+    extensions: Option<&crate::ext::ExtensionRegistry>,
+    raw_bits: u32,
+    instr_len: u8,
+) -> BlockBuildOpcodeCategory {
+    if let Some(reg) = extensions {
+        if reg.lookup_instruction(raw_bits, instr_len).is_some() {
+            return BlockBuildOpcodeCategory::ExtUnclaimedOrMem;
+        }
+    }
+    BlockBuildOpcodeCategory::DecodeOrIllegal
+}
+
 /// Cold Sv39 fetch TLB miss path for `run_fast_batch_impl`: resolves `pc` via
 /// the Hart's software TLB and populates `fetch_mini` with the full leaf page
 /// or superpage (`4 KiB`, `2 MiB`, `1 GiB`), or a single 4 KiB PMP-uniform page
@@ -1146,14 +1273,42 @@ fn slow_translate_fetch(
     sum: bool,
     mxr: bool,
     fetch_mini: &mut MiniTlbEntry,
+    mut stats: Option<&mut FastPathStats>,
 ) -> Option<u64> {
-    let tlb_ref = tlb.as_deref_mut()?;
-    let hit = tlb_ref.lookup(pc, asid, fetch_priv, sum, mxr, AccessKind::Fetch)?;
+    if let Some(s) = stats.as_deref_mut() {
+        s.tlb.mini_tlb_misses_fetch += 1;
+    }
+    let Some(tlb_ref) = tlb.as_deref_mut() else {
+        if let Some(s) = stats.as_deref_mut() {
+            s.record_bailout(FastBailoutReason::FetchTlbMiss);
+        }
+        return None;
+    };
+    let Some(hit) = tlb_ref.lookup(pc, asid, fetch_priv, sum, mxr, AccessKind::Fetch) else {
+        if let Some(s) = stats.as_deref_mut() {
+            s.record_bailout(FastBailoutReason::FetchTlbMiss);
+        }
+        return None;
+    };
     if let Some(bank) = pmp_bank {
         let pa_page = hit.paddr & !0xFFFu64;
-        let perms = pmp_uniform_page_perms(bank, pa_page, fetch_priv)?;
-        if !perms.x {
+        let Some(perms) = pmp_uniform_page_perms(bank, pa_page, fetch_priv) else {
+            if let Some(s) = stats {
+                s.record_bailout(FastBailoutReason::FetchPmpDeny);
+            }
             return None;
+        };
+        if !perms.x {
+            if let Some(s) = stats {
+                s.record_bailout(FastBailoutReason::FetchPmpDeny);
+            }
+            return None;
+        }
+        if let Some(s) = stats {
+            s.pmp.mini_tlb_4k_inserts += 1;
+            if hit.page_shift > 12 {
+                s.pmp.superpage_4k_span_clips += 1;
+            }
         }
         *fetch_mini = MiniTlbEntry {
             va_base: pc & !0xFFFu64,
@@ -1181,11 +1336,23 @@ fn slow_check_bare_fetch_pmp(
     page_pa: u64,
     fetch_priv: PrivilegeMode,
     last_page: &mut u64,
+    mut stats: Option<&mut FastPathStats>,
 ) -> bool {
+    if let Some(s) = stats.as_deref_mut() {
+        s.pmp.bare_fetch_checks += 1;
+    }
     let Some(perms) = pmp_uniform_page_perms(bank, page_pa, fetch_priv) else {
+        if let Some(s) = stats {
+            s.pmp.bare_denies += 1;
+            s.record_bailout(FastBailoutReason::FetchPmpDeny);
+        }
         return false;
     };
     if !perms.x {
+        if let Some(s) = stats {
+            s.pmp.bare_denies += 1;
+            s.record_bailout(FastBailoutReason::FetchPmpDeny);
+        }
         return false;
     }
     *last_page = page_pa;
@@ -1201,12 +1368,32 @@ fn slow_check_bare_data_pmp(
     data_priv: PrivilegeMode,
     need_write: bool,
     pages: &mut [u64; 2],
+    mut stats: Option<&mut FastPathStats>,
 ) -> bool {
+    if let Some(s) = stats.as_deref_mut() {
+        s.pmp.bare_data_checks += 1;
+    }
     let Some(perms) = pmp_uniform_page_perms(bank, page_pa, data_priv) else {
+        if let Some(s) = stats {
+            s.pmp.bare_denies += 1;
+            s.record_bailout(if need_write {
+                FastBailoutReason::StorePmpDeny
+            } else {
+                FastBailoutReason::LoadPmpDeny
+            });
+        }
         return false;
     };
     let allowed = if need_write { perms.w } else { perms.r };
     if !allowed {
+        if let Some(s) = stats {
+            s.pmp.bare_denies += 1;
+            s.record_bailout(if need_write {
+                FastBailoutReason::StorePmpDeny
+            } else {
+                FastBailoutReason::LoadPmpDeny
+            });
+        }
         return false;
     }
     pages[1] = pages[0];
@@ -1266,24 +1453,60 @@ fn slow_translate_load(
     sum: bool,
     mxr: bool,
     load_mini: &mut [MiniTlbEntry; 2],
+    mut stats: Option<&mut FastPathStats>,
 ) -> Option<u64> {
-    let tlb_ref = tlb.as_deref_mut()?;
-    let hit = tlb_ref.lookup(vaddr, asid, data_priv, sum, mxr, AccessKind::Load)?;
+    if let Some(s) = stats.as_deref_mut() {
+        s.tlb.mini_tlb_misses_load += 1;
+    }
+    let Some(tlb_ref) = tlb.as_deref_mut() else {
+        if let Some(s) = stats.as_deref_mut() {
+            s.record_bailout(FastBailoutReason::LoadTlbMiss);
+        }
+        return None;
+    };
+    let Some(hit) = tlb_ref.lookup(vaddr, asid, data_priv, sum, mxr, AccessKind::Load) else {
+        if let Some(s) = stats.as_deref_mut() {
+            s.record_bailout(FastBailoutReason::LoadTlbMiss);
+        }
+        return None;
+    };
     let pa_page = hit.paddr & !0xFFFu64;
     let paddr = pa_page | (vaddr & 0xFFFu64);
-    let off = paddr.checked_sub(ram_base)?;
+    let Some(off) = paddr.checked_sub(ram_base) else {
+        if let Some(s) = stats.as_deref_mut() {
+            s.record_bailout(FastBailoutReason::LoadAlignOrRam);
+        }
+        return None;
+    };
     if !fast_ram_access_allowed(vaddr, off, align_mask, ram_max, allow_misaligned, ram_base) {
+        if let Some(s) = stats.as_deref_mut() {
+            s.record_bailout(FastBailoutReason::LoadAlignOrRam);
+        }
         return None;
     }
     if let Some(bank) = pmp_bank {
-        let perms = pmp_uniform_page_perms(bank, pa_page, data_priv)?;
+        let Some(perms) = pmp_uniform_page_perms(bank, pa_page, data_priv) else {
+            if let Some(s) = stats.as_deref_mut() {
+                s.record_bailout(FastBailoutReason::LoadPmpDeny);
+            }
+            return None;
+        };
         if !perms.r {
+            if let Some(s) = stats.as_deref_mut() {
+                s.record_bailout(FastBailoutReason::LoadPmpDeny);
+            }
             return None;
         }
         if ram_page_aligned && effective_ram_len >= 4096 {
             let ram_4k_len = effective_ram_len & !0xFFFu64;
             let ram_last_incl = ram_base + (ram_4k_len - 1);
             if pa_page >= ram_base && pa_page <= ram_last_incl {
+                if let Some(s) = stats {
+                    s.pmp.mini_tlb_4k_inserts += 1;
+                    if hit.page_shift > 12 {
+                        s.pmp.superpage_4k_span_clips += 1;
+                    }
+                }
                 load_mini[1] = load_mini[0];
                 load_mini[0] = MiniTlbEntry {
                     va_base: vaddr & !0xFFFu64,
@@ -1338,18 +1561,48 @@ fn slow_translate_store(
     sum: bool,
     mxr: bool,
     store_mini: &mut [MiniTlbEntry; 2],
+    mut stats: Option<&mut FastPathStats>,
 ) -> Option<(u64, bool)> {
-    let tlb_ref = tlb.as_deref_mut()?;
-    let hit = tlb_ref.lookup(vaddr, asid, data_priv, sum, mxr, AccessKind::Store)?;
+    if let Some(s) = stats.as_deref_mut() {
+        s.tlb.mini_tlb_misses_store += 1;
+    }
+    let Some(tlb_ref) = tlb.as_deref_mut() else {
+        if let Some(s) = stats.as_deref_mut() {
+            s.record_bailout(FastBailoutReason::StoreTlbMiss);
+        }
+        return None;
+    };
+    let Some(hit) = tlb_ref.lookup(vaddr, asid, data_priv, sum, mxr, AccessKind::Store) else {
+        if let Some(s) = stats.as_deref_mut() {
+            s.record_bailout(FastBailoutReason::StoreTlbMiss);
+        }
+        return None;
+    };
     let pa_page = hit.paddr & !0xFFFu64;
     let paddr = pa_page | (vaddr & 0xFFFu64);
-    let off = paddr.checked_sub(ram_base)?;
+    let Some(off) = paddr.checked_sub(ram_base) else {
+        if let Some(s) = stats.as_deref_mut() {
+            s.record_bailout(FastBailoutReason::StoreAlignOrRam);
+        }
+        return None;
+    };
     if !fast_ram_access_allowed(vaddr, off, align_mask, ram_max, allow_misaligned, ram_base) {
+        if let Some(s) = stats.as_deref_mut() {
+            s.record_bailout(FastBailoutReason::StoreAlignOrRam);
+        }
         return None;
     }
     if let Some(bank) = pmp_bank {
-        let perms = pmp_uniform_page_perms(bank, pa_page, data_priv)?;
+        let Some(perms) = pmp_uniform_page_perms(bank, pa_page, data_priv) else {
+            if let Some(s) = stats.as_deref_mut() {
+                s.record_bailout(FastBailoutReason::StorePmpDeny);
+            }
+            return None;
+        };
         if !perms.w {
+            if let Some(s) = stats.as_deref_mut() {
+                s.record_bailout(FastBailoutReason::StorePmpDeny);
+            }
             return None;
         }
     }
@@ -1359,6 +1612,12 @@ fn slow_translate_store(
         let ram_last_incl = ram_base + (ram_4k_len - 1);
         if pmp_bank.is_some() {
             if pa_page >= ram_base && pa_page <= ram_last_incl {
+                if let Some(s) = stats {
+                    s.pmp.mini_tlb_4k_inserts += 1;
+                    if hit.page_shift > 12 {
+                        s.pmp.superpage_4k_span_clips += 1;
+                    }
+                }
                 store_mini[1] = store_mini[0];
                 store_mini[0] = MiniTlbEntry {
                     va_base: vaddr & !0xFFFu64,
@@ -1416,9 +1675,86 @@ impl RiscvCore {
     /// Invalidates any cached pre-decoded basic blocks.
     #[inline]
     pub(crate) fn invalidate_fast_cache(&mut self) {
+        if let Some(stats) = self.fast_stats.as_deref_mut() {
+            stats.record_cache_invalidation(CacheInvalidationReason::Full);
+        }
         if let Some(cache) = self.fast_cache.as_mut() {
             cache.invalidate();
         }
+    }
+
+    pub(crate) fn enable_fast_stats(&mut self) {
+        if self.fast_stats.is_none() {
+            self.fast_stats = Some(Box::new(FastPathStats::new()));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_fast_stats(&self) -> bool {
+        self.fast_stats.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn fast_stats_mut(&mut self) -> Option<&mut FastPathStats> {
+        self.fast_stats.as_deref_mut()
+    }
+
+    pub(crate) fn take_fast_stats(&mut self) -> Option<Box<FastPathStats>> {
+        self.sync_tlb_stats_into_fast_stats();
+        self.fast_stats.take()
+    }
+
+    pub(crate) fn sync_tlb_stats_into_fast_stats(&mut self) {
+        let Some(stats) = self.fast_stats.as_deref_mut() else {
+            return;
+        };
+        if let Some(tlb) = self.software_tlb.as_deref() {
+            let (tlb_stats, overflow_count, overflow_active, peak) = tlb.diag_snapshot();
+            stats.tlb.software_tlb_hits = tlb_stats.hits;
+            stats.tlb.software_tlb_misses = tlb_stats.misses;
+            stats.tlb.software_tlb_admissions = tlb_stats.admissions;
+            stats.tlb.software_tlb_invalidations = tlb_stats.invalidations;
+            stats.tlb.pt_tracking_overflows = overflow_count;
+            stats.tlb.pt_pages_overflow_active = overflow_active;
+            stats.tlb.pt_pages_tracked_peak = peak;
+        }
+    }
+
+    /// Classifies the mutually exclusive primary reason `can_run_fast_batch()`
+    /// rejected admission (checked in the same priority order as the gate).
+    #[cold]
+    pub(crate) fn classify_admission_reject_reason(&mut self) -> AdmissionRejectReason {
+        let reason = if self.state.virtualized {
+            AdmissionRejectReason::Virtualized
+        } else if self.state.effective_data_virtualized() {
+            AdmissionRejectReason::EffectiveDataVirtualizedMprvMpv
+        } else if self.state.csr.sscofpmf_enabled() && (self.state.csr.mcountinhibit() & 0b101) != 0
+        {
+            if let Some(stats) = self.fast_stats.as_deref_mut() {
+                if self.state.csr.has_active_event_fence_hpm() {
+                    stats.secondary_hpm_event_fence_co_occurring += 1;
+                }
+            }
+            AdmissionRejectReason::HpmMcountinhibitCyIr
+        } else if self.state.csr.has_active_hpm_counter() {
+            AdmissionRejectReason::HpmActiveEventFence
+        } else if self.accepted_interrupt().is_some() {
+            AdmissionRejectReason::PendingInterrupt
+        } else if self.observation_demand
+            || self.debug.halted
+            || self.debug.haltreq
+            || self.debug.step
+            || self.verbose
+            || self.debug_word.is_some()
+        {
+            AdmissionRejectReason::ObservationOrDebug
+        } else {
+            AdmissionRejectReason::UnresolvedOrWfiOrOther
+        };
+        if let Some(stats) = self.fast_stats.as_deref_mut() {
+            stats.record_admission_reject(reason);
+        }
+        reason
     }
 
     /// Consumes the one-shot FP retry latch set when the integer fast loop hit
@@ -1450,6 +1786,9 @@ impl RiscvCore {
         record_write: F,
     ) -> FastBatchOutcome {
         if self.physical_permission_checker.is_some() {
+            if let Some(s) = self.fast_stats.as_deref_mut() {
+                s.record_bailout(FastBailoutReason::InternalGuard);
+            }
             return FastBatchOutcome::ZERO;
         }
         // Sync CSR privilege mirror and extension/capability metadata first so any
@@ -1459,6 +1798,9 @@ impl RiscvCore {
         }
         self.sync_csr_extension_metadata();
         if self.state.csr.take_fast_cache_invalidation() {
+            if let Some(s) = self.fast_stats.as_deref_mut() {
+                s.record_cache_invalidation(CacheInvalidationReason::CsrRequested);
+            }
             self.invalidate_fast_cache();
         }
 
@@ -1474,6 +1816,20 @@ impl RiscvCore {
                 .fast_cache
                 .as_deref()
                 .is_some_and(|cache| cache.fp_hint);
+
+        if self.fast_stats.is_some() {
+            return self.run_fast_batch_on_ram_diag(
+                ctx,
+                max_steps,
+                fetch_priv,
+                data_priv,
+                fetch_translated,
+                data_translated,
+                data_pmlen,
+                use_fp_loop,
+                record_write,
+            );
+        }
 
         if data_pmlen != 0 {
             return match (fetch_translated, data_translated, use_fp_loop) {
@@ -1573,20 +1929,159 @@ impl RiscvCore {
 
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn run_fast_batch_on_ram_diag<F: FnMut(u64, usize)>(
+        &mut self,
+        ctx: FastRamSlice<'_>,
+        max_steps: u64,
+        fetch_priv: PrivilegeMode,
+        data_priv: PrivilegeMode,
+        fetch_translated: bool,
+        data_translated: bool,
+        data_pmlen: u8,
+        use_fp_loop: bool,
+        record_write: F,
+    ) -> FastBatchOutcome {
+        if data_pmlen != 0 {
+            return match (fetch_translated, data_translated, use_fp_loop) {
+                (false, false, false) => self
+                    .run_fast_batch_impl::<false, false, false, true, true, _>(
+                        ctx,
+                        max_steps,
+                        fetch_priv,
+                        data_priv,
+                        data_pmlen,
+                        record_write,
+                    ),
+                (false, false, true) => self
+                    .run_fast_batch_impl::<false, false, true, true, true, _>(
+                        ctx,
+                        max_steps,
+                        fetch_priv,
+                        data_priv,
+                        data_pmlen,
+                        record_write,
+                    ),
+                (true, true, false) => self
+                    .run_fast_batch_impl::<true, true, false, true, true, _>(
+                        ctx,
+                        max_steps,
+                        fetch_priv,
+                        data_priv,
+                        data_pmlen,
+                        record_write,
+                    ),
+                (true, true, true) => self.run_fast_batch_impl::<true, true, true, true, true, _>(
+                    ctx,
+                    max_steps,
+                    fetch_priv,
+                    data_priv,
+                    data_pmlen,
+                    record_write,
+                ),
+                (false, true, false) => self
+                    .run_fast_batch_impl::<false, true, false, true, true, _>(
+                        ctx,
+                        max_steps,
+                        fetch_priv,
+                        data_priv,
+                        data_pmlen,
+                        record_write,
+                    ),
+                (false, true, true) => self
+                    .run_fast_batch_impl::<false, true, true, true, true, _>(
+                        ctx,
+                        max_steps,
+                        fetch_priv,
+                        data_priv,
+                        data_pmlen,
+                        record_write,
+                    ),
+                (true, false, _) => {
+                    if let Some(s) = self.fast_stats.as_deref_mut() {
+                        s.record_bailout(FastBailoutReason::InternalGuard);
+                    }
+                    FastBatchOutcome::ZERO
+                }
+            };
+        }
+        match (fetch_translated, data_translated, use_fp_loop) {
+            (false, false, false) => self
+                .run_fast_batch_impl::<false, false, false, false, true, _>(
+                    ctx,
+                    max_steps,
+                    fetch_priv,
+                    data_priv,
+                    0,
+                    record_write,
+                ),
+            (false, false, true) => self.run_fast_batch_impl::<false, false, true, false, true, _>(
+                ctx,
+                max_steps,
+                fetch_priv,
+                data_priv,
+                0,
+                record_write,
+            ),
+            (true, true, false) => self.run_fast_batch_impl::<true, true, false, false, true, _>(
+                ctx,
+                max_steps,
+                fetch_priv,
+                data_priv,
+                0,
+                record_write,
+            ),
+            (true, true, true) => self.run_fast_batch_impl::<true, true, true, false, true, _>(
+                ctx,
+                max_steps,
+                fetch_priv,
+                data_priv,
+                0,
+                record_write,
+            ),
+            (false, true, false) => self.run_fast_batch_impl::<false, true, false, false, true, _>(
+                ctx,
+                max_steps,
+                fetch_priv,
+                data_priv,
+                0,
+                record_write,
+            ),
+            (false, true, true) => self.run_fast_batch_impl::<false, true, true, false, true, _>(
+                ctx,
+                max_steps,
+                fetch_priv,
+                data_priv,
+                0,
+                record_write,
+            ),
+            (true, false, _) => {
+                if let Some(s) = self.fast_stats.as_deref_mut() {
+                    s.record_bailout(FastBailoutReason::InternalGuard);
+                }
+                FastBatchOutcome::ZERO
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
     fn build_fast_block(
         &self,
         cache: &mut FastBlockCache,
         slot_idx: usize,
         fetch_pa: u64,
         ram: &[u8],
+        stats: Option<&mut FastPathStats>,
     ) -> bool {
-        cache.build_block(
+        cache.build_block_inner(
             slot_idx,
             fetch_pa,
             ram,
             &self.decoder,
             self.extensions.as_deref(),
             |d| self.is_illegal_encoding(d),
+            stats,
         )
     }
 
@@ -1599,7 +2094,7 @@ impl RiscvCore {
         data_priv: PrivilegeMode,
         record_write: F,
     ) -> FastBatchOutcome {
-        self.run_fast_batch_impl::<false, false, false, false, _>(
+        self.run_fast_batch_impl::<false, false, false, false, false, _>(
             ctx,
             max_steps,
             fetch_priv,
@@ -1618,7 +2113,7 @@ impl RiscvCore {
         data_priv: PrivilegeMode,
         record_write: F,
     ) -> FastBatchOutcome {
-        self.run_fast_batch_impl::<false, false, true, false, _>(
+        self.run_fast_batch_impl::<false, false, true, false, false, _>(
             ctx,
             max_steps,
             fetch_priv,
@@ -1642,7 +2137,7 @@ impl RiscvCore {
         data_priv: PrivilegeMode,
         record_write: F,
     ) -> FastBatchOutcome {
-        self.run_fast_batch_impl::<FETCH_TRANSLATED, DATA_TRANSLATED, FP_CAPABLE, false, _>(
+        self.run_fast_batch_impl::<FETCH_TRANSLATED, DATA_TRANSLATED, FP_CAPABLE, false, false, _>(
             ctx,
             max_steps,
             fetch_priv,
@@ -1667,7 +2162,7 @@ impl RiscvCore {
         data_pmlen: u8,
         record_write: F,
     ) -> FastBatchOutcome {
-        self.run_fast_batch_impl::<FETCH_TRANSLATED, DATA_TRANSLATED, FP_CAPABLE, true, _>(
+        self.run_fast_batch_impl::<FETCH_TRANSLATED, DATA_TRANSLATED, FP_CAPABLE, true, false, _>(
             ctx,
             max_steps,
             fetch_priv,
@@ -1683,6 +2178,7 @@ impl RiscvCore {
         const DATA_TRANSLATED: bool,
         const FP_CAPABLE: bool,
         const DATA_MASKED: bool,
+        const DIAG: bool,
         F: FnMut(u64, usize),
     >(
         &mut self,
@@ -1705,16 +2201,31 @@ impl RiscvCore {
             .checked_add(1)
             .map_or(ram_len as u64, |max_span| max_span.min(ram_len as u64));
         if max_steps == 0 || effective_ram_len < 8 {
+            if DIAG {
+                if let Some(s) = self.fast_stats.as_deref_mut() {
+                    s.record_bailout(FastBailoutReason::InternalGuard);
+                }
+            }
             return FastBatchOutcome::ZERO;
         }
 
         let (asid, sum, mxr, mut tlb): (u16, bool, bool, Option<Box<SoftwareTlb>>) =
             if FETCH_TRANSLATED || DATA_TRANSLATED {
                 if !self.software_tlb_enabled() {
+                    if DIAG {
+                        if let Some(s) = self.fast_stats.as_deref_mut() {
+                            s.record_bailout(FastBailoutReason::InternalGuard);
+                        }
+                    }
                     return FastBatchOutcome::ZERO;
                 }
                 self.sync_software_tlb_with_ram_gen(ram_write_gen);
                 let Some(tlb) = self.software_tlb.take() else {
+                    if DIAG {
+                        if let Some(s) = self.fast_stats.as_deref_mut() {
+                            s.record_bailout(FastBailoutReason::InternalGuard);
+                        }
+                    }
                     return FastBatchOutcome::ZERO;
                 };
                 let satp = self.state.csr.satp();
@@ -1742,7 +2253,19 @@ impl RiscvCore {
         let mut cache = self.fast_cache.take().unwrap_or_else(|| {
             Box::new(FastBlockCache::new(isa, ram_base, ram_len, ram_write_gen))
         });
+        if DIAG {
+            if let Some(s) = self.fast_stats.as_deref_mut() {
+                if cache.isa != isa || cache.ram_base != ram_base || cache.ram_size != ram_len {
+                    s.record_cache_invalidation(CacheInvalidationReason::ConfigChanged);
+                } else if cache.ram_write_gen != ram_write_gen {
+                    s.record_cache_invalidation(CacheInvalidationReason::WriteGenMismatch);
+                } else if cache.pmp_epoch != pmp_epoch {
+                    s.record_cache_invalidation(CacheInvalidationReason::PmpEpochMismatch);
+                }
+            }
+        }
         cache.ensure_valid(isa, ram_base, ram_len, ram_write_gen, pmp_epoch);
+        let mut diag_stats = if DIAG { self.fast_stats.take() } else { None };
 
         let mut pc = self.state.pc;
         let mut executed: u64 = 0;
@@ -1774,6 +2297,11 @@ impl RiscvCore {
 
         'batch: while executed < max_steps {
             if pc & ialign_mask != 0 {
+                if DIAG {
+                    if let Some(s) = diag_stats.as_deref_mut() {
+                        s.record_bailout(FastBailoutReason::FetchAlign);
+                    }
+                }
                 break;
             }
             let fetch_pa = if FETCH_TRANSLATED {
@@ -1791,6 +2319,11 @@ impl RiscvCore {
                         sum,
                         mxr,
                         &mut fetch_mini,
+                        if DIAG {
+                            diag_stats.as_deref_mut()
+                        } else {
+                            None
+                        },
                     ) else {
                         break;
                     };
@@ -1805,6 +2338,11 @@ impl RiscvCore {
                             fetch_page,
                             fetch_priv,
                             &mut last_bare_fetch_pmp_page,
+                            if DIAG {
+                                diag_stats.as_deref_mut()
+                            } else {
+                                None
+                            },
                         )
                     {
                         break;
@@ -1815,7 +2353,17 @@ impl RiscvCore {
 
             let slot_idx = FastBlockCache::slot_index(fetch_pa);
             if !cache.slot_matches(slot_idx, fetch_pa)
-                && !self.build_fast_block(&mut cache, slot_idx, fetch_pa, ram)
+                && !self.build_fast_block(
+                    &mut cache,
+                    slot_idx,
+                    fetch_pa,
+                    ram,
+                    if DIAG {
+                        diag_stats.as_deref_mut()
+                    } else {
+                        None
+                    },
+                )
             {
                 break;
             }
@@ -1844,6 +2392,14 @@ impl RiscvCore {
                     }
                     break 'batch;
                 }};
+                ($idx:expr, $op:expr, $reason:expr) => {{
+                    if DIAG {
+                        if let Some(s) = diag_stats.as_deref_mut() {
+                            s.record_bailout($reason);
+                        }
+                    }
+                    bail_before_op!($idx, $op);
+                }};
             }
 
             // Translate a load VA -> RAM byte offset. Checks architectural
@@ -1869,7 +2425,7 @@ impl RiscvCore {
                             && (!allow_misaligned
                                 || ((vaddr & 0xFFFu64) + ($align_mask + 1)) > 4096)
                         {
-                            bail_before_op!($idx, $op);
+                            bail_before_op!($idx, $op, FastBailoutReason::LoadAlignOrRam);
                         }
                         let rel0 = vaddr.wrapping_sub(load_mini[0].va_base);
                         if rel0 < load_mini[0].span_len {
@@ -1894,6 +2450,11 @@ impl RiscvCore {
                                     sum,
                                     mxr,
                                     &mut load_mini,
+                                    if DIAG {
+                                        diag_stats.as_deref_mut()
+                                    } else {
+                                        None
+                                    },
                                 ) else {
                                     bail_before_op!($idx, $op);
                                 };
@@ -1902,7 +2463,7 @@ impl RiscvCore {
                         }
                     } else {
                         let Some(off) = vaddr.checked_sub(ram_base) else {
-                            bail_before_op!($idx, $op);
+                            bail_before_op!($idx, $op, FastBailoutReason::LoadAlignOrRam);
                         };
                         if !fast_ram_access_allowed(
                             vaddr,
@@ -1912,7 +2473,7 @@ impl RiscvCore {
                             allow_misaligned,
                             ram_base,
                         ) {
-                            bail_before_op!($idx, $op);
+                            bail_before_op!($idx, $op, FastBailoutReason::LoadAlignOrRam);
                         }
                         if pmp_enabled {
                             let pa_page = vaddr & !0xFFFu64;
@@ -1924,6 +2485,11 @@ impl RiscvCore {
                                     data_priv,
                                     false,
                                     &mut bare_load_pmp_pages,
+                                    if DIAG {
+                                        diag_stats.as_deref_mut()
+                                    } else {
+                                        None
+                                    },
                                 )
                             {
                                 bail_before_op!($idx, $op);
@@ -1968,6 +2534,11 @@ impl RiscvCore {
                                     sum,
                                     mxr,
                                     &mut load_mini,
+                                    if DIAG {
+                                        diag_stats.as_deref_mut()
+                                    } else {
+                                        None
+                                    },
                                 ) else {
                                     bail_before_op!($idx, $op);
                                 };
@@ -1976,10 +2547,10 @@ impl RiscvCore {
                         }
                     } else {
                         let Some(off) = vaddr.checked_sub(ram_base) else {
-                            bail_before_op!($idx, $op);
+                            bail_before_op!($idx, $op, FastBailoutReason::LoadAlignOrRam);
                         };
                         if off > $ram_max {
-                            bail_before_op!($idx, $op);
+                            bail_before_op!($idx, $op, FastBailoutReason::LoadAlignOrRam);
                         }
                         if pmp_enabled {
                             let pa_page = vaddr & !0xFFFu64;
@@ -1991,6 +2562,11 @@ impl RiscvCore {
                                     data_priv,
                                     false,
                                     &mut bare_load_pmp_pages,
+                                    if DIAG {
+                                        diag_stats.as_deref_mut()
+                                    } else {
+                                        None
+                                    },
                                 )
                             {
                                 bail_before_op!($idx, $op);
@@ -2024,7 +2600,7 @@ impl RiscvCore {
                             && (!allow_misaligned
                                 || ((vaddr & 0xFFFu64) + ($align_mask + 1)) > 4096)
                         {
-                            bail_before_op!($idx, $op);
+                            bail_before_op!($idx, $op, FastBailoutReason::StoreAlignOrRam);
                         }
                         let rel0 = vaddr.wrapping_sub(store_mini[0].va_base);
                         if rel0 < store_mini[0].span_len {
@@ -2049,6 +2625,11 @@ impl RiscvCore {
                                     sum,
                                     mxr,
                                     &mut store_mini,
+                                    if DIAG {
+                                        diag_stats.as_deref_mut()
+                                    } else {
+                                        None
+                                    },
                                 ) else {
                                     bail_before_op!($idx, $op);
                                 };
@@ -2057,7 +2638,7 @@ impl RiscvCore {
                         }
                     } else {
                         let Some(off) = vaddr.checked_sub(ram_base) else {
-                            bail_before_op!($idx, $op);
+                            bail_before_op!($idx, $op, FastBailoutReason::StoreAlignOrRam);
                         };
                         if !fast_ram_access_allowed(
                             vaddr,
@@ -2067,7 +2648,7 @@ impl RiscvCore {
                             allow_misaligned,
                             ram_base,
                         ) {
-                            bail_before_op!($idx, $op);
+                            bail_before_op!($idx, $op, FastBailoutReason::StoreAlignOrRam);
                         }
                         if pmp_enabled {
                             let pa_page = vaddr & !0xFFFu64;
@@ -2079,6 +2660,11 @@ impl RiscvCore {
                                     data_priv,
                                     true,
                                     &mut bare_store_pmp_pages,
+                                    if DIAG {
+                                        diag_stats.as_deref_mut()
+                                    } else {
+                                        None
+                                    },
                                 )
                             {
                                 bail_before_op!($idx, $op);
@@ -2123,6 +2709,11 @@ impl RiscvCore {
                                     sum,
                                     mxr,
                                     &mut store_mini,
+                                    if DIAG {
+                                        diag_stats.as_deref_mut()
+                                    } else {
+                                        None
+                                    },
                                 ) else {
                                     bail_before_op!($idx, $op);
                                 };
@@ -2131,10 +2722,10 @@ impl RiscvCore {
                         }
                     } else {
                         let Some(off) = vaddr.checked_sub(ram_base) else {
-                            bail_before_op!($idx, $op);
+                            bail_before_op!($idx, $op, FastBailoutReason::StoreAlignOrRam);
                         };
                         if off > $ram_max {
-                            bail_before_op!($idx, $op);
+                            bail_before_op!($idx, $op, FastBailoutReason::StoreAlignOrRam);
                         }
                         if pmp_enabled {
                             let pa_page = vaddr & !0xFFFu64;
@@ -2146,6 +2737,11 @@ impl RiscvCore {
                                     data_priv,
                                     true,
                                     &mut bare_store_pmp_pages,
+                                    if DIAG {
+                                        diag_stats.as_deref_mut()
+                                    } else {
+                                        None
+                                    },
                                 )
                             {
                                 bail_before_op!($idx, $op);
@@ -2168,6 +2764,17 @@ impl RiscvCore {
                     let smc = cache.page_is_cached(($off >> 12) as usize);
                     let tohost = overlaps_tohost($off, $width, tohost_off);
                     if smc || $pt_write || tohost {
+                        if DIAG {
+                            if let Some(s) = diag_stats.as_deref_mut() {
+                                if tohost {
+                                    s.record_bailout(FastBailoutReason::TohostStore);
+                                } else if smc {
+                                    s.record_bailout(FastBailoutReason::SmcAfterStore);
+                                } else {
+                                    s.record_bailout(FastBailoutReason::PtPageStore);
+                                }
+                            }
+                        }
                         pc = block_pc.wrapping_add($op.pc_offset as u64 + $op.len as u64);
                         executed += ($idx + 1) as u64;
                         last_branch_taken = false;
@@ -2294,7 +2901,7 @@ impl RiscvCore {
                     | FastOpKind::FpCompute
                         if !FP_CAPABLE =>
                     {
-                        bail_before_op!(i, op);
+                        bail_before_op!(i, op, FastBailoutReason::FpNotCapable);
                     }
                     FastOpKind::Flw => {
                         let off = load_ram_off!(i, op, 3, ram_max_4);
@@ -2326,12 +2933,12 @@ impl RiscvCore {
                     }
                     FastOpKind::FpCompute => {
                         if !exec_fp_compute(op, regs, fpr, fcsr, &mut fs_dirty) {
-                            bail_before_op!(i, op);
+                            bail_before_op!(i, op, FastBailoutReason::FpComputeBail);
                         }
                     }
                     FastOpKind::ExtScalar => {
                         let Some(val) = eval_fast_ext_scalar(op.rm, op.imm, r1, r2) else {
-                            bail_before_op!(i, op);
+                            bail_before_op!(i, op, FastBailoutReason::ExtScalarBail);
                         };
                         set_rd!(val);
                     }
@@ -2360,7 +2967,7 @@ impl RiscvCore {
                         if taken {
                             let target = cur_pc.wrapping_add((op.imm as i64) as u64);
                             if target & ialign_mask != 0 {
-                                bail_before_op!(i, op);
+                                bail_before_op!(i, op, FastBailoutReason::JumpTargetMisaligned);
                             }
                             pc = target;
                             last_branch_taken = true;
@@ -2377,7 +2984,7 @@ impl RiscvCore {
                         let cur_pc = block_pc.wrapping_add(op.pc_offset as u64);
                         let target = cur_pc.wrapping_add((op.imm as i64) as u64);
                         if target & ialign_mask != 0 {
-                            bail_before_op!(i, op);
+                            bail_before_op!(i, op, FastBailoutReason::JumpTargetMisaligned);
                         }
                         set_rd!(cur_pc.wrapping_add(op.len as u64));
                         pc = target;
@@ -2391,7 +2998,7 @@ impl RiscvCore {
                         let cur_pc = block_pc.wrapping_add(op.pc_offset as u64);
                         let target = r1.wrapping_add((op.imm as i64) as u64) & !1u64;
                         if target & ialign_mask != 0 {
-                            bail_before_op!(i, op);
+                            bail_before_op!(i, op, FastBailoutReason::JumpTargetMisaligned);
                         }
                         set_rd!(cur_pc.wrapping_add(op.len as u64));
                         pc = target;
@@ -2415,6 +3022,14 @@ impl RiscvCore {
                         invalidate_cache,
                         invalidate_tlb,
                     } => {
+                        if DIAG {
+                            if let Some(s) = diag_stats.as_deref_mut() {
+                                s.extension_calls += 1;
+                                if end_batch {
+                                    s.record_bailout(FastBailoutReason::ExtCallEndBatch);
+                                }
+                            }
+                        }
                         pc = next_pc;
                         last_branch_taken = branch_taken;
                         last_len = len;
@@ -2432,6 +3047,12 @@ impl RiscvCore {
                         }
                     }
                     ExtCallBatchAction::BailBeforeOp => {
+                        if DIAG {
+                            if let Some(s) = diag_stats.as_deref_mut() {
+                                s.extension_call_bailouts += 1;
+                                s.record_bailout(FastBailoutReason::ExtCallBail);
+                            }
+                        }
                         pc = cur_pc;
                         executed += ext_idx_in_block as u64;
                         if ext_idx_in_block > 0 {
@@ -2451,6 +3072,11 @@ impl RiscvCore {
         }
 
         if invalidate_after {
+            if DIAG {
+                if let Some(s) = diag_stats.as_deref_mut() {
+                    s.record_cache_invalidation(CacheInvalidationReason::SmcAfterBatch);
+                }
+            }
             cache.invalidate();
         }
         if touched_pt_page {
@@ -2470,6 +3096,9 @@ impl RiscvCore {
             && (self.state.csr.mstatus() & mstatus::FS != mstatus::FS_OFF)
         {
             cache.fp_retry = true;
+        }
+        if DIAG {
+            self.fast_stats = diag_stats;
         }
         self.fast_cache = Some(cache);
         if let Some(tlb) = tlb {

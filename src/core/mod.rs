@@ -7,6 +7,7 @@ pub mod commits;
 mod debug_mode;
 mod ext_exec;
 pub(crate) mod fast;
+pub(crate) mod fast_stats;
 pub mod observation;
 mod observed_memory;
 pub(crate) mod pmp;
@@ -537,6 +538,8 @@ pub struct RiscvCore {
     current_instruction_length: u8,
     /// Lazy direct-mapped cache of pre-decoded basic blocks for the fast path.
     fast_cache: Option<Box<fast::FastBlockCache>>,
+    /// Opt-in host-side fast-path diagnostic counters (`None` by default).
+    fast_stats: Option<Box<fast_stats::FastPathStats>>,
     /// Native RAM committed-write generation and physical window binding,
     /// present only when the Hart is connected to the native `SimpleMemory`
     /// route (dev-plan D2). Absent on TLM and custom physical-port routes so
@@ -627,6 +630,7 @@ impl RiscvCore {
             isa: crate::isa::IsaProfile::Rv64ima,
             current_instruction_length: 4,
             fast_cache: None,
+            fast_stats: None,
             native_ram_tlb: None,
             native_ram_handle: None,
             software_tlb: None,
@@ -5178,7 +5182,11 @@ impl RiscvCore {
             tlb.note_hart_ram_write(paddr, width, pre_gen, post_gen);
         }
         if let Some(cache) = self.fast_cache.as_deref_mut() {
-            cache.note_hart_ram_write(paddr, width, pre_gen, post_gen);
+            if let Some(reason) = cache.note_hart_ram_write(paddr, width, pre_gen, post_gen) {
+                if let Some(stats) = self.fast_stats.as_deref_mut() {
+                    stats.record_cache_invalidation(reason);
+                }
+            }
         }
     }
 
@@ -5215,14 +5223,18 @@ impl RiscvCore {
             );
         }
         if let Some(cache) = self.fast_cache.as_deref_mut() {
-            cache.note_hart_multi_ram_write(
+            if let Some(reason) = cache.note_hart_multi_ram_write(
                 first_pa,
                 first_len,
                 second_span,
                 writes,
                 pre_gen,
                 post_gen,
-            );
+            ) {
+                if let Some(stats) = self.fast_stats.as_deref_mut() {
+                    stats.record_cache_invalidation(reason);
+                }
+            }
         }
     }
 
@@ -5280,11 +5292,16 @@ impl RiscvCore {
             }
         }
         if let Some(cache) = self.fast_cache.as_deref_mut() {
-            if spans.len() == 1 {
+            let reason = if spans.len() == 1 {
                 let (paddr, len) = spans[0];
-                cache.note_hart_ram_write(paddr, len as u64, pre_gen, post_gen);
+                cache.note_hart_ram_write(paddr, len as u64, pre_gen, post_gen)
             } else {
-                cache.note_hart_ram_write_spans(spans, pre_gen, post_gen);
+                cache.note_hart_ram_write_spans(spans, pre_gen, post_gen)
+            };
+            if let Some(reason) = reason {
+                if let Some(stats) = self.fast_stats.as_deref_mut() {
+                    stats.record_cache_invalidation(reason);
+                }
             }
         }
         ExtStoreTracking::TrackedNativeRam

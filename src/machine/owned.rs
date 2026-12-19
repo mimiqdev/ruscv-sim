@@ -241,6 +241,26 @@ impl OwnedMachine {
         self.step_request(observe, true, false)
     }
 
+    pub(crate) fn enable_fast_stats(&mut self) {
+        self.domain_mut().core.enable_fast_stats();
+    }
+
+    #[inline]
+    pub(crate) fn has_fast_stats(&self) -> bool {
+        self.domain().core.has_fast_stats()
+    }
+
+    #[inline]
+    pub(crate) fn fast_stats_mut(&mut self) -> Option<&mut crate::core::fast_stats::FastPathStats> {
+        self.domain_mut().core.fast_stats_mut()
+    }
+
+    pub(crate) fn take_fast_stats(
+        &mut self,
+    ) -> Option<Box<crate::core::fast_stats::FastPathStats>> {
+        self.domain_mut().core.take_fast_stats()
+    }
+
     /// Batched native-RAM fast execution for observation-off, debugger-free
     /// runs. Admits one Hart lease across the batch and returns a receipt-
     /// bearing [`FastBatchTurn`] that keeps boundary work live until the
@@ -255,6 +275,15 @@ impl OwnedMachine {
             _receipt: None,
         };
         if self.edited || max_steps == 0 || !self.domain().fast_batch_configured() {
+            if self.has_fast_stats() {
+                if !self.edited && max_steps > 0 && !self.domain().core.can_run_fast_batch() {
+                    let _ = self.domain_mut().core.classify_admission_reject_reason();
+                } else if let Some(s) = self.fast_stats_mut() {
+                    s.record_admission_reject(
+                        crate::core::fast_stats::AdmissionRejectReason::UnresolvedOrWfiOrOther,
+                    );
+                }
+            }
             return Ok(zero);
         }
         #[cfg(test)]

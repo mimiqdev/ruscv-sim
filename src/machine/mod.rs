@@ -908,19 +908,53 @@ impl Installed {
         tohost_pa: u64,
     ) -> Result<crate::core::fast::FastBatchOutcome, MachineError> {
         use crate::core::fast::FastBatchOutcome;
+        let stats_active = self.core.has_fast_stats();
+        if stats_active {
+            if let Some(s) = self.core.fast_stats_mut() {
+                s.clear_pending_batch();
+            }
+        }
         #[cfg(test)]
         if self.before_turn.is_some() || self.after_turn_start.is_some() {
+            if stats_active {
+                if let Some(s) = self.core.fast_stats_mut() {
+                    s.record_admission_reject(
+                        crate::core::fast_stats::AdmissionRejectReason::UnresolvedOrWfiOrOther,
+                    );
+                }
+            }
             return Ok(FastBatchOutcome::ZERO);
         }
         if max_steps == 0 || self.quantum != 0 {
+            if stats_active {
+                if let Some(s) = self.core.fast_stats_mut() {
+                    s.record_admission_reject(
+                        crate::core::fast_stats::AdmissionRejectReason::UnresolvedOrWfiOrOther,
+                    );
+                }
+            }
             return Ok(FastBatchOutcome::ZERO);
         }
         let (Some(bus_arc), Some(ram_arc)) =
             (self.platform.native_bus(), self.platform.native_ram())
         else {
+            if stats_active {
+                if let Some(s) = self.core.fast_stats_mut() {
+                    s.record_admission_reject(
+                        crate::core::fast_stats::AdmissionRejectReason::UnresolvedOrWfiOrOther,
+                    );
+                }
+            }
             return Ok(FastBatchOutcome::ZERO);
         };
         if !self.platform.events_empty()? {
+            if stats_active {
+                if let Some(s) = self.core.fast_stats_mut() {
+                    s.record_admission_reject(
+                        crate::core::fast_stats::AdmissionRejectReason::UnresolvedOrWfiOrOther,
+                    );
+                }
+            }
             return Ok(FastBatchOutcome::ZERO);
         }
 
@@ -935,10 +969,18 @@ impl Installed {
         self.core.state_mut().csr.set_seip_external(lines.seip);
 
         if !self.core.can_run_fast_batch() {
+            if stats_active {
+                let _ = self.core.classify_admission_reject_reason();
+            }
             return Ok(FastBatchOutcome::ZERO);
         }
 
-        let mut limit = max_steps.min(4096);
+        let requested_limit = max_steps.min(4096);
+        let mut limit = requested_limit;
+        let mut mtimecmp_capped = false;
+        let mut stimecmp_capped = false;
+        let mut vstimecmp_capped = false;
+        let mut u64_max_capped = false;
         let state = self.core.state();
         // ADR-0004 (2026-12-08 OS Boot amendment): cap a fast batch at each
         // future locally enabled timer compare (`MTIE` -> `mtimecmp`,
@@ -949,28 +991,67 @@ impl Installed {
         if (state.csr.mie() & (1 << 7)) != 0 {
             if let Some(mtimecmp) = bus.mtimecmp() {
                 if mtime < mtimecmp {
-                    limit = limit.min(mtimecmp - mtime);
+                    let delta = mtimecmp - mtime;
+                    if delta < limit {
+                        limit = delta;
+                        mtimecmp_capped = true;
+                    }
                 }
             }
         }
         if state.csr.sstc_enabled() && (state.csr.mie() & (1 << 5)) != 0 {
             let stimecmp = state.csr.stimecmp();
             if mtime < stimecmp {
-                limit = limit.min(stimecmp - mtime);
+                let delta = stimecmp - mtime;
+                if delta < limit {
+                    limit = delta;
+                    stimecmp_capped = true;
+                }
             }
         }
         if state.csr.vsstc_enabled() && (state.csr.mie() & (1 << 6)) != 0 {
             let vtime = mtime.wrapping_add(state.csr.htimedelta());
             let vstimecmp = state.csr.vstimecmp();
             if vtime < vstimecmp {
-                limit = limit.min(vstimecmp - vtime);
+                let delta = vstimecmp - vtime;
+                if delta < limit {
+                    limit = delta;
+                    vstimecmp_capped = true;
+                }
             }
         }
         // Keep `mtime + executed` from wrapping past `u64::MAX` inside a batch.
         if mtime.checked_add(limit).is_none() {
             limit = u64::MAX - mtime;
+            u64_max_capped = true;
+        }
+        if stats_active {
+            if let Some(s) = self.core.fast_stats_mut() {
+                if mtimecmp_capped {
+                    s.timer_caps.mtimecmp += 1;
+                }
+                if stimecmp_capped {
+                    s.timer_caps.stimecmp += 1;
+                }
+                if vstimecmp_capped {
+                    s.timer_caps.vstimecmp += 1;
+                }
+                if u64_max_capped {
+                    s.timer_caps.u64_max += 1;
+                }
+                if limit < requested_limit {
+                    s.mark_timer_clamped();
+                }
+            }
         }
         if limit == 0 {
+            if stats_active {
+                if let Some(s) = self.core.fast_stats_mut() {
+                    s.record_admission_reject(
+                        crate::core::fast_stats::AdmissionRejectReason::UnresolvedOrWfiOrOther,
+                    );
+                }
+            }
             return Ok(FastBatchOutcome::ZERO);
         }
 
@@ -981,6 +1062,7 @@ impl Installed {
 
         let ram = ram_arc.lock().map_err(|_| MachineError::Poisoned)?;
         let core = &mut self.core;
+        let mut rejected_pre_tohost = false;
         let (mut outcome, mut pre_write_gen) =
             ram.with_fast_slice(|slice, track_writes, write_gen, record_write| {
                 // If RAM `tohost` already holds an exit command (e.g. from an
@@ -992,6 +1074,7 @@ impl Installed {
                     let o = off as usize;
                     let existing = u64::from_le_bytes(slice[o..o + 8].try_into().unwrap());
                     if crate::platform::try_extract_exit_code(existing).is_some() {
+                        rejected_pre_tohost = true;
                         return ((FastBatchOutcome::ZERO, write_gen), false);
                     }
                 }
@@ -1009,7 +1092,22 @@ impl Installed {
                 ((out, write_gen), out.wrote_ram)
             });
         drop(ram);
+        if rejected_pre_tohost {
+            if stats_active {
+                if let Some(s) = self.core.fast_stats_mut() {
+                    s.record_admission_reject(
+                        crate::core::fast_stats::AdmissionRejectReason::UnresolvedOrWfiOrOther,
+                    );
+                }
+            }
+            return Ok(FastBatchOutcome::ZERO);
+        }
         if outcome.executed == 0 && self.core.take_fast_fp_retry() {
+            if stats_active {
+                if let Some(s) = self.core.fast_stats_mut() {
+                    s.fp_retries += 1;
+                }
+            }
             (outcome, pre_write_gen) = Self::retry_fast_batch_fp(
                 &mut self.core,
                 &ram_arc,
@@ -1029,6 +1127,12 @@ impl Installed {
         }
 
         if outcome.executed > 0 {
+            if stats_active {
+                let virtualized = self.core.state().virtualized;
+                if let Some(s) = self.core.fast_stats_mut() {
+                    s.record_fast_retired(outcome.executed, virtualized, limit);
+                }
+            }
             bus.advance_mtime_by_wrapping(outcome.executed);
             let next_mtime = bus.mtime();
             let next_lines = bus.machine_interrupt_lines();
@@ -1552,6 +1656,11 @@ impl Installed {
         }
         if self.platform.advance_idle_jump(jump_delta).is_err() {
             return WaitSettlement::NoProgress;
+        }
+        if matches!(settlement, WaitSettlement::Jumped) {
+            if let Some(s) = self.core.fast_stats_mut() {
+                s.record_wfi_idle_jump(jump_delta);
+            }
         }
         // quantum D9: the idle jump is charged as its distance in ticks.
         #[cfg(test)]
