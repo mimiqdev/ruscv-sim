@@ -8,8 +8,8 @@ index 6dba093..1c44182 100644
                  synced |= self.platform.commit_local_time(!synced)?;
 +                // MUTATION: charge the boundary sync into the ISA counters.
 +                for _ in 0..advance {
-+                    self.core.state_mut().csr.increment_mcycle();
-+                    self.core.state_mut().csr.increment_minstret();
++                    self.harts[0].core.state_mut().csr.increment_mcycle();
++                    self.harts[0].core.state_mut().csr.increment_minstret();
 +                }
              }
              // quantum F4: a debug halt of either form ends the turn in a sync,
