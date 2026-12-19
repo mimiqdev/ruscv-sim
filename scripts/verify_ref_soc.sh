@@ -61,6 +61,14 @@ def find_unique_index(lines: list[str], target: str, label: str) -> int:
     require(len(hits) == 1, f"expected exactly 1 {label} line ({target!r}), got {len(hits)}")
     return hits[0]
 
+def find_unique_prefixed(lines: list[str], prefix: str, expected: str, label: str) -> int:
+    hits = [(i, l) for i, l in enumerate(lines) if l.lstrip().startswith(prefix)]
+    require(
+        len(hits) == 1 and hits[0][1] == expected,
+        f"expected exactly 1 {label} line equal to {expected!r}, got {[l for _, l in hits]}",
+    )
+    return hits[0][0]
+
 def find_unique_regex(lines: list[str], pattern: str, label: str) -> tuple[int, re.Match[str]]:
     rx = re.compile(pattern)
     hits = [(i, m) for i, l in enumerate(lines) if (m := rx.fullmatch(l))]
@@ -95,18 +103,19 @@ trace_path = sys.argv[2]
 
 check_common_failures(lines)
 
-exit_idx = find_unique_index(lines, "Exit Code:  0", "Exit Code: 0")
-status_idx = find_unique_index(lines, "Status:     SUCCESS", "Status: SUCCESS")
+exit_idx = find_unique_prefixed(lines, "Exit Code:", "Exit Code:  0", "Exit Code")
+status_idx = find_unique_prefixed(lines, "Status:", "Status:     SUCCESS", "Status")
 require(exit_idx < status_idx, f"Exit Code line ({exit_idx}) must precede Status line ({status_idx})")
 
 # 1. Parse BootROM banners across POR -> SW_RESET -> WDT_RESET (both symbolic AND numeric).
 banner_re = re.compile(
     r"^\[BootROM\] ruscv-ref-soc reset_cause=(POR|SW_RESET|WDT_RESET) \((0x[0-9a-f]+)\) straps=(0x[0-9a-f]+) mtime=(0x[0-9a-f]+)$"
 )
-banner_hits = [(i, m) for i, l in enumerate(lines) if (m := banner_re.match(l))]
+raw_banner_lines = [l for l in lines if "[BootROM] ruscv-ref-soc reset_cause=" in l]
+banner_hits = [(i, m) for i, l in enumerate(lines) if (m := banner_re.fullmatch(l))]
 require(
-    len(banner_hits) == 3,
-    f"expected exactly 3 BootROM banners (POR, SW_RESET, WDT_RESET), got {len(banner_hits)}: {[m.group(0) for _, m in banner_hits]}",
+    len(raw_banner_lines) == 3 and len(banner_hits) == 3,
+    f"expected exactly 3 BootROM banners (POR, SW_RESET, WDT_RESET), got raw={len(raw_banner_lines)} matched={len(banner_hits)}: {raw_banner_lines}",
 )
 banner_idxs = [i for i, _ in banner_hits]
 causes = [(m.group(1), int(m.group(2), 16)) for _, m in banner_hits]
@@ -131,7 +140,8 @@ require(len(hart4_idxs) == 3, f"expected 3 'Platform HART Count : 4' lines, got 
 
 # 2. Locate exact section markers and enforce strict chronological boot ordering.
 b1_idx = find_unique_index(lines, "=== REF-SOC-BOOT1-POR ===", "Boot 1 POR marker")
-b1_cause_idx = find_unique_index(lines, "BOOT1_RESET_CAUSE=0x00000001", "BOOT1_RESET_CAUSE=0x00000001")
+b1_cause_idx = find_unique_prefixed(lines, "BOOT1_RESET_CAUSE=", "BOOT1_RESET_CAUSE=0x00000001", "BOOT1_RESET_CAUSE")
+require(sum(1 for l in lines if l.startswith("BOOT1_MTIME=")) == 1, "expected exactly 1 BOOT1_MTIME= line")
 b1_mt_idx, b1_mt_m = find_unique_regex(lines, r"BOOT1_MTIME=(0x[0-9a-f]+)", "BOOT1_MTIME")
 boot1_linux_mtime = int(b1_mt_m.group(1), 16)
 require(
@@ -147,9 +157,10 @@ i0 = find_unique_index(lines, "=== IRQ-BOOT1-BEGIN ===", "IRQ-BOOT1-BEGIN")
 i1 = find_unique_index(lines, "=== IRQ-BOOT1-END ===", "IRQ-BOOT1-END")
 
 b2_idx = find_unique_index(lines, "=== REF-SOC-BOOT2-SW-RESET ===", "Boot 2 SW_RESET marker")
-b2_cause_idx = find_unique_index(lines, "BOOT2_RESET_CAUSE=0x00000002", "BOOT2_RESET_CAUSE=0x00000002")
+b2_cause_idx = find_unique_prefixed(lines, "BOOT2_RESET_CAUSE=", "BOOT2_RESET_CAUSE=0x00000002", "BOOT2_RESET_CAUSE")
+require(sum(1 for l in lines if l.startswith("BOOT2_MTIME=")) == 1, "expected exactly 1 BOOT2_MTIME= line")
 b2_mt_idx, b2_mt_m = find_unique_regex(lines, r"BOOT2_MTIME=(0x[0-9a-f]+)", "BOOT2_MTIME")
-b2_wdt_idx = find_unique_index(lines, "BOOT2_WDT_ARMED=1", "BOOT2_WDT_ARMED=1")
+b2_wdt_idx = find_unique_prefixed(lines, "BOOT2_WDT_ARMED=", "BOOT2_WDT_ARMED=1", "BOOT2_WDT_ARMED")
 boot2_linux_mtime = int(b2_mt_m.group(1), 16)
 require(
     boot2_linux_mtime > MIN_LINUX_MTIME,
@@ -157,7 +168,8 @@ require(
 )
 
 b3_idx = find_unique_index(lines, "=== REF-SOC-BOOT3-WDT-RESET ===", "Boot 3 WDT_RESET marker")
-b3_cause_idx = find_unique_index(lines, "BOOT3_RESET_CAUSE=0x00000003", "BOOT3_RESET_CAUSE=0x00000003")
+b3_cause_idx = find_unique_prefixed(lines, "BOOT3_RESET_CAUSE=", "BOOT3_RESET_CAUSE=0x00000003", "BOOT3_RESET_CAUSE")
+require(sum(1 for l in lines if l.startswith("BOOT3_MTIME=")) == 1, "expected exactly 1 BOOT3_MTIME= line")
 b3_mt_idx, b3_mt_m = find_unique_regex(lines, r"BOOT3_MTIME=(0x[0-9a-f]+)", "BOOT3_MTIME")
 poff_idx = find_unique_index(lines, "=== REF-SOC-POWEROFF ===", "REF-SOC-POWEROFF")
 boot3_linux_mtime = int(b3_mt_m.group(1), 16)
@@ -299,6 +311,7 @@ if trace_path:
     for idx, rec in enumerate(records):
         require(rec.get("device") == "crg-syscon", f"trace record {idx} device != 'crg-syscon': {rec}")
         require(rec.get("status") == "Ok", f"trace record {idx} status != 'Ok': {rec}")
+        require(rec.get("access") in ("Read", "Write"), f"trace record {idx} unexpected access kind: {rec}")
         seq = rec.get("seq")
         vt = rec.get("virtual_time")
         mt = rec.get("mtime")
@@ -356,49 +369,45 @@ if trace_path:
         f"trace userspace RESET_CAUSE read sequence {user_read_causes} != [1, 2, 3]",
     )
 
-    reboot_writes = [
+    # Exhaustively bind ALL non-hart-window crg-syscon writes (offset < 0x100):
+    # rejects unexpected WDT_LOAD_HI (0x2c), WDT_KICK (0x30), RESET_CAUSE clear (0xc),
+    # WDT disarm/duplicate writes, 32-bit partial WDT_LOAD writes, or extra syscon writes.
+    non_hart_writes = [
         rec for rec in records
-        if rec.get("offset") == "0x4"
-        and rec.get("access") == "Write"
-        and int(rec["value"], 16) == 0x7777
+        if rec.get("access") == "Write"
+        and int(rec["offset"], 16) < 0x100
     ]
-    require(len(reboot_writes) == 1, f"expected 1 SYSCON_REBOOT (0x7777) write in trace, got {len(reboot_writes)}")
-
-    wdt_load_writes = [
-        rec for rec in records
-        if rec.get("offset") == "0x28"
-        and rec.get("access") == "Write"
-    ]
-    require(len(wdt_load_writes) == 1, f"expected 1 WDT_LOAD write in trace, got {len(wdt_load_writes)}")
-    wdt_load_val = int(wdt_load_writes[0]["value"], 16)
+    require(
+        len(non_hart_writes) == 4,
+        f"expected exactly 4 non-hart crg-syscon writes (SYSCON_REBOOT, WDT_LOAD, WDT_CTRL, SYSCON_POWEROFF), "
+        f"got {len(non_hart_writes)}: {non_hart_writes}",
+    )
+    w_reb, w_wdt_load, w_wdt, w_poff = non_hart_writes
+    require(
+        w_reb.get("offset") == "0x4" and w_reb.get("width") == 4 and int(w_reb["value"], 16) == 0x7777,
+        f"unexpected Boot 1 SYSCON_REBOOT write: {w_reb}",
+    )
+    require(
+        w_wdt_load.get("offset") == "0x28" and w_wdt_load.get("width") == 8,
+        f"unexpected Boot 2 WDT_LOAD write: {w_wdt_load}",
+    )
+    wdt_load_val = int(w_wdt_load["value"], 16)
     require(
         wdt_load_val == EXPECTED_WDT_LOAD,
         f"unexpected WDT_LOAD value in trace: {wdt_load_val} != {EXPECTED_WDT_LOAD}",
     )
-
-    wdt_enable_writes = [
-        rec for rec in records
-        if rec.get("offset") == "0x20"
-        and rec.get("access") == "Write"
-        and (int(rec["value"], 16) & 1) == 1
-    ]
-    require(len(wdt_enable_writes) == 1, f"expected 1 WDT_CTRL enable write in trace, got {len(wdt_enable_writes)}")
-
-    poweroff_writes = [
-        rec for rec in records
-        if rec.get("offset") == "0x0"
-        and rec.get("access") == "Write"
-        and int(rec["value"], 16) == 0x5555
-    ]
-    require(len(poweroff_writes) == 1, f"expected 1 SYSCON_POWEROFF (0x5555) write in trace, got {len(poweroff_writes)}")
+    require(
+        w_wdt.get("offset") == "0x20" and w_wdt.get("width") == 4 and int(w_wdt["value"], 16) == 1,
+        f"unexpected Boot 2 WDT_CTRL enable write: {w_wdt}",
+    )
+    require(
+        w_poff.get("offset") == "0x0" and w_poff.get("width") == 4 and int(w_poff["value"], 16) == 0x5555,
+        f"unexpected Boot 3 SYSCON_POWEROFF write: {w_poff}",
+    )
 
     r1, r2, r3 = rom_cause_reads
     s1, s2, s3 = rom_strap_reads
     u1, u2, u3 = user_cause_reads
-    w_reb = reboot_writes[0]
-    w_wdt_load = wdt_load_writes[0]
-    w_wdt = wdt_enable_writes[0]
-    w_poff = poweroff_writes[0]
 
     seq_chain = [
         r1["seq"], s1["seq"], u1["seq"], w_reb["seq"],
@@ -554,13 +563,19 @@ require(int(rm.group(1)) == dma_virq, f"replay DMA virq mismatch: row={rm.group(
 counts = [int(rm.group(g)) for g in (2, 3, 4, 5)]
 require(sum(counts) >= 3, f"replay ruscv-ref-dma IRQ sum < 3: {counts}")
 
-exit_hits = [i for i, l in enumerate(lines) if l == "Exit Code:  0"]
-status_hits = [i for i, l in enumerate(lines) if l == "Status:     SUCCESS"]
-require(len(exit_hits) == 1, f"expected 1 'Exit Code:  0' line in replay log, got {len(exit_hits)}")
-require(len(status_hits) == 1, f"expected 1 'Status:     SUCCESS' line in replay log, got {len(status_hits)}")
+exit_hits = [(i, l) for i, l in enumerate(lines) if l.lstrip().startswith("Exit Code:")]
+status_hits = [(i, l) for i, l in enumerate(lines) if l.lstrip().startswith("Status:")]
 require(
-    cause_idx < selftest_idx < row_idx < verified_idx < exit_hits[0] < status_hits[0],
-    f"replay log markers out of order: cause={cause_idx} selftest={selftest_idx} irq={row_idx} verified={verified_idx} exit={exit_hits[0]} status={status_hits[0]}",
+    len(exit_hits) == 1 and exit_hits[0][1] == "Exit Code:  0",
+    f"expected exactly 1 'Exit Code:' line equal to 'Exit Code:  0', got {[l for _, l in exit_hits]}",
+)
+require(
+    len(status_hits) == 1 and status_hits[0][1] == "Status:     SUCCESS",
+    f"expected exactly 1 'Status:' line equal to 'Status:     SUCCESS', got {[l for _, l in status_hits]}",
+)
+require(
+    cause_idx < selftest_idx < row_idx < verified_idx < exit_hits[0][0] < status_hits[0][0],
+    f"replay log markers out of order: cause={cause_idx} selftest={selftest_idx} irq={row_idx} verified={verified_idx} exit={exit_hits[0][0]} status={status_hits[0][0]}",
 )
 PY
 }
