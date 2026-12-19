@@ -1094,6 +1094,11 @@ fn guest_turn_window_audit() -> Vec<(&'static str, &'static str, usize)> {
             0,
         ),
         (
+            "platform/ref_soc_devices.rs",
+            include_str!("../platform/ref_soc_devices.rs"),
+            0,
+        ),
+        (
             "platform/region.rs",
             include_str!("../platform/region.rs"),
             0,

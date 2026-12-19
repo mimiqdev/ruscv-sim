@@ -6,10 +6,14 @@ use clap::{Parser, Subcommand};
 use ruscv_sim::elf::LoadImage;
 use ruscv_sim::ext::rvv::{is_valid_vlen, RvvFeatures, RVV_DEFAULT_VLEN};
 use ruscv_sim::machine::{
-    check_record_path_no_alias, BootBlob, BootRegs, FwDynamicInfo, MachineConfig, PlatformKind,
-    VirtioBlkBackend, VirtioBlkConfig, MAX_SMP_HARTS,
+    check_output_path_no_alias, check_record_path_no_alias, open_output_file_no_alias, BootBlob,
+    BootRegs, FwDynamicInfo, MachineConfig, PlatformKind, VirtioBlkBackend, VirtioBlkConfig,
+    MAX_SMP_HARTS,
 };
-use ruscv_sim::platform::{FileMmioTraceSink, MmioTraceFilter};
+use ruscv_sim::platform::{
+    BoardDescriptor, FileMmioTraceSink, MmioTraceFilter, REF_SOC_BOOT_FLASH_SIZE,
+    REF_SOC_BOOT_ROM_SIZE, REF_SOC_RAM_BASE,
+};
 use ruscv_sim::{
     load_and_run_file_with_debug_isa, load_and_run_file_with_isa,
     load_and_run_image_with_config_and_stats, ExecutionResult, IsaProfile, MaxPagingMode,
@@ -79,9 +83,28 @@ enum Commands {
         after_help = "Additional opt-in ISA profiles accepted by --isa: `rva23-scalar` (RVA23 non-vector scalar extensions), `rva23u64` (RVA23U64 full profile: rva23-scalar + RVV 1.0 VLEN=128 + Zvbb + Zvfhmin + Supm + Sv57), `rva23s64` (RVA23S64 supervisor/hypervisor preset: rva23u64 + Sv57 + PMP(16) + Svinval + Svnapot + Smstateen/Ssstateen + Sscofpmf + H + Sha + Svade; Svadu is opt-in)."
     )]
     Run {
-        /// Path to the ELF file to execute
+        /// Path to the ELF file to execute (optional when `--board ruscv-ref-soc --bootrom <FILE>` is supplied)
         #[arg(value_name = "ELF_FILE")]
-        elf: PathBuf,
+        elf: Option<PathBuf>,
+
+        /// Built-in board topology: `ruscv-virt` (default) or `ruscv-ref-soc`
+        #[arg(long, value_name = "BOARD", default_value = "ruscv-virt")]
+        board: BoardArg,
+
+        /// Executable read-only BootRom image (`<= 64 KiB`, mapped at `0x0001_0000`).
+        /// Required for `--board ruscv-ref-soc`; disallowed on `--board ruscv-virt`.
+        #[arg(long, value_name = "FILE")]
+        bootrom: Option<PathBuf>,
+
+        /// Read-only BootFlash image (`<= 32 MiB`, mapped at `0x2000_0000`).
+        /// Only valid with `--board ruscv-ref-soc`.
+        #[arg(long = "boot-flash", value_name = "FILE")]
+        boot_flash: Option<PathBuf>,
+
+        /// Read-only 64-bit boot-mode straps exposed by `CrgSyscon` (decimal or `0x` hex).
+        /// Only valid with `--board ruscv-ref-soc`.
+        #[arg(long = "boot-straps", value_name = "U64", value_parser = parse_addr)]
+        boot_straps: Option<u64>,
 
         /// Maximum number of cycles to execute
         #[arg(short, long, value_name = "CYCLES")]
@@ -353,6 +376,26 @@ enum Commands {
     },
 }
 
+/// Approved `--board` names (ADR-0006 §6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoardArg {
+    RuscvVirt,
+    RuscvRefSoc,
+}
+
+impl std::str::FromStr for BoardArg {
+    type Err = String;
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        match name {
+            "ruscv-virt" => Ok(Self::RuscvVirt),
+            "ruscv-ref-soc" => Ok(Self::RuscvRefSoc),
+            other => Err(format!(
+                "invalid board '{other}': expected ruscv-virt or ruscv-ref-soc"
+            )),
+        }
+    }
+}
+
 /// Approved `--transport` names (dev-plan D2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TransportArg {
@@ -452,6 +495,10 @@ fn main() {
     match args.command {
         Commands::Run {
             elf,
+            board,
+            bootrom,
+            boot_flash,
+            boot_straps,
             max_cycles,
             tohost,
             verbose,
@@ -500,6 +547,33 @@ fn main() {
             record_inputs,
             replay_inputs,
         } => {
+            if board == BoardArg::RuscvVirt {
+                if elf.is_none() {
+                    eprintln!("error: ELF_FILE is required for --board ruscv-virt");
+                    std::process::exit(2);
+                }
+                if bootrom.is_some() || boot_flash.is_some() || boot_straps.is_some() {
+                    eprintln!(
+                        "error: --bootrom, --boot-flash, and --boot-straps are only valid with --board ruscv-ref-soc"
+                    );
+                    std::process::exit(2);
+                }
+            } else {
+                if bootrom.is_none() {
+                    eprintln!("error: --board ruscv-ref-soc requires --bootrom <FILE>");
+                    std::process::exit(2);
+                }
+                if transport == TransportArg::Tlm {
+                    eprintln!(
+                        "error: --board ruscv-ref-soc requires --transport native (TLM-2.0 is ruscv-virt single-hart only)"
+                    );
+                    std::process::exit(2);
+                }
+                if elf.is_none() && raw {
+                    eprintln!("error: --raw requires a positional input file");
+                    std::process::exit(2);
+                }
+            }
             if cpus == 0 || cpus as usize > MAX_SMP_HARTS {
                 eprintln!("error: invalid --cpus '{cpus}': expected 1..={MAX_SMP_HARTS}");
                 std::process::exit(2);
@@ -617,6 +691,7 @@ fn main() {
 
             if verbose {
                 eprintln!("Loading ELF file: {:?}", elf);
+                eprintln!("Board: {:?}", board);
                 eprintln!("Max cycles: {:?}", max_cycles);
                 eprintln!("Tohost address: 0x{:016x}", tohost.unwrap_or(0));
                 if let Some(ref path) = log_commits {
@@ -643,8 +718,12 @@ fn main() {
             }
 
             match run_elf(
-                &elf,
+                elf.as_deref(),
                 RunOptions {
+                    board,
+                    bootrom,
+                    boot_flash,
+                    boot_straps: boot_straps.unwrap_or(0),
                     max_cycles,
                     tohost,
                     log_commits,
@@ -720,6 +799,10 @@ fn main() {
 
 /// Optional run knobs beyond the ELF path.
 struct RunOptions {
+    board: BoardArg,
+    bootrom: Option<PathBuf>,
+    boot_flash: Option<PathBuf>,
+    boot_straps: u64,
     max_cycles: Option<u64>,
     tohost: Option<u64>,
     log_commits: Option<PathBuf>,
@@ -821,33 +904,60 @@ fn default_free_high_blob_addr(
         .or_else(|| find_free_high_addr_aligned(ram_base, ram_end, len, occupied, 8))
 }
 
-fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionResult, String> {
-    let cli_forbidden_inputs: Vec<PathBuf> = if options.record_inputs.is_some() {
-        let mut paths = vec![elf_path.to_path_buf()];
-        if let Some(ref p) = options.dtb {
-            paths.push(p.clone());
-        }
-        if let Some(ref p) = options.initrd {
-            paths.push(p.clone());
-        }
-        if let Some(ref p) = options.kernel {
-            paths.push(p.clone());
-        }
-        if let Some(ref p) = options.disk {
-            paths.push(p.clone());
-        }
-        paths
-    } else {
-        Vec::new()
-    };
-    if let Some(ref record_path) = options.record_inputs {
+fn run_elf(
+    elf_path: Option<&std::path::Path>,
+    options: RunOptions,
+) -> Result<ExecutionResult, String> {
+    let cli_forbidden_inputs: Vec<PathBuf> =
+        if options.record_inputs.is_some() || options.trace_mmio.is_some() {
+            let mut paths = Vec::new();
+            if let Some(p) = elf_path {
+                paths.push(p.to_path_buf());
+            }
+            if let Some(ref p) = options.bootrom {
+                paths.push(p.clone());
+            }
+            if let Some(ref p) = options.boot_flash {
+                paths.push(p.clone());
+            }
+            if let Some(ref p) = options.dtb {
+                paths.push(p.clone());
+            }
+            if let Some(ref p) = options.initrd {
+                paths.push(p.clone());
+            }
+            if let Some(ref p) = options.kernel {
+                paths.push(p.clone());
+            }
+            if let Some(ref p) = options.disk {
+                paths.push(p.clone());
+            }
+            if let Some(ref p) = options.replay_inputs {
+                paths.push(p.clone());
+            }
+            paths
+        } else {
+            Vec::new()
+        };
+    if !cli_forbidden_inputs.is_empty() {
         let input_paths: Vec<&std::path::Path> = cli_forbidden_inputs
             .iter()
             .map(std::path::PathBuf::as_path)
             .collect();
-        check_record_path_no_alias(record_path, &input_paths).map_err(|e| e.to_string())?;
+        if let Some(ref record_path) = options.record_inputs {
+            check_record_path_no_alias(record_path, &input_paths).map_err(|e| e.to_string())?;
+        }
+        if let Some(ref trace_path) = options.trace_mmio {
+            check_output_path_no_alias("--trace-mmio", trace_path, &input_paths)
+                .map_err(|e| e.to_string())?;
+        }
     }
-    let path = elf_path.to_str().unwrap();
+    if let (Some(ref record_path), Some(ref trace_path)) =
+        (&options.record_inputs, &options.trace_mmio)
+    {
+        check_output_path_no_alias("--trace-mmio", trace_path, &[record_path.as_path()])
+            .map_err(|e| e.to_string())?;
+    }
     let has_boot_options = options.ram_size.is_some()
         || options.dtb.is_some()
         || options.kernel.is_some()
@@ -856,7 +966,8 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
         || options.raw
         || options.disk.is_some();
 
-    if options.transport == TransportArg::Native
+    if options.board == BoardArg::RuscvVirt
+        && options.transport == TransportArg::Native
         && !has_boot_options
         && !options.rvv
         && options.vlen == RVV_DEFAULT_VLEN
@@ -880,6 +991,10 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
         && options.record_inputs.is_none()
         && options.replay_inputs.is_none()
     {
+        let path = elf_path
+            .ok_or_else(|| "ELF_FILE is required for --board ruscv-virt".to_string())?
+            .to_str()
+            .unwrap();
         return match options.rbb_port {
             Some(port) => load_and_run_file_with_debug_isa(
                 path,
@@ -903,6 +1018,43 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
     }
 
     let mut config = MachineConfig::new(PlatformKind::Native);
+    if options.board == BoardArg::RuscvRefSoc {
+        let rom_path = options
+            .bootrom
+            .as_ref()
+            .ok_or_else(|| "--board ruscv-ref-soc requires --bootrom <FILE>".to_string())?;
+        let rom_bytes = std::fs::read(rom_path)
+            .map_err(|e| format!("Failed to read --bootrom '{}': {e}", rom_path.display()))?;
+        if rom_bytes.len() > REF_SOC_BOOT_ROM_SIZE {
+            return Err(format!(
+                "BootRom '{}' size {} bytes exceeds {REF_SOC_BOOT_ROM_SIZE}-byte window",
+                rom_path.display(),
+                rom_bytes.len()
+            ));
+        }
+        let flash_bytes = match options.boot_flash {
+            Some(ref flash_path) => {
+                let bytes = std::fs::read(flash_path).map_err(|e| {
+                    format!(
+                        "Failed to read --boot-flash '{}': {e}",
+                        flash_path.display()
+                    )
+                })?;
+                if bytes.len() > REF_SOC_BOOT_FLASH_SIZE {
+                    return Err(format!(
+                        "BootFlash '{}' size {} bytes exceeds {REF_SOC_BOOT_FLASH_SIZE}-byte window",
+                        flash_path.display(),
+                        bytes.len()
+                    ));
+                }
+                Some(Arc::from(bytes))
+            }
+            None => None,
+        };
+        let board_desc =
+            BoardDescriptor::ruscv_ref_soc(Arc::from(rom_bytes), flash_bytes, options.boot_straps)?;
+        config = config.with_board(board_desc);
+    }
     config.isa = options.isa;
     config.max_paging_mode = options.max_paging;
     config.pmp_entries = options.pmp_entries;
@@ -939,14 +1091,18 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
     config.record_forbidden_inputs = cli_forbidden_inputs;
     config.replay_inputs = options.replay_inputs;
     let trace_sink = if let Some(ref trace_path) = options.trace_mmio {
-        let sink = Arc::new(
-            FileMmioTraceSink::create(trace_path, MmioTraceFilter::All).map_err(|e| {
-                format!(
-                    "Failed to create MMIO trace file '{}': {e}",
-                    trace_path.display()
-                )
-            })?,
-        );
+        let mut input_paths: Vec<&std::path::Path> = config
+            .record_forbidden_inputs
+            .iter()
+            .map(std::path::PathBuf::as_path)
+            .collect();
+        if let Some(ref record_path) = config.record_inputs {
+            input_paths.push(record_path.as_path());
+        }
+        let file = open_output_file_no_alias("--trace-mmio", trace_path, &input_paths)
+            .map_err(|e| e.to_string())?;
+        config.record_forbidden_inputs.push(trace_path.clone());
+        let sink = Arc::new(FileMmioTraceSink::from_file(file, MmioTraceFilter::All));
         config.mmio_trace = Some(sink.clone());
         Some((trace_path.clone(), sink))
     } else {
@@ -980,24 +1136,34 @@ fn run_elf(elf_path: &std::path::Path, options: RunOptions) -> Result<ExecutionR
         });
     }
 
-    let file_bytes =
-        std::fs::read(elf_path).map_err(|e| format!("Failed to read input image: {e}"))?;
-    let image = Arc::new(if options.raw {
-        let base = options.load_addr.unwrap_or(0x8000_0000);
-        LoadImage::from_raw_binary(base, base, &file_bytes)
-            .map_err(|e| format!("Failed to load raw binary: {e}"))?
-    } else {
-        LoadImage::parse(&file_bytes).map_err(|e| format!("Failed to parse ELF file: {e}"))?
+    let image = Arc::new(match elf_path {
+        Some(path) => {
+            let file_bytes =
+                std::fs::read(path).map_err(|e| format!("Failed to read input image: {e}"))?;
+            if options.raw {
+                let base = options.load_addr.unwrap_or(REF_SOC_RAM_BASE);
+                LoadImage::from_raw_binary(base, base, &file_bytes)
+                    .map_err(|e| format!("Failed to load raw binary: {e}"))?
+            } else {
+                LoadImage::parse(&file_bytes)
+                    .map_err(|e| format!("Failed to parse ELF file: {e}"))?
+            }
+        }
+        None => LoadImage::empty_at(REF_SOC_RAM_BASE),
     });
 
-    if options.ram_size.is_some()
+    if options.board == BoardArg::RuscvRefSoc
+        || options.ram_size.is_some()
         || options.dtb.is_some()
         || options.kernel.is_some()
         || options.initrd.is_some()
         || options.raw
         || options.fw_dynamic_info
     {
-        let ram_base = image.base_addr();
+        let ram_base = config
+            .board
+            .fixed_ram_base()
+            .unwrap_or_else(|| image.base_addr());
         let default_os_ram = (128usize * 1024 * 1024).max(image.memory_size());
         let ram_size = match options.ram_size {
             Some(explicit) => explicit,

@@ -66,10 +66,11 @@ pub use hart_amods::{AmoArithmeticError, AmoOperation};
 pub use isa::{InvalidPmpEntriesError, IsaProfile, MaxPagingMode, PmpEntries};
 pub use jtag::{BitbangReply, DmiBus, DmiFault, JtagDtm, RemoteBitbangConfig, TapState};
 pub use machine::{
-    check_record_path_no_alias, BootBlob, BootRegs, DebugPort, FwDynamicInfo, ReplayEvent,
-    ReplayHeader, ReplayPayload, SecondaryHartResetPolicy, VirtioBlkBackend, VirtioBlkConfig,
-    OPENSBI_FW_DYNAMIC_INFO_MAGIC, OPENSBI_FW_DYNAMIC_INFO_VERSION, REPLAY_FORMAT_VERSION,
-    REPLAY_SOURCE_EXTERNAL_IRQ, REPLAY_SOURCE_FROMHOST, REPLAY_SOURCE_UART_RX,
+    check_output_path_no_alias, check_record_path_no_alias, open_output_file_no_alias, BootBlob,
+    BootRegs, DebugPort, FwDynamicInfo, ReplayEvent, ReplayHeader, ReplayPayload,
+    SecondaryHartResetPolicy, VirtioBlkBackend, VirtioBlkConfig, OPENSBI_FW_DYNAMIC_INFO_MAGIC,
+    OPENSBI_FW_DYNAMIC_INFO_VERSION, REPLAY_FORMAT_VERSION, REPLAY_SOURCE_EXTERNAL_IRQ,
+    REPLAY_SOURCE_FROMHOST, REPLAY_SOURCE_UART_RX,
 };
 pub use memory::{MemoryError, MemoryInterface, SimpleMemory};
 pub use mmu::{AccessType, MmuError, Satp, TranslationMode};
@@ -90,12 +91,21 @@ pub use physical::{
     ValidatedPhysicalAccess, MAX_COMMITTED_WRITE_SNAPSHOT_BYTES, MAX_PHYSICAL_ACCESS_BYTES,
 };
 pub use platform::{
-    AddressMap, AddressMapError, AddressRegion, BoardDescriptor, BoardDeviceRegistration,
-    BusAccessContext, DmaPolicy, DmaPort, FileMmioTraceSink, HartControlAction, IrqBinding,
-    MmioAperture, MmioDevice, MmioDeviceFactory, MmioTraceAccess, MmioTraceFilter, MmioTraceRecord,
-    MmioTraceResult, MmioTraceSink, MmioWarning, PlatformEvent, PresentedInterruptLines,
-    QuantumLedger, RegionKind, RegionRange, ResetKind, SysconAction, SystemBus, SystemBusConfig,
-    MAX_DMA_CHUNK_BYTES, RUSCV_VIRT_BOARD_ID, SYSCON_FINISHER_FAIL, SYSCON_FINISHER_PASS,
+    crg_reg, ieee_crc32, ref_dma_reg, reset_cause, AddressMap, AddressMapError, AddressRegion,
+    BoardDescriptor, BoardDeviceRegistration, BootFlash, BootFlashHeader, BootRom,
+    BusAccessContext, CrgSyscon, DmaPolicy, DmaPort, FileMmioTraceSink, HartControlAction,
+    IrqBinding, MmioAperture, MmioDevice, MmioDeviceFactory, MmioTraceAccess, MmioTraceFilter,
+    MmioTraceRecord, MmioTraceResult, MmioTraceSink, MmioWarning, PlatformEvent,
+    PresentedInterruptLines, QuantumLedger, RefDmaAccel, RegionKind, RegionRange, ResetKind,
+    SysconAction, SystemBus, SystemBusConfig, MAX_DMA_CHUNK_BYTES, REF_SOC_BOOT_FLASH_BASE,
+    REF_SOC_BOOT_FLASH_HEADER_MAGIC, REF_SOC_BOOT_FLASH_HEADER_SIZE,
+    REF_SOC_BOOT_FLASH_HEADER_VERSION, REF_SOC_BOOT_FLASH_SIZE, REF_SOC_BOOT_ROM_BASE,
+    REF_SOC_BOOT_ROM_SIZE, REF_SOC_CLINT_BASE, REF_SOC_CLINT_SIZE, REF_SOC_CRG_SYSCON_BASE,
+    REF_SOC_CRG_SYSCON_SIZE, REF_SOC_DEFAULT_KERNEL_LOAD_OFFSET, REF_SOC_DMA_BASE,
+    REF_SOC_DMA_SIZE, REF_SOC_PLIC_BASE, REF_SOC_PLIC_DMA_SOURCE, REF_SOC_PLIC_NUM_SOURCES,
+    REF_SOC_PLIC_SIZE, REF_SOC_PLIC_UART_SOURCE, REF_SOC_PLIC_VIRTIO_BLK_SOURCE, REF_SOC_RAM_BASE,
+    REF_SOC_UART_BASE, REF_SOC_UART_SIZE, REF_SOC_VIRTIO_BLK_BASE, REF_SOC_VIRTIO_BLK_SIZE,
+    RUSCV_REF_SOC_BOARD_ID, RUSCV_VIRT_BOARD_ID, SYSCON_FINISHER_FAIL, SYSCON_FINISHER_PASS,
     SYSCON_FINISHER_RESET, SYSTEM_BUS_CLINT_BASE, SYSTEM_BUS_CLINT_SIZE, SYSTEM_BUS_HTIF_BASE,
     SYSTEM_BUS_HTIF_SIZE, SYSTEM_BUS_PLIC_BASE, SYSTEM_BUS_PLIC_GATEWAY,
     SYSTEM_BUS_PLIC_NUM_SOURCES, SYSTEM_BUS_PLIC_SIZE, SYSTEM_BUS_PLIC_UART_SOURCE,

@@ -16,8 +16,9 @@ pub(crate) use owned::OwnedMachine;
 #[cfg(test)]
 pub(crate) use owned::SignalOperation;
 pub use replay::{
-    check_record_path_no_alias, ReplayEvent, ReplayHeader, ReplayPayload, REPLAY_FORMAT_VERSION,
-    REPLAY_SOURCE_EXTERNAL_IRQ, REPLAY_SOURCE_FROMHOST, REPLAY_SOURCE_UART_RX,
+    check_output_path_no_alias, check_record_path_no_alias, open_output_file_no_alias, ReplayEvent,
+    ReplayHeader, ReplayPayload, REPLAY_FORMAT_VERSION, REPLAY_SOURCE_EXTERNAL_IRQ,
+    REPLAY_SOURCE_FROMHOST, REPLAY_SOURCE_UART_RX,
 };
 
 use crate::blocking::{DeviceTargets, TickPeriod, Transport};
@@ -31,6 +32,7 @@ use crate::peripherals::uart16550::UartInspection;
 use crate::physical::PhysicalBackendError;
 pub use crate::platform::{
     BoardDescriptor, HartControlAction, MmioTraceSink, PlatformEvent, ResetKind,
+    SecondaryHartResetPolicy,
 };
 use admission::{lock, Admission, Gate, Lease};
 pub use admission::{Lifecycle, WorkCounts};
@@ -129,17 +131,6 @@ impl FwDynamicInfo {
             bytes: self.to_bytes().to_vec(),
         }
     }
-}
-
-/// Reset lifecycle policy for secondary harts `1..num_harts` (ADR-0006 §3.3.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SecondaryHartResetPolicy {
-    /// All harts enter `HartLifecycle::Running` at reset (default for `ruscv-virt`).
-    #[default]
-    AllRunnableAtReset,
-    /// Hart `0` enters `Running`; harts `1..num_harts` enter `Parked` until
-    /// released by `PlatformEvent::HartControl(HartControlAction::Start { .. })`.
-    SecondaryParkedAtReset,
 }
 
 /// Per-hart scheduling lifecycle state (ADR-0006 §3.3).
@@ -405,8 +396,14 @@ impl MachineConfig {
         self
     }
 
-    /// Selects a declarative [`BoardDescriptor`] (`ruscv-virt` or custom board).
+    /// Selects a declarative [`BoardDescriptor`] (`ruscv-virt`, `ruscv-ref-soc`, or custom board).
+    ///
+    /// Applies the board's declared default `secondary_hart_reset_policy` when
+    /// explicitly set (including built-in `ruscv-virt` and `ruscv-ref-soc`).
     pub fn with_board(mut self, board: BoardDescriptor) -> Self {
+        if board.has_explicit_reset_policy() {
+            self.secondary_hart_reset_policy = board.secondary_hart_reset_policy();
+        }
         self.board = board;
         self
     }
@@ -1016,6 +1013,11 @@ struct Installed {
     diagnostics_enabled: bool,
     /// Whether a non-`ruscv-virt` custom board is installed (timed hooks / watchdog reset).
     has_custom_devices: bool,
+    /// Whether `PlatformEvent::SysconReset` executes an in-run `ResetKind::Software`
+    /// warm reboot instead of terminating with exit code `0`.
+    warm_reboot_on_syscon_reset: bool,
+    /// Effective Hart `0` reset vector (`board.reset_vector()` or `image.entry_point()`).
+    reset_pc: u64,
     /// Initial boot handoff registers re-applied on in-run watchdog resets.
     boot_regs: Option<BootRegs>,
     /// Active deterministic input recorder (`--record-inputs`).
@@ -1097,6 +1099,11 @@ impl Installed {
             registry.as_deref(),
             reset_kind,
         )?;
+        let reset_pc = config
+            .board
+            .reset_vector()
+            .unwrap_or_else(|| image.entry_point());
+        let ram_base = platform.ram_base();
         let num_harts = config.num_harts;
         let smp_mode = num_harts > 1;
         let mut harts = Vec::with_capacity(num_harts as usize);
@@ -1122,17 +1129,13 @@ impl Installed {
             core.set_ssstateen_unchecked(effective_ssstateen);
             core.set_sscofpmf_unchecked(effective_sscofpmf);
             core.set_hypervisor_unchecked(effective_hypervisor);
-            core.set_ram_window(image.base_addr(), platform.ram_size());
-            core.set_ram_tohost_window(
-                platform
-                    .ram_tohost_offset
-                    .map(|off| image.base_addr() + off),
-            );
+            core.set_ram_window(ram_base, platform.ram_size());
+            core.set_ram_tohost_window(platform.ram_tohost_offset.map(|off| ram_base + off));
             if config.platform == PlatformKind::Native {
-                core.set_physical_storage_alignment(image.base_addr(), platform.ram_size());
+                core.set_physical_storage_alignment(ram_base, platform.ram_size());
             }
             core.set_verbose(config.verbose);
-            core.reset(image.entry_point(), platform.form.core_translation_base());
+            core.reset(reset_pc, platform.form.core_translation_base());
             if let Some(regs) = config.boot_regs {
                 core.state_mut().regs[10] = if num_harts > 1 { u64::from(h) } else { regs.a0 };
                 core.state_mut().regs[11] = regs.a1;
@@ -1153,7 +1156,7 @@ impl Installed {
             harts.push(HartSlot {
                 core,
                 lifecycle,
-                reset_pc: image.entry_point(),
+                reset_pc,
                 completed_turns: 0,
                 retired_instructions: 0,
                 dm_haltreq: false,
@@ -1179,6 +1182,8 @@ impl Installed {
             let header = replay::compute_replay_header(
                 config,
                 &image,
+                ram_base,
+                reset_pc,
                 platform.ram_size(),
                 platform.selected_tohost,
                 selected_fromhost,
@@ -1228,6 +1233,8 @@ impl Installed {
             consecutive_idle_jumps_without_turn: 0,
             diagnostics_enabled: config.mmio_trace.is_some() || config.warn_mmio,
             has_custom_devices: !config.board.is_ruscv_virt(),
+            warm_reboot_on_syscon_reset: config.board.warm_reboot_on_syscon_reset(),
+            reset_pc,
             boot_regs: config.boot_regs,
             replay_recorder,
             replay_player,
@@ -1249,7 +1256,7 @@ impl Installed {
                 .lock()
                 .map_err(|_| MachineError::Poisoned)?
                 .write_generation_counter();
-            let base = self.image.base_addr();
+            let base = self.platform.ram_base();
             let size = self.platform.ram_size();
             for slot in &mut self.harts {
                 slot.core
@@ -1694,9 +1701,9 @@ impl Installed {
         }
     }
 
-    fn handle_watchdog_reset(&mut self) -> Result<(), MachineError> {
+    fn handle_warm_reset(&mut self, _kind: ResetKind) -> Result<(), MachineError> {
         let base = self.platform.form.core_translation_base();
-        let entry = self.image.entry_point();
+        let entry = self.reset_pc;
         let num_harts = self.num_harts;
         let policy = self.secondary_hart_reset_policy;
         let boot_regs = self.boot_regs;
@@ -1858,8 +1865,8 @@ impl Installed {
                 if outcome.has_terminal_event {
                     self.pending_terminal_event = true;
                 }
-                if outcome.watchdog_reset {
-                    self.handle_watchdog_reset()?;
+                if let Some(kind) = outcome.warm_reset {
+                    self.handle_warm_reset(kind)?;
                 }
                 Ok(None)
             }
@@ -2258,18 +2265,22 @@ impl Installed {
             ledger.charge_turn(fallback_ticks, false);
             self.ledger.set(ledger);
         }
-        // Apply deferred MMIO-triggered watchdog reset after the originating
-        // turn's tick has been charged so post-reset `mtime` starts at `0`
-        // while `virtual_time` retains the originating turn's tick.
-        if completed_turn
-            && self.has_custom_devices
-            && self.platform.take_pending_watchdog_reset()?
-        {
-            if self.quantum != 0 {
-                let _ = self.platform.commit_local_time(!synced)?;
+        // Apply deferred MMIO-triggered warm reset (`Software` or `Watchdog`)
+        // after the originating turn's tick has been charged so post-reset
+        // `mtime` starts at `0` while `virtual_time` retains the originating
+        // turn's tick. Coincident poweroff/HTIF exit wins over any reset.
+        if completed_turn && self.has_custom_devices {
+            if let Some(kind) = self.platform.take_pending_warm_reset()? {
+                let dominated = self.warm_reboot_on_syscon_reset
+                    && events.iter().any(PlatformEvent::is_poweroff_or_htif_exit);
+                if !dominated {
+                    if self.quantum != 0 {
+                        let _ = self.platform.commit_local_time(!synced)?;
+                    }
+                    self.platform.apply_warm_reset(kind)?;
+                    self.handle_warm_reset(kind)?;
+                }
             }
-            self.platform.apply_watchdog_reset()?;
-            self.handle_watchdog_reset()?;
         }
         if let Some(error) = clock_failure {
             // Preserve a transport-failure diagnostic already produced
@@ -2558,7 +2569,7 @@ impl Installed {
                 self.ledger.set(ledger);
             }
         }
-        let mut watchdog_reset = false;
+        let mut warm_reset_fired = false;
         let mut terminal_or_reset = false;
         let target_vtime = if timed_devices_active || replay_active {
             let tv = self.platform.read_virtual_time().unwrap_or(vtime);
@@ -2574,13 +2585,15 @@ impl Installed {
             if timed_devices_active {
                 match self.platform.admit_due_events(tv) {
                     Ok(Ok(outcome)) => {
-                        watchdog_reset = outcome.watchdog_reset;
+                        warm_reset_fired = outcome.warm_reset.is_some();
                         terminal_or_reset = outcome.terminal_or_reset();
                         if outcome.has_terminal_event {
                             self.pending_terminal_event = true;
                         }
-                        if watchdog_reset && self.handle_watchdog_reset().is_err() {
-                            return WaitSettlement::NoProgress;
+                        if let Some(kind) = outcome.warm_reset {
+                            if self.handle_warm_reset(kind).is_err() {
+                                return WaitSettlement::NoProgress;
+                            }
                         }
                     }
                     Ok(Err((device, err))) => {
@@ -2601,7 +2614,7 @@ impl Installed {
         };
         let _ = self.publish_platform_time();
         if timed_devices_active
-            && !watchdog_reset
+            && !warm_reset_fired
             && !terminal_or_reset
             && matches!(settlement, WaitSettlement::Jumped)
         {

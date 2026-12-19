@@ -75,6 +75,10 @@ cargo run --release -- run program.elf --rbb-port 9824 --halted
 
 | Option | Description |
 | --- | --- |
+| `--board <BOARD>` | Select built-in board topology: `ruscv-virt` (default) or `ruscv-ref-soc` (pure-Rust Reference SoC with `BootRom`, `CrgSyscon`, `RefDmaAccel`, `BootFlash`, and fixed DRAM at `0x8000_0000`; see [ruscv-ref-soc-registers.md](docs/platforms/ruscv-ref-soc-registers.md)). `ELF_FILE` is optional when `--board ruscv-ref-soc --bootrom <FILE>` is supplied. |
+| `--bootrom <FILE>` | Executable read-only `BootRom` image (`<= 64 KiB`, mapped at `0x0001_0000`; required for `--board ruscv-ref-soc`, disallowed on `ruscv-virt`). |
+| `--boot-flash <FILE>` | Read-only `BootFlash` payload image (`<= 32 MiB`, mapped at `0x2000_0000`; only valid with `--board ruscv-ref-soc`). |
+| `--boot-straps <U64>` | Read-only 64-bit boot-mode straps exposed by `CrgSyscon` (decimal or `0x` hex; only valid with `--board ruscv-ref-soc`). |
 | `-m, --max-cycles <N>` | Instruction/cycle budget before timeout |
 | `-t, --tohost <ADDR>` | Override HTIF `tohost` exit probe address (e.g. `0x40008000`) |
 | `-v, --verbose` | Enable verbose logging |

@@ -14,7 +14,8 @@ use crate::physical::{NativeRamBackend, PhysicalBackendError, ValidatedPhysicalA
 pub use crate::platform::PlatformEvent;
 use crate::platform::{
     HartSystemBusBackend, InboundSystemBusBackend, PresentedInterruptLines, ResetKind,
-    SysconAction, SystemBus, SystemBusConfig, SYSTEM_BUS_HTIF_BASE, SYSTEM_BUS_UART_BASE,
+    SecondaryHartResetPolicy, SysconAction, SystemBus, SystemBusConfig, SYSTEM_BUS_HTIF_BASE,
+    SYSTEM_BUS_UART_BASE,
 };
 use crate::ram::RamSlot;
 use std::sync::{Arc, Mutex};
@@ -40,6 +41,8 @@ pub(super) struct Platform {
     pub inbound: InboundPort,
     pub form: AddressForm,
     pub placement: ImagePlacement,
+    /// Effective guest-RAM base address (`board.fixed_ram_base()` or `image.base_addr()`).
+    ram_base: u64,
     /// Allocated guest-RAM backing size (`>= image.memory_size()`).
     ram_size: usize,
     pub selected_tohost: u64,
@@ -97,30 +100,96 @@ impl Platform {
         extensions: Option<&crate::ext::ExtensionRegistry>,
         reset_kind: ResetKind,
     ) -> Result<Self, MachineError> {
+        // Validate built-in `ruscv-ref-soc` fixed ADR-0006 §6.2 contract and
+        // ensure scheduler and `CrgSyscon` reset policy never diverge.
+        if config.board.is_ruscv_ref_soc() {
+            config
+                .board
+                .validate_builtin_ruscv_ref_soc()
+                .map_err(MachineError::Placement)?;
+            if config.secondary_hart_reset_policy
+                != SecondaryHartResetPolicy::SecondaryParkedAtReset
+            {
+                return Err(MachineError::Placement(
+                    "ruscv-ref-soc requires SecondaryHartResetPolicy::SecondaryParkedAtReset"
+                        .into(),
+                ));
+            }
+        }
+        let ram_base = config
+            .board
+            .fixed_ram_base()
+            .unwrap_or_else(|| image.base_addr());
         let ram_size = match config.ram_size_override {
             Some(override_size) => {
-                if override_size < image.memory_size() {
+                if config.board.fixed_ram_base().is_none() && override_size < image.memory_size() {
                     return Err(MachineError::Placement(format!(
                         "configured RAM size {override_size} is smaller than ELF image span {}",
                         image.memory_size()
                     )));
                 }
-                if image
-                    .base_addr()
-                    .checked_add(override_size as u64)
-                    .is_none()
-                {
+                if ram_base.checked_add(override_size as u64).is_none() {
                     return Err(MachineError::Placement(format!(
-                        "configured RAM window at {:#x} with size {override_size} overflows 64-bit address space",
-                        image.base_addr()
+                        "configured RAM window at {ram_base:#x} with size {override_size} overflows 64-bit address space"
                     )));
                 }
                 override_size
             }
-            None => image.memory_size(),
+            None => {
+                if let Some(fixed_base) = config.board.fixed_ram_base() {
+                    let mut max_end = fixed_base;
+                    for seg in image.segments() {
+                        let seg_len = seg.file_bytes.len().saturating_add(seg.zero_fill) as u64;
+                        if seg_len == 0 {
+                            continue;
+                        }
+                        if seg.guest_address < fixed_base {
+                            return Err(MachineError::Placement(format!(
+                                "DRAM preload segment at {:#018x} lies below fixed RAM base {fixed_base:#018x}",
+                                seg.guest_address
+                            )));
+                        }
+                        let seg_end = seg.guest_address.checked_add(seg_len).ok_or_else(|| {
+                            MachineError::Placement("segment overflows u64".into())
+                        })?;
+                        if seg_end > max_end {
+                            max_end = seg_end;
+                        }
+                    }
+                    let span = max_end.saturating_sub(fixed_base);
+                    if span == 0 {
+                        0
+                    } else {
+                        let rounded = span
+                            .checked_next_power_of_two()
+                            .ok_or_else(|| MachineError::Placement("RAM size overflow".into()))?
+                            .max(0x10000);
+                        usize::try_from(rounded).map_err(|_| {
+                            MachineError::Placement("RAM size exceeds host usize".into())
+                        })?
+                    }
+                } else {
+                    image.memory_size()
+                }
+            }
         };
+        if config.board.fixed_ram_base().is_some() {
+            for seg in image.segments() {
+                let seg_len = seg.file_bytes.len().saturating_add(seg.zero_fill);
+                if seg_len == 0 {
+                    continue;
+                }
+                if !crate::memory::contains_range(ram_base, ram_size, seg.guest_address, seg_len) {
+                    return Err(MachineError::Placement(format!(
+                        "DRAM preload segment [{:#018x}, len={seg_len}) lies outside fixed RAM window [{ram_base:#018x}, {:#018x})",
+                        seg.guest_address,
+                        ram_base.saturating_add(ram_size as u64)
+                    )));
+                }
+            }
+        }
         let placement = ImagePlacement::new(
-            image.base_addr(),
+            ram_base,
             ram_size,
             image.tohost(),
             image.signature().cloned(),
@@ -191,18 +260,13 @@ impl Platform {
         // generation or mutate backing TLM storage.
         let mut validated_blobs: Vec<(u64, u64)> = Vec::with_capacity(config.boot_blobs.len());
         for blob in &config.boot_blobs {
-            if !crate::memory::contains_range(
-                image.base_addr(),
-                ram_size,
-                blob.paddr,
-                blob.bytes.len(),
-            ) {
+            if !crate::memory::contains_range(ram_base, ram_size, blob.paddr, blob.bytes.len()) {
                 return Err(MachineError::Placement(format!(
                     "boot blob at {:#018x} ({} bytes) lies outside RAM window [{:#018x}, {:#018x})",
                     blob.paddr,
                     blob.bytes.len(),
-                    image.base_addr(),
-                    image.base_addr().saturating_add(ram_size as u64)
+                    ram_base,
+                    ram_base.saturating_add(ram_size as u64)
                 )));
             }
             if !blob.bytes.is_empty() {
@@ -279,11 +343,11 @@ impl Platform {
                 if config.num_harts > 1 {
                     mem.enable_dirty_log();
                 }
-                RamSlot::native(Arc::new(Mutex::new(mem)), image.base_addr(), ram_size)
+                RamSlot::native(Arc::new(Mutex::new(mem)), ram_base, ram_size)
             }
             Transport::Tlm(target) => RamSlot::tlm_for_composition_with_paging_and_hypervisor(
                 target.clone(),
-                image.base_addr(),
+                ram_base,
                 ram_size,
                 config.tick_period,
                 config.dmi,
@@ -345,10 +409,10 @@ impl Platform {
                 )));
             }
         }
-        Self::place(&ram, image)?;
+        Self::place(&ram, ram_base, image)?;
         for blob in &config.boot_blobs {
             if !blob.bytes.is_empty() {
-                let offset = blob.paddr - image.base_addr();
+                let offset = blob.paddr - ram_base;
                 ram.host_write(offset, &blob.bytes).map_err(|error| {
                     MachineError::Placement(format!("boot blob write failed: {error}"))
                 })?;
@@ -397,7 +461,12 @@ impl Platform {
                 // The bus always holds one UART register file.  A host-served
                 // window leaves it unreachable: the typed view refuses
                 // (device D5) and the device path answers the window.
-                let mut uart_dev = Uart16550::new(SYSTEM_BUS_UART_BASE);
+                let uart_base = if config.board.is_ruscv_ref_soc() {
+                    crate::platform::REF_SOC_UART_BASE
+                } else {
+                    SYSTEM_BUS_UART_BASE
+                };
+                let mut uart_dev = Uart16550::new(uart_base);
                 uart_dev.set_instant_tx_ready(true);
                 let uart = Arc::new(Mutex::new(uart_dev));
                 let devices = match &config.transport {
@@ -418,17 +487,18 @@ impl Platform {
                         })
                     }
                 };
-                let virtio_blk_for_bus = if config.board.is_ruscv_virt() {
-                    virtio_blk
-                } else if virtio_blk.is_some() {
-                    return Err(MachineError::UnsupportedTransport);
-                } else {
-                    None
-                };
+                let virtio_blk_for_bus =
+                    if config.board.is_ruscv_virt() || config.board.is_ruscv_ref_soc() {
+                        virtio_blk
+                    } else if virtio_blk.is_some() {
+                        return Err(MachineError::UnsupportedTransport);
+                    } else {
+                        None
+                    };
                 let allow_ram_first_match = config.board.is_ruscv_virt() && config.num_harts == 1;
                 let bus = Arc::new(Mutex::new(
                     SystemBus::with_board_and_harts(
-                        SystemBusConfig::new(image.base_addr(), ram_size),
+                        SystemBusConfig::new(ram_base, ram_size),
                         &config.board,
                         ram.clone(),
                         uart.clone(),
@@ -532,7 +602,7 @@ impl Platform {
             }
         };
         let offset = match config.platform {
-            PlatformKind::Native => selected_tohost.checked_sub(image.base_addr()),
+            PlatformKind::Native => selected_tohost.checked_sub(ram_base),
             PlatformKind::Flat => Some(selected_tohost),
         };
         let ram_tohost_offset =
@@ -546,9 +616,9 @@ impl Platform {
                 // before converting to a storage offset (segments may start at
                 // non-8-byte-aligned addresses).
                 .filter(|addr| addr.is_multiple_of(8))
-                .and_then(|addr| addr.checked_sub(image.base_addr())),
+                .and_then(|addr| addr.checked_sub(ram_base)),
             PlatformKind::Flat => declared_fromhost
-                .and_then(|addr| addr.checked_sub(image.base_addr()))
+                .and_then(|addr| addr.checked_sub(ram_base))
                 .or(config.fromhost_override)
                 .filter(|offset| offset.is_multiple_of(8)),
         }
@@ -563,6 +633,7 @@ impl Platform {
             inbound: InboundPort::new(inbound_port),
             form,
             placement,
+            ram_base,
             ram_size,
             selected_tohost,
             ram_tohost_offset,
@@ -595,6 +666,11 @@ impl Platform {
             return Ok(bus.mtime());
         }
         Ok(self.flat_mtime)
+    }
+
+    /// Effective guest-RAM base address.
+    pub(super) fn ram_base(&self) -> u64 {
+        self.ram_base
     }
 
     /// Allocated guest-RAM backing size in bytes (`>= image.memory_size()`).
@@ -648,23 +724,23 @@ impl Platform {
         Ok(Ok(crate::platform::DueEventOutcome::default()))
     }
 
-    pub(super) fn apply_watchdog_reset(&self) -> Result<(), MachineError> {
+    pub(super) fn apply_warm_reset(&self, kind: ResetKind) -> Result<(), MachineError> {
         if let Some(bus) = &self.bus {
             bus.lock()
                 .map_err(|_| MachineError::Poisoned)?
-                .apply_watchdog_reset();
+                .apply_warm_reset(kind);
         }
         Ok(())
     }
 
-    pub(super) fn take_pending_watchdog_reset(&self) -> Result<bool, MachineError> {
+    pub(super) fn take_pending_warm_reset(&self) -> Result<Option<ResetKind>, MachineError> {
         if let Some(bus) = &self.bus {
             return Ok(bus
                 .lock()
                 .map_err(|_| MachineError::Poisoned)?
-                .take_pending_watchdog_reset());
+                .take_pending_warm_reset());
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// True when the queued Platform events buffer is empty.
@@ -1041,11 +1117,11 @@ impl Platform {
     ///
     /// Placement uses the selected slot's debug transport, never
     /// `b_transport` (dev-plan D6).
-    fn place(ram: &RamSlot, image: &LoadImage) -> Result<(), MachineError> {
+    fn place(ram: &RamSlot, ram_base: u64, image: &LoadImage) -> Result<(), MachineError> {
         for segment in image.segments() {
             let offset = segment
                 .guest_address
-                .checked_sub(image.base_addr())
+                .checked_sub(ram_base)
                 .ok_or_else(|| MachineError::Placement("segment below base".into()))?;
             if !segment.file_bytes.is_empty() {
                 ram.program(offset, &segment.file_bytes)?;

@@ -175,13 +175,19 @@ impl FileMmioTraceSink {
     /// Opens/truncates `path` for writing structured JSONL MMIO trace records.
     pub fn create(path: &Path, filter: MmioTraceFilter) -> Result<Self, std::io::Error> {
         let file = File::create(path)?;
-        Ok(Self {
+        Ok(Self::from_file(file, filter))
+    }
+
+    /// Wraps an already-opened (and caller-verified) output file as a JSONL
+    /// MMIO trace sink.
+    pub fn from_file(file: File, filter: MmioTraceFilter) -> Self {
+        Self {
             state: Mutex::new(FileMmioTraceState {
                 writer: BufWriter::new(file),
                 first_error: None,
             }),
             filter,
-        })
+        }
     }
 
     /// Flushes buffered trace lines to the underlying file and returns any

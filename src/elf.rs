@@ -347,6 +347,21 @@ impl LoadImage {
         }
     }
 
+    /// Construct an empty [`LoadImage`] anchored at `base_addr` with no segments
+    /// (used for ROM-only cold boot on `ruscv-ref-soc`, where DRAM at `base_addr`
+    /// starts zero-filled and Hart 0 resets to the board's `BootRom` vector).
+    pub fn empty_at(base_addr: u64) -> Self {
+        Self {
+            entry_point: base_addr,
+            base_addr,
+            memory_size: 0,
+            segments: Vec::new(),
+            signature: None,
+            tohost: None,
+            fromhost: None,
+        }
+    }
+
     /// Construct a [`LoadImage`] from a flat raw binary (e.g. OpenSBI `fw_jump.bin`)
     /// placed at `base_addr` with execution starting at `entry_point`.
     pub fn from_raw_binary(

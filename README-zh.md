@@ -71,6 +71,10 @@ cargo run --release -- run program.elf --rbb-port 9824 --halted
 
 | 选项 | 说明 |
 | --- | --- |
+| `--board <BOARD>` | 选择内置板级拓扑：`ruscv-virt`（默认）或 `ruscv-ref-soc`（纯 Rust 参考 SoC，包含 `BootRom`、`CrgSyscon`、`RefDmaAccel`、`BootFlash` 以及固定在 `0x8000_0000` 的 DRAM；寄存器映射见 [ruscv-ref-soc-registers.md](docs/platforms/ruscv-ref-soc-registers.md)）。传入 `--board ruscv-ref-soc --bootrom <FILE>` 时 `ELF_FILE` 可省略。 |
+| `--bootrom <FILE>` | 可执行只读 `BootRom` 镜像（`<= 64 KiB`，映射于 `0x0001_0000`；`--board ruscv-ref-soc` 必填，`ruscv-virt` 禁用）。 |
+| `--boot-flash <FILE>` | 只读 `BootFlash` 载荷镜像（`<= 32 MiB`，映射于 `0x2000_0000`；仅限 `--board ruscv-ref-soc`）。 |
+| `--boot-straps <U64>` | `CrgSyscon` 暴露的只读 64 位启动模式 strap 值（十进制或 `0x` 十六进制；仅限 `--board ruscv-ref-soc`）。 |
 | `-m, --max-cycles <N>` | 最大执行周期/指令预算 |
 | `-t, --tohost <ADDR>` | 覆盖 HTIF `tohost` 退出探测地址（如 `0x40008000`） |
 | `-v, --verbose` | 启用详细日志 |

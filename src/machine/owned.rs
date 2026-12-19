@@ -232,7 +232,7 @@ impl OwnedMachine {
             let platform_kind = self.control.inner.config.platform;
             let domain = self.domain_mut();
             domain.platform.selected_tohost = address;
-            let base = domain.image.base_addr();
+            let base = domain.platform.ram_base();
             let ram_size = domain.platform.ram_size();
             let offset = match platform_kind {
                 PlatformKind::Native => address.checked_sub(base),
@@ -1230,8 +1230,55 @@ impl OwnedMachine {
     /// charges for debug work.  Dropping the pending amount here keeps it
     /// from leaking into the next guest turn.
     fn capture_debug_events(&mut self) -> Result<(), MachineError> {
-        self.debug_events
-            .extend(self.domain().platform.take_events()?);
+        let raw_events = self.domain().platform.take_events()?;
+        let pending_reset = self.domain().platform.take_pending_warm_reset()?;
+        let warm_reboot_enabled = self.domain().warm_reboot_on_syscon_reset;
+        let dominated = warm_reboot_enabled
+            && raw_events
+                .iter()
+                .any(PlatformEvent::is_poweroff_or_htif_exit);
+        if let Some(kind) = pending_reset.filter(|_| !dominated) {
+            self.domain().platform.apply_warm_reset(kind)?;
+            self.domain_mut().handle_warm_reset(kind)?;
+        } else if raw_events
+            .iter()
+            .any(|ev| matches!(ev, PlatformEvent::HartControl(_)))
+        {
+            let dm = self
+                .control
+                .inner
+                .debug
+                .dm
+                .lock()
+                .map_err(|_| MachineError::Poisoned)?;
+            let installed = self
+                .installed
+                .as_mut()
+                .expect("exclusive installed Machine");
+            installed.apply_hart_control_actions(&raw_events, Some(&dm));
+            drop(dm);
+            let mut started_mask = 0u32;
+            for ev in &raw_events {
+                if let PlatformEvent::HartControl(HartControlAction::Start { hart_id, .. }) = *ev {
+                    if (hart_id as usize) < crate::memory::MAX_SMP_HARTS {
+                        started_mask |= 1u32 << hart_id;
+                    }
+                }
+            }
+            while started_mask != 0 {
+                let h = started_mask.trailing_zeros() as usize;
+                started_mask &= started_mask - 1;
+                if let Some(slot) = installed.harts.get_mut(h) {
+                    if slot.lifecycle != HartLifecycle::Parked
+                        && slot.core.haltreq()
+                        && !slot.core.in_debug_mode()
+                    {
+                        let _ = slot.core.step_outcome();
+                    }
+                }
+            }
+        }
+        self.debug_events.extend(raw_events);
         self.domain().platform.discard_transport_turn_delay();
         // quantum D9: a debug store to `mtime` is a rebase, as a guest store is.
         #[cfg(test)]

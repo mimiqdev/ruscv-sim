@@ -148,9 +148,17 @@ enum ReplayLine {
 }
 
 /// Resolves a path without creating any directories, collapsing `<nonexistent>/..`
-/// lexically while respecting existing symlinks and parent directories, then
-/// canonicalizing the longest existing prefix and re-attaching any missing tail.
+/// lexically while following existing and dangling symlinks (bounded against
+/// symlink loops), then canonicalizing the longest existing prefix and
+/// re-attaching any missing tail.
 fn resolve_alias_path(path: &Path) -> Option<PathBuf> {
+    resolve_alias_path_inner(path, 0)
+}
+
+fn resolve_alias_path_inner(path: &Path, depth: u8) -> Option<PathBuf> {
+    if depth > 40 {
+        return None;
+    }
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -163,7 +171,21 @@ fn resolve_alias_path(path: &Path) -> Option<PathBuf> {
             Component::Prefix(p) => cur.push(p.as_os_str()),
             Component::RootDir => cur.push(Component::RootDir.as_os_str()),
             Component::CurDir => {}
-            Component::Normal(name) => cur.push(name),
+            Component::Normal(name) => {
+                cur.push(name);
+                if let Ok(meta) = cur.symlink_metadata() {
+                    if meta.file_type().is_symlink() {
+                        if let Ok(target) = std::fs::read_link(&cur) {
+                            let next = if target.is_absolute() {
+                                target
+                            } else {
+                                cur.parent().unwrap_or_else(|| Path::new("/")).join(target)
+                            };
+                            cur = resolve_alias_path_inner(&next, depth + 1)?;
+                        }
+                    }
+                }
+            }
             Component::ParentDir => {
                 if cur.symlink_metadata().is_ok() {
                     let mut with_parent = cur.clone();
@@ -198,33 +220,38 @@ fn resolve_alias_path(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn check_record_identity_no_alias(
-    record_path: &Path,
-    #[cfg_attr(not(unix), allow(unused_variables))] record_id: Option<(u64, u64)>,
+fn check_output_identity_no_alias(
+    flag_name: &str,
+    output_path: &Path,
+    #[cfg_attr(not(unix), allow(unused_variables))] output_id: Option<(u64, u64)>,
     input_paths: &[&Path],
 ) -> Result<(), MachineError> {
-    let record_canon = std::fs::canonicalize(record_path).ok();
-    let record_resolved = resolve_alias_path(record_path);
+    let output_canon = std::fs::canonicalize(output_path).ok();
+    let output_resolved = resolve_alias_path(output_path);
 
     for &input_path in input_paths {
-        let same_raw = record_path == input_path;
-        let same_canon = match (&record_canon, std::fs::canonicalize(input_path).ok()) {
+        let same_raw = output_path == input_path;
+        let same_canon = match (&output_canon, std::fs::canonicalize(input_path).ok()) {
             (Some(a), Some(b)) => a == &b,
             _ => false,
         };
-        let same_resolved = match (&record_resolved, resolve_alias_path(input_path)) {
-            (Some(a), Some(b)) => a == &b,
+        let input_resolved = resolve_alias_path(input_path);
+        let same_resolved = match (&output_resolved, &input_resolved) {
+            (Some(a), Some(b)) => a == b,
             _ => false,
         };
         #[cfg(unix)]
         let same_inode = {
             use std::os::unix::fs::MetadataExt;
-            match (
-                record_id,
-                std::fs::metadata(input_path)
-                    .ok()
-                    .map(|m| (m.dev(), m.ino())),
-            ) {
+            let input_id = std::fs::metadata(input_path)
+                .ok()
+                .or_else(|| {
+                    input_resolved
+                        .as_deref()
+                        .and_then(|p| std::fs::metadata(p).ok())
+                })
+                .map(|m| (m.dev(), m.ino()));
+            match (output_id, input_id) {
                 (Some(a), Some(b)) => a == b,
                 _ => false,
             }
@@ -234,8 +261,8 @@ fn check_record_identity_no_alias(
 
         if same_raw || same_canon || same_resolved || same_inode {
             return Err(MachineError::Replay(format!(
-                "--record-inputs destination '{}' aliases input artifact '{}' — refusing to truncate",
-                record_path.display(),
+                "{flag_name} destination '{}' aliases input artifact '{}' — refusing to truncate",
+                output_path.display(),
                 input_path.display()
             )));
         }
@@ -243,46 +270,98 @@ fn check_record_identity_no_alias(
     Ok(())
 }
 
-/// Checks fail-closed that `record_path` does not alias any attached input
-/// artifact path (exact match, canonical path match, nonexistent-intermediate
-/// `absent/../input` match, or Unix `(st_dev, st_ino)` match catching symlinks
-/// and hard links) BEFORE creating directories or opening/truncating the file.
+/// Checks fail-closed that `output_path` for `flag_name` does not alias any
+/// attached input artifact path (exact match, canonical path match,
+/// nonexistent-intermediate `absent/../input` match, or Unix `(st_dev, st_ino)`
+/// match catching symlinks and hard links) BEFORE creating directories or
+/// opening/truncating the file.
+pub fn check_output_path_no_alias(
+    flag_name: &str,
+    output_path: &Path,
+    input_paths: &[&Path],
+) -> Result<(), MachineError> {
+    #[cfg(unix)]
+    let output_id = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(output_path)
+            .ok()
+            .or_else(|| resolve_alias_path(output_path).and_then(|p| std::fs::metadata(p).ok()))
+            .map(|m| (m.dev(), m.ino()))
+    };
+    #[cfg(not(unix))]
+    let output_id = None;
+    check_output_identity_no_alias(flag_name, output_path, output_id, input_paths)
+}
+
+/// Checks fail-closed that `--record-inputs` destination `record_path` does
+/// not alias any attached input artifact path.
 pub fn check_record_path_no_alias(
     record_path: &Path,
     input_paths: &[&Path],
 ) -> Result<(), MachineError> {
-    #[cfg(unix)]
-    let record_id = {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(record_path)
-            .ok()
-            .or_else(|| resolve_alias_path(record_path).and_then(|p| std::fs::metadata(p).ok()))
-            .map(|m| (m.dev(), m.ino()))
-    };
-    #[cfg(not(unix))]
-    let record_id = None;
-    check_record_identity_no_alias(record_path, record_id, input_paths)
+    check_output_path_no_alias("--record-inputs", record_path, input_paths)
 }
 
-/// Verifies an already-opened (non-truncated) replay destination handle against
+/// Verifies an already-opened (non-truncated) output destination handle against
 /// every forbidden input path by file descriptor inode (Unix), canonical path,
 /// and resolved alias path BEFORE calling `set_len(0)`.
-fn verify_opened_record_file_no_alias(
+fn verify_opened_output_file_no_alias(
+    flag_name: &str,
     file: &File,
-    record_path: &Path,
+    output_path: &Path,
     input_paths: &[&Path],
 ) -> Result<(), MachineError> {
     #[cfg(unix)]
-    let record_id = {
+    let output_id = {
         use std::os::unix::fs::MetadataExt;
         file.metadata().ok().map(|m| (m.dev(), m.ino()))
     };
     #[cfg(not(unix))]
-    let record_id = {
+    let output_id = {
         let _ = file;
         None
     };
-    check_record_identity_no_alias(record_path, record_id, input_paths)
+    check_output_identity_no_alias(flag_name, output_path, output_id, input_paths)
+}
+
+/// Safely opens and truncates an output file for `flag_name` only after
+/// verifying both before opening (no directory creation on alias) and on the
+/// opened descriptor before `set_len(0)` that it does not alias any input.
+pub fn open_output_file_no_alias(
+    flag_name: &str,
+    path: &Path,
+    input_paths: &[&Path],
+) -> Result<File, MachineError> {
+    check_output_path_no_alias(flag_name, path, input_paths)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            MachineError::Replay(format!(
+                "failed to create {flag_name} parent dir '{}': {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    // Open WITHOUT `.truncate(true)` so an aliased input can never be
+    // truncated before its opened file identity is verified.
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| {
+            MachineError::Replay(format!(
+                "failed to create {flag_name} file '{}': {e}",
+                path.display()
+            ))
+        })?;
+    verify_opened_output_file_no_alias(flag_name, &file, path, input_paths)?;
+    file.set_len(0).map_err(|e| {
+        MachineError::Replay(format!(
+            "failed to truncate {flag_name} file '{}': {e}",
+            path.display()
+        ))
+    })?;
+    Ok(file)
 }
 
 /// Active recorder writing header + flushed JSONL events.
@@ -297,35 +376,7 @@ impl ReplayRecorder {
         header: &ReplayHeader,
         input_paths: &[&Path],
     ) -> Result<Self, MachineError> {
-        check_record_path_no_alias(path, input_paths)?;
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                MachineError::Replay(format!(
-                    "failed to create replay parent dir '{}': {e}",
-                    parent.display()
-                ))
-            })?;
-        }
-        // Open WITHOUT `.truncate(true)` so an aliased input can never be
-        // truncated before its opened file identity is verified.
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|e| {
-                MachineError::Replay(format!(
-                    "failed to create replay file '{}': {e}",
-                    path.display()
-                ))
-            })?;
-        verify_opened_record_file_no_alias(&file, path, input_paths)?;
-        file.set_len(0).map_err(|e| {
-            MachineError::Replay(format!(
-                "failed to truncate replay file '{}': {e}",
-                path.display()
-            ))
-        })?;
+        let file = open_output_file_no_alias("--record-inputs", path, input_paths)?;
         let mut writer = BufWriter::new(file);
         let line = ReplayLine::Header {
             header: Box::new(header.clone()),
@@ -638,6 +689,8 @@ impl ReplayPlayer {
 pub(super) fn compute_replay_header(
     config: &MachineConfig,
     image: &LoadImage,
+    ram_base: u64,
+    entry_pc: u64,
     ram_size: usize,
     selected_tohost: u64,
     selected_fromhost: Option<u64>,
@@ -744,13 +797,64 @@ pub(super) fn compute_replay_header(
     }
     let image_and_blob_manifest_sha256 = to_hex(&manifest.finalize());
 
-    // board_rom_flash_straps_sha256: board metadata + ordered custom devices.
+    // board_rom_flash_straps_sha256: preserve the exact pre-M8-A byte layout
+    // for an unmodified default `ruscv-virt` board so existing M7-C v1 replay
+    // recordings remain byte-compatible; include the new canonical fields for
+    // `ruscv-ref-soc` or any board with ROM/flash/straps/reset overrides.
     let mut board_hasher = Sha256::new();
+    let is_legacy_default_ruscv_virt = config.board.is_ruscv_virt()
+        && config.board.boot_rom().is_none()
+        && config.board.boot_flash().is_none()
+        && config.board.boot_straps() == 0
+        && config.board.reset_vector().is_none()
+        && config.board.fixed_ram_base().is_none()
+        && !config.board.warm_reboot_on_syscon_reset();
     board_hasher.update(&(config.board.id().len() as u64).to_le_bytes());
     board_hasher.update(config.board.id().as_bytes());
-    board_hasher.update(&[u8::from(config.board.is_ruscv_virt())]);
-    board_hasher.update(&config.board.plic_num_sources().to_le_bytes());
-    board_hasher.update(&(config.board.devices().len() as u64).to_le_bytes());
+    if is_legacy_default_ruscv_virt {
+        board_hasher.update(&[u8::from(config.board.is_ruscv_virt())]);
+        board_hasher.update(&config.board.plic_num_sources().to_le_bytes());
+        board_hasher.update(&(config.board.devices().len() as u64).to_le_bytes());
+    } else {
+        board_hasher.update(&[
+            u8::from(config.board.is_ruscv_virt()),
+            u8::from(config.board.is_ruscv_ref_soc()),
+            u8::from(config.board.warm_reboot_on_syscon_reset()),
+        ]);
+        board_hasher.update(&config.board.plic_num_sources().to_le_bytes());
+        match config.board.reset_vector() {
+            Some(rv) => {
+                board_hasher.update(&[1u8]);
+                board_hasher.update(&rv.to_le_bytes());
+            }
+            None => board_hasher.update(&[0u8]),
+        }
+        match config.board.fixed_ram_base() {
+            Some(base) => {
+                board_hasher.update(&[1u8]);
+                board_hasher.update(&base.to_le_bytes());
+            }
+            None => board_hasher.update(&[0u8]),
+        }
+        match config.board.boot_rom() {
+            Some(rom) => {
+                board_hasher.update(&[1u8]);
+                board_hasher.update(&(rom.len() as u64).to_le_bytes());
+                board_hasher.update(rom);
+            }
+            None => board_hasher.update(&[0u8]),
+        }
+        match config.board.boot_flash() {
+            Some(flash) => {
+                board_hasher.update(&[1u8]);
+                board_hasher.update(&(flash.len() as u64).to_le_bytes());
+                board_hasher.update(flash);
+            }
+            None => board_hasher.update(&[0u8]),
+        }
+        board_hasher.update(&config.board.boot_straps().to_le_bytes());
+        board_hasher.update(&(config.board.devices().len() as u64).to_le_bytes());
+    }
     for dev in config.board.devices() {
         board_hasher.update(&(dev.name.len() as u64).to_le_bytes());
         board_hasher.update(dev.name.as_bytes());
@@ -824,9 +928,9 @@ pub(super) fn compute_replay_header(
         max_consecutive_idle_jumps: config.max_consecutive_idle_jumps.get(),
         secondary_hart_reset_policy,
         tick_period_fs: config.tick_period.femtoseconds().as_u64(),
-        ram_base: image.base_addr(),
+        ram_base,
         ram_size: ram_size as u64,
-        entry_pc: image.entry_point(),
+        entry_pc,
         boot_regs_a0_a1: config.boot_regs.map(|r| [r.a0, r.a1]),
         boot_a2: config.boot_a2,
         tohost_fromhost_addrs: [Some(selected_tohost), selected_fromhost],

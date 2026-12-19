@@ -813,6 +813,24 @@ impl SimpleMemory {
         self.storage.write().unwrap().remote_reservation_invalidated = false;
     }
 
+    /// Clears all active `LR`/`SC` reservation watches and resets the dirty-page
+    /// log across an in-run warm or watchdog SoC reset, bumping
+    /// `write_generation` and `bulk_invalidate_gen` so every hart's caches
+    /// conservatively invalidate.
+    pub(crate) fn clear_coherence_state(&self) {
+        let mut storage = self.storage.write().unwrap();
+        storage.bookkeeping.active.clear();
+        if let Some(bloom) = storage.bookkeeping.watch_bloom.as_deref_mut() {
+            bloom.fill(0);
+        }
+        storage.bookkeeping.max_watch_len = 0;
+        storage.dirty_log.seq = 0;
+        storage.dirty_log.bulk_invalidate_gen =
+            storage.dirty_log.bulk_invalidate_gen.wrapping_add(1);
+        storage.remote_reservation_invalidated = false;
+        self.write_generation.fetch_add(1, Ordering::Release);
+    }
+
     /// Returns a shared handle to the monotonic committed-write generation
     /// counter for lock-free coherence checks (e.g., Hart software TLB).
     pub(crate) fn write_generation_counter(&self) -> Arc<AtomicU64> {
