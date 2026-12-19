@@ -1942,6 +1942,22 @@ impl RiscvCore {
         } else {
             AdmissionRejectReason::UnresolvedOrWfiOrOther
         };
+        if self.state.virtualized && self.fast_stats.is_some() {
+            let hpm_cy_ir = (self.state.csr.mcountinhibit() & 0b101) != 0;
+            let hpm_event_fence = self.state.csr.has_active_event_fence_hpm();
+            let pending_irq = self.accepted_interrupt().is_some();
+            if let Some(stats) = self.fast_stats.as_deref_mut() {
+                if hpm_cy_ir {
+                    stats.v1_coincident_hpm_cy_ir += 1;
+                }
+                if hpm_event_fence {
+                    stats.v1_coincident_hpm_event_fence += 1;
+                }
+                if pending_irq {
+                    stats.v1_coincident_pending_interrupt += 1;
+                }
+            }
+        }
         if let Some(stats) = self.fast_stats.as_deref_mut() {
             stats.record_admission_reject(reason);
         }

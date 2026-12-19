@@ -663,14 +663,20 @@ fn m6_c_vstimecmp_htimedelta_wraparound_hvip_delegation_and_priority() {
         );
     }
 
-    // 5. WFI idle jump (settle_wait) wakes at vstimecmp with htimedelta wraparound
-    //    (mtime = 100, htimedelta = u64::MAX - 49 -> wrapped vtime = 50, vstimecmp = 120 -> delta = 70).
+    // 5. Genuine VS-mode (V = 1) WFI idle jump (settle_wait) wakes at vstimecmp with
+    //    htimedelta wraparound (mtime = 100, htimedelta = u64::MAX - 49 -> wrapped vtime = 50,
+    //    vstimecmp = 120 -> delta = 70), asserting exact mtime and v1_turns.
     {
         let mut m = make_owned();
+        m.enable_fast_stats();
         m.test_advance_idle_jump(100).unwrap();
         {
             let st = m.state_mut();
             st.pc = 0x8000_0000 + (0x400 - 1) * 4;
+            st.privilege = PrivilegeMode::Supervisor;
+            st.csr.set_privilege(PrivilegeMode::Supervisor);
+            st.virtualized = true;
+            st.csr.set_virtualized(true);
             st.csr.set_time(100);
             st.csr
                 .write_as_machine(hypervisor::HTIMEDELTA, u64::MAX - 49)
@@ -682,13 +688,271 @@ fn m6_c_vstimecmp_htimedelta_wraparound_hvip_delegation_and_priority() {
             st.csr
                 .write_as_machine(hypervisor::HIDELEG, 1 << 6)
                 .unwrap();
+            st.csr.set_vsstatus(mstatus::SIE);
         }
         let _ = m.step(false).unwrap();
         let settlement = m.test_settle_wait();
         assert_eq!(settlement, WaitSettlement::Jumped);
+        let woke_mtime = m.test_read_mtime().unwrap();
+        assert_eq!(woke_mtime.wrapping_add(u64::MAX - 49), 120);
+        // Next step observes VSTI pending inside V=1 and delivers to vstvec.
+        let _ = m.step(false).unwrap();
+        assert!(m.state().virtualized);
+        assert_eq!(m.state().pc, 0x8000_0800);
         assert_eq!(
-            m.test_read_mtime().unwrap().wrapping_add(u64::MAX - 49),
-            120
+            m.state()
+                .csr
+                .read_as_machine(virtualization::VSCAUSE)
+                .unwrap(),
+            (1u64 << 63) | 5
+        );
+        let stats = m.take_fast_stats().unwrap();
+        assert_eq!(stats.execution.wfi_idle_jumps, 1);
+        assert_eq!(stats.execution.wfi_idle_jump_ticks, woke_mtime - 101);
+        assert_eq!(stats.execution.fast_retired_instructions_v1, 0);
+    }
+
+    // 6. Masked-pending VSEI (hvip.VSEIP=1, hideleg[10]=1, mie[10]=1, vsstatus.SIE=0)
+    //    MUST admit fast batching; unmasking vsstatus.SIE=1 delivers VSEI immediately.
+    {
+        let mut m = make_owned();
+        m.enable_fast_stats();
+        {
+            let st = m.state_mut();
+            st.csr.write_as_machine(hypervisor::HVIP, 1 << 10).unwrap();
+            st.csr
+                .write_as_machine(hypervisor::HIDELEG, 1 << 10)
+                .unwrap();
+            st.csr.write_as_machine(machine::MIE, 1 << 10).unwrap();
+            st.csr.set_vsstatus(0); // masked
+            st.privilege = PrivilegeMode::Supervisor;
+            st.csr.set_privilege(PrivilegeMode::Supervisor);
+            st.virtualized = true;
+            st.csr.set_virtualized(true);
+        }
+        assert!(
+            m.test_can_run_fast_batch(),
+            "masked-pending VSEI must admit fast batching"
+        );
+        let _ = m.step(false).unwrap(); // clears `edited` latch
+        let out = m.run_fast_batch(16, 0).unwrap();
+        assert_eq!(out.outcome.executed, 16);
+        drop(out);
+        m.state_mut().csr.set_vsstatus(mstatus::SIE);
+        assert!(
+            !m.test_can_run_fast_batch(),
+            "unmasked VSEI must reject fast batching"
+        );
+        let _ = m.step(false).unwrap();
+        assert_eq!(m.state().pc, 0x8000_0800);
+        assert_eq!(
+            m.state()
+                .csr
+                .read_as_machine(virtualization::VSCAUSE)
+                .unwrap(),
+            (1u64 << 63) | 9
+        );
+        let stats = m.take_fast_stats().unwrap();
+        assert_eq!(stats.execution.fast_retired_instructions_v1, 16);
+    }
+
+    // 7. Fast-vs-single-step parity at VSTI, VSSI, VSEI, and competing M/HS/VS interrupt
+    //    delivery boundaries, including modeled time (platform_mtime) and guest-turn accounting.
+    for (label, setup_fn, run_limit, expect_v, expect_priv, expect_cause_csr, expect_cause) in [
+        (
+            "parity_vsti_cap",
+            (|m: &mut OwnedMachine| {
+                let st = m.state_mut();
+                st.csr
+                    .write_as_machine(virtualization::VSTIMECMP, 10)
+                    .unwrap();
+                st.csr
+                    .write_as_machine(hypervisor::HIDELEG, 1 << 6)
+                    .unwrap();
+                st.csr.write_as_machine(machine::MIE, 1 << 6).unwrap();
+                st.csr.set_vsstatus(mstatus::SIE);
+                st.privilege = PrivilegeMode::Supervisor;
+                st.csr.set_privilege(PrivilegeMode::Supervisor);
+                st.virtualized = true;
+                st.csr.set_virtualized(true);
+            }) as fn(&mut OwnedMachine),
+            12u64,
+            true,
+            PrivilegeMode::Supervisor,
+            virtualization::VSCAUSE,
+            (1u64 << 63) | 5,
+        ),
+        (
+            "parity_vssi_delivery",
+            |m: &mut OwnedMachine| {
+                let st = m.state_mut();
+                st.csr.write_as_machine(hypervisor::HVIP, 1 << 2).unwrap();
+                st.csr
+                    .write_as_machine(hypervisor::HIDELEG, 1 << 2)
+                    .unwrap();
+                st.csr.write_as_machine(machine::MIE, 1 << 2).unwrap();
+                st.csr.set_vsstatus(0);
+                st.privilege = PrivilegeMode::Supervisor;
+                st.csr.set_privilege(PrivilegeMode::Supervisor);
+                st.virtualized = true;
+                st.csr.set_virtualized(true);
+            },
+            8u64,
+            true,
+            PrivilegeMode::Supervisor,
+            virtualization::VSCAUSE,
+            (1u64 << 63) | 1,
+        ),
+        (
+            "parity_vsei_delivery",
+            |m: &mut OwnedMachine| {
+                let st = m.state_mut();
+                st.csr.write_as_machine(hypervisor::HVIP, 1 << 10).unwrap();
+                st.csr
+                    .write_as_machine(hypervisor::HIDELEG, 1 << 10)
+                    .unwrap();
+                st.csr.write_as_machine(machine::MIE, 1 << 10).unwrap();
+                st.csr.set_vsstatus(0);
+                st.privilege = PrivilegeMode::Supervisor;
+                st.csr.set_privilege(PrivilegeMode::Supervisor);
+                st.virtualized = true;
+                st.csr.set_virtualized(true);
+            },
+            8u64,
+            true,
+            PrivilegeMode::Supervisor,
+            virtualization::VSCAUSE,
+            (1u64 << 63) | 9,
+        ),
+        (
+            "parity_competing_m_hs_vs_irq",
+            |m: &mut OwnedMachine| {
+                let st = m.state_mut();
+                st.csr
+                    .write_as_machine(hypervisor::HVIP, (1 << 2) | (1 << 10))
+                    .unwrap();
+                st.csr
+                    .write_as_machine(hypervisor::HIDELEG, 1 << 10)
+                    .unwrap();
+                st.csr.write_as_machine(machine::MIDELEG, 0).unwrap();
+                st.csr
+                    .write_as_machine(machine::MIE, (1 << 2) | (1 << 10) | (1 << 13))
+                    .unwrap();
+                st.csr.write_as_machine(machine::MIP, 1 << 13).unwrap();
+                st.csr.set_vsstatus(0);
+                st.privilege = PrivilegeMode::Supervisor;
+                st.csr.set_privilege(PrivilegeMode::Supervisor);
+                st.virtualized = true;
+                st.csr.set_virtualized(true);
+            },
+            1u64,
+            false,
+            PrivilegeMode::Machine,
+            machine::MCAUSE,
+            (1u64 << 63) | 13,
+        ),
+    ] {
+        let mut fm = make_owned();
+        let mut sm = make_owned();
+        fm.enable_fast_stats();
+        setup_fn(&mut fm);
+        setup_fn(&mut sm);
+        let mut f_turns = 0u64;
+        let mut s_turns = 0u64;
+        let mut f_fast_retired = 0u64;
+        if label == "parity_vsti_cap" {
+            // Clear `edited` latch on both, then fast runs capped batch vs single-step.
+            let _ = fm.step(false).unwrap();
+            let _ = sm.step(false).unwrap();
+            f_turns += 1;
+            s_turns += 1;
+            let out = fm.run_fast_batch(run_limit, 0).unwrap();
+            let n = out.outcome.executed;
+            drop(out);
+            f_turns += n;
+            f_fast_retired += n;
+            for _ in 0..n {
+                let _ = sm.step(false).unwrap();
+                s_turns += 1;
+            }
+            // Now take the pending VSTI on both.
+            assert!(
+                !fm.test_can_run_fast_batch(),
+                "{label}: VSTI must stop fast batch"
+            );
+            let _ = fm.step(false).unwrap();
+            let _ = sm.step(false).unwrap();
+            f_turns += 1;
+            s_turns += 1;
+        } else if label == "parity_competing_m_hs_vs_irq" {
+            assert!(
+                !fm.test_can_run_fast_batch(),
+                "{label}: M-mode LCOFI must reject"
+            );
+            let _ = fm.step(false).unwrap();
+            let _ = sm.step(false).unwrap();
+            f_turns += 1;
+            s_turns += 1;
+        } else {
+            // Masked-pending VSSI/VSEI: run fast batch while masked, unmask SIE, deliver on both.
+            let _ = fm.step(false).unwrap();
+            let _ = sm.step(false).unwrap();
+            f_turns += 1;
+            s_turns += 1;
+            let out = fm.run_fast_batch(run_limit, 0).unwrap();
+            assert_eq!(
+                out.outcome.executed, run_limit,
+                "{label}: masked batch must retire"
+            );
+            drop(out);
+            f_turns += run_limit;
+            f_fast_retired += run_limit;
+            for _ in 0..run_limit {
+                let _ = sm.step(false).unwrap();
+                s_turns += 1;
+            }
+            fm.state_mut().csr.set_vsstatus(mstatus::SIE);
+            sm.state_mut().csr.set_vsstatus(mstatus::SIE);
+            assert!(
+                !fm.test_can_run_fast_batch(),
+                "{label}: unmasked IRQ must reject"
+            );
+            let _ = fm.step(false).unwrap();
+            let _ = sm.step(false).unwrap();
+            f_turns += 1;
+            s_turns += 1;
+        }
+        assert_eq!(f_turns, s_turns, "{label}: turn count mismatch");
+        assert_eq!(fm.state().pc, sm.state().pc, "{label}: pc mismatch");
+        assert_eq!(fm.state().pc, 0x8000_0800, "{label}: expected trap vector");
+        assert_eq!(fm.state().virtualized, expect_v, "{label}: V mismatch");
+        assert_eq!(fm.state().virtualized, sm.state().virtualized);
+        assert_eq!(fm.state().privilege, expect_priv, "{label}: priv mismatch");
+        assert_eq!(fm.state().privilege, sm.state().privilege);
+        assert_eq!(fm.state().regs, sm.state().regs, "{label}: GPR mismatch");
+        assert_eq!(
+            fm.test_read_mtime().unwrap(),
+            sm.test_read_mtime().unwrap(),
+            "{label}: modeled mtime mismatch"
+        );
+        assert_eq!(
+            fm.state().csr.read_as_machine(expect_cause_csr).unwrap(),
+            expect_cause,
+            "{label}: wrong trap cause"
+        );
+        assert_eq!(
+            fm.state().csr.read_as_machine(expect_cause_csr),
+            sm.state().csr.read_as_machine(expect_cause_csr),
+            "{label}: cause CSR mismatch"
+        );
+        let stats = fm.take_fast_stats().unwrap();
+        assert_eq!(
+            stats.execution.fast_retired_instructions_v1, f_fast_retired,
+            "{label}: fast V=1 retired count mismatch"
+        );
+        assert_eq!(
+            stats.execution.v1_turns, f_fast_retired,
+            "{label}: OwnedMachine v1_turns mismatch"
         );
     }
 }
