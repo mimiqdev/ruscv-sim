@@ -14,6 +14,8 @@
 
 **2026-11-03 amendment:** The selected compressed-instruction profile fetches instructions as one or two 16-bit parcels, described [below](#2026-11-03-amendment-compressed-instruction-fetch). All other transaction rules remain in force. This target amendment activates with the [successor contract](../../dev-plan.md).
 
+**2026-12-19 amendment (ADR-0006):** Accepted [ADR-0006](0006-multi-hart-smp-and-pluggable-soc-bus.md) (§§4.2–4.3, 6.1) amends §§6 and 9 for per-hart reference-counted `LR`/`SC` reservation invalidation, `DirtyPageLog` cross-hart cache coherence, `MmioDevice` validation-before-commit routing, and bounded `DmaPort` (`DmaPolicy::RamOnly`) inbound-master RAM access under the [Milestone 7 contract](../../dev-plan.md).
+
 ## Context
 
 The target architecture has one Hart implementation for the standalone ISS and the

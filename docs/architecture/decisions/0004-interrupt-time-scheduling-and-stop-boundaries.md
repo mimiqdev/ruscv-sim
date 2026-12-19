@@ -28,6 +28,8 @@
 
 **2026-12-19 amendment:** The [writable `mcountinhibit`, `Sscofpmf` overflow, and fast-batch counter boundaries amendment](#2026-12-19-amendment-writable-mcountinhibit-sscofpmf-overflow-and-fast-batch-counter-boundaries) (M6-B) and the [hypervisor virtual interrupts, `vstimecmp`, and virtualized fast-batch boundaries amendment](#2026-12-19-amendment-hypervisor-virtual-interrupts-vstimecmp-and-virtualized-fast-batch-boundaries) (M6-C) reconcile writable `mcountinhibit`, `Sscofpmf` counter overflow (`OF` and `LCOFI`), three-tier `M -> HS -> VS` interrupt routing (`hvip`, `hie`, `hideleg`), unsigned modulo-2^64 `vstimecmp` + `htimedelta` timer caps, and `V = 1` native fast-batch admission for the owner-approved [Milestone 6 contract](../../dev-plan.md).
 
+**2026-12-19 amendment (ADR-0006):** Accepted [ADR-0006](0006-multi-hart-smp-and-pluggable-soc-bus.md) (§§3, 5, 6.1, 6.3.3) amends §§5.1, 6, 8, and 10–11 for deterministic single-threaded multi-hart turn-slice scheduling, `virtual_time_bias`-linked shared writable `CLINT.mtime`, unified `next_event_tick` and 3-step due-event admission across timed `MmioDevice` (`next_deadline` / `on_time`) and replay inputs, bounded zero-wake `settle_wait` `NoProgress` / `DebugHalted` precedence, and bounded SMP `run_fast_batch` under the [Milestone 7 contract](../../dev-plan.md).
+
 ## 1. Context and scope
 
 The first three accepted decisions establish the boundaries needed to evolve a

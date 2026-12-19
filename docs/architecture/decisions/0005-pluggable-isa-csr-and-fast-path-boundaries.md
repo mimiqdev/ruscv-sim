@@ -16,6 +16,8 @@
 > atomicity and device-reversibility rules, optional same-module fast-path
 > lowering, and phased verification gates.
 
+**2026-12-19 amendment (ADR-0006):** Accepted [ADR-0006](0006-multi-hart-smp-and-pluggable-soc-bus.md) (§3.4.2) amends §2.4 with an additive defaulted `IsaExtension::yields_smp_slice` hook so spin-wait extension instructions (`Zawrs` `wrs.nto`/`wrs.sto`) exit `run_fast_batch` and yield the active SMP slice under `num_harts > 1` without coupling `src/core/fast.rs` to concrete `src/ext/*` modules, under the [Milestone 7 contract](../../dev-plan.md).
+
 ---
 
 ## 1. Context, Scope, and Architectural Taxonomy
