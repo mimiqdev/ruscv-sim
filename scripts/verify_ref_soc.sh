@@ -39,10 +39,17 @@ EXPECTED_CRC_COPY = 0x401175E6
 EXPECTED_CRC_XOR = 0x44F7520D
 EXPECTED_CRC32 = 0x3814F010
 EXPECTED_CAUSES = [("POR", 1), ("SW_RESET", 2), ("WDT_RESET", 3)]
+EXPECTED_WDT_LOAD = 10_000_000
 MAX_ROM_MTIME = 0x1000
 MIN_LINUX_MTIME = 0x10000
+SELFTEST_RE = re.compile(
+    r"^(?:\[\s*\d+\.\d+\]\s+)?ruscv_ref_dma: SELFTEST PASS "
+    r"dev_id=0x5256444d version=0x00010000 transfers=3 "
+    r"xfer_count=(\d+) irqs=(\d+) virq=(\d+) "
+    r"crc_copy=(0x[0-9a-f]{8}) crc_xor=(0x[0-9a-f]{8}) crc32=(0x[0-9a-f]{8})$"
+)
 DMA_IRQ_ROW_RE = re.compile(
-    r"^\s*(\d+):\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+SiFive PLIC\s+16\b.*\bruscv-ref-dma\b"
+    r"^\s*(\d+):\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+SiFive PLIC\s+16\s+(?:Edge|Level)\s+ruscv-ref-dma\s*$"
 )
 
 def require(cond: bool, msg: str) -> None:
@@ -213,17 +220,18 @@ require(procs == ["0", "1", "2", "3"], f"expected 4 processors 0..3, got {procs}
 require(mmus == ["sv57"] * 4, f"expected sv57 on all 4 CPUs, got {mmus}")
 
 # 4. DMA kmod self-test with exact IEEE CRC32 triplet (validate block AND every SELFTEST PASS line).
-dma_block = "\n".join(lines[d0 + 1:d1])
-selftest_re = re.compile(
-    r"ruscv_ref_dma: SELFTEST PASS dev_id=0x5256444d version=0x00010000 transfers=3 xfer_count=(\d+) irqs=(\d+) virq=(\d+) crc_copy=(0x[0-9a-f]+) crc_xor=(0x[0-9a-f]+) crc32=(0x[0-9a-f]+)"
+dma_block_lines = lines[d0 + 1:d1]
+dmesg_selftest_hits = [m for l in dma_block_lines if (m := SELFTEST_RE.fullmatch(l))]
+require(
+    len(dmesg_selftest_hits) == 1,
+    f"expected exactly 1 complete ruscv_ref_dma SELFTEST PASS line in DMA-DMESG block, got {len(dmesg_selftest_hits)}",
 )
-selftest_m = selftest_re.search(dma_block)
-require(selftest_m is not None, f"missing ruscv_ref_dma SELFTEST PASS line in:\n{dma_block}")
-for where, src_lines in (("DMA-DMESG block", lines[d0 + 1:d1]), ("full log", lines)):
+selftest_m = dmesg_selftest_hits[0]
+for where, src_lines in (("DMA-DMESG block", dma_block_lines), ("full log", lines)):
     for l in src_lines:
-        if "ruscv_ref_dma: SELFTEST PASS" in l:
-            m = selftest_re.search(l)
-            require(m is not None, f"malformed ruscv_ref_dma SELFTEST PASS line in {where}: {l}")
+        if "SELFTEST PASS" in l:
+            m = SELFTEST_RE.fullmatch(l)
+            require(m is not None, f"malformed or echoed ruscv_ref_dma SELFTEST PASS line in {where}: {l}")
             cc, cx, c3 = int(m.group(4), 16), int(m.group(5), 16), int(m.group(6), 16)
             require(
                 (cc, cx, c3) == (EXPECTED_CRC_COPY, EXPECTED_CRC_XOR, EXPECTED_CRC32),
@@ -267,7 +275,7 @@ require(
     all(a + b > 0 for a, b in zip(ipi_resched, ipi_call)),
     f"expected non-zero IPIs on all 4 CPUs: resched={ipi_resched} call={ipi_call}",
 )
-dma_row_matches = [(l.strip(), m) for l in irq_block_lines if (m := DMA_IRQ_ROW_RE.match(l))]
+dma_row_matches = [(l.strip(), m) for l in irq_block_lines if (m := DMA_IRQ_ROW_RE.fullmatch(l))]
 require(
     len(dma_row_matches) == 1,
     f"expected exactly 1 strict SiFive PLIC 16 ruscv-ref-dma row, got {len(dma_row_matches)}: {[t for t, _ in dma_row_matches]}",
@@ -287,16 +295,23 @@ if trace_path:
     require(len(raw_lines) > 0, f"crg-syscon trace {trace_path!r} is empty")
     records = [json.loads(l) for l in raw_lines]
     prev_vt = -1
+    prev_seq = -1
     for idx, rec in enumerate(records):
         require(rec.get("device") == "crg-syscon", f"trace record {idx} device != 'crg-syscon': {rec}")
         require(rec.get("status") == "Ok", f"trace record {idx} status != 'Ok': {rec}")
+        seq = rec.get("seq")
         vt = rec.get("virtual_time")
         mt = rec.get("mtime")
-        require(isinstance(vt, int) and isinstance(mt, int), f"trace record {idx} missing int virtual_time/mtime: {rec}")
+        require(
+            isinstance(seq, int) and isinstance(vt, int) and isinstance(mt, int),
+            f"trace record {idx} missing int seq/virtual_time/mtime: {rec}",
+        )
+        require(seq > prev_seq, f"trace seq did not strictly advance at record {idx}: {seq} <= {prev_seq}")
         require(
             vt >= prev_vt,
             f"simulator virtual_time regressed at trace record {idx}: {vt} < {prev_vt} ({rec})",
         )
+        prev_seq = seq
         prev_vt = vt
 
     rom_cause_reads = [
@@ -312,6 +327,35 @@ if trace_path:
     read_causes = [int(r["value"], 16) for r in rom_cause_reads]
     require(read_causes == [1, 2, 3], f"trace RESET_CAUSE read sequence {read_causes} != [1, 2, 3]")
 
+    rom_strap_reads = [
+        rec for rec in records
+        if rec.get("offset") == "0x10"
+        and rec.get("access") == "Read"
+        and rec.get("privilege") == "Machine"
+    ]
+    require(
+        len(rom_strap_reads) == 3,
+        f"expected exactly 3 Machine-mode BootROM BOOT_STRAPS reads in trace, got {len(rom_strap_reads)}",
+    )
+    strap_vals = [int(r["value"], 16) for r in rom_strap_reads]
+    require(strap_vals == [4, 4, 4], f"trace BOOT_STRAPS read sequence {strap_vals} != [4, 4, 4]")
+
+    user_cause_reads = [
+        rec for rec in records
+        if rec.get("offset") == "0xc"
+        and rec.get("access") == "Read"
+        and rec.get("privilege") == "User"
+    ]
+    require(
+        len(user_cause_reads) == 3,
+        f"expected exactly 3 User-mode Linux RESET_CAUSE reads in trace, got {len(user_cause_reads)}",
+    )
+    user_read_causes = [int(r["value"], 16) for r in user_cause_reads]
+    require(
+        user_read_causes == [1, 2, 3],
+        f"trace userspace RESET_CAUSE read sequence {user_read_causes} != [1, 2, 3]",
+    )
+
     reboot_writes = [
         rec for rec in records
         if rec.get("offset") == "0x4"
@@ -319,6 +363,18 @@ if trace_path:
         and int(rec["value"], 16) == 0x7777
     ]
     require(len(reboot_writes) == 1, f"expected 1 SYSCON_REBOOT (0x7777) write in trace, got {len(reboot_writes)}")
+
+    wdt_load_writes = [
+        rec for rec in records
+        if rec.get("offset") == "0x28"
+        and rec.get("access") == "Write"
+    ]
+    require(len(wdt_load_writes) == 1, f"expected 1 WDT_LOAD write in trace, got {len(wdt_load_writes)}")
+    wdt_load_val = int(wdt_load_writes[0]["value"], 16)
+    require(
+        wdt_load_val == EXPECTED_WDT_LOAD,
+        f"unexpected WDT_LOAD value in trace: {wdt_load_val} != {EXPECTED_WDT_LOAD}",
+    )
 
     wdt_enable_writes = [
         rec for rec in records
@@ -337,44 +393,74 @@ if trace_path:
     require(len(poweroff_writes) == 1, f"expected 1 SYSCON_POWEROFF (0x5555) write in trace, got {len(poweroff_writes)}")
 
     r1, r2, r3 = rom_cause_reads
+    s1, s2, s3 = rom_strap_reads
+    u1, u2, u3 = user_cause_reads
     w_reb = reboot_writes[0]
+    w_wdt_load = wdt_load_writes[0]
     w_wdt = wdt_enable_writes[0]
     w_poff = poweroff_writes[0]
 
-    seq_chain = [r1["seq"], w_reb["seq"], r2["seq"], w_wdt["seq"], r3["seq"], w_poff["seq"]]
-    require(seq_chain == sorted(seq_chain) and len(set(seq_chain)) == 6, f"trace seq out of order: {seq_chain}")
+    seq_chain = [
+        r1["seq"], s1["seq"], u1["seq"], w_reb["seq"],
+        r2["seq"], s2["seq"], u2["seq"], w_wdt_load["seq"], w_wdt["seq"],
+        r3["seq"], s3["seq"], u3["seq"], w_poff["seq"],
+    ]
+    require(
+        seq_chain == sorted(seq_chain) and len(set(seq_chain)) == len(seq_chain),
+        f"trace seq out of order: {seq_chain}",
+    )
 
-    # Boot 1 POR: both virtual_time and mtime start near 0.
+    # Constant per-boot virtual_time_bias (ADR-0006 §3.3.2) and exact reset deadlines:
+    #   Boot 1 (POR):       bias = 0
+    #   Boot 2 (SW_RESET):  bias = w_reb.virtual_time + 1
+    #   Boot 3 (WDT_RESET): bias = w_wdt.virtual_time + wdt_load_val
+    boot1_bias = 0
+    boot2_bias = r2["virtual_time"] - r2["mtime"]
+    boot3_bias = r3["virtual_time"] - r3["mtime"]
+    require(
+        boot2_bias == w_reb["virtual_time"] + 1,
+        f"SW_RESET virtual_time bias mismatch: boot2_bias={boot2_bias} != w_reb_vt+1 ({w_reb['virtual_time'] + 1})",
+    )
+    require(
+        boot3_bias == w_wdt["virtual_time"] + wdt_load_val,
+        f"WDT_RESET virtual_time deadline mismatch: boot3_bias={boot3_bias} != w_wdt_vt+wdt_load ({w_wdt['virtual_time'] + wdt_load_val})",
+    )
+    for idx, rec in enumerate(records):
+        expected_bias = (
+            boot1_bias if rec["seq"] <= w_reb["seq"]
+            else boot2_bias if rec["seq"] <= w_wdt["seq"]
+            else boot3_bias
+        )
+        actual_bias = rec["virtual_time"] - rec["mtime"]
+        require(
+            actual_bias == expected_bias,
+            f"trace record {idx} (seq={rec['seq']}) violated per-boot virtual_time_bias: "
+            f"vt-mt={actual_bias} != expected {expected_bias} ({rec})",
+        )
+
+    # Boot 1 POR: both virtual_time and mtime start near 0; Linux mtime bracketed between u1 and w_reb.
     require(r1["virtual_time"] < MAX_ROM_MTIME, f"Boot 1 ROM virtual_time too high: {r1['virtual_time']}")
-    require(r1["mtime"] < MAX_ROM_MTIME, f"Boot 1 ROM mtime too high: {r1['mtime']}")
+    require(r1["mtime"] < s1["mtime"] < rom_mtimes[0] < MAX_ROM_MTIME, f"Boot 1 ROM mtime ordering invalid: r1={r1['mtime']} s1={s1['mtime']} rom={rom_mtimes[0]}")
+    require(MIN_LINUX_MTIME < u1["mtime"] < boot1_linux_mtime < w_reb["mtime"], f"Boot 1 Linux mtime not bracketed by trace: u1={u1['mtime']} log={boot1_linux_mtime} w_reb={w_reb['mtime']}")
     require(w_reb["virtual_time"] > MIN_LINUX_MTIME, f"Boot 1 reboot virtual_time too low: {w_reb['virtual_time']}")
-    require(w_reb["mtime"] > MIN_LINUX_MTIME, f"Boot 1 reboot mtime too low: {w_reb['mtime']}")
 
     # SW_RESET boundary: virtual_time strictly preserved & advanced; CLINT.mtime reset near 0.
     require(
         r2["virtual_time"] > w_reb["virtual_time"],
         f"SW_RESET did not preserve monotonic virtual_time: boot2_rom={r2['virtual_time']} <= boot1_reboot={w_reb['virtual_time']}",
     )
-    require(r2["mtime"] < MAX_ROM_MTIME, f"SW_RESET did not reset CLINT.mtime: boot2_rom={r2['mtime']}")
-    require(
-        r2["virtual_time"] - r2["mtime"] >= w_reb["virtual_time"],
-        f"SW_RESET virtual_time/mtime delta inconsistent: r2_vt={r2['virtual_time']} r2_mt={r2['mtime']} w_reb_vt={w_reb['virtual_time']}",
-    )
+    require(r2["mtime"] < s2["mtime"] < rom_mtimes[1] < MAX_ROM_MTIME, f"Boot 2 ROM mtime ordering invalid: r2={r2['mtime']} s2={s2['mtime']} rom={rom_mtimes[1]}")
+    require(MIN_LINUX_MTIME < u2["mtime"] < boot2_linux_mtime < w_wdt_load["mtime"] < w_wdt["mtime"], f"Boot 2 Linux mtime not bracketed by trace: u2={u2['mtime']} log={boot2_linux_mtime} w_load={w_wdt_load['mtime']} w_wdt={w_wdt['mtime']}")
     require(w_wdt["virtual_time"] > r2["virtual_time"] + MIN_LINUX_MTIME, f"Boot 2 WDT arm virtual_time too low: {w_wdt['virtual_time']}")
-    require(w_wdt["mtime"] > MIN_LINUX_MTIME, f"Boot 2 WDT arm mtime too low: {w_wdt['mtime']}")
 
-    # WDT_RESET boundary: virtual_time strictly preserved & advanced; CLINT.mtime reset near 0.
+    # WDT_RESET boundary: virtual_time strictly preserved & advanced by WDT_LOAD; CLINT.mtime reset near 0.
     require(
         r3["virtual_time"] > w_wdt["virtual_time"],
         f"WDT_RESET did not preserve monotonic virtual_time: boot3_rom={r3['virtual_time']} <= boot2_wdt={w_wdt['virtual_time']}",
     )
-    require(r3["mtime"] < MAX_ROM_MTIME, f"WDT_RESET did not reset CLINT.mtime: boot3_rom={r3['mtime']}")
-    require(
-        r3["virtual_time"] - r3["mtime"] >= w_wdt["virtual_time"],
-        f"WDT_RESET virtual_time/mtime delta inconsistent: r3_vt={r3['virtual_time']} r3_mt={r3['mtime']} w_wdt_vt={w_wdt['virtual_time']}",
-    )
+    require(r3["mtime"] < s3["mtime"] < rom_mtimes[2] < MAX_ROM_MTIME, f"Boot 3 ROM mtime ordering invalid: r3={r3['mtime']} s3={s3['mtime']} rom={rom_mtimes[2]}")
+    require(MIN_LINUX_MTIME < u3["mtime"] < boot3_linux_mtime < w_poff["mtime"], f"Boot 3 Linux mtime not bracketed by trace: u3={u3['mtime']} log={boot3_linux_mtime} w_poff={w_poff['mtime']}")
     require(w_poff["virtual_time"] > r3["virtual_time"] + MIN_LINUX_MTIME, f"Boot 3 poweroff virtual_time too low: {w_poff['virtual_time']}")
-    require(w_poff["mtime"] > MIN_LINUX_MTIME, f"Boot 3 poweroff mtime too low: {w_poff['mtime']}")
 
     trace_summary = (
         f"POR(vt={r1['virtual_time']},mt={r1['mtime']}) -> "
@@ -405,8 +491,14 @@ import pathlib, re, sys
 EXPECTED_CRC_COPY = 0x401175E6
 EXPECTED_CRC_XOR = 0x44F7520D
 EXPECTED_CRC32 = 0x3814F010
+SELFTEST_RE = re.compile(
+    r"^(?:\[\s*\d+\.\d+\]\s+)?ruscv_ref_dma: SELFTEST PASS "
+    r"dev_id=0x5256444d version=0x00010000 transfers=3 "
+    r"xfer_count=(\d+) irqs=(\d+) virq=(\d+) "
+    r"crc_copy=(0x[0-9a-f]{8}) crc_xor=(0x[0-9a-f]{8}) crc32=(0x[0-9a-f]{8})$"
+)
 DMA_IRQ_ROW_RE = re.compile(
-    r"^\s*(\d+):\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+SiFive PLIC\s+16\b.*\bruscv-ref-dma\b"
+    r"^\s*(\d+):\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+SiFive PLIC\s+16\s+(?:Edge|Level)\s+ruscv-ref-dma\s*$"
 )
 
 def require(cond: bool, msg: str) -> None:
@@ -427,23 +519,25 @@ for bad in (
     hits = [l for l in lines if bad in l]
     require(not hits, f"replay log contains failure marker {bad!r}: {hits[:3]}")
 
+verified_hits = [(i, l) for i, l in enumerate(lines) if "REPLAY_VERIFIED" in l]
 require(
-    sum(1 for l in lines if l == "REPLAY_VERIFIED rc=0") == 1,
-    "missing exact standalone 'REPLAY_VERIFIED rc=0' line (not echoed command)",
+    len(verified_hits) == 1 and verified_hits[0][1] == "REPLAY_VERIFIED rc=0",
+    f"expected exactly 1 'REPLAY_VERIFIED' line equal to 'REPLAY_VERIFIED rc=0', got {[l for _, l in verified_hits]}",
 )
-require(
-    sum(1 for l in lines if l == "0x00000001") == 1,
-    "missing exact standalone '0x00000001' RESET_CAUSE output line",
-)
-selftest_hits = [
-    m for l in lines
-    if (m := re.search(
-        r"ruscv_ref_dma: SELFTEST PASS dev_id=0x5256444d version=0x00010000 transfers=3 xfer_count=(\d+) irqs=(\d+) virq=(\d+) crc_copy=(0x[0-9a-f]+) crc_xor=(0x[0-9a-f]+) crc32=(0x[0-9a-f]+)",
-        l,
-    ))
-]
+verified_idx = verified_hits[0][0]
+
+cause_hits = [i for i, l in enumerate(lines) if l == "0x00000001"]
+require(len(cause_hits) == 1, f"missing exact standalone '0x00000001' RESET_CAUSE output line (got {len(cause_hits)})")
+cause_idx = cause_hits[0]
+
+selftest_hits = []
+for i, l in enumerate(lines):
+    if "SELFTEST PASS" in l:
+        m = SELFTEST_RE.fullmatch(l)
+        require(m is not None, f"malformed or echoed ruscv_ref_dma SELFTEST PASS line in replay log: {l}")
+        selftest_hits.append((i, m))
 require(len(selftest_hits) == 1, f"expected 1 ruscv_ref_dma SELFTEST PASS line in replay log, got {len(selftest_hits)}")
-sm = selftest_hits[0]
+selftest_idx, sm = selftest_hits[0]
 require(int(sm.group(1)) >= 3, f"replay xfer_count < 3: {sm.group(1)}")
 require(int(sm.group(2)) >= 3, f"replay irqs < 3: {sm.group(2)}")
 dma_virq = int(sm.group(3))
@@ -453,15 +547,21 @@ require(
     f"replay DMA CRC32 triplet mismatch: {tuple(hex(c) for c in crcs)}",
 )
 
-row_hits = [m for l in lines if (m := DMA_IRQ_ROW_RE.match(l))]
+row_hits = [(i, m) for i, l in enumerate(lines) if (m := DMA_IRQ_ROW_RE.fullmatch(l))]
 require(len(row_hits) == 1, f"expected 1 strict SiFive PLIC 16 ruscv-ref-dma row in replay log, got {len(row_hits)}")
-rm = row_hits[0]
+row_idx, rm = row_hits[0]
 require(int(rm.group(1)) == dma_virq, f"replay DMA virq mismatch: row={rm.group(1)} dmesg={dma_virq}")
 counts = [int(rm.group(g)) for g in (2, 3, 4, 5)]
 require(sum(counts) >= 3, f"replay ruscv-ref-dma IRQ sum < 3: {counts}")
 
-require("Exit Code:  0" in lines, "replay log missing Exit Code: 0")
-require("Status:     SUCCESS" in lines, "replay log missing Status: SUCCESS")
+exit_hits = [i for i, l in enumerate(lines) if l == "Exit Code:  0"]
+status_hits = [i for i, l in enumerate(lines) if l == "Status:     SUCCESS"]
+require(len(exit_hits) == 1, f"expected 1 'Exit Code:  0' line in replay log, got {len(exit_hits)}")
+require(len(status_hits) == 1, f"expected 1 'Status:     SUCCESS' line in replay log, got {len(status_hits)}")
+require(
+    cause_idx < selftest_idx < row_idx < verified_idx < exit_hits[0] < status_hits[0],
+    f"replay log markers out of order: cause={cause_idx} selftest={selftest_idx} irq={row_idx} verified={verified_idx} exit={exit_hits[0]} status={status_hits[0]}",
+)
 PY
 }
 

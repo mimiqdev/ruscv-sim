@@ -90,7 +90,7 @@ cargo run --release -- run program.elf --rbb-port 9824 --halted
 | `--hypervisor[=<BOOL>]` | 启用或禁用 `H` 1.0 虚拟化扩展状态（`V`）、`h*`/`vs*` CSR、两阶段 G-stage 地址翻译（`hgatp` `Sv39x4`/`Sv48x4`/`Sv57x4`）、`hfence.*`/`hlv.*`/`hlvx.*`/`hsv.*`（`hinval.*` 需同时启用 `Svinval`；完整 `Sha` 另需 `--ssstateen`，`--isa rva23s64` 已默认一并开启）、陷入与委托以及 `V` 模式 `xRET`（`rva23s64` 默认为 `true`，其余默认为 `false`） |
 | `--fast-path-stats <FILE>` | 将可选的 fast-path 诊断计数以 JSON 写入 `<FILE>`（省略时默认 release 热路径不带插桩，已验证默认开销 `<= 1%`）。JSON 分别报告已完成 turn 数与宿主机侧 retired 指令数（独立于客户机 `minstret`）；非原生传输（`--transport tlm`，无论是否启用 `--dmi`）不会进入原生 RAM fast batch 路径。 |
 | `--trace-mmio <FILE>` | 将可选的结构化 JSONL MMIO 访问跟踪记录（包含 `Fetch`、`Read`、`Write`、`Atomic` 及被拒绝访问的 `virtual_time`、`mtime`、`hart_id`、`pc`、`device`、`paddr`、`offset`、`width`、`value`/`old_value` 和 `status`）写入 `<FILE>`。严格在原生 RAM fast path 之外拦截（省略时零开销）。 |
-| `--trace-mmio-filter <FILTER>` | 将 `--trace-mmio` 记录限制为 `all`（默认）、设备名（如 `crg-syscon`）或物理地址区间（`<start>..<end>`）。需搭配 `--trace-mmio`。 |
+| `--trace-mmio-filter <FILTER>` | 将 `--trace-mmio` 记录限制为 `all`（默认；空字符串 `""` 同样选择 `all`）、设备名（如 `crg-syscon`）或物理地址区间（`<start>..<end>`）。需搭配 `--trace-mmio`。 |
 | `--warn-mmio` | 当发生未映射或异常的 MMIO 访问时，向 stderr 输出结构化警告（`[WARN][mmio] ...`），包含 `hart`、`pc`、`priv`、`access`、`paddr`、`width`、`reason` 与最近的已映射区域。 |
 | `--transport <KIND>` | Guest RAM 传输：`native`（默认）或 `tlm`（内置零延迟 blocking TLM target） |
 | `--dmi` | 启用 TLM Direct Memory Interface（需搭配 `--transport tlm`） |

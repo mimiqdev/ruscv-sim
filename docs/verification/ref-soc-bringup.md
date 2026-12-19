@@ -104,11 +104,11 @@ Cycles:     1256970962
 Status:     SUCCESS
 ```
 
-Eighteen synthetic negative controls against `--validate-log` / `--validate-trace` / `--validate-replay-log` (`sw_reset_rom_mtime_0x10000000`, `boot3_linux_mtime_0x0`, `bad_crc_deadbeef`, `sw_reset_cause_code_0x1`, `dma_virq_mismatch_21`, `insmod_cant_insert`, `bootrom_fail_marker`, `boot2_after_exit`, `bad_cause_order`, `zero_dma_irq`, `wrong_hwirq`, `missing_dma_pass`, `sw_reset_vt_reset_to_0`, `wdt_reset_vt_reset_to_0`, `replay_missing_verified_line`, `replay_nonzero_rc`, `replay_bad_crc`, `replay_bad_irq_row`) all failed closed with non-zero exit status.
+Twenty-eight synthetic negative controls against `--validate-log` / `--validate-trace` / `--validate-replay-log` (`sw_reset_rom_mtime_0x10000000`, `boot3_linux_mtime_0x0`, `bad_crc_deadbeef`, `sw_reset_cause_code_0x1`, `dma_virq_mismatch_21`, `insmod_cant_insert`, `bootrom_fail_marker`, `boot2_after_exit`, `bad_cause_order`, `zero_dma_irq`, `wrong_hwirq`, `missing_dma_pass`, `sw_reset_vt_reset_to_0`, `wdt_reset_vt_reset_to_0`, `wdt_minus_9999999`, `delete_wdt_load`, `boot2_user_cause_0x1`, `user_crg_mtime_zero`, `boot2_strap_0x0`, `boot1_linux_mtime_max`, `crc32_trailing_bad` lifecycle/replay, `echoed_selftest_pass` lifecycle/replay, `ruscv_ref_dma_other` lifecycle/replay, `extra_replay_verified_rc1`, `replay_missing_verified_line`, `replay_nonzero_rc`, `replay_bad_crc`, `replay_bad_irq_row`) all failed closed with non-zero exit status.
 
 ## Debugging Bring-Up with `--trace-mmio`, `--trace-mmio-filter`, and `--warn-mmio`
 
-Enable structured JSONL tracing and stderr warnings when bringing up firmware or custom MMIO peripherals on `ruscv-ref-soc`. Add `--trace-mmio-filter <all|device|start..end>` (for example `crg-syscon`) to keep long multi-boot Linux traces compact while recording exact `(virtual_time, mtime)` pairs at every reset boundary:
+Enable structured JSONL tracing and stderr warnings when bringing up firmware or custom MMIO peripherals on `ruscv-ref-soc`. Add `--trace-mmio-filter <all|device|start..end>` (for example `crg-syscon`; an empty string `""` selects `all`, matching `MmioTraceFilter::parse`) to keep long multi-boot Linux traces compact while recording exact `(virtual_time, mtime)` pairs at every reset boundary:
 
 ```bash
 ./target/release/ruscv-sim run \
