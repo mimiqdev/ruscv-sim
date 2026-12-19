@@ -2,7 +2,7 @@
 
 **Status:** Current
 
-**Authority:** Milestone 6-C recovery report under [docs/dev-plan.md](../dev-plan.md), stacked on PR #328's approved Milestone 6-B HEAD (`e6d4d0a7ba4fa8747ca5ba9bfdc50703f436ede3`, [m6-b-v0-recovery.md](m6-b-v0-recovery.md)) and Milestone 6-A baseline ([m6-fast-path-baseline.md](m6-fast-path-baseline.md)). Machine-readable raw measurements live in [m6-c-v1-results.json](m6-c-v1-results.json) (`schema_version: 2`, `candidate_head_sha: 184522b1b1bbd41340057a8dd9d2508b672a9cf4`, `baseline_head_sha: ef55781384057bf14efd3bd9bacc9187035a4842`, `dirty_tree: false`); M6-A and M6-B baseline artifacts remain untouched.
+**Authority:** Milestone 6-C recovery report under [docs/dev-plan.md](../dev-plan.md), based on `main` (`04a8c1c`, squashed PR #328 Milestone 6-B, tree-identical to `e6d4d0a7ba4fa8747ca5ba9bfdc50703f436ede3`, [m6-b-v0-recovery.md](m6-b-v0-recovery.md)) and Milestone 6-A baseline ([m6-fast-path-baseline.md](m6-fast-path-baseline.md)). Machine-readable raw measurements live in [m6-c-v1-results.json](m6-c-v1-results.json) (`schema_version: 2`, `candidate_head_sha: 184522b1b1bbd41340057a8dd9d2508b672a9cf4` — tree-identical `d6ba174373e95018d6d065f5e148885cc1b8ced7` to this branch's code commit `45153ae` after linear cherry-pick onto `04a8c1c` — `baseline_head_sha: ef55781384057bf14efd3bd9bacc9187035a4842`, `dirty_tree: false`); M6-A and M6-B baseline artifacts remain untouched.
 
 ## 1. Summary of Changes
 
