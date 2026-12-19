@@ -1,0 +1,1398 @@
+//! Pure-Rust Reference SoC (`ruscv-ref-soc`) hardware blocks (ADR-0006 §6.2).
+//!
+//! Implements the documented `MmioDevice` blocks for Milestone 8-A:
+//! - [`BootRom`] (`0x0001_0000`, `64 KiB`, executable read-only)
+//! - [`CrgSyscon`] (`0x0010_0000`, `4 KiB`, clocks/PLL, last-cause-wins
+//!   `reset_cause`, read-only boot straps, hardware watchdog, `syscon-poweroff`
+//!   / `syscon-reboot`-compatible registers, per-hart `boot_addr[h]` /
+//!   `hart_ctrl[h]`)
+//! - [`RefDmaAccel`] (`0x1001_0000`, `4 KiB`, `DmaPolicy::RamOnly`, PLIC IRQ
+//!   `16`, bounded `<= 64 KiB` pre-validated COPY / XOR_KEY / CRC32_COPY engine)
+//! - [`BootFlash`] (`0x2000_0000`, `32 MiB`, non-executable read-only data
+//!   window with deterministic [`BootFlashHeader`] layout for M8-B)
+
+use crate::memory::MAX_SMP_HARTS;
+use crate::peripherals::{CLINT_SIZE, PLIC_SIZE, VIRTIO_MMIO_SIZE};
+use crate::physical::{
+    PhysicalAccessKind, PhysicalBackendError, PhysicalResponseBytes, PhysicalTargetRejectionReason,
+    PhysicalWidth,
+};
+use std::sync::Arc;
+
+use super::bus::{SYSCON_FINISHER_FAIL, SYSCON_FINISHER_PASS, SYSCON_FINISHER_RESET};
+use super::device::{BusAccessContext, MmioDevice, ResetKind, MAX_DMA_CHUNK_BYTES};
+use super::{HartControlAction, PlatformEvent};
+
+/// Executable write-protected `BootRom` base address (`ruscv-ref-soc`).
+pub const REF_SOC_BOOT_ROM_BASE: u64 = 0x0001_0000;
+/// `BootRom` window size in bytes (`64 KiB`).
+pub const REF_SOC_BOOT_ROM_SIZE: usize = 64 * 1024;
+
+/// Clock, Reset, Watchdog, and Syscon (`CrgSyscon`) base address.
+pub const REF_SOC_CRG_SYSCON_BASE: u64 = 0x0010_0000;
+/// `CrgSyscon` window size in bytes (`4 KiB`).
+pub const REF_SOC_CRG_SYSCON_SIZE: usize = 0x1000;
+
+/// Multi-hart `Clint` base address (`ruscv-ref-soc`).
+pub const REF_SOC_CLINT_BASE: u64 = 0x0200_0000;
+/// `Clint` window size in bytes (`0xC000`).
+pub const REF_SOC_CLINT_SIZE: usize = CLINT_SIZE;
+
+/// Multi-context `Plic` base address (`ruscv-ref-soc`).
+pub const REF_SOC_PLIC_BASE: u64 = 0x0C00_0000;
+/// `Plic` window size in bytes (`0x400_000`).
+pub const REF_SOC_PLIC_SIZE: usize = PLIC_SIZE;
+/// Total PLIC source slots on `ruscv-ref-soc` (`0` reserved; `1..=63` usable).
+pub const REF_SOC_PLIC_NUM_SOURCES: u32 = 64;
+
+/// Byte-only NS16550A `Uart16550` base address (`ruscv-ref-soc`).
+pub const REF_SOC_UART_BASE: u64 = 0x1000_0000;
+/// `Uart16550` window size in bytes (`0x100`).
+pub const REF_SOC_UART_SIZE: usize = 0x100;
+/// PLIC external interrupt source ID for `Uart16550`.
+pub const REF_SOC_PLIC_UART_SOURCE: u32 = 10;
+
+/// Optional `VirtioMmioBlk` base address (`ruscv-ref-soc`).
+pub const REF_SOC_VIRTIO_BLK_BASE: u64 = 0x1000_1000;
+/// `VirtioMmioBlk` window size in bytes (`0x1000`).
+pub const REF_SOC_VIRTIO_BLK_SIZE: usize = VIRTIO_MMIO_SIZE;
+/// PLIC external interrupt source ID for `VirtioMmioBlk`.
+pub const REF_SOC_PLIC_VIRTIO_BLK_SOURCE: u32 = 8;
+
+/// Reference Custom Vendor DMA/IRQ Accelerator IP base address.
+pub const REF_SOC_DMA_BASE: u64 = 0x1001_0000;
+/// Reference Custom Vendor DMA/IRQ Accelerator IP window size (`4 KiB`).
+pub const REF_SOC_DMA_SIZE: usize = 0x1000;
+/// PLIC external interrupt source ID for `RefDmaAccel`.
+pub const REF_SOC_PLIC_DMA_SOURCE: u32 = 16;
+
+/// Read-only `BootFlash` window base address (`ruscv-ref-soc`).
+pub const REF_SOC_BOOT_FLASH_BASE: u64 = 0x2000_0000;
+/// `BootFlash` window size in bytes (`32 MiB`).
+pub const REF_SOC_BOOT_FLASH_SIZE: usize = 32 * 1024 * 1024;
+
+/// Fixed shared coherent DRAM base address (`ruscv-ref-soc`).
+pub const REF_SOC_RAM_BASE: u64 = 0x8000_0000;
+
+/// Magic value (`b"RVSFLASH"` little-endian) at offset `0x00` of `BootFlash`.
+pub const REF_SOC_BOOT_FLASH_HEADER_MAGIC: u64 = u64::from_le_bytes(*b"RVSFLASH");
+/// Current [`BootFlashHeader`] format version.
+pub const REF_SOC_BOOT_FLASH_HEADER_VERSION: u32 = 1;
+/// Serialized byte length of [`BootFlashHeader`].
+pub const REF_SOC_BOOT_FLASH_HEADER_SIZE: usize = 64;
+/// Default Linux kernel load offset relative to `REF_SOC_RAM_BASE` (`0x8020_0000`).
+pub const REF_SOC_DEFAULT_KERNEL_LOAD_OFFSET: u32 = 0x0020_0000;
+
+/// Reset cause codes reported by `CrgSyscon` `RESET_CAUSE` (`0x00C`).
+pub mod reset_cause {
+    pub const NONE: u32 = 0;
+    pub const POR: u32 = 1;
+    pub const SW_RESET: u32 = 2;
+    pub const WDT_RESET: u32 = 3;
+    pub const NDM_RESET: u32 = 4;
+}
+
+/// Register offsets within `CrgSyscon` (`0x0010_0000`, `4 KiB`).
+pub mod crg_reg {
+    pub const SYSCON_POWEROFF: u64 = 0x000;
+    pub const SYSCON_REBOOT: u64 = 0x004;
+    pub const CLK_PLL_STATUS: u64 = 0x008;
+    pub const RESET_CAUSE: u64 = 0x00C;
+    pub const BOOT_STRAPS_LO: u64 = 0x010;
+    pub const BOOT_STRAPS_HI: u64 = 0x014;
+    pub const WDT_CTRL: u64 = 0x020;
+    pub const WDT_LOAD: u64 = 0x028;
+    pub const WDT_LOAD_HI: u64 = 0x02C;
+    pub const WDT_KICK: u64 = 0x030;
+    pub const WDT_REMAINING: u64 = 0x038;
+    pub const WDT_REMAINING_HI: u64 = 0x03C;
+    pub const HART_WINDOW_BASE: u64 = 0x100;
+    pub const HART_WINDOW_STRIDE: u64 = 0x10;
+    pub const HART_BOOT_ADDR_OFF: u64 = 0x00;
+    pub const HART_BOOT_ADDR_HI_OFF: u64 = 0x04;
+    pub const HART_CTRL_OFF: u64 = 0x08;
+
+    /// `CLK_PLL_STATUS` locked/ready bits (`PLL_LOCKED | CLK_READY`).
+    pub const CLK_PLL_LOCKED_READY: u32 = 0x3;
+    /// `WDT_CTRL` enable bit.
+    pub const WDT_CTRL_ENABLE: u32 = 1 << 0;
+    /// `HART_CTRL[h]` command/state: parked (`0`).
+    pub const HART_CTRL_PARKED: u32 = 0;
+    /// `HART_CTRL[h]` command/state: start / running (`1`).
+    pub const HART_CTRL_START: u32 = 1;
+    /// `HART_CTRL[h]` command: stop (`2`).
+    pub const HART_CTRL_STOP: u32 = 2;
+    /// Default watchdog load ticks when reset.
+    pub const DEFAULT_WDT_LOAD: u64 = 10_000_000;
+}
+
+/// Register offsets and constants within `RefDmaAccel` (`0x1001_0000`, `4 KiB`).
+pub mod ref_dma_reg {
+    pub const DEV_ID: u64 = 0x00;
+    pub const VERSION: u64 = 0x04;
+    pub const SRC_ADDR: u64 = 0x08;
+    pub const SRC_ADDR_HI: u64 = 0x0C;
+    pub const DST_ADDR: u64 = 0x10;
+    pub const DST_ADDR_HI: u64 = 0x14;
+    pub const LEN: u64 = 0x18;
+    pub const CTRL: u64 = 0x1C;
+    pub const STATUS: u64 = 0x20;
+    pub const XOR_KEY: u64 = 0x24;
+    pub const CRC32: u64 = 0x28;
+    pub const XFER_COUNT: u64 = 0x2C;
+
+    /// Device ID magic (`"RVDM"` in big-endian human order).
+    pub const DEV_ID_MAGIC: u32 = 0x5256_444D;
+    /// Device version (`1.0.0`).
+    pub const VERSION_VALUE: u32 = 0x0001_0000;
+
+    /// `CTRL` bit 0: start transfer (self-clearing).
+    pub const CTRL_START: u32 = 1 << 0;
+    /// `CTRL` bits `2:1`: operation select shift.
+    pub const CTRL_OP_SHIFT: u32 = 1;
+    /// `CTRL` bits `2:1`: operation select mask (unshifted).
+    pub const CTRL_OP_MASK: u32 = 0x3;
+    /// `CTRL` bit 3: assert level IRQ on `STATUS.DONE`.
+    pub const CTRL_IRQ_EN: u32 = 1 << 3;
+
+    /// Operation `0`: byte-for-byte copy (also updates `CRC32`).
+    pub const OP_COPY: u32 = 0;
+    /// Operation `1`: XOR each byte with `XOR_KEY` (little-endian repeating 4 bytes).
+    pub const OP_XOR_KEY: u32 = 1;
+    /// Operation `2`: copy and compute IEEE 802.3 CRC32.
+    pub const OP_CRC32_COPY: u32 = 2;
+
+    /// `STATUS` bit 0 (RW1C): transfer done.
+    pub const STATUS_DONE: u32 = 1 << 0;
+    /// `STATUS` bit 1 (RW1C): error latched.
+    pub const STATUS_ERR: u32 = 1 << 1;
+    /// `STATUS` bit 2 (RO): mirror of `DONE && IRQ_EN`.
+    pub const STATUS_IRQ_PENDING: u32 = 1 << 2;
+}
+
+/// Deterministic 64-byte little-endian `BootFlash` payload header layout
+/// placed at offset `0x0000` of the `0x2000_0000` window for M8-B's `BootRom`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootFlashHeader {
+    pub magic: u64,
+    pub version: u32,
+    pub flags: u32,
+    pub opensbi_offset: u32,
+    pub opensbi_size: u32,
+    pub dtb_offset: u32,
+    pub dtb_size: u32,
+    pub kernel_offset: u32,
+    pub kernel_size: u32,
+    pub initrd_offset: u32,
+    pub initrd_size: u32,
+    pub kernel_load_offset: u32,
+    pub reserved: u32,
+    pub reserved2: u64,
+}
+
+impl Default for BootFlashHeader {
+    fn default() -> Self {
+        Self {
+            magic: REF_SOC_BOOT_FLASH_HEADER_MAGIC,
+            version: REF_SOC_BOOT_FLASH_HEADER_VERSION,
+            flags: 0,
+            opensbi_offset: 0,
+            opensbi_size: 0,
+            dtb_offset: 0,
+            dtb_size: 0,
+            kernel_offset: 0,
+            kernel_size: 0,
+            initrd_offset: 0,
+            initrd_size: 0,
+            kernel_load_offset: REF_SOC_DEFAULT_KERNEL_LOAD_OFFSET,
+            reserved: 0,
+            reserved2: 0,
+        }
+    }
+}
+
+impl BootFlashHeader {
+    /// Serializes this header into its 64-byte little-endian representation.
+    pub fn to_bytes(self) -> [u8; REF_SOC_BOOT_FLASH_HEADER_SIZE] {
+        let mut out = [0u8; REF_SOC_BOOT_FLASH_HEADER_SIZE];
+        out[0x00..0x08].copy_from_slice(&self.magic.to_le_bytes());
+        out[0x08..0x0C].copy_from_slice(&self.version.to_le_bytes());
+        out[0x0C..0x10].copy_from_slice(&self.flags.to_le_bytes());
+        out[0x10..0x14].copy_from_slice(&self.opensbi_offset.to_le_bytes());
+        out[0x14..0x18].copy_from_slice(&self.opensbi_size.to_le_bytes());
+        out[0x18..0x1C].copy_from_slice(&self.dtb_offset.to_le_bytes());
+        out[0x1C..0x20].copy_from_slice(&self.dtb_size.to_le_bytes());
+        out[0x20..0x24].copy_from_slice(&self.kernel_offset.to_le_bytes());
+        out[0x24..0x28].copy_from_slice(&self.kernel_size.to_le_bytes());
+        out[0x28..0x2C].copy_from_slice(&self.initrd_offset.to_le_bytes());
+        out[0x2C..0x30].copy_from_slice(&self.initrd_size.to_le_bytes());
+        out[0x30..0x34].copy_from_slice(&self.kernel_load_offset.to_le_bytes());
+        out[0x34..0x38].copy_from_slice(&self.reserved.to_le_bytes());
+        out[0x38..0x40].copy_from_slice(&self.reserved2.to_le_bytes());
+        out
+    }
+
+    /// Parses and validates a 64-byte little-endian header.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < REF_SOC_BOOT_FLASH_HEADER_SIZE {
+            return Err(format!(
+                "BootFlash header too short: {} bytes (need {})",
+                bytes.len(),
+                REF_SOC_BOOT_FLASH_HEADER_SIZE
+            ));
+        }
+        let u32_at = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let u64_at = |off: usize| u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+        let magic = u64_at(0x00);
+        if magic != REF_SOC_BOOT_FLASH_HEADER_MAGIC {
+            return Err(format!(
+                "invalid BootFlash header magic {magic:#018x} (expected {REF_SOC_BOOT_FLASH_HEADER_MAGIC:#018x})"
+            ));
+        }
+        let version = u32_at(0x08);
+        if version != REF_SOC_BOOT_FLASH_HEADER_VERSION {
+            return Err(format!(
+                "unsupported BootFlash header version {version} (expected {REF_SOC_BOOT_FLASH_HEADER_VERSION})"
+            ));
+        }
+        Ok(Self {
+            magic,
+            version,
+            flags: u32_at(0x0C),
+            opensbi_offset: u32_at(0x10),
+            opensbi_size: u32_at(0x14),
+            dtb_offset: u32_at(0x18),
+            dtb_size: u32_at(0x1C),
+            kernel_offset: u32_at(0x20),
+            kernel_size: u32_at(0x24),
+            initrd_offset: u32_at(0x28),
+            initrd_size: u32_at(0x2C),
+            kernel_load_offset: u32_at(0x30),
+            reserved: u32_at(0x34),
+            reserved2: u64_at(0x38),
+        })
+    }
+}
+
+fn read_rom_bytes(
+    name: &'static str,
+    bytes: &[u8],
+    window_size: u64,
+    offset: u64,
+    width: PhysicalWidth,
+) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
+    let w = width.bytes();
+    if !offset.is_multiple_of(w as u64) {
+        return Err(PhysicalBackendError::target(
+            PhysicalTargetRejectionReason::TargetError,
+            format!("{name} access at offset {offset:#x} is not {w}-byte aligned"),
+        ));
+    }
+    let Some(end) = offset.checked_add(w as u64) else {
+        return Err(PhysicalBackendError::target(
+            PhysicalTargetRejectionReason::RangeOverflow,
+            format!("{name} access overflows address space"),
+        ));
+    };
+    if end > window_size {
+        return Err(PhysicalBackendError::target(
+            PhysicalTargetRejectionReason::Unmapped,
+            format!("{name} access [{offset:#x}, {end:#x}) exceeds window size {window_size:#x}"),
+        ));
+    }
+    let mut out = [0u8; 8];
+    let start = offset as usize;
+    if start < bytes.len() {
+        let avail = (bytes.len() - start).min(w);
+        out[..avail].copy_from_slice(&bytes[start..start + avail]);
+    }
+    Ok(PhysicalResponseBytes::from_slice(&out[..w]))
+}
+
+/// Executable, write-protected `BootRom` (`0x0001_0000`, `64 KiB`).
+pub struct BootRom {
+    bytes: Arc<[u8]>,
+    size: u64,
+}
+
+impl BootRom {
+    /// Constructs a `BootRom` backed by immutable `bytes` (zero-padded to
+    /// [`REF_SOC_BOOT_ROM_SIZE`]; fails closed if `bytes.len() > 64 KiB`).
+    pub fn new(bytes: Arc<[u8]>) -> Result<Self, String> {
+        if bytes.len() > REF_SOC_BOOT_ROM_SIZE {
+            return Err(format!(
+                "BootRom image size {} bytes exceeds {REF_SOC_BOOT_ROM_SIZE}-byte window",
+                bytes.len()
+            ));
+        }
+        Ok(Self {
+            bytes,
+            size: REF_SOC_BOOT_ROM_SIZE as u64,
+        })
+    }
+
+    /// Raw payload bytes loaded into this ROM.
+    pub fn bytes(&self) -> &Arc<[u8]> {
+        &self.bytes
+    }
+}
+
+impl MmioDevice for BootRom {
+    fn name(&self) -> &'static str {
+        "boot-rom"
+    }
+
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn supports_fetch(&self) -> bool {
+        true
+    }
+
+    fn reset(&mut self, _kind: ResetKind) {}
+
+    fn read(
+        &mut self,
+        offset: u64,
+        width: PhysicalWidth,
+        _access: PhysicalAccessKind,
+        _ctx: &mut BusAccessContext<'_>,
+    ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
+        read_rom_bytes("boot-rom", &self.bytes, self.size, offset, width)
+    }
+
+    fn write(
+        &mut self,
+        _offset: u64,
+        _width: PhysicalWidth,
+        _payload: &[u8],
+        _ctx: &mut BusAccessContext<'_>,
+    ) -> Result<(), PhysicalBackendError> {
+        Err(PhysicalBackendError::target(
+            PhysicalTargetRejectionReason::PermissionDenied,
+            "boot-rom is read-only",
+        ))
+    }
+}
+
+/// Non-executable, read-only `BootFlash` data window (`0x2000_0000`, `32 MiB`).
+pub struct BootFlash {
+    bytes: Arc<[u8]>,
+    size: u64,
+}
+
+impl BootFlash {
+    /// Constructs a `BootFlash` backed by immutable `bytes` (zero-padded to
+    /// [`REF_SOC_BOOT_FLASH_SIZE`]; fails closed if `bytes.len() > 32 MiB`).
+    pub fn new(bytes: Arc<[u8]>) -> Result<Self, String> {
+        if bytes.len() > REF_SOC_BOOT_FLASH_SIZE {
+            return Err(format!(
+                "BootFlash image size {} bytes exceeds {REF_SOC_BOOT_FLASH_SIZE}-byte window",
+                bytes.len()
+            ));
+        }
+        Ok(Self {
+            bytes,
+            size: REF_SOC_BOOT_FLASH_SIZE as u64,
+        })
+    }
+
+    /// Raw payload bytes stored in this flash window.
+    pub fn bytes(&self) -> &Arc<[u8]> {
+        &self.bytes
+    }
+}
+
+impl MmioDevice for BootFlash {
+    fn name(&self) -> &'static str {
+        "boot-flash"
+    }
+
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn reset(&mut self, _kind: ResetKind) {}
+
+    fn read(
+        &mut self,
+        offset: u64,
+        width: PhysicalWidth,
+        access: PhysicalAccessKind,
+        _ctx: &mut BusAccessContext<'_>,
+    ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
+        if access == PhysicalAccessKind::Fetch {
+            return Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::UnsupportedCategory,
+                "boot-flash does not support instruction fetches",
+            ));
+        }
+        read_rom_bytes("boot-flash", &self.bytes, self.size, offset, width)
+    }
+
+    fn write(
+        &mut self,
+        _offset: u64,
+        _width: PhysicalWidth,
+        _payload: &[u8],
+        _ctx: &mut BusAccessContext<'_>,
+    ) -> Result<(), PhysicalBackendError> {
+        Err(PhysicalBackendError::target(
+            PhysicalTargetRejectionReason::PermissionDenied,
+            "boot-flash is read-only",
+        ))
+    }
+}
+
+/// Clock, Reset, Watchdog, Straps, and Secondary-Hart Control (`0x0010_0000`, `4 KiB`).
+pub struct CrgSyscon {
+    num_harts: u32,
+    reset_vector: u64,
+    boot_straps: u64,
+    secondary_running_at_reset: bool,
+    reset_cause: u32,
+    wdt_enabled: bool,
+    wdt_load: u64,
+    wdt_deadline: Option<u64>,
+    hart_boot_addr: [u64; MAX_SMP_HARTS],
+    hart_running: [bool; MAX_SMP_HARTS],
+}
+
+impl CrgSyscon {
+    /// Creates a new `CrgSyscon` for `num_harts` harts initialized for `reset_kind`.
+    pub fn new(
+        num_harts: u32,
+        reset_vector: u64,
+        boot_straps: u64,
+        secondary_running_at_reset: bool,
+        reset_kind: ResetKind,
+    ) -> Result<Self, String> {
+        if num_harts == 0 || num_harts as usize > MAX_SMP_HARTS {
+            return Err(format!(
+                "CrgSyscon invalid num_harts {num_harts}; expected 1..={MAX_SMP_HARTS}"
+            ));
+        }
+        let mut dev = Self {
+            num_harts,
+            reset_vector,
+            boot_straps,
+            secondary_running_at_reset,
+            reset_cause: reset_cause::POR,
+            wdt_enabled: false,
+            wdt_load: crg_reg::DEFAULT_WDT_LOAD,
+            wdt_deadline: None,
+            hart_boot_addr: [reset_vector; MAX_SMP_HARTS],
+            hart_running: [false; MAX_SMP_HARTS],
+        };
+        dev.reset(reset_kind);
+        Ok(dev)
+    }
+
+    /// Current latched `RESET_CAUSE` register value.
+    pub fn reset_cause(&self) -> u32 {
+        self.reset_cause
+    }
+
+    fn check_width_align(
+        offset: u64,
+        width: PhysicalWidth,
+        allow_64: bool,
+    ) -> Result<usize, PhysicalBackendError> {
+        let w = width.bytes();
+        if !(w == 4 || (allow_64 && w == 8)) {
+            return Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::UnsupportedWidth,
+                format!("crg-syscon offset {offset:#x} does not support {w}-byte access"),
+            ));
+        }
+        if !offset.is_multiple_of(w as u64) {
+            return Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::TargetError,
+                format!("crg-syscon access at offset {offset:#x} is not {w}-byte aligned"),
+            ));
+        }
+        Ok(w)
+    }
+
+    fn decode_hart_slot(&self, offset: u64) -> Result<(usize, u64), PhysicalBackendError> {
+        let rel = offset - crg_reg::HART_WINDOW_BASE;
+        let hart = rel / crg_reg::HART_WINDOW_STRIDE;
+        let reg = rel % crg_reg::HART_WINDOW_STRIDE;
+        if hart >= u64::from(self.num_harts) {
+            return Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::Unmapped,
+                format!(
+                    "crg-syscon hart index {hart} out of range (num_harts={})",
+                    self.num_harts
+                ),
+            ));
+        }
+        Ok((hart as usize, reg))
+    }
+
+    fn encode_response(value: u64, w: usize) -> PhysicalResponseBytes {
+        let bytes = value.to_le_bytes();
+        PhysicalResponseBytes::from_slice(&bytes[..w])
+    }
+}
+
+impl MmioDevice for CrgSyscon {
+    fn name(&self) -> &'static str {
+        "crg-syscon"
+    }
+
+    fn size(&self) -> u64 {
+        REF_SOC_CRG_SYSCON_SIZE as u64
+    }
+
+    fn reset(&mut self, kind: ResetKind) {
+        self.reset_cause = match kind {
+            ResetKind::Por => reset_cause::POR,
+            ResetKind::Software => reset_cause::SW_RESET,
+            ResetKind::Watchdog => reset_cause::WDT_RESET,
+            ResetKind::Ndm => reset_cause::NDM_RESET,
+        };
+        self.wdt_enabled = false;
+        self.wdt_load = crg_reg::DEFAULT_WDT_LOAD;
+        self.wdt_deadline = None;
+        for h in 0..MAX_SMP_HARTS {
+            self.hart_boot_addr[h] = self.reset_vector;
+            self.hart_running[h] = if h == 0 {
+                true
+            } else if h < self.num_harts as usize {
+                self.secondary_running_at_reset
+            } else {
+                false
+            };
+        }
+    }
+
+    fn next_deadline(&self) -> Option<u64> {
+        self.wdt_deadline
+    }
+
+    fn on_time(
+        &mut self,
+        now_tick: u64,
+        ctx: &mut BusAccessContext<'_>,
+    ) -> Result<(), PhysicalBackendError> {
+        if self.wdt_deadline.is_some_and(|d| d <= now_tick) {
+            self.wdt_enabled = false;
+            self.wdt_deadline = None;
+            ctx.publish_event(PlatformEvent::WatchdogReset);
+        }
+        Ok(())
+    }
+
+    fn read(
+        &mut self,
+        offset: u64,
+        width: PhysicalWidth,
+        access: PhysicalAccessKind,
+        ctx: &mut BusAccessContext<'_>,
+    ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
+        if access == PhysicalAccessKind::Fetch {
+            return Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::UnsupportedCategory,
+                "crg-syscon does not support instruction fetches",
+            ));
+        }
+        if offset >= crg_reg::HART_WINDOW_BASE {
+            let (h, reg) = self.decode_hart_slot(offset)?;
+            return match reg {
+                crg_reg::HART_BOOT_ADDR_OFF => {
+                    let w = Self::check_width_align(offset, width, true)?;
+                    let val = self.hart_boot_addr[h];
+                    Ok(Self::encode_response(val, w))
+                }
+                crg_reg::HART_BOOT_ADDR_HI_OFF => {
+                    let w = Self::check_width_align(offset, width, false)?;
+                    let val = self.hart_boot_addr[h] >> 32;
+                    Ok(Self::encode_response(val, w))
+                }
+                crg_reg::HART_CTRL_OFF => {
+                    let w = Self::check_width_align(offset, width, false)?;
+                    let val = u64::from(self.hart_running[h]);
+                    Ok(Self::encode_response(val, w))
+                }
+                _ => Err(PhysicalBackendError::target(
+                    PhysicalTargetRejectionReason::Unmapped,
+                    format!("unmapped crg-syscon offset {offset:#x}"),
+                )),
+            };
+        }
+        match offset {
+            crg_reg::SYSCON_POWEROFF | crg_reg::SYSCON_REBOOT | crg_reg::WDT_KICK => {
+                let w = Self::check_width_align(offset, width, false)?;
+                Ok(Self::encode_response(0, w))
+            }
+            crg_reg::CLK_PLL_STATUS => {
+                let w = Self::check_width_align(offset, width, false)?;
+                Ok(Self::encode_response(
+                    u64::from(crg_reg::CLK_PLL_LOCKED_READY),
+                    w,
+                ))
+            }
+            crg_reg::RESET_CAUSE => {
+                let w = Self::check_width_align(offset, width, false)?;
+                Ok(Self::encode_response(u64::from(self.reset_cause), w))
+            }
+            crg_reg::BOOT_STRAPS_LO => {
+                let w = Self::check_width_align(offset, width, true)?;
+                Ok(Self::encode_response(self.boot_straps, w))
+            }
+            crg_reg::BOOT_STRAPS_HI => {
+                let w = Self::check_width_align(offset, width, false)?;
+                Ok(Self::encode_response(self.boot_straps >> 32, w))
+            }
+            crg_reg::WDT_CTRL => {
+                let w = Self::check_width_align(offset, width, false)?;
+                Ok(Self::encode_response(u64::from(self.wdt_enabled), w))
+            }
+            crg_reg::WDT_LOAD => {
+                let w = Self::check_width_align(offset, width, true)?;
+                Ok(Self::encode_response(self.wdt_load, w))
+            }
+            crg_reg::WDT_LOAD_HI => {
+                let w = Self::check_width_align(offset, width, false)?;
+                Ok(Self::encode_response(self.wdt_load >> 32, w))
+            }
+            crg_reg::WDT_REMAINING => {
+                let w = Self::check_width_align(offset, width, true)?;
+                let rem = self
+                    .wdt_deadline
+                    .map_or(0, |d| d.saturating_sub(ctx.virtual_time()));
+                Ok(Self::encode_response(rem, w))
+            }
+            crg_reg::WDT_REMAINING_HI => {
+                let w = Self::check_width_align(offset, width, false)?;
+                let rem = self
+                    .wdt_deadline
+                    .map_or(0, |d| d.saturating_sub(ctx.virtual_time()));
+                Ok(Self::encode_response(rem >> 32, w))
+            }
+            _ => Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::Unmapped,
+                format!("unmapped crg-syscon offset {offset:#x}"),
+            )),
+        }
+    }
+
+    fn write(
+        &mut self,
+        offset: u64,
+        width: PhysicalWidth,
+        payload: &[u8],
+        ctx: &mut BusAccessContext<'_>,
+    ) -> Result<(), PhysicalBackendError> {
+        let decode_u64 = |p: &[u8]| {
+            let mut raw = [0u8; 8];
+            let n = p.len().min(8);
+            raw[..n].copy_from_slice(&p[..n]);
+            u64::from_le_bytes(raw)
+        };
+        if offset >= crg_reg::HART_WINDOW_BASE {
+            let (h, reg) = self.decode_hart_slot(offset)?;
+            return match reg {
+                crg_reg::HART_BOOT_ADDR_OFF => {
+                    let w = Self::check_width_align(offset, width, true)?;
+                    if h == 0 {
+                        return Err(PhysicalBackendError::target(
+                            PhysicalTargetRejectionReason::PermissionDenied,
+                            "crg-syscon hart 0 boot_addr is read-only",
+                        ));
+                    }
+                    let val = decode_u64(payload);
+                    if w == 8 {
+                        self.hart_boot_addr[h] = val;
+                    } else {
+                        self.hart_boot_addr[h] =
+                            (self.hart_boot_addr[h] & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF);
+                    }
+                    Ok(())
+                }
+                crg_reg::HART_BOOT_ADDR_HI_OFF => {
+                    let _ = Self::check_width_align(offset, width, false)?;
+                    if h == 0 {
+                        return Err(PhysicalBackendError::target(
+                            PhysicalTargetRejectionReason::PermissionDenied,
+                            "crg-syscon hart 0 boot_addr is read-only",
+                        ));
+                    }
+                    let hi = decode_u64(payload) & 0xFFFF_FFFF;
+                    self.hart_boot_addr[h] = (self.hart_boot_addr[h] & 0xFFFF_FFFF) | (hi << 32);
+                    Ok(())
+                }
+                crg_reg::HART_CTRL_OFF => {
+                    let _ = Self::check_width_align(offset, width, false)?;
+                    if h == 0 {
+                        return Err(PhysicalBackendError::target(
+                            PhysicalTargetRejectionReason::PermissionDenied,
+                            "crg-syscon hart 0 hart_ctrl is read-only",
+                        ));
+                    }
+                    let cmd = decode_u64(payload) as u32;
+                    match cmd {
+                        crg_reg::HART_CTRL_START => {
+                            if !self.hart_running[h] {
+                                self.hart_running[h] = true;
+                                ctx.publish_event(PlatformEvent::HartControl(
+                                    HartControlAction::Start {
+                                        hart_id: h as u32,
+                                        start_pc: self.hart_boot_addr[h],
+                                    },
+                                ));
+                            }
+                            Ok(())
+                        }
+                        crg_reg::HART_CTRL_STOP => {
+                            if self.hart_running[h] {
+                                self.hart_running[h] = false;
+                                ctx.publish_event(PlatformEvent::HartControl(
+                                    HartControlAction::Stop { hart_id: h as u32 },
+                                ));
+                            }
+                            Ok(())
+                        }
+                        _ => Err(PhysicalBackendError::target(
+                            PhysicalTargetRejectionReason::TargetError,
+                            format!("invalid crg-syscon hart_ctrl command {cmd:#x}"),
+                        )),
+                    }
+                }
+                _ => Err(PhysicalBackendError::target(
+                    PhysicalTargetRejectionReason::Unmapped,
+                    format!("unmapped crg-syscon offset {offset:#x}"),
+                )),
+            };
+        }
+        match offset {
+            crg_reg::SYSCON_POWEROFF => {
+                let _ = Self::check_width_align(offset, width, false)?;
+                let value = decode_u64(payload) as u32;
+                let event = match value & 0xFFFF {
+                    SYSCON_FINISHER_PASS => Some(PlatformEvent::SysconPoweroff(0)),
+                    SYSCON_FINISHER_FAIL => {
+                        let code = value >> 16;
+                        Some(PlatformEvent::SysconPoweroff(if code == 0 {
+                            1
+                        } else {
+                            code
+                        }))
+                    }
+                    SYSCON_FINISHER_RESET => Some(PlatformEvent::SysconReset),
+                    _ => None,
+                };
+                if let Some(ev) = event {
+                    ctx.publish_event(ev);
+                }
+                Ok(())
+            }
+            crg_reg::SYSCON_REBOOT => {
+                let _ = Self::check_width_align(offset, width, false)?;
+                let value = decode_u64(payload) as u32;
+                if value & 0xFFFF == SYSCON_FINISHER_RESET {
+                    ctx.publish_event(PlatformEvent::SysconReset);
+                }
+                Ok(())
+            }
+            crg_reg::CLK_PLL_STATUS
+            | crg_reg::BOOT_STRAPS_LO
+            | crg_reg::BOOT_STRAPS_HI
+            | crg_reg::WDT_REMAINING
+            | crg_reg::WDT_REMAINING_HI => {
+                let allow_64 = matches!(offset, crg_reg::BOOT_STRAPS_LO | crg_reg::WDT_REMAINING);
+                let _ = Self::check_width_align(offset, width, allow_64)?;
+                Err(PhysicalBackendError::target(
+                    PhysicalTargetRejectionReason::PermissionDenied,
+                    format!("crg-syscon register at offset {offset:#x} is read-only"),
+                ))
+            }
+            crg_reg::RESET_CAUSE => {
+                let _ = Self::check_width_align(offset, width, false)?;
+                let value = decode_u64(payload) as u32;
+                if (value & self.reset_cause) != 0 {
+                    self.reset_cause = reset_cause::NONE;
+                }
+                Ok(())
+            }
+            crg_reg::WDT_CTRL => {
+                let _ = Self::check_width_align(offset, width, false)?;
+                let value = decode_u64(payload) as u32;
+                if (value & crg_reg::WDT_CTRL_ENABLE) != 0 {
+                    let load = self.wdt_load.max(1);
+                    let deadline = ctx.virtual_time().checked_add(load).ok_or_else(|| {
+                        PhysicalBackendError::target(
+                            PhysicalTargetRejectionReason::TargetError,
+                            "watchdog deadline overflows virtual_time",
+                        )
+                    })?;
+                    self.wdt_enabled = true;
+                    self.wdt_deadline = Some(deadline);
+                } else {
+                    self.wdt_enabled = false;
+                    self.wdt_deadline = None;
+                }
+                Ok(())
+            }
+            crg_reg::WDT_LOAD => {
+                let w = Self::check_width_align(offset, width, true)?;
+                let val = decode_u64(payload);
+                let next = if w == 8 {
+                    val
+                } else {
+                    (self.wdt_load & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF)
+                };
+                self.wdt_load = next.max(1);
+                Ok(())
+            }
+            crg_reg::WDT_LOAD_HI => {
+                let _ = Self::check_width_align(offset, width, false)?;
+                let hi = decode_u64(payload) & 0xFFFF_FFFF;
+                self.wdt_load = ((self.wdt_load & 0xFFFF_FFFF) | (hi << 32)).max(1);
+                Ok(())
+            }
+            crg_reg::WDT_KICK => {
+                let _ = Self::check_width_align(offset, width, false)?;
+                if self.wdt_enabled {
+                    let load = self.wdt_load.max(1);
+                    let deadline = ctx.virtual_time().checked_add(load).ok_or_else(|| {
+                        PhysicalBackendError::target(
+                            PhysicalTargetRejectionReason::TargetError,
+                            "watchdog deadline overflows virtual_time",
+                        )
+                    })?;
+                    self.wdt_deadline = Some(deadline);
+                }
+                Ok(())
+            }
+            _ => Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::Unmapped,
+                format!("unmapped crg-syscon offset {offset:#x}"),
+            )),
+        }
+    }
+}
+
+/// Computes the standard IEEE 802.3 CRC32 (reflected polynomial `0xEDB8_8320`).
+pub fn ieee_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Reference Custom Vendor DMA/IRQ Accelerator IP (`0x1001_0000`, `4 KiB`,
+/// `DmaPolicy::RamOnly`, PLIC IRQ `16`).
+#[derive(Default)]
+pub struct RefDmaAccel {
+    src_addr: u64,
+    dst_addr: u64,
+    len: u32,
+    op: u32,
+    irq_en: bool,
+    status_done: bool,
+    status_err: bool,
+    xor_key: u32,
+    crc32: u32,
+    xfer_count: u32,
+}
+
+impl RefDmaAccel {
+    /// Creates a new reset `RefDmaAccel` peripheral.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn check_width_align(
+        offset: u64,
+        width: PhysicalWidth,
+        allow_64: bool,
+    ) -> Result<usize, PhysicalBackendError> {
+        let w = width.bytes();
+        if !(w == 4 || (allow_64 && w == 8)) {
+            return Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::UnsupportedWidth,
+                format!("ref-dma-accel offset {offset:#x} does not support {w}-byte access"),
+            ));
+        }
+        if !offset.is_multiple_of(w as u64) {
+            return Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::TargetError,
+                format!("ref-dma-accel access at offset {offset:#x} is not {w}-byte aligned"),
+            ));
+        }
+        Ok(w)
+    }
+
+    fn encode_response(value: u64, w: usize) -> PhysicalResponseBytes {
+        let bytes = value.to_le_bytes();
+        PhysicalResponseBytes::from_slice(&bytes[..w])
+    }
+}
+
+impl MmioDevice for RefDmaAccel {
+    fn name(&self) -> &'static str {
+        "ref-dma-accel"
+    }
+
+    fn size(&self) -> u64 {
+        REF_SOC_DMA_SIZE as u64
+    }
+
+    fn reset(&mut self, _kind: ResetKind) {
+        *self = Self::default();
+    }
+
+    fn irq_mask(&self) -> u32 {
+        u32::from(self.status_done && self.irq_en)
+    }
+
+    fn read(
+        &mut self,
+        offset: u64,
+        width: PhysicalWidth,
+        access: PhysicalAccessKind,
+        _ctx: &mut BusAccessContext<'_>,
+    ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
+        if access == PhysicalAccessKind::Fetch {
+            return Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::UnsupportedCategory,
+                "ref-dma-accel does not support instruction fetches",
+            ));
+        }
+        match offset {
+            ref_dma_reg::DEV_ID => {
+                let w = Self::check_width_align(offset, width, false)?;
+                Ok(Self::encode_response(
+                    u64::from(ref_dma_reg::DEV_ID_MAGIC),
+                    w,
+                ))
+            }
+            ref_dma_reg::VERSION => {
+                let w = Self::check_width_align(offset, width, false)?;
+                Ok(Self::encode_response(
+                    u64::from(ref_dma_reg::VERSION_VALUE),
+                    w,
+                ))
+            }
+            ref_dma_reg::SRC_ADDR => {
+                let w = Self::check_width_align(offset, width, true)?;
+                Ok(Self::encode_response(self.src_addr, w))
+            }
+            ref_dma_reg::SRC_ADDR_HI => {
+                let w = Self::check_width_align(offset, width, false)?;
+                Ok(Self::encode_response(self.src_addr >> 32, w))
+            }
+            ref_dma_reg::DST_ADDR => {
+                let w = Self::check_width_align(offset, width, true)?;
+                Ok(Self::encode_response(self.dst_addr, w))
+            }
+            ref_dma_reg::DST_ADDR_HI => {
+                let w = Self::check_width_align(offset, width, false)?;
+                Ok(Self::encode_response(self.dst_addr >> 32, w))
+            }
+            ref_dma_reg::LEN => {
+                let w = Self::check_width_align(offset, width, false)?;
+                Ok(Self::encode_response(u64::from(self.len), w))
+            }
+            ref_dma_reg::CTRL => {
+                let w = Self::check_width_align(offset, width, false)?;
+                let ctrl = ((self.op & ref_dma_reg::CTRL_OP_MASK) << ref_dma_reg::CTRL_OP_SHIFT)
+                    | if self.irq_en {
+                        ref_dma_reg::CTRL_IRQ_EN
+                    } else {
+                        0
+                    };
+                Ok(Self::encode_response(u64::from(ctrl), w))
+            }
+            ref_dma_reg::STATUS => {
+                let w = Self::check_width_align(offset, width, false)?;
+                let mut status = 0u32;
+                if self.status_done {
+                    status |= ref_dma_reg::STATUS_DONE;
+                }
+                if self.status_err {
+                    status |= ref_dma_reg::STATUS_ERR;
+                }
+                if self.status_done && self.irq_en {
+                    status |= ref_dma_reg::STATUS_IRQ_PENDING;
+                }
+                Ok(Self::encode_response(u64::from(status), w))
+            }
+            ref_dma_reg::XOR_KEY => {
+                let w = Self::check_width_align(offset, width, false)?;
+                Ok(Self::encode_response(u64::from(self.xor_key), w))
+            }
+            ref_dma_reg::CRC32 => {
+                let w = Self::check_width_align(offset, width, false)?;
+                Ok(Self::encode_response(u64::from(self.crc32), w))
+            }
+            ref_dma_reg::XFER_COUNT => {
+                let w = Self::check_width_align(offset, width, false)?;
+                Ok(Self::encode_response(u64::from(self.xfer_count), w))
+            }
+            _ => Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::Unmapped,
+                format!("unmapped ref-dma-accel offset {offset:#x}"),
+            )),
+        }
+    }
+
+    fn write(
+        &mut self,
+        offset: u64,
+        width: PhysicalWidth,
+        payload: &[u8],
+        ctx: &mut BusAccessContext<'_>,
+    ) -> Result<(), PhysicalBackendError> {
+        let decode_u64 = |p: &[u8]| {
+            let mut raw = [0u8; 8];
+            let n = p.len().min(8);
+            raw[..n].copy_from_slice(&p[..n]);
+            u64::from_le_bytes(raw)
+        };
+        match offset {
+            ref_dma_reg::DEV_ID
+            | ref_dma_reg::VERSION
+            | ref_dma_reg::CRC32
+            | ref_dma_reg::XFER_COUNT => {
+                let _ = Self::check_width_align(offset, width, false)?;
+                Err(PhysicalBackendError::target(
+                    PhysicalTargetRejectionReason::PermissionDenied,
+                    format!("ref-dma-accel register at offset {offset:#x} is read-only"),
+                ))
+            }
+            ref_dma_reg::SRC_ADDR => {
+                let w = Self::check_width_align(offset, width, true)?;
+                let val = decode_u64(payload);
+                self.src_addr = if w == 8 {
+                    val
+                } else {
+                    (self.src_addr & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF)
+                };
+                Ok(())
+            }
+            ref_dma_reg::SRC_ADDR_HI => {
+                let _ = Self::check_width_align(offset, width, false)?;
+                let hi = decode_u64(payload) & 0xFFFF_FFFF;
+                self.src_addr = (self.src_addr & 0xFFFF_FFFF) | (hi << 32);
+                Ok(())
+            }
+            ref_dma_reg::DST_ADDR => {
+                let w = Self::check_width_align(offset, width, true)?;
+                let val = decode_u64(payload);
+                self.dst_addr = if w == 8 {
+                    val
+                } else {
+                    (self.dst_addr & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF)
+                };
+                Ok(())
+            }
+            ref_dma_reg::DST_ADDR_HI => {
+                let _ = Self::check_width_align(offset, width, false)?;
+                let hi = decode_u64(payload) & 0xFFFF_FFFF;
+                self.dst_addr = (self.dst_addr & 0xFFFF_FFFF) | (hi << 32);
+                Ok(())
+            }
+            ref_dma_reg::LEN => {
+                let _ = Self::check_width_align(offset, width, false)?;
+                self.len = decode_u64(payload) as u32;
+                Ok(())
+            }
+            ref_dma_reg::XOR_KEY => {
+                let _ = Self::check_width_align(offset, width, false)?;
+                self.xor_key = decode_u64(payload) as u32;
+                Ok(())
+            }
+            ref_dma_reg::STATUS => {
+                let _ = Self::check_width_align(offset, width, false)?;
+                let val = decode_u64(payload) as u32;
+                if (val & ref_dma_reg::STATUS_DONE) != 0 {
+                    self.status_done = false;
+                }
+                if (val & ref_dma_reg::STATUS_ERR) != 0 {
+                    self.status_err = false;
+                }
+                Ok(())
+            }
+            ref_dma_reg::CTRL => {
+                let _ = Self::check_width_align(offset, width, false)?;
+                let val = decode_u64(payload) as u32;
+                let op = (val >> ref_dma_reg::CTRL_OP_SHIFT) & ref_dma_reg::CTRL_OP_MASK;
+                if op > ref_dma_reg::OP_CRC32_COPY {
+                    return Err(PhysicalBackendError::target(
+                        PhysicalTargetRejectionReason::TargetError,
+                        format!("invalid ref-dma-accel OP {op}"),
+                    ));
+                }
+                let irq_en = (val & ref_dma_reg::CTRL_IRQ_EN) != 0;
+                let start = (val & ref_dma_reg::CTRL_START) != 0;
+                if !start {
+                    self.op = op;
+                    self.irq_en = irq_en;
+                    return Ok(());
+                }
+
+                // ADR-0002 §§4–6 validation-before-commit: validate length and
+                // BOTH RAM spans before mutating any register, RAM byte, or IRQ.
+                let len = self.len as usize;
+                if len == 0 || len > MAX_DMA_CHUNK_BYTES {
+                    return Err(PhysicalBackendError::target(
+                        PhysicalTargetRejectionReason::TargetError,
+                        format!(
+                            "invalid ref-dma-accel LEN {len}; expected 1..={MAX_DMA_CHUNK_BYTES}"
+                        ),
+                    ));
+                }
+                let dma = ctx.dma().ok_or_else(|| {
+                    PhysicalBackendError::protocol("ref-dma-accel missing RamOnly DmaPort")
+                })?;
+                dma.validate_ram_span(self.src_addr, len)?;
+                dma.validate_ram_span(self.dst_addr, len)?;
+
+                let mut buf = vec![0u8; len];
+                dma.read_ram(self.src_addr, &mut buf)?;
+                if op == ref_dma_reg::OP_XOR_KEY {
+                    let key = self.xor_key.to_le_bytes();
+                    for (i, b) in buf.iter_mut().enumerate() {
+                        *b ^= key[i & 3];
+                    }
+                }
+                let crc = ieee_crc32(&buf);
+                dma.write_ram(self.dst_addr, &buf)?;
+
+                self.op = op;
+                self.irq_en = irq_en;
+                self.crc32 = crc;
+                self.xfer_count = self.xfer_count.wrapping_add(1);
+                self.status_done = true;
+                self.status_err = false;
+                Ok(())
+            }
+            _ => Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::Unmapped,
+                format!("unmapped ref-dma-accel offset {offset:#x}"),
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boot_flash_header_round_trip_and_rejects_bad_magic() {
+        let hdr = BootFlashHeader {
+            opensbi_offset: 0x100,
+            opensbi_size: 0x1234,
+            dtb_offset: 0x2000,
+            dtb_size: 0x400,
+            kernel_offset: 0x3000,
+            kernel_size: 0x5000,
+            initrd_offset: 0x9000,
+            initrd_size: 0x800,
+            ..BootFlashHeader::default()
+        };
+        let bytes = hdr.to_bytes();
+        assert_eq!(bytes.len(), REF_SOC_BOOT_FLASH_HEADER_SIZE);
+        assert_eq!(BootFlashHeader::from_bytes(&bytes).unwrap(), hdr);
+
+        let mut bad = bytes;
+        bad[0] ^= 0xff;
+        assert!(BootFlashHeader::from_bytes(&bad).is_err());
+        assert!(BootFlashHeader::from_bytes(&bytes[..16]).is_err());
+    }
+
+    #[test]
+    fn ieee_crc32_matches_standard_check_value() {
+        assert_eq!(ieee_crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(ieee_crc32(b""), 0x0000_0000);
+    }
+
+    #[test]
+    fn boot_rom_and_flash_enforce_size_bounds_and_permissions() {
+        assert!(BootRom::new(Arc::from(vec![0u8; REF_SOC_BOOT_ROM_SIZE + 1])).is_err());
+        assert!(BootFlash::new(Arc::from(vec![0u8; REF_SOC_BOOT_FLASH_SIZE + 1])).is_err());
+        let mut rom = BootRom::new(Arc::from([0x13u8, 0x00, 0x00, 0x00])).unwrap();
+        assert!(rom.supports_fetch());
+        assert!(!rom.supports_atomic_rmw());
+
+        let mut sink = |_| {};
+        let mut ctx = BusAccessContext::new(Some(0), 0, 0, &mut sink, None);
+        let word = rom
+            .read(0, PhysicalWidth::Word, PhysicalAccessKind::Fetch, &mut ctx)
+            .unwrap();
+        assert_eq!(word.as_slice(), Some(&[0x13, 0x00, 0x00, 0x00][..]));
+        let pad = rom
+            .read(
+                0x100,
+                PhysicalWidth::Doubleword,
+                PhysicalAccessKind::DataRead,
+                &mut ctx,
+            )
+            .unwrap();
+        assert_eq!(pad.as_slice(), Some(&[0u8; 8][..]));
+        assert!(matches!(
+            rom.write(0, PhysicalWidth::Word, &[0; 4], &mut ctx),
+            Err(PhysicalBackendError::Target {
+                reason: PhysicalTargetRejectionReason::PermissionDenied,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rom.read(
+                2,
+                PhysicalWidth::Word,
+                PhysicalAccessKind::DataRead,
+                &mut ctx
+            ),
+            Err(PhysicalBackendError::Target {
+                reason: PhysicalTargetRejectionReason::TargetError,
+                ..
+            })
+        ));
+
+        let mut flash = BootFlash::new(Arc::from([0xAAu8, 0xBB, 0xCC, 0xDD])).unwrap();
+        assert!(!flash.supports_fetch());
+        assert!(!flash.supports_atomic_rmw());
+        assert!(matches!(
+            flash.read(0, PhysicalWidth::Word, PhysicalAccessKind::Fetch, &mut ctx),
+            Err(PhysicalBackendError::Target {
+                reason: PhysicalTargetRejectionReason::UnsupportedCategory,
+                ..
+            })
+        ));
+        assert!(matches!(
+            flash.write(0, PhysicalWidth::Word, &[0; 4], &mut ctx),
+            Err(PhysicalBackendError::Target {
+                reason: PhysicalTargetRejectionReason::PermissionDenied,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn crg_syscon_reset_cause_w1c_straps_and_hart_ctrl_edges() {
+        let mut crg = CrgSyscon::new(
+            2,
+            REF_SOC_BOOT_ROM_BASE,
+            0x0123_4567_89AB_CDEF,
+            false,
+            ResetKind::Por,
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        {
+            let mut sink = |e| events.push(e);
+            let mut ctx = BusAccessContext::new(Some(0), 0, 100, &mut sink, None);
+            assert_eq!(
+                crg.read(
+                    crg_reg::CLK_PLL_STATUS,
+                    PhysicalWidth::Word,
+                    PhysicalAccessKind::DataRead,
+                    &mut ctx
+                )
+                .unwrap()
+                .as_slice(),
+                Some(&crg_reg::CLK_PLL_LOCKED_READY.to_le_bytes()[..])
+            );
+            assert_eq!(
+                crg.read(
+                    crg_reg::BOOT_STRAPS_LO,
+                    PhysicalWidth::Doubleword,
+                    PhysicalAccessKind::DataRead,
+                    &mut ctx
+                )
+                .unwrap()
+                .as_slice(),
+                Some(&0x0123_4567_89AB_CDEFu64.to_le_bytes()[..])
+            );
+            assert_eq!(crg.reset_cause(), reset_cause::POR);
+            // W1C clears POR
+            crg.write(
+                crg_reg::RESET_CAUSE,
+                PhysicalWidth::Word,
+                &reset_cause::POR.to_le_bytes(),
+                &mut ctx,
+            )
+            .unwrap();
+            assert_eq!(crg.reset_cause(), reset_cause::NONE);
+            // Hart 0 is read-only
+            assert!(matches!(
+                crg.write(
+                    crg_reg::HART_WINDOW_BASE + crg_reg::HART_CTRL_OFF,
+                    PhysicalWidth::Word,
+                    &crg_reg::HART_CTRL_STOP.to_le_bytes(),
+                    &mut ctx,
+                ),
+                Err(PhysicalBackendError::Target {
+                    reason: PhysicalTargetRejectionReason::PermissionDenied,
+                    ..
+                })
+            ));
+            // Hart 2 is unmapped when num_harts == 2
+            assert!(matches!(
+                crg.read(
+                    crg_reg::HART_WINDOW_BASE + 2 * crg_reg::HART_WINDOW_STRIDE,
+                    PhysicalWidth::Doubleword,
+                    PhysicalAccessKind::DataRead,
+                    &mut ctx,
+                ),
+                Err(PhysicalBackendError::Target {
+                    reason: PhysicalTargetRejectionReason::Unmapped,
+                    ..
+                })
+            ));
+            // Stop while parked is a no-op
+            crg.write(
+                crg_reg::HART_WINDOW_BASE + crg_reg::HART_WINDOW_STRIDE + crg_reg::HART_CTRL_OFF,
+                PhysicalWidth::Word,
+                &crg_reg::HART_CTRL_STOP.to_le_bytes(),
+                &mut ctx,
+            )
+            .unwrap();
+        }
+        assert!(events.is_empty());
+        {
+            let mut sink = |e| events.push(e);
+            let mut ctx = BusAccessContext::new(Some(0), 0, 100, &mut sink, None);
+            // Start hart 1 emits Start; second Start is idempotent no-op
+            crg.write(
+                crg_reg::HART_WINDOW_BASE + crg_reg::HART_WINDOW_STRIDE,
+                PhysicalWidth::Doubleword,
+                &0x8000_0400u64.to_le_bytes(),
+                &mut ctx,
+            )
+            .unwrap();
+            crg.write(
+                crg_reg::HART_WINDOW_BASE + crg_reg::HART_WINDOW_STRIDE + crg_reg::HART_CTRL_OFF,
+                PhysicalWidth::Word,
+                &crg_reg::HART_CTRL_START.to_le_bytes(),
+                &mut ctx,
+            )
+            .unwrap();
+            crg.write(
+                crg_reg::HART_WINDOW_BASE + crg_reg::HART_WINDOW_STRIDE + crg_reg::HART_CTRL_OFF,
+                PhysicalWidth::Word,
+                &crg_reg::HART_CTRL_START.to_le_bytes(),
+                &mut ctx,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            events,
+            vec![PlatformEvent::HartControl(HartControlAction::Start {
+                hart_id: 1,
+                start_pc: 0x8000_0400
+            })]
+        );
+    }
+}

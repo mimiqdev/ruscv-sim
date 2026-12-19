@@ -638,6 +638,8 @@ impl ReplayPlayer {
 pub(super) fn compute_replay_header(
     config: &MachineConfig,
     image: &LoadImage,
+    ram_base: u64,
+    entry_pc: u64,
     ram_size: usize,
     selected_tohost: u64,
     selected_fromhost: Option<u64>,
@@ -744,12 +746,49 @@ pub(super) fn compute_replay_header(
     }
     let image_and_blob_manifest_sha256 = to_hex(&manifest.finalize());
 
-    // board_rom_flash_straps_sha256: board metadata + ordered custom devices.
+    // board_rom_flash_straps_sha256: board metadata, ordered custom devices,
+    // and canonical effective BootRom / BootFlash payloads and boot_straps
+    // (strictly independent of host filenames).
     let mut board_hasher = Sha256::new();
     board_hasher.update(&(config.board.id().len() as u64).to_le_bytes());
     board_hasher.update(config.board.id().as_bytes());
-    board_hasher.update(&[u8::from(config.board.is_ruscv_virt())]);
+    board_hasher.update(&[
+        u8::from(config.board.is_ruscv_virt()),
+        u8::from(config.board.is_ruscv_ref_soc()),
+        u8::from(config.board.warm_reboot_on_syscon_reset()),
+    ]);
     board_hasher.update(&config.board.plic_num_sources().to_le_bytes());
+    match config.board.reset_vector() {
+        Some(rv) => {
+            board_hasher.update(&[1u8]);
+            board_hasher.update(&rv.to_le_bytes());
+        }
+        None => board_hasher.update(&[0u8]),
+    }
+    match config.board.fixed_ram_base() {
+        Some(base) => {
+            board_hasher.update(&[1u8]);
+            board_hasher.update(&base.to_le_bytes());
+        }
+        None => board_hasher.update(&[0u8]),
+    }
+    match config.board.boot_rom() {
+        Some(rom) => {
+            board_hasher.update(&[1u8]);
+            board_hasher.update(&(rom.len() as u64).to_le_bytes());
+            board_hasher.update(rom);
+        }
+        None => board_hasher.update(&[0u8]),
+    }
+    match config.board.boot_flash() {
+        Some(flash) => {
+            board_hasher.update(&[1u8]);
+            board_hasher.update(&(flash.len() as u64).to_le_bytes());
+            board_hasher.update(flash);
+        }
+        None => board_hasher.update(&[0u8]),
+    }
+    board_hasher.update(&config.board.boot_straps().to_le_bytes());
     board_hasher.update(&(config.board.devices().len() as u64).to_le_bytes());
     for dev in config.board.devices() {
         board_hasher.update(&(dev.name.len() as u64).to_le_bytes());
@@ -824,9 +863,9 @@ pub(super) fn compute_replay_header(
         max_consecutive_idle_jumps: config.max_consecutive_idle_jumps.get(),
         secondary_hart_reset_policy,
         tick_period_fs: config.tick_period.femtoseconds().as_u64(),
-        ram_base: image.base_addr(),
+        ram_base,
         ram_size: ram_size as u64,
-        entry_pc: image.entry_point(),
+        entry_pc,
         boot_regs_a0_a1: config.boot_regs.map(|r| [r.a0, r.a1]),
         boot_a2: config.boot_a2,
         tohost_fromhost_addrs: [Some(selected_tohost), selected_fromhost],

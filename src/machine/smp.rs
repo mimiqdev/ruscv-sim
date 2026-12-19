@@ -533,7 +533,7 @@ impl Installed {
             self.slice_turns_completed = 0;
         }
 
-        let mut watchdog_reset = false;
+        let mut warm_reset_fired = false;
         let mut terminal_event = false;
         let target_vtime = self.platform.read_virtual_time().unwrap_or(now_tick);
         // Step 1 (ADR-0006 §3.2.2): admit due replay inputs first.
@@ -549,13 +549,15 @@ impl Installed {
         if self.has_custom_devices {
             match self.platform.admit_due_events(target_vtime) {
                 Ok(Ok(outcome)) => {
-                    watchdog_reset = outcome.watchdog_reset;
+                    warm_reset_fired = outcome.warm_reset.is_some();
                     terminal_event = outcome.has_terminal_event;
                     if terminal_event {
                         self.pending_terminal_event = true;
                     }
-                    if watchdog_reset && self.handle_watchdog_reset().is_err() {
-                        return WaitSettlement::NoProgress;
+                    if let Some(kind) = outcome.warm_reset {
+                        if self.handle_warm_reset(kind).is_err() {
+                            return WaitSettlement::NoProgress;
+                        }
                     }
                     if let Ok(due_events) = self.platform.take_events() {
                         self.partition_and_apply_events(due_events, None);
@@ -574,7 +576,7 @@ impl Installed {
         let _ = self.platform.clear_remote_reservation_invalidated();
 
         if timed_devices_active
-            && !watchdog_reset
+            && !warm_reset_fired
             && !terminal_event
             && matches!(settlement, WaitSettlement::Jumped)
         {
@@ -708,7 +710,7 @@ impl Installed {
 
                 let mmio_write_committed = self.platform.take_mmio_write_committed()?;
                 let remote_res_invalidated = self.platform.take_remote_reservation_invalidated()?;
-                let mut watchdog_reset = false;
+                let mut warm_reset = false;
                 if completed_turn {
                     self.consecutive_idle_jumps_without_turn = 0;
                     self.harts[idx].completed_turns += 1;
@@ -718,10 +720,17 @@ impl Installed {
                     }
                     let new_start = events.len();
                     self.append_platform_events(&mut events)?;
-                    if self.has_custom_devices && self.platform.take_pending_watchdog_reset()? {
-                        watchdog_reset = true;
-                        self.platform.apply_watchdog_reset()?;
-                        self.handle_watchdog_reset()?;
+                    let pending_reset = if self.has_custom_devices {
+                        self.platform.take_pending_warm_reset()?
+                    } else {
+                        None
+                    };
+                    let dominated = self.warm_reboot_on_syscon_reset
+                        && events.iter().any(PlatformEvent::is_poweroff_or_htif_exit);
+                    if let Some(kind) = pending_reset.filter(|_| !dominated) {
+                        warm_reset = true;
+                        self.platform.apply_warm_reset(kind)?;
+                        self.handle_warm_reset(kind)?;
                     } else {
                         self.apply_hart_control_actions(&events[new_start..], None);
                         self.platform.advance_mtime()?;
@@ -740,7 +749,7 @@ impl Installed {
                 };
                 let parked_now = self.harts[idx].lifecycle == HartLifecycle::Parked;
                 let entered_debug = matches!(transition.outcome, StepOutcome::DebugHalted { .. });
-                let terminal_or_reset = watchdog_reset || Self::event_is_terminal_or_reset(&events);
+                let terminal_or_reset = warm_reset || Self::event_is_terminal_or_reset(&events);
                 let should_yield = self.slice_turns_completed >= self.smp_slice_turns.get()
                     || mmio_write_committed
                     || remote_res_invalidated
@@ -751,7 +760,7 @@ impl Installed {
                     || parked_now
                     || terminal_or_reset
                     || outcome_failed;
-                if should_yield && !watchdog_reset {
+                if should_yield && !warm_reset {
                     self.advance_slice_cursor(h);
                 }
 

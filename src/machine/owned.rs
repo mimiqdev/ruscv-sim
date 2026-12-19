@@ -232,7 +232,7 @@ impl OwnedMachine {
             let platform_kind = self.control.inner.config.platform;
             let domain = self.domain_mut();
             domain.platform.selected_tohost = address;
-            let base = domain.image.base_addr();
+            let base = domain.platform.ram_base();
             let ram_size = domain.platform.ram_size();
             let offset = match platform_kind {
                 PlatformKind::Native => address.checked_sub(base),
@@ -1230,8 +1230,18 @@ impl OwnedMachine {
     /// charges for debug work.  Dropping the pending amount here keeps it
     /// from leaking into the next guest turn.
     fn capture_debug_events(&mut self) -> Result<(), MachineError> {
-        self.debug_events
-            .extend(self.domain().platform.take_events()?);
+        let raw_events = self.domain().platform.take_events()?;
+        let pending_reset = self.domain().platform.take_pending_warm_reset()?;
+        let warm_reboot_enabled = self.domain().warm_reboot_on_syscon_reset;
+        let dominated = warm_reboot_enabled
+            && raw_events
+                .iter()
+                .any(PlatformEvent::is_poweroff_or_htif_exit);
+        if let Some(kind) = pending_reset.filter(|_| !dominated) {
+            self.domain().platform.apply_warm_reset(kind)?;
+            self.domain_mut().handle_warm_reset(kind)?;
+        }
+        self.debug_events.extend(raw_events);
         self.domain().platform.discard_transport_turn_delay();
         // quantum D9: a debug store to `mtime` is a rebase, as a guest store is.
         #[cfg(test)]

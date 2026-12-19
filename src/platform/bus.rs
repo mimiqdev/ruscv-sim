@@ -22,13 +22,21 @@ use super::diagnostics::{
     MmioTraceSink, MmioWarning,
 };
 use super::ledger::QuantumLedger;
+use super::ref_soc_devices::{
+    BootFlash, BootRom, CrgSyscon, RefDmaAccel, REF_SOC_BOOT_FLASH_BASE, REF_SOC_BOOT_FLASH_SIZE,
+    REF_SOC_BOOT_ROM_BASE, REF_SOC_BOOT_ROM_SIZE, REF_SOC_CLINT_BASE, REF_SOC_CLINT_SIZE,
+    REF_SOC_CRG_SYSCON_BASE, REF_SOC_CRG_SYSCON_SIZE, REF_SOC_DMA_BASE, REF_SOC_DMA_SIZE,
+    REF_SOC_PLIC_BASE, REF_SOC_PLIC_DMA_SOURCE, REF_SOC_PLIC_SIZE, REF_SOC_PLIC_UART_SOURCE,
+    REF_SOC_PLIC_VIRTIO_BLK_SOURCE, REF_SOC_UART_BASE, REF_SOC_UART_SIZE, REF_SOC_VIRTIO_BLK_BASE,
+    REF_SOC_VIRTIO_BLK_SIZE,
+};
 use super::region::{AddressMap, AddressRegion, IrqBinding, MmioAperture, RegionKind, RegionMap};
 use super::virt_devices::{
     clint_mmio_read, clint_mmio_reset, clint_mmio_write, plic_mmio_read, plic_mmio_reset,
     plic_mmio_write, HtifDevice, PlicGatewayDevice, TestSysconDevice, Uart16550Device,
     VirtioBlkDevice,
 };
-use super::PlatformEvent;
+use super::{merge_warm_reset_kind, PlatformEvent, SecondaryHartResetPolicy};
 
 /// Fixed native UART base address.
 pub const SYSTEM_BUS_UART_BASE: u64 = 0x1000_0000;
@@ -248,13 +256,13 @@ pub(crate) struct DeviceTimes {
 /// Outcome of `SystemBus::admit_due_events`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct DueEventOutcome {
-    pub(crate) watchdog_reset: bool,
+    pub(crate) warm_reset: Option<ResetKind>,
     pub(crate) has_terminal_event: bool,
 }
 
 impl DueEventOutcome {
     pub(crate) fn terminal_or_reset(self) -> bool {
-        self.has_terminal_event || self.watchdog_reset
+        self.has_terminal_event || self.warm_reset.is_some()
     }
 }
 
@@ -275,6 +283,7 @@ pub struct SystemBus {
     uart_slot_index: Option<usize>,
     htif_slot_index: Option<usize>,
     is_ruscv_virt: bool,
+    warm_reboot_on_syscon_reset: bool,
     /// Callback for HTIF write events (exit signal detection).
     htif_write_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     /// Callback for SiFive Test Finisher syscon poweroff/reset writes.
@@ -309,8 +318,8 @@ pub struct SystemBus {
     warn_mmio: bool,
     /// Optional initiating PC / privilege metadata when diagnostics are enabled.
     diag_ctx: DiagnosticContext,
-    /// Set when `PlatformEvent::WatchdogReset` fired during a guest write.
-    pending_watchdog_reset: bool,
+    /// Pending in-run warm reset kind (`Software` or `Watchdog`) triggered by a guest write.
+    pending_warm_reset: Option<ResetKind>,
     #[cfg(test)]
     device_times: Vec<DeviceTimes>,
 }
@@ -414,12 +423,48 @@ impl SystemBus {
                 crate::memory::MAX_SMP_HARTS
             ));
         }
-        let clint = Clint::new(config.clint_base, num_harts, 0);
-        let plic_num_sources = board.plic_num_sources();
-        let plic = Plic::new(config.plic_base, plic_num_sources, num_harts * 2);
+        let (clint, plic_base, plic_num_sources) = if board.is_ruscv_ref_soc() {
+            (
+                Clint::new(REF_SOC_CLINT_BASE, num_harts, 0),
+                REF_SOC_PLIC_BASE,
+                board.plic_num_sources(),
+            )
+        } else {
+            (
+                Clint::new(config.clint_base, num_harts, 0),
+                config.plic_base,
+                board.plic_num_sources(),
+            )
+        };
+        let plic = Plic::new(plic_base, plic_num_sources, num_harts * 2);
         let plic_source_levels = Arc::new(AtomicU64::new(0));
         let mut regions = config.build_region_map();
         let mut raw_slots: Vec<MmioDeviceSlot> = Vec::new();
+        let uart_base = if board.is_ruscv_ref_soc() {
+            REF_SOC_UART_BASE
+        } else {
+            config.uart_base
+        };
+        let uart_size = if board.is_ruscv_ref_soc() {
+            REF_SOC_UART_SIZE
+        } else {
+            config.uart_size
+        };
+        let clint_size = if board.is_ruscv_ref_soc() {
+            REF_SOC_CLINT_SIZE
+        } else {
+            config.clint_size
+        };
+        let virtio_blk_base = if board.is_ruscv_ref_soc() {
+            REF_SOC_VIRTIO_BLK_BASE
+        } else {
+            config.virtio_blk_base
+        };
+        let virtio_blk_size = if board.is_ruscv_ref_soc() {
+            REF_SOC_VIRTIO_BLK_SIZE
+        } else {
+            config.virtio_blk_size
+        };
 
         if board.is_ruscv_virt() {
             raw_slots.push(MmioDeviceSlot {
@@ -508,6 +553,121 @@ impl SystemBus {
                 irq_bindings: Vec::new(),
                 last_irq_mask: 0,
             });
+        } else if board.is_ruscv_ref_soc() {
+            let boot_rom_bytes = board
+                .boot_rom()
+                .cloned()
+                .ok_or_else(|| "ruscv-ref-soc requires a BootRom image".to_string())?;
+            let boot_rom = BootRom::new(boot_rom_bytes)?;
+            let boot_flash_bytes = board
+                .boot_flash()
+                .cloned()
+                .unwrap_or_else(|| Arc::from(&[][..]));
+            let boot_flash = BootFlash::new(boot_flash_bytes)?;
+            let secondary_running = matches!(
+                board.secondary_hart_reset_policy(),
+                SecondaryHartResetPolicy::AllRunnableAtReset
+            );
+            let reset_vec = board.reset_vector().unwrap_or(REF_SOC_BOOT_ROM_BASE);
+            let crg = CrgSyscon::new(
+                num_harts,
+                reset_vec,
+                board.boot_straps(),
+                secondary_running,
+                reset_kind,
+            )?;
+
+            raw_slots.push(MmioDeviceSlot {
+                device: SlotBackend::Device(Mutex::new(Box::new(boot_rom))),
+                builtin: BuiltinSlotKind::None,
+                base: REF_SOC_BOOT_ROM_BASE,
+                size: REF_SOC_BOOT_ROM_SIZE as u64,
+                dma_policy: DmaPolicy::None,
+                irq_bindings: Vec::new(),
+                last_irq_mask: 0,
+            });
+            raw_slots.push(MmioDeviceSlot {
+                device: SlotBackend::Device(Mutex::new(Box::new(crg))),
+                builtin: BuiltinSlotKind::None,
+                base: REF_SOC_CRG_SYSCON_BASE,
+                size: REF_SOC_CRG_SYSCON_SIZE as u64,
+                dma_policy: DmaPolicy::None,
+                irq_bindings: Vec::new(),
+                last_irq_mask: 0,
+            });
+            raw_slots.push(MmioDeviceSlot {
+                device: SlotBackend::DirectClint,
+                builtin: BuiltinSlotKind::Clint,
+                base: REF_SOC_CLINT_BASE,
+                size: REF_SOC_CLINT_SIZE as u64,
+                dma_policy: DmaPolicy::None,
+                irq_bindings: Vec::new(),
+                last_irq_mask: 0,
+            });
+            raw_slots.push(MmioDeviceSlot {
+                device: SlotBackend::DirectPlic,
+                builtin: BuiltinSlotKind::Plic,
+                base: REF_SOC_PLIC_BASE,
+                size: REF_SOC_PLIC_SIZE as u64,
+                dma_policy: DmaPolicy::None,
+                irq_bindings: Vec::new(),
+                last_irq_mask: 0,
+            });
+            raw_slots.push(MmioDeviceSlot {
+                device: SlotBackend::Device(Mutex::new(Box::new(Uart16550Device::new(
+                    uart.clone(),
+                    REF_SOC_UART_BASE,
+                    REF_SOC_UART_SIZE,
+                )))),
+                builtin: BuiltinSlotKind::Uart16550,
+                base: REF_SOC_UART_BASE,
+                size: REF_SOC_UART_SIZE as u64,
+                dma_policy: DmaPolicy::None,
+                irq_bindings: vec![IrqBinding {
+                    local_irq_bit: 0,
+                    plic_source: REF_SOC_PLIC_UART_SOURCE,
+                }],
+                last_irq_mask: 0,
+            });
+            if let Some(blk) = virtio_blk {
+                regions.enable_virtio_blk();
+                raw_slots.push(MmioDeviceSlot {
+                    device: SlotBackend::Device(Mutex::new(Box::new(VirtioBlkDevice::new(
+                        blk,
+                        REF_SOC_VIRTIO_BLK_SIZE,
+                    )))),
+                    builtin: BuiltinSlotKind::VirtioBlk,
+                    base: REF_SOC_VIRTIO_BLK_BASE,
+                    size: REF_SOC_VIRTIO_BLK_SIZE as u64,
+                    dma_policy: DmaPolicy::RamOnly,
+                    irq_bindings: vec![IrqBinding {
+                        local_irq_bit: 0,
+                        plic_source: REF_SOC_PLIC_VIRTIO_BLK_SOURCE,
+                    }],
+                    last_irq_mask: 0,
+                });
+            }
+            raw_slots.push(MmioDeviceSlot {
+                device: SlotBackend::Device(Mutex::new(Box::new(RefDmaAccel::new()))),
+                builtin: BuiltinSlotKind::None,
+                base: REF_SOC_DMA_BASE,
+                size: REF_SOC_DMA_SIZE as u64,
+                dma_policy: DmaPolicy::RamOnly,
+                irq_bindings: vec![IrqBinding {
+                    local_irq_bit: 0,
+                    plic_source: REF_SOC_PLIC_DMA_SOURCE,
+                }],
+                last_irq_mask: 0,
+            });
+            raw_slots.push(MmioDeviceSlot {
+                device: SlotBackend::Device(Mutex::new(Box::new(boot_flash))),
+                builtin: BuiltinSlotKind::None,
+                base: REF_SOC_BOOT_FLASH_BASE,
+                size: REF_SOC_BOOT_FLASH_SIZE as u64,
+                dma_policy: DmaPolicy::None,
+                irq_bindings: Vec::new(),
+                last_irq_mask: 0,
+            });
         } else {
             for reg in board.devices() {
                 let device = (reg.factory)().map_err(|err| {
@@ -591,14 +751,15 @@ impl SystemBus {
             device_slots: raw_slots,
             ram_base: config.ram_base,
             ram_size: config.ram_size,
-            uart_base: config.uart_base,
-            uart_size: config.uart_size,
+            uart_base,
+            uart_size,
             syscon_base: config.syscon_base,
-            virtio_blk_base: config.virtio_blk_base,
-            virtio_blk_size: config.virtio_blk_size,
+            virtio_blk_base,
+            virtio_blk_size,
             uart_slot_index,
             htif_slot_index,
             is_ruscv_virt: board.is_ruscv_virt(),
+            warm_reboot_on_syscon_reset: board.warm_reboot_on_syscon_reset(),
             htif_write_callback: None,
             syscon_callback: None,
             platform_event_sink: None,
@@ -606,9 +767,9 @@ impl SystemBus {
             devices,
             num_harts,
             clint,
-            clint_size: config.clint_size,
+            clint_size,
             plic,
-            plic_base: config.plic_base,
+            plic_base,
             plic_source_levels,
             last_mmio_write_committed: false,
             virtual_time_bias: 0,
@@ -618,7 +779,7 @@ impl SystemBus {
             mmio_trace_seq: 0,
             warn_mmio: false,
             diag_ctx: DiagnosticContext::default(),
-            pending_watchdog_reset: false,
+            pending_warm_reset: None,
             #[cfg(test)]
             device_times: Vec::new(),
         };
@@ -664,9 +825,10 @@ impl SystemBus {
         self.platform_event_sink = Some(Arc::new(sink));
     }
 
-    /// Drains whether a guest MMIO write triggered `WatchdogReset`.
-    pub(crate) fn take_pending_watchdog_reset(&mut self) -> bool {
-        std::mem::take(&mut self.pending_watchdog_reset)
+    /// Drains any pending in-run warm reset kind (`Software` or `Watchdog`)
+    /// triggered by a guest MMIO write.
+    pub(crate) fn take_pending_warm_reset(&mut self) -> Option<ResetKind> {
+        self.pending_warm_reset.take()
     }
 
     /// Returns the earliest armed `next_deadline()` across all registered devices.
@@ -715,6 +877,7 @@ impl SystemBus {
             return Ok(DueEventOutcome::default());
         }
         let mut outcome = DueEventOutcome::default();
+        let mut all_emitted = Vec::new();
         let num_slots = self.device_slots.len();
         for slot_idx in 0..num_slots {
             let Some(due) = self.device_slots[slot_idx]
@@ -761,16 +924,26 @@ impl SystemBus {
                 }
             }
             self.reconcile_device_irqs(slot_idx);
-            let emitted_outcome = self.publish_emitted_events(emitted, true);
-            if emitted_outcome.has_terminal_event {
-                outcome.has_terminal_event = true;
+            if self.warm_reboot_on_syscon_reset {
+                all_emitted.extend(emitted);
+            } else {
+                let emitted_outcome = self.publish_emitted_events(emitted, true);
+                if emitted_outcome.has_terminal_event {
+                    outcome.has_terminal_event = true;
+                }
+                if let Some(kind) = emitted_outcome.warm_reset {
+                    outcome.warm_reset = merge_warm_reset_kind(outcome.warm_reset, kind);
+                    // `publish_emitted_events` already ran `apply_warm_reset`;
+                    // remaining slots belong to the pre-reset instant.
+                    self.pending_warm_reset = None;
+                    break;
+                }
             }
-            if emitted_outcome.watchdog_reset {
-                outcome.watchdog_reset = true;
-                // `publish_emitted_events` already ran `apply_watchdog_reset`;
-                // remaining slots belong to the pre-reset instant.
-                self.pending_watchdog_reset = false;
-                break;
+        }
+        if self.warm_reboot_on_syscon_reset && !all_emitted.is_empty() {
+            outcome = self.publish_emitted_events(all_emitted, true);
+            if outcome.warm_reset.is_some() {
+                self.pending_warm_reset = None;
             }
         }
         if let Some(mem) = self.ram.native_memory() {
@@ -781,10 +954,12 @@ impl SystemBus {
         Ok(outcome)
     }
 
-    /// Executes an in-run hardware watchdog reset: resets `mtime` to `0` while
-    /// preserving monotonic `virtual_time` via `virtual_time_bias`, resets
-    /// `CLINT`, `PLIC`, and all registered devices with [`ResetKind::Watchdog`].
-    pub(crate) fn apply_watchdog_reset(&mut self) {
+    /// Executes an in-run warm SoC reset (`ResetKind::Software` or
+    /// `ResetKind::Watchdog`): resets `mtime` to `0` while preserving monotonic
+    /// `virtual_time` via `virtual_time_bias`, resets `CLINT`, `PLIC`, all
+    /// registered devices with `kind`, and clears RAM coherence state
+    /// (reservation watches and dirty-page log).
+    pub(crate) fn apply_warm_reset(&mut self, kind: ResetKind) {
         let old_vtime = self.virtual_time();
         clint_mmio_reset(&mut self.clint);
         self.virtual_time_bias = old_vtime;
@@ -792,9 +967,14 @@ impl SystemBus {
         plic_mmio_reset(&mut self.plic, self.plic_base);
         self.plic_source_levels.store(0, Ordering::Relaxed);
         self.htif_committed_writes = 0;
+        if let Some(mem) = self.ram.native_memory() {
+            if let Ok(ram) = mem.lock() {
+                ram.clear_coherence_state();
+            }
+        }
         for slot in &mut self.device_slots {
             if let Some(dev) = slot.device_mut() {
-                dev.reset(ResetKind::Watchdog);
+                dev.reset(kind);
                 slot.last_irq_mask = dev.irq_mask();
             }
         }
@@ -1075,8 +1255,15 @@ impl SystemBus {
         reset_immediately: bool,
     ) -> DueEventOutcome {
         let mut outcome = DueEventOutcome::default();
+        let batch_has_poweroff = self.warm_reboot_on_syscon_reset
+            && events.iter().any(PlatformEvent::is_poweroff_or_htif_exit);
         for event in events {
-            if event.terminal_exit_code().is_some() {
+            let is_terminal = if self.warm_reboot_on_syscon_reset {
+                event.is_poweroff_or_htif_exit()
+            } else {
+                event.terminal_exit_code().is_some()
+            };
+            if is_terminal {
                 outcome.has_terminal_event = true;
             }
             match event {
@@ -1090,12 +1277,20 @@ impl SystemBus {
                     }
                 }
                 PlatformEvent::SysconReset => {
-                    if let Some(cb) = &self.syscon_callback {
+                    if self.warm_reboot_on_syscon_reset {
+                        if !batch_has_poweroff {
+                            outcome.warm_reset =
+                                merge_warm_reset_kind(outcome.warm_reset, ResetKind::Software);
+                        }
+                    } else if let Some(cb) = &self.syscon_callback {
                         cb(SysconAction::Reset);
                     }
                 }
                 PlatformEvent::WatchdogReset => {
-                    outcome.watchdog_reset = true;
+                    if !batch_has_poweroff {
+                        outcome.warm_reset =
+                            merge_warm_reset_kind(outcome.warm_reset, ResetKind::Watchdog);
+                    }
                     if let Some(sink) = &self.platform_event_sink {
                         sink(PlatformEvent::WatchdogReset);
                     }
@@ -1107,13 +1302,17 @@ impl SystemBus {
                 }
             }
         }
-        if outcome.watchdog_reset {
+        if batch_has_poweroff {
+            self.pending_warm_reset = None;
+            return outcome;
+        }
+        if let Some(kind) = outcome.warm_reset {
             if reset_immediately {
-                self.apply_watchdog_reset();
+                self.apply_warm_reset(kind);
             } else {
                 // Defer the bus reset until the originating guest turn finishes
                 // charging its tick so post-reset `mtime` starts at `0`.
-                self.pending_watchdog_reset = true;
+                self.pending_warm_reset = merge_warm_reset_kind(self.pending_warm_reset, kind);
             }
         }
         outcome

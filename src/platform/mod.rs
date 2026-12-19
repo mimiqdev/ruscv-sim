@@ -12,6 +12,7 @@ mod device;
 mod diagnostics;
 mod htif;
 mod ledger;
+mod ref_soc_devices;
 mod region;
 mod virt_devices;
 
@@ -58,10 +59,38 @@ impl PlatformEvent {
     pub(crate) fn is_terminal_or_reset(&self) -> bool {
         self.terminal_exit_code().is_some() || matches!(self, Self::WatchdogReset)
     }
+
+    /// True for terminal exit events that unconditionally dominate resets
+    /// under coincident precedence `SysconPoweroff > SysconReset > WatchdogReset`.
+    pub(crate) fn is_poweroff_or_htif_exit(&self) -> bool {
+        match self {
+            Self::SysconPoweroff(code) => *code != u32::MAX,
+            Self::HtifWrite(value) => {
+                htif::try_extract_exit_code(*value).is_some_and(|code| code != u32::MAX)
+            }
+            Self::UartTransmit(_)
+            | Self::SysconReset
+            | Self::WatchdogReset
+            | Self::HartControl(_) => false,
+        }
+    }
+}
+
+/// Merges two pending in-run warm reset kinds under coincident precedence
+/// `SysconReset (Software) > WatchdogReset (Watchdog)`.
+pub(crate) const fn merge_warm_reset_kind(
+    current: Option<ResetKind>,
+    incoming: ResetKind,
+) -> Option<ResetKind> {
+    match (current, incoming) {
+        (Some(ResetKind::Software), ResetKind::Watchdog) => Some(ResetKind::Software),
+        (_, kind) => Some(kind),
+    }
 }
 
 pub use self::board::{
-    BoardDescriptor, BoardDeviceRegistration, MmioDeviceFactory, RUSCV_VIRT_BOARD_ID,
+    BoardDescriptor, BoardDeviceRegistration, MmioDeviceFactory, SecondaryHartResetPolicy,
+    RUSCV_REF_SOC_BOARD_ID, RUSCV_VIRT_BOARD_ID,
 };
 #[cfg(test)]
 pub(crate) use self::bus::DeviceTimes;
@@ -90,6 +119,17 @@ pub(crate) use self::htif::{
     HTIF_CMD_SHIFT, HTIF_CMD_SYSCALL, HTIF_DEVICE_SHIFT, HTIF_DEVICE_SYSCALL,
 };
 pub use self::ledger::QuantumLedger;
+pub use self::ref_soc_devices::{
+    crg_reg, ieee_crc32, ref_dma_reg, reset_cause, BootFlash, BootFlashHeader, BootRom, CrgSyscon,
+    RefDmaAccel, REF_SOC_BOOT_FLASH_BASE, REF_SOC_BOOT_FLASH_HEADER_MAGIC,
+    REF_SOC_BOOT_FLASH_HEADER_SIZE, REF_SOC_BOOT_FLASH_HEADER_VERSION, REF_SOC_BOOT_FLASH_SIZE,
+    REF_SOC_BOOT_ROM_BASE, REF_SOC_BOOT_ROM_SIZE, REF_SOC_CLINT_BASE, REF_SOC_CLINT_SIZE,
+    REF_SOC_CRG_SYSCON_BASE, REF_SOC_CRG_SYSCON_SIZE, REF_SOC_DEFAULT_KERNEL_LOAD_OFFSET,
+    REF_SOC_DMA_BASE, REF_SOC_DMA_SIZE, REF_SOC_PLIC_BASE, REF_SOC_PLIC_DMA_SOURCE,
+    REF_SOC_PLIC_NUM_SOURCES, REF_SOC_PLIC_SIZE, REF_SOC_PLIC_UART_SOURCE,
+    REF_SOC_PLIC_VIRTIO_BLK_SOURCE, REF_SOC_RAM_BASE, REF_SOC_UART_BASE, REF_SOC_UART_SIZE,
+    REF_SOC_VIRTIO_BLK_BASE, REF_SOC_VIRTIO_BLK_SIZE,
+};
 pub use self::region::{
     AddressMap, AddressMapError, AddressRegion, IrqBinding, MmioAperture, RegionKind, RegionMap,
     RegionRange,

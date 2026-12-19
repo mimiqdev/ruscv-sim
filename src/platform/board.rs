@@ -13,6 +13,20 @@ use super::region::IrqBinding;
 /// Built-in default board identifier matching `ruscv-virt`.
 pub const RUSCV_VIRT_BOARD_ID: &str = "ruscv-virt";
 
+/// Built-in pure-Rust Reference SoC board identifier (`ruscv-ref-soc`).
+pub const RUSCV_REF_SOC_BOARD_ID: &str = "ruscv-ref-soc";
+
+/// Reset lifecycle policy for secondary harts `1..num_harts` (ADR-0006 §3.3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SecondaryHartResetPolicy {
+    /// All harts enter `HartLifecycle::Running` at reset (default for `ruscv-virt`).
+    #[default]
+    AllRunnableAtReset,
+    /// Hart `0` enters `Running`; harts `1..num_harts` enter `Parked` until
+    /// released by `PlatformEvent::HartControl(HartControlAction::Start { .. })`.
+    SecondaryParkedAtReset,
+}
+
 /// Repeatable factory building a fresh [`MmioDevice`] instance for a generation.
 pub type MmioDeviceFactory = Arc<dyn Fn() -> Result<Box<dyn MmioDevice>, String> + Send + Sync>;
 
@@ -77,12 +91,21 @@ impl BoardDeviceRegistration {
     }
 }
 
-/// Rebuildable declarative board topology (`ruscv-virt` or custom board).
+/// Rebuildable declarative board topology (`ruscv-virt`, `ruscv-ref-soc`, or custom board).
 #[derive(Clone, Debug)]
 pub struct BoardDescriptor {
     id: Arc<str>,
     is_builtin_ruscv_virt: bool,
+    is_builtin_ruscv_ref_soc: bool,
     plic_num_sources: u32,
+    secondary_hart_reset_policy: SecondaryHartResetPolicy,
+    has_explicit_reset_policy: bool,
+    reset_vector: Option<u64>,
+    fixed_ram_base: Option<u64>,
+    warm_reboot_on_syscon_reset: bool,
+    boot_rom: Option<Arc<[u8]>>,
+    boot_flash: Option<Arc<[u8]>>,
+    boot_straps: u64,
     devices: Vec<BoardDeviceRegistration>,
 }
 
@@ -98,9 +121,60 @@ impl BoardDescriptor {
         Self {
             id: Arc::from(RUSCV_VIRT_BOARD_ID),
             is_builtin_ruscv_virt: true,
+            is_builtin_ruscv_ref_soc: false,
             plic_num_sources: super::SYSTEM_BUS_PLIC_NUM_SOURCES,
+            secondary_hart_reset_policy: SecondaryHartResetPolicy::AllRunnableAtReset,
+            has_explicit_reset_policy: true,
+            reset_vector: None,
+            fixed_ram_base: None,
+            warm_reboot_on_syscon_reset: false,
+            boot_rom: None,
+            boot_flash: None,
+            boot_straps: 0,
             devices: Vec::new(),
         }
+    }
+
+    /// Built-in pure-Rust Reference SoC (`ruscv-ref-soc`) board descriptor
+    /// (ADR-0006 §6.2).
+    ///
+    /// Fails closed if `boot_rom` exceeds 64 KiB or `boot_flash` exceeds 32 MiB.
+    pub fn ruscv_ref_soc(
+        boot_rom: Arc<[u8]>,
+        boot_flash: Option<Arc<[u8]>>,
+        boot_straps: u64,
+    ) -> Result<Self, String> {
+        if boot_rom.len() > super::REF_SOC_BOOT_ROM_SIZE {
+            return Err(format!(
+                "BootRom image size {} bytes exceeds {}-byte window",
+                boot_rom.len(),
+                super::REF_SOC_BOOT_ROM_SIZE
+            ));
+        }
+        if let Some(ref flash) = boot_flash {
+            if flash.len() > super::REF_SOC_BOOT_FLASH_SIZE {
+                return Err(format!(
+                    "BootFlash image size {} bytes exceeds {}-byte window",
+                    flash.len(),
+                    super::REF_SOC_BOOT_FLASH_SIZE
+                ));
+            }
+        }
+        Ok(Self {
+            id: Arc::from(RUSCV_REF_SOC_BOARD_ID),
+            is_builtin_ruscv_virt: false,
+            is_builtin_ruscv_ref_soc: true,
+            plic_num_sources: super::REF_SOC_PLIC_NUM_SOURCES,
+            secondary_hart_reset_policy: SecondaryHartResetPolicy::SecondaryParkedAtReset,
+            has_explicit_reset_policy: true,
+            reset_vector: Some(super::REF_SOC_BOOT_ROM_BASE),
+            fixed_ram_base: Some(super::REF_SOC_RAM_BASE),
+            warm_reboot_on_syscon_reset: true,
+            boot_rom: Some(boot_rom),
+            boot_flash,
+            boot_straps,
+            devices: Vec::new(),
+        })
     }
 
     /// Starts a custom board descriptor that contains only the explicitly
@@ -113,29 +187,100 @@ impl BoardDescriptor {
         Self {
             id: id.into(),
             is_builtin_ruscv_virt: false,
+            is_builtin_ruscv_ref_soc: false,
             plic_num_sources,
+            secondary_hart_reset_policy: SecondaryHartResetPolicy::AllRunnableAtReset,
+            has_explicit_reset_policy: false,
+            reset_vector: None,
+            fixed_ram_base: None,
+            warm_reboot_on_syscon_reset: false,
+            boot_rom: None,
+            boot_flash: None,
+            boot_straps: 0,
             devices: Vec::new(),
         }
     }
 
     /// Registers an additional [`MmioDevice`] on this board.
     ///
-    /// Calling this on [`Self::ruscv_virt`] marks the resulting descriptor as a
-    /// custom board (`is_ruscv_virt() == false`).
+    /// Calling this on [`Self::ruscv_virt`] or [`Self::ruscv_ref_soc`] marks
+    /// the resulting descriptor as a custom board.
     pub fn with_device(mut self, device: BoardDeviceRegistration) -> Self {
         self.is_builtin_ruscv_virt = false;
+        self.is_builtin_ruscv_ref_soc = false;
         self.devices.push(device);
         self
     }
 
-    /// Marks this board descriptor as custom even if its ID matches
-    /// [`RUSCV_VIRT_BOARD_ID`].
+    /// Sets the board identifier string.
     pub fn with_id(mut self, id: impl Into<Arc<str>>) -> Self {
         let id = id.into();
         if id.as_ref() != RUSCV_VIRT_BOARD_ID {
             self.is_builtin_ruscv_virt = false;
         }
+        if id.as_ref() != RUSCV_REF_SOC_BOARD_ID {
+            self.is_builtin_ruscv_ref_soc = false;
+        }
         self.id = id;
+        self
+    }
+
+    /// Explicitly sets the board's default [`SecondaryHartResetPolicy`].
+    pub fn with_secondary_hart_reset_policy(mut self, policy: SecondaryHartResetPolicy) -> Self {
+        self.secondary_hart_reset_policy = policy;
+        self.has_explicit_reset_policy = true;
+        self
+    }
+
+    /// Overrides the board's fixed Hart `0` reset vector.
+    pub fn with_reset_vector(mut self, addr: Option<u64>) -> Self {
+        self.reset_vector = addr;
+        self
+    }
+
+    /// Overrides the board's fixed guest DRAM base address.
+    pub fn with_fixed_ram_base(mut self, base: Option<u64>) -> Self {
+        self.fixed_ram_base = base;
+        self
+    }
+
+    /// Enables or disables in-run `ResetKind::Software` warm reboot on
+    /// `PlatformEvent::SysconReset` (defaults to `false` on `ruscv-virt` and
+    /// custom boards, `true` on `ruscv-ref-soc`).
+    pub fn with_warm_reboot_on_syscon_reset(mut self, enabled: bool) -> Self {
+        self.warm_reboot_on_syscon_reset = enabled;
+        self
+    }
+
+    /// Sets the immutable `BootRom` image payload (validated `<= 64 KiB`).
+    pub fn with_boot_rom(mut self, boot_rom: Arc<[u8]>) -> Result<Self, String> {
+        if boot_rom.len() > super::REF_SOC_BOOT_ROM_SIZE {
+            return Err(format!(
+                "BootRom image size {} bytes exceeds {}-byte window",
+                boot_rom.len(),
+                super::REF_SOC_BOOT_ROM_SIZE
+            ));
+        }
+        self.boot_rom = Some(boot_rom);
+        Ok(self)
+    }
+
+    /// Sets the immutable `BootFlash` image payload (validated `<= 32 MiB`).
+    pub fn with_boot_flash(mut self, boot_flash: Arc<[u8]>) -> Result<Self, String> {
+        if boot_flash.len() > super::REF_SOC_BOOT_FLASH_SIZE {
+            return Err(format!(
+                "BootFlash image size {} bytes exceeds {}-byte window",
+                boot_flash.len(),
+                super::REF_SOC_BOOT_FLASH_SIZE
+            ));
+        }
+        self.boot_flash = Some(boot_flash);
+        Ok(self)
+    }
+
+    /// Sets the read-only 64-bit boot-mode straps value exposed by `CrgSyscon`.
+    pub fn with_boot_straps(mut self, boot_straps: u64) -> Self {
+        self.boot_straps = boot_straps;
         self
     }
 
@@ -149,9 +294,56 @@ impl BoardDescriptor {
         self.is_builtin_ruscv_virt
     }
 
+    /// Returns `true` only for the unmodified built-in `ruscv-ref-soc` board.
+    pub fn is_ruscv_ref_soc(&self) -> bool {
+        self.is_builtin_ruscv_ref_soc
+    }
+
     /// Total number of PLIC source slots (`0` reserved; usable IDs are `1..num_sources`).
     pub fn plic_num_sources(&self) -> u32 {
         self.plic_num_sources
+    }
+
+    /// Default secondary-hart reset lifecycle policy declared by this board.
+    pub fn secondary_hart_reset_policy(&self) -> SecondaryHartResetPolicy {
+        self.secondary_hart_reset_policy
+    }
+
+    /// Whether this board declared an explicit default reset policy that
+    /// `MachineConfig::with_board` should apply.
+    pub fn has_explicit_reset_policy(&self) -> bool {
+        self.has_explicit_reset_policy
+    }
+
+    /// Fixed Hart `0` reset vector, when declared by the board (`0x0001_0000` on `ruscv-ref-soc`).
+    pub fn reset_vector(&self) -> Option<u64> {
+        self.reset_vector
+    }
+
+    /// Fixed shared DRAM base address, when declared by the board (`0x8000_0000` on `ruscv-ref-soc`).
+    pub fn fixed_ram_base(&self) -> Option<u64> {
+        self.fixed_ram_base
+    }
+
+    /// Whether `PlatformEvent::SysconReset` triggers an in-run warm software
+    /// reboot instead of terminating with exit code `0`.
+    pub fn warm_reboot_on_syscon_reset(&self) -> bool {
+        self.warm_reboot_on_syscon_reset
+    }
+
+    /// Immutable `BootRom` image payload, if configured.
+    pub fn boot_rom(&self) -> Option<&Arc<[u8]>> {
+        self.boot_rom.as_ref()
+    }
+
+    /// Immutable `BootFlash` image payload, if configured.
+    pub fn boot_flash(&self) -> Option<&Arc<[u8]>> {
+        self.boot_flash.as_ref()
+    }
+
+    /// Read-only 64-bit boot-mode straps value.
+    pub fn boot_straps(&self) -> u64 {
+        self.boot_straps
     }
 
     /// Extra or custom device registrations declared on this board.

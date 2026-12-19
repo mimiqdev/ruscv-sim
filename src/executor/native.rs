@@ -244,8 +244,16 @@ pub(super) fn run_native_image(
 ) -> Result<ExecutionResult, ExecutorError> {
     let max_cycles = max_cycles.unwrap_or(DEFAULT_MAX_CYCLES);
 
-    let entry_point = image.entry_point();
-    let base_addr = image.base_addr();
+    let entry_point = hooks
+        .config
+        .as_ref()
+        .and_then(|c| c.board.reset_vector())
+        .unwrap_or_else(|| image.entry_point());
+    let base_addr = hooks
+        .config
+        .as_ref()
+        .and_then(|c| c.board.fixed_ram_base())
+        .unwrap_or_else(|| image.base_addr());
     if verbose {
         eprintln!("[DEBUG] load_elf_file returned: entry_point=0x{:016x}, base_addr=0x{:016x}, memory.len()={}, elf_tohost={:?}",
             entry_point, base_addr, image.memory_size(), image.tohost());
