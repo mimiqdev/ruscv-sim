@@ -148,9 +148,17 @@ enum ReplayLine {
 }
 
 /// Resolves a path without creating any directories, collapsing `<nonexistent>/..`
-/// lexically while respecting existing symlinks and parent directories, then
-/// canonicalizing the longest existing prefix and re-attaching any missing tail.
+/// lexically while following existing and dangling symlinks (bounded against
+/// symlink loops), then canonicalizing the longest existing prefix and
+/// re-attaching any missing tail.
 fn resolve_alias_path(path: &Path) -> Option<PathBuf> {
+    resolve_alias_path_inner(path, 0)
+}
+
+fn resolve_alias_path_inner(path: &Path, depth: u8) -> Option<PathBuf> {
+    if depth > 40 {
+        return None;
+    }
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -163,7 +171,21 @@ fn resolve_alias_path(path: &Path) -> Option<PathBuf> {
             Component::Prefix(p) => cur.push(p.as_os_str()),
             Component::RootDir => cur.push(Component::RootDir.as_os_str()),
             Component::CurDir => {}
-            Component::Normal(name) => cur.push(name),
+            Component::Normal(name) => {
+                cur.push(name);
+                if let Ok(meta) = cur.symlink_metadata() {
+                    if meta.file_type().is_symlink() {
+                        if let Ok(target) = std::fs::read_link(&cur) {
+                            let next = if target.is_absolute() {
+                                target
+                            } else {
+                                cur.parent().unwrap_or_else(|| Path::new("/")).join(target)
+                            };
+                            cur = resolve_alias_path_inner(&next, depth + 1)?;
+                        }
+                    }
+                }
+            }
             Component::ParentDir => {
                 if cur.symlink_metadata().is_ok() {
                     let mut with_parent = cur.clone();
@@ -213,19 +235,23 @@ fn check_output_identity_no_alias(
             (Some(a), Some(b)) => a == &b,
             _ => false,
         };
-        let same_resolved = match (&output_resolved, resolve_alias_path(input_path)) {
-            (Some(a), Some(b)) => a == &b,
+        let input_resolved = resolve_alias_path(input_path);
+        let same_resolved = match (&output_resolved, &input_resolved) {
+            (Some(a), Some(b)) => a == b,
             _ => false,
         };
         #[cfg(unix)]
         let same_inode = {
             use std::os::unix::fs::MetadataExt;
-            match (
-                output_id,
-                std::fs::metadata(input_path)
-                    .ok()
-                    .map(|m| (m.dev(), m.ino())),
-            ) {
+            let input_id = std::fs::metadata(input_path)
+                .ok()
+                .or_else(|| {
+                    input_resolved
+                        .as_deref()
+                        .and_then(|p| std::fs::metadata(p).ok())
+                })
+                .map(|m| (m.dev(), m.ino()));
+            match (output_id, input_id) {
                 (Some(a), Some(b)) => a == b,
                 _ => false,
             }

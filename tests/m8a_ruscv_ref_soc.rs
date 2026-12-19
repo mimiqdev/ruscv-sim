@@ -2485,6 +2485,8 @@ fn p2_4_trace_mmio_alias_guard_refuses_to_truncate_inputs() {
             assert!(!absent_dir.exists());
         }
         // Symlink/hard-link collision between --record-inputs and --trace-mmio
+        // (both directions, including reverse nonexistent intermediate dir and
+        // dangling symlink pointing to a nonexistent record destination).
         assert_refused(
             &[
                 "run",
@@ -2503,6 +2505,99 @@ fn p2_4_trace_mmio_alias_guard_refuses_to_truncate_inputs() {
             ],
             "--trace-mmio",
         );
+        // Reverse: `--record-inputs absent/../hard_rec.jsonl --trace-mmio valid_rec.jsonl`
+        assert_refused(
+            &[
+                "run",
+                "--board",
+                "ruscv-ref-soc",
+                "--bootrom",
+                rom_s,
+                "--ram-size",
+                "65536",
+                "--max-cycles",
+                "30",
+                "--record-inputs",
+                absent_hard_rec.to_str().unwrap(),
+                "--trace-mmio",
+                rec_s,
+            ],
+            "--trace-mmio",
+        );
+        assert!(!absent_dir.exists());
+        assert_refused(
+            &[
+                "run",
+                elf_s,
+                "--ram-size",
+                "65536",
+                "--max-cycles",
+                "30",
+                "--record-inputs",
+                absent_hard_rec.to_str().unwrap(),
+                "--trace-mmio",
+                rec_s,
+            ],
+            "--trace-mmio",
+        );
+        assert!(!absent_dir.exists());
+
+        // Dangling symlink pointing to missing record destination (both boards & directions).
+        let missing_target = tmp.path().join("missing_target.jsonl");
+        let dangling_sym = tmp.path().join("dangling_sym.jsonl");
+        std::os::unix::fs::symlink(&missing_target, &dangling_sym).unwrap();
+        let missing_s = missing_target.to_str().unwrap();
+        let dangling_s = dangling_sym.to_str().unwrap();
+        for args in [
+            vec![
+                "run",
+                "--board",
+                "ruscv-ref-soc",
+                "--bootrom",
+                rom_s,
+                "--ram-size",
+                "65536",
+                "--max-cycles",
+                "30",
+                "--record-inputs",
+                missing_s,
+                "--trace-mmio",
+                dangling_s,
+            ],
+            vec![
+                "run",
+                "--board",
+                "ruscv-ref-soc",
+                "--bootrom",
+                rom_s,
+                "--ram-size",
+                "65536",
+                "--max-cycles",
+                "30",
+                "--record-inputs",
+                dangling_s,
+                "--trace-mmio",
+                missing_s,
+            ],
+            vec![
+                "run",
+                elf_s,
+                "--ram-size",
+                "65536",
+                "--max-cycles",
+                "30",
+                "--record-inputs",
+                missing_s,
+                "--trace-mmio",
+                dangling_s,
+            ],
+        ] {
+            assert_refused(&args, "--trace-mmio");
+            assert!(
+                !missing_target.exists(),
+                "dangling symlink alias must not create target file for {args:?}"
+            );
+        }
     }
 
     assert_eq!(
