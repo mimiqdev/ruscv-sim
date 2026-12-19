@@ -392,7 +392,7 @@ fn fence_variants_hpm_counting_overflow_and_lcofi_priority() {
 }
 
 #[test]
-fn fast_batch_bails_when_hpm_active_or_base_inhibited_and_matches_single_step() {
+fn fast_batch_admits_base_inhibit_bails_on_active_event_fence_and_matches_single_step() {
     let setup_core = || -> (RiscvCore, Arc<Mutex<SimpleMemory>>) {
         let ram = Arc::new(Mutex::new(SimpleMemory::new(RAM_SIZE)));
         {

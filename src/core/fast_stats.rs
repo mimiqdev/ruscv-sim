@@ -173,7 +173,7 @@ impl ExecutionCounts {
 pub struct PmpDiagnosticCounts {
     /// Times PMP clipped a translated superpage leaf (`page_shift > 12`) to a 4 KiB mini-TLB span.
     pub superpage_4k_span_clips: u64,
-    /// Total PMP-restricted 4 KiB mini-TLB insertions (including 4 KiB leaves).
+    /// Total 4 KiB mini-TLB insertions caused by PMP narrowing a wider span.
     pub mini_tlb_4k_inserts: u64,
     pub bare_fetch_checks: u64,
     pub bare_data_checks: u64,

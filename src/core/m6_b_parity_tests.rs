@@ -11,8 +11,9 @@ use crate::csr::{
     envcfg, hypervisor, machine, mhpmevent, mstatus, pmpcfg, supervisor, virtualization, LCOFI_BIT,
     SATP_MODE_SV39,
 };
+use crate::elf::LoadImage;
 use crate::isa::IsaProfile;
-use crate::machine::PmpEntries;
+use crate::machine::{MachineConfig, OwnedMachine, PlatformKind, PmpEntries};
 use crate::memory::{MemoryInterface, SimpleMemory};
 use crate::mmu::pte::flags;
 use crate::physical::{NativeRamBackend, ValidatedPhysicalAccess};
@@ -283,6 +284,15 @@ fn run_fast_and_slow(
         supervisor::SATP,
         supervisor::SENVCFG,
         supervisor::SCOUNTOVF,
+        hypervisor::HSTATUS,
+        hypervisor::HIDELEG,
+        hypervisor::HEDELEG,
+        hypervisor::HTVAL,
+        hypervisor::HTINST,
+        virtualization::VSSTATUS,
+        virtualization::VSEPC,
+        virtualization::VSCAUSE,
+        virtualization::VSTVAL,
     ];
     for csr in csrs {
         assert_eq!(
@@ -292,22 +302,30 @@ fn run_fast_and_slow(
         );
     }
 
-    // Compare RAM snapshots across touched regions (code, PT, data, superpage).
-    let fg = fast_ram.lock().unwrap();
-    let sg = ss_ram.lock().unwrap();
-    for off in [
-        0usize, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x20_0000, 0x20_1000, 0x20_2000,
-    ] {
-        for byte_off in (off..off + 0x1000).step_by(8) {
-            assert_eq!(
-                fg.read_dword(byte_off as u64).unwrap(),
-                sg.read_dword(byte_off as u64).unwrap(),
-                "RAM mismatch at offset {byte_off:#x}"
-            );
-        }
+    // Compare the entire test RAM buffer byte-for-byte.
+    let mut fast_bytes = vec![0u8; RAM_SIZE];
+    let mut ss_bytes = vec![0u8; RAM_SIZE];
+    fast_ram
+        .lock()
+        .unwrap()
+        .read_bytes_into(0, &mut fast_bytes)
+        .unwrap();
+    ss_ram
+        .lock()
+        .unwrap()
+        .read_bytes_into(0, &mut ss_bytes)
+        .unwrap();
+    if fast_bytes != ss_bytes {
+        let first_diff = fast_bytes
+            .iter()
+            .zip(ss_bytes.iter())
+            .position(|(a, b)| a != b)
+            .unwrap();
+        panic!(
+            "RAM mismatch at offset {first_diff:#x}: fast={:#04x}, step={:#04x}",
+            fast_bytes[first_diff], ss_bytes[first_diff]
+        );
     }
-    drop(fg);
-    drop(sg);
 
     let stats = *fast_core.take_fast_stats().unwrap();
     assert_eq!(
@@ -486,58 +504,345 @@ fn m6b_active_event_fence_and_lcofi_semantics_across_all_five_modes() {
         let _ = ram;
     }
 
-    // Verify exact parity for FENCE overflow with OF=0 -> OF=1 (sets LCOFIP) and OF=1 (no LCOFIP).
-    for prior_of in [0u64, mhpmevent::OF] {
-        let mut prog = vec![fence(), addi(10, 0, 77), addi(11, 10, 1), ebreak()];
-        prog.push(jal(0, 0));
-        let stop = RAM_BASE + 12;
-        let (mut fc, fram) = new_rva23s64_core(&prog);
-        let (mut sc, sram) = new_rva23s64_core(&prog);
-        for c in [&mut fc, &mut sc] {
-            c.state_mut()
-                .csr
-                .write_as_machine(machine::PMPADDR0, ALLOW_ALL_NAPOT)
-                .unwrap();
-            c.state_mut()
-                .csr
-                .write_as_machine(machine::PMPCFG0, 0x1F)
-                .unwrap();
-            c.state_mut()
-                .csr
-                .write_as_machine(machine::MCOUNTINHIBIT, 0b101)
-                .unwrap();
-            c.state_mut()
-                .csr
-                .write_as_machine(machine::MHPMEVENT3, mhpmevent::EVENT_FENCE | prior_of)
-                .unwrap();
-            c.state_mut()
-                .csr
-                .write_as_machine(machine::MHPMCOUNTER3, u64::MAX)
-                .unwrap();
-            // Mask LCOFI so PC advances cleanly to stop_pc after FENCE wraps.
-            c.state_mut().csr.write_as_machine(machine::MIE, 0).unwrap();
+    // Execute actual FENCE + EVENT_FENCE overflow parity across ALL 5 modes (M, S, U, VS, VU):
+    //   1. Active counting vs mode-inhibited (xINH) vs mcountinhibit[3]
+    //   2. Prior OF=0 (u64::MAX -> 0, OF=1, scountovf[3]=1, mip.LCOFIP=1)
+    //      and prior OF=1 with LCOFIP cleared (u64::MAX -> 0, OF=1, LCOFIP stays 0)
+    //   3. Immediate LCOFI interrupt delivery on the boundary after FENCE:
+    //      masked vs enabled, and non-delegated (M-mode) vs delegated (HS S-mode)
+    let mtvec_pc = RAM_BASE + 0x100;
+    let stvec_pc = RAM_BASE + 0x200;
+    let vstvec_pc = RAM_BASE + 0x300;
+    let mut prog = vec![fence(), addi(10, 0, 77), addi(11, 10, 1), ebreak()];
+    prog.resize(0x100 / 4, jal(0, 0));
+    prog.push(jal(0, 0)); // mtvec handler
+    prog.resize(0x200 / 4, jal(0, 0));
+    prog.push(jal(0, 0)); // stvec handler
+    prog.resize(0x300 / 4, jal(0, 0));
+    prog.push(jal(0, 0)); // vstvec handler
+    let fallthrough_stop = RAM_BASE + 12;
+    let lcofi_cause = (1u64 << 63) | 13;
+
+    let configure_mode_core = |c: &mut RiscvCore,
+                               priv_mode: PrivilegeMode,
+                               v: bool,
+                               mcountinhibit: u64,
+                               event_val: u64,
+                               counter_val: u64,
+                               mie: u64,
+                               mideleg: u64,
+                               mstatus_val: u64| {
+        c.state_mut()
+            .csr
+            .write_as_machine(machine::PMPADDR0, ALLOW_ALL_NAPOT)
+            .unwrap();
+        c.state_mut()
+            .csr
+            .write_as_machine(machine::PMPCFG0, 0x1F)
+            .unwrap();
+        c.state_mut()
+            .csr
+            .write_as_machine(machine::MTVEC, mtvec_pc)
+            .unwrap();
+        c.state_mut()
+            .csr
+            .write_as_machine(supervisor::STVEC, stvec_pc)
+            .unwrap();
+        c.state_mut()
+            .csr
+            .write_as_machine(virtualization::VSTVEC, vstvec_pc)
+            .unwrap();
+        c.state_mut()
+            .csr
+            .write_as_machine(machine::MCOUNTINHIBIT, mcountinhibit)
+            .unwrap();
+        c.state_mut()
+            .csr
+            .write_as_machine(machine::MHPMEVENT3, event_val)
+            .unwrap();
+        c.state_mut()
+            .csr
+            .write_as_machine(machine::MHPMCOUNTER3, counter_val)
+            .unwrap();
+        c.state_mut().csr.write_as_machine(machine::MIP, 0).unwrap();
+        c.state_mut()
+            .csr
+            .write_as_machine(machine::MIE, mie)
+            .unwrap();
+        c.state_mut()
+            .csr
+            .write_as_machine(machine::MIDELEG, mideleg)
+            .unwrap();
+        c.state_mut()
+            .csr
+            .write_as_machine(hypervisor::HIDELEG, 0)
+            .unwrap();
+        c.state_mut()
+            .csr
+            .write_as_machine(machine::MSTATUS, mstatus_val)
+            .unwrap();
+        c.state_mut().privilege = priv_mode;
+        c.state_mut().csr.set_privilege(priv_mode);
+        c.state_mut().virtualized = v;
+        c.state_mut().csr.set_virtualized(v);
+    };
+
+    for (label, priv_mode, v, mode_inhibit_bit) in modes {
+        // Case A: active vs mode-inhibited vs mcountinhibit[3] with OF=0 -> wrap, OF=1, LCOFIP=1 (masked)
+        for (sublabel, mcountinhibit, ev, expect_overflow, expect_reject) in [
+            ("active_of0", 0b101u64, mhpmevent::EVENT_FENCE, true, !v),
+            (
+                "mode_inhibited",
+                0b101u64,
+                mhpmevent::EVENT_FENCE | mode_inhibit_bit,
+                false,
+                false,
+            ),
+            (
+                "mcountinhibit_bit3",
+                0b101u64 | (1 << 3),
+                mhpmevent::EVENT_FENCE,
+                false,
+                false,
+            ),
+        ] {
+            let (mut fc, fram) = new_rva23s64_core(&prog);
+            let (mut sc, sram) = new_rva23s64_core(&prog);
+            for c in [&mut fc, &mut sc] {
+                configure_mode_core(c, priv_mode, v, mcountinhibit, ev, u64::MAX, 0, 0, 0);
+            }
+            let (_, stats, fc, _) = run_fast_and_slow(fc, fram, sc, sram, 20, fallthrough_stop);
+            if expect_reject {
+                assert_eq!(
+                    stats.admission_reject_reasons.hpm_active_event_fence, 3,
+                    "{label}/{sublabel}: all 3 instructions under active EVENT_FENCE must reject"
+                );
+            } else if !v {
+                assert_eq!(
+                    stats.admission_reject_reasons.hpm_active_event_fence, 0,
+                    "{label}/{sublabel}: inhibited EVENT_FENCE must not reject"
+                );
+            }
+            let expected_ctr = if expect_overflow { 0 } else { u64::MAX };
+            let expected_of = if expect_overflow { mhpmevent::OF } else { 0 };
+            let expected_ovf = if expect_overflow { 1u64 << 3 } else { 0 };
+            let expected_mip = if expect_overflow { LCOFI_BIT } else { 0 };
+            assert_eq!(
+                fc.state()
+                    .csr
+                    .read_as_machine(machine::MHPMCOUNTER3)
+                    .unwrap(),
+                expected_ctr,
+                "{label}/{sublabel}: mhpmcounter3 mismatch"
+            );
+            assert_eq!(
+                fc.state().csr.read_as_machine(machine::MHPMEVENT3).unwrap() & mhpmevent::OF,
+                expected_of,
+                "{label}/{sublabel}: mhpmevent3.OF mismatch"
+            );
+            assert_eq!(
+                fc.state()
+                    .csr
+                    .read_as_machine(supervisor::SCOUNTOVF)
+                    .unwrap()
+                    & (1u64 << 3),
+                expected_ovf,
+                "{label}/{sublabel}: scountovf[3] mismatch"
+            );
+            assert_eq!(
+                fc.state().csr.read_as_machine(machine::MIP).unwrap() & LCOFI_BIT,
+                expected_mip,
+                "{label}/{sublabel}: mip.LCOFIP mismatch"
+            );
         }
-        let (_, stats, fc, _) = run_fast_and_slow(fc, fram, sc, sram, 20, stop);
-        assert_eq!(
-            stats.admission_reject_reasons.hpm_active_event_fence, 3,
-            "prior_of={prior_of:#x}: all 3 instructions under active EVENT_FENCE must reject fast batch"
-        );
-        let expected_mip = if prior_of == 0 { LCOFI_BIT } else { 0 };
-        assert_eq!(
-            fc.state().csr.read_as_machine(machine::MIP).unwrap() & LCOFI_BIT,
-            expected_mip
-        );
-        assert_eq!(
-            fc.state().csr.read_as_machine(machine::MHPMEVENT3).unwrap() & mhpmevent::OF,
-            mhpmevent::OF
-        );
-        assert_eq!(
-            fc.state()
-                .csr
-                .read_as_machine(machine::MHPMCOUNTER3)
-                .unwrap(),
-            0
-        );
+
+        // Case B: prior OF=1 with mip.LCOFIP cleared -> counter still wraps, LCOFIP stays 0
+        {
+            let (mut fc, fram) = new_rva23s64_core(&prog);
+            let (mut sc, sram) = new_rva23s64_core(&prog);
+            for c in [&mut fc, &mut sc] {
+                configure_mode_core(
+                    c,
+                    priv_mode,
+                    v,
+                    0b101,
+                    mhpmevent::EVENT_FENCE | mhpmevent::OF,
+                    u64::MAX,
+                    0,
+                    0,
+                    0,
+                );
+            }
+            let (_, stats, fc, _) = run_fast_and_slow(fc, fram, sc, sram, 20, fallthrough_stop);
+            if !v {
+                assert_eq!(stats.admission_reject_reasons.hpm_active_event_fence, 3);
+            }
+            assert_eq!(
+                fc.state()
+                    .csr
+                    .read_as_machine(machine::MHPMCOUNTER3)
+                    .unwrap(),
+                0,
+                "{label}/prior_of1: counter must still increment/wrap"
+            );
+            assert_eq!(
+                fc.state().csr.read_as_machine(machine::MHPMEVENT3).unwrap() & mhpmevent::OF,
+                mhpmevent::OF,
+                "{label}/prior_of1: OF must remain 1"
+            );
+            assert_eq!(
+                fc.state()
+                    .csr
+                    .read_as_machine(supervisor::SCOUNTOVF)
+                    .unwrap()
+                    & (1u64 << 3),
+                1u64 << 3,
+                "{label}/prior_of1: scountovf[3] must remain 1"
+            );
+            assert_eq!(
+                fc.state().csr.read_as_machine(machine::MIP).unwrap() & LCOFI_BIT,
+                0,
+                "{label}/prior_of1: repeat overflow must NOT reassert LCOFIP"
+            );
+        }
+
+        // Case C: immediate LCOFI delivery on the boundary right after FENCE (non-delegated -> M)
+        {
+            let mstatus_val = if priv_mode == PrivilegeMode::Machine {
+                mstatus::MIE
+            } else {
+                0
+            };
+            let (mut fc, fram) = new_rva23s64_core(&prog);
+            let (mut sc, sram) = new_rva23s64_core(&prog);
+            for c in [&mut fc, &mut sc] {
+                configure_mode_core(
+                    c,
+                    priv_mode,
+                    v,
+                    0b101,
+                    mhpmevent::EVENT_FENCE,
+                    u64::MAX,
+                    LCOFI_BIT,
+                    0,
+                    mstatus_val,
+                );
+            }
+            let (turns, _, fc, _) = run_fast_and_slow(fc, fram, sc, sram, 20, mtvec_pc);
+            assert_eq!(turns, 2, "{label}/lcofi_m: must trap right after FENCE");
+            assert_eq!(fc.state().pc, mtvec_pc, "{label}/lcofi_m: pc");
+            assert_eq!(
+                fc.state().privilege,
+                PrivilegeMode::Machine,
+                "{label}/lcofi_m: priv"
+            );
+            assert!(
+                !fc.state().virtualized,
+                "{label}/lcofi_m: V must clear on M trap"
+            );
+            assert_eq!(
+                fc.state().csr.read_as_machine(machine::MCAUSE).unwrap(),
+                lcofi_cause,
+                "{label}/lcofi_m: mcause"
+            );
+            assert_eq!(
+                fc.state().csr.read_as_machine(machine::MEPC).unwrap(),
+                RAM_BASE + 4,
+                "{label}/lcofi_m: mepc must point to instruction right after FENCE"
+            );
+            let ms = fc.state().csr.read_as_machine(machine::MSTATUS).unwrap();
+            assert_eq!(
+                (ms >> 11) & 0x3,
+                priv_mode as u64,
+                "{label}/lcofi_m: mstatus.MPP mismatch"
+            );
+            assert_eq!(
+                (ms & mstatus::MPV) != 0,
+                v,
+                "{label}/lcofi_m: mstatus.MPV mismatch"
+            );
+        }
+
+        // Case D: immediate LCOFI delivery when delegated (mideleg.LCOFI = 1, hideleg = 0)
+        //   - From M: delegated LCOFI is masked (does NOT trap; falls through to stop_pc)
+        //   - From S (V=0, SIE=1), U (V=0), VS (V=1), VU (V=1): traps to HS-mode (stvec) with V=0
+        {
+            let mstatus_val = if priv_mode == PrivilegeMode::Supervisor && !v {
+                mstatus::SIE
+            } else if priv_mode == PrivilegeMode::Machine {
+                mstatus::MIE
+            } else {
+                0
+            };
+            let expect_hs_trap = priv_mode != PrivilegeMode::Machine;
+            let stop = if expect_hs_trap {
+                stvec_pc
+            } else {
+                fallthrough_stop
+            };
+            let (mut fc, fram) = new_rva23s64_core(&prog);
+            let (mut sc, sram) = new_rva23s64_core(&prog);
+            for c in [&mut fc, &mut sc] {
+                configure_mode_core(
+                    c,
+                    priv_mode,
+                    v,
+                    0b101,
+                    mhpmevent::EVENT_FENCE,
+                    u64::MAX,
+                    LCOFI_BIT,
+                    LCOFI_BIT,
+                    mstatus_val,
+                );
+            }
+            let (turns, _, fc, _) = run_fast_and_slow(fc, fram, sc, sram, 20, stop);
+            if expect_hs_trap {
+                assert_eq!(turns, 2, "{label}/lcofi_hs: must trap right after FENCE");
+                assert_eq!(fc.state().pc, stvec_pc, "{label}/lcofi_hs: pc");
+                assert_eq!(
+                    fc.state().privilege,
+                    PrivilegeMode::Supervisor,
+                    "{label}/lcofi_hs: priv"
+                );
+                assert!(
+                    !fc.state().virtualized,
+                    "{label}/lcofi_hs: V must clear on HS trap"
+                );
+                assert_eq!(
+                    fc.state().csr.read_as_machine(supervisor::SCAUSE).unwrap(),
+                    lcofi_cause,
+                    "{label}/lcofi_hs: scause"
+                );
+                assert_eq!(
+                    fc.state().csr.read_as_machine(supervisor::SEPC).unwrap(),
+                    RAM_BASE + 4,
+                    "{label}/lcofi_hs: sepc must point to instruction right after FENCE"
+                );
+                let ss = fc.state().csr.read_as_machine(supervisor::SSTATUS).unwrap();
+                assert_eq!(
+                    (ss & mstatus::SPP) != 0,
+                    priv_mode == PrivilegeMode::Supervisor,
+                    "{label}/lcofi_hs: sstatus.SPP mismatch"
+                );
+                let hs = fc.state().csr.read_as_machine(hypervisor::HSTATUS).unwrap();
+                assert_eq!(
+                    (hs & (1u64 << 7)) != 0,
+                    v,
+                    "{label}/lcofi_hs: hstatus.SPV mismatch"
+                );
+            } else {
+                assert_eq!(
+                    fc.state().pc,
+                    fallthrough_stop,
+                    "{label}/lcofi_hs: M must fall through"
+                );
+                assert_eq!(
+                    fc.state().csr.read_as_machine(machine::MIP).unwrap() & LCOFI_BIT,
+                    LCOFI_BIT,
+                    "{label}/lcofi_hs: LCOFIP must still latch in M"
+                );
+            }
+        }
     }
 }
 
@@ -661,12 +966,16 @@ fn m6b_pmp_overlapping_partial_locked_width_crossing_and_epoch_parity() {
     let stop_pc = RAM_BASE + (code.len() * 4) as u64;
     code.push(ebreak());
     code.push(jal(0, 0));
+    let post_pmp_pc = RAM_BASE + (code.len() * 4) as u64;
+    code.push(ld(31, 23, 0)); // super_pa + 0x2000: previously warmed & allowed, now DENIED by PMP!
+    code.push(ebreak());
+    code.push(jal(0, 0));
 
     let (mut fc, fram) = new_rva23s64_core(&code);
     let (mut sc, sram) = new_rva23s64_core(&code);
     fc.set_svadu(true);
     sc.set_svadu(true);
-    let (_, stats, fc, _) = run_fast_and_slow(fc, fram, sc, sram, 500, stop_pc);
+    let (_, stats, fc, sc) = run_fast_and_slow(fc, fram.clone(), sc, sram.clone(), 500, stop_pc);
     assert!(
         stats.execution.fast_retired_instructions_v0 >= 10,
         "expected fast retirements with overlapping PMP: {:?}",
@@ -685,14 +994,41 @@ fn m6b_pmp_overlapping_partial_locked_width_crossing_and_epoch_parity() {
         "CY|IR must not reject"
     );
 
-    // Dynamic PMP epoch bump invalidates cached block spans.
+    // Dynamic PMP epoch bump invalidates cached block spans and causes a subsequent
+    // access through the previously warmed configuration to observe the new denial
+    // identically to single-step.
     let pre_epoch = fc.state().csr.pmp_epoch();
+    let new_pmpaddr3 = napot_addr(RAM_BASE, 2 * 1024 * 1024);
     let mut fc = fc;
-    fc.state_mut()
-        .csr
-        .write_as_machine(machine::PMPADDR0 + 3, napot_addr(RAM_BASE, 2 * 1024 * 1024))
-        .unwrap();
+    let mut sc = sc;
+    fc.enable_fast_stats();
+    for core in [&mut fc, &mut sc] {
+        core.state_mut()
+            .csr
+            .write_as_machine(machine::PMPADDR0 + 3, new_pmpaddr3)
+            .unwrap();
+        core.state_mut().pc = post_pmp_pc;
+        core.state_mut().regs[20] = 0;
+        core.state_mut().regs[21] = 0;
+        core.state_mut().regs[31] = 0;
+    }
     assert_ne!(fc.state().csr.pmp_epoch(), pre_epoch);
+    let (_, post_stats, fc, _) = run_fast_and_slow(fc, fram, sc, sram, 32, post_pmp_pc + 4);
+    assert_eq!(
+        fc.state().regs[20],
+        1,
+        "previously warmed super_pa+0x2000 load must fault after PMP epoch bump"
+    );
+    assert_eq!(
+        fc.state().regs[21],
+        5,
+        "expected Load Access Fault (mcause=5) after shrinking PMP entry 3"
+    );
+    assert!(
+        post_stats.block_cache_invalidations.pmp_epoch_mismatch >= 1,
+        "expected pmp_epoch_mismatch invalidation: {:?}",
+        post_stats.block_cache_invalidations
+    );
 }
 
 #[test]
@@ -1037,4 +1373,208 @@ fn m6b_pmp_deny_bailout_records_reason() {
         hypervisor::HSTATUS,
         virtualization::VSSTATUS,
     );
+}
+
+#[test]
+fn m6b_pt_page_at_end_of_ram_tail_store_does_not_attribute_pmp_clip() {
+    // Regression probe: root PT page at RAM_BASE + 0x3fe000, stores at RAM_BASE + 0x3ff000
+    // and RAM_BASE + 0x3ff008 inside a 1 GiB leaf under an allow-all PMP entry.
+    // SoftwareTlb::clean_store_subrange() narrows the store mini-TLB span to the 4 KiB
+    // tail page, which MUST NOT be falsely counted as pmp.superpage_4k_span_clips or
+    // pmp.mini_tlb_4k_inserts.
+    let s_off = 0x200u64;
+    let root_pa = RAM_BASE + 0x3f_e000;
+    let tail_pa = RAM_BASE + 0x3f_f000;
+
+    let mut code: Vec<u32> = Vec::new();
+    push_li64(&mut code, 5, ALLOW_ALL_NAPOT);
+    code.push(csrw(machine::PMPADDR0, 5));
+    code.push(addi(5, 0, 0x1F));
+    code.push(csrw(machine::PMPCFG0, 5));
+    push_li64(&mut code, 10, root_pa);
+    push_li64(
+        &mut code,
+        5,
+        ((RAM_BASE >> 12) << 10) | flags::V | flags::R | flags::W | flags::X | flags::A | flags::D,
+    );
+    code.push(sd(5, 10, 2 * 8));
+    push_li64(&mut code, 5, (SATP_MODE_SV39 << 60) | (root_pa >> 12));
+    code.push(csrw(supervisor::SATP, 5));
+    code.push(sfence_vma());
+    code.push(addi(5, 0, 0b101));
+    code.push(csrw(machine::MCOUNTINHIBIT, 5));
+    push_li64(&mut code, 5, 1u64 << 11);
+    code.push(csrw(machine::MSTATUS, 5));
+    push_li64(&mut code, 5, RAM_BASE + s_off);
+    code.push(csrw(machine::MEPC, 5));
+    code.push(mret());
+
+    assert!(code.len() * 4 <= s_off as usize);
+    code.resize(s_off as usize / 4, addi(0, 0, 0));
+    push_li64(&mut code, 11, tail_pa);
+    code.push(addi(12, 0, 0x123));
+    code.push(addi(13, 0, 0x456));
+    code.push(sd(12, 11, 0));
+    code.push(sd(13, 11, 8));
+    code.push(ld(14, 11, 0));
+    code.push(ld(15, 11, 8));
+    let stop_pc = RAM_BASE + (code.len() * 4) as u64;
+    code.push(ebreak());
+    code.push(jal(0, 0));
+
+    let (fc, fram) = new_rva23s64_core(&code);
+    let (sc, sram) = new_rva23s64_core(&code);
+    let (_, stats, fc, _) = run_fast_and_slow(fc, fram, sc, sram, 200, stop_pc);
+    assert_eq!(fc.state().regs[14], 0x123);
+    assert_eq!(fc.state().regs[15], 0x456);
+    assert_eq!(
+        stats.pmp.superpage_4k_span_clips, 0,
+        "PT-page-tracked 4 KiB tail under allow-all PMP must not increment superpage_4k_span_clips: {:?}",
+        stats.pmp
+    );
+    assert_eq!(
+        stats.pmp.mini_tlb_4k_inserts, 0,
+        "PT-page-tracked 4 KiB tail under allow-all PMP must not increment mini_tlb_4k_inserts: {:?}",
+        stats.pmp
+    );
+}
+
+#[test]
+fn m6b_owned_machine_mtime_and_cycle_parity() {
+    // Machine-level modeled-time (`mtime`) and turn-count parity via `OwnedMachine`
+    // for RVA23S64 V=0 with mcountinhibit.CY|IR and uniform allow-all PMP.
+    let tohost_pa = RAM_BASE + 0x1f_f000;
+    let s_off = 0x200u64;
+    let root_pa = RAM_BASE + 0x2000;
+    let data_pa = RAM_BASE + 0x5000;
+
+    let mut code: Vec<u32> = Vec::new();
+    push_li64(&mut code, 5, ALLOW_ALL_NAPOT);
+    code.push(csrw(machine::PMPADDR0, 5));
+    code.push(addi(5, 0, 0x1F));
+    code.push(csrw(machine::PMPCFG0, 5));
+    push_li64(&mut code, 10, root_pa);
+    push_li64(
+        &mut code,
+        5,
+        ((RAM_BASE >> 12) << 10) | flags::V | flags::R | flags::W | flags::X | flags::A | flags::D,
+    );
+    code.push(sd(5, 10, 2 * 8));
+    push_li64(&mut code, 5, (SATP_MODE_SV39 << 60) | (root_pa >> 12));
+    code.push(csrw(supervisor::SATP, 5));
+    code.push(sfence_vma());
+    code.push(addi(5, 0, 0b101));
+    code.push(csrw(machine::MCOUNTINHIBIT, 5));
+    push_li64(&mut code, 5, 1u64 << 11);
+    code.push(csrw(machine::MSTATUS, 5));
+    push_li64(&mut code, 5, RAM_BASE + s_off);
+    code.push(csrw(machine::MEPC, 5));
+    code.push(mret());
+
+    assert!(code.len() * 4 <= s_off as usize);
+    code.resize(s_off as usize / 4, addi(0, 0, 0));
+    push_li64(&mut code, 11, data_pa);
+    code.push(addi(6, 0, 16));
+    code.push(addi(7, 7, 3));
+    code.push(sd(7, 11, 0));
+    code.push(addi(6, 6, -1));
+    // bne x6, x0, -12
+    code.push(enc_b_local(-12, 0, 6, 1));
+    push_li64(&mut code, 28, tohost_pa);
+    code.push(addi(29, 0, 1));
+    code.push(sd(29, 28, 0));
+    code.push(jal(0, 0));
+
+    let mut bytes = vec![0u8; 2 * 1024 * 1024];
+    for (i, &w) in code.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let image =
+        std::sync::Arc::new(LoadImage::from_raw_binary(RAM_BASE, RAM_BASE, &bytes).unwrap());
+    let mut cfg = MachineConfig::new(PlatformKind::Native);
+    cfg.isa = IsaProfile::Rva23S64;
+    cfg.pmp_entries = Some(PmpEntries::Sixteen);
+    cfg.ram_size_override = Some(2 * 1024 * 1024);
+    cfg.tohost_override = Some(tohost_pa);
+
+    let mut fast_m = OwnedMachine::new(cfg.clone(), image.clone()).unwrap();
+    fast_m.select_signal(tohost_pa);
+    let mut slow_m = OwnedMachine::new(cfg, image).unwrap();
+    slow_m.select_signal(tohost_pa);
+
+    let mut fast_turns = 0u64;
+    let mut fast_executed = 0u64;
+    for _ in 0..500 {
+        let batch = fast_m.run_fast_batch(2048, tohost_pa).unwrap();
+        if batch.outcome.executed > 0 {
+            fast_turns += batch.outcome.executed;
+            fast_executed += batch.outcome.executed;
+            if batch.outcome.hit_tohost {
+                break;
+            }
+            continue;
+        }
+        let _turn = fast_m.step(false).unwrap();
+        fast_turns += 1;
+        if fast_m
+            .memory()
+            .lock()
+            .unwrap()
+            .read_dword(tohost_pa - RAM_BASE)
+            .unwrap()
+            != 0
+        {
+            break;
+        }
+    }
+
+    let mut slow_turns = 0u64;
+    for _ in 0..500 {
+        let _ = slow_m.step(false).unwrap();
+        slow_turns += 1;
+        if slow_m
+            .memory()
+            .lock()
+            .unwrap()
+            .read_dword(tohost_pa - RAM_BASE)
+            .unwrap()
+            != 0
+        {
+            break;
+        }
+    }
+
+    assert!(
+        fast_executed > 50,
+        "expected fast batch execution in OwnedMachine: {fast_executed}"
+    );
+    assert_eq!(fast_turns, slow_turns, "OwnedMachine turn count mismatch");
+    assert_eq!(
+        fast_m.platform_mtime().unwrap(),
+        slow_m.platform_mtime().unwrap(),
+        "Machine-level modeled time (mtime) mismatch"
+    );
+    let fg = fast_m.memory();
+    let sg = slow_m.memory();
+    let fg = fg.lock().unwrap();
+    let sg = sg.lock().unwrap();
+    for off in (0..2 * 1024 * 1024u64).step_by(8) {
+        assert_eq!(
+            fg.read_dword(off).unwrap(),
+            sg.read_dword(off).unwrap(),
+            "OwnedMachine RAM mismatch at offset {off:#x}"
+        );
+    }
+}
+
+fn enc_b_local(off: i32, rs2: u32, rs1: u32, funct3: u32) -> u32 {
+    let u = (off as u32) & 0x1FFF;
+    (((u >> 12) & 1) << 31)
+        | (((u >> 5) & 0x3F) << 25)
+        | (rs2 << 20)
+        | (rs1 << 15)
+        | (funct3 << 12)
+        | (((u >> 1) & 0xF) << 8)
+        | (((u >> 11) & 1) << 7)
+        | 0x63
 }

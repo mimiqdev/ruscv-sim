@@ -1334,8 +1334,9 @@ fn slow_translate_fetch<const DIAG: bool>(
                     return None;
                 };
                 let span_len = (span_hi_incl - span_lo) + 1;
+                let pmp_narrowed = span_lo > clip_lo || span_hi_incl < clip_hi_incl;
                 if let Some(s) = stats {
-                    if span_len == 4096 {
+                    if pmp_narrowed && span_len == 4096 {
                         s.pmp.mini_tlb_4k_inserts += 1;
                         if hit.page_shift > 12 {
                             s.pmp.superpage_4k_span_clips += 1;
@@ -1617,8 +1618,9 @@ fn slow_translate_load<const DIAG: bool>(
                     return None;
                 };
                 let span_len = (span.1 - span.0) + 1;
+                let pmp_narrowed = span.0 > clip_lo || span.1 < clip_hi_incl;
                 if let Some(s) = stats {
-                    if span_len == 4096 {
+                    if pmp_narrowed && span_len == 4096 {
                         s.pmp.mini_tlb_4k_inserts += 1;
                         if hit.page_shift > 12 {
                             s.pmp.superpage_4k_span_clips += 1;
@@ -1739,6 +1741,16 @@ fn slow_translate_store<const DIAG: bool>(
                     }
                     return None;
                 };
+                let pmp_span_len = (span.1 - span.0) + 1;
+                let pmp_narrowed = span.0 > clip_lo || span.1 < clip_hi_incl;
+                if pmp_narrowed && pmp_span_len == 4096 {
+                    if let Some(s) = stats {
+                        s.pmp.mini_tlb_4k_inserts += 1;
+                        if hit.page_shift > 12 {
+                            s.pmp.superpage_4k_span_clips += 1;
+                        }
+                    }
+                }
                 span
             } else {
                 (clip_lo, clip_hi_incl)
@@ -1747,14 +1759,6 @@ fn slow_translate_store<const DIAG: bool>(
                 tlb_ref.clean_store_subrange(pmp_lo, pmp_hi_incl, pa_page)
             {
                 let span_len = (clean_hi_incl - clean_lo) + 1;
-                if pmp_bank.is_some() && span_len == 4096 {
-                    if let Some(s) = stats {
-                        s.pmp.mini_tlb_4k_inserts += 1;
-                        if hit.page_shift > 12 {
-                            s.pmp.superpage_4k_span_clips += 1;
-                        }
-                    }
-                }
                 store_mini[1] = store_mini[0];
                 store_mini[0] = MiniTlbEntry {
                     va_base: va_base + (clean_lo - pa_base),
