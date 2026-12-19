@@ -111,7 +111,7 @@ Build the cached artifacts inside the development container (pass `-w /tmp` when
 
 ### Observed KVM Host & Guest Run (2026-12-19, Linux x86-64 release build)
 
-Host cycles and wall time are recorded as **observation only**, with no performance claim (single-vCPU guest, `V = 1` fast-batch exclusion retained per `docs/dev-plan.md` §3):
+Host cycles and wall time are recorded as **observation only**, with no performance claim (single-vCPU guest, recorded under Milestone 5 with the M4-A `V = 1` fast-batch exclusion active):
 
 - **Host OpenSBI**: `Boot HART Base ISA          : rv64imafdcvh`
 - **Host KVM init**:
