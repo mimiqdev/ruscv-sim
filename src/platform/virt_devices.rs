@@ -10,7 +10,7 @@ use crate::physical::{
     AtomicAccessKind, AtomicBackendResult, AtomicRequest, AtomicResponse, PhysicalAccessKind,
     PhysicalBackendError, PhysicalResponseBytes, PhysicalTargetRejectionReason, PhysicalWidth,
 };
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::bus::{
@@ -407,11 +407,11 @@ impl MmioDevice for PlicDevice {
 
 /// Simulator-only level word for PLIC source 1 at `0x4000_0000`.
 pub(crate) struct PlicGatewayDevice {
-    levels: Arc<AtomicU32>,
+    levels: Arc<AtomicU64>,
 }
 
 impl PlicGatewayDevice {
-    pub(crate) fn new(levels: Arc<AtomicU32>) -> Self {
+    pub(crate) fn new(levels: Arc<AtomicU64>) -> Self {
         Self { levels }
     }
 }
@@ -489,9 +489,9 @@ impl MmioDevice for PlicGatewayDevice {
         let high = u32::from_le_bytes(raw) & 1 != 0;
         let mut cur = self.levels.load(Ordering::Relaxed);
         if high {
-            cur |= 1u32 << 1;
+            cur |= 1u64 << 1;
         } else {
-            cur &= !(1u32 << 1);
+            cur &= !(1u64 << 1);
         }
         self.levels.store(cur, Ordering::Relaxed);
         Ok(())

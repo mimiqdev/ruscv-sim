@@ -155,9 +155,17 @@ fn source_audit_standard_facades_have_no_core_composition_invocation_or_effect_r
         }
     }
     let shared = std::fs::read_to_string("src/machine/mod.rs").unwrap();
+    let smp = std::fs::read_to_string("src/machine/smp.rs").unwrap();
     let owned = std::fs::read_to_string("src/machine/owned.rs").unwrap();
     assert_eq!(
-        shared.matches("self.core.step_transition(observe)").count(),
+        shared
+            .matches("self.harts[0].core.step_transition(observe)")
+            .count(),
+        1
+    );
+    assert_eq!(
+        smp.matches("self.harts[idx].core.step_transition(observe)")
+            .count(),
         1
     );
     assert!(shared.contains("installed.turn(lease, observe, true, true)"));

@@ -396,6 +396,11 @@ impl DebugModule {
         self.sba.complete(result);
     }
 
+    /// Returns `true` when an SBA transaction is staged or in flight.
+    pub(crate) fn has_pending_sba(&self) -> bool {
+        self.sba.pending.is_some()
+    }
+
     /// Reject the staged system bus access the Machine has not handed out.
     /// Called when a reset request stops new grants (contract D9); the
     /// request never reached a target, so dropping it commits nothing.

@@ -69,6 +69,13 @@ pub trait MemoryInterface {
     fn size(&self) -> usize;
 }
 
+/// Maximum number of harts supported in one SMP [`crate::machine::Machine`] (ADR-0006 §2.1).
+pub const MAX_SMP_HARTS: usize = 32;
+
+/// Number of 32-bit storage-page slots in the circular [`DirtyPageLog`] (4 KiB).
+pub(crate) const DIRTY_LOG_SLOTS: usize = 1024;
+const DIRTY_LOG_MASK: usize = DIRTY_LOG_SLOTS - 1;
+
 /// Sentinel token reserved for invalid/never-issued reservation snapshots.
 const INVALID_RESERVATION_TOKEN: u64 = 0;
 
@@ -81,6 +88,130 @@ const fn watch_bloom_index(line: u64) -> usize {
     (line.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize
 }
 
+/// Snapshot cursor for incremental cross-hart [`DirtyPageLog`] synchronization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct DirtyLogCursor {
+    pub(crate) write_gen: u64,
+    pub(crate) dirty_seq: u64,
+    pub(crate) bulk_gen: u64,
+}
+
+/// Borrowed view returned by [`SimpleMemory::sync_dirty_log`].
+pub(crate) enum DirtyLogSync<'a> {
+    /// No RAM writes occurred since the consumer's cursor.
+    Clean,
+    /// Incremental storage-page indices (`(offset >> 12) as u32`) covering `start_seq..end_seq`.
+    Pages {
+        new_cursor: DirtyLogCursor,
+        ring: &'a [u32; DIRTY_LOG_SLOTS],
+        start_seq: u64,
+        end_seq: u64,
+    },
+    /// Ring overflow, bulk DMA/`load_program`, or sequence rollover requires full invalidation.
+    FullInvalidate { new_cursor: DirtyLogCursor },
+}
+
+/// Bounded circular dirty-page log for multi-hart `FastBlockCache` and `SoftwareTlb`
+/// coherence (ADR-0006 §4.3). Disabled when `num_harts == 1` for zero single-hart overhead.
+#[derive(Debug, Default)]
+struct DirtyPageLog {
+    enabled: bool,
+    ring: Option<Box<[u32; DIRTY_LOG_SLOTS]>>,
+    seq: u64,
+    bulk_invalidate_gen: u64,
+}
+
+impl DirtyPageLog {
+    fn enable(&mut self) {
+        if !self.enabled {
+            self.enabled = true;
+            self.ring = Some(Box::new([0u32; DIRTY_LOG_SLOTS]));
+        }
+    }
+
+    #[inline(always)]
+    fn push_page(&mut self, page: u32) {
+        if self.seq == u64::MAX {
+            self.bulk_invalidate_gen = self.bulk_invalidate_gen.wrapping_add(1);
+            self.seq = 0;
+            return;
+        }
+        let Some(ring) = self.ring.as_deref_mut() else {
+            self.bulk_invalidate_gen = self.bulk_invalidate_gen.wrapping_add(1);
+            return;
+        };
+        ring[(self.seq as usize) & DIRTY_LOG_MASK] = page;
+        self.seq += 1;
+    }
+
+    #[inline(always)]
+    fn record_span(&mut self, offset: u64, len: usize, last_page: &mut Option<u32>) {
+        if !self.enabled || len == 0 {
+            return;
+        }
+        let Some(end) = offset.checked_add(len as u64) else {
+            self.bulk_invalidate_gen = self.bulk_invalidate_gen.wrapping_add(1);
+            *last_page = None;
+            return;
+        };
+        let first_page = offset >> 12;
+        let last_page_idx = (end - 1) >> 12;
+        if last_page_idx > u64::from(u32::MAX) || last_page_idx - first_page >= 4 {
+            self.bulk_invalidate_gen = self.bulk_invalidate_gen.wrapping_add(1);
+            *last_page = None;
+            return;
+        }
+        for page in first_page..=last_page_idx {
+            let page_u32 = page as u32;
+            if *last_page == Some(page_u32) {
+                continue;
+            }
+            self.push_page(page_u32);
+            *last_page = Some(page_u32);
+        }
+    }
+
+    fn bump_bulk_invalidate(&mut self) {
+        if self.enabled {
+            self.bulk_invalidate_gen = self.bulk_invalidate_gen.wrapping_add(1);
+        }
+    }
+
+    fn sync_since<'a>(
+        &'a self,
+        cursor: DirtyLogCursor,
+        current_write_gen: u64,
+    ) -> DirtyLogSync<'a> {
+        let new_cursor = DirtyLogCursor {
+            write_gen: current_write_gen,
+            dirty_seq: self.seq,
+            bulk_gen: self.bulk_invalidate_gen,
+        };
+        if current_write_gen == cursor.write_gen {
+            return DirtyLogSync::Clean;
+        }
+        if !self.enabled {
+            return DirtyLogSync::FullInvalidate { new_cursor };
+        }
+        if cursor.bulk_gen != self.bulk_invalidate_gen
+            || current_write_gen < cursor.write_gen
+            || self.seq < cursor.dirty_seq
+            || (self.seq - cursor.dirty_seq) > DIRTY_LOG_SLOTS as u64
+        {
+            return DirtyLogSync::FullInvalidate { new_cursor };
+        }
+        let Some(ring) = self.ring.as_deref() else {
+            return DirtyLogSync::FullInvalidate { new_cursor };
+        };
+        DirtyLogSync::Pages {
+            new_cursor,
+            ring,
+            start_seq: cursor.dirty_seq,
+            end_seq: self.seq,
+        }
+    }
+}
+
 /// Per-span watch metadata tracked inside [`CommittedWriteBookkeeping`].
 #[derive(Debug, Clone, Copy)]
 struct WatchEntry {
@@ -88,6 +219,11 @@ struct WatchEntry {
     epoch: u64,
     refs: u64,
     overflowed: bool,
+    /// Bitmask of harts currently holding a live reference on this span (`0..32`).
+    owner_hart_mask: u32,
+    /// Per-hart reference count so consecutive same-span `LR` replacements never
+    /// clear the hart's ownership bit prematurely (ADR-0006 §4.2.2).
+    hart_refs: [u8; MAX_SMP_HARTS],
 }
 
 /// Byte-precise committed-write reservation bookkeeping for `SimpleMemory`
@@ -158,32 +294,42 @@ impl CommittedWriteBookkeeping {
     }
 
     /// Records one committed byte span `[offset, offset + len)` and invalidates
-    /// every active watched span overlapping it.
-    ///
-    /// An empty or wrapping span commits no bytes and invalidates nothing.
+    /// every active watched span overlapping it. Returns `true` iff any
+    /// invalidated watch was owned by a hart other than `writer_hart` (or any
+    /// watch at all when `writer_hart` is `None`).
     #[inline(always)]
-    fn commit(&mut self, offset: u64, len: usize) {
+    fn commit_by(&mut self, writer_hart: Option<u32>, offset: u64, len: usize) -> bool {
         if self.active.is_empty() || len == 0 {
-            return;
+            return false;
         }
         let Some(end) = offset.checked_add(len as u64) else {
-            return;
+            return false;
         };
         let line0 = offset >> 6;
         let line1 = (end - 1) >> 6;
         if line0 == line1 {
             if let Some(bloom) = self.watch_bloom.as_deref() {
                 if bloom[watch_bloom_index(line0)] == 0 {
-                    return;
+                    return false;
                 }
             }
         }
-        self.commit_slow(offset, end);
+        let removed_owners = self.commit_slow_by(offset, end);
+        let writer_bit = writer_hart
+            .filter(|&h| (h as usize) < MAX_SMP_HARTS)
+            .map_or(0u32, |h| 1u32 << h);
+        (removed_owners & !writer_bit) != 0
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    fn commit(&mut self, offset: u64, len: usize) {
+        let _ = self.commit_by(None, offset, len);
     }
 
     #[cold]
     #[inline(never)]
-    fn commit_slow(&mut self, offset: u64, end: u64) {
+    fn commit_slow_by(&mut self, offset: u64, end: u64) -> u32 {
         let lo = offset.saturating_sub(self.max_watch_len.saturating_sub(1));
         let mut stack_keys = [(0u64, 0u64); 8];
         let mut stack_len = 0usize;
@@ -199,12 +345,14 @@ impl CommittedWriteBookkeeping {
             }
         }
         if stack_len == 0 {
-            return;
+            return 0;
         }
+        let mut removed_owners = 0u32;
         let mut need_rebuild = false;
         let mut removed_max_len = false;
         let mut remove_span = |(start, span_end): (u64, u64)| {
-            if self.active.remove(&(start, span_end)).is_some() {
+            if let Some(entry) = self.active.remove(&(start, span_end)) {
+                removed_owners |= entry.owner_hart_mask;
                 if span_end - start == self.max_watch_len {
                     removed_max_len = true;
                 }
@@ -246,6 +394,7 @@ impl CommittedWriteBookkeeping {
                 self.max_watch_len = self.active.keys().map(|&(s, e)| e - s).max().unwrap_or(0);
             }
         }
+        removed_owners
     }
 
     #[inline(always)]
@@ -259,10 +408,12 @@ impl CommittedWriteBookkeeping {
         }
     }
 
-    /// Registers a watched span `[offset, offset + len)` and returns an opaque
-    /// `max(len, 2) * 8`-byte snapshot encoding the full 128-bit `(token, wrap_epoch)`.
-    fn snapshot(&mut self, offset: u64, len: usize) -> Vec<u8> {
+    /// Registers a watched span `[offset, offset + len)` owned by `hart_id`
+    /// and returns an opaque `max(len, 2) * 8`-byte snapshot encoding the full
+    /// 128-bit `(token, wrap_epoch)`.
+    fn snapshot_for_hart(&mut self, hart_id: u32, offset: u64, len: usize) -> Vec<u8> {
         let end = offset.checked_add(len as u64).unwrap_or(offset);
+        let h = hart_id as usize;
         let (token, epoch) = if len == 0 || end == offset {
             (INVALID_RESERVATION_TOKEN, 0)
         } else if let Some(existing) = self.active.get_mut(&(offset, end)) {
@@ -270,6 +421,14 @@ impl CommittedWriteBookkeeping {
                 existing.refs = next;
             } else {
                 existing.overflowed = true;
+            }
+            if h < MAX_SMP_HARTS {
+                if let Some(next_hr) = existing.hart_refs[h].checked_add(1) {
+                    existing.hart_refs[h] = next_hr;
+                } else {
+                    existing.overflowed = true;
+                }
+                existing.owner_hart_mask |= 1u32 << h;
             }
             (existing.token, existing.epoch)
         } else {
@@ -293,6 +452,13 @@ impl CommittedWriteBookkeeping {
                 bloom[idx] = bloom[idx].saturating_add(1);
             }
             self.max_watch_len = self.max_watch_len.max(end - offset);
+            let mut hart_refs = [0u8; MAX_SMP_HARTS];
+            let owner_hart_mask = if h < MAX_SMP_HARTS {
+                hart_refs[h] = 1;
+                1u32 << h
+            } else {
+                0
+            };
             self.active.insert(
                 (offset, end),
                 WatchEntry {
@@ -300,6 +466,8 @@ impl CommittedWriteBookkeeping {
                     epoch: pair.1,
                     refs: 1,
                     overflowed: false,
+                    owner_hart_mask,
+                    hart_refs,
                 },
             );
             pair
@@ -317,6 +485,11 @@ impl CommittedWriteBookkeeping {
             }
         }
         bytes
+    }
+
+    #[cfg(test)]
+    fn snapshot(&mut self, offset: u64, len: usize) -> Vec<u8> {
+        self.snapshot_for_hart(0, offset, len)
     }
 
     fn snapshot_matches(len: usize, snapshot: &[u8], live_token: u64, live_epoch: u64) -> bool {
@@ -355,23 +528,34 @@ impl CommittedWriteBookkeeping {
         true
     }
 
-    /// Releases one caller's hold on a previously issued reservation snapshot
-    /// (for example when the Hart replaces an `LR` with a new `LR` or discards
-    /// its reservation on a failed `SC`/reset). Only decrements/removes the
-    /// exact matching `(token, wrap_epoch)` watch so other callers' watches
-    /// remain intact.
-    fn release_snapshot(&mut self, offset: u64, len: usize, snapshot: &[u8]) {
+    /// Releases `hart_id`'s hold on a previously issued reservation snapshot.
+    /// Clears bit `hart_id` in `owner_hart_mask` only when `hart_refs[hart_id]`
+    /// reaches zero, keeping repeated same-span `LR` replacement exact.
+    fn release_snapshot_for_hart(
+        &mut self,
+        hart_id: u32,
+        offset: u64,
+        len: usize,
+        snapshot: &[u8],
+    ) {
         if len == 0 || snapshot.len() != Self::snapshot_byte_len(len) {
             return;
         }
         let Some(end) = offset.checked_add(len as u64) else {
             return;
         };
+        let h = hart_id as usize;
         let should_remove = match self.active.get_mut(&(offset, end)) {
             Some(entry) if Self::snapshot_matches(len, snapshot, entry.token, entry.epoch) => {
                 if entry.overflowed {
                     false
                 } else {
+                    if h < MAX_SMP_HARTS && entry.hart_refs[h] > 0 {
+                        entry.hart_refs[h] -= 1;
+                        if entry.hart_refs[h] == 0 {
+                            entry.owner_hart_mask &= !(1u32 << h);
+                        }
+                    }
                     entry.refs -= 1;
                     entry.refs == 0
                 }
@@ -408,6 +592,11 @@ impl CommittedWriteBookkeeping {
         }
     }
 
+    #[cfg(test)]
+    fn release_snapshot(&mut self, offset: u64, len: usize, snapshot: &[u8]) {
+        self.release_snapshot_for_hart(0, offset, len, snapshot);
+    }
+
     /// Returns `Ok(true)` when any committed write overlapped `[offset, offset + len)`
     /// since `snapshot` was captured, `Ok(false)` when the span is still intact,
     /// or `Err` when `snapshot` cannot describe the span.
@@ -438,15 +627,40 @@ impl CommittedWriteBookkeeping {
 }
 
 /// Concrete zero-vtable hook passed into fast-path batched execution so
-/// `finish_store!` inlines the O(1) bloom check directly without `dyn FnMut`.
+/// `finish_store!` inlines the O(1) bloom check and dirty-page log directly
+/// without `dyn FnMut`.
 pub(crate) struct FastWriteRecorder<'a> {
     bookkeeping: &'a mut CommittedWriteBookkeeping,
+    dirty_log: &'a mut DirtyPageLog,
+    initiator_hart: u32,
+    dirty_tracking: bool,
+    track_watches: bool,
+    invalidated_remote: bool,
+    last_page: Option<u32>,
 }
 
 impl FastWriteRecorder<'_> {
     #[inline(always)]
     pub(crate) fn record(&mut self, offset: u64, len: usize) {
-        self.bookkeeping.commit(offset, len);
+        let _ = self.record_and_check(offset, len);
+    }
+
+    /// Records a committed fast-path RAM write span and returns `true` when it
+    /// invalidated a remote hart's active `LR` reservation.
+    #[inline(always)]
+    pub(crate) fn record_and_check(&mut self, offset: u64, len: usize) -> bool {
+        if self.dirty_tracking {
+            self.dirty_log.record_span(offset, len, &mut self.last_page);
+        }
+        if self.track_watches
+            && self
+                .bookkeeping
+                .commit_by(Some(self.initiator_hart), offset, len)
+        {
+            self.invalidated_remote = true;
+            return true;
+        }
+        false
     }
 }
 
@@ -462,6 +676,12 @@ struct MemoryStorage {
     data: Vec<u8>,
     /// Committed-write bookkeeping covering the same byte offsets.
     bookkeeping: CommittedWriteBookkeeping,
+    /// Circular 4 KiB dirty-page log (enabled when `num_harts > 1`).
+    dirty_log: DirtyPageLog,
+    /// Latched when a guest-hart slow-path RAM write invalidated a remote hart's
+    /// active `LR` reservation during the current turn. Cleared by `Machine`
+    /// at turn end (and discarded after boundary-time DMA / Debug SBA writes).
+    remote_reservation_invalidated: bool,
 }
 
 /// The result of an atomic load-reserved critical section: the exact old span
@@ -518,6 +738,8 @@ impl SimpleMemory {
             storage: RwLock::new(MemoryStorage {
                 data,
                 bookkeeping: CommittedWriteBookkeeping::default(),
+                dirty_log: DirtyPageLog::default(),
+                remote_reservation_invalidated: false,
             }),
             size,
             write_generation: Arc::new(AtomicU64::new(0)),
@@ -536,6 +758,8 @@ impl SimpleMemory {
             storage: RwLock::new(MemoryStorage {
                 data,
                 bookkeeping: CommittedWriteBookkeeping::default(),
+                dirty_log: DirtyPageLog::default(),
+                remote_reservation_invalidated: false,
             }),
             size,
             write_generation: Arc::new(AtomicU64::new(0)),
@@ -547,10 +771,102 @@ impl SimpleMemory {
         self.write_generation.load(Ordering::Acquire)
     }
 
+    /// Enables the unconditional 1,024-slot circular [`DirtyPageLog`] (used when
+    /// `num_harts > 1`). Remains disabled when `num_harts == 1` for zero overhead.
+    pub(crate) fn enable_dirty_log(&self) {
+        self.storage.write().unwrap().dirty_log.enable();
+    }
+
+    /// Returns the current `(write_gen, dirty_seq, bulk_gen)` cursor.
+    #[cfg(test)]
+    pub(crate) fn dirty_log_cursor(&self) -> DirtyLogCursor {
+        let storage = self.storage.read().unwrap();
+        let write_gen = self.write_generation.load(Ordering::Acquire);
+        DirtyLogCursor {
+            write_gen,
+            dirty_seq: storage.dirty_log.seq,
+            bulk_gen: storage.dirty_log.bulk_invalidate_gen,
+        }
+    }
+
+    /// Inspects [`DirtyPageLog`] entries recorded since `cursor` under a single read lock.
+    pub(crate) fn sync_dirty_log<R>(
+        &self,
+        cursor: DirtyLogCursor,
+        f: impl FnOnce(DirtyLogSync<'_>) -> R,
+    ) -> R {
+        let storage = self.storage.read().unwrap();
+        let current_write_gen = self.write_generation.load(Ordering::Acquire);
+        f(storage.dirty_log.sync_since(cursor, current_write_gen))
+    }
+
+    /// Drains and returns whether a guest-hart slow-path RAM write invalidated
+    /// a remote hart's active `LR` reservation.
+    pub(crate) fn take_remote_reservation_invalidated(&self) -> bool {
+        let mut storage = self.storage.write().unwrap();
+        std::mem::take(&mut storage.remote_reservation_invalidated)
+    }
+
+    /// Clears any latched remote-reservation invalidation flag (used after
+    /// boundary-time `on_time` DMA or Debug `SBA` writes per ADR-0006 §4.2.3).
+    pub(crate) fn clear_remote_reservation_invalidated(&self) {
+        self.storage.write().unwrap().remote_reservation_invalidated = false;
+    }
+
     /// Returns a shared handle to the monotonic committed-write generation
     /// counter for lock-free coherence checks (e.g., Hart software TLB).
     pub(crate) fn write_generation_counter(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.write_generation)
+    }
+
+    /// Runs `f` with exclusive access to the raw backing slice and a
+    /// bookkeeping + dirty-page commit hook for fast-path batched execution.
+    ///
+    /// Returns `(result, invalidated_remote_reservation, pre_cursor, post_cursor)`.
+    pub(crate) fn with_fast_slice_for_hart<R>(
+        &self,
+        initiator_hart: u32,
+        f: impl FnOnce(&mut [u8], bool, DirtyLogCursor, &mut FastWriteRecorder<'_>) -> (R, bool),
+    ) -> (R, bool, DirtyLogCursor, DirtyLogCursor) {
+        let mut storage = self.storage.write().unwrap();
+        let write_gen = self.write_generation.load(Ordering::Acquire);
+        let MemoryStorage {
+            data,
+            bookkeeping,
+            dirty_log,
+            ..
+        } = &mut *storage;
+        let pre_cursor = DirtyLogCursor {
+            write_gen,
+            dirty_seq: dirty_log.seq,
+            bulk_gen: dirty_log.bulk_invalidate_gen,
+        };
+        let dirty_tracking = dirty_log.enabled;
+        let track_watches = bookkeeping.has_active_watches();
+        let track_any = dirty_tracking || track_watches;
+        let mut recorder = FastWriteRecorder {
+            bookkeeping,
+            dirty_log,
+            initiator_hart,
+            dirty_tracking,
+            track_watches,
+            invalidated_remote: false,
+            last_page: None,
+        };
+        let (result, wrote_ram) = f(data, track_any, pre_cursor, &mut recorder);
+        let invalidated_remote = recorder.invalidated_remote;
+        let post_write_gen = if wrote_ram {
+            self.write_generation.fetch_add(1, Ordering::Release);
+            write_gen.wrapping_add(1)
+        } else {
+            write_gen
+        };
+        let post_cursor = DirtyLogCursor {
+            write_gen: post_write_gen,
+            dirty_seq: storage.dirty_log.seq,
+            bulk_gen: storage.dirty_log.bulk_invalidate_gen,
+        };
+        (result, invalidated_remote, pre_cursor, post_cursor)
     }
 
     /// Runs `f` with exclusive access to the raw backing slice and a
@@ -564,10 +880,25 @@ impl SimpleMemory {
     ) -> R {
         let mut storage = self.storage.write().unwrap();
         let write_gen = self.write_generation.load(Ordering::Acquire);
-        let MemoryStorage { data, bookkeeping } = &mut *storage;
-        let track = bookkeeping.has_active_watches();
-        let mut recorder = FastWriteRecorder { bookkeeping };
-        let (result, wrote_ram) = f(data, track, write_gen, &mut recorder);
+        let MemoryStorage {
+            data,
+            bookkeeping,
+            dirty_log,
+            ..
+        } = &mut *storage;
+        let dirty_tracking = dirty_log.enabled;
+        let track_watches = bookkeeping.has_active_watches();
+        let track_any = dirty_tracking || track_watches;
+        let mut recorder = FastWriteRecorder {
+            bookkeeping,
+            dirty_log,
+            initiator_hart: 0,
+            dirty_tracking,
+            track_watches,
+            invalidated_remote: false,
+            last_page: None,
+        };
+        let (result, wrote_ram) = f(data, track_any, write_gen, &mut recorder);
         if wrote_ram {
             self.write_generation.fetch_add(1, Ordering::Release);
         }
@@ -575,9 +906,25 @@ impl SimpleMemory {
     }
 
     #[inline]
-    fn record_commit(&self, storage: &mut MemoryStorage, offset: u64, len: usize) {
+    fn record_commit_by(
+        &self,
+        storage: &mut MemoryStorage,
+        writer_hart: Option<u32>,
+        offset: u64,
+        len: usize,
+    ) {
+        let mut last_page = None;
+        storage.dirty_log.record_span(offset, len, &mut last_page);
+        let remote = storage.bookkeeping.commit_by(writer_hart, offset, len);
+        if remote && writer_hart.is_some() {
+            storage.remote_reservation_invalidated = true;
+        }
         self.write_generation.fetch_add(1, Ordering::Release);
-        storage.bookkeeping.commit(offset, len);
+    }
+
+    #[inline]
+    fn record_commit(&self, storage: &mut MemoryStorage, offset: u64, len: usize) {
+        self.record_commit_by(storage, None, offset, len);
     }
 
     // Bounds precede alignment; retain the original guest offset in errors.
@@ -614,7 +961,9 @@ impl SimpleMemory {
             }
         }
         let committed = data.len().min(self.size);
-        self.record_commit(&mut storage, 0, committed);
+        storage.dirty_log.bump_bulk_invalidate();
+        let _ = storage.bookkeeping.commit_by(None, 0, committed);
+        self.write_generation.fetch_add(1, Ordering::Release);
     }
 
     /// Read one contiguous raw byte span without applying typed-access
@@ -656,6 +1005,17 @@ impl SimpleMemory {
     /// semantics remain owned by the existing executor helpers and are not
     /// changed by this target operation.
     pub fn write_bytes(&mut self, addr: u64, bytes: &[u8]) -> Result<(), MemoryError> {
+        self.write_bytes_by(None, addr, bytes)
+    }
+
+    /// Writes one contiguous raw byte span with explicit initiator provenance
+    /// (`Some(hart_id)` for guest-hart stores, `None` for DMA/SBA/host writes).
+    pub(crate) fn write_bytes_by(
+        &mut self,
+        writer_hart: Option<u32>,
+        addr: u64,
+        bytes: &[u8],
+    ) -> Result<(), MemoryError> {
         if !contains_range(0, self.size, addr, bytes.len()) {
             return Err(MemoryError::InvalidAddress(addr));
         }
@@ -665,7 +1025,7 @@ impl SimpleMemory {
             .ok_or(MemoryError::InvalidAddress(addr))?;
         let mut storage = self.storage.write().unwrap();
         storage.data[index..end].copy_from_slice(bytes);
-        self.record_commit(&mut storage, index as u64, bytes.len());
+        self.record_commit_by(&mut storage, writer_hart, index as u64, bytes.len());
         Ok(())
     }
 
@@ -685,6 +1045,17 @@ impl SimpleMemory {
     /// `width` bytes; violations are [`MemoryError::Protocol`] failures.
     pub fn atomic_rmw(
         &mut self,
+        offset: u64,
+        width: usize,
+        operand: &[u8],
+        transform: impl Fn(&[u8], &[u8]) -> [u8; 8],
+    ) -> Result<[u8; 8], MemoryError> {
+        self.atomic_rmw_by(Some(0), offset, width, operand, transform)
+    }
+
+    pub(crate) fn atomic_rmw_by(
+        &mut self,
+        writer_hart: Option<u32>,
         offset: u64,
         width: usize,
         operand: &[u8],
@@ -713,7 +1084,7 @@ impl SimpleMemory {
         old[..width].copy_from_slice(&storage.data[index..end]);
         let new = transform(&old[..width], operand);
         storage.data[index..end].copy_from_slice(&new[..width]);
-        self.record_commit(&mut storage, offset, width);
+        self.record_commit_by(&mut storage, writer_hart, offset, width);
         Ok(old)
     }
 
@@ -727,6 +1098,15 @@ impl SimpleMemory {
     /// representation.
     pub fn atomic_load_reserved(
         &self,
+        offset: u64,
+        width: usize,
+    ) -> Result<LoadReservedOutcome, MemoryError> {
+        self.atomic_load_reserved_by(0, offset, width)
+    }
+
+    pub(crate) fn atomic_load_reserved_by(
+        &self,
+        hart_id: u32,
         offset: u64,
         width: usize,
     ) -> Result<LoadReservedOutcome, MemoryError> {
@@ -746,7 +1126,9 @@ impl SimpleMemory {
         let mut storage = self.storage.write().unwrap();
         let mut old = [0u8; 8];
         old[..width].copy_from_slice(&storage.data[index..end]);
-        let snapshot = storage.bookkeeping.snapshot(offset, width);
+        let snapshot = storage
+            .bookkeeping
+            .snapshot_for_hart(hart_id, offset, width);
         Ok(LoadReservedOutcome {
             old_bytes: old,
             snapshot,
@@ -767,6 +1149,28 @@ impl SimpleMemory {
     /// conditional outcome.
     pub fn atomic_store_conditional(
         &mut self,
+        offset: u64,
+        width: usize,
+        payload: &[u8],
+        reserved_offset: u64,
+        reserved_width: usize,
+        snapshot: &[u8],
+    ) -> Result<bool, MemoryError> {
+        self.atomic_store_conditional_by(
+            0,
+            offset,
+            width,
+            payload,
+            reserved_offset,
+            reserved_width,
+            snapshot,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn atomic_store_conditional_by(
+        &mut self,
+        hart_id: u32,
         offset: u64,
         width: usize,
         payload: &[u8],
@@ -814,22 +1218,37 @@ impl SimpleMemory {
             return Ok(false);
         }
         storage.data[index..end].copy_from_slice(payload);
-        self.record_commit(&mut storage, offset, width);
+        self.record_commit_by(&mut storage, Some(hart_id), offset, width);
         Ok(true)
     }
 
     /// Releases one superseded or discarded reservation snapshot so its watch
     /// does not linger in `active` or keep fast-path store tracking enabled.
+    #[allow(dead_code)]
     pub(crate) fn release_reservation_snapshot(
         &self,
         reserved_offset: u64,
         reserved_width: usize,
         snapshot: &[u8],
     ) {
+        self.release_reservation_snapshot_for_hart(0, reserved_offset, reserved_width, snapshot);
+    }
+
+    /// Releases `hart_id`'s hold on a previously issued reservation snapshot.
+    pub(crate) fn release_reservation_snapshot_for_hart(
+        &self,
+        hart_id: u32,
+        reserved_offset: u64,
+        reserved_width: usize,
+        snapshot: &[u8],
+    ) {
         let mut storage = self.storage.write().unwrap();
-        storage
-            .bookkeeping
-            .release_snapshot(reserved_offset, reserved_width, snapshot);
+        storage.bookkeeping.release_snapshot_for_hart(
+            hart_id,
+            reserved_offset,
+            reserved_width,
+            snapshot,
+        );
     }
 
     /// Returns the number of live reservation watches currently tracked.

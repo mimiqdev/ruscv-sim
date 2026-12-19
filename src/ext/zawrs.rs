@@ -59,6 +59,10 @@ impl IsaExtension for ZawrsExtension {
         &self.descriptor
     }
 
+    fn yields_smp_slice(&self, _instr: ExtensionInstruction) -> bool {
+        true
+    }
+
     fn execute(
         &self,
         _instr: ExtensionInstruction,

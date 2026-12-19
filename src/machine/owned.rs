@@ -101,6 +101,14 @@ impl OwnedMachine {
             .expect("exclusive installed Machine")
     }
     #[cfg(test)]
+    pub(super) fn test_domain(&self) -> &Installed {
+        self.domain()
+    }
+    #[cfg(test)]
+    pub(super) fn test_domain_mut(&mut self) -> &mut Installed {
+        self.domain_mut()
+    }
+    #[cfg(test)]
     pub(crate) fn test_advance_idle_jump(&mut self, delta: u64) -> Result<u64, MachineError> {
         self.domain_mut().platform.advance_idle_jump(delta)
     }
@@ -110,61 +118,61 @@ impl OwnedMachine {
     }
     #[cfg(test)]
     pub(crate) fn test_can_run_fast_batch(&self) -> bool {
-        self.domain().core.can_run_fast_batch()
+        self.domain().harts[0].core.can_run_fast_batch()
     }
     pub(crate) fn state(&self) -> &CoreState {
-        self.domain().core.state()
+        self.domain().harts[0].core.state()
     }
     #[cfg(test)]
     pub(crate) fn max_paging_mode(&self) -> crate::isa::MaxPagingMode {
-        self.domain().core.max_paging_mode()
+        self.domain().harts[0].core.max_paging_mode()
     }
     #[cfg(test)]
     pub(crate) fn pmp_entries(&self) -> crate::isa::PmpEntries {
-        self.domain().core.pmp_entries()
+        self.domain().harts[0].core.pmp_entries()
     }
     #[cfg(test)]
     pub(crate) fn pointer_masking(&self) -> bool {
-        self.domain().core.pointer_masking()
+        self.domain().harts[0].core.pointer_masking()
     }
     #[cfg(test)]
     pub(crate) fn svinval(&self) -> bool {
-        self.domain().core.svinval()
+        self.domain().harts[0].core.svinval()
     }
     #[cfg(test)]
     pub(crate) fn svnapot(&self) -> bool {
-        self.domain().core.svnapot()
+        self.domain().harts[0].core.svnapot()
     }
     #[cfg(test)]
     pub(crate) fn ssstateen(&self) -> bool {
-        self.domain().core.ssstateen()
+        self.domain().harts[0].core.ssstateen()
     }
     #[cfg(test)]
     pub(crate) fn sscofpmf(&self) -> bool {
-        self.domain().core.sscofpmf()
+        self.domain().harts[0].core.sscofpmf()
     }
     #[cfg(test)]
     pub(crate) fn hypervisor(&self) -> bool {
-        self.domain().core.hypervisor()
+        self.domain().harts[0].core.hypervisor()
     }
     pub(crate) fn read_csr(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
-        self.domain().core.read_csr(addr)
+        self.domain().harts[0].core.read_csr(addr)
     }
     pub(crate) fn read_csr_as_machine(&self, addr: u16) -> Result<u64, crate::csr::CsrError> {
-        self.domain().core.read_csr_as_machine(addr)
+        self.domain().harts[0].core.read_csr_as_machine(addr)
     }
     pub(crate) fn write_csr(&mut self, addr: u16, value: u64) -> Result<(), crate::csr::CsrError> {
         self.quiesce()
             .expect("cannot edit failed/undrained Machine state");
-        let res = self.domain_mut().core.write_csr(addr, value);
+        let res = self.domain_mut().harts[0].core.write_csr(addr, value);
         let _ = self.admit();
         res
     }
     pub(crate) fn ext_states(&self) -> &[Box<dyn crate::ext::ExtensionState>] {
-        self.domain().core.ext_states()
+        self.domain().harts[0].core.ext_states()
     }
     pub(crate) fn ext_state(&self, index: usize) -> &dyn crate::ext::ExtensionState {
-        self.domain().core.ext_state(index)
+        self.domain().harts[0].core.ext_state(index)
     }
     pub(crate) fn memory(&self) -> &SharedMemory {
         &self.memory
@@ -199,16 +207,16 @@ impl OwnedMachine {
         self.domain().platform.transport_delay_femtoseconds()
     }
     pub(crate) fn set_verbose(&mut self, verbose: bool) {
-        self.domain_mut().core.set_verbose(verbose);
+        self.domain_mut().harts[0].core.set_verbose(verbose);
     }
     pub(crate) fn write_dcsr(&mut self, value: u64) -> u64 {
-        self.domain_mut().core.write_dcsr(value)
+        self.domain_mut().harts[0].core.write_dcsr(value)
     }
     pub(crate) fn dcsr(&self) -> u64 {
-        self.domain().core.dcsr()
+        self.domain().harts[0].core.dcsr()
     }
     pub(crate) fn dpc(&self) -> u64 {
-        self.domain().core.dpc()
+        self.domain().harts[0].core.dpc()
     }
     /// Virtual-time deadline for an idle jump (dev-plan D8 grant horizon).
     #[cfg(any(test, feature = "capi"))]
@@ -228,7 +236,7 @@ impl OwnedMachine {
             }
             .filter(|off| crate::memory::contains_range(0, ram_size, *off, 8));
             domain.platform.ram_tohost_offset = offset;
-            domain
+            domain.harts[0]
                 .core
                 .set_ram_tohost_window(offset.map(|off| base + off));
         }
@@ -244,7 +252,7 @@ impl OwnedMachine {
             self.edit_reservation = self.state().reservation.clone();
         }
         self.edited = true;
-        self.domain_mut().core.state_mut()
+        self.domain_mut().harts[0].core.state_mut()
     }
     pub(crate) fn admit(&self) -> Result<(), MachineError> {
         self.control.resume()
@@ -254,23 +262,23 @@ impl OwnedMachine {
     }
 
     pub(crate) fn enable_fast_stats(&mut self) {
-        self.domain_mut().core.enable_fast_stats();
+        self.domain_mut().harts[0].core.enable_fast_stats();
     }
 
     #[inline]
     pub(crate) fn has_fast_stats(&self) -> bool {
-        self.domain().core.has_fast_stats()
+        self.domain().harts[0].core.has_fast_stats()
     }
 
     #[inline]
     pub(crate) fn fast_stats_mut(&mut self) -> Option<&mut crate::core::fast_stats::FastPathStats> {
-        self.domain_mut().core.fast_stats_mut()
+        self.domain_mut().harts[0].core.fast_stats_mut()
     }
 
     pub(crate) fn take_fast_stats(
         &mut self,
     ) -> Option<Box<crate::core::fast_stats::FastPathStats>> {
-        self.domain_mut().core.take_fast_stats()
+        self.domain_mut().harts[0].core.take_fast_stats()
     }
 
     /// Batched native-RAM fast execution for observation-off, debugger-free
@@ -288,8 +296,13 @@ impl OwnedMachine {
         };
         if self.edited || max_steps == 0 || !self.domain().fast_batch_configured() {
             if self.has_fast_stats() {
-                if !self.edited && max_steps > 0 && !self.domain().core.can_run_fast_batch() {
-                    let _ = self.domain_mut().core.classify_admission_reject_reason();
+                if !self.edited
+                    && max_steps > 0
+                    && !self.domain().harts[0].core.can_run_fast_batch()
+                {
+                    let _ = self.domain_mut().harts[0]
+                        .core
+                        .classify_admission_reject_reason();
                 } else if let Some(s) = self.fast_stats_mut() {
                     s.record_admission_reject(
                         crate::core::fast_stats::AdmissionRejectReason::UnresolvedOrWfiOrOther,
@@ -379,9 +392,11 @@ impl OwnedMachine {
             // but cannot introduce an opaque LR snapshot from another domain.
             if self.state().reservation != self.edit_reservation {
                 if let Some(prev) = self.edit_reservation.take() {
-                    self.domain_mut().core.release_ram_reservation(&prev);
+                    self.domain_mut().harts[0]
+                        .core
+                        .release_ram_reservation(&prev);
                 }
-                self.domain_mut().core.clear_reservation();
+                self.domain_mut().harts[0].core.clear_reservation();
             }
             self.edited = false;
             self.edit_reservation = None;
@@ -526,15 +541,17 @@ impl OwnedMachine {
     pub(crate) fn test_replace_data(&mut self, data: crate::core::SharedDataAccess) {
         self.data_replaced = true;
         let fetch = self.domain().platform.fetch.clone();
-        self.domain_mut().core.set_physical_access(fetch, data);
+        self.domain_mut().harts[0]
+            .core
+            .set_physical_access(fetch, data);
     }
     #[cfg(test)]
     pub(crate) fn test_software_tlb_enabled(&self) -> bool {
-        self.domain().core.software_tlb_enabled()
+        self.domain().harts[0].core.software_tlb_enabled()
     }
     #[cfg(test)]
     pub(crate) fn test_software_tlb_stats(&self) -> Option<crate::core::SoftwareTlbStats> {
-        self.domain().core.software_tlb_stats()
+        self.domain().harts[0].core.software_tlb_stats()
     }
 
     #[cfg(test)]
@@ -758,7 +775,7 @@ impl OwnedMachine {
         let saved_stats = if preserve_fast_stats {
             self.installed
                 .as_mut()
-                .and_then(|d| d.core.take_fast_stats_for_reset())
+                .and_then(|d| d.harts[0].core.take_fast_stats_for_reset())
         } else {
             None
         };
@@ -768,7 +785,7 @@ impl OwnedMachine {
         };
         if let Err(err) = published {
             if let (Some(stats), Some(domain)) = (saved_stats, self.installed.as_mut()) {
-                domain.core.restore_fast_stats_after_reset(stats);
+                domain.harts[0].core.restore_fast_stats_after_reset(stats);
             }
             return Err(err);
         }
@@ -780,7 +797,7 @@ impl OwnedMachine {
             .map_err(|_| MachineError::Poisoned)?
             .take();
         if let (Some(stats), Some(domain)) = (saved_stats, installed.as_mut()) {
-            domain.core.restore_fast_stats_after_reset(stats);
+            domain.harts[0].core.restore_fast_stats_after_reset(stats);
         }
         self.installed = installed;
         // Held debug effects belong to the replaced generation. A reset
@@ -813,11 +830,13 @@ impl OwnedMachine {
     /// `--halted`. The next Hart boundary enters Debug Mode before fetch.
     pub(crate) fn request_halt(&mut self) -> Result<(), MachineError> {
         let hub = Arc::clone(&self.control.inner);
+        let slot = &mut self.domain_mut().harts[0];
         hub.debug
             .dm
             .lock()
             .map_err(|_| MachineError::Poisoned)?
-            .set_haltreq(&mut self.domain_mut().core, true);
+            .set_haltreq(&mut slot.core, true);
+        slot.dm_haltreq = true;
         Ok(())
     }
 
@@ -832,18 +851,64 @@ impl OwnedMachine {
         self.control.inner.debug.publish_turns(turns);
     }
 
-    /// `ndmreset` is set, or the hart is already in Debug Mode. The run loop
-    /// waits for a DMI command instead of fetching.
+    /// Returns `true` when the runner must block for DMI traffic instead of
+    /// advancing guest execution or time (ADR-0006 §§3.2.2 & 3.3.3).
+    ///
+    /// - `ndmreset` always blocks.
+    /// - Pending DM abstract/progbuf command or SBA work never blocks.
+    /// - If any hart is runnable, other harts continue executing.
+    /// - If zero harts are runnable, at least one is `DebugHalted`, and at
+    ///   least one is `WfiWaiting`, block only when no strictly future event
+    ///   (or due custom device) exists to advance shared time.
+    /// - If zero harts are runnable and all non-`Parked` harts are
+    ///   `DebugHalted`, `dcsr.stoptime == 1` freezes time and blocks.
     pub(crate) fn debug_blocked(&self) -> bool {
-        let ndmreset = self
+        let (ndmreset, dm_busy) = self
             .control
             .inner
             .debug
             .dm
             .lock()
-            .map(|dm| dm.ndmreset())
-            .unwrap_or(true);
-        ndmreset || self.domain().core.in_debug_mode()
+            .map(|dm| (dm.ndmreset(), dm.busy() || dm.has_pending_sba()))
+            .unwrap_or((true, false));
+        if ndmreset {
+            return true;
+        }
+        if dm_busy {
+            return false;
+        }
+        let domain = self.domain();
+        let (any_runnable, any_wfi, any_debug) = domain.count_non_runnable_state();
+        if any_runnable || !any_debug {
+            return false;
+        }
+        if !any_wfi {
+            return true;
+        }
+        if domain.consecutive_idle_jumps_without_turn >= domain.max_consecutive_idle_jumps.get() {
+            return true;
+        }
+        let Ok(mtime) = domain.platform.read_mtime() else {
+            return true;
+        };
+        let Ok(now_tick) = domain.platform.read_virtual_time() else {
+            return true;
+        };
+        if domain.has_custom_devices
+            && domain
+                .platform
+                .next_device_deadline()
+                .ok()
+                .flatten()
+                .is_some_and(|d| d <= now_tick)
+        {
+            return false;
+        }
+        if domain.num_harts > 1 {
+            domain.next_event_tick_smp(now_tick, mtime).is_none()
+        } else {
+            true
+        }
     }
 
     /// Apply queued DMI transactions. A transaction posted during an
@@ -952,14 +1017,32 @@ impl OwnedMachine {
             dm.reject_pending_sba();
             return Ok(DebugBoundary::default());
         };
-        let word = {
+        let (target_hart, word) = {
             let mut dm = hub.debug.dm.lock().map_err(|_| MachineError::Poisoned)?;
-            let core = &self
+            let installed = self
                 .installed
                 .as_ref()
-                .expect("exclusive installed Machine")
-                .core;
-            dm.next_word(core)
+                .expect("exclusive installed Machine");
+            let parked_mask = installed.parked_mask();
+            let harts: Vec<_> = installed.harts.iter().collect();
+            let _ = harts;
+            let target = dm.exec_hart().unwrap_or(0) as usize;
+            let word = {
+                // Borrow cores as a temporary lookup: `next_word_harts` only reads.
+                if let Some(slot) = installed.harts.get(target) {
+                    if slot.lifecycle == HartLifecycle::Parked || dm.ndmreset() {
+                        dm.abort_command();
+                        None
+                    } else {
+                        dm.next_word(&slot.core)
+                    }
+                } else {
+                    dm.abort_command();
+                    None
+                }
+            };
+            let _ = parked_mask;
+            (target, word)
         };
         let Some(word) = word else {
             lease.boundary(false, None)?;
@@ -974,6 +1057,7 @@ impl OwnedMachine {
                 .installed
                 .as_mut()
                 .expect("exclusive installed Machine")
+                .harts[target_hart]
                 .core;
             let outcome = core.debug_execute(word);
             let failure = match &outcome {
@@ -1090,7 +1174,7 @@ impl OwnedMachine {
     /// Classify a system bus access failure that has no guest or `sberror` form.
     fn sba_failure(&self, message: String) -> crate::core::SimulatorFailure {
         crate::core::SimulatorFailure {
-            pc: self.domain().core.state().pc,
+            pc: self.domain().harts[0].core.state().pc,
             kind: crate::core::SimulatorFailureKind::HostBackend,
             message: format!("system bus access: {message}"),
         }
@@ -1162,7 +1246,7 @@ impl OwnedMachine {
             let platform = &self.domain().platform;
             (platform.read_mtime()?, platform.machine_interrupt_lines()?)
         };
-        let csr = &mut self.domain_mut().core.state_mut().csr;
+        let csr = &mut self.domain_mut().harts[0].core.state_mut().csr;
         csr.set_time(mtime);
         csr.set_machine_interrupt_lines(lines.msip, lines.mtip, lines.meip);
         csr.set_seip_external(lines.seip);
@@ -1185,18 +1269,23 @@ impl OwnedMachine {
             if uncertain && refused {
                 return Err(MachineError::UnknownCompletion);
             }
-            let core = &mut self
+            let installed = self
                 .installed
                 .as_mut()
-                .expect("exclusive installed Machine")
-                .core;
+                .expect("exclusive installed Machine");
+            let parked_mask = installed.parked_mask();
             let before = dm.ndmreset();
+            let mut cores: Vec<&mut RiscvCore> = installed
+                .harts
+                .iter_mut()
+                .map(|slot| &mut slot.core)
+                .collect();
             let value = match write {
                 Some(value) => {
-                    dm.dmi_write(core, addr, value);
+                    dm.dmi_write_refs(&mut cores, parked_mask, addr, value);
                     0
                 }
-                None => dm.dmi_read(core, addr),
+                None => dm.dmi_read_refs(&mut cores, parked_mask, addr),
             };
             let after = dm.ndmreset();
             if !before && after {
@@ -1205,12 +1294,16 @@ impl OwnedMachine {
                 // finishes inside its own boundary and is drained there.
                 dm.reject_pending_sba();
             }
-            (
-                value,
-                before,
-                after,
-                core.unresolved_physical_access().cloned(),
-            )
+            let unresolved = cores
+                .iter()
+                .find_map(|c| c.unresolved_physical_access().cloned());
+            drop(cores);
+            if write.is_some() {
+                for (h, slot) in installed.harts.iter_mut().enumerate() {
+                    slot.dm_haltreq = dm.haltreq_for_hart(h as u32);
+                }
+            }
+            (value, before, after, unresolved)
         };
         // The DM lock is released above. A system bus access this transaction
         // staged reaches its target here, at this boundary, without that lock
@@ -1240,13 +1333,17 @@ impl OwnedMachine {
                 .lock()
                 .map_err(|_| MachineError::Poisoned)?
                 .note_reset_release();
-            let core = &mut self
+            let installed = self
                 .installed
                 .as_mut()
-                .expect("exclusive installed Machine")
-                .core;
-            if core.haltreq() && !core.in_debug_mode() {
-                let _ = core.step_outcome();
+                .expect("exclusive installed Machine");
+            for slot in &mut installed.harts {
+                if slot.lifecycle != HartLifecycle::Parked
+                    && slot.core.haltreq()
+                    && !slot.core.in_debug_mode()
+                {
+                    let _ = slot.core.step_outcome();
+                }
             }
         }
         Ok(value)
@@ -1256,7 +1353,7 @@ impl OwnedMachine {
     /// [`Machine::fresh_reset`]. The Debug Module stays on the Machine.
     fn reload_for_ndmreset(&mut self) -> Result<(), MachineError> {
         let signal = self.domain().platform.selected_tohost;
-        let verbose = self.domain().core.verbose();
+        let verbose = self.domain().harts[0].core.verbose();
         self.quiesce()?;
         {
             let mut slot = self
@@ -1283,7 +1380,7 @@ impl OwnedMachine {
         reset?;
         self.control.resume()?;
         self.select_signal(signal);
-        self.domain_mut().core.set_verbose(verbose);
+        self.domain_mut().harts[0].core.set_verbose(verbose);
         Ok(())
     }
 
@@ -1294,12 +1391,12 @@ impl OwnedMachine {
 
     #[cfg(test)]
     pub(crate) fn hart_haltreq(&self) -> bool {
-        self.domain().core.haltreq()
+        self.domain().harts[0].core.haltreq()
     }
 
     #[cfg(test)]
     pub(crate) fn hart_in_debug_mode(&self) -> bool {
-        self.domain().core.in_debug_mode()
+        self.domain().harts[0].core.in_debug_mode()
     }
 
     /// One guest turn's conservative completion bound in Platform ticks.
@@ -1334,15 +1431,18 @@ impl OwnedMachine {
         const SBREADONADDR: u32 = 1 << 20;
         let hub = Arc::clone(&self.control.inner);
         let mut dm = hub.debug.dm.lock().expect("debug module lock");
-        let core = &mut self
+        let mut cores: Vec<&mut RiscvCore> = self
             .installed
             .as_mut()
             .expect("exclusive installed Machine")
-            .core;
-        dm.dmi_write(core, DMCONTROL, 1);
-        dm.dmi_write(core, SBCS, SBACCESS_WORD | SBREADONADDR);
-        dm.dmi_write(core, SBADDRESS1, (address >> 32) as u32);
-        dm.dmi_write(core, SBADDRESS0, address as u32);
+            .harts
+            .iter_mut()
+            .map(|s| &mut s.core)
+            .collect();
+        dm.dmi_write_refs(&mut cores, 0, DMCONTROL, 1);
+        dm.dmi_write_refs(&mut cores, 0, SBCS, SBACCESS_WORD | SBREADONADDR);
+        dm.dmi_write_refs(&mut cores, 0, SBADDRESS1, (address >> 32) as u32);
+        dm.dmi_write_refs(&mut cores, 0, SBADDRESS0, address as u32);
     }
 
     /// Run `hook` at every turn start, after the F1 mark clear, so a test can
@@ -1744,9 +1844,10 @@ mod fast_batch_receipt_tests {
         // 1. M-mode, MIE=0 (globally masked), MTIE=1, mtime=0, mtimecmp=5 -> capped at 5
         {
             let dom = machine.domain_mut();
-            dom.core.state_mut().privilege = crate::core::PrivilegeMode::Machine;
-            dom.core.state_mut().csr.set_mstatus(0);
-            dom.core
+            dom.harts[0].core.state_mut().privilege = crate::core::PrivilegeMode::Machine;
+            dom.harts[0].core.state_mut().csr.set_mstatus(0);
+            dom.harts[0]
+                .core
                 .state_mut()
                 .csr
                 .write_as_machine(CSR_MIE, 1 << 7)
@@ -1779,24 +1880,28 @@ mod fast_batch_receipt_tests {
         //    mtime=15, stimecmp=22 -> capped at 7!
         {
             let dom = machine.domain_mut();
-            dom.core.state_mut().privilege = crate::core::PrivilegeMode::Supervisor;
-            dom.core.state_mut().csr.set_mstatus(0); // SIE=0
-            dom.core
+            dom.harts[0].core.state_mut().privilege = crate::core::PrivilegeMode::Supervisor;
+            dom.harts[0].core.state_mut().csr.set_mstatus(0); // SIE=0
+            dom.harts[0]
+                .core
                 .state_mut()
                 .csr
                 .write_as_machine(CSR_MIDELEG, 1 << 5)
                 .unwrap();
-            dom.core
+            dom.harts[0]
+                .core
                 .state_mut()
                 .csr
                 .write_as_machine(CSR_MIE, 1 << 5)
                 .unwrap(); // STIE=1, MTIE=0
-            dom.core
+            dom.harts[0]
+                .core
                 .state_mut()
                 .csr
                 .write_as_machine(CSR_MENVCFG, 1u64 << 63)
                 .unwrap();
-            dom.core
+            dom.harts[0]
+                .core
                 .state_mut()
                 .csr
                 .write_as_machine(CSR_STIMECMP, 22)

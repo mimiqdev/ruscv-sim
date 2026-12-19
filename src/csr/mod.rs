@@ -572,7 +572,7 @@ impl PmpBank {
 }
 
 /// Inline storage for backed CSRs in this profile (zero heap allocation).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CsrStorage {
     mhartid: u64,
     mstatus: u64,
@@ -762,7 +762,6 @@ impl CsrStorage {
     #[inline]
     fn set(&mut self, addr: u16, value: u64) {
         match addr {
-            machine::MHARTID => self.mhartid = value,
             machine::MSTATUS => self.mstatus = value,
             machine::MISA => self.misa = value,
             machine::MEDELEG => self.medeleg = value,
@@ -955,6 +954,64 @@ pub struct CsrFile {
 }
 
 impl CsrFile {
+    /// Full architectural CSR file comparison for parity tests, covering every
+    /// backed CSR register (`mcountinhibit`, PMP, HPM, stateen, H/VS, timers).
+    #[cfg(test)]
+    pub(crate) fn assert_eq_full(&self, other: &Self, label: &str) {
+        assert_eq!(
+            self.csrs.mcountinhibit, other.csrs.mcountinhibit,
+            "{label}: csr mcountinhibit"
+        );
+        assert_eq!(self.csrs, other.csrs, "{label}: full CsrStorage mismatch");
+        assert_eq!(self.privilege, other.privilege, "{label}: csr privilege");
+        assert_eq!(
+            self.virtualized, other.virtualized,
+            "{label}: csr virtualized"
+        );
+        assert_eq!(self.hart_id, other.hart_id, "{label}: csr hart_id");
+        assert_eq!(self.time, other.time, "{label}: csr time");
+        assert_eq!(
+            self.seip_external, other.seip_external,
+            "{label}: csr seip_external"
+        );
+        assert_eq!(
+            self.xs_bits_non_custom, other.xs_bits_non_custom,
+            "{label}: csr xs_bits_non_custom"
+        );
+        assert_eq!(
+            self.xs_bits_custom, other.xs_bits_custom,
+            "{label}: csr xs_bits_custom"
+        );
+        assert_eq!(
+            self.epc_ialign32, other.epc_ialign32,
+            "{label}: csr epc_ialign32"
+        );
+        assert_eq!(self.fp_enabled, other.fp_enabled, "{label}: csr fp_enabled");
+        assert_eq!(
+            self.rva23_scalar, other.rva23_scalar,
+            "{label}: csr rva23_scalar"
+        );
+        assert_eq!(
+            self.max_paging_mode, other.max_paging_mode,
+            "{label}: csr max_paging_mode"
+        );
+        assert_eq!(
+            self.pmp_entries, other.pmp_entries,
+            "{label}: csr pmp_entries"
+        );
+        assert_eq!(
+            self.pointer_masking, other.pointer_masking,
+            "{label}: csr pointer_masking"
+        );
+        assert_eq!(self.svinval, other.svinval, "{label}: csr svinval");
+        assert_eq!(self.svnapot, other.svnapot, "{label}: csr svnapot");
+        assert_eq!(self.svade, other.svade, "{label}: csr svade");
+        assert_eq!(self.svadu, other.svadu, "{label}: csr svadu");
+        assert_eq!(self.ssstateen, other.ssstateen, "{label}: csr ssstateen");
+        assert_eq!(self.sscofpmf, other.sscofpmf, "{label}: csr sscofpmf");
+        assert_eq!(self.hypervisor, other.hypervisor, "{label}: csr hypervisor");
+    }
+
     /// Create a new CSR file
     pub fn new(hart_id: u64) -> Self {
         let csrs = CsrStorage::new(hart_id, MISA_VALUE);
@@ -3581,6 +3638,13 @@ impl CsrFile {
 
     pub(crate) fn hart_id(&self) -> u64 {
         self.hart_id
+    }
+
+    /// Re-applies the owning Hart's immutable `mhartid` outside `CoreState`
+    /// (used when replacing `CoreState` via host APIs).
+    pub(crate) fn enforce_hart_id(&mut self, hart_id: u64) {
+        self.hart_id = hart_id;
+        self.csrs.mhartid = hart_id;
     }
 
     pub(crate) fn architectural_value(&self, addr: u16) -> u64 {

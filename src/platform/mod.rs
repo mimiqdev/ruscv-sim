@@ -38,12 +38,34 @@ pub enum PlatformEvent {
     HartControl(HartControlAction),
 }
 
+impl PlatformEvent {
+    /// Returns the exit code encoded by a terminal exit event (`HtifWrite`
+    /// with a syscall/exit encoding, `SysconPoweroff`, or `SysconReset`),
+    /// excluding the non-terminal `u32::MAX` sentinel and non-exit HTIF
+    /// commands (such as console I/O).
+    pub(crate) fn terminal_exit_code(&self) -> Option<u32> {
+        let code = match self {
+            Self::HtifWrite(value) => htif::try_extract_exit_code(*value)?,
+            Self::SysconPoweroff(code) => *code,
+            Self::SysconReset => 0,
+            Self::UartTransmit(_) | Self::WatchdogReset | Self::HartControl(_) => return None,
+        };
+        (code != u32::MAX).then_some(code)
+    }
+
+    /// True for terminal exit events or watchdog reset. Non-exit `HtifWrite`
+    /// commands (such as console output) return `false`.
+    pub(crate) fn is_terminal_or_reset(&self) -> bool {
+        self.terminal_exit_code().is_some() || matches!(self, Self::WatchdogReset)
+    }
+}
+
 pub use self::board::{
     BoardDescriptor, BoardDeviceRegistration, MmioDeviceFactory, RUSCV_VIRT_BOARD_ID,
 };
 #[cfg(test)]
 pub(crate) use self::bus::DeviceTimes;
-pub(crate) use self::bus::{DueEventOutcome, InboundSystemBusBackend};
+pub(crate) use self::bus::{DueEventOutcome, HartSystemBusBackend, InboundSystemBusBackend};
 pub use self::bus::{
     PresentedInterruptLines, SysconAction, SystemBus, SystemBusConfig, SYSCON_FINISHER_FAIL,
     SYSCON_FINISHER_PASS, SYSCON_FINISHER_RESET, SYSTEM_BUS_CLINT_BASE, SYSTEM_BUS_CLINT_SIZE,

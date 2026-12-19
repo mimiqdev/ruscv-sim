@@ -5,7 +5,6 @@ use crate::elf::{ElfError, LoadImage};
 use crate::image::AddressForm;
 use crate::jtag::RemoteBitbangConfig;
 use crate::machine::{IsaProfile, MachineConfig, OwnedMachine, PlatformEvent, PlatformKind};
-use crate::platform::try_extract_exit_code;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,15 +12,7 @@ use std::sync::Arc;
 use super::*;
 
 fn extract_terminal_exit(events: &[PlatformEvent]) -> Option<u32> {
-    events
-        .iter()
-        .filter_map(|event| match event {
-            PlatformEvent::HtifWrite(value) => try_extract_exit_code(*value),
-            PlatformEvent::SysconPoweroff(code) => Some(*code),
-            PlatformEvent::SysconReset => Some(0),
-            _ => None,
-        })
-        .find(|code| *code != u32::MAX)
+    events.iter().find_map(PlatformEvent::terminal_exit_code)
 }
 
 /// Runner applies artifact policy to the Machine's raw inspection outcome.

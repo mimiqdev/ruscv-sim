@@ -8,6 +8,9 @@ mod debug_mode;
 mod ext_exec;
 pub(crate) mod fast;
 pub(crate) mod fast_stats;
+#[cfg(test)]
+#[path = "m7b_tests.rs"]
+mod m7b_tests;
 pub mod observation;
 mod observed_memory;
 pub(crate) mod pmp;
@@ -475,6 +478,11 @@ struct CapabilityOverrides {
 
 /// RISC-V core
 pub struct RiscvCore {
+    /// Immutable hardware thread ID assigned at construction and preserved
+    /// across all resets and host `set_hart_state` edits (ADR-0006 §2.1).
+    hart_id: u32,
+    /// True when this core belongs to a multi-hart SMP `Machine` (`num_harts > 1`).
+    smp_mode: bool,
     /// core state
     state: CoreState,
     /// 指令存储器
@@ -603,6 +611,8 @@ impl RiscvCore {
         data_mem: Arc<Mutex<dyn MemoryInterface + Send + Sync>>,
     ) -> Self {
         let mut core = Self {
+            hart_id: 0,
+            smp_mode: false,
             state: CoreState::default(),
             instruction_mem,
             data_mem,
@@ -713,7 +723,115 @@ impl RiscvCore {
             return;
         };
         if let Ok(guard) = ram.lock() {
-            guard.release_reservation_snapshot(offset, span.width.bytes(), snapshot.as_bytes());
+            guard.release_reservation_snapshot_for_hart(
+                self.hart_id,
+                offset,
+                span.width.bytes(),
+                snapshot.as_bytes(),
+            );
+        }
+    }
+
+    /// Returns this Hart's immutable architectural `mhartid` (`u32`).
+    #[inline]
+    pub fn hart_id(&self) -> u32 {
+        self.hart_id
+    }
+
+    /// Enables or disables SMP mode (`num_harts > 1`) on this Hart.
+    #[inline]
+    pub(crate) fn set_smp_mode(&mut self, enabled: bool) {
+        self.smp_mode = enabled;
+        if let Some(cache) = self.fast_cache.as_deref_mut() {
+            cache.smp_mode = enabled;
+        }
+    }
+
+    /// Returns `true` when executing `(raw, length_bytes)` yields the
+    /// remainder of this Hart's SMP slice under `num_harts > 1` (ADR-0006 §3.1.4).
+    #[inline]
+    pub(crate) fn instruction_yields_smp_slice(&self, raw: u32, length_bytes: u8) -> bool {
+        (length_bytes == 4 && raw == 0x0100_000F)
+            || self
+                .extensions
+                .as_ref()
+                .is_some_and(|reg| reg.yields_smp_slice(raw, length_bytes))
+    }
+
+    /// Synchronizes this Hart's `FastBlockCache` and `SoftwareTlb` against an
+    /// already-locked native `SimpleMemory`'s [`crate::memory::DirtyPageLog`].
+    pub(crate) fn sync_caches_with_locked_ram(&mut self, ram: &crate::memory::SimpleMemory) {
+        if !self.smp_mode {
+            return;
+        }
+        let Some(binding) = self.native_ram_tlb.as_ref() else {
+            return;
+        };
+        let ram_base = binding.ram_base;
+        let ram_size = binding.ram_size;
+        if let Some(cache) = self.fast_cache.as_deref_mut() {
+            let cursor = cache.dirty_cursor();
+            let reason = ram.sync_dirty_log(cursor, |sync| cache.sync_with_dirty_log(sync));
+            if let Some(reason) = reason {
+                if let Some(stats) = self.fast_stats.as_deref_mut() {
+                    stats.record_cache_invalidation(reason);
+                }
+            }
+        }
+        if let Some(tlb) = self.software_tlb.as_deref_mut() {
+            let cursor = tlb.dirty_cursor();
+            let _ = ram.sync_dirty_log(cursor, |sync| {
+                tlb.sync_with_dirty_log(ram_base, ram_size, sync)
+            });
+        }
+    }
+
+    /// Synchronizes this Hart's `FastBlockCache` and `SoftwareTlb` against the
+    /// attached native RAM's [`crate::memory::DirtyPageLog`] (lock-free fast
+    /// skip when `write_generation` already matches both cursors).
+    pub(crate) fn sync_caches_with_dirty_log(&mut self) {
+        if !self.smp_mode {
+            return;
+        }
+        let Some(binding) = self.native_ram_tlb.as_ref() else {
+            return;
+        };
+        let current_gen = binding.write_gen.load(std::sync::atomic::Ordering::Acquire);
+        let cache_stale = self
+            .fast_cache
+            .as_deref()
+            .is_some_and(|c| c.dirty_cursor().write_gen != current_gen);
+        let tlb_stale = self
+            .software_tlb
+            .as_deref()
+            .is_some_and(|t| t.dirty_cursor().write_gen != current_gen);
+        if !cache_stale && !tlb_stale {
+            return;
+        }
+        let Some(ram_arc) = self.native_ram_handle.clone() else {
+            return;
+        };
+        let guard = ram_arc.lock();
+        if let Ok(ram) = guard {
+            self.sync_caches_with_locked_ram(&ram);
+        }
+    }
+
+    /// Updates `FastBlockCache` (and optionally `SoftwareTlb`) dirty-log cursor
+    /// after an SMP fast-path batch that wrote RAM without hitting cached code
+    /// or tracked page-table pages.
+    pub(crate) fn set_caches_dirty_cursor(
+        &mut self,
+        cursor: crate::memory::DirtyLogCursor,
+        update_tlb: bool,
+    ) {
+        if let Some(cache) = self.fast_cache.as_deref_mut() {
+            cache.set_dirty_cursor(cursor);
+        }
+        if update_tlb {
+            if let Some(tlb) = self.software_tlb.as_deref_mut() {
+                tlb.set_dirty_cursor(cursor);
+            }
         }
     }
 
@@ -2084,7 +2202,27 @@ impl RiscvCore {
         instruction_access: SharedPhysicalAccess,
         data_access: SharedDataAccess,
     ) -> Self {
+        Self::new_with_physical_access_and_hart_id(
+            instruction_mem,
+            data_mem,
+            instruction_access,
+            data_access,
+            0,
+        )
+    }
+
+    /// Creates a core with separate validated raw fetch and data ports and an
+    /// immutable hardware thread ID (`mhartid`) preserved across all resets.
+    pub fn new_with_physical_access_and_hart_id(
+        instruction_mem: Arc<Mutex<dyn MemoryInterface + Send + Sync>>,
+        data_mem: Arc<Mutex<dyn MemoryInterface + Send + Sync>>,
+        instruction_access: SharedPhysicalAccess,
+        data_access: SharedDataAccess,
+        hart_id: u32,
+    ) -> Self {
         let mut core = Self::new(instruction_mem, data_mem);
+        core.hart_id = hart_id;
+        core.state.csr.enforce_hart_id(u64::from(hart_id));
         core.instruction_access = Some(instruction_access);
         core.data_access = Some(data_access);
         core
@@ -5080,6 +5218,7 @@ impl RiscvCore {
     pub fn reset(&mut self, entry_point: u64, base_addr: u64) {
         self.clear_reservation();
         self.state = CoreState::default();
+        self.state.csr.enforce_hart_id(u64::from(self.hart_id));
         self.state.pc = entry_point;
         // The selected ISA profile and composed extensions are fixed for the
         // Hart's lifetime, so a fresh architectural state reinstates `misa`,
@@ -5177,6 +5316,10 @@ impl RiscvCore {
         if !binding.contains_span(paddr, width as usize) {
             return;
         }
+        if self.smp_mode {
+            self.sync_caches_with_dirty_log();
+            return;
+        }
         let post_gen = binding.write_gen.load(std::sync::atomic::Ordering::Acquire);
         if let Some(tlb) = self.software_tlb.as_deref_mut() {
             tlb.note_hart_ram_write(paddr, width, pre_gen, post_gen);
@@ -5211,6 +5354,10 @@ impl RiscvCore {
             if !binding.contains_span(pa1, len1) {
                 return;
             }
+        }
+        if self.smp_mode {
+            self.sync_caches_with_dirty_log();
+            return;
         }
         let post_gen = binding.write_gen.load(std::sync::atomic::Ordering::Acquire);
         if let Some(tlb) = self.software_tlb.as_deref_mut() {
@@ -5282,6 +5429,10 @@ impl RiscvCore {
         let Some(pre_gen) = pre_gen else {
             return ExtStoreTracking::Untracked;
         };
+        if self.smp_mode {
+            self.sync_caches_with_dirty_log();
+            return ExtStoreTracking::TrackedNativeRam;
+        }
         let post_gen = binding.write_gen.load(std::sync::atomic::Ordering::Acquire);
         if let Some(tlb) = self.software_tlb.as_deref_mut() {
             if spans.len() == 1 {

@@ -28,7 +28,12 @@ fn memory_cmderr(fault: DebugMemFault) -> u8 {
 }
 
 impl DebugModule {
-    pub(super) fn write_command(&mut self, hart: &mut RiscvCore, command: u32) {
+    pub(super) fn write_command_refs(
+        &mut self,
+        harts: &mut [&mut RiscvCore],
+        parked_mask: u32,
+        command: u32,
+    ) {
         // §3.14 `command` and `cmderr` 1: a write while busy is an error and
         // does not replace the running command. A nonzero `cmderr` also
         // ignores the write.
@@ -36,18 +41,34 @@ impl DebugModule {
             return;
         }
         self.last_command = Some(command);
-        self.run_command(hart, command);
+        self.run_command_refs(harts, parked_mask, command);
     }
 
-    /// Validate and start one command. Called with `cmderr` 0 and idle, by
-    /// a `command` write or by `abstractauto`.
-    pub(super) fn run_command(&mut self, hart: &mut RiscvCore, command: u32) {
+    /// Validate and start one command against `self.hartsel` (ignoring
+    /// `hasel`/`hawindow` per Debug Spec 1.0 §3.14).
+    pub(super) fn run_command_refs(
+        &mut self,
+        harts: &mut [&mut RiscvCore],
+        parked_mask: u32,
+        command: u32,
+    ) {
         if unsupported(command) {
             self.cmderr = CMDERR_NOT_SUPPORTED;
             return;
         }
-        // §3.14 cmderr 4: running, unavailable under ndmreset, or not hart 0.
-        if self.ndmreset || self.hartsel != 0 || !hart.in_debug_mode() {
+        // §3.14 cmderr 4: nonexistent, unavailable (`ndmreset` or `Parked`), or running.
+        if self.ndmreset
+            || self.hartsel >= self.num_harts
+            || Self::is_parked(parked_mask, self.hartsel)
+        {
+            self.cmderr = CMDERR_HALT_RESUME;
+            return;
+        }
+        let Some(hart) = harts.get_mut(self.hartsel as usize) else {
+            self.cmderr = CMDERR_HALT_RESUME;
+            return;
+        };
+        if !hart.in_debug_mode() {
             self.cmderr = CMDERR_HALT_RESUME;
             return;
         }
@@ -75,6 +96,7 @@ impl DebugModule {
         }
         if postexec {
             self.exec = Some(0);
+            self.exec_hart = Some(self.hartsel);
         }
     }
 
@@ -167,6 +189,7 @@ impl DebugModule {
             }
             DebugExecOutcome::Ebreak => {
                 self.exec = None;
+                self.exec_hart = None;
                 false
             }
             DebugExecOutcome::Exception => {
@@ -199,10 +222,37 @@ impl DebugModule {
         self.complete_grant(outcome)
     }
 
+    /// Selects the opcode for the next grant using the latched `exec_hart`
+    /// so mid-command `hartsel` changes never redirect remaining parcels.
+    pub fn next_word_harts(&mut self, harts: &[RiscvCore], parked_mask: u32) -> Option<u32> {
+        let _ = self.exec?;
+        let target = self.exec_hart.unwrap_or(self.hartsel);
+        if self.ndmreset || target >= self.num_harts || Self::is_parked(parked_mask, target) {
+            self.finish(CMDERR_HALT_RESUME);
+            return None;
+        }
+        let Some(hart) = harts.get(target as usize) else {
+            self.finish(CMDERR_HALT_RESUME);
+            return None;
+        };
+        self.next_word(hart)
+    }
+
+    /// One complete grant against a slice of harts, running on `exec_hart`.
+    pub fn advance_harts(&mut self, harts: &mut [RiscvCore], parked_mask: u32) -> bool {
+        let target = self.exec_hart.unwrap_or(self.hartsel);
+        let Some(word) = self.next_word_harts(harts, parked_mask) else {
+            return false;
+        };
+        let outcome = harts[target as usize].debug_execute(word);
+        self.complete_grant(outcome)
+    }
+
     /// End the active command with an error that is only recorded when
     /// `cmderr` is 0.
     fn finish(&mut self, code: u8) {
         self.exec = None;
+        self.exec_hart = None;
         if self.cmderr == 0 {
             self.cmderr = code;
         }

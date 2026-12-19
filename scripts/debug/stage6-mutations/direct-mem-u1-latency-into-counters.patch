@@ -8,8 +8,8 @@ index 6dba093..ccb7bbc 100644
          let delay = self.platform.take_transport_turn_delay();
 +        // MUTATION: charge the transport delay into the ISA counters.
 +        for _ in 0..delay.ticks {
-+            self.core.state_mut().csr.increment_mcycle();
-+            self.core.state_mut().csr.increment_minstret();
++            self.harts[0].core.state_mut().csr.increment_mcycle();
++            self.harts[0].core.state_mut().csr.increment_minstret();
 +        }
          let advance = delay.ticks + u64::from(completed_turn);
          // quantum D9: a guest store to `mtime` during this turn is a rebase that

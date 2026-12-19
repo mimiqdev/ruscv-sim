@@ -1,11 +1,12 @@
+diff --git a/src/dm/mod.rs b/src/dm/mod.rs
 --- a/src/dm/mod.rs
 +++ b/src/dm/mod.rs
-@@ -140,9 +140,7 @@
+@@ -208,9 +208,7 @@
              ABSTRACTAUTO => self.abstractauto,
              addr @ PROGBUF0..=PROGBUF_LAST => {
                  let index = usize::from(addr - PROGBUF0);
 -                let value = self.progbuf[index];
--                self.buffer_access(hart, 16 + index as u32);
+-                self.buffer_access_refs(harts, parked_mask, 16 + index as u32);
 -                value
 +                self.progbuf[index]
              }
