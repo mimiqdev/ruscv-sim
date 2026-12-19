@@ -1093,6 +1093,14 @@ pub trait IsaExtension: Any + Send + Sync + fmt::Debug {
     /// Returns the immutable composition-time descriptor for this extension.
     fn descriptor(&self) -> &ExtensionDescriptor;
 
+    /// Canonical summary of extension-specific capability flags (such as
+    /// optional sub-extension toggles like `zvbb`/`zvfhmin` or `vlen`) that
+    /// affect instruction legality or architectural behavior without
+    /// necessarily altering descriptor counts (ADR-0006 §6.3.3).
+    fn replay_capability_fingerprint(&self) -> String {
+        String::new()
+    }
+
     /// Creates fresh per-Hart architectural state (called at composition and on every reset).
     fn init_state(&self) -> Box<dyn ExtensionState> {
         Box::new(EmptyExtensionState)

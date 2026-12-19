@@ -58,6 +58,15 @@ cargo run --release -- run rvv_program.elf --rvv --vlen 256 --zvbb --zvfhmin --t
 cargo run --release -- run fw_jump.bin --raw --ram-size 128M \
   --kernel Image --dtb virt.dtb --disk rootfs.img --console
 
+# Boot 4-hart SMP OpenSBI v1.9 + Linux 6.12 with deterministic input recording
+cargo run --release -- run fw_jump.bin --raw --cpus 4 --smp-slice 64 --isa rva23s64 \
+  --ram-size 128M --kernel Image --dtb docs/platforms/ruscv-virt-4cpu.dts \
+  --disk rootfs.img --console --record-inputs smp_inputs.jsonl
+
+# Boot OpenSBI fw_dynamic.bin with auto-generated 48-byte fw_dynamic_info (`a2`)
+cargo run --release -- run fw_dynamic.bin --raw --cpus 4 --isa rva23s64 \
+  --ram-size 128M --kernel Image --fw-dynamic-info --dtb virt.dtb --console
+
 # Start with OpenOCD remote_bitbang halted at reset
 cargo run --release -- run program.elf --rbb-port 9824 --halted
 ```
@@ -102,6 +111,12 @@ cargo run --release -- run program.elf --rbb-port 9824 --halted
 | `--initrd <FILE>` / `--initrd-addr <ADDR>` | Load initrd/initramfs image (default 4 KiB-aligned below DTB) |
 | `--console` | Bridge host `stdin`/`stdout` to UART 16550A (wakes `WFI` on input) |
 | `--disk <FILE>` / `--disk-ro` | Attach a raw 512-byte-multiple disk image to VirtIO-MMIO `virtio-blk` (`--disk-ro` sets read-only) |
+| `--cpus <COUNT>` | Number of architectural harts (`1..=32`, default `1`; requires `--transport native`) |
+| `--smp-slice <TURNS>` | Round-robin SMP slice grant in completed guest turns when `--cpus > 1` (default `64`, must be `>= 1`) |
+| `--boot-a2 <ADDR>` | Set initial `a2` (`x12`) boot handoff register (e.g. OpenSBI `fw_dynamic_info` address) |
+| `--fw-dynamic-info` | Emit a 48-byte OpenSBI v1.9 `struct fw_dynamic_info` blob in guest RAM (`next_addr = --kernel-addr` or `ram_base + 0x200000`, `next_mode = S`, `boot_hart = 0`) and pass its address in `a2` |
+| `--record-inputs <FILE>` | Record boundary-admitted host inputs (`UartRx`, `ExternalIrqLevel`, `FromhostWrite`) and full boot/machine config header digest to `<FILE>` (native-only; excludes `--transport tlm`, `--rbb-port`, `--halted`) |
+| `--replay-inputs <FILE>` | Replay recorded inputs from `<FILE>`, validating the full header and failing closed on any mismatch (native-only; excludes `--transport tlm`, `--rbb-port`, `--halted`) |
 
 Process exit status is `0` if and only if execution completes with `Status:     SUCCESS`.
 
@@ -132,7 +147,7 @@ machine.teardown()?;
 ## Testing & Compliance
 
 - **Local & CI gate**: [`scripts/check.sh`](scripts/check.sh) runs `cargo fmt --check`, `cargo clippy -- -D warnings`, all unit/integration/policy/doc tests, and `cargo doc`.
-- **Real OpenSBI + Linux boot**: [`scripts/verify_linux_boot.sh`](scripts/verify_linux_boot.sh) boots pinned upstream OpenSBI v1.9 + Linux 6.12 LTS (`riscv64`) + BusyBox across RV64GC, `--isa rva23-scalar`, `--isa rva23u64`, `--isa rva23s64`, `--transport tlm --dmi`, interactive TTY stdin, ext4 VirtIO-blk persistence, and RVV 1.0 userspace verification using [`docs/platforms/`](docs/platforms/). See [`docs/verification/linux-boot.md`](docs/verification/linux-boot.md). For Milestone 5-D (Linux 6.12 KVM host + single-vCPU `kvmtool` guest under `--isa rva23s64`), see [`scripts/verify_kvm_guest.sh`](scripts/verify_kvm_guest.sh) and [`scripts/kvm/build_kvm_artifacts.sh`](scripts/kvm/build_kvm_artifacts.sh).
+- **Real OpenSBI + Linux boot**: [`scripts/verify_linux_boot.sh`](scripts/verify_linux_boot.sh) boots pinned upstream OpenSBI v1.9 + Linux 6.12 LTS (`riscv64`) + BusyBox across RV64GC, `--isa rva23-scalar`, `--isa rva23u64`, `--isa rva23s64`, `--transport tlm --dmi`, interactive TTY stdin, ext4 VirtIO-blk persistence, and RVV 1.0 userspace verification using [`docs/platforms/`](docs/platforms/). See [`docs/verification/linux-boot.md`](docs/verification/linux-boot.md). For 4-hart SMP OpenSBI v1.9 (`fw_jump.bin` and `fw_dynamic.bin`) + Alpine `linux-lts-6.12.120-r0` verification (PLIC affinity migration, parallel RVV/ext4 stress, CPU hotplug, and deterministic input replay), see [`scripts/verify_linux_smp.sh`](scripts/verify_linux_smp.sh) with [`docs/platforms/ruscv-virt-2cpu.dts`](docs/platforms/ruscv-virt-2cpu.dts) and [`docs/platforms/ruscv-virt-4cpu.dts`](docs/platforms/ruscv-virt-4cpu.dts). For Milestone 5-D (Linux 6.12 KVM host + single-vCPU `kvmtool` guest under `--isa rva23s64`), see [`scripts/verify_kvm_guest.sh`](scripts/verify_kvm_guest.sh) and [`scripts/kvm/build_kvm_artifacts.sh`](scripts/kvm/build_kvm_artifacts.sh).
 - **Bare-metal ELF suite**: [`scripts/run_elf_tests.sh`](scripts/run_elf_tests.sh) builds and runs 107 fresh RISC-V ELF cases (RV64I/M/A/F/D/C, traps, privilege, Sv39) across five passes (`native`, `tlm`, `tlm --dmi`, `tlm --quantum 1`, `tlm --quantum 1024`) with byte-identical commit-log parity checks. See [`tests/bare-metal-riscv-test/README.md`](tests/bare-metal-riscv-test/README.md).
 - **ACT4 `0c9b3c9` + Sail `0.17.1` compliance**: Manual workflow [`.github/workflows/act4-compliance.yml`](.github/workflows/act4-compliance.yml) and pure-Python declarative harness [`scripts/act4/`](scripts/act4/) implement fail-closed accounting for **1,228/1,228 tests across all 24 selections** in [`scripts/act4/selections.json`](scripts/act4/selections.json), with zero exclusions: base RV64GC (`rv64i` 51/51, `rv64m` 13/13, `rv64a` 22/22, `rv64zca` 32/32, `rv64fd` 200/200, `rv64zcd` 4/4), RVA23 scalar (`rva23-bitmanip` 40/40, `rva23-cmop-cond` 62/62, `rva23-fp` 40/40, `rva23-sys-misalign` 42/42), privileged (`rv64priv` 44/44, `rva23-priv` 51/51, `sv48` 88/88, `sv57` 128/128, `pmp` 128/128, `svinval` 3/3, `svnapot` 12/12, `svade` 6/6, non-H `svadu` 9/9), and `rva23s64` Hypervisor 1.0 (`h-sv` 196/196, `h-svinval` 6/6, `h-svnapot` 15/15, `h-svpbmt` 18/18, `h-svadu` 18/18 — covering all 78 RV64 `H` tests listed in `docs/dev-plan.md` plus `Sv_HSm`/`Sv_HZicbo`, 92 RV64 `H`-dependent tests across these five suites). Historical ACT4 4.0.0 (`a7c9930`) feasibility evidence remains preserved in [`.github/workflows/a5-feasibility.yml`](.github/workflows/a5-feasibility.yml) and [`scripts/a5/`](scripts/a5/).
 - **RVV 1.0 + `Zvbb` + `Zvfhmin` Sail `0.17.1` golden differential verification**: [`scripts/act4/run_rvv_sail_diff.py`](scripts/act4/run_rvv_sail_diff.py) compiles and compares standalone RVV 1.0 + `Zvbb` + `Zvfhmin` bare-metal guests ([`scripts/act4/rvv_diff_tests/`](scripts/act4/rvv_diff_tests/)) byte-for-byte against `sail_riscv_sim` (`0.17.1`) across both `VLEN=128` (`rvv-sail-128`) and `VLEN=256` (`rvv-sail-256`) — **5/5** guests (`30,720` signature bytes per `VLEN`: `rvv_v1_config_csr.S` 1,024 B, `rvv_v2_mem.S` 2,048 B, `rvv_v3_int_fixed_mask_perm.S` 5,120 B, `rvv_v4_fp.S` 6,144 B, `rvv_v5_zvbb_zvfhmin.S` 16,384 B) matched byte-for-byte with 1-bit signature negative controls (local run). Signature extraction (`--signature`, `--signature-granularity`, and `Signature:` summary output) discovers the `.signature` section or falls back to `begin_signature`/`end_signature` symbols.
