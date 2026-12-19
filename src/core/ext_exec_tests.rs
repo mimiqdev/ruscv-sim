@@ -289,7 +289,7 @@ impl ExtHarness {
                     track_writes,
                 },
                 limit,
-                |off, len| rec.record(off, len),
+                rec,
             );
             ((out, write_gen), out.wrote_ram)
         });

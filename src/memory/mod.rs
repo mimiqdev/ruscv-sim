@@ -627,27 +627,25 @@ impl CommittedWriteBookkeeping {
 }
 
 /// Concrete zero-vtable hook passed into fast-path batched execution so
-/// `finish_store!` inlines the O(1) bloom check and dirty-page log directly
-/// without `dyn FnMut`.
+/// `finish_store!` calls the O(1) bloom check and dirty-page log out-of-line
+/// only when `track_writes` is true, keeping hot-path code compact.
 pub(crate) struct FastWriteRecorder<'a> {
     bookkeeping: &'a mut CommittedWriteBookkeeping,
     dirty_log: &'a mut DirtyPageLog,
     initiator_hart: u32,
     dirty_tracking: bool,
     track_watches: bool,
+    break_on_remote_inv: bool,
     invalidated_remote: bool,
     last_page: Option<u32>,
 }
 
 impl FastWriteRecorder<'_> {
-    #[inline(always)]
-    pub(crate) fn record(&mut self, offset: u64, len: usize) {
-        let _ = self.record_and_check(offset, len);
-    }
-
     /// Records a committed fast-path RAM write span and returns `true` when it
-    /// invalidated a remote hart's active `LR` reservation.
-    #[inline(always)]
+    /// invalidated a remote hart's active `LR` reservation and the caller
+    /// requested breaking on remote invalidation (SMP).
+    #[cold]
+    #[inline(never)]
     pub(crate) fn record_and_check(&mut self, offset: u64, len: usize) -> bool {
         if self.dirty_tracking {
             self.dirty_log.record_span(offset, len, &mut self.last_page);
@@ -658,7 +656,7 @@ impl FastWriteRecorder<'_> {
                 .commit_by(Some(self.initiator_hart), offset, len)
         {
             self.invalidated_remote = true;
-            return true;
+            return self.break_on_remote_inv;
         }
         false
     }
@@ -868,6 +866,7 @@ impl SimpleMemory {
             initiator_hart,
             dirty_tracking,
             track_watches,
+            break_on_remote_inv: true,
             invalidated_remote: false,
             last_page: None,
         };
@@ -913,6 +912,7 @@ impl SimpleMemory {
             initiator_hart: 0,
             dirty_tracking,
             track_watches,
+            break_on_remote_inv: false,
             invalidated_remote: false,
             last_page: None,
         };

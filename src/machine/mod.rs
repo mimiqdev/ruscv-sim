@@ -1540,7 +1540,7 @@ impl Installed {
                         track_writes,
                     },
                     limit,
-                    |off, len| record_write.record(off, len),
+                    record_write,
                 );
                 ((out, write_gen), out.wrote_ram)
             });
@@ -1648,7 +1648,7 @@ impl Installed {
                         track_writes,
                     },
                     limit,
-                    |off, len| record_write.record(off, len),
+                    record_write,
                 );
                 ((out, write_gen), out.wrote_ram)
             }),

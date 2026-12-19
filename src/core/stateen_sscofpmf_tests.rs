@@ -483,7 +483,7 @@ fn fast_batch_admits_base_inhibit_bails_on_active_event_fence_and_matches_single
                         track_writes,
                     },
                     1,
-                    |off, len| rec.record(off, len),
+                    rec,
                 );
                 (out, out.wrote_ram)
             });
