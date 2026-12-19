@@ -12,6 +12,18 @@ use std::sync::Arc;
 
 use super::*;
 
+fn extract_terminal_exit(events: &[PlatformEvent]) -> Option<u32> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            PlatformEvent::HtifWrite(value) => try_extract_exit_code(*value),
+            PlatformEvent::SysconPoweroff(code) => Some(*code),
+            PlatformEvent::SysconReset => Some(0),
+            _ => None,
+        })
+        .find(|code| *code != u32::MAX)
+}
+
 /// Runner applies artifact policy to the Machine's raw inspection outcome.
 pub(super) fn machine_artifact(machine: &OwnedMachine) -> ArtifactOutcome {
     match machine.signature() {
@@ -598,6 +610,7 @@ fn run_native_loop(
         if stats_active {
             let outcome = &turn.hart().outcome;
             let waiting = matches!(outcome, StepOutcome::Waiting);
+            let terminal_boundary_only = turn.synthetic_terminal_boundary();
             let debug_without_turn = matches!(
                 outcome,
                 StepOutcome::DebugHalted {
@@ -612,7 +625,9 @@ fn run_native_loop(
             let trapped = control_facts.trap_entered;
             let post_virt = machine.state().virtualized;
             if let Some(s) = machine.fast_stats_mut() {
-                if waiting {
+                if terminal_boundary_only {
+                    // Boundary-only terminal delivery without a guest turn or WFI wait.
+                } else if waiting {
                     s.record_wfi_wait();
                 } else {
                     s.record_single_step_turn(pre_virt, retired, trapped, completed);
@@ -641,6 +656,23 @@ fn run_native_loop(
             ));
         }
         if matches!(turn.hart().outcome, StepOutcome::Waiting) {
+            if let Some(code) = extract_terminal_exit(turn.events()) {
+                if let Some(boundary) = hooks.boundary.as_mut() {
+                    boundary(&turn);
+                }
+                let pc = turn.hart().control.after_pc;
+                drop(turn);
+                return Ok(cli_result(
+                    machine,
+                    &placement,
+                    code,
+                    control.cycles(),
+                    pc,
+                    false,
+                    reporting_error
+                        .map(|error| format!("{error}; guest exit code {code} retained")),
+                ));
+            }
             if turn.boundary().no_progress && !turn.boundary().deadline_stop {
                 let debugger_attached = machine.debugger_attached();
                 let console_can_wait = if uart_rx.is_some() {
@@ -944,16 +976,7 @@ fn run_native_loop(
             StepOutcome::SimulatorFailure(failure) => Err(format_failure(failure.clone())),
         };
         // Raw callback facts are visible only after the parent Hart transition.
-        let htif_exit = turn
-            .events()
-            .iter()
-            .filter_map(|event| match event {
-                PlatformEvent::HtifWrite(value) => try_extract_exit_code(*value),
-                PlatformEvent::SysconPoweroff(code) => Some(*code),
-                PlatformEvent::SysconReset => Some(0),
-                _ => None,
-            })
-            .find(|code| *code != u32::MAX);
+        let htif_exit = extract_terminal_exit(turn.events());
         let mut observe_htif = |_| {
             if verbose {
                 if let Some(code) = htif_exit {

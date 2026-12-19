@@ -1075,7 +1075,18 @@ fn guest_turn_window_audit() -> Vec<(&'static str, &'static str, usize)> {
             0,
         ),
         ("platform/mod.rs", include_str!("../platform/mod.rs"), 0),
+        ("platform/board.rs", include_str!("../platform/board.rs"), 0),
         ("platform/bus.rs", include_str!("../platform/bus.rs"), 1),
+        (
+            "platform/device.rs",
+            include_str!("../platform/device.rs"),
+            0,
+        ),
+        (
+            "platform/diagnostics.rs",
+            include_str!("../platform/diagnostics.rs"),
+            0,
+        ),
         ("platform/htif.rs", include_str!("../platform/htif.rs"), 0),
         (
             "platform/ledger.rs",
@@ -1085,6 +1096,11 @@ fn guest_turn_window_audit() -> Vec<(&'static str, &'static str, usize)> {
         (
             "platform/region.rs",
             include_str!("../platform/region.rs"),
+            0,
+        ),
+        (
+            "platform/virt_devices.rs",
+            include_str!("../platform/virt_devices.rs"),
             0,
         ),
     ]

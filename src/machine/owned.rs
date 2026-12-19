@@ -1267,7 +1267,7 @@ impl OwnedMachine {
                 .map_err(|_| MachineError::Poisoned)?;
             *slot = self.installed.take();
         }
-        let reset = self.control.fresh_reset();
+        let reset = self.control.fresh_reset_with_kind(ResetKind::Ndm);
         {
             let mut slot = self
                 .control

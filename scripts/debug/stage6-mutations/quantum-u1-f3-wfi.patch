@@ -1,12 +1,11 @@
 diff --git i/src/machine/mod.rs w/src/machine/mod.rs
-index 6e6ee38..3cff354 100644
 --- i/src/machine/mod.rs
 +++ w/src/machine/mod.rs
-@@ -517,7 +517,6 @@ impl Installed {
+@@ -1522,7 +1522,6 @@
              // `settle_wait` and the idle jump see committed local time and
              // the jump lands with a zero offset.
              if self.quantum != 0 {
 -                synced |= self.platform.commit_local_time(!synced)?;
              }
-             match self.settle_wait() {
-                 WaitSettlement::NoProgress => {
+             let timed_devices_active =
+                 self.has_custom_devices && self.platform.next_device_deadline()?.is_some();

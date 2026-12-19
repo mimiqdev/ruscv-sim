@@ -542,6 +542,11 @@ impl SimpleMemory {
         }
     }
 
+    /// Returns the monotonic committed-write generation counter.
+    pub fn write_generation(&self) -> u64 {
+        self.write_generation.load(Ordering::Acquire)
+    }
+
     /// Returns a shared handle to the monotonic committed-write generation
     /// counter for lock-free coherence checks (e.g., Hart software TLB).
     pub(crate) fn write_generation_counter(&self) -> Arc<AtomicU64> {
