@@ -108,6 +108,11 @@ impl Installed {
                 }
             }
         }
+        if let Some(replay_tick) = self.next_replay_tick() {
+            if replay_tick > now_tick {
+                consider(replay_tick);
+            }
+        }
         earliest
     }
 
@@ -290,7 +295,13 @@ impl Installed {
         {
             return Ok(FastBatchOutcome::ZERO);
         }
-        // Check for due custom device deadlines before entering the batch.
+        // Check for due replay inputs or custom device deadlines before entering the batch.
+        if self.has_replay_player() {
+            let vtime = self.platform.read_virtual_time()?;
+            if self.has_due_replay_event(vtime) {
+                return Ok(FastBatchOutcome::ZERO);
+            }
+        }
         if self.has_custom_devices {
             let vtime = self.platform.read_virtual_time()?;
             if self
@@ -465,10 +476,14 @@ impl Installed {
         } else {
             None
         };
+        let replay_deadline = self.next_replay_tick();
+        let replay_active = self.has_replay_player();
         let timed_devices_active = dev_deadline.is_some();
+        let has_due_replay = replay_deadline.is_some_and(|d| d <= now_tick);
         let has_due_device = dev_deadline.is_some_and(|d| d <= now_tick);
+        let has_due_event = has_due_replay || has_due_device;
         let next_tick = self.next_event_tick_smp(now_tick, mtime);
-        let (jump_delta, settlement) = if has_due_device {
+        let (jump_delta, settlement) = if has_due_event {
             (0, WaitSettlement::Jumped)
         } else if let Some(target) = next_tick {
             let delta = target.saturating_sub(now_tick);
@@ -484,12 +499,12 @@ impl Installed {
         if settlement == WaitSettlement::Deadline && jump_delta == 0 {
             return WaitSettlement::Deadline;
         }
-        if !has_due_device && settlement == WaitSettlement::Jumped && jump_delta == 0 {
+        if !has_due_event && settlement == WaitSettlement::Jumped && jump_delta == 0 {
             return WaitSettlement::NoProgress;
         }
 
-        let had_finite_non_device_before =
-            timed_devices_active && self.has_finite_non_device_wake(now_tick, mtime);
+        let had_finite_non_device_before = (timed_devices_active || replay_active)
+            && self.has_finite_non_device_wake(now_tick, mtime);
 
         if jump_delta > 0 {
             let clamped = jump_delta.min(u64::MAX - now_tick);
@@ -504,6 +519,16 @@ impl Installed {
         let mut watchdog_reset = false;
         let mut terminal_event = false;
         let target_vtime = self.platform.read_virtual_time().unwrap_or(now_tick);
+        // Step 1 (ADR-0006 §3.2.2): admit due replay inputs first.
+        if replay_active && self.has_due_replay_event(target_vtime) {
+            if let Err(err) = self.admit_due_replay_inputs(target_vtime) {
+                let pc = self.harts[self.active_hart_cursor as usize].core.state().pc;
+                let failure = Self::replay_error_to_failure(pc, err);
+                self.pending_on_time_failure = Some(failure);
+                return WaitSettlement::Jumped;
+            }
+        }
+        // Step 2: invoke due MmioDevice::on_time callbacks.
         if self.has_custom_devices {
             match self.platform.admit_due_events(target_vtime) {
                 Ok(Ok(outcome)) => {
@@ -600,6 +625,19 @@ impl Installed {
                     StepOutcome::Waiting,
                     self.active_hart_cursor as usize,
                 );
+            }
+            if self.has_replay_player() {
+                let now_vtime = self.platform.read_virtual_time()?;
+                if self.has_due_replay_event(now_vtime) {
+                    if let Err(err) = self.admit_due_replay_inputs(now_vtime) {
+                        let (failure, is_unknown) = Self::replay_error_to_failure(
+                            self.harts[self.active_hart_cursor as usize].core.state().pc,
+                            err,
+                        );
+                        on_time_unknown = is_unknown;
+                        break self.failure_transition(failure);
+                    }
+                }
             }
             if self.has_custom_devices {
                 let now_vtime = self.platform.read_virtual_time()?;

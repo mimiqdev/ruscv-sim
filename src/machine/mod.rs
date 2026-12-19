@@ -9,11 +9,16 @@ mod host_port;
 mod inbound;
 mod owned;
 mod platform;
+mod replay;
 mod smp;
 use debug_hub::DebugHub;
 pub(crate) use owned::OwnedMachine;
 #[cfg(test)]
 pub(crate) use owned::SignalOperation;
+pub use replay::{
+    ReplayEvent, ReplayHeader, ReplayPayload, REPLAY_FORMAT_VERSION, REPLAY_SOURCE_EXTERNAL_IRQ,
+    REPLAY_SOURCE_FROMHOST, REPLAY_SOURCE_UART_RX,
+};
 
 use crate::blocking::{DeviceTargets, TickPeriod, Transport};
 use crate::core::observation::{HartTransition, ObservationSink};
@@ -57,6 +62,73 @@ pub struct BootRegs {
     pub a0: u64,
     /// Initial `a1` (`x11`): physical address of the flattened device tree (DTB).
     pub a1: u64,
+}
+
+/// OpenSBI `fw_dynamic_info` magic (`"OSBI"`, little-endian).
+pub const OPENSBI_FW_DYNAMIC_INFO_MAGIC: u64 = 0x4942_534f;
+/// OpenSBI `fw_dynamic_info` struct version 2.
+pub const OPENSBI_FW_DYNAMIC_INFO_VERSION: u64 = 2;
+
+/// 48-byte little-endian OpenSBI v1.9 `struct fw_dynamic_info` handoff payload
+/// passed via `a2` when booting `fw_dynamic.bin` (ADR-0006 §3.3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FwDynamicInfo {
+    /// Next-stage entry physical address (e.g. Linux `Image` at `0x8020_0000`).
+    pub next_addr: u64,
+    /// Next-stage privilege mode (`0` = U, `1` = S, `3` = M).
+    pub next_mode: u64,
+    /// OpenSBI `options` bitmask (typically `0`).
+    pub options: u64,
+    /// Preferred boot hart ID (typically `0`).
+    pub boot_hart: u64,
+}
+
+impl FwDynamicInfo {
+    /// Default S-mode handoff targeting `next_addr` on boot hart `0`.
+    pub const fn new_supervisor(next_addr: u64) -> Self {
+        Self {
+            next_addr,
+            next_mode: 1,
+            options: 0,
+            boot_hart: 0,
+        }
+    }
+
+    /// Encodes the 48-byte little-endian `struct fw_dynamic_info`.
+    pub const fn to_bytes(self) -> [u8; 48] {
+        let mut out = [0u8; 48];
+        let words = [
+            OPENSBI_FW_DYNAMIC_INFO_MAGIC,
+            OPENSBI_FW_DYNAMIC_INFO_VERSION,
+            self.next_addr,
+            self.next_mode,
+            self.options,
+            self.boot_hart,
+        ];
+        let mut i = 0;
+        while i < 6 {
+            let b = words[i].to_le_bytes();
+            let base = i * 8;
+            out[base] = b[0];
+            out[base + 1] = b[1];
+            out[base + 2] = b[2];
+            out[base + 3] = b[3];
+            out[base + 4] = b[4];
+            out[base + 5] = b[5];
+            out[base + 6] = b[6];
+            out[base + 7] = b[7];
+            i += 1;
+        }
+        out
+    }
+
+    /// Wraps this struct as a [`BootBlob`] loaded at `paddr`.
+    pub fn into_boot_blob(self, paddr: u64) -> BootBlob {
+        BootBlob {
+            paddr,
+            bytes: self.to_bytes().to_vec(),
+        }
+    }
 }
 
 /// Reset lifecycle policy for secondary harts `1..num_harts` (ADR-0006 §3.3.1).
@@ -235,6 +307,10 @@ pub struct MachineConfig {
     pub boot_a2: Option<u64>,
     /// Reset lifecycle policy for secondary harts `1..num_harts`.
     pub secondary_hart_reset_policy: SecondaryHartResetPolicy,
+    /// Optional deterministic input recording destination path (ADR-0006 §6.3.3).
+    pub record_inputs: Option<std::path::PathBuf>,
+    /// Optional deterministic input replay source path (ADR-0006 §6.3.3).
+    pub replay_inputs: Option<std::path::PathBuf>,
 }
 impl MachineConfig {
     pub fn new(platform: PlatformKind) -> Self {
@@ -276,7 +352,26 @@ impl MachineConfig {
             smp_slice_turns: NonZeroU64::new(64).expect("64 is non-zero"),
             boot_a2: None,
             secondary_hart_reset_policy: SecondaryHartResetPolicy::AllRunnableAtReset,
+            record_inputs: None,
+            replay_inputs: None,
         }
+    }
+
+    /// Configures deterministic input recording to `path` (native-only, no debugger/DMI).
+    pub fn with_record_inputs(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.record_inputs = Some(path.into());
+        self
+    }
+
+    /// Configures deterministic input replay from `path` (native-only, no debugger/DMI).
+    pub fn with_replay_inputs(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.replay_inputs = Some(path.into());
+        self
+    }
+
+    /// Returns `true` when either deterministic input recording or replay is configured.
+    pub const fn has_replay_mode(&self) -> bool {
+        self.record_inputs.is_some() || self.replay_inputs.is_some()
     }
 
     /// Configures the hart count (`1..=MAX_SMP_HARTS`).
@@ -548,6 +643,8 @@ pub enum MachineError {
     SimulatorFailure(crate::core::SimulatorFailure),
     #[error("{0}")]
     Debug(String),
+    #[error("replay error: {0}")]
+    Replay(String),
     #[error(transparent)]
     Extension(#[from] crate::ext::ExtensionConfigError),
     #[error(transparent)]
@@ -893,6 +990,10 @@ struct Installed {
     has_custom_devices: bool,
     /// Initial boot handoff registers re-applied on in-run watchdog resets.
     boot_regs: Option<BootRegs>,
+    /// Active deterministic input recorder (`--record-inputs`).
+    replay_recorder: Option<replay::ReplayRecorder>,
+    /// Active deterministic input player (`--replay-inputs`).
+    replay_player: Option<replay::ReplayPlayer>,
     #[cfg(test)]
     before_turn: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Runs inside the turn, after the turn-start sample and before the Hart's
@@ -917,6 +1018,18 @@ impl Installed {
             && (config.svade == Some(true) || config.svadu == Some(true))
         {
             return Err(MachineError::UnsupportedAdCapabilities);
+        }
+        // ADR-0006 §6.3.3: deterministic record/replay is native-only and cannot
+        // run both record and replay simultaneously.
+        if config.record_inputs.is_some() && config.replay_inputs.is_some() {
+            return Err(MachineError::Replay(
+                "cannot enable --record-inputs and --replay-inputs simultaneously".into(),
+            ));
+        }
+        if config.has_replay_mode()
+            && (config.platform != PlatformKind::Native || !config.transport.is_native())
+        {
+            return Err(MachineError::UnsupportedTransport);
         }
         let route = if config.allow_unbounded_native_extensions
             && matches!(config.transport, Transport::Native)
@@ -1017,6 +1130,37 @@ impl Installed {
                 retired_instructions: 0,
             });
         }
+        let (replay_recorder, replay_player) = if config.has_replay_mode() {
+            let rvv_vlen_bytes = harts[0].core.read_csr(crate::ext::rvv::CSR_VLENB).ok();
+            let selected_fromhost = config.fromhost_override.or_else(|| image.fromhost());
+            let header = replay::compute_replay_header(
+                config,
+                &image,
+                platform.ram_size(),
+                platform.selected_tohost,
+                selected_fromhost,
+                registry.as_deref(),
+                rvv_vlen_bytes,
+            )?;
+            if let Some(ref record_path) = config.record_inputs {
+                (
+                    Some(replay::ReplayRecorder::create(record_path, &header)?),
+                    None,
+                )
+            } else if let Some(ref replay_path) = config.replay_inputs {
+                (
+                    None,
+                    Some(replay::ReplayPlayer::load_and_validate(
+                        replay_path,
+                        &header,
+                    )?),
+                )
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
         Ok(Self {
             harts,
             num_harts,
@@ -1037,6 +1181,8 @@ impl Installed {
             diagnostics_enabled: config.mmio_trace.is_some() || config.warn_mmio,
             has_custom_devices: !config.board.is_ruscv_virt(),
             boot_regs: config.boot_regs,
+            replay_recorder,
+            replay_player,
             #[cfg(test)]
             before_turn: None,
             #[cfg(test)]
@@ -1267,6 +1413,17 @@ impl Installed {
                 }
             } else {
                 limit = 0;
+            }
+        }
+        // Cap fast batch at the next recorded replay event timestamp.
+        if let Some(replay_tick) = self.next_replay_tick() {
+            let vtime = bus.virtual_time();
+            if replay_tick <= vtime {
+                return Ok(FastBatchOutcome::ZERO);
+            }
+            let delta = replay_tick - vtime;
+            if delta < limit {
+                limit = delta;
             }
         }
         // Keep `mtime + executed` from wrapping past `u64::MAX` inside a batch.
@@ -1540,6 +1697,11 @@ impl Installed {
                 return true;
             }
         }
+        if let Some(replay_tick) = self.next_replay_tick() {
+            if replay_tick < u64::MAX {
+                return true;
+            }
+        }
         for (h, slot) in self.harts.iter().enumerate() {
             if slot.lifecycle == HartLifecycle::Parked || slot.core.in_debug_mode() {
                 continue;
@@ -1579,6 +1741,63 @@ impl Installed {
             }
         }
         false
+    }
+
+    #[inline]
+    pub(super) fn next_replay_tick(&self) -> Option<u64> {
+        self.replay_player
+            .as_ref()
+            .and_then(|p| p.next_event_tick())
+    }
+
+    #[inline]
+    pub(super) fn has_due_replay_event(&self, now_tick: u64) -> bool {
+        self.replay_player
+            .as_ref()
+            .is_some_and(|p| p.has_due_event(now_tick))
+    }
+
+    #[inline]
+    pub(super) fn has_replay_player(&self) -> bool {
+        self.replay_player.is_some()
+    }
+
+    /// Step 1 of ADR-0006 §3.2.2 canonical due-event admission: injects all
+    /// unconsumed replay inputs with `virtual_time <= now_tick` in canonical
+    /// `(virtual_time, source_id, admission_seq)` order.
+    pub(super) fn admit_due_replay_inputs(&mut self, now_tick: u64) -> Result<(), MachineError> {
+        let Some(player) = self.replay_player.as_mut() else {
+            return Ok(());
+        };
+        let due = player.drain_due(now_tick);
+        for ev in due {
+            match ev.payload {
+                replay::ReplayPayload::UartRx(byte) => {
+                    self.platform.receive_uart(byte)?;
+                }
+                replay::ReplayPayload::ExternalIrqLevel { source, high } => {
+                    self.platform.set_external_irq(source, high)?;
+                }
+                replay::ReplayPayload::FromhostWrite(value) => {
+                    self.platform.write_fromhost(value)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn replay_error_to_failure(
+        pc: u64,
+        err: MachineError,
+    ) -> (crate::core::SimulatorFailure, bool) {
+        (
+            crate::core::SimulatorFailure {
+                pc,
+                kind: crate::core::SimulatorFailureKind::HostBackend,
+                message: format!("deterministic replay input admission failed: {err}"),
+            },
+            false,
+        )
     }
 
     fn admit_due_events_or_failure(
@@ -1688,6 +1907,19 @@ impl Installed {
                 self.pending_terminal_event = false;
                 break self.waiting_transition();
             }
+            if self.has_replay_player() {
+                let now_vtime = self.platform.read_virtual_time()?;
+                if self.has_due_replay_event(now_vtime) {
+                    if let Err(err) = self.admit_due_replay_inputs(now_vtime) {
+                        let (failure, is_unknown) = Self::replay_error_to_failure(
+                            self.harts[self.active_hart_cursor as usize].core.state().pc,
+                            err,
+                        );
+                        on_time_unknown = is_unknown;
+                        break self.failure_transition(failure);
+                    }
+                }
+            }
             if self.has_custom_devices {
                 let now_vtime = self.platform.read_virtual_time()?;
                 if let Some((failure, is_unknown)) = self.admit_due_events_or_failure(now_vtime)? {
@@ -1748,6 +1980,7 @@ impl Installed {
             }
             let timed_devices_active =
                 self.has_custom_devices && self.platform.next_device_deadline()?.is_some();
+            let replay_active = self.has_replay_player();
             match self.settle_wait() {
                 WaitSettlement::NoProgress => {
                     if self.harts[0].core.in_debug_mode() {
@@ -1809,9 +2042,9 @@ impl Installed {
                         break hart;
                     }
                     // Preserve single-jump NoProgress semantics when no timed
-                    // device is active; when timed devices are active, let the
+                    // device or replay stream is active; otherwise let the
                     // bounded consecutive zero-wake jump guard govern termination.
-                    if !timed_devices_active {
+                    if !timed_devices_active && !replay_active {
                         jumped = true;
                     }
                 }
@@ -2204,19 +2437,22 @@ impl Installed {
         } else {
             None
         };
+        let replay_deadline = self.next_replay_tick();
+        let replay_active = self.has_replay_player();
         let timed_devices_active = dev_deadline.is_some();
+        let has_due_replay = replay_deadline.is_some_and(|d| d <= vtime);
+        let replay_delta = replay_deadline.and_then(|d| (d > vtime).then(|| d - vtime));
         let device_delta = dev_deadline.and_then(|d| (d > vtime).then(|| d - vtime));
         let has_due_device = dev_deadline.is_some_and(|d| d <= vtime);
-        let event_delta = match (timer_delta, device_delta) {
-            (Some(t), Some(d)) => Some(t.min(d)),
-            (Some(t), None) => Some(t),
-            (None, Some(d)) => Some(d),
-            (None, None) => None,
-        };
+        let has_due_event = has_due_replay || has_due_device;
+        let event_delta = [timer_delta, device_delta, replay_delta]
+            .into_iter()
+            .flatten()
+            .min();
         let deadline_delta = self
             .virtual_deadline
             .map(|deadline| deadline.saturating_sub(vtime));
-        let (jump_delta, settlement) = if has_due_device {
+        let (jump_delta, settlement) = if has_due_event {
             (0, WaitSettlement::Jumped)
         } else {
             match (event_delta, deadline_delta) {
@@ -2234,13 +2470,13 @@ impl Installed {
             return WaitSettlement::Deadline;
         }
         // Never report `Jumped` with zero time advance unless a custom device
-        // is actually due right now.
-        if !has_due_device && settlement == WaitSettlement::Jumped && jump_delta == 0 {
+        // or replay input is actually due right now.
+        if !has_due_event && settlement == WaitSettlement::Jumped && jump_delta == 0 {
             return WaitSettlement::NoProgress;
         }
         // ADR-0006 §3.2.2: classify jump *before* destination admission.
-        let had_finite_non_device_before =
-            timed_devices_active && self.has_finite_non_device_wake(vtime, mtime);
+        let had_finite_non_device_before = (timed_devices_active || replay_active)
+            && self.has_finite_non_device_wake(vtime, mtime);
         if jump_delta > 0 {
             if self.platform.advance_idle_jump(jump_delta).is_err() {
                 return WaitSettlement::NoProgress;
@@ -2260,26 +2496,40 @@ impl Installed {
         }
         let mut watchdog_reset = false;
         let mut terminal_or_reset = false;
-        let target_vtime = if timed_devices_active {
+        let target_vtime = if timed_devices_active || replay_active {
             let tv = self.platform.read_virtual_time().unwrap_or(vtime);
-            match self.platform.admit_due_events(tv) {
-                Ok(Ok(outcome)) => {
-                    watchdog_reset = outcome.watchdog_reset;
-                    terminal_or_reset = outcome.terminal_or_reset();
-                    if outcome.has_terminal_event {
-                        self.pending_terminal_event = true;
-                    }
-                    if watchdog_reset && self.handle_watchdog_reset().is_err() {
-                        return WaitSettlement::NoProgress;
-                    }
-                }
-                Ok(Err((device, err))) => {
-                    let failure =
-                        Self::on_time_error_to_failure(self.harts[0].core.state().pc, device, err);
+            // Step 1 (ADR-0006 §3.2.2): admit due replay inputs first.
+            if replay_active && self.has_due_replay_event(tv) {
+                if let Err(err) = self.admit_due_replay_inputs(tv) {
+                    let failure = Self::replay_error_to_failure(self.harts[0].core.state().pc, err);
                     self.pending_on_time_failure = Some(failure);
                     return WaitSettlement::Jumped;
                 }
-                Err(_) => return WaitSettlement::NoProgress,
+            }
+            // Step 2: invoke due MmioDevice::on_time callbacks.
+            if timed_devices_active {
+                match self.platform.admit_due_events(tv) {
+                    Ok(Ok(outcome)) => {
+                        watchdog_reset = outcome.watchdog_reset;
+                        terminal_or_reset = outcome.terminal_or_reset();
+                        if outcome.has_terminal_event {
+                            self.pending_terminal_event = true;
+                        }
+                        if watchdog_reset && self.handle_watchdog_reset().is_err() {
+                            return WaitSettlement::NoProgress;
+                        }
+                    }
+                    Ok(Err((device, err))) => {
+                        let failure = Self::on_time_error_to_failure(
+                            self.harts[0].core.state().pc,
+                            device,
+                            err,
+                        );
+                        self.pending_on_time_failure = Some(failure);
+                        return WaitSettlement::Jumped;
+                    }
+                    Err(_) => return WaitSettlement::NoProgress,
+                }
             }
             tv
         } else {
@@ -2471,6 +2721,11 @@ impl Machine {
     /// Explicit image placement while drained; validation failure is atomic with
     /// respect to the existing composition. Replacing RAM isolates stale handles.
     pub fn install(&self, image: Arc<LoadImage>) -> Result<(), MachineError> {
+        if self.inner.config.has_replay_mode() && self.inner.debug.attached() {
+            return Err(MachineError::Replay(
+                "cannot install record/replay run while a debugger is attached".into(),
+            ));
+        }
         let mut admission = lock(&self.inner.gate)?;
         admission.mutation_allowed()?;
         self.replace(&mut admission, image, false)
@@ -2799,6 +3054,12 @@ impl Machine {
 
     /// Set the DM's Hart `hart_id` request and drive its Hart input.
     pub fn set_haltreq_at(&self, hart_id: u32, haltreq: bool) -> Result<(), MachineError> {
+        if self.inner.config.has_replay_mode() {
+            return Err(MachineError::Replay(
+                "set_haltreq is disallowed while --record-inputs or --replay-inputs is active"
+                    .into(),
+            ));
+        }
         self.with_core_at_mut(hart_id, |core| {
             self.inner
                 .debug
@@ -2823,13 +3084,20 @@ impl Machine {
 
     /// Debugger write of `dcsr` on `hart_id`. Returns the stored value.
     pub fn write_dcsr_at(&self, hart_id: u32, value: u64) -> Result<u64, MachineError> {
+        if self.inner.config.has_replay_mode() {
+            return Err(MachineError::Replay(
+                "write_dcsr is disallowed while --record-inputs or --replay-inputs is active"
+                    .into(),
+            ));
+        }
         self.with_core_at_mut(hart_id, |core| core.write_dcsr(value))
     }
 
     /// Debugger write of `dcsr`. Returns the stored value.
     /// Fails closed with [`MachineError::AmbiguousHartSelection`] when `num_harts > 1`.
     pub fn write_dcsr(&self, value: u64) -> Result<u64, MachineError> {
-        self.with_core_mut(|core| core.write_dcsr(value))
+        self.require_single_hart()?;
+        self.write_dcsr_at(0, value)
     }
 
     pub fn dpc(&self) -> Result<u64, MachineError> {
@@ -2838,13 +3106,20 @@ impl Machine {
 
     /// Leave Debug Mode on `hart_id`. See [`RiscvCore::debug_resume`].
     pub fn debug_resume_at(&self, hart_id: u32) -> Result<bool, MachineError> {
+        if self.inner.config.has_replay_mode() {
+            return Err(MachineError::Replay(
+                "debug_resume is disallowed while --record-inputs or --replay-inputs is active"
+                    .into(),
+            ));
+        }
         self.with_core_at_mut(hart_id, |core| core.debug_resume())
     }
 
     /// Leave Debug Mode. See [`RiscvCore::debug_resume`].
     /// Fails closed with [`MachineError::AmbiguousHartSelection`] when `num_harts > 1`.
     pub fn debug_resume(&self) -> Result<bool, MachineError> {
-        self.with_core_mut(|core| core.debug_resume())
+        self.require_single_hart()?;
+        self.debug_resume_at(0)
     }
 
     /// Coherent inspection of `hart_id` under admission exclusion.
@@ -3107,16 +3382,25 @@ impl Machine {
         let generation = self.status()?.generation;
         let _lease =
             Lease::host_boundary(&self.inner.gate, generation)?.ok_or(MachineError::Busy)?;
-        let domain = self
+        let mut domain = self
             .inner
             .installed
             .try_lock()
             .map_err(|_| MachineError::Busy)?;
-        domain
-            .as_ref()
-            .ok_or(MachineError::NoImage)?
-            .platform
-            .receive_uart(byte)
+        let installed = domain.as_mut().ok_or(MachineError::NoImage)?;
+        if installed.replay_player.is_some() {
+            return Err(MachineError::Replay(
+                "external receive_uart is disallowed during active replay".into(),
+            ));
+        }
+        installed.platform.receive_uart(byte)?;
+        if installed.replay_recorder.is_some() {
+            let vtime = installed.platform.read_virtual_time()?;
+            if let Some(rec) = installed.replay_recorder.as_mut() {
+                rec.record(vtime, replay::ReplayPayload::UartRx(byte))?;
+            }
+        }
+        Ok(())
     }
 
     /// Asserts or deasserts one PLIC external interrupt source level
@@ -3125,16 +3409,31 @@ impl Machine {
         let generation = self.status()?.generation;
         let _lease =
             Lease::host_boundary(&self.inner.gate, generation)?.ok_or(MachineError::Busy)?;
-        let domain = self
+        let mut domain = self
             .inner
             .installed
             .try_lock()
             .map_err(|_| MachineError::Busy)?;
-        domain
-            .as_ref()
-            .ok_or(MachineError::NoImage)?
-            .platform
-            .set_external_irq(source_id, level)
+        let installed = domain.as_mut().ok_or(MachineError::NoImage)?;
+        if installed.replay_player.is_some() {
+            return Err(MachineError::Replay(
+                "external set_external_irq is disallowed during active replay".into(),
+            ));
+        }
+        installed.platform.set_external_irq(source_id, level)?;
+        if installed.replay_recorder.is_some() {
+            let vtime = installed.platform.read_virtual_time()?;
+            if let Some(rec) = installed.replay_recorder.as_mut() {
+                rec.record(
+                    vtime,
+                    replay::ReplayPayload::ExternalIrqLevel {
+                        source: source_id,
+                        high: level,
+                    },
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Writes one 64-bit host-to-guest value to the installed image's
@@ -3143,21 +3442,30 @@ impl Machine {
         let generation = self.status()?.generation;
         let mut lease =
             Lease::host_boundary(&self.inner.gate, generation)?.ok_or(MachineError::Busy)?;
-        let domain = self
+        let mut domain = self
             .inner
             .installed
             .try_lock()
             .map_err(|_| MachineError::Busy)?;
-        let result = domain
-            .as_ref()
-            .ok_or(MachineError::NoImage)?
-            .platform
-            .write_fromhost(value);
+        let installed = domain.as_mut().ok_or(MachineError::NoImage)?;
+        if installed.replay_player.is_some() {
+            return Err(MachineError::Replay(
+                "external write_fromhost is disallowed during active replay".into(),
+            ));
+        }
+        let result = installed.platform.write_fromhost(value);
         if matches!(result, Err(MachineError::Memory(MemoryError::Unknown(_)))) {
             lease.mark_unknown();
             return Err(MachineError::UnknownCompletion);
         }
-        result
+        result?;
+        if installed.replay_recorder.is_some() {
+            let vtime = installed.platform.read_virtual_time()?;
+            if let Some(rec) = installed.replay_recorder.as_mut() {
+                rec.record(vtime, replay::ReplayPayload::FromhostWrite(value))?;
+            }
+        }
+        Ok(())
     }
 
     /// Reads the installed image's RAM-resident `fromhost` doubleword under
@@ -3213,11 +3521,23 @@ pub struct DebugPort {
 impl DebugPort {
     /// Read one DMI register. The low 7 bits are the address.
     pub fn dmi_read(&self, addr: u8) -> Result<u32, MachineError> {
+        if self.inner.config.has_replay_mode() {
+            return Err(MachineError::Replay(
+                "DebugPort::dmi_read is disallowed while --record-inputs or --replay-inputs is active"
+                    .into(),
+            ));
+        }
         self.inner.debug.post(addr, None)
     }
 
     /// Write one DMI register. The low 7 bits are the address.
     pub fn dmi_write(&self, addr: u8, value: u32) -> Result<(), MachineError> {
+        if self.inner.config.has_replay_mode() {
+            return Err(MachineError::Replay(
+                "DebugPort::dmi_write is disallowed while --record-inputs or --replay-inputs is active"
+                    .into(),
+            ));
+        }
         self.inner.debug.post(addr, Some(value)).map(|_| ())
     }
 
@@ -3279,3 +3599,6 @@ mod m7a_tests;
 
 #[cfg(test)]
 mod m7b_tests;
+
+#[cfg(test)]
+mod m7c_tests;

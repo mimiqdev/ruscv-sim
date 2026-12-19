@@ -210,6 +210,10 @@ impl OwnedMachine {
         self.domain_mut().harts[0].core.set_verbose(verbose);
     }
     pub(crate) fn write_dcsr(&mut self, value: u64) -> u64 {
+        assert!(
+            !self.control.inner.config.has_replay_mode(),
+            "write_dcsr is disallowed while --record-inputs or --replay-inputs is active"
+        );
         self.domain_mut().harts[0].core.write_dcsr(value)
     }
     pub(crate) fn dcsr(&self) -> u64 {
@@ -817,10 +821,18 @@ impl OwnedMachine {
     /// The Machine owns the Debug Module. A later [`Machine::fresh_reset`]
     /// reloads the hart and leaves this module in place.
     pub(crate) fn attach_debugger(&mut self) -> DebugPort {
+        assert!(
+            !self.control.inner.config.has_replay_mode(),
+            "attach_debugger is disallowed while --record-inputs or --replay-inputs is active"
+        );
         self.control.inner.debug.attach();
         DebugPort {
             inner: Arc::clone(&self.control.inner),
         }
+    }
+
+    pub(crate) fn is_replaying(&self) -> bool {
+        self.control.inner.config.replay_inputs.is_some()
     }
 
     pub(crate) fn debugger_attached(&self) -> bool {
@@ -829,6 +841,12 @@ impl OwnedMachine {
 
     /// `--halted`. The next Hart boundary enters Debug Mode before fetch.
     pub(crate) fn request_halt(&mut self) -> Result<(), MachineError> {
+        if self.control.inner.config.has_replay_mode() {
+            return Err(MachineError::Replay(
+                "--halted / request_halt is disallowed while --record-inputs or --replay-inputs is active"
+                    .into(),
+            ));
+        }
         let hub = Arc::clone(&self.control.inner);
         hub.debug
             .dm
@@ -1220,10 +1238,20 @@ impl OwnedMachine {
     }
 
     pub(crate) fn dmi_read(&mut self, addr: u8) -> Result<u32, MachineError> {
+        if self.control.inner.config.has_replay_mode() {
+            return Err(MachineError::Replay(
+                "dmi_read is disallowed while --record-inputs or --replay-inputs is active".into(),
+            ));
+        }
         self.admit_direct(addr, None)
     }
 
     pub(crate) fn dmi_write(&mut self, addr: u8, value: u32) -> Result<(), MachineError> {
+        if self.control.inner.config.has_replay_mode() {
+            return Err(MachineError::Replay(
+                "dmi_write is disallowed while --record-inputs or --replay-inputs is active".into(),
+            ));
+        }
         self.admit_direct(addr, Some(value)).map(|_| ())
     }
 
@@ -1527,36 +1555,85 @@ impl OwnedMachine {
 
     /// Injects one byte into the UART window's receive direction under
     /// boundary-exclusive host admission.
-    pub(crate) fn receive_uart(&self, byte: u8) -> Result<(), MachineError> {
+    pub(crate) fn receive_uart(&mut self, byte: u8) -> Result<(), MachineError> {
         let generation = self.control.status()?.generation;
         let _lease = Lease::host_boundary(&self.control.inner.gate, generation)?
             .ok_or(MachineError::Busy)?;
-        self.domain().platform.receive_uart(byte)
+        let installed = self.domain_mut();
+        if installed.replay_player.is_some() {
+            return Err(MachineError::Replay(
+                "external receive_uart is disallowed during active replay".into(),
+            ));
+        }
+        installed.platform.receive_uart(byte)?;
+        if installed.replay_recorder.is_some() {
+            let vtime = installed.platform.read_virtual_time()?;
+            if let Some(rec) = installed.replay_recorder.as_mut() {
+                rec.record(vtime, replay::ReplayPayload::UartRx(byte))?;
+            }
+        }
+        Ok(())
     }
 
     /// Asserts or deasserts one PLIC external interrupt source level
     /// (`1..SYSTEM_BUS_PLIC_NUM_SOURCES`) under boundary-exclusive host admission.
     #[cfg(any(test, feature = "capi"))]
-    pub(crate) fn set_external_irq(&self, source_id: u32, level: bool) -> Result<(), MachineError> {
+    pub(crate) fn set_external_irq(
+        &mut self,
+        source_id: u32,
+        level: bool,
+    ) -> Result<(), MachineError> {
         let generation = self.control.status()?.generation;
         let _lease = Lease::host_boundary(&self.control.inner.gate, generation)?
             .ok_or(MachineError::Busy)?;
-        self.domain().platform.set_external_irq(source_id, level)
+        let installed = self.domain_mut();
+        if installed.replay_player.is_some() {
+            return Err(MachineError::Replay(
+                "external set_external_irq is disallowed during active replay".into(),
+            ));
+        }
+        installed.platform.set_external_irq(source_id, level)?;
+        if installed.replay_recorder.is_some() {
+            let vtime = installed.platform.read_virtual_time()?;
+            if let Some(rec) = installed.replay_recorder.as_mut() {
+                rec.record(
+                    vtime,
+                    replay::ReplayPayload::ExternalIrqLevel {
+                        source: source_id,
+                        high: level,
+                    },
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Writes one 64-bit host-to-guest value to the installed image's
     /// RAM-resident `fromhost` doubleword under boundary-exclusive host admission.
     #[cfg(any(test, feature = "capi"))]
-    pub(crate) fn write_fromhost(&self, value: u64) -> Result<(), MachineError> {
+    pub(crate) fn write_fromhost(&mut self, value: u64) -> Result<(), MachineError> {
         let generation = self.control.status()?.generation;
         let mut lease = Lease::host_boundary(&self.control.inner.gate, generation)?
             .ok_or(MachineError::Busy)?;
-        let result = self.domain().platform.write_fromhost(value);
+        let installed = self.domain_mut();
+        if installed.replay_player.is_some() {
+            return Err(MachineError::Replay(
+                "external write_fromhost is disallowed during active replay".into(),
+            ));
+        }
+        let result = installed.platform.write_fromhost(value);
         if matches!(result, Err(MachineError::Memory(MemoryError::Unknown(_)))) {
             lease.mark_unknown();
             return Err(MachineError::UnknownCompletion);
         }
-        result
+        result?;
+        if installed.replay_recorder.is_some() {
+            let vtime = installed.platform.read_virtual_time()?;
+            if let Some(rec) = installed.replay_recorder.as_mut() {
+                rec.record(vtime, replay::ReplayPayload::FromhostWrite(value))?;
+            }
+        }
+        Ok(())
     }
 
     /// Reads the installed image's RAM-resident `fromhost` doubleword under
