@@ -5433,6 +5433,9 @@ mod svinval_svnapot_tests;
 mod hypervisor_m4b_tests;
 
 #[cfg(test)]
+#[path = "m6_b_parity_tests.rs"]
+mod m6_b_parity_tests;
+#[cfg(test)]
 #[path = "stateen_sscofpmf_tests.rs"]
 mod stateen_sscofpmf_tests;
 

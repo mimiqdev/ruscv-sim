@@ -25,6 +25,9 @@ pub(crate) enum BatchOutcomeKind {
 pub(crate) enum AdmissionRejectReason {
     Virtualized,
     EffectiveDataVirtualizedMprvMpv,
+    /// Retained for M6-A diagnostic schema compatibility (always 0 since M6-B
+    /// admits `mcountinhibit.CY`/`IR`-inhibited batches).
+    #[allow(dead_code)]
     HpmMcountinhibitCyIr,
     HpmActiveEventFence,
     PendingInterrupt,
