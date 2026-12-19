@@ -1,9 +1,10 @@
+diff --git a/src/dm/mod.rs b/src/dm/mod.rs
 --- a/src/dm/mod.rs
 +++ b/src/dm/mod.rs
-@@ -219,7 +219,7 @@
+@@ -361,7 +361,7 @@
      /// that selects this register. A busy access is an error and never starts
      /// a command. A nonzero `cmderr` also suppresses it.
-     fn buffer_access(&mut self, hart: &mut RiscvCore, bit: u32) {
+     fn buffer_access_refs(&mut self, harts: &mut [&mut RiscvCore], parked_mask: u32, bit: u32) {
 -        if self.busy_error() || self.abstractauto & (1 << bit) == 0 || self.cmderr != 0 {
 +        if self.busy_error() || self.cmderr != 0 {
              return;

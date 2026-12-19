@@ -454,12 +454,22 @@ fn standard_facades_route_admitted_atomics_only_through_one_validated_envelope()
     );
     let owner = std::fs::read_to_string("src/machine/mod.rs").unwrap();
     assert_eq!(
-        owner.matches("self.core.step_transition(observe)").count(),
+        owner
+            .matches("self.harts[0].core.step_transition(observe)")
+            .count(),
         1,
-        "one shared Machine-to-Hart invocation"
+        "one shared single-hart Machine-to-Hart invocation"
+    );
+    let smp_owner = std::fs::read_to_string("src/machine/smp.rs").unwrap();
+    assert_eq!(
+        smp_owner
+            .matches("self.harts[idx].core.step_transition(observe)")
+            .count(),
+        1,
+        "one shared multi-hart Machine-to-Hart invocation"
     );
     let platform = std::fs::read_to_string("src/machine/platform.rs").unwrap();
-    assert!(platform.contains("SystemBus::physical_backend(bus.clone())"));
+    assert!(platform.contains("HartSystemBusBackend::new(bus.clone(), h)"));
     assert!(platform.contains("NativeRamBackend::new(memory.clone(), 0, ram_size)"));
 
     // Each instruction-kind arm has one atomic port call.  The validated

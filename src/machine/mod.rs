@@ -9,6 +9,7 @@ mod host_port;
 mod inbound;
 mod owned;
 mod platform;
+mod smp;
 use debug_hub::DebugHub;
 pub(crate) use owned::OwnedMachine;
 #[cfg(test)]
@@ -19,6 +20,7 @@ use crate::core::observation::{HartTransition, ObservationSink};
 use crate::core::{CoreState, RiscvCore, StepOutcome};
 use crate::elf::LoadImage;
 pub use crate::isa::{InvalidPmpEntriesError, IsaProfile, MaxPagingMode, PmpEntries};
+pub use crate::memory::MAX_SMP_HARTS;
 use crate::memory::{MemoryError, MemoryInterface};
 use crate::peripherals::uart16550::UartInspection;
 use crate::physical::PhysicalBackendError;
@@ -51,10 +53,38 @@ pub struct BootBlob {
 /// Initial RISC-V boot handoff registers applied on install and `fresh_reset`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BootRegs {
-    /// Initial `a0` (`x10`): boot hart ID (typically `0`).
+    /// Initial `a0` (`x10`): boot hart ID (typically `0`; overridden to `mhartid` when `num_harts > 1`).
     pub a0: u64,
     /// Initial `a1` (`x11`): physical address of the flattened device tree (DTB).
     pub a1: u64,
+}
+
+/// Reset lifecycle policy for secondary harts `1..num_harts` (ADR-0006 §3.3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SecondaryHartResetPolicy {
+    /// All harts enter `HartLifecycle::Running` at reset (default for `ruscv-virt`).
+    #[default]
+    AllRunnableAtReset,
+    /// Hart `0` enters `Running`; harts `1..num_harts` enter `Parked` until
+    /// released by `PlatformEvent::HartControl(HartControlAction::Start { .. })`.
+    SecondaryParkedAtReset,
+}
+
+/// Per-hart scheduling lifecycle state (ADR-0006 §3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HartLifecycle {
+    #[default]
+    Running,
+    Parked,
+}
+
+/// Per-hart slot owned by [`Machine`] (ADR-0006 §2.2).
+pub struct HartSlot {
+    pub(crate) core: RiscvCore,
+    pub(crate) lifecycle: HartLifecycle,
+    pub(crate) reset_pc: u64,
+    pub(crate) completed_turns: u64,
+    pub(crate) retired_instructions: u64,
 }
 
 /// Backing storage for an optional VirtIO-MMIO block device (`virtio-blk`).
@@ -197,6 +227,14 @@ pub struct MachineConfig {
     pub mmio_trace: Option<Arc<dyn MmioTraceSink>>,
     /// Opt-in structured stderr warnings on unmapped/faulted MMIO accesses.
     pub warn_mmio: bool,
+    /// Number of architectural harts (`1..=MAX_SMP_HARTS`, default `1`).
+    pub num_harts: u32,
+    /// Round-robin slice grant in completed guest turns when `num_harts > 1` (default `64`).
+    pub smp_slice_turns: NonZeroU64,
+    /// Optional `a2` (`x12`) boot handoff register (e.g. `fw_dynamic_info` address).
+    pub boot_a2: Option<u64>,
+    /// Reset lifecycle policy for secondary harts `1..num_harts`.
+    pub secondary_hart_reset_policy: SecondaryHartResetPolicy,
 }
 impl MachineConfig {
     pub fn new(platform: PlatformKind) -> Self {
@@ -234,7 +272,35 @@ impl MachineConfig {
             max_consecutive_idle_jumps: NonZeroU64::MIN,
             mmio_trace: None,
             warn_mmio: false,
+            num_harts: 1,
+            smp_slice_turns: NonZeroU64::new(64).expect("64 is non-zero"),
+            boot_a2: None,
+            secondary_hart_reset_policy: SecondaryHartResetPolicy::AllRunnableAtReset,
         }
+    }
+
+    /// Configures the hart count (`1..=MAX_SMP_HARTS`).
+    pub fn with_num_harts(mut self, num_harts: u32) -> Self {
+        self.num_harts = num_harts;
+        self
+    }
+
+    /// Configures the round-robin SMP slice length in completed guest turns.
+    pub fn with_smp_slice_turns(mut self, turns: NonZeroU64) -> Self {
+        self.smp_slice_turns = turns;
+        self
+    }
+
+    /// Configures an optional `a2` (`x12`) boot handoff value.
+    pub fn with_boot_a2(mut self, a2: Option<u64>) -> Self {
+        self.boot_a2 = a2;
+        self
+    }
+
+    /// Configures the reset lifecycle policy for secondary harts `1..num_harts`.
+    pub fn with_secondary_hart_reset_policy(mut self, policy: SecondaryHartResetPolicy) -> Self {
+        self.secondary_hart_reset_policy = policy;
+        self
     }
 
     /// Selects a declarative [`BoardDescriptor`] (`ruscv-virt` or custom board).
@@ -470,6 +536,10 @@ pub enum MachineError {
     NoPlic,
     #[error("invalid PLIC external interrupt source {0}; valid sources are 1..32")]
     InvalidExternalIrq(u32),
+    #[error("ambiguous hart selection on multi-hart Machine; use the hart-indexed API")]
+    AmbiguousHartSelection,
+    #[error("invalid hart ID {0}")]
+    InvalidHartId(u32),
     #[error("no RAM-backed selected tohost")]
     NoRamTohost,
     #[error("no RAM-backed fromhost")]
@@ -667,6 +737,7 @@ impl DebugBoundary {
 /// before the next turn or drain acknowledgment. Historical fact copies are not
 /// an attached asynchronous delivery queue.
 pub struct MachineTurn {
+    hart_id: u32,
     hart: HartTransition,
     events: Vec<PlatformEvent>,
     tohost: Option<TohostSample>,
@@ -678,6 +749,10 @@ pub struct MachineTurn {
     _receipt: Lease,
 }
 impl MachineTurn {
+    /// Hardware thread ID (`mhartid`) that produced this turn.
+    pub fn hart_id(&self) -> u32 {
+        self.hart_id
+    }
     pub fn boundary(&self) -> &BoundaryFacts {
         &self.boundary
     }
@@ -783,7 +858,13 @@ pub struct MachineStatus {
 type AfterTurnStart = Arc<dyn Fn(&Platform) + Send + Sync>;
 
 struct Installed {
-    core: RiscvCore,
+    harts: Vec<HartSlot>,
+    num_harts: u32,
+    smp_slice_turns: NonZeroU64,
+    active_hart_cursor: u32,
+    slice_turns_completed: u64,
+    secondary_hart_reset_policy: SecondaryHartResetPolicy,
+    boot_a2: Option<u64>,
     platform: Platform,
     image: Arc<LoadImage>,
     /// The Machine's selected temporal-coupling quantum in Platform ticks
@@ -867,42 +948,75 @@ impl Installed {
             registry.as_deref(),
             reset_kind,
         )?;
-        let mut core = RiscvCore::new_with_physical_access(
-            platform.typed.clone(),
-            platform.typed.clone(),
-            platform.fetch.clone(),
-            platform.data.clone(),
-        );
-        // The Machine owns the ISA profile + extension recipe and composes them
-        // transactionally at Hart construction (ADR-0003, ADR-0005 §2.1.2).
-        core.set_max_paging_mode_unchecked(effective_max_paging);
-        core.set_pmp_entries(effective_pmp_entries);
-        core.install_composed_registry(config.isa, registry);
-        core.set_pointer_masking(effective_pointer_masking);
-        core.set_svinval_unchecked(effective_svinval);
-        core.set_svnapot(effective_svnapot);
-        core.set_svade(config.svade.unwrap_or_else(|| config.isa.default_svade()));
-        core.set_svadu(config.svadu.unwrap_or_else(|| config.isa.default_svadu()));
-        core.set_ssstateen_unchecked(effective_ssstateen);
-        core.set_sscofpmf_unchecked(effective_sscofpmf);
-        core.set_hypervisor_unchecked(effective_hypervisor);
-        core.set_ram_window(image.base_addr(), platform.ram_size());
-        core.set_ram_tohost_window(
-            platform
-                .ram_tohost_offset
-                .map(|off| image.base_addr() + off),
-        );
-        if config.platform == PlatformKind::Native {
-            core.set_physical_storage_alignment(image.base_addr(), platform.ram_size());
-        }
-        core.set_verbose(config.verbose);
-        core.reset(image.entry_point(), platform.form.core_translation_base());
-        if let Some(regs) = config.boot_regs {
-            core.state_mut().regs[10] = regs.a0;
-            core.state_mut().regs[11] = regs.a1;
+        let num_harts = config.num_harts;
+        let smp_mode = num_harts > 1;
+        let mut harts = Vec::with_capacity(num_harts as usize);
+        for h in 0..num_harts {
+            let mut core = RiscvCore::new_with_physical_access_and_hart_id(
+                platform.typed.clone(),
+                platform.typed.clone(),
+                platform.hart_fetch[h as usize].clone(),
+                platform.hart_data[h as usize].clone(),
+                h,
+            );
+            core.set_smp_mode(smp_mode);
+            // The Machine owns the ISA profile + extension recipe and composes them
+            // transactionally at Hart construction (ADR-0003, ADR-0005 §2.1.2).
+            core.set_max_paging_mode_unchecked(effective_max_paging);
+            core.set_pmp_entries(effective_pmp_entries);
+            core.install_composed_registry(config.isa, registry.clone());
+            core.set_pointer_masking(effective_pointer_masking);
+            core.set_svinval_unchecked(effective_svinval);
+            core.set_svnapot(effective_svnapot);
+            core.set_svade(config.svade.unwrap_or_else(|| config.isa.default_svade()));
+            core.set_svadu(config.svadu.unwrap_or_else(|| config.isa.default_svadu()));
+            core.set_ssstateen_unchecked(effective_ssstateen);
+            core.set_sscofpmf_unchecked(effective_sscofpmf);
+            core.set_hypervisor_unchecked(effective_hypervisor);
+            core.set_ram_window(image.base_addr(), platform.ram_size());
+            core.set_ram_tohost_window(
+                platform
+                    .ram_tohost_offset
+                    .map(|off| image.base_addr() + off),
+            );
+            if config.platform == PlatformKind::Native {
+                core.set_physical_storage_alignment(image.base_addr(), platform.ram_size());
+            }
+            core.set_verbose(config.verbose);
+            core.reset(image.entry_point(), platform.form.core_translation_base());
+            if let Some(regs) = config.boot_regs {
+                core.state_mut().regs[10] = if num_harts > 1 { u64::from(h) } else { regs.a0 };
+                core.state_mut().regs[11] = regs.a1;
+                core.state_mut().regs[12] = config.boot_a2.unwrap_or(0);
+            } else if let Some(a2) = config.boot_a2 {
+                core.state_mut().regs[12] = a2;
+            }
+            let lifecycle = match config.secondary_hart_reset_policy {
+                SecondaryHartResetPolicy::AllRunnableAtReset => HartLifecycle::Running,
+                SecondaryHartResetPolicy::SecondaryParkedAtReset => {
+                    if h == 0 {
+                        HartLifecycle::Running
+                    } else {
+                        HartLifecycle::Parked
+                    }
+                }
+            };
+            harts.push(HartSlot {
+                core,
+                lifecycle,
+                reset_pc: image.entry_point(),
+                completed_turns: 0,
+                retired_instructions: 0,
+            });
         }
         Ok(Self {
-            core,
+            harts,
+            num_harts,
+            smp_slice_turns: config.smp_slice_turns,
+            active_hart_cursor: 0,
+            slice_turns_completed: 0,
+            secondary_hart_reset_policy: config.secondary_hart_reset_policy,
+            boot_a2: config.boot_a2,
             platform,
             image,
             quantum: config.quantum,
@@ -931,12 +1045,13 @@ impl Installed {
                 .lock()
                 .map_err(|_| MachineError::Poisoned)?
                 .write_generation_counter();
-            self.core.enable_native_ram_tlb(
-                write_gen,
-                self.image.base_addr(),
-                self.platform.ram_size(),
-            );
-            self.core.attach_native_ram_handle(ram);
+            let base = self.image.base_addr();
+            let size = self.platform.ram_size();
+            for slot in &mut self.harts {
+                slot.core
+                    .enable_native_ram_tlb(write_gen.clone(), base, size);
+                slot.core.attach_native_ram_handle(ram.clone());
+            }
         }
         Ok(())
     }
@@ -970,10 +1085,16 @@ impl Installed {
         if self.before_turn.is_some() || self.after_turn_start.is_some() {
             return false;
         }
-        self.quantum == 0
-            && self.platform.native_bus().is_some()
-            && self.platform.native_ram().is_some()
-            && self.core.can_run_fast_batch()
+        if self.quantum != 0
+            || self.platform.native_bus().is_none()
+            || self.platform.native_ram().is_none()
+        {
+            return false;
+        }
+        if self.num_harts > 1 {
+            return self.smp_fast_batch_configured();
+        }
+        self.harts[0].core.can_run_fast_batch()
     }
 
     /// Fast batched execution over native RAM when observation, debug,
@@ -984,17 +1105,20 @@ impl Installed {
         max_steps: u64,
         tohost_pa: u64,
     ) -> Result<crate::core::fast::FastBatchOutcome, MachineError> {
+        if self.num_harts > 1 {
+            return self.run_fast_batch_smp(max_steps, tohost_pa);
+        }
         use crate::core::fast::FastBatchOutcome;
-        let stats_active = self.core.has_fast_stats();
+        let stats_active = self.harts[0].core.has_fast_stats();
         if stats_active {
-            if let Some(s) = self.core.fast_stats_mut() {
+            if let Some(s) = self.harts[0].core.fast_stats_mut() {
                 s.clear_pending_batch();
             }
         }
         #[cfg(test)]
         if self.before_turn.is_some() || self.after_turn_start.is_some() {
             if stats_active {
-                if let Some(s) = self.core.fast_stats_mut() {
+                if let Some(s) = self.harts[0].core.fast_stats_mut() {
                     s.record_admission_reject(
                         crate::core::fast_stats::AdmissionRejectReason::UnresolvedOrWfiOrOther,
                     );
@@ -1004,7 +1128,7 @@ impl Installed {
         }
         if max_steps == 0 || self.quantum != 0 {
             if stats_active {
-                if let Some(s) = self.core.fast_stats_mut() {
+                if let Some(s) = self.harts[0].core.fast_stats_mut() {
                     s.record_admission_reject(
                         crate::core::fast_stats::AdmissionRejectReason::UnresolvedOrWfiOrOther,
                     );
@@ -1016,7 +1140,7 @@ impl Installed {
             (self.platform.native_bus(), self.platform.native_ram())
         else {
             if stats_active {
-                if let Some(s) = self.core.fast_stats_mut() {
+                if let Some(s) = self.harts[0].core.fast_stats_mut() {
                     s.record_admission_reject(
                         crate::core::fast_stats::AdmissionRejectReason::UnresolvedOrWfiOrOther,
                     );
@@ -1026,7 +1150,7 @@ impl Installed {
         };
         if !self.platform.events_empty()? {
             if stats_active {
-                if let Some(s) = self.core.fast_stats_mut() {
+                if let Some(s) = self.harts[0].core.fast_stats_mut() {
                     s.record_admission_reject(
                         crate::core::fast_stats::AdmissionRejectReason::UnresolvedOrWfiOrOther,
                     );
@@ -1041,7 +1165,7 @@ impl Installed {
             let dev_deadline = bus.next_device_deadline_mut();
             if dev_deadline.is_some_and(|d| d <= vtime) {
                 if stats_active {
-                    if let Some(s) = self.core.fast_stats_mut() {
+                    if let Some(s) = self.harts[0].core.fast_stats_mut() {
                         s.record_admission_reject(
                             crate::core::fast_stats::AdmissionRejectReason::UnresolvedOrWfiOrOther,
                         );
@@ -1055,16 +1179,21 @@ impl Installed {
         };
         let mtime = bus.mtime();
         let lines = bus.machine_interrupt_lines();
-        self.core.state_mut().csr.set_time(mtime);
-        self.core
+        self.harts[0].core.state_mut().csr.set_time(mtime);
+        self.harts[0]
+            .core
             .state_mut()
             .csr
             .set_machine_interrupt_lines(lines.msip, lines.mtip, lines.meip);
-        self.core.state_mut().csr.set_seip_external(lines.seip);
+        self.harts[0]
+            .core
+            .state_mut()
+            .csr
+            .set_seip_external(lines.seip);
 
-        if !self.core.can_run_fast_batch() {
+        if !self.harts[0].core.can_run_fast_batch() {
             if stats_active {
-                let _ = self.core.classify_admission_reject_reason();
+                let _ = self.harts[0].core.classify_admission_reject_reason();
             }
             return Ok(FastBatchOutcome::ZERO);
         }
@@ -1075,7 +1204,7 @@ impl Installed {
         let mut stimecmp_capped = false;
         let mut vstimecmp_capped = false;
         let mut u64_max_capped = false;
-        let state = self.core.state();
+        let state = self.harts[0].core.state();
         // ADR-0004 (2026-12-08 OS Boot amendment): cap a fast batch at each
         // future locally enabled timer compare (`MTIE` -> `mtimecmp`,
         // `STCE && STIE` -> `stimecmp`) regardless of global enable/privilege.
@@ -1132,7 +1261,7 @@ impl Installed {
             u64_max_capped = true;
         }
         if stats_active {
-            if let Some(s) = self.core.fast_stats_mut() {
+            if let Some(s) = self.harts[0].core.fast_stats_mut() {
                 s.record_timer_caps(
                     mtimecmp_capped,
                     stimecmp_capped,
@@ -1144,7 +1273,7 @@ impl Installed {
         }
         if limit == 0 {
             if stats_active {
-                if let Some(s) = self.core.fast_stats_mut() {
+                if let Some(s) = self.harts[0].core.fast_stats_mut() {
                     s.record_admission_reject(
                         crate::core::fast_stats::AdmissionRejectReason::UnresolvedOrWfiOrOther,
                     );
@@ -1159,7 +1288,7 @@ impl Installed {
             .filter(|&off| crate::memory::contains_range(0, ram_size, off, 8));
 
         let ram = ram_arc.lock().map_err(|_| MachineError::Poisoned)?;
-        let core = &mut self.core;
+        let core = &mut self.harts[0].core;
         let mut rejected_pre_tohost = false;
         let (mut outcome, mut pre_write_gen) =
             ram.with_fast_slice(|slice, track_writes, write_gen, record_write| {
@@ -1192,7 +1321,7 @@ impl Installed {
         drop(ram);
         if rejected_pre_tohost {
             if stats_active {
-                if let Some(s) = self.core.fast_stats_mut() {
+                if let Some(s) = self.harts[0].core.fast_stats_mut() {
                     s.record_admission_reject(
                         crate::core::fast_stats::AdmissionRejectReason::UnresolvedOrWfiOrOther,
                     );
@@ -1200,14 +1329,14 @@ impl Installed {
             }
             return Ok(FastBatchOutcome::ZERO);
         }
-        if outcome.executed == 0 && self.core.take_fast_fp_retry() {
+        if outcome.executed == 0 && self.harts[0].core.take_fast_fp_retry() {
             if stats_active {
-                if let Some(s) = self.core.fast_stats_mut() {
+                if let Some(s) = self.harts[0].core.fast_stats_mut() {
                     s.fp_retries += 1;
                 }
             }
             (outcome, pre_write_gen) = Self::retry_fast_batch_fp(
-                &mut self.core,
+                &mut self.harts[0].core,
                 &ram_arc,
                 ram_base,
                 ram_tohost_offset,
@@ -1220,28 +1349,35 @@ impl Installed {
         // RAM write generation across `with_fast_slice`'s +1 bump so ordinary
         // data stores do not spuriously flush the TLB on the next batch.
         if outcome.wrote_ram && outcome.preserve_tlb_write_gen {
-            self.core
+            self.harts[0]
+                .core
                 .tlb_advance_ram_write_gen(pre_write_gen, pre_write_gen.wrapping_add(1));
         }
 
         if outcome.executed > 0 {
             self.consecutive_idle_jumps_without_turn = 0;
+            self.harts[0].completed_turns += outcome.executed;
+            self.harts[0].retired_instructions += outcome.executed;
             if stats_active {
-                let virtualized = self.core.state().virtualized;
-                if let Some(s) = self.core.fast_stats_mut() {
+                let virtualized = self.harts[0].core.state().virtualized;
+                if let Some(s) = self.harts[0].core.fast_stats_mut() {
                     s.record_fast_retired(outcome.executed, virtualized, limit);
                 }
             }
             bus.advance_mtime_by_wrapping(outcome.executed);
             let next_mtime = bus.mtime();
             let next_lines = bus.machine_interrupt_lines();
-            self.core.state_mut().csr.set_time(next_mtime);
-            self.core.state_mut().csr.set_machine_interrupt_lines(
-                next_lines.msip,
-                next_lines.mtip,
-                next_lines.meip,
-            );
-            self.core.state_mut().csr.set_seip_external(next_lines.seip);
+            self.harts[0].core.state_mut().csr.set_time(next_mtime);
+            self.harts[0]
+                .core
+                .state_mut()
+                .csr
+                .set_machine_interrupt_lines(next_lines.msip, next_lines.mtip, next_lines.meip);
+            self.harts[0]
+                .core
+                .state_mut()
+                .csr
+                .set_seip_external(next_lines.seip);
             #[cfg(test)]
             {
                 let mut ledger = self.ledger.get();
@@ -1340,26 +1476,47 @@ impl Installed {
     }
 
     fn handle_watchdog_reset(&mut self) -> Result<(), MachineError> {
-        let stats = self.core.take_fast_stats_for_reset();
-        self.core.reset(
-            self.image.entry_point(),
-            self.platform.form.core_translation_base(),
-        );
-        if let Some(regs) = self.boot_regs {
-            self.core.state_mut().regs[10] = regs.a0;
-            self.core.state_mut().regs[11] = regs.a1;
+        let base = self.platform.form.core_translation_base();
+        let entry = self.image.entry_point();
+        let num_harts = self.num_harts;
+        let policy = self.secondary_hart_reset_policy;
+        let boot_regs = self.boot_regs;
+        let boot_a2 = self.boot_a2;
+        for (h, slot) in self.harts.iter_mut().enumerate() {
+            let stats = slot.core.take_fast_stats_for_reset();
+            slot.core.reset(entry, base);
+            if let Some(regs) = boot_regs {
+                slot.core.state_mut().regs[10] = if num_harts > 1 { h as u64 } else { regs.a0 };
+                slot.core.state_mut().regs[11] = regs.a1;
+                slot.core.state_mut().regs[12] = boot_a2.unwrap_or(0);
+            } else if let Some(a2) = boot_a2 {
+                slot.core.state_mut().regs[12] = a2;
+            }
+            if let Some(s) = stats {
+                slot.core.restore_fast_stats_after_reset(s);
+            }
+            slot.reset_pc = entry;
+            slot.lifecycle = match policy {
+                SecondaryHartResetPolicy::AllRunnableAtReset => HartLifecycle::Running,
+                SecondaryHartResetPolicy::SecondaryParkedAtReset => {
+                    if h == 0 {
+                        HartLifecycle::Running
+                    } else {
+                        HartLifecycle::Parked
+                    }
+                }
+            };
         }
-        if let Some(s) = stats {
-            self.core.restore_fast_stats_after_reset(s);
-        }
+        self.active_hart_cursor = 0;
+        self.slice_turns_completed = 0;
         self.consecutive_idle_jumps_without_turn = 0;
         self.publish_platform_time()?;
         Ok(())
     }
 
     /// Returns `true` when at least one finite non-device wake source exists
-    /// (armed hart timer with both compare AND saturated target tick strictly
-    /// `< u64::MAX`, or a finite `virtual_deadline < u64::MAX`).
+    /// (armed non-`Parked`, non-`DebugHalted` hart timer with both compare AND
+    /// saturated target tick strictly `< u64::MAX`, or a finite `virtual_deadline < u64::MAX`).
     fn has_finite_non_device_wake(&self, now_tick: u64, mtime: u64) -> bool {
         const STIE: u64 = 1 << 5;
         const VSTIE: u64 = 1 << 6;
@@ -1369,12 +1526,23 @@ impl Installed {
                 return true;
             }
         }
-        if self.core.in_debug_mode() {
-            return false;
-        }
-        let csr = &self.core.state().csr;
-        if (csr.mie() & MTIE) != 0 {
-            if let Ok(Some(compare)) = self.platform.read_mtimecmp() {
+        for (h, slot) in self.harts.iter().enumerate() {
+            if slot.lifecycle == HartLifecycle::Parked || slot.core.in_debug_mode() {
+                continue;
+            }
+            let csr = &slot.core.state().csr;
+            if (csr.mie() & MTIE) != 0 {
+                if let Ok(Some(compare)) = self.platform.read_mtimecmp_for_hart(h as u32) {
+                    if compare < u64::MAX && mtime < compare {
+                        let target = now_tick.saturating_add(compare - mtime);
+                        if target < u64::MAX {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if csr.sstc_enabled() && (csr.mie() & STIE) != 0 {
+                let compare = csr.stimecmp();
                 if compare < u64::MAX && mtime < compare {
                     let target = now_tick.saturating_add(compare - mtime);
                     if target < u64::MAX {
@@ -1382,23 +1550,14 @@ impl Installed {
                     }
                 }
             }
-        }
-        if csr.sstc_enabled() && (csr.mie() & STIE) != 0 {
-            let compare = csr.stimecmp();
-            if compare < u64::MAX && mtime < compare {
-                let target = now_tick.saturating_add(compare - mtime);
-                if target < u64::MAX {
-                    return true;
-                }
-            }
-        }
-        if csr.vsstc_enabled() && (csr.mie() & VSTIE) != 0 {
-            let vtime = mtime.wrapping_add(csr.htimedelta());
-            let compare = csr.vstimecmp();
-            if compare < u64::MAX && vtime < compare {
-                let target = now_tick.saturating_add(compare - vtime);
-                if target < u64::MAX {
-                    return true;
+            if csr.vsstc_enabled() && (csr.mie() & VSTIE) != 0 {
+                let vtime = mtime.wrapping_add(csr.htimedelta());
+                let compare = csr.vstimecmp();
+                if compare < u64::MAX && vtime < compare {
+                    let target = now_tick.saturating_add(compare - vtime);
+                    if target < u64::MAX {
+                        return true;
+                    }
                 }
             }
         }
@@ -1414,9 +1573,17 @@ impl Installed {
                 self.handle_watchdog_reset()?;
                 Ok(None)
             }
-            Ok(false) => Ok(None),
+            Ok(false) => {
+                if self.num_harts > 1 {
+                    let due_events = self.platform.take_events()?;
+                    if !due_events.is_empty() {
+                        self.apply_hart_control_actions(&due_events, None);
+                    }
+                }
+                Ok(None)
+            }
             Err((device, err)) => Ok(Some(Self::on_time_error_to_failure(
-                self.core.state().pc,
+                self.harts[self.active_hart_cursor as usize].core.state().pc,
                 device,
                 err,
             ))),
@@ -1424,7 +1591,7 @@ impl Installed {
     }
 
     fn failure_transition(&self, failure: crate::core::SimulatorFailure) -> HartTransition {
-        let state = self.core.state();
+        let state = self.harts[self.active_hart_cursor as usize].core.state();
         let minstret = state.csr.minstret_value();
         HartTransition {
             outcome: StepOutcome::SimulatorFailure(failure),
@@ -1451,6 +1618,9 @@ impl Installed {
         sample: bool,
         single_step: bool,
     ) -> Result<MachineTurn, MachineError> {
+        if self.num_harts > 1 {
+            return self.turn_smp(lease, observe, sample, single_step);
+        }
         #[cfg(test)]
         if let Some(hook) = &self.before_turn {
             hook();
@@ -1473,8 +1643,8 @@ impl Installed {
         let mut hart = loop {
             if self.diagnostics_enabled {
                 self.platform.set_diagnostic_context(
-                    Some(self.core.state().pc),
-                    Some(self.core.state().privilege),
+                    Some(self.harts[0].core.state().pc),
+                    Some(self.harts[0].core.state().privilege),
                 );
             }
             if self.has_custom_devices {
@@ -1487,23 +1657,28 @@ impl Installed {
             // quantum D3: each turn start presents the Hart's local time `L`,
             // which is committed time when the quantum is off.
             let mtime = self.platform.read_local_time()?;
-            self.core.state_mut().csr.set_time(mtime);
+            self.harts[0].core.state_mut().csr.set_time(mtime);
             let lines = self.platform.machine_interrupt_lines()?;
-            self.core
+            self.harts[0]
+                .core
                 .state_mut()
                 .csr
                 .set_machine_interrupt_lines(lines.msip, lines.mtip, lines.meip);
-            self.core.state_mut().csr.set_seip_external(lines.seip);
+            self.harts[0]
+                .core
+                .state_mut()
+                .csr
+                .set_seip_external(lines.seip);
             // A test injects the mid-turn device flush here, after the turn-start
             // sample and before the Hart's own access (quantum F1).
             #[cfg(test)]
             if let Some(hook) = &self.after_turn_start {
                 hook(&self.platform);
             }
-            let hart = self.core.step_transition(observe);
+            let hart = self.harts[0].core.step_transition(observe);
             if !matches!(hart.outcome, StepOutcome::Waiting) || single_step || jumped {
                 if jumped && matches!(hart.outcome, StepOutcome::Waiting) {
-                    if self.core.in_debug_mode() {
+                    if self.harts[0].core.in_debug_mode() {
                         break HartTransition {
                             outcome: StepOutcome::DebugHalted {
                                 cause: crate::core::DebugCause::HaltReq,
@@ -1526,7 +1701,7 @@ impl Installed {
                 self.has_custom_devices && self.platform.next_device_deadline()?.is_some();
             match self.settle_wait() {
                 WaitSettlement::NoProgress => {
-                    if self.core.in_debug_mode() {
+                    if self.harts[0].core.in_debug_mode() {
                         break HartTransition {
                             outcome: StepOutcome::DebugHalted {
                                 cause: crate::core::DebugCause::HaltReq,
@@ -1598,10 +1773,15 @@ impl Installed {
             }
         );
         let outcome_failed = matches!(hart.outcome, StepOutcome::SimulatorFailure(_));
-        let uncertain = on_time_unknown || self.core.unresolved_physical_access().is_some();
+        let uncertain =
+            on_time_unknown || self.harts[0].core.unresolved_physical_access().is_some();
         let completed_turn = !(outcome_failed || waiting || debug_without_turn);
         if completed_turn {
             self.consecutive_idle_jumps_without_turn = 0;
+            self.harts[0].completed_turns += 1;
+            if matches!(hart.outcome, StepOutcome::InstructionRetired(_)) {
+                self.harts[0].retired_instructions += 1;
+            }
             if self.has_custom_devices && self.platform.take_pending_watchdog_reset()? {
                 self.handle_watchdog_reset()?;
             }
@@ -1752,7 +1932,7 @@ impl Installed {
                 }
                 _ => {
                     hart.outcome = StepOutcome::SimulatorFailure(crate::core::SimulatorFailure {
-                        pc: self.core.state().pc,
+                        pc: self.harts[0].core.state().pc,
                         kind: crate::core::SimulatorFailureKind::Invariant,
                         message: format!("Platform time: {error}"),
                     });
@@ -1772,6 +1952,7 @@ impl Installed {
         let receipt = lease.boundary(uncertain, failure)?;
         let (lifecycle, uncertain) = receipt.boundary_state()?;
         Ok(MachineTurn {
+            hart_id: 0,
             hart,
             events,
             tohost,
@@ -1813,13 +1994,18 @@ impl Installed {
     /// from committed time (quantum D3).
     fn publish_platform_time(&mut self) -> Result<(), MachineError> {
         let mtime = self.platform.read_local_time()?;
-        self.core.state_mut().csr.set_time(mtime);
-        let lines = self.platform.machine_interrupt_lines()?;
-        self.core
-            .state_mut()
-            .csr
-            .set_machine_interrupt_lines(lines.msip, lines.mtip, lines.meip);
-        self.core.state_mut().csr.set_seip_external(lines.seip);
+        for (h, slot) in self.harts.iter_mut().enumerate() {
+            if slot.lifecycle == HartLifecycle::Parked {
+                continue;
+            }
+            slot.core.state_mut().csr.set_time(mtime);
+            let lines = self.platform.interrupt_lines_for_hart(h as u32)?;
+            slot.core
+                .state_mut()
+                .csr
+                .set_machine_interrupt_lines(lines.msip, lines.mtip, lines.meip);
+            slot.core.state_mut().csr.set_seip_external(lines.seip);
+        }
         Ok(())
     }
 
@@ -1868,11 +2054,11 @@ impl Installed {
         const STIE: u64 = 1 << 5;
         const VSTIE: u64 = 1 << 6;
         const MTIE: u64 = 1 << 7;
-        if self.core.haltreq() {
+        if self.harts[0].core.haltreq() {
             return Ok(true);
         }
         self.publish_platform_time()?;
-        let csr = &self.core.state().csr;
+        let csr = &self.harts[0].core.state().csr;
         if (csr.mip() & csr.mie()) != 0 {
             return Ok(true);
         }
@@ -1907,7 +2093,7 @@ impl Installed {
         let Ok(mtime) = self.platform.read_mtime() else {
             return WaitSettlement::NoProgress;
         };
-        let csr = &self.core.state().csr;
+        let csr = &self.harts[0].core.state().csr;
         let mtimer_delta = if csr.mie() & MTIE == 0 {
             None
         } else {
@@ -1981,7 +2167,7 @@ impl Installed {
                 return WaitSettlement::NoProgress;
             }
             if matches!(settlement, WaitSettlement::Jumped) {
-                if let Some(s) = self.core.fast_stats_mut() {
+                if let Some(s) = self.harts[0].core.fast_stats_mut() {
                     s.record_wfi_idle_jump(jump_delta);
                 }
             }
@@ -2004,7 +2190,8 @@ impl Installed {
                     }
                 }
                 Ok(Err((device, err))) => {
-                    let failure = Self::on_time_error_to_failure(self.core.state().pc, device, err);
+                    let failure =
+                        Self::on_time_error_to_failure(self.harts[0].core.state().pc, device, err);
                     self.pending_on_time_failure = Some(failure);
                     return WaitSettlement::Jumped;
                 }
@@ -2020,8 +2207,8 @@ impl Installed {
             let has_finite_non_device_after =
                 self.has_finite_non_device_wake(target_vtime, new_mtime);
             let is_device_only = !had_finite_non_device_before && !has_finite_non_device_after;
-            let csr = &self.core.state().csr;
-            let woke = self.core.haltreq() || (csr.mip() & csr.mie()) != 0;
+            let csr = &self.harts[0].core.state().csr;
+            let woke = self.harts[0].core.haltreq() || (csr.mip() & csr.mie()) != 0;
             if is_device_only && !woke {
                 self.consecutive_idle_jumps_without_turn =
                     self.consecutive_idle_jumps_without_turn.saturating_add(1);
@@ -2122,6 +2309,7 @@ pub struct Machine {
 }
 impl Machine {
     pub fn new(config: MachineConfig) -> Self {
+        let num_harts = config.num_harts;
         Self {
             inner: Arc::new_cyclic(|owner| Inner {
                 config,
@@ -2132,9 +2320,14 @@ impl Machine {
                 installed: Mutex::new(None),
                 host: Mutex::new(None),
                 work_changed: Condvar::new(),
-                debug: DebugHub::new(),
+                debug: DebugHub::new_for_harts(num_harts),
             }),
         }
+    }
+
+    /// Configured hart count (`1..=MAX_SMP_HARTS`).
+    pub fn num_harts(&self) -> u32 {
+        self.inner.config.num_harts
     }
     pub fn status(&self) -> Result<MachineStatus, MachineError> {
         let state = lock(&self.inner.gate)?;
@@ -2217,14 +2410,21 @@ impl Machine {
             .map_err(|_| MachineError::Poisoned)?;
         let mut host = self.inner.host.lock().map_err(|_| MachineError::Poisoned)?;
         if preserve_fast_stats {
-            if let Some(stats) = domain
-                .as_mut()
-                .and_then(|old| old.core.take_fast_stats_for_reset())
-            {
-                installed.core.restore_fast_stats_after_reset(stats);
+            if let Some(old) = domain.as_mut() {
+                for (h, new_slot) in installed.harts.iter_mut().enumerate() {
+                    if let Some(stats) = old
+                        .harts
+                        .get_mut(h)
+                        .and_then(|s| s.core.take_fast_stats_for_reset())
+                    {
+                        new_slot.core.restore_fast_stats_after_reset(stats);
+                    }
+                }
             }
         }
-        dm.apply_haltreq(&mut installed.core);
+        for slot in &mut installed.harts {
+            dm.apply_haltreq(&mut slot.core);
+        }
         *domain = Some(installed);
         *host = Some(view);
         admission.generation = generation;
@@ -2307,7 +2507,10 @@ impl Machine {
             .lock()
             .map_err(|_| MachineError::Poisoned)?;
         let installed = domain.as_mut().ok_or(MachineError::NoImage)?;
-        if installed.core.in_debug_mode() || !installed.core.is_wfi_waiting() {
+        if installed.num_harts > 1 {
+            return Ok(installed.settle_wait_smp_public());
+        }
+        if installed.harts[0].core.in_debug_mode() || !installed.harts[0].core.is_wfi_waiting() {
             return Ok(WaitSettlement::NotWaiting);
         }
         Ok(installed.settle_wait())
@@ -2350,12 +2553,42 @@ impl Machine {
             .map_err(|_| MachineError::Poisoned)?;
         acknowledge_drain(&mut admission, domain.as_ref())
     }
-    /// Debugger updates between boundaries. The installed lock serializes with
-    /// the hart turn, and the latch is sampled at the next `execute_turn`, so
-    /// this path skips the admission gate. Gating it on drain completion would
-    /// refuse a `haltreq` while the machine is still running.
-    fn with_core_mut<T>(
+    /// Execute up to one round-robin pass across all harts (`0..num_harts`),
+    /// returning `(hart_id, StepOutcome)` per turn and stopping early on
+    /// `Waiting`/`DebugHalted`/`SimulatorFailure`.
+    pub fn step_round(&self, observe: bool) -> Result<Vec<(u32, StepOutcome)>, MachineError> {
+        let n = self.inner.config.num_harts;
+        let mut turns = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let turn = self.step(observe)?;
+            let hid = turn.hart_id();
+            let outcome = turn.hart().outcome.clone();
+            let stop = matches!(
+                outcome,
+                StepOutcome::Waiting
+                    | StepOutcome::DebugHalted { .. }
+                    | StepOutcome::SimulatorFailure(_)
+            );
+            drop(turn);
+            turns.push((hid, outcome));
+            if stop {
+                break;
+            }
+        }
+        Ok(turns)
+    }
+
+    fn require_single_hart(&self) -> Result<(), MachineError> {
+        if self.inner.config.num_harts > 1 {
+            Err(MachineError::AmbiguousHartSelection)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn with_core_at_mut<T>(
         &self,
+        hart_id: u32,
         update: impl FnOnce(&mut RiscvCore) -> T,
     ) -> Result<T, MachineError> {
         let mut domain = self
@@ -2363,28 +2596,53 @@ impl Machine {
             .installed
             .lock()
             .map_err(|_| MachineError::Poisoned)?;
-        let core = &mut domain.as_mut().ok_or(MachineError::NoImage)?.core;
-        Ok(update(core))
+        let installed = domain.as_mut().ok_or(MachineError::NoImage)?;
+        let slot = installed
+            .harts
+            .get_mut(hart_id as usize)
+            .ok_or(MachineError::InvalidHartId(hart_id))?;
+        Ok(update(&mut slot.core))
     }
 
-    /// Set the DM's Hart 0 request and drive its Hart input.
-    pub fn set_haltreq(&self, haltreq: bool) -> Result<(), MachineError> {
-        self.with_core_mut(|core| {
+    fn with_core_mut<T>(
+        &self,
+        update: impl FnOnce(&mut RiscvCore) -> T,
+    ) -> Result<T, MachineError> {
+        self.require_single_hart()?;
+        self.with_core_at_mut(0, update)
+    }
+
+    /// Set the DM's Hart `hart_id` request and drive its Hart input.
+    pub fn set_haltreq_at(&self, hart_id: u32, haltreq: bool) -> Result<(), MachineError> {
+        self.with_core_at_mut(hart_id, |core| {
             self.inner
                 .debug
                 .dm
                 .lock()
                 .map_err(|_| MachineError::Poisoned)?
-                .set_haltreq(core, haltreq);
+                .set_haltreq_for_hart(hart_id, core, haltreq);
             Ok(())
         })?
+    }
+
+    /// Set the DM's Hart 0 request and drive its Hart input.
+    /// Fails closed with [`MachineError::AmbiguousHartSelection`] when `num_harts > 1`.
+    pub fn set_haltreq(&self, haltreq: bool) -> Result<(), MachineError> {
+        self.require_single_hart()?;
+        self.set_haltreq_at(0, haltreq)
     }
 
     pub fn dcsr(&self) -> Result<u64, MachineError> {
         self.with_core_mut(|core| core.dcsr())
     }
 
+    /// Debugger write of `dcsr` on `hart_id`. Returns the stored value.
+    pub fn write_dcsr_at(&self, hart_id: u32, value: u64) -> Result<u64, MachineError> {
+        self.with_core_at_mut(hart_id, |core| core.write_dcsr(value))
+    }
+
     /// Debugger write of `dcsr`. Returns the stored value.
+    /// Fails closed with [`MachineError::AmbiguousHartSelection`] when `num_harts > 1`.
     pub fn write_dcsr(&self, value: u64) -> Result<u64, MachineError> {
         self.with_core_mut(|core| core.write_dcsr(value))
     }
@@ -2393,13 +2651,57 @@ impl Machine {
         self.with_core_mut(|core| core.dpc())
     }
 
+    /// Leave Debug Mode on `hart_id`. See [`RiscvCore::debug_resume`].
+    pub fn debug_resume_at(&self, hart_id: u32) -> Result<bool, MachineError> {
+        self.with_core_at_mut(hart_id, |core| core.debug_resume())
+    }
+
     /// Leave Debug Mode. See [`RiscvCore::debug_resume`].
+    /// Fails closed with [`MachineError::AmbiguousHartSelection`] when `num_harts > 1`.
     pub fn debug_resume(&self) -> Result<bool, MachineError> {
         self.with_core_mut(|core| core.debug_resume())
     }
 
-    /// Coherent inspection under admission exclusion, not raw volatile handles.
-    pub fn inspect(&self) -> Result<MachineInspection, MachineError> {
+    /// Coherent inspection of `hart_id` under admission exclusion.
+    pub fn inspect_hart(&self, hart_id: u32) -> Result<MachineInspection, MachineError> {
+        let admission = lock(&self.inner.gate)?;
+        if admission.uncertain {
+            return Err(MachineError::UnknownCompletion);
+        }
+        if !admission.work.is_empty() {
+            return Err(MachineError::Busy);
+        }
+        let domain = self
+            .inner
+            .installed
+            .lock()
+            .map_err(|_| MachineError::Poisoned)?;
+        let installed = domain.as_ref().ok_or(MachineError::NoImage)?;
+        let slot = installed
+            .harts
+            .get(hart_id as usize)
+            .ok_or(MachineError::InvalidHartId(hart_id))?;
+        let signature = installed.platform.signature(&installed.image);
+        Ok(MachineInspection {
+            generation: admission.generation,
+            image: installed.image.clone(),
+            hart: slot.core.state().clone(),
+            extensions: slot.core.extensions().cloned(),
+            ext_states: slot
+                .core
+                .ext_states()
+                .iter()
+                .map(|s| s.clone_box())
+                .collect(),
+            uart: installed.platform.uart_inspection()?,
+            tohost: installed.sample(),
+            events: installed.platform.queued_events()?,
+            signature,
+        })
+    }
+
+    /// Coherent inspection of all harts `0..num_harts` under one admission hold.
+    pub fn inspect_all(&self) -> Result<Vec<MachineInspection>, MachineError> {
         let admission = lock(&self.inner.gate)?;
         if admission.uncertain {
             return Err(MachineError::UnknownCompletion);
@@ -2414,26 +2716,41 @@ impl Machine {
             .map_err(|_| MachineError::Poisoned)?;
         let installed = domain.as_ref().ok_or(MachineError::NoImage)?;
         let signature = installed.platform.signature(&installed.image);
-        Ok(MachineInspection {
-            generation: admission.generation,
-            image: installed.image.clone(),
-            hart: installed.core.state().clone(),
-            extensions: installed.core.extensions().cloned(),
-            ext_states: installed
-                .core
-                .ext_states()
-                .iter()
-                .map(|s| s.clone_box())
-                .collect(),
-            uart: installed.platform.uart_inspection()?,
-            tohost: installed.sample(),
-            events: installed.platform.queued_events()?,
-            signature,
-        })
+        let uart = installed.platform.uart_inspection()?;
+        let events = installed.platform.queued_events()?;
+        let mut out = Vec::with_capacity(installed.harts.len());
+        for slot in &installed.harts {
+            out.push(MachineInspection {
+                generation: admission.generation,
+                image: installed.image.clone(),
+                hart: slot.core.state().clone(),
+                extensions: slot.core.extensions().cloned(),
+                ext_states: slot
+                    .core
+                    .ext_states()
+                    .iter()
+                    .map(|s| s.clone_box())
+                    .collect(),
+                uart: uart.clone(),
+                tohost: installed.sample(),
+                events: events.clone(),
+                signature: signature.clone(),
+            });
+        }
+        Ok(out)
     }
 
-    /// Reads any architectural or extension CSR under admission exclusion.
-    pub fn read_csr(&self, addr: u16) -> Result<Result<u64, crate::csr::CsrError>, MachineError> {
+    /// Coherent inspection under admission exclusion, not raw volatile handles.
+    pub fn inspect(&self) -> Result<MachineInspection, MachineError> {
+        self.inspect_hart(0)
+    }
+
+    /// Reads any architectural or extension CSR on `hart_id` under admission exclusion.
+    pub fn read_hart_csr(
+        &self,
+        hart_id: u32,
+        addr: u16,
+    ) -> Result<Result<u64, crate::csr::CsrError>, MachineError> {
         let admission = lock(&self.inner.gate)?;
         if admission.uncertain {
             return Err(MachineError::UnknownCompletion);
@@ -2447,7 +2764,16 @@ impl Machine {
             .lock()
             .map_err(|_| MachineError::Poisoned)?;
         let installed = domain.as_ref().ok_or(MachineError::NoImage)?;
-        Ok(installed.core.read_csr(addr))
+        let slot = installed
+            .harts
+            .get(hart_id as usize)
+            .ok_or(MachineError::InvalidHartId(hart_id))?;
+        Ok(slot.core.read_csr(addr))
+    }
+
+    /// Reads any architectural or extension CSR under admission exclusion.
+    pub fn read_csr(&self, addr: u16) -> Result<Result<u64, crate::csr::CsrError>, MachineError> {
+        self.read_hart_csr(0, addr)
     }
 
     /// Reads any architectural or extension CSR as an M-mode abstract access
@@ -2469,33 +2795,52 @@ impl Machine {
             .lock()
             .map_err(|_| MachineError::Poisoned)?;
         let installed = domain.as_ref().ok_or(MachineError::NoImage)?;
-        Ok(installed.core.read_csr_as_machine(addr))
+        Ok(installed.harts[0].core.read_csr_as_machine(addr))
+    }
+
+    /// Writes any architectural or extension CSR on `hart_id` under drained control exclusion.
+    pub fn write_hart_csr(
+        &self,
+        hart_id: u32,
+        addr: u16,
+        value: u64,
+    ) -> Result<Result<(), crate::csr::CsrError>, MachineError> {
+        let admission = lock(&self.inner.gate)?;
+        admission.mutation_allowed()?;
+        let mut domain = self
+            .inner
+            .installed
+            .lock()
+            .map_err(|_| MachineError::Poisoned)?;
+        let slot = domain
+            .as_mut()
+            .ok_or(MachineError::NoImage)?
+            .harts
+            .get_mut(hart_id as usize)
+            .ok_or(MachineError::InvalidHartId(hart_id))?;
+        Ok(slot.core.write_csr(addr, value))
     }
 
     /// Writes any architectural or extension CSR under drained control exclusion.
+    /// Fails closed with [`MachineError::AmbiguousHartSelection`] when `num_harts > 1`.
     pub fn write_csr(
         &self,
         addr: u16,
         value: u64,
     ) -> Result<Result<(), crate::csr::CsrError>, MachineError> {
-        let admission = lock(&self.inner.gate)?;
-        admission.mutation_allowed()?;
-        let mut domain = self
-            .inner
-            .installed
-            .lock()
-            .map_err(|_| MachineError::Poisoned)?;
-        let core = &mut domain.as_mut().ok_or(MachineError::NoImage)?.core;
-        Ok(core.write_csr(addr, value))
+        self.require_single_hart()?;
+        self.write_hart_csr(0, addr, value)
     }
 
     /// Writes any architectural or extension CSR as an M-mode abstract access
     /// under drained control exclusion.
+    /// Fails closed with [`MachineError::AmbiguousHartSelection`] when `num_harts > 1`.
     pub fn write_csr_as_machine(
         &self,
         addr: u16,
         value: u64,
     ) -> Result<Result<(), crate::csr::CsrError>, MachineError> {
+        self.require_single_hart()?;
         let admission = lock(&self.inner.gate)?;
         admission.mutation_allowed()?;
         let mut domain = self
@@ -2503,14 +2848,17 @@ impl Machine {
             .installed
             .lock()
             .map_err(|_| MachineError::Poisoned)?;
-        let core = &mut domain.as_mut().ok_or(MachineError::NoImage)?.core;
+        let core = &mut domain.as_mut().ok_or(MachineError::NoImage)?.harts[0].core;
         Ok(core.write_csr_as_machine(addr, value))
     }
 
-    /// Explicit drained control mutation from an owned inspection/edit value.
-    /// Control edits invalidate reservations: opaque snapshots from another RAM
-    /// generation cannot be imported. No mutable core reference escapes.
-    pub fn set_hart_state(&self, mut state: CoreState) -> Result<(), MachineError> {
+    /// Explicit drained control mutation of `hart_id` from an owned inspection value.
+    /// Preserves the hart's immutable `mhartid` and invalidates reservations/caches.
+    pub fn set_hart_state_at(
+        &self,
+        hart_id: u32,
+        mut state: CoreState,
+    ) -> Result<(), MachineError> {
         let admission = lock(&self.inner.gate)?;
         admission.mutation_allowed()?;
         let mut domain = self
@@ -2519,13 +2867,27 @@ impl Machine {
             .lock()
             .map_err(|_| MachineError::Poisoned)?;
         state.reservation = None;
-        let core = &mut domain.as_mut().ok_or(MachineError::NoImage)?.core;
+        let slot = domain
+            .as_mut()
+            .ok_or(MachineError::NoImage)?
+            .harts
+            .get_mut(hart_id as usize)
+            .ok_or(MachineError::InvalidHartId(hart_id))?;
+        let core = &mut slot.core;
         core.clear_reservation();
+        state.csr.enforce_hart_id(u64::from(core.hart_id()));
         *core.state_mut() = state;
         core.sync_and_sanitize_csr_metadata();
         core.invalidate_fast_cache();
         core.invalidate_tlb();
         Ok(())
+    }
+
+    /// Explicit drained control mutation from an owned inspection/edit value.
+    /// Fails closed with [`MachineError::AmbiguousHartSelection`] when `num_harts > 1`.
+    pub fn set_hart_state(&self, state: CoreState) -> Result<(), MachineError> {
+        self.require_single_hart()?;
+        self.set_hart_state_at(0, state)
     }
     /// Cloneable storage-offset RAM view, including the native image RAM. It
     /// cannot reach devices/ports/callbacks. Current writes use admission; stale
@@ -2729,3 +3091,6 @@ mod hypervisor_tests;
 
 #[cfg(test)]
 mod m7a_tests;
+
+#[cfg(test)]
+mod m7b_tests;

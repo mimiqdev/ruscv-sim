@@ -43,7 +43,7 @@ pub use self::board::{
 };
 #[cfg(test)]
 pub(crate) use self::bus::DeviceTimes;
-pub(crate) use self::bus::InboundSystemBusBackend;
+pub(crate) use self::bus::{HartSystemBusBackend, InboundSystemBusBackend};
 pub use self::bus::{
     PresentedInterruptLines, SysconAction, SystemBus, SystemBusConfig, SYSCON_FINISHER_FAIL,
     SYSCON_FINISHER_PASS, SYSCON_FINISHER_RESET, SYSTEM_BUS_CLINT_BASE, SYSTEM_BUS_CLINT_SIZE,

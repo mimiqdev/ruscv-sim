@@ -1,8 +1,12 @@
 diff --git a/src/dm/mod.rs b/src/dm/mod.rs
 --- a/src/dm/mod.rs
 +++ b/src/dm/mod.rs
-@@ -61,3 +61,3 @@
+@@ -105,7 +105,7 @@
+     pub fn new_for_harts(num_harts: u32) -> Self {
+         let clamped = num_harts.clamp(1, MAX_SMP_HARTS as u32);
          let (version, datacount) = u5_discovery_from_env();
--        Self::with_discovery(version, datacount)
-+        Self::with_discovery(version, datacount.min(2))
+-        let mut dm = Self::with_discovery(version, datacount);
++        let mut dm = Self::with_discovery(version, datacount.min(2));
+         dm.num_harts = clamped;
+         dm
      }

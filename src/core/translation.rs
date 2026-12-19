@@ -567,6 +567,10 @@ pub(crate) struct SoftwareTlb {
     pt_pages_tracked_peak: usize,
     /// Last synchronized `SimpleMemory::write_generation`.
     ram_write_gen: u64,
+    /// Last synchronized `DirtyPageLog` sequence number (used when `num_harts > 1`).
+    synced_dirty_seq: u64,
+    /// Last synchronized `DirtyPageLog` bulk-invalidation generation.
+    synced_bulk_gen: u64,
     /// Last synchronized `CsrFile::translation_epoch` (for legacy 6-arg sync API).
     #[cfg(test)]
     csr_epoch: u64,
@@ -616,6 +620,8 @@ impl SoftwareTlb {
             pt_pages_overflow_count: 0,
             pt_pages_tracked_peak: 0,
             ram_write_gen,
+            synced_dirty_seq: 0,
+            synced_bulk_gen: 0,
             #[cfg(test)]
             csr_epoch,
             #[cfg(test)]
@@ -1015,6 +1021,17 @@ impl SoftwareTlb {
         true
     }
 
+    #[cfg(test)]
+    pub(super) fn insert_for_test(
+        &mut self,
+        va: u64,
+        key: SoftwareTlbKey,
+        value: SoftwareTlbValue,
+        walk_pt_pages: &[u64],
+    ) {
+        self.insert_slot(va, key, value, GpaTracking::NONE, walk_pt_pages);
+    }
+
     fn insert_slot(
         &mut self,
         _va: u64,
@@ -1244,6 +1261,98 @@ impl SoftwareTlb {
             self.invalidate_all();
             self.ram_write_gen = new_gen;
             false
+        }
+    }
+
+    /// Returns the last synchronized `(write_gen, dirty_seq, bulk_gen)` cursor.
+    #[inline]
+    pub(crate) fn dirty_cursor(&self) -> crate::memory::DirtyLogCursor {
+        crate::memory::DirtyLogCursor {
+            write_gen: self.ram_write_gen,
+            dirty_seq: self.synced_dirty_seq,
+            bulk_gen: self.synced_bulk_gen,
+        }
+    }
+
+    /// Updates the synchronized `(write_gen, dirty_seq, bulk_gen)` cursor.
+    #[inline]
+    pub(crate) fn set_dirty_cursor(&mut self, cursor: crate::memory::DirtyLogCursor) {
+        self.ram_write_gen = cursor.write_gen;
+        self.synced_dirty_seq = cursor.dirty_seq;
+        self.synced_bulk_gen = cursor.bulk_gen;
+    }
+
+    /// Incrementally synchronizes this TLB against `SimpleMemory`'s circular
+    /// [`crate::memory::DirtyPageLog`] (ADR-0006 §4.3.3). Checks both `ppn_lo`
+    /// and `ppn_hi` when `ram_base` is not 4 KiB aligned. Returns `true` when
+    /// the TLB was invalidated.
+    pub(crate) fn sync_with_dirty_log(
+        &mut self,
+        ram_base: u64,
+        ram_size: usize,
+        sync: crate::memory::DirtyLogSync<'_>,
+    ) -> bool {
+        use crate::memory::{DirtyLogSync, DIRTY_LOG_SLOTS};
+        match sync {
+            DirtyLogSync::Clean => false,
+            DirtyLogSync::FullInvalidate { new_cursor } => {
+                self.invalidate_all();
+                self.set_dirty_cursor(new_cursor);
+                true
+            }
+            DirtyLogSync::Pages {
+                new_cursor,
+                ring,
+                start_seq,
+                end_seq,
+            } => {
+                if self.pt_pages_overflow {
+                    self.invalidate_all();
+                    self.set_dirty_cursor(new_cursor);
+                    return true;
+                }
+                if self.pt_pages.is_empty() {
+                    self.set_dirty_cursor(new_cursor);
+                    return false;
+                }
+                let ram_last_off = (ram_size as u64).saturating_sub(1);
+                let unaligned_base = (ram_base & 0xFFF) != 0;
+                for seq in start_seq..end_seq {
+                    let page_idx = ring[(seq as usize) & (DIRTY_LOG_SLOTS - 1)] as u64;
+                    let Some(page_off) = page_idx.checked_shl(12) else {
+                        self.invalidate_all();
+                        self.set_dirty_cursor(new_cursor);
+                        return true;
+                    };
+                    let Some(first_pa) = ram_base.checked_add(page_off) else {
+                        self.invalidate_all();
+                        self.set_dirty_cursor(new_cursor);
+                        return true;
+                    };
+                    let ppn_lo = first_pa >> 12;
+                    if self.is_page_table_page(ppn_lo) {
+                        self.invalidate_all();
+                        self.set_dirty_cursor(new_cursor);
+                        return true;
+                    }
+                    if unaligned_base {
+                        let last_off = (page_off | 0xFFF).min(ram_last_off);
+                        let Some(last_pa) = ram_base.checked_add(last_off) else {
+                            self.invalidate_all();
+                            self.set_dirty_cursor(new_cursor);
+                            return true;
+                        };
+                        let ppn_hi = last_pa >> 12;
+                        if ppn_hi != ppn_lo && self.is_page_table_page(ppn_hi) {
+                            self.invalidate_all();
+                            self.set_dirty_cursor(new_cursor);
+                            return true;
+                        }
+                    }
+                }
+                self.set_dirty_cursor(new_cursor);
+                false
+            }
         }
     }
 
