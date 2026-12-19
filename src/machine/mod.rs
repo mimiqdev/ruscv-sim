@@ -21,11 +21,15 @@ use crate::elf::LoadImage;
 pub use crate::isa::{InvalidPmpEntriesError, IsaProfile, MaxPagingMode, PmpEntries};
 use crate::memory::{MemoryError, MemoryInterface};
 use crate::peripherals::uart16550::UartInspection;
+use crate::physical::PhysicalBackendError;
+pub use crate::platform::{
+    BoardDescriptor, HartControlAction, MmioTraceSink, PlatformEvent, ResetKind,
+};
 use admission::{lock, Admission, Gate, Lease};
 pub use admission::{Lifecycle, WorkCounts};
 use host_memory::HostMemory;
-pub use platform::PlatformEvent;
 use platform::{Platform, SharedMemory};
+use std::num::NonZeroU64;
 use std::sync::{Arc, Condvar, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +184,19 @@ pub struct MachineConfig {
     /// CSRs, and traps. When `None`, defaults to [`IsaProfile::default_hypervisor`]
     /// (`true` for `Rva23S64`, `false` otherwise).
     pub hypervisor: Option<bool>,
+    /// Declarative board descriptor (defaults to built-in `ruscv-virt`).
+    ///
+    /// Custom boards reject `Transport::Tlm` and `PlatformKind::Flat` with
+    /// [`MachineError::UnsupportedTransport`] and disallow RAM/MMIO overlap.
+    pub board: BoardDescriptor,
+    /// Maximum consecutive device-only zero-wake idle jumps allowed in
+    /// `settle_wait` before reporting `NoProgress` (or `DebugHalted` when
+    /// Hart `0` is debug-halted). Defaults to `1`.
+    pub max_consecutive_idle_jumps: NonZeroU64,
+    /// Opt-in structured MMIO trace sink (disabled by default).
+    pub mmio_trace: Option<Arc<dyn MmioTraceSink>>,
+    /// Opt-in structured stderr warnings on unmapped/faulted MMIO accesses.
+    pub warn_mmio: bool,
 }
 impl MachineConfig {
     pub fn new(platform: PlatformKind) -> Self {
@@ -213,7 +230,36 @@ impl MachineConfig {
             ssstateen: None,
             sscofpmf: None,
             hypervisor: None,
+            board: BoardDescriptor::ruscv_virt(),
+            max_consecutive_idle_jumps: NonZeroU64::MIN,
+            mmio_trace: None,
+            warn_mmio: false,
         }
+    }
+
+    /// Selects a declarative [`BoardDescriptor`] (`ruscv-virt` or custom board).
+    pub fn with_board(mut self, board: BoardDescriptor) -> Self {
+        self.board = board;
+        self
+    }
+
+    /// Sets the maximum consecutive device-only zero-wake idle jumps allowed
+    /// before stopping with `NoProgress` (or `DebugHalted`).
+    pub fn with_max_consecutive_idle_jumps(mut self, max: NonZeroU64) -> Self {
+        self.max_consecutive_idle_jumps = max;
+        self
+    }
+
+    /// Attaches an opt-in structured [`MmioTraceSink`].
+    pub fn with_mmio_trace(mut self, sink: Arc<dyn MmioTraceSink>) -> Self {
+        self.mmio_trace = Some(sink);
+        self
+    }
+
+    /// Enables or disables structured stderr warnings for unmapped/faulted MMIO accesses.
+    pub fn with_warn_mmio(mut self, enabled: bool) -> Self {
+        self.warn_mmio = enabled;
+        self
     }
 
     /// Sets an explicit maximum hardware paging mode (`Sv39`, `Sv48`, `Sv57`).
@@ -746,6 +792,16 @@ struct Installed {
     /// Stops an idle jump when it is earlier than the next `mtimecmp`.
     /// Not a CLI flag.
     virtual_deadline: Option<u64>,
+    /// Pending `on_time` failure captured inside `settle_wait`.
+    pending_on_time_failure: Option<(crate::core::SimulatorFailure, bool)>,
+    /// Maximum consecutive device-only zero-wake idle jumps allowed.
+    max_consecutive_idle_jumps: NonZeroU64,
+    /// Consecutive device-only zero-wake idle jumps without a completed turn.
+    consecutive_idle_jumps_without_turn: u64,
+    /// Whether `--trace-mmio` or `--warn-mmio` diagnostics are enabled.
+    diagnostics_enabled: bool,
+    /// Initial boot handoff registers re-applied on in-run watchdog resets.
+    boot_regs: Option<BootRegs>,
     #[cfg(test)]
     before_turn: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Runs inside the turn, after the turn-start sample and before the Hart's
@@ -758,6 +814,14 @@ struct Installed {
 }
 impl Installed {
     fn build(config: &MachineConfig, image: Arc<LoadImage>) -> Result<Self, MachineError> {
+        Self::build_with_reset(config, image, ResetKind::Por)
+    }
+
+    fn build_with_reset(
+        config: &MachineConfig,
+        image: Arc<LoadImage>,
+        reset_kind: ResetKind,
+    ) -> Result<Self, MachineError> {
         if config.isa != IsaProfile::Rva23S64
             && (config.svade == Some(true) || config.svadu == Some(true))
         {
@@ -795,7 +859,12 @@ impl Installed {
                 )?,
             ))
         };
-        let platform = Platform::build_with_extensions(config, &image, registry.as_deref())?;
+        let platform = Platform::build_with_extensions_and_reset(
+            config,
+            &image,
+            registry.as_deref(),
+            reset_kind,
+        )?;
         let mut core = RiscvCore::new_with_physical_access(
             platform.typed.clone(),
             platform.typed.clone(),
@@ -836,6 +905,11 @@ impl Installed {
             image,
             quantum: config.quantum,
             virtual_deadline: None,
+            pending_on_time_failure: None,
+            max_consecutive_idle_jumps: config.max_consecutive_idle_jumps,
+            consecutive_idle_jumps_without_turn: 0,
+            diagnostics_enabled: config.mmio_trace.is_some() || config.warn_mmio,
+            boot_regs: config.boot_regs,
             #[cfg(test)]
             before_turn: None,
             #[cfg(test)]
@@ -959,6 +1033,17 @@ impl Installed {
         }
 
         let mut bus = bus_arc.lock().map_err(|_| MachineError::Poisoned)?;
+        let vtime = bus.virtual_time();
+        if bus.has_due_device_deadline(vtime) {
+            if stats_active {
+                if let Some(s) = self.core.fast_stats_mut() {
+                    s.record_admission_reject(
+                        crate::core::fast_stats::AdmissionRejectReason::UnresolvedOrWfiOrOther,
+                    );
+                }
+            }
+            return Ok(FastBatchOutcome::ZERO);
+        }
         let mtime = bus.mtime();
         let lines = bus.machine_interrupt_lines();
         self.core.state_mut().csr.set_time(mtime);
@@ -1018,6 +1103,18 @@ impl Installed {
                     limit = delta;
                     vstimecmp_capped = true;
                 }
+            }
+        }
+        // Cap fast batch at any future armed MmioDevice deadline so `on_time`
+        // runs at the exact `virtual_time` tick matching single-step mode.
+        if let Some(dev_deadline) = bus.next_device_deadline() {
+            if dev_deadline > vtime {
+                let delta = dev_deadline - vtime;
+                if delta < limit {
+                    limit = delta;
+                }
+            } else {
+                limit = 0;
             }
         }
         // Keep `mtime + executed` from wrapping past `u64::MAX` inside a batch.
@@ -1119,6 +1216,7 @@ impl Installed {
         }
 
         if outcome.executed > 0 {
+            self.consecutive_idle_jumps_without_turn = 0;
             if stats_active {
                 let virtualized = self.core.state().virtualized;
                 if let Some(s) = self.core.fast_stats_mut() {
@@ -1186,6 +1284,156 @@ impl Installed {
         )
     }
 
+    fn on_time_error_to_failure(
+        pc: u64,
+        device: &str,
+        err: PhysicalBackendError,
+    ) -> (crate::core::SimulatorFailure, bool) {
+        use crate::core::{SimulatorFailure, SimulatorFailureKind};
+        match err {
+            PhysicalBackendError::Host { context } => (
+                SimulatorFailure {
+                    pc,
+                    kind: SimulatorFailureKind::HostBackend,
+                    message: format!("timed device '{device}' on_time failed: {context}"),
+                },
+                false,
+            ),
+            PhysicalBackendError::Protocol { context } => (
+                SimulatorFailure {
+                    pc,
+                    kind: SimulatorFailureKind::Invariant,
+                    message: format!("timed device '{device}' on_time protocol error: {context}"),
+                },
+                false,
+            ),
+            PhysicalBackendError::Target { reason, context } => (
+                SimulatorFailure {
+                    pc,
+                    kind: SimulatorFailureKind::Invariant,
+                    message: format!(
+                        "timed device '{device}' on_time target error ({reason:?}): {context}"
+                    ),
+                },
+                false,
+            ),
+            PhysicalBackendError::Unknown { context } => (
+                SimulatorFailure {
+                    pc,
+                    kind: SimulatorFailureKind::HostBackend,
+                    message: format!(
+                        "timed device '{device}' on_time unknown completion: {context}"
+                    ),
+                },
+                true,
+            ),
+        }
+    }
+
+    fn handle_watchdog_reset(&mut self) -> Result<(), MachineError> {
+        let stats = self.core.take_fast_stats_for_reset();
+        self.core.reset(
+            self.image.entry_point(),
+            self.platform.form.core_translation_base(),
+        );
+        if let Some(regs) = self.boot_regs {
+            self.core.state_mut().regs[10] = regs.a0;
+            self.core.state_mut().regs[11] = regs.a1;
+        }
+        if let Some(s) = stats {
+            self.core.restore_fast_stats_after_reset(s);
+        }
+        self.consecutive_idle_jumps_without_turn = 0;
+        self.publish_platform_time()?;
+        Ok(())
+    }
+
+    /// Returns `true` when at least one finite non-device wake source exists
+    /// (armed hart timer with both compare AND saturated target tick strictly
+    /// `< u64::MAX`, or a finite `virtual_deadline < u64::MAX`).
+    fn has_finite_non_device_wake(&self, now_tick: u64, mtime: u64) -> bool {
+        const STIE: u64 = 1 << 5;
+        const VSTIE: u64 = 1 << 6;
+        const MTIE: u64 = 1 << 7;
+        if let Some(deadline) = self.virtual_deadline {
+            if deadline < u64::MAX {
+                return true;
+            }
+        }
+        if self.core.in_debug_mode() {
+            return false;
+        }
+        let csr = &self.core.state().csr;
+        if (csr.mie() & MTIE) != 0 {
+            if let Ok(Some(compare)) = self.platform.read_mtimecmp() {
+                if compare < u64::MAX && mtime < compare {
+                    let target = now_tick.saturating_add(compare - mtime);
+                    if target < u64::MAX {
+                        return true;
+                    }
+                }
+            }
+        }
+        if csr.sstc_enabled() && (csr.mie() & STIE) != 0 {
+            let compare = csr.stimecmp();
+            if compare < u64::MAX && mtime < compare {
+                let target = now_tick.saturating_add(compare - mtime);
+                if target < u64::MAX {
+                    return true;
+                }
+            }
+        }
+        if csr.vsstc_enabled() && (csr.mie() & VSTIE) != 0 {
+            let vtime = mtime.wrapping_add(csr.htimedelta());
+            let compare = csr.vstimecmp();
+            if compare < u64::MAX && vtime < compare {
+                let target = now_tick.saturating_add(compare - vtime);
+                if target < u64::MAX {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn admit_due_events_or_failure(
+        &mut self,
+        now_tick: u64,
+    ) -> Result<Option<(crate::core::SimulatorFailure, bool)>, MachineError> {
+        match self.platform.admit_due_events(now_tick)? {
+            Ok(true) => {
+                self.handle_watchdog_reset()?;
+                Ok(None)
+            }
+            Ok(false) => Ok(None),
+            Err((device, err)) => Ok(Some(Self::on_time_error_to_failure(
+                self.core.state().pc,
+                device,
+                err,
+            ))),
+        }
+    }
+
+    fn failure_transition(&self, failure: crate::core::SimulatorFailure) -> HartTransition {
+        let state = self.core.state();
+        let minstret = state.csr.minstret_value();
+        HartTransition {
+            outcome: StepOutcome::SimulatorFailure(failure),
+            control: crate::core::observation::ControlFacts {
+                before_pc: state.pc,
+                after_pc: state.pc,
+                before_privilege: state.privilege,
+                after_privilege: state.privilege,
+                instruction_attempted: false,
+                retired: false,
+                trap_entered: false,
+                minstret_before: minstret,
+                minstret_after: minstret,
+            },
+            observation: None,
+        }
+    }
+
     /// Sole Machine-to-Hart invocation used by shared controls and facades.
     fn turn(
         &mut self,
@@ -1207,12 +1455,24 @@ impl Installed {
         let host_elapsed_before = self.platform.transport_host_elapsed_femtoseconds();
         let mut idle_stop = (false, false);
         let mut jumped = false;
+        let mut on_time_unknown = false;
         #[cfg(feature = "capi")]
         let mut wake_blocked = false;
         // Whether a boundary sync moved committed time during this exchange,
         // so the turn-end publish re-presents it (quantum D3).
         let mut synced = false;
         let mut hart = loop {
+            if self.diagnostics_enabled {
+                self.platform.set_diagnostic_context(
+                    Some(self.core.state().pc),
+                    Some(self.core.state().privilege),
+                );
+            }
+            let now_vtime = self.platform.read_virtual_time()?;
+            if let Some((failure, is_unknown)) = self.admit_due_events_or_failure(now_vtime)? {
+                on_time_unknown = is_unknown;
+                break self.failure_transition(failure);
+            }
             // quantum D3: each turn start presents the Hart's local time `L`,
             // which is committed time when the quantum is off.
             let mtime = self.platform.read_local_time()?;
@@ -1232,6 +1492,15 @@ impl Installed {
             let hart = self.core.step_transition(observe);
             if !matches!(hart.outcome, StepOutcome::Waiting) || single_step || jumped {
                 if jumped && matches!(hart.outcome, StepOutcome::Waiting) {
+                    if self.core.in_debug_mode() {
+                        break HartTransition {
+                            outcome: StepOutcome::DebugHalted {
+                                cause: crate::core::DebugCause::HaltReq,
+                                completed_turn: false,
+                            },
+                            ..hart
+                        };
+                    }
                     idle_stop = (true, false);
                 }
                 break hart;
@@ -1242,8 +1511,18 @@ impl Installed {
             if self.quantum != 0 {
                 synced |= self.platform.commit_local_time(!synced)?;
             }
+            let timed_devices_active = self.platform.next_device_deadline()?.is_some();
             match self.settle_wait() {
                 WaitSettlement::NoProgress => {
+                    if self.core.in_debug_mode() {
+                        break HartTransition {
+                            outcome: StepOutcome::DebugHalted {
+                                cause: crate::core::DebugCause::HaltReq,
+                                completed_turn: false,
+                            },
+                            ..hart
+                        };
+                    }
                     idle_stop = (true, false);
                     break hart;
                 }
@@ -1252,6 +1531,10 @@ impl Installed {
                     break hart;
                 }
                 settlement @ (WaitSettlement::Jumped | WaitSettlement::NotWaiting) => {
+                    if let Some((failure, is_unknown)) = self.pending_on_time_failure.take() {
+                        on_time_unknown = is_unknown;
+                        break self.failure_transition(failure);
+                    }
                     // A settlement at or after the inclusive deadline admits the
                     // event due there but starts no normal turn (ADR-0004 §7.2),
                     // so the exchange returns `DeadlineReached` instead of a
@@ -1285,7 +1568,12 @@ impl Installed {
                     {
                         break hart;
                     }
-                    jumped = true;
+                    // Preserve single-jump NoProgress semantics when no timed
+                    // device is active; when timed devices are active, let the
+                    // bounded consecutive zero-wake jump guard govern termination.
+                    if !timed_devices_active {
+                        jumped = true;
+                    }
                 }
             }
         };
@@ -1298,8 +1586,14 @@ impl Installed {
             }
         );
         let outcome_failed = matches!(hart.outcome, StepOutcome::SimulatorFailure(_));
-        let uncertain = self.core.unresolved_physical_access().is_some();
+        let uncertain = on_time_unknown || self.core.unresolved_physical_access().is_some();
         let completed_turn = !(outcome_failed || waiting || debug_without_turn);
+        if completed_turn {
+            self.consecutive_idle_jumps_without_turn = 0;
+            if self.platform.take_pending_watchdog_reset()? {
+                self.handle_watchdog_reset()?;
+            }
+        }
         // A completed turn contributes one framework `iss_tick` plus the
         // converted transport delay; a started failed turn contributes only
         // its known delay and no turn tick (ADR-0004 §5.3/§5.1).  Delay never
@@ -1630,40 +1924,94 @@ impl Installed {
         let Ok(vtime) = self.platform.read_virtual_time() else {
             return WaitSettlement::NoProgress;
         };
+        let dev_deadline = match self.platform.next_device_deadline() {
+            Ok(d) => d,
+            Err(_) => return WaitSettlement::NoProgress,
+        };
+        let timed_devices_active = dev_deadline.is_some();
+        let device_delta = dev_deadline.and_then(|d| (d > vtime).then(|| d - vtime));
+        let has_due_device = dev_deadline.is_some_and(|d| d <= vtime);
+        let event_delta = match (timer_delta, device_delta) {
+            (Some(t), Some(d)) => Some(t.min(d)),
+            (Some(t), None) => Some(t),
+            (None, Some(d)) => Some(d),
+            (None, None) => None,
+        };
         let deadline_delta = self
             .virtual_deadline
             .map(|deadline| deadline.saturating_sub(vtime));
-        let (jump_delta, settlement) = match (timer_delta, deadline_delta) {
-            (Some(t_delta), Some(d_delta)) if d_delta < t_delta => {
-                (d_delta, WaitSettlement::Deadline)
+        let (jump_delta, settlement) = if has_due_device {
+            (0, WaitSettlement::Jumped)
+        } else {
+            match (event_delta, deadline_delta) {
+                (Some(t_delta), Some(d_delta)) if d_delta < t_delta => {
+                    (d_delta, WaitSettlement::Deadline)
+                }
+                (Some(t_delta), _) => (t_delta, WaitSettlement::Jumped),
+                (None, Some(d_delta)) => (d_delta, WaitSettlement::Deadline),
+                (None, None) => return WaitSettlement::NoProgress,
             }
-            (Some(t_delta), _) => (t_delta, WaitSettlement::Jumped),
-            (None, Some(d_delta)) => (d_delta, WaitSettlement::Deadline),
-            (None, None) => return WaitSettlement::NoProgress,
         };
         // A deadline that is not strictly ahead of the scheduling cursor has
         // already arrived. Stop there without advancing or rewinding clocks.
         if settlement == WaitSettlement::Deadline && jump_delta == 0 {
             return WaitSettlement::Deadline;
         }
-        if self.platform.advance_idle_jump(jump_delta).is_err() {
-            return WaitSettlement::NoProgress;
-        }
-        if matches!(settlement, WaitSettlement::Jumped) {
-            if let Some(s) = self.core.fast_stats_mut() {
-                s.record_wfi_idle_jump(jump_delta);
+        // ADR-0006 §3.2.2: classify jump *before* destination admission.
+        let had_finite_non_device_before =
+            timed_devices_active && self.has_finite_non_device_wake(vtime, mtime);
+        if jump_delta > 0 {
+            if self.platform.advance_idle_jump(jump_delta).is_err() {
+                return WaitSettlement::NoProgress;
+            }
+            if matches!(settlement, WaitSettlement::Jumped) {
+                if let Some(s) = self.core.fast_stats_mut() {
+                    s.record_wfi_idle_jump(jump_delta);
+                }
+            }
+            // quantum D9: the idle jump is charged as its distance in ticks.
+            #[cfg(test)]
+            {
+                let mut ledger = self.ledger.get();
+                ledger.charge_jump(jump_delta);
+                self.ledger.set(ledger);
             }
         }
-        // quantum D9: the idle jump is charged as its distance in ticks.
-        #[cfg(test)]
-        {
-            let mut ledger = self.ledger.get();
-            ledger.charge_jump(jump_delta);
-            self.ledger.set(ledger);
+        let target_vtime = self.platform.read_virtual_time().unwrap_or(vtime);
+        let mut watchdog_reset = false;
+        if timed_devices_active {
+            match self.platform.admit_due_events(target_vtime) {
+                Ok(Ok(reset)) => {
+                    watchdog_reset = reset;
+                    if watchdog_reset && self.handle_watchdog_reset().is_err() {
+                        return WaitSettlement::NoProgress;
+                    }
+                }
+                Ok(Err((device, err))) => {
+                    let failure = Self::on_time_error_to_failure(self.core.state().pc, device, err);
+                    self.pending_on_time_failure = Some(failure);
+                    return WaitSettlement::Jumped;
+                }
+                Err(_) => return WaitSettlement::NoProgress,
+            }
         }
-        let _ = self.platform.read_mtime().map(|mtime| {
-            self.core.state_mut().csr.set_time(mtime);
-        });
+        let _ = self.publish_platform_time();
+        if timed_devices_active && !watchdog_reset && matches!(settlement, WaitSettlement::Jumped) {
+            let new_mtime = self.platform.read_mtime().unwrap_or(0);
+            let has_finite_non_device_after =
+                self.has_finite_non_device_wake(target_vtime, new_mtime);
+            let is_device_only = !had_finite_non_device_before && !has_finite_non_device_after;
+            let csr = &self.core.state().csr;
+            let woke = self.core.haltreq() || (csr.mip() & csr.mie()) != 0;
+            if is_device_only && !woke {
+                self.consecutive_idle_jumps_without_turn =
+                    self.consecutive_idle_jumps_without_turn.saturating_add(1);
+                if self.consecutive_idle_jumps_without_turn >= self.max_consecutive_idle_jumps.get()
+                {
+                    return WaitSettlement::NoProgress;
+                }
+            }
+        }
         settlement
     }
 
@@ -1793,7 +2141,17 @@ impl Machine {
         image: Arc<LoadImage>,
         preserve_fast_stats: bool,
     ) -> Result<(), MachineError> {
-        let installed = Installed::build(&self.inner.config, image)?;
+        self.replace_with_reset(admission, image, preserve_fast_stats, ResetKind::Por)
+    }
+
+    fn replace_with_reset(
+        &self,
+        admission: &mut Admission,
+        image: Arc<LoadImage>,
+        preserve_fast_stats: bool,
+        reset_kind: ResetKind,
+    ) -> Result<(), MachineError> {
+        let installed = Installed::build_with_reset(&self.inner.config, image, reset_kind)?;
         self.publish(admission, installed, preserve_fast_stats)
     }
     fn publish(
@@ -1859,6 +2217,10 @@ impl Machine {
     /// Static configuration/connections and image identity are preserved. This is
     /// NOT legacy core.reset() over mutated RAM, nor unknown-completion recovery.
     pub fn fresh_reset(&self) -> Result<(), MachineError> {
+        self.fresh_reset_with_kind(ResetKind::Por)
+    }
+
+    pub(crate) fn fresh_reset_with_kind(&self, reset_kind: ResetKind) -> Result<(), MachineError> {
         let mut admission = lock(&self.inner.gate)?;
         admission.mutation_allowed()?;
         let image = self
@@ -1870,7 +2232,7 @@ impl Machine {
             .ok_or(MachineError::NoImage)?
             .image
             .clone();
-        self.replace(&mut admission, image, true)
+        self.replace_with_reset(&mut admission, image, true, reset_kind)
     }
     pub fn resume(&self) -> Result<(), MachineError> {
         let mut admission = lock(&self.inner.gate)?;
@@ -1926,7 +2288,7 @@ impl Machine {
             .lock()
             .map_err(|_| MachineError::Poisoned)?;
         let installed = domain.as_mut().ok_or(MachineError::NoImage)?;
-        if !installed.core.is_wfi_waiting() {
+        if installed.core.in_debug_mode() || !installed.core.is_wfi_waiting() {
             return Ok(WaitSettlement::NotWaiting);
         }
         Ok(installed.settle_wait())
@@ -2345,3 +2707,6 @@ mod stateen_sscofpmf_tests;
 
 #[cfg(test)]
 mod hypervisor_tests;
+
+#[cfg(test)]
+mod m7a_tests;
