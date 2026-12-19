@@ -55,7 +55,7 @@ Cross-compilation uses host `riscv64-linux-gnu-gcc` + kernel build prerequisites
 
 ## Verified Results
 
-Observed output from `TMPDIR="$PWD/target/tmp" ./scripts/verify_ref_soc.sh` (`feat/m8-b-ref-soc-bringup-v2`):
+Representative pre-exit-gate output from `TMPDIR="$PWD/target/tmp" ./scripts/verify_ref_soc.sh` (`feat/m8-b-ref-soc-bringup-v2`; see the **Milestone 8 Exit Gate Verification** section below for the authoritative final `b6d4d7c` run—exact Session 2 interactive turn totals vary slightly across separate live stdin recordings due to host prompt-response timing, while `record == replay1 == replay2` is byte-identical within each recorded session):
 
 ```text
 reference vermagic (bfq.ko.gz): vermagic=6.12.120-0-lts SMP preempt mod_unload riscv
