@@ -1,6 +1,6 @@
---- a/src/core/mod.rs
-+++ b/src/core/mod.rs
-@@ -1820,7 +1820,7 @@
+--- a/src/core/exec_support.rs
++++ b/src/core/exec_support.rs
+@@ -37,7 +37,7 @@
          tval: u64,
          instruction: Option<u32>,
      ) -> StepOutcome {

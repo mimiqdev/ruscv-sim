@@ -1,7 +1,7 @@
-diff --git a/src/platform/bus.rs b/src/platform/bus.rs
---- a/src/platform/bus.rs
-+++ b/src/platform/bus.rs
-@@ -1234,7 +1234,7 @@
+diff --git a/src/platform/bus/routing.rs b/src/platform/bus/routing.rs
+--- a/src/platform/bus/routing.rs
++++ b/src/platform/bus/routing.rs
+@@ -97,7 +97,7 @@
              .as_ref()
              .expect("checked above")
              .uart()

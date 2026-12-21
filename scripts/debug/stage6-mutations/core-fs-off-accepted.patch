@@ -1,6 +1,6 @@
---- a/src/core/mod.rs
-+++ b/src/core/mod.rs
-@@ -2413,7 +2413,7 @@
+--- a/src/core/exec_support.rs
++++ b/src/core/exec_support.rs
+@@ -1054,7 +1054,7 @@
          let Some(fp) = instruction.fp.as_ref() else {
              return false;
          };

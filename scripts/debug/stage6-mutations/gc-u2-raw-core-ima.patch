@@ -1,6 +1,6 @@
---- a/src/core/mod.rs
-+++ b/src/core/mod.rs
-@@ -530,6 +530,10 @@
+--- a/src/core/config.rs
++++ b/src/core/config.rs
+@@ -71,6 +71,10 @@
              extensions: None,
          };
          let _ = core.set_isa_profile(crate::isa::IsaProfile::Rv64ima);

@@ -1,8 +1,8 @@
-diff --git i/src/machine/mod.rs w/src/machine/mod.rs
+diff --git i/src/machine/installed.rs w/src/machine/installed.rs
 index 6dba093..0d38280 100644
---- i/src/machine/mod.rs
-+++ w/src/machine/mod.rs
-@@ -924,7 +924,6 @@ fn acknowledge_drain(
+--- i/src/machine/installed.rs
++++ w/src/machine/installed.rs
+@@ -841,7 +841,6 @@ fn acknowledge_drain(
              // holds `Option<&Installed>`, so it is the bus-lock update alone:
              // it moves `C`, zeroes `O`, re-anchors `E` and counts under D3, and
              // omits only the Hart CSR republish.
