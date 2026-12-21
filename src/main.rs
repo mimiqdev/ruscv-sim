@@ -1975,6 +1975,41 @@ fn quantum_report_line(quantum: &Option<ruscv_sim::machine::QuantumFacts>) -> Op
     })
 }
 
+/// Writes a checkpoint so that a failure never leaves a partial file at
+/// `path` (ADR-0007 §9): the bytes go to a sibling temporary file, which is
+/// synced and then renamed over `path`. The temporary file is removed on
+/// failure. Renaming replaces the directory entry, so even a symlink or hard
+/// link at `path` cannot cause an input artifact to be overwritten.
+fn write_checkpoint_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(file_name);
+    tmp_name.push(format!(".tmp-{}", std::process::id()));
+    let tmp_path = parent.join(tmp_name);
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        std::fs::rename(&tmp_path, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2161,39 +2196,4 @@ mod tests {
             None
         );
     }
-}
-
-/// Writes a checkpoint so that a failure never leaves a partial file at
-/// `path` (ADR-0007 §9): the bytes go to a sibling temporary file, which is
-/// synced and then renamed over `path`. The temporary file is removed on
-/// failure. Renaming replaces the directory entry, so even a symlink or hard
-/// link at `path` cannot cause an input artifact to be overwritten.
-fn write_checkpoint_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?;
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(file_name);
-    tmp_name.push(format!(".tmp-{}", std::process::id()));
-    let tmp_path = parent.join(tmp_name);
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.flush()?;
-        file.sync_all()?;
-        std::fs::rename(&tmp_path, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-    result
 }
