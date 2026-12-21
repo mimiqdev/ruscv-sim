@@ -61,172 +61,173 @@ pub use state::{
 /// even when an override coincides with an intermediate preset's default.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct CapabilityOverrides {
-    pub(super) max_paging: Option<crate::isa::MaxPagingMode>,
-    pub(super) pmp_entries: Option<crate::isa::PmpEntries>,
-    pub(super) pointer_masking: Option<bool>,
-    pub(super) svinval: Option<bool>,
-    pub(super) svnapot: Option<bool>,
-    pub(super) svade: Option<bool>,
-    pub(super) svadu: Option<bool>,
-    pub(super) ssstateen: Option<bool>,
-    pub(super) sscofpmf: Option<bool>,
-    pub(super) hypervisor: Option<bool>,
+    pub(in crate::core) max_paging: Option<crate::isa::MaxPagingMode>,
+    pub(in crate::core) pmp_entries: Option<crate::isa::PmpEntries>,
+    pub(in crate::core) pointer_masking: Option<bool>,
+    pub(in crate::core) svinval: Option<bool>,
+    pub(in crate::core) svnapot: Option<bool>,
+    pub(in crate::core) svade: Option<bool>,
+    pub(in crate::core) svadu: Option<bool>,
+    pub(in crate::core) ssstateen: Option<bool>,
+    pub(in crate::core) sscofpmf: Option<bool>,
+    pub(in crate::core) hypervisor: Option<bool>,
 }
 
 /// RISC-V core
 pub struct RiscvCore {
     /// Immutable hardware thread ID assigned at construction and preserved
     /// across all resets and host `set_hart_state` edits (ADR-0006 §2.1).
-    pub(super) hart_id: u32,
+    pub(in crate::core) hart_id: u32,
     /// True when this core belongs to a multi-hart SMP `Machine` (`num_harts > 1`).
-    pub(super) smp_mode: bool,
+    pub(in crate::core) smp_mode: bool,
     /// core state
-    pub(super) state: CoreState,
+    pub(in crate::core) state: CoreState,
     /// 指令存储器
-    pub(super) instruction_mem: Arc<Mutex<dyn MemoryInterface + Send + Sync>>,
+    pub(in crate::core) instruction_mem: Arc<Mutex<dyn MemoryInterface + Send + Sync>>,
     /// 数据存储器
-    pub(super) data_mem: Arc<Mutex<dyn MemoryInterface + Send + Sync>>,
+    pub(in crate::core) data_mem: Arc<Mutex<dyn MemoryInterface + Send + Sync>>,
     /// Instruction decoder
-    pub(super) decoder: InstructionDecoder,
+    pub(in crate::core) decoder: InstructionDecoder,
     /// Executor
-    pub(super) executor: Executor,
+    pub(in crate::core) executor: Executor,
     /// Optional raw physical fetch port.  It is separate from the legacy
     /// instruction-memory handle so old callers retain their supplied object.
-    pub(super) instruction_access: Option<SharedPhysicalAccess>,
+    pub(in crate::core) instruction_access: Option<SharedPhysicalAccess>,
     /// Optional validated data port for ordinary integer/FP accesses and for
     /// AMO/LR/SC atomic envelopes.  One port object serves both categories
     /// (dev-plan §7.2); cores without it keep the labeled non-conforming
     /// typed adapter route.
-    pub(super) data_access: Option<SharedDataAccess>,
+    pub(in crate::core) data_access: Option<SharedDataAccess>,
     /// Optional native RAM range whose storage-offset alignment must retain
     /// the legacy typed-memory rejection.  This is set by the native facade;
     /// generic raw targets remain free to accept unaligned physical spans.
-    pub(super) physical_storage_alignment: Option<(u64, usize)>,
+    pub(in crate::core) physical_storage_alignment: Option<(u64, usize)>,
     /// Declared guest-physical RAM window `(ram_base, ram_size)` for both
     /// Native and Flat platforms, used by `Zicbo*` and `Zicclsm` pre-checks.
-    pub(super) ram_window: Option<(u64, usize)>,
+    pub(in crate::core) ram_window: Option<(u64, usize)>,
     /// Optional guest-physical base address of the RAM-backed `tohost` 8-byte word
     /// (`[tohost_paddr .. tohost_paddr + 8)`), excluded from resumable vector stores.
-    pub(super) ram_tohost_window: Option<u64>,
+    pub(in crate::core) ram_tohost_window: Option<u64>,
     /// A completion whose effect cannot be established is terminal for this
     /// Hart until the host explicitly resolves/reconstructs the physical
     /// domain.  Keeping the fact here prevents an accidental retry.
-    pub(super) unresolved_physical_access: Option<SimulatorFailure>,
+    pub(in crate::core) unresolved_physical_access: Option<SimulatorFailure>,
     /// Internal per-call demand/journals, never an external observer callback.
-    pub(super) observation_demand: bool,
-    pub(super) memory_journal: Option<MemoryJournal>,
-    pub(super) gpr_destinations: u32,
+    pub(in crate::core) observation_demand: bool,
+    pub(in crate::core) memory_journal: Option<MemoryJournal>,
+    pub(in crate::core) gpr_destinations: u32,
     /// Machine-mode synchronous trap handler.
-    pub(super) trap_handler: TrapHandler,
+    pub(in crate::core) trap_handler: TrapHandler,
     /// Base address for virtual address translation (loaded ELF base address)
-    pub(super) base_addr: u64,
+    pub(in crate::core) base_addr: u64,
     /// Verbose output flag
-    pub(super) verbose: bool,
+    pub(in crate::core) verbose: bool,
     /// A legal WFI has retired and `mip & mie` was zero at that sample.
     /// Privileged specification 20250508 §3.3.3. The next pre-fetch sample
     /// is the wake check.
-    pub(super) wfi_wait: bool,
-    pub(super) debug: debug_mode::HartDebug,
+    pub(in crate::core) wfi_wait: bool,
+    pub(in crate::core) debug: debug_mode::HartDebug,
     /// Program-buffer opcode being executed in Debug Mode. While set, the
     /// instruction source is this word, guests traps and counters are bypassed.
-    pub(super) debug_word: Option<u32>,
+    pub(in crate::core) debug_word: Option<u32>,
     /// After a successful fetch, set `haltreq` and keep going. The bit is
     /// sampled only at the next `execute_turn` boundary. A check between
     /// the fetch and retirement would abandon the instruction.
     #[cfg(test)]
-    pub(super) inject_haltreq_after_fetch: bool,
+    pub(in crate::core) inject_haltreq_after_fetch: bool,
     /// Machine-selected ISA profile, fixed for this Hart's lifetime
     /// (contract D3, §3). It selects IALIGN, `misa`, and compressed decode.
-    pub(super) isa: crate::isa::IsaProfile,
+    pub(in crate::core) isa: crate::isa::IsaProfile,
     /// Length of the instruction executing this step, in bytes: 2 for a
     /// compressed instruction, otherwise 4. Links and fall-through add it.
-    pub(super) current_instruction_length: u8,
+    pub(in crate::core) current_instruction_length: u8,
     /// Lazy direct-mapped cache of pre-decoded basic blocks for the fast path.
-    pub(super) fast_cache: Option<Box<fast::FastBlockCache>>,
+    pub(in crate::core) fast_cache: Option<Box<fast::FastBlockCache>>,
     /// Opt-in host-side fast-path diagnostic counters (`None` by default).
-    pub(super) fast_stats: Option<Box<fast_stats::FastPathStats>>,
+    pub(in crate::core) fast_stats: Option<Box<fast_stats::FastPathStats>>,
     /// Native RAM committed-write generation and physical window binding,
     /// present only when the Hart is connected to the native `SimpleMemory`
     /// route (dev-plan D2). Absent on TLM and custom physical-port routes so
     /// those never bypass walks.
-    pub(super) native_ram_tlb: Option<translation::NativeRamTlbBinding>,
+    pub(in crate::core) native_ram_tlb: Option<translation::NativeRamTlbBinding>,
     /// Direct handle to native guest RAM so superseded or discarded Hart
     /// reservations release their committed-write watches immediately instead
     /// of lingering in `SimpleMemory`'s watch table.
-    pub(super) native_ram_handle: Option<Arc<Mutex<crate::memory::SimpleMemory>>>,
+    pub(in crate::core) native_ram_handle: Option<Arc<Mutex<crate::memory::SimpleMemory>>>,
     /// Hart-owned software TLB for unobserved native RAM execution (dev-plan D2).
-    pub(super) software_tlb: Option<Box<translation::SoftwareTlb>>,
+    pub(in crate::core) software_tlb: Option<Box<translation::SoftwareTlb>>,
     /// Optional physical-permission checker (e.g., future PMP). `None` means
     /// allow-all with zero runtime overhead on the hot path.
-    pub(super) physical_permission_checker: Option<Arc<dyn translation::PhysicalPermissionChecker>>,
+    pub(in crate::core) physical_permission_checker:
+        Option<Arc<dyn translation::PhysicalPermissionChecker>>,
     /// Maximum virtual-memory paging mode capability configured on this Hart.
-    pub(super) max_paging_mode: crate::isa::MaxPagingMode,
+    pub(in crate::core) max_paging_mode: crate::isa::MaxPagingMode,
     /// Configured PMP entry count (`Disabled` = 0 read-only-zero, `Sixteen` = 16 entries at G=0).
-    pub(super) pmp_entries: crate::isa::PmpEntries,
+    pub(in crate::core) pmp_entries: crate::isa::PmpEntries,
     /// True when Pointer Masking (`Smnpm`/`Ssnpm`/`Supm`) is enabled.
-    pub(super) pointer_masking: bool,
+    pub(in crate::core) pointer_masking: bool,
     /// True when `Svinval` (`sinval.vma`, `sfence.w.inval`, `sfence.inval.ir`) is enabled.
-    pub(super) svinval: bool,
+    pub(in crate::core) svinval: bool,
     /// True when `Svnapot` (64 KiB contiguous NAPOT leaf PTEs) is enabled.
-    pub(super) svnapot: bool,
-    pub(super) svade: bool,
-    pub(super) svadu: bool,
+    pub(in crate::core) svnapot: bool,
+    pub(in crate::core) svade: bool,
+    pub(in crate::core) svadu: bool,
     /// True when `Smstateen`/`Ssstateen` 1.0 (`mstateen0..3`, `sstateen0..3`) is enabled.
-    pub(super) ssstateen: bool,
+    pub(in crate::core) ssstateen: bool,
     /// True when `Sscofpmf` 1.0 (`scountovf`, `mhpmevent*` `OF`/`xINH`, `LCOFI`) is enabled.
-    pub(super) sscofpmf: bool,
+    pub(in crate::core) sscofpmf: bool,
     /// True when `H` (Hypervisor 1.0) is enabled.
-    pub(super) hypervisor: bool,
+    pub(in crate::core) hypervisor: bool,
     /// Provenance of explicit capability overrides so preset switches retain them.
-    pub(super) capability_overrides: CapabilityOverrides,
+    pub(in crate::core) capability_overrides: CapabilityOverrides,
     /// Per-Hart extension state owned by the Hart (not `CsrFile`) so base CSR,
     /// AMO, FP, and trap `CoreState::clone()` calls never copy extension state.
-    pub(super) ext_states: Vec<Box<dyn crate::ext::ExtensionState>>,
+    pub(in crate::core) ext_states: Vec<Box<dyn crate::ext::ExtensionState>>,
     /// Pre-step snapshot of the single touched extension state during an observed
     /// turn (`step_transition(true)`), `None` on all unobserved or base turns.
-    pub(super) observed_before_ext: Option<(usize, Box<dyn crate::ext::ExtensionState>)>,
-    pub(super) observed_ext_vrf: Option<Vec<observation::VectorRegisterWrite>>,
+    pub(in crate::core) observed_before_ext: Option<(usize, Box<dyn crate::ext::ExtensionState>)>,
+    pub(in crate::core) observed_ext_vrf: Option<Vec<observation::VectorRegisterWrite>>,
     /// Immutable validated pluggable ISA/CSR extension registry (ADR-0005).
-    pub(super) extensions: Option<Arc<crate::ext::ExtensionRegistry>>,
+    pub(in crate::core) extensions: Option<Arc<crate::ext::ExtensionRegistry>>,
 }
 
 mod fast_fp;
 mod rva23_mem;
 
-pub(super) struct ExecutedTransition {
-    pub(super) csr_access: Option<crate::csr::CsrAccess>,
-    pub(super) destination: Option<u8>,
-    pub(super) committed_port_store: bool,
+pub(in crate::core) struct ExecutedTransition {
+    pub(in crate::core) csr_access: Option<crate::csr::CsrAccess>,
+    pub(in crate::core) destination: Option<u8>,
+    pub(in crate::core) committed_port_store: bool,
 }
 
-pub(super) enum DispatchExecError {
+pub(in crate::core) enum DispatchExecError {
     Execute(ExecuteError),
     HostBackend(&'static str),
 }
 
-pub(super) struct DispatchMemoryConfig<'a> {
-    pub(super) data_access_port: Option<&'a SharedDataAccess>,
-    pub(super) data_mem: &'a Arc<Mutex<dyn MemoryInterface + Send + Sync>>,
-    pub(super) base_addr: u64,
-    pub(super) physical_storage_alignment: Option<(u64, usize)>,
-    pub(super) memory_journal: Option<&'a MemoryJournal>,
-    pub(super) data_access: Option<(bool, u64, u64)>,
-    pub(super) translation_delta: Option<u64>,
+pub(in crate::core) struct DispatchMemoryConfig<'a> {
+    pub(in crate::core) data_access_port: Option<&'a SharedDataAccess>,
+    pub(in crate::core) data_mem: &'a Arc<Mutex<dyn MemoryInterface + Send + Sync>>,
+    pub(in crate::core) base_addr: u64,
+    pub(in crate::core) physical_storage_alignment: Option<(u64, usize)>,
+    pub(in crate::core) memory_journal: Option<&'a MemoryJournal>,
+    pub(in crate::core) data_access: Option<(bool, u64, u64)>,
+    pub(in crate::core) translation_delta: Option<u64>,
 }
 
-pub(super) struct RetireContext<'a> {
-    pub(super) decoded: &'a DecodedInstruction,
-    pub(super) pc_before: u64,
-    pub(super) instruction: u32,
-    pub(super) instruction_length: u8,
-    pub(super) pre_store_gen: Option<u64>,
-    pub(super) translated_data_pa: Option<u64>,
-    pub(super) data_access: Option<(bool, u64, u64)>,
-    pub(super) pre_mcountinhibit: u64,
+pub(in crate::core) struct RetireContext<'a> {
+    pub(in crate::core) decoded: &'a DecodedInstruction,
+    pub(in crate::core) pc_before: u64,
+    pub(in crate::core) instruction: u32,
+    pub(in crate::core) instruction_length: u8,
+    pub(in crate::core) pre_store_gen: Option<u64>,
+    pub(in crate::core) translated_data_pa: Option<u64>,
+    pub(in crate::core) data_access: Option<(bool, u64, u64)>,
+    pub(in crate::core) pre_mcountinhibit: u64,
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum HypervisorMemOp {
+pub(in crate::core) enum HypervisorMemOp {
     Load {
         rs1: u8,
         rd: u8,
@@ -241,30 +242,30 @@ pub(super) enum HypervisorMemOp {
     },
 }
 
-pub(super) enum SingleStepTlbInvalidation {
+pub(in crate::core) enum SingleStepTlbInvalidation {
     None,
     All,
     Fence,
 }
 
-pub(super) struct SingleStepRetirePlan {
-    pub(super) pc_before: u64,
-    pub(super) instruction: u32,
-    pub(super) instruction_length: u8,
-    pub(super) gpr_destinations: u32,
-    pub(super) explicit_minstret_write: bool,
-    pub(super) explicit_mcycle_write: bool,
-    pub(super) pre_mcountinhibit: u64,
-    pub(super) invalidate_fast_cache: bool,
-    pub(super) tlb_invalidation: SingleStepTlbInvalidation,
-    pub(super) is_lr: bool,
-    pub(super) allow_wfi_wait: bool,
-    pub(super) staged: Option<CoreState>,
+pub(in crate::core) struct SingleStepRetirePlan {
+    pub(in crate::core) pc_before: u64,
+    pub(in crate::core) instruction: u32,
+    pub(in crate::core) instruction_length: u8,
+    pub(in crate::core) gpr_destinations: u32,
+    pub(in crate::core) explicit_minstret_write: bool,
+    pub(in crate::core) explicit_mcycle_write: bool,
+    pub(in crate::core) pre_mcountinhibit: u64,
+    pub(in crate::core) invalidate_fast_cache: bool,
+    pub(in crate::core) tlb_invalidation: SingleStepTlbInvalidation,
+    pub(in crate::core) is_lr: bool,
+    pub(in crate::core) allow_wfi_wait: bool,
+    pub(in crate::core) staged: Option<CoreState>,
 }
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static VERBOSE_STEP_LOG_CAPTURE: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    pub(in crate::core) static VERBOSE_STEP_LOG_CAPTURE: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -302,7 +303,7 @@ mod stateen_sscofpmf_tests;
 #[path = "hypervisor_tests.rs"]
 mod hypervisor_tests;
 
-pub(super) enum ExtStoreTracking {
+pub(in crate::core) enum ExtStoreTracking {
     /// All spans lay inside native RAM and were precisely tracked against TLB and block cache.
     TrackedNativeRam,
     /// Span(s) lay outside native RAM (MMIO/device); no RAM write occurred.
