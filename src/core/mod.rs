@@ -15,6 +15,7 @@ pub mod observation;
 mod observed_memory;
 pub(crate) mod pmp;
 mod translation;
+pub(crate) use snapshot::validate_core_snapshot_bytes;
 #[cfg(test)]
 pub(crate) use translation::SoftwareTlbStats;
 pub use translation::{PhysicalPermissionChecker, PhysicalPermissionFault};
@@ -193,6 +194,7 @@ pub struct RiscvCore {
 
 mod fast_fp;
 mod rva23_mem;
+mod snapshot;
 
 pub(in crate::core) struct ExecutedTransition {
     pub(in crate::core) csr_access: Option<crate::csr::CsrAccess>,

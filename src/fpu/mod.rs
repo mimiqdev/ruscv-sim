@@ -210,6 +210,25 @@ impl FpuRegisterFile {
     pub fn is_valid_reg(reg: u32) -> bool {
         reg < 32
     }
+
+    /// Captures raw 64-bit bits of all 32 architectural FPRs (ADR-0007 §3.1).
+    pub(crate) fn snapshot_regs(&self) -> [u64; 32] {
+        std::array::from_fn(|index| self.regs[index].bits())
+    }
+
+    /// True when an observation write journal is active; it must be absent at
+    /// a checkpoint boundary.
+    pub(crate) fn observation_active(&self) -> bool {
+        self.observed_writes.is_some()
+    }
+
+    /// Installs raw 64-bit architectural FPR bits into a fresh register file.
+    pub(crate) fn restore_regs(&mut self, regs: [u64; 32]) {
+        for (index, bits) in regs.into_iter().enumerate() {
+            self.regs[index] = Fpr::from_bits(bits);
+        }
+        self.observed_writes = None;
+    }
 }
 
 impl Default for FpuRegisterFile {
@@ -240,6 +259,25 @@ pub fn effective_sign(rs1: Fpr, rs2: Fpr, add: bool) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fpr_register_file_snapshot_round_trips_raw_bits() {
+        let mut regs = FpuRegisterFile::new();
+        regs.write(0, Fpr::from_bits(0x7ff8_0000_0000_0001));
+        regs.write(31, Fpr::from_bits(0xffff_ffff_4048_f5c3));
+        regs.begin_observation(true);
+        regs.write(5, Fpr::new(1.5));
+        assert!(regs.observation_active());
+        let captured = regs.snapshot_regs();
+
+        let mut fresh = FpuRegisterFile::new();
+        fresh.restore_regs(captured);
+        assert_eq!(fresh.snapshot_regs(), captured);
+        assert!(!fresh.observation_active());
+        assert_eq!(fresh.read(0).bits(), 0x7ff8_0000_0000_0001);
+        assert_eq!(fresh.read(5).bits(), Fpr::new(1.5).bits());
+        assert_eq!(fresh.read(31).bits(), 0xffff_ffff_4048_f5c3);
+    }
 
     #[test]
     fn test_fpr_new() {

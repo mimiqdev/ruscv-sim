@@ -5,6 +5,10 @@
 //! semantics of the original `SystemBus` dispatch handlers.
 
 use crate::memory::MemoryError;
+use crate::peripherals::clint::{ClintSnapshot, CLINT_SNAPSHOT_SCHEMA_VERSION};
+use crate::peripherals::plic::{PlicSnapshot, PLIC_SNAPSHOT_SCHEMA_VERSION};
+use crate::peripherals::uart16550::{UartSnapshot, UART_SNAPSHOT_SCHEMA_VERSION};
+use crate::peripherals::virtio_blk::{VirtioBlkSnapshot, VIRTIO_BLK_SNAPSHOT_SCHEMA_VERSION};
 use crate::peripherals::{Clint, Plic, Uart16550, VirtioDma, VirtioMmioBlk};
 use crate::physical::{
     AtomicAccessKind, AtomicBackendResult, AtomicRequest, AtomicResponse, PhysicalAccessKind,
@@ -19,6 +23,7 @@ use super::bus::{
 };
 use super::device::{BusAccessContext, DmaPort, MmioDevice, ResetKind};
 use super::PlatformEvent;
+use crate::snapshot::{SnapshotError, SnapshotReader, SnapshotSection, SnapshotWriter};
 
 /// SiFive Test Finisher (`sifive,test1`) syscon adapter.
 pub(crate) struct TestSysconDevice {
@@ -115,6 +120,27 @@ impl MmioDevice for TestSysconDevice {
             if let Some(event) = event {
                 ctx.publish_event(event);
             }
+        }
+        Ok(())
+    }
+
+    fn snapshot_state(&self) -> Result<SnapshotSection, SnapshotError> {
+        let TestSysconDevice { size } = self;
+        let _ = size;
+        Ok(SnapshotSection::new(1, Vec::new()))
+    }
+
+    fn restore_state(&mut self, schema_version: u32, bytes: &[u8]) -> Result<(), SnapshotError> {
+        if schema_version != 1 {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: 1,
+                found: schema_version,
+            });
+        }
+        if !bytes.is_empty() {
+            return Err(SnapshotError::malformed(
+                "stateless test syscon section must be empty",
+            ));
         }
         Ok(())
     }
@@ -326,6 +352,41 @@ impl MmioDevice for ClintDevice {
         }
         Ok(())
     }
+
+    fn snapshot_state(&self) -> Result<SnapshotSection, SnapshotError> {
+        let ClintDevice {
+            clint,
+            size,
+            mtime_written,
+        } = self;
+        let _ = (size, mtime_written);
+        let clint = clint
+            .lock()
+            .map_err(|_| SnapshotError::malformed("CLINT lock poisoned"))?;
+        Ok(SnapshotSection::new(
+            CLINT_SNAPSHOT_SCHEMA_VERSION,
+            clint.snapshot_state().encode(),
+        ))
+    }
+
+    fn restore_state(&mut self, schema_version: u32, bytes: &[u8]) -> Result<(), SnapshotError> {
+        if schema_version != CLINT_SNAPSHOT_SCHEMA_VERSION {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: CLINT_SNAPSHOT_SCHEMA_VERSION,
+                found: schema_version,
+            });
+        }
+        let snapshot = ClintSnapshot::decode(bytes)?;
+        let ClintDevice {
+            clint,
+            size: _,
+            mtime_written: _,
+        } = self;
+        let mut clint = clint
+            .lock()
+            .map_err(|_| SnapshotError::malformed("CLINT lock poisoned"))?;
+        clint.restore_state(&snapshot)
+    }
 }
 
 /// PLIC 1.0.0 adapter sharing the bus's [`Plic`] instance.
@@ -402,6 +463,43 @@ impl MmioDevice for PlicDevice {
             self.reconcile_all.store(true, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    fn snapshot_state(&self) -> Result<SnapshotSection, SnapshotError> {
+        let PlicDevice {
+            plic,
+            base,
+            size,
+            reconcile_all,
+        } = self;
+        let _ = (base, size, reconcile_all);
+        let plic = plic
+            .lock()
+            .map_err(|_| SnapshotError::malformed("PLIC lock poisoned"))?;
+        Ok(SnapshotSection::new(
+            PLIC_SNAPSHOT_SCHEMA_VERSION,
+            plic.snapshot_state().encode(),
+        ))
+    }
+
+    fn restore_state(&mut self, schema_version: u32, bytes: &[u8]) -> Result<(), SnapshotError> {
+        if schema_version != PLIC_SNAPSHOT_SCHEMA_VERSION {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: PLIC_SNAPSHOT_SCHEMA_VERSION,
+                found: schema_version,
+            });
+        }
+        let snapshot = PlicSnapshot::decode(bytes)?;
+        let PlicDevice {
+            plic,
+            base: _,
+            size: _,
+            reconcile_all: _,
+        } = self;
+        let mut plic = plic
+            .lock()
+            .map_err(|_| SnapshotError::malformed("PLIC lock poisoned"))?;
+        plic.restore_state(&snapshot)
     }
 }
 
@@ -494,6 +592,36 @@ impl MmioDevice for PlicGatewayDevice {
             cur &= !(1u64 << 1);
         }
         self.levels.store(cur, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn snapshot_state(&self) -> Result<SnapshotSection, SnapshotError> {
+        let PlicGatewayDevice { levels } = self;
+        let mut w = SnapshotWriter::new();
+        w.write_u32(1);
+        w.write_u64(levels.load(Ordering::Relaxed));
+        Ok(SnapshotSection::new(1, w.into_bytes()))
+    }
+
+    fn restore_state(&mut self, schema_version: u32, bytes: &[u8]) -> Result<(), SnapshotError> {
+        if schema_version != 1 {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: 1,
+                found: schema_version,
+            });
+        }
+        let mut r = SnapshotReader::new(bytes);
+        let inner_version = r.read_u32()?;
+        if inner_version != 1 {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: 1,
+                found: inner_version,
+            });
+        }
+        let levels = r.read_u64()?;
+        r.finish()?;
+        let PlicGatewayDevice { levels: shared } = self;
+        shared.store(levels, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -592,6 +720,37 @@ impl MmioDevice for Uart16550Device {
             ctx.publish_event(PlatformEvent::UartTransmit(byte));
         }
         Ok(())
+    }
+
+    fn snapshot_state(&self) -> Result<SnapshotSection, SnapshotError> {
+        let Uart16550Device { uart, base, size } = self;
+        let _ = (base, size);
+        let uart = uart
+            .lock()
+            .map_err(|_| SnapshotError::malformed("UART lock poisoned"))?;
+        Ok(SnapshotSection::new(
+            UART_SNAPSHOT_SCHEMA_VERSION,
+            uart.snapshot_state().encode(),
+        ))
+    }
+
+    fn restore_state(&mut self, schema_version: u32, bytes: &[u8]) -> Result<(), SnapshotError> {
+        if schema_version != UART_SNAPSHOT_SCHEMA_VERSION {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: UART_SNAPSHOT_SCHEMA_VERSION,
+                found: schema_version,
+            });
+        }
+        let snapshot = UartSnapshot::decode(bytes)?;
+        let Uart16550Device {
+            uart,
+            base: _,
+            size: _,
+        } = self;
+        let mut uart = uart
+            .lock()
+            .map_err(|_| SnapshotError::malformed("UART lock poisoned"))?;
+        uart.restore_state(&snapshot)
     }
 }
 
@@ -772,6 +931,27 @@ impl MmioDevice for VirtioBlkDevice {
             })?;
         Ok(())
     }
+
+    fn snapshot_state(&self) -> Result<SnapshotSection, SnapshotError> {
+        let VirtioBlkDevice { inner, size } = self;
+        let _ = size;
+        Ok(SnapshotSection::new(
+            VIRTIO_BLK_SNAPSHOT_SCHEMA_VERSION,
+            inner.snapshot_state()?.encode(),
+        ))
+    }
+
+    fn restore_state(&mut self, schema_version: u32, bytes: &[u8]) -> Result<(), SnapshotError> {
+        if schema_version != VIRTIO_BLK_SNAPSHOT_SCHEMA_VERSION {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: VIRTIO_BLK_SNAPSHOT_SCHEMA_VERSION,
+                found: schema_version,
+            });
+        }
+        let snapshot = VirtioBlkSnapshot::decode(bytes)?;
+        let VirtioBlkDevice { inner, size: _ } = self;
+        inner.restore_state(&snapshot)
+    }
 }
 
 /// HTIF 8-byte endpoint (`0x4000_8000`) supporting 64-bit plain R/W and
@@ -899,5 +1079,181 @@ impl MmioDevice for HtifDevice {
                 Ok(AtomicResponse::rmw_for(request, &old))
             }
         }
+    }
+
+    fn snapshot_state(&self) -> Result<SnapshotSection, SnapshotError> {
+        let HtifDevice = self;
+        Ok(SnapshotSection::new(1, Vec::new()))
+    }
+
+    fn restore_state(&mut self, schema_version: u32, bytes: &[u8]) -> Result<(), SnapshotError> {
+        if schema_version != 1 {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: 1,
+                found: schema_version,
+            });
+        }
+        if !bytes.is_empty() {
+            return Err(SnapshotError::malformed(
+                "stateless HTIF device section must be empty",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Validates one built-in `ruscv-virt`/`ruscv-ref-soc` device section without
+/// allocating guest RAM; used by restore pre-validation.
+pub(crate) fn validate_virt_device_snapshot(
+    name: &str,
+    schema_version: u32,
+    bytes: &[u8],
+) -> Result<(), SnapshotError> {
+    match name {
+        "sifive-test-syscon" | "htif" => {
+            if schema_version != 1 {
+                return Err(SnapshotError::UnsupportedVersion {
+                    expected: 1,
+                    found: schema_version,
+                });
+            }
+            if !bytes.is_empty() {
+                return Err(SnapshotError::malformed(format!(
+                    "stateless device '{name}' section must be empty"
+                )));
+            }
+            Ok(())
+        }
+        "uart16550" => {
+            if schema_version != UART_SNAPSHOT_SCHEMA_VERSION {
+                return Err(SnapshotError::UnsupportedVersion {
+                    expected: UART_SNAPSHOT_SCHEMA_VERSION,
+                    found: schema_version,
+                });
+            }
+            UartSnapshot::decode(bytes).map(|_| ())
+        }
+        "virtio-blk" => {
+            if schema_version != VIRTIO_BLK_SNAPSHOT_SCHEMA_VERSION {
+                return Err(SnapshotError::UnsupportedVersion {
+                    expected: VIRTIO_BLK_SNAPSHOT_SCHEMA_VERSION,
+                    found: schema_version,
+                });
+            }
+            VirtioBlkSnapshot::decode(bytes).map(|_| ())
+        }
+        "plic-gateway" => {
+            if schema_version != 1 {
+                return Err(SnapshotError::UnsupportedVersion {
+                    expected: 1,
+                    found: schema_version,
+                });
+            }
+            let mut r = SnapshotReader::new(bytes);
+            let version = r.read_u32()?;
+            if version != 1 {
+                return Err(SnapshotError::UnsupportedVersion {
+                    expected: 1,
+                    found: version,
+                });
+            }
+            let _levels = r.read_u64()?;
+            r.finish()
+        }
+        "clint" => {
+            if schema_version != CLINT_SNAPSHOT_SCHEMA_VERSION {
+                return Err(SnapshotError::UnsupportedVersion {
+                    expected: CLINT_SNAPSHOT_SCHEMA_VERSION,
+                    found: schema_version,
+                });
+            }
+            ClintSnapshot::decode(bytes).map(|_| ())
+        }
+        "plic" => {
+            if schema_version != PLIC_SNAPSHOT_SCHEMA_VERSION {
+                return Err(SnapshotError::UnsupportedVersion {
+                    expected: PLIC_SNAPSHOT_SCHEMA_VERSION,
+                    found: schema_version,
+                });
+            }
+            PlicSnapshot::decode(bytes).map(|_| ())
+        }
+        other => Err(SnapshotError::malformed(format!(
+            "unknown built-in device '{other}'"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn builtin_virt_device_hooks_round_trip() {
+        let mut syscon = TestSysconDevice::default_size();
+        let saved = syscon.snapshot_state().unwrap();
+        assert_eq!(saved.schema_version, 1);
+        syscon
+            .restore_state(saved.schema_version, &saved.bytes)
+            .unwrap();
+
+        let mut htif = HtifDevice::new();
+        let saved = htif.snapshot_state().unwrap();
+        assert_eq!(saved.schema_version, 1);
+        htif.restore_state(saved.schema_version, &saved.bytes)
+            .unwrap();
+
+        let levels = Arc::new(AtomicU64::new(1 << 1));
+        let mut gateway = PlicGatewayDevice::new(levels.clone());
+        let saved = gateway.snapshot_state().unwrap();
+        levels.store(0, Ordering::Relaxed);
+        gateway
+            .restore_state(saved.schema_version, &saved.bytes)
+            .unwrap();
+        assert_eq!(levels.load(Ordering::Relaxed), 1 << 1);
+
+        let clint = Arc::new(Mutex::new(Clint::new(0x0200_0000, 2, 0)));
+        clint.lock().unwrap().write_mtime(77);
+        let mut clint_device = ClintDevice::new(clint.clone(), 0, Arc::new(AtomicBool::new(false)));
+        let saved = clint_device.snapshot_state().unwrap();
+        clint.lock().unwrap().write_mtime(0);
+        clint_device
+            .restore_state(saved.schema_version, &saved.bytes)
+            .unwrap();
+        assert_eq!(clint.lock().unwrap().read_mtime(), 77);
+
+        let plic = Arc::new(Mutex::new(Plic::new(0x0c00_0000, 32, 2)));
+        plic.lock().unwrap().write_priority(5, 7);
+        let mut plic_device = PlicDevice::new(
+            plic.clone(),
+            0x0c00_0000,
+            0,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let saved = plic_device.snapshot_state().unwrap();
+        plic.lock().unwrap().write_priority(5, 0);
+        plic_device
+            .restore_state(saved.schema_version, &saved.bytes)
+            .unwrap();
+        assert_eq!(plic.lock().unwrap().read_priority(5), 7);
+
+        let uart = Arc::new(Mutex::new(Uart16550::new(0x1000_0000)));
+        uart.lock().unwrap().receive_byte(b'Z');
+        let mut uart_device =
+            Uart16550Device::new(uart.clone(), 0x1000_0000, SYSTEM_BUS_UART_WINDOW);
+        let saved = uart_device.snapshot_state().unwrap();
+        *uart.lock().unwrap() = Uart16550::new(0x1000_0000);
+        uart_device
+            .restore_state(saved.schema_version, &saved.bytes)
+            .unwrap();
+        assert_eq!(uart.lock().unwrap().rx_fifo_data(), b"Z");
+
+        let inner = VirtioMmioBlk::from_memory(vec![0x5a; 1024], true).unwrap();
+        let mut virtio = VirtioBlkDevice::new(inner, 0);
+        let saved = virtio.snapshot_state().unwrap();
+        virtio
+            .restore_state(saved.schema_version, &saved.bytes)
+            .unwrap();
+        assert_eq!(virtio.snapshot_state().unwrap(), saved);
     }
 }

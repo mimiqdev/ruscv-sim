@@ -27,6 +27,7 @@ pub enum CsrError {
 mod access;
 mod addrs;
 mod config;
+mod snapshot;
 mod storage;
 mod view;
 

@@ -80,6 +80,7 @@ pub const SYSCON_FINISHER_RESET: u32 = 0x7777;
 mod backends;
 mod config;
 mod routing;
+mod snapshot;
 
 pub(crate) use backends::{HartSystemBusBackend, InboundSystemBusBackend};
 #[cfg(test)]
@@ -87,6 +88,7 @@ pub(crate) use config::DeviceTimes;
 pub(crate) use config::DueEventOutcome;
 use config::{BuiltinSlotKind, MmioDeviceSlot, SlotBackend};
 pub use config::{PresentedInterruptLines, SysconAction, SystemBusConfig};
+pub(crate) use snapshot::{expected_builtin_device_slots, DeviceSlotSnapshot, SystemBusSnapshot};
 
 /// System Bus connecting CPU, RAM, and pluggable [`MmioDevice`] peripherals.
 pub struct SystemBus {

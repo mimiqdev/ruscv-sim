@@ -11,6 +11,9 @@
 //! 通过 `&mut self` 保证独占访问。如需跨线程共享 CLINT，请使用 `Arc<Mutex<Clint>>`。
 
 use crate::peripherals::PeripheralError;
+
+mod snapshot;
+pub(crate) use snapshot::{ClintSnapshot, CLINT_SNAPSHOT_SCHEMA_VERSION};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// CLINT 寄存器偏移

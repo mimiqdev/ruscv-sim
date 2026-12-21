@@ -20,6 +20,9 @@ use crate::platform::{
 use crate::ram::RamSlot;
 use std::sync::{Arc, Mutex};
 
+mod snapshot;
+pub(crate) use snapshot::PlatformSnapshot;
+
 pub(super) type SharedMemory = Arc<Mutex<dyn MemoryInterface + Send + Sync>>;
 
 pub(super) struct Platform {

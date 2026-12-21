@@ -538,6 +538,25 @@ impl OwnedMachine {
         self.control.clone()
     }
     #[cfg(test)]
+    pub(super) fn test_with_installed_in_control<R>(&mut self, f: impl FnOnce(&Machine) -> R) -> R {
+        let installed = self.installed.take().expect("exclusive installed Machine");
+        *self
+            .control
+            .inner
+            .installed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(installed);
+        let result = f(&self.control);
+        self.installed = self
+            .control
+            .inner
+            .installed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        result
+    }
+    #[cfg(test)]
     pub(crate) fn test_before_drain(&mut self, hook: Arc<dyn Fn() + Send + Sync>) {
         self.before_drain = Some(hook);
     }

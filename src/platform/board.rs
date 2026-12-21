@@ -386,6 +386,229 @@ impl BoardDescriptor {
     }
 }
 
+/// Plain-data canonical parameters of a built-in board, used by the
+/// exact-built-in predicate and checkpoint reconstruction (ADR-0007 §6.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BuiltinBoardDeviceParams {
+    pub(crate) name: String,
+    pub(crate) base: u64,
+    pub(crate) size: u64,
+    pub(crate) dma_policy: DmaPolicy,
+    pub(crate) irq_bindings: Vec<IrqBinding>,
+}
+
+/// Plain-data snapshot of a built-in [`BoardDescriptor`]'s construction fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BuiltinBoardParams {
+    pub(crate) plic_num_sources: u32,
+    pub(crate) secondary_hart_reset_policy: SecondaryHartResetPolicy,
+    pub(crate) has_explicit_reset_policy: bool,
+    pub(crate) reset_vector: Option<u64>,
+    pub(crate) fixed_ram_base: Option<u64>,
+    pub(crate) warm_reboot_on_syscon_reset: bool,
+    pub(crate) boot_rom: Option<Arc<[u8]>>,
+    pub(crate) boot_flash: Option<Arc<[u8]>>,
+    pub(crate) boot_straps: u64,
+    pub(crate) devices: Vec<BuiltinBoardDeviceParams>,
+}
+
+impl BoardDescriptor {
+    /// Captures the plain-data construction parameters of this board.
+    pub(crate) fn builtin_parameters(&self) -> BuiltinBoardParams {
+        let BoardDescriptor {
+            id: _,
+            is_builtin_ruscv_virt: _,
+            is_builtin_ruscv_ref_soc: _,
+            plic_num_sources,
+            secondary_hart_reset_policy,
+            has_explicit_reset_policy,
+            reset_vector,
+            fixed_ram_base,
+            warm_reboot_on_syscon_reset,
+            boot_rom,
+            boot_flash,
+            boot_straps,
+            devices,
+        } = self;
+        BuiltinBoardParams {
+            plic_num_sources: *plic_num_sources,
+            secondary_hart_reset_policy: *secondary_hart_reset_policy,
+            has_explicit_reset_policy: *has_explicit_reset_policy,
+            reset_vector: *reset_vector,
+            fixed_ram_base: *fixed_ram_base,
+            warm_reboot_on_syscon_reset: *warm_reboot_on_syscon_reset,
+            boot_rom: boot_rom.clone(),
+            boot_flash: boot_flash.clone(),
+            boot_straps: *boot_straps,
+            devices: devices
+                .iter()
+                .map(|device| {
+                    let BoardDeviceRegistration {
+                        name,
+                        base,
+                        size,
+                        dma_policy,
+                        irq_bindings,
+                        factory: _,
+                    } = device;
+                    BuiltinBoardDeviceParams {
+                        name: (*name).to_string(),
+                        base: *base,
+                        size: *size,
+                        dma_policy: *dma_policy,
+                        irq_bindings: irq_bindings.clone(),
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// Builds the canonical built-in descriptor for `id` and applies the
+    /// recorded plain-data parameters through the public setters.
+    pub(crate) fn build_canonical_builtin(
+        id: &str,
+        params: &BuiltinBoardParams,
+    ) -> Result<Self, String> {
+        let mut board = match id {
+            RUSCV_VIRT_BOARD_ID => Self::ruscv_virt(),
+            RUSCV_REF_SOC_BOARD_ID => {
+                let boot_rom = params
+                    .boot_rom
+                    .clone()
+                    .ok_or_else(|| "ruscv-ref-soc requires BootRom bytes".to_string())?;
+                Self::ruscv_ref_soc(boot_rom, params.boot_flash.clone(), params.boot_straps)?
+            }
+            other => return Err(format!("unknown built-in board id '{other}'")),
+        };
+        board = board.with_secondary_hart_reset_policy(params.secondary_hart_reset_policy);
+        board = board.with_reset_vector(params.reset_vector);
+        board = board.with_fixed_ram_base(params.fixed_ram_base);
+        board = board.with_warm_reboot_on_syscon_reset(params.warm_reboot_on_syscon_reset);
+        if let Some(rom) = params.boot_rom.clone() {
+            board = board.with_boot_rom(rom)?;
+        }
+        if let Some(flash) = params.boot_flash.clone() {
+            board = board.with_boot_flash(flash)?;
+        }
+        board = board.with_boot_straps(params.boot_straps);
+        if id == RUSCV_REF_SOC_BOARD_ID {
+            board.validate_builtin_ruscv_ref_soc()?;
+        }
+        Ok(board)
+    }
+
+    /// Exact-built-in predicate required at checkpoint time (ADR-0007 §6.4).
+    ///
+    /// Builds the canonical descriptor for `recorded_id` with the recorded
+    /// plain-data parameters and compares every field, including the device
+    /// registration list's plain-data part, using exhaustive destructuring
+    /// without `..`.  A field added to `BoardDescriptor` is a compile error
+    /// until this predicate handles it.
+    pub(crate) fn is_exact_builtin(
+        &self,
+        recorded_id: &str,
+        recorded: &BuiltinBoardParams,
+    ) -> bool {
+        let Ok(canonical) = Self::build_canonical_builtin(recorded_id, recorded) else {
+            return false;
+        };
+        let BoardDescriptor {
+            id: self_id,
+            is_builtin_ruscv_virt: self_virt,
+            is_builtin_ruscv_ref_soc: self_ref,
+            plic_num_sources: self_sources,
+            secondary_hart_reset_policy: self_policy,
+            has_explicit_reset_policy: self_explicit,
+            reset_vector: self_reset_vector,
+            fixed_ram_base: self_ram_base,
+            warm_reboot_on_syscon_reset: self_warm,
+            boot_rom: self_rom,
+            boot_flash: self_flash,
+            boot_straps: self_straps,
+            devices: self_devices,
+        } = self;
+        let BoardDescriptor {
+            id: canonical_id,
+            is_builtin_ruscv_virt: canonical_virt,
+            is_builtin_ruscv_ref_soc: canonical_ref,
+            plic_num_sources: canonical_sources,
+            secondary_hart_reset_policy: canonical_policy,
+            has_explicit_reset_policy: canonical_explicit,
+            reset_vector: canonical_reset_vector,
+            fixed_ram_base: canonical_ram_base,
+            warm_reboot_on_syscon_reset: canonical_warm,
+            boot_rom: canonical_rom,
+            boot_flash: canonical_flash,
+            boot_straps: canonical_straps,
+            devices: canonical_devices,
+        } = &canonical;
+        if self_id.as_ref() != canonical_id.as_ref()
+            || self_virt != canonical_virt
+            || self_ref != canonical_ref
+            || self_sources != canonical_sources
+            || self_policy != canonical_policy
+            || self_explicit != canonical_explicit
+            || self_reset_vector != canonical_reset_vector
+            || self_ram_base != canonical_ram_base
+            || self_warm != canonical_warm
+            || self_rom != canonical_rom
+            || self_flash != canonical_flash
+            || self_straps != canonical_straps
+            || self_devices.len() != canonical_devices.len()
+        {
+            return false;
+        }
+        // Require a still-built-in flag and compare each device registration's
+        // plain-data part (factory closures cannot be compared).
+        if !self_virt && !self_ref {
+            return false;
+        }
+        for (live, canonical) in self_devices.iter().zip(canonical_devices.iter()) {
+            let BoardDeviceRegistration {
+                name: live_name,
+                base: live_base,
+                size: live_size,
+                dma_policy: live_dma,
+                irq_bindings: live_irq,
+                factory: _,
+            } = live;
+            let BoardDeviceRegistration {
+                name: canonical_name,
+                base: canonical_base,
+                size: canonical_size,
+                dma_policy: canonical_dma,
+                irq_bindings: canonical_irq,
+                factory: _,
+            } = canonical;
+            if live_name != canonical_name
+                || live_base != canonical_base
+                || live_size != canonical_size
+                || live_dma != canonical_dma
+                || live_irq != canonical_irq
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Reconstructs a built-in descriptor from a recorded id and plain-data
+    /// parameters, rejecting any parameter that does not describe that exact
+    /// built-in board.
+    pub(crate) fn from_builtin_parameters(
+        id: &str,
+        params: &BuiltinBoardParams,
+    ) -> Result<Self, String> {
+        let board = Self::build_canonical_builtin(id, params)?;
+        if board.builtin_parameters() != *params {
+            return Err(format!(
+                "recorded board parameters do not describe the built-in '{id}' board"
+            ));
+        }
+        Ok(board)
+    }
+}
+
 impl Default for BoardDescriptor {
     fn default() -> Self {
         Self::ruscv_virt()
