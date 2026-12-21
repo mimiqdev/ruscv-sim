@@ -1,7 +1,7 @@
 [
   {
     "unit": "u1",
-    "source": "src/core/mod.rs",
+    "source": "src/core/exec.rs",
     "patch": "u1-haltreq-dpc.patch",
     "tests": [
       {
@@ -141,7 +141,7 @@
   },
   {
     "unit": "pb-u2-accept-control-transfer",
-    "source": "src/core/mod.rs",
+    "source": "src/core/exec.rs",
     "patch": "pb-u2-accept-control-transfer.patch",
     "tests": [
       {
@@ -160,7 +160,7 @@
   },
   {
     "unit": "pb-u2-guest-trap-on-buffer-exception",
-    "source": "src/core/mod.rs",
+    "source": "src/core/exec_support.rs",
     "patch": "pb-u2-guest-trap-on-buffer-exception.patch",
     "tests": [
       {
@@ -411,7 +411,7 @@
   },
   {
     "unit": "zca-straddle-first-parcel",
-    "source": "src/core/mod.rs",
+    "source": "src/core/exec.rs",
     "patch": "zca-straddle-first-parcel.patch",
     "tests": [
       {
@@ -460,7 +460,7 @@
   },
   {
     "unit": "zca-mepc-mask-2bit",
-    "source": "src/csr/mod.rs",
+    "source": "src/csr/config.rs",
     "patch": "zca-mepc-mask-2bit.patch",
     "tests": [
       {
@@ -517,7 +517,7 @@
   },
   {
     "unit": "zca-progbuf-accepts-cj",
-    "source": "src/core/mod.rs",
+    "source": "src/core/exec.rs",
     "patch": "zca-progbuf-accepts-cj.patch",
     "tests": [
       {
@@ -627,7 +627,7 @@
   },
   {
     "unit": "core-fs-off-accepted",
-    "source": "src/core/mod.rs",
+    "source": "src/core/exec_support.rs",
     "patch": "core-fs-off-accepted.patch",
     "tests": [
       {
@@ -862,7 +862,7 @@
   },
   {
     "unit": "gc-u2-raw-core-ima",
-    "source": "src/core/mod.rs",
+    "source": "src/core/config.rs",
     "patch": "gc-u2-raw-core-ima.patch",
     "tests": [
       {
@@ -900,7 +900,7 @@
   },
   {
     "unit": "tlm-u1-default-not-native",
-    "source": "src/machine/mod.rs",
+    "source": "src/machine/config.rs",
     "patch": "tlm-u1-default-not-native.patch",
     "tests": [
       {
@@ -1153,7 +1153,7 @@
   },
   {
     "unit": "direct-mem-u1-default-enabled",
-    "source": "src/machine/mod.rs",
+    "source": "src/machine/config.rs",
     "patch": "direct-mem-u1-default-enabled.patch",
     "tests": [
       {
@@ -1790,7 +1790,7 @@
   },
   {
     "unit": "quantum-u1-default-off",
-    "source": "src/machine/mod.rs",
+    "source": "src/machine/config.rs",
     "patch": "quantum-u1-default-off.patch",
     "tests": [
       {
@@ -1858,7 +1858,7 @@
   },
   {
     "unit": "quantum-u1-time-from-committed",
-    "source": "src/machine/mod.rs",
+    "source": "src/machine/turn.rs",
     "patch": "quantum-u1-time-from-committed.patch",
     "tests": [
       {
@@ -1965,7 +1965,7 @@
   },
   {
     "unit": "quantum-u1-bound-misreported",
-    "source": "src/machine/mod.rs",
+    "source": "src/machine/facts.rs",
     "patch": "quantum-u1-bound-misreported.patch",
     "tests": [
       {
@@ -1983,7 +1983,7 @@
   },
   {
     "unit": "quantum-u1-reduced-accuracy-misreported",
-    "source": "src/machine/mod.rs",
+    "source": "src/machine/turn.rs",
     "patch": "quantum-u1-reduced-accuracy-misreported.patch",
     "tests": [
       {
@@ -2035,7 +2035,7 @@
   },
   {
     "unit": "quantum-u2-f1-route",
-    "source": "src/platform/bus.rs",
+    "source": "src/platform/bus/routing.rs",
     "patch": "quantum-u2-f1-route.patch",
     "tests": [
       {
@@ -2053,7 +2053,7 @@
   },
   {
     "unit": "quantum-u2-f1-atomic",
-    "source": "src/platform/bus.rs",
+    "source": "src/platform/bus/routing.rs",
     "patch": "quantum-u2-f1-atomic.patch",
     "tests": [
       {
@@ -2215,7 +2215,7 @@
   },
   {
     "unit": "quantum-u2-f8-drain",
-    "source": "src/machine/mod.rs",
+    "source": "src/machine/installed.rs",
     "patch": "quantum-u2-f8-drain.patch",
     "tests": [
       {
@@ -2820,7 +2820,7 @@
   },
   {
     "unit": "device-u1-typed-event",
-    "source": "src/platform/bus.rs",
+    "source": "src/platform/bus/routing.rs",
     "patch": "device-u1-typed-event.patch",
     "tests": [
       {
@@ -2884,7 +2884,7 @@
   },
   {
     "unit": "device-u2-uart-route",
-    "source": "src/platform/bus.rs",
+    "source": "src/platform/bus/routing.rs",
     "patch": "device-u2-uart-route.patch",
     "tests": [
       {
@@ -3028,7 +3028,7 @@
   },
   {
     "unit": "device-u2-sba-initiator",
-    "source": "src/platform/bus.rs",
+    "source": "src/platform/bus/routing.rs",
     "patch": "device-u2-sba-initiator.patch",
     "tests": [
       {

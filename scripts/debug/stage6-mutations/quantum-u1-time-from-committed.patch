@@ -1,10 +1,10 @@
-diff --git a/src/machine/mod.rs b/src/machine/mod.rs
---- a/src/machine/mod.rs
-+++ b/src/machine/mod.rs
-@@ -1993,7 +1993,7 @@
+diff --git a/src/machine/turn.rs b/src/machine/turn.rs
+--- a/src/machine/turn.rs
++++ b/src/machine/turn.rs
+@@ -148,7 +148,7 @@
      /// Publish the post-advance local time `L` and the machine lines derived
      /// from committed time (quantum D3).
-     fn publish_platform_time(&mut self) -> Result<(), MachineError> {
+     pub(super) fn publish_platform_time(&mut self) -> Result<(), MachineError> {
 -        let mtime = self.platform.read_local_time()?;
 +        let mtime = self.platform.read_mtime()?;
          for (h, slot) in self.harts.iter_mut().enumerate() {

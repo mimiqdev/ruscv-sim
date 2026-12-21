@@ -1,7 +1,7 @@
-diff --git a/src/core/mod.rs b/src/core/mod.rs
---- a/src/core/mod.rs
-+++ b/src/core/mod.rs
-@@ -1197,7 +1197,7 @@
+diff --git a/src/core/exec.rs b/src/core/exec.rs
+--- a/src/core/exec.rs
++++ b/src/core/exec.rs
+@@ -119,7 +119,7 @@
          // already retired, so dpc is that instruction plus 4.
          if self.debug.haltreq {
              return (

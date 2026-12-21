@@ -1201,14 +1201,21 @@ fn no_backend_or_target_module_references_isa_operation_semantics() {
     for entry in std::fs::read_dir("src/physical").unwrap() {
         audited.push(entry.unwrap().path().to_string_lossy().into_owned());
     }
-    for dir in ["src/executor", "src/platform"] {
+    fn collect_non_test_rs(dir: &str, out: &mut Vec<String>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect_non_test_rs(&path.to_string_lossy(), out);
+                continue;
+            }
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if name != "tests.rs" && !name.ends_with("_tests.rs") {
-                audited.push(path.to_string_lossy().into_owned());
+            if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") {
+                out.push(path.to_string_lossy().into_owned());
             }
         }
+    }
+    for dir in ["src/executor", "src/platform"] {
+        collect_non_test_rs(dir, &mut audited);
     }
     for path in &audited {
         let source = std::fs::read_to_string(path)
