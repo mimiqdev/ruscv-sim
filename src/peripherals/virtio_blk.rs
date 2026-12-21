@@ -10,6 +10,9 @@
 //! - In-memory and host-file backing stores with 512-byte sector granularity
 
 use crate::memory::MemoryError;
+
+mod snapshot;
+pub(crate) use snapshot::{VirtioBlkSnapshot, VIRTIO_BLK_SNAPSHOT_SCHEMA_VERSION};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;

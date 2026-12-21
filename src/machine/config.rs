@@ -610,6 +610,8 @@ pub enum MachineError {
     Debug(String),
     #[error("replay error: {0}")]
     Replay(String),
+    #[error("checkpoint/restore refused: {0}")]
+    Checkpoint(String),
     #[error(transparent)]
     Extension(#[from] crate::ext::ExtensionConfigError),
     #[error(transparent)]

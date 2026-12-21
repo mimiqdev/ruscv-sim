@@ -390,4 +390,24 @@ pub trait MmioDevice: Send {
             "target window accepts plain loads and stores only",
         ))
     }
+
+    /// Encodes this device's mutable state as a versioned canonical section
+    /// (ADR-0007 §5.3).  The default reports that the device is not
+    /// checkpointable, so a device that keeps it fails checkpointing closed.
+    fn snapshot_state(
+        &self,
+    ) -> Result<crate::snapshot::SnapshotSection, crate::snapshot::SnapshotError> {
+        Err(crate::snapshot::SnapshotError::NotCheckpointable)
+    }
+
+    /// Installs a canonical section into this freshly constructed device
+    /// (ADR-0007 §5.3).  The default reports that the device is not
+    /// checkpointable.
+    fn restore_state(
+        &mut self,
+        _schema_version: u32,
+        _bytes: &[u8],
+    ) -> Result<(), crate::snapshot::SnapshotError> {
+        Err(crate::snapshot::SnapshotError::NotCheckpointable)
+    }
 }

@@ -5,6 +5,7 @@ use std::any::Any;
 use crate::core::observation::VectorRegisterWrite;
 use crate::csr::CsrAccess;
 use crate::ext::ExtensionState;
+use crate::snapshot::{SnapshotError, SnapshotReader, SnapshotSection, SnapshotWriter};
 
 /// Architectural `ELEN` in bits for RVV 1.0 (`V`) on RV64.
 pub const RVV_ELEN: u16 = 64;
@@ -582,5 +583,160 @@ impl ExtensionState for RvvState {
         self.undo_dirty_mask = 0;
         self.undo_active = false;
         true
+    }
+
+    fn snapshot_state(&self) -> Result<SnapshotSection, SnapshotError> {
+        let Self {
+            vlen,
+            vregs,
+            vstart,
+            vxsat,
+            vxrm,
+            vl,
+            vtype,
+            undo_active,
+            undo_dirty_mask,
+            undo_csrs,
+            undo_vregs,
+        } = self;
+        // The transaction-only undo snapshot is step-transient and is never
+        // captured; an active undo transaction is illegal at a boundary.
+        if *undo_active || *undo_dirty_mask != 0 {
+            return Err(SnapshotError::malformed(
+                "RVV undo transaction is active at checkpoint boundary",
+            ));
+        }
+        let _ = (undo_csrs, undo_vregs);
+        let vlenb = (*vlen / 8) as usize;
+        if vregs.len() != 32 * vlenb {
+            return Err(SnapshotError::malformed(
+                "RVV register file length does not match VLEN",
+            ));
+        }
+        let mut w = SnapshotWriter::new();
+        w.write_u32(*vlen);
+        w.write_u64(vregs.len() as u64);
+        w.write_bytes(vregs);
+        w.write_u64(*vstart);
+        w.write_bool(*vxsat);
+        w.write_u8(*vxrm);
+        w.write_u64(*vl);
+        w.write_u64(*vtype);
+        Ok(SnapshotSection::new(1, w.into_bytes()))
+    }
+
+    fn restore_state(&mut self, schema_version: u32, bytes: &[u8]) -> Result<(), SnapshotError> {
+        if schema_version != 1 {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: 1,
+                found: schema_version,
+            });
+        }
+        let mut r = SnapshotReader::new(bytes);
+        let vlen = r.read_u32()?;
+        if vlen != self.vlen {
+            return Err(SnapshotError::malformed(format!(
+                "RVV section VLEN {vlen} does not match configured VLEN {}",
+                self.vlen
+            )));
+        }
+        let vregs_len = usize::try_from(r.read_u64()?)
+            .map_err(|_| SnapshotError::malformed("RVV register length exceeds usize"))?;
+        let expected_vregs_len = 32usize
+            .checked_mul((vlen / 8) as usize)
+            .ok_or_else(|| SnapshotError::malformed("RVV register length overflow"))?;
+        if vregs_len != expected_vregs_len {
+            return Err(SnapshotError::malformed(format!(
+                "RVV register file length {vregs_len} does not match VLEN {vlen}"
+            )));
+        }
+        let vregs = r.read_bytes(vregs_len)?.to_vec();
+        let vstart = r.read_u64()?;
+        if vstart >= u64::from(vlen) {
+            return Err(SnapshotError::malformed(format!(
+                "RVV vstart {vstart} is outside VLEN {vlen}"
+            )));
+        }
+        let vxsat = r.read_bool()?;
+        let vxrm = r.read_u8()?;
+        if vxrm > 3 {
+            return Err(SnapshotError::malformed(format!(
+                "RVV vxrm {vxrm} is outside 0..=3"
+            )));
+        }
+        let vl = r.read_u64()?;
+        let vtype = r.read_u64()?;
+        r.finish()?;
+        let Self {
+            vlen: self_vlen,
+            vregs: self_vregs,
+            vstart: self_vstart,
+            vxsat: self_vxsat,
+            vxrm: self_vxrm,
+            vl: self_vl,
+            vtype: self_vtype,
+            undo_active,
+            undo_dirty_mask,
+            undo_csrs,
+            undo_vregs,
+        } = self;
+        if *self_vlen != vlen {
+            return Err(SnapshotError::malformed("RVV VLEN changed during restore"));
+        }
+        *self_vregs = vregs;
+        *self_vstart = vstart;
+        *self_vxsat = vxsat;
+        *self_vxrm = vxrm;
+        *self_vl = vl;
+        *self_vtype = vtype;
+        *undo_active = false;
+        *undo_dirty_mask = 0;
+        *undo_csrs = RvvCsrSnapshot::default();
+        undo_vregs.clear();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use crate::ext::ExtensionState;
+
+    #[test]
+    fn rvv_state_snapshot_round_trips_and_rejects_bad_version() {
+        let mut state = RvvState::new_validated(256);
+        state.set_vstart(3);
+        state.set_vxsat(true);
+        state.set_vxrm(2);
+        state.set_vl_vtype(5, 0x5);
+        state.write_vreg(7, &[0x5a; 32]);
+        state.begin_undo();
+        state.commit_undo();
+        let section = state.snapshot_state().unwrap();
+        assert_eq!(section.schema_version, 1);
+        let mut fresh = RvvState::new_validated(256);
+        fresh
+            .restore_state(section.schema_version, &section.bytes)
+            .unwrap();
+        assert_eq!(fresh, state);
+        let again = fresh.snapshot_state().unwrap();
+        assert_eq!(again, section);
+        let mut wrong = RvvState::new_validated(128);
+        assert!(wrong.restore_state(1, &section.bytes).is_err());
+        let mut bad_version = RvvState::new_validated(256);
+        assert!(matches!(
+            bad_version.restore_state(2, &section.bytes),
+            Err(SnapshotError::UnsupportedVersion {
+                expected: 1,
+                found: 2
+            })
+        ));
+    }
+
+    #[test]
+    fn rvv_active_undo_transaction_is_refused_at_boundary() {
+        let mut state = RvvState::new_validated(128);
+        state.begin_undo();
+        assert!(state.snapshot_state().is_err());
     }
 }

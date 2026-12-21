@@ -92,9 +92,14 @@ pub use self::board::{
     BoardDescriptor, BoardDeviceRegistration, MmioDeviceFactory, SecondaryHartResetPolicy,
     RUSCV_REF_SOC_BOARD_ID, RUSCV_VIRT_BOARD_ID,
 };
+pub(crate) use self::board::{BuiltinBoardDeviceParams, BuiltinBoardParams};
+pub(crate) use self::bus::expected_builtin_device_slots;
 #[cfg(test)]
 pub(crate) use self::bus::DeviceTimes;
-pub(crate) use self::bus::{DueEventOutcome, HartSystemBusBackend, InboundSystemBusBackend};
+pub(crate) use self::bus::{
+    DeviceSlotSnapshot, DueEventOutcome, HartSystemBusBackend, InboundSystemBusBackend,
+    SystemBusSnapshot,
+};
 pub use self::bus::{
     PresentedInterruptLines, SysconAction, SystemBus, SystemBusConfig, SYSCON_FINISHER_FAIL,
     SYSCON_FINISHER_PASS, SYSCON_FINISHER_RESET, SYSTEM_BUS_CLINT_BASE, SYSTEM_BUS_CLINT_SIZE,
@@ -119,6 +124,7 @@ pub(crate) use self::htif::{
     HTIF_CMD_SHIFT, HTIF_CMD_SYSCALL, HTIF_DEVICE_SHIFT, HTIF_DEVICE_SYSCALL,
 };
 pub use self::ledger::QuantumLedger;
+pub(crate) use self::ref_soc_devices::validate_ref_soc_device_snapshot;
 pub use self::ref_soc_devices::{
     crg_reg, ieee_crc32, ref_dma_reg, reset_cause, BootFlash, BootFlashHeader, BootRom, CrgSyscon,
     RefDmaAccel, REF_SOC_BOOT_FLASH_BASE, REF_SOC_BOOT_FLASH_HEADER_MAGIC,
@@ -134,6 +140,7 @@ pub use self::region::{
     AddressMap, AddressMapError, AddressRegion, IrqBinding, MmioAperture, RegionKind, RegionMap,
     RegionRange,
 };
+pub(crate) use self::virt_devices::validate_virt_device_snapshot;
 
 #[cfg(test)]
 mod tests;

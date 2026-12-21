@@ -1093,6 +1093,11 @@ fn guest_turn_window_audit() -> Vec<(&'static str, &'static str, usize)> {
             0,
         ),
         (
+            "platform/bus/snapshot.rs",
+            include_str!("../platform/bus/snapshot.rs"),
+            0,
+        ),
+        (
             "platform/device.rs",
             include_str!("../platform/device.rs"),
             0,

@@ -7,6 +7,9 @@
 //! - 中断阈值
 //! - 中断完成通知
 
+mod snapshot;
+pub(crate) use snapshot::{PlicSnapshot, PLIC_SNAPSHOT_SCHEMA_VERSION};
+
 /// PLIC 寄存器偏移
 pub mod reg_offset {
     /// 中断优先级基址（每个中断源 4 字节）

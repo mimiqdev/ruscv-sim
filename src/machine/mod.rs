@@ -3,6 +3,7 @@
 //! Returned boundary receipts
 //! keep accepted control/observation work admitted until consumed (dropped).
 mod admission;
+mod checkpoint;
 mod debug_hub;
 mod host_memory;
 mod host_port;
@@ -11,6 +12,7 @@ mod owned;
 mod platform;
 mod replay;
 mod smp;
+mod snapshot;
 use debug_hub::DebugHub;
 pub(crate) use owned::OwnedMachine;
 #[cfg(test)]
@@ -49,6 +51,10 @@ mod turn;
 
 pub use access::DebugPort;
 pub(crate) use access::DebugSessionGuard;
+pub use checkpoint::{
+    CheckpointProgress, CheckpointRequest, CheckpointRequestState, CheckpointSummary,
+    CheckpointTrigger, HartCounters, RestoreHosts,
+};
 pub use config::{
     BootBlob, BootRegs, FwDynamicInfo, HartLifecycle, HartSlot, MachineConfig, MachineError,
     PlatformKind, VirtioBlkBackend, VirtioBlkConfig, OPENSBI_FW_DYNAMIC_INFO_MAGIC,

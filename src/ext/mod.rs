@@ -852,6 +852,29 @@ pub trait ExtensionState: Any + Send + Sync + fmt::Debug {
     fn rollback_undo(&mut self) -> bool {
         false
     }
+
+    /// Encodes this per-Hart state as a versioned canonical section (ADR-0007 §5.2).
+    ///
+    /// The default reports that the state is not checkpointable, so an
+    /// extension that keeps it fails checkpointing closed.
+    fn snapshot_state(
+        &self,
+    ) -> Result<crate::snapshot::SnapshotSection, crate::snapshot::SnapshotError> {
+        Err(crate::snapshot::SnapshotError::NotCheckpointable)
+    }
+
+    /// Restores this freshly constructed per-Hart state from a canonical
+    /// section previously produced by [`Self::snapshot_state`] (ADR-0007 §5.2).
+    ///
+    /// The default reports that the state is not checkpointable, so an
+    /// extension that keeps it fails restoring closed.
+    fn restore_state(
+        &mut self,
+        _schema_version: u32,
+        _bytes: &[u8],
+    ) -> Result<(), crate::snapshot::SnapshotError> {
+        Err(crate::snapshot::SnapshotError::NotCheckpointable)
+    }
 }
 
 /// Default empty state for stateless extensions.
@@ -869,6 +892,32 @@ impl ExtensionState for EmptyExtensionState {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+
+    fn snapshot_state(
+        &self,
+    ) -> Result<crate::snapshot::SnapshotSection, crate::snapshot::SnapshotError> {
+        Ok(crate::snapshot::SnapshotSection::new(1, Vec::new()))
+    }
+
+    fn restore_state(
+        &mut self,
+        schema_version: u32,
+        bytes: &[u8],
+    ) -> Result<(), crate::snapshot::SnapshotError> {
+        use crate::snapshot::SnapshotError;
+        if schema_version != 1 {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: 1,
+                found: schema_version,
+            });
+        }
+        if !bytes.is_empty() {
+            return Err(SnapshotError::malformed(
+                "stateless extension section must be empty",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1173,6 +1222,193 @@ pub trait IsaExtension: Any + Send + Sync + fmt::Debug {
         _ctx: CsrAccessContext,
     ) -> Result<CsrWriteOutcome, CsrError> {
         Err(CsrError::InvalidAddress(addr))
+    }
+}
+
+/// Stable in-tree extension kind reconstructed by the checkpoint constructor
+/// table (ADR-0007 §6.4).  Caller-defined extension types are never matched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InTreeExtensionKind {
+    Rvv { vlen: u32, features: RvvFeatures },
+    Zawrs,
+    Zba,
+    Zbb,
+    Zbs,
+    Zcb,
+    Zcmop,
+    Zfa,
+    Zfhmin,
+    Zicbom,
+    Zicond,
+    Zimop,
+}
+
+impl InTreeExtensionKind {
+    /// Identifies an installed concrete in-tree extension by type, rejecting
+    /// caller-defined extensions even if they reuse an in-tree identifier.
+    pub(crate) fn identify(ext: &dyn IsaExtension) -> Option<Self> {
+        let any = ext as &dyn Any;
+        if let Some(rvv) = any.downcast_ref::<rvv::RvvExtension>() {
+            return Some(Self::Rvv {
+                vlen: rvv.vlen(),
+                features: rvv.features(),
+            });
+        }
+        if any.downcast_ref::<zawrs::ZawrsExtension>().is_some() {
+            return Some(Self::Zawrs);
+        }
+        if any.downcast_ref::<zba::ZbaExtension>().is_some() {
+            return Some(Self::Zba);
+        }
+        if any.downcast_ref::<zbb::ZbbExtension>().is_some() {
+            return Some(Self::Zbb);
+        }
+        if any.downcast_ref::<zbs::ZbsExtension>().is_some() {
+            return Some(Self::Zbs);
+        }
+        if any.downcast_ref::<zcb::ZcbExtension>().is_some() {
+            return Some(Self::Zcb);
+        }
+        if any.downcast_ref::<zcmop::ZcmopExtension>().is_some() {
+            return Some(Self::Zcmop);
+        }
+        if any.downcast_ref::<zfa::ZfaExtension>().is_some() {
+            return Some(Self::Zfa);
+        }
+        if any.downcast_ref::<zfhmin::ZfhminExtension>().is_some() {
+            return Some(Self::Zfhmin);
+        }
+        if any.downcast_ref::<zicbom::ZicbomExtension>().is_some() {
+            return Some(Self::Zicbom);
+        }
+        if any.downcast_ref::<zicond::ZicondExtension>().is_some() {
+            return Some(Self::Zicond);
+        }
+        if any.downcast_ref::<zimop::ZimopExtension>().is_some() {
+            return Some(Self::Zimop);
+        }
+        None
+    }
+
+    /// Stable in-tree name and version key.
+    pub(crate) const fn id(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Rvv { .. } => ("rvv", "1.0"),
+            Self::Zawrs => ("zawrs", "1.0"),
+            Self::Zba => ("zba", "1.0"),
+            Self::Zbb => ("zbb", "1.0"),
+            Self::Zbs => ("zbs", "1.0"),
+            Self::Zcb => ("zcb", "1.0"),
+            Self::Zcmop => ("zcmop", "1.0"),
+            Self::Zfa => ("zfa", "1.0"),
+            Self::Zfhmin => ("zfhmin", "1.0"),
+            Self::Zicbom => ("zicbom-zicboz", "1.0"),
+            Self::Zicond => ("zicond", "1.0"),
+            Self::Zimop => ("zimop", "1.0"),
+        }
+    }
+
+    /// Capability fingerprint recorded in the effective-configuration record.
+    pub(crate) fn fingerprint(&self) -> String {
+        match self {
+            Self::Rvv { vlen, features } => format!(
+                "vlen={},zvbb={},zvfhmin={}",
+                vlen, features.zvbb, features.zvfhmin
+            ),
+            _ => String::new(),
+        }
+    }
+
+    /// Reconstructs this canonical in-tree extension.
+    pub(crate) fn instantiate(&self) -> Result<Arc<dyn IsaExtension>, String> {
+        let ext: Arc<dyn IsaExtension> = match *self {
+            Self::Rvv { vlen, features } => Arc::new(
+                rvv::RvvExtension::new_with_features(vlen, features)
+                    .map_err(|error| error.to_string())?,
+            ),
+            Self::Zawrs => zawrs_extension(),
+            Self::Zba => zba_extension(),
+            Self::Zbb => zbb_extension(),
+            Self::Zbs => zbs_extension(),
+            Self::Zcb => zcb_extension(),
+            Self::Zcmop => zcmop_extension(),
+            Self::Zfa => zfa_extension(),
+            Self::Zfhmin => zfhmin_extension(),
+            Self::Zicbom => zicbom_extension(),
+            Self::Zicond => zicond_extension(),
+            Self::Zimop => zimop_extension(),
+        };
+        Ok(ext)
+    }
+
+    /// Parses an in-tree id and capability fingerprint from the configuration
+    /// record, returning an error for unknown IDs or malformed fingerprints.
+    pub(crate) fn from_record(
+        name: &str,
+        version: &str,
+        fingerprint: &str,
+    ) -> Result<Self, String> {
+        let kind = match (name, version) {
+            ("rvv", "1.0") => {
+                let mut vlen = None;
+                let mut zvbb = None;
+                let mut zvfhmin = None;
+                for part in fingerprint.split(',') {
+                    let (key, value) = part
+                        .split_once('=')
+                        .ok_or_else(|| format!("malformed RVV fingerprint `{fingerprint}`"))?;
+                    match key {
+                        "vlen" => {
+                            vlen = Some(
+                                value
+                                    .parse::<u32>()
+                                    .map_err(|_| format!("invalid RVV VLEN `{value}`"))?,
+                            );
+                        }
+                        "zvbb" => {
+                            zvbb = Some(
+                                value
+                                    .parse::<bool>()
+                                    .map_err(|_| format!("invalid RVV zvbb `{value}`"))?,
+                            );
+                        }
+                        "zvfhmin" => {
+                            zvfhmin = Some(
+                                value
+                                    .parse::<bool>()
+                                    .map_err(|_| format!("invalid RVV zvfhmin `{value}`"))?,
+                            );
+                        }
+                        _ => return Err(format!("unknown RVV fingerprint key `{key}`")),
+                    }
+                }
+                let vlen = vlen.ok_or_else(|| "RVV fingerprint missing vlen".to_string())?;
+                let features = RvvFeatures {
+                    zvbb: zvbb.ok_or_else(|| "RVV fingerprint missing zvbb".to_string())?,
+                    zvfhmin: zvfhmin
+                        .ok_or_else(|| "RVV fingerprint missing zvfhmin".to_string())?,
+                };
+                Self::Rvv { vlen, features }
+            }
+            (_, "1.0") if name == "zawrs" => Self::Zawrs,
+            (_, "1.0") if name == "zba" => Self::Zba,
+            (_, "1.0") if name == "zbb" => Self::Zbb,
+            (_, "1.0") if name == "zbs" => Self::Zbs,
+            (_, "1.0") if name == "zcb" => Self::Zcb,
+            (_, "1.0") if name == "zcmop" => Self::Zcmop,
+            (_, "1.0") if name == "zfa" => Self::Zfa,
+            (_, "1.0") if name == "zfhmin" => Self::Zfhmin,
+            (_, "1.0") if name == "zicbom-zicboz" => Self::Zicbom,
+            (_, "1.0") if name == "zicond" => Self::Zicond,
+            (_, "1.0") if name == "zimop" => Self::Zimop,
+            _ => return Err(format!("unknown in-tree extension `{name}@{version}`")),
+        };
+        if kind.fingerprint() != fingerprint {
+            return Err(format!(
+                "extension `{name}@{version}` capability fingerprint `{fingerprint}` is invalid"
+            ));
+        }
+        Ok(kind)
     }
 }
 
@@ -1565,6 +1801,11 @@ impl ExtensionRegistry {
     /// Caller-supplied extension slice (excluding built-in recipe modules for `self.isa()`).
     pub fn caller_extensions(&self) -> &[Arc<dyn IsaExtension>] {
         &self.extensions[self.builtin_count..]
+    }
+
+    /// Number of leading entries originating from `isa.builtin_extensions()`.
+    pub(crate) fn builtin_count(&self) -> usize {
+        self.builtin_count
     }
 
     /// True if at least one ratified standard extension in this registry opted into Phase 2

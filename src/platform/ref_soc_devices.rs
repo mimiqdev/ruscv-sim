@@ -17,6 +17,7 @@ use crate::physical::{
     PhysicalAccessKind, PhysicalBackendError, PhysicalResponseBytes, PhysicalTargetRejectionReason,
     PhysicalWidth,
 };
+use crate::snapshot::{SnapshotError, SnapshotReader, SnapshotSection, SnapshotWriter};
 use std::sync::Arc;
 
 use super::bus::{SYSCON_FINISHER_FAIL, SYSCON_FINISHER_PASS, SYSCON_FINISHER_RESET};
@@ -168,6 +169,204 @@ pub mod ref_dma_reg {
     pub const STATUS_ERR: u32 = 1 << 1;
     /// `STATUS` bit 2 (RO): mirror of `DONE && IRQ_EN`.
     pub const STATUS_IRQ_PENDING: u32 = 1 << 2;
+}
+
+/// Schema version of an immutable BootRom/BootFlash payload section.
+pub(crate) const BOOT_PAYLOAD_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+/// Schema version of the CrgSyscon state section.
+pub(crate) const CRG_SYSCON_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+/// Schema version of the Reference DMA accelerator state section.
+pub(crate) const REF_DMA_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BootDeviceMarker {
+    len: u64,
+}
+
+impl BootDeviceMarker {
+    fn encode(&self) -> Vec<u8> {
+        let mut w = SnapshotWriter::new();
+        w.write_u32(BOOT_PAYLOAD_SNAPSHOT_SCHEMA_VERSION);
+        w.write_u64(self.len);
+        w.into_bytes()
+    }
+
+    fn decode(
+        schema_version: u32,
+        bytes: &[u8],
+        expected_len: usize,
+    ) -> Result<Self, SnapshotError> {
+        if schema_version != BOOT_PAYLOAD_SNAPSHOT_SCHEMA_VERSION {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: BOOT_PAYLOAD_SNAPSHOT_SCHEMA_VERSION,
+                found: schema_version,
+            });
+        }
+        let mut r = SnapshotReader::new(bytes);
+        let version = r.read_u32()?;
+        if version != BOOT_PAYLOAD_SNAPSHOT_SCHEMA_VERSION {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: BOOT_PAYLOAD_SNAPSHOT_SCHEMA_VERSION,
+                found: version,
+            });
+        }
+        let len = r.read_u64()?;
+        r.finish()?;
+        if len != expected_len as u64 {
+            return Err(SnapshotError::malformed(format!(
+                "immutable boot payload length {len} conflicts with configured length {expected_len}"
+            )));
+        }
+        Ok(Self { len })
+    }
+}
+
+/// Plain snapshot of mutable `CrgSyscon` state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CrgSysconSnapshot {
+    reset_cause: u32,
+    wdt_enabled: bool,
+    wdt_load: u64,
+    wdt_deadline: Option<u64>,
+    hart_boot_addr: [u64; MAX_SMP_HARTS],
+    hart_running: [bool; MAX_SMP_HARTS],
+}
+
+impl CrgSysconSnapshot {
+    fn encode(&self) -> Vec<u8> {
+        let mut w = SnapshotWriter::new();
+        w.write_u32(CRG_SYSCON_SNAPSHOT_SCHEMA_VERSION);
+        w.write_u32(self.reset_cause);
+        w.write_bool(self.wdt_enabled);
+        w.write_u64(self.wdt_load);
+        w.write_option_u64(self.wdt_deadline);
+        for &addr in &self.hart_boot_addr {
+            w.write_u64(addr);
+        }
+        for &running in &self.hart_running {
+            w.write_bool(running);
+        }
+        w.into_bytes()
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, SnapshotError> {
+        let mut r = SnapshotReader::new(bytes);
+        let version = r.read_u32()?;
+        if version != CRG_SYSCON_SNAPSHOT_SCHEMA_VERSION {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: CRG_SYSCON_SNAPSHOT_SCHEMA_VERSION,
+                found: version,
+            });
+        }
+        let reset_cause = r.read_u32()?;
+        if reset_cause > reset_cause::NDM_RESET {
+            return Err(SnapshotError::malformed(format!(
+                "CrgSyscon reset_cause {reset_cause} is invalid"
+            )));
+        }
+        let wdt_enabled = r.read_bool()?;
+        let wdt_load = r.read_u64()?;
+        if wdt_load == 0 {
+            return Err(SnapshotError::malformed(
+                "CrgSyscon watchdog load must be non-zero",
+            ));
+        }
+        let wdt_deadline = r.read_option_u64()?;
+        if wdt_enabled != wdt_deadline.is_some() {
+            return Err(SnapshotError::malformed(
+                "CrgSyscon watchdog enable and deadline disagree",
+            ));
+        }
+        let mut hart_boot_addr = [0u64; MAX_SMP_HARTS];
+        for slot in &mut hart_boot_addr {
+            *slot = r.read_u64()?;
+        }
+        let mut hart_running = [false; MAX_SMP_HARTS];
+        for slot in &mut hart_running {
+            *slot = r.read_bool()?;
+        }
+        r.finish()?;
+        Ok(Self {
+            reset_cause,
+            wdt_enabled,
+            wdt_load,
+            wdt_deadline,
+            hart_boot_addr,
+            hart_running,
+        })
+    }
+}
+
+/// Plain snapshot of mutable `RefDmaAccel` state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RefDmaSnapshot {
+    src_addr: u64,
+    dst_addr: u64,
+    len: u32,
+    op: u32,
+    irq_en: bool,
+    status_done: bool,
+    status_err: bool,
+    xor_key: u32,
+    crc32: u32,
+    xfer_count: u32,
+}
+
+impl RefDmaSnapshot {
+    fn encode(&self) -> Vec<u8> {
+        let mut w = SnapshotWriter::new();
+        w.write_u32(REF_DMA_SNAPSHOT_SCHEMA_VERSION);
+        w.write_u64(self.src_addr);
+        w.write_u64(self.dst_addr);
+        w.write_u32(self.len);
+        w.write_u32(self.op);
+        w.write_bool(self.irq_en);
+        w.write_bool(self.status_done);
+        w.write_bool(self.status_err);
+        w.write_u32(self.xor_key);
+        w.write_u32(self.crc32);
+        w.write_u32(self.xfer_count);
+        w.into_bytes()
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, SnapshotError> {
+        let mut r = SnapshotReader::new(bytes);
+        let version = r.read_u32()?;
+        if version != REF_DMA_SNAPSHOT_SCHEMA_VERSION {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: REF_DMA_SNAPSHOT_SCHEMA_VERSION,
+                found: version,
+            });
+        }
+        let src_addr = r.read_u64()?;
+        let dst_addr = r.read_u64()?;
+        let len = r.read_u32()?;
+        let op = r.read_u32()?;
+        if op > ref_dma_reg::OP_CRC32_COPY {
+            return Err(SnapshotError::malformed(format!(
+                "ref-dma-accel snapshot OP {op} is invalid"
+            )));
+        }
+        let irq_en = r.read_bool()?;
+        let status_done = r.read_bool()?;
+        let status_err = r.read_bool()?;
+        let xor_key = r.read_u32()?;
+        let crc32 = r.read_u32()?;
+        let xfer_count = r.read_u32()?;
+        r.finish()?;
+        Ok(Self {
+            src_addr,
+            dst_addr,
+            len,
+            op,
+            irq_en,
+            status_done,
+            status_err,
+            xor_key,
+            crc32,
+            xfer_count,
+        })
+    }
 }
 
 /// Deterministic 64-byte little-endian `BootFlash` payload header layout
@@ -374,6 +573,23 @@ impl MmioDevice for BootRom {
             "boot-rom is read-only",
         ))
     }
+
+    fn snapshot_state(&self) -> Result<SnapshotSection, SnapshotError> {
+        let BootRom { bytes, size } = self;
+        let _ = size;
+        Ok(SnapshotSection::new(
+            BOOT_PAYLOAD_SNAPSHOT_SCHEMA_VERSION,
+            BootDeviceMarker {
+                len: bytes.len() as u64,
+            }
+            .encode(),
+        ))
+    }
+
+    fn restore_state(&mut self, schema_version: u32, bytes: &[u8]) -> Result<(), SnapshotError> {
+        BootDeviceMarker::decode(schema_version, bytes, self.bytes.len())?;
+        Ok(())
+    }
 }
 
 /// Non-executable, read-only `BootFlash` data window (`0x2000_0000`, `32 MiB`).
@@ -442,6 +658,23 @@ impl MmioDevice for BootFlash {
             PhysicalTargetRejectionReason::PermissionDenied,
             "boot-flash is read-only",
         ))
+    }
+
+    fn snapshot_state(&self) -> Result<SnapshotSection, SnapshotError> {
+        let BootFlash { bytes, size } = self;
+        let _ = size;
+        Ok(SnapshotSection::new(
+            BOOT_PAYLOAD_SNAPSHOT_SCHEMA_VERSION,
+            BootDeviceMarker {
+                len: bytes.len() as u64,
+            }
+            .encode(),
+        ))
+    }
+
+    fn restore_state(&mut self, schema_version: u32, bytes: &[u8]) -> Result<(), SnapshotError> {
+        BootDeviceMarker::decode(schema_version, bytes, self.bytes.len())?;
+        Ok(())
     }
 }
 
@@ -873,6 +1106,83 @@ impl MmioDevice for CrgSyscon {
             )),
         }
     }
+
+    fn snapshot_state(&self) -> Result<SnapshotSection, SnapshotError> {
+        // Exhaustive classification of every CrgSyscon field without `..`.
+        let CrgSyscon {
+            num_harts,
+            reset_vector,
+            boot_straps,
+            secondary_running_at_reset,
+            reset_cause,
+            wdt_enabled,
+            wdt_load,
+            wdt_deadline,
+            hart_boot_addr,
+            hart_running,
+        } = self;
+        let _ = (
+            num_harts,
+            reset_vector,
+            boot_straps,
+            secondary_running_at_reset,
+        );
+        if *wdt_load == 0 || wdt_enabled != &wdt_deadline.is_some() {
+            return Err(SnapshotError::malformed(
+                "CrgSyscon live watchdog state is inconsistent",
+            ));
+        }
+        Ok(SnapshotSection::new(
+            CRG_SYSCON_SNAPSHOT_SCHEMA_VERSION,
+            CrgSysconSnapshot {
+                reset_cause: *reset_cause,
+                wdt_enabled: *wdt_enabled,
+                wdt_load: *wdt_load,
+                wdt_deadline: *wdt_deadline,
+                hart_boot_addr: *hart_boot_addr,
+                hart_running: *hart_running,
+            }
+            .encode(),
+        ))
+    }
+
+    fn restore_state(&mut self, schema_version: u32, bytes: &[u8]) -> Result<(), SnapshotError> {
+        if schema_version != CRG_SYSCON_SNAPSHOT_SCHEMA_VERSION {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: CRG_SYSCON_SNAPSHOT_SCHEMA_VERSION,
+                found: schema_version,
+            });
+        }
+        let snapshot = CrgSysconSnapshot::decode(bytes)?;
+        let CrgSyscon {
+            num_harts,
+            reset_vector: _,
+            boot_straps: _,
+            secondary_running_at_reset: _,
+            reset_cause,
+            wdt_enabled,
+            wdt_load,
+            wdt_deadline,
+            hart_boot_addr,
+            hart_running,
+        } = self;
+        for h in 0..MAX_SMP_HARTS {
+            if h >= *num_harts as usize
+                && (snapshot.hart_boot_addr[h] != self.reset_vector || snapshot.hart_running[h])
+            {
+                return Err(SnapshotError::malformed(format!(
+                    "CrgSyscon snapshot has state for nonexistent hart {h}"
+                )));
+            }
+        }
+        *reset_cause = snapshot.reset_cause;
+        *wdt_enabled = snapshot.wdt_enabled;
+        *wdt_load = snapshot.wdt_load;
+        *wdt_deadline = snapshot.wdt_deadline;
+        *hart_boot_addr = snapshot.hart_boot_addr;
+        *hart_running = snapshot.hart_running;
+        Ok(())
+    }
 }
 
 /// Computes the standard IEEE 802.3 CRC32 (reflected polynomial `0xEDB8_8320`).
@@ -1182,6 +1492,127 @@ impl MmioDevice for RefDmaAccel {
             )),
         }
     }
+
+    fn snapshot_state(&self) -> Result<SnapshotSection, SnapshotError> {
+        // Exhaustive classification of every RefDmaAccel field without `..`.
+        let RefDmaAccel {
+            src_addr,
+            dst_addr,
+            len,
+            op,
+            irq_en,
+            status_done,
+            status_err,
+            xor_key,
+            crc32,
+            xfer_count,
+        } = self;
+        Ok(SnapshotSection::new(
+            REF_DMA_SNAPSHOT_SCHEMA_VERSION,
+            RefDmaSnapshot {
+                src_addr: *src_addr,
+                dst_addr: *dst_addr,
+                len: *len,
+                op: *op,
+                irq_en: *irq_en,
+                status_done: *status_done,
+                status_err: *status_err,
+                xor_key: *xor_key,
+                crc32: *crc32,
+                xfer_count: *xfer_count,
+            }
+            .encode(),
+        ))
+    }
+
+    fn restore_state(&mut self, schema_version: u32, bytes: &[u8]) -> Result<(), SnapshotError> {
+        if schema_version != REF_DMA_SNAPSHOT_SCHEMA_VERSION {
+            return Err(SnapshotError::UnsupportedVersion {
+                expected: REF_DMA_SNAPSHOT_SCHEMA_VERSION,
+                found: schema_version,
+            });
+        }
+        let snapshot = RefDmaSnapshot::decode(bytes)?;
+        let RefDmaAccel {
+            src_addr,
+            dst_addr,
+            len,
+            op,
+            irq_en,
+            status_done,
+            status_err,
+            xor_key,
+            crc32,
+            xfer_count,
+        } = self;
+        *src_addr = snapshot.src_addr;
+        *dst_addr = snapshot.dst_addr;
+        *len = snapshot.len;
+        *op = snapshot.op;
+        *irq_en = snapshot.irq_en;
+        *status_done = snapshot.status_done;
+        *status_err = snapshot.status_err;
+        *xor_key = snapshot.xor_key;
+        *crc32 = snapshot.crc32;
+        *xfer_count = snapshot.xfer_count;
+        Ok(())
+    }
+}
+
+/// Validates one built-in `ruscv-ref-soc` device section before guest RAM is
+/// allocated on restore.
+pub(crate) fn validate_ref_soc_device_snapshot(
+    name: &str,
+    schema_version: u32,
+    bytes: &[u8],
+    num_harts: u32,
+    reset_vector: u64,
+    boot_rom_len: usize,
+    boot_flash_len: usize,
+) -> Result<(), SnapshotError> {
+    match name {
+        "boot-rom" => BootDeviceMarker::decode(schema_version, bytes, boot_rom_len).map(|_| ()),
+        "boot-flash" => BootDeviceMarker::decode(schema_version, bytes, boot_flash_len).map(|_| ()),
+        "crg-syscon" => {
+            if schema_version != CRG_SYSCON_SNAPSHOT_SCHEMA_VERSION {
+                return Err(SnapshotError::UnsupportedVersion {
+                    expected: CRG_SYSCON_SNAPSHOT_SCHEMA_VERSION,
+                    found: schema_version,
+                });
+            }
+            let snapshot = CrgSysconSnapshot::decode(bytes)?;
+            for (h, running) in snapshot
+                .hart_running
+                .iter()
+                .enumerate()
+                .skip(num_harts as usize)
+            {
+                if *running {
+                    return Err(SnapshotError::malformed(format!(
+                        "CrgSyscon snapshot has a running nonexistent hart {h}"
+                    )));
+                }
+                if snapshot.hart_boot_addr[h] != reset_vector {
+                    return Err(SnapshotError::malformed(format!(
+                        "CrgSyscon snapshot has a boot address for nonexistent hart {h}"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        "ref-dma-accel" => {
+            if schema_version != REF_DMA_SNAPSHOT_SCHEMA_VERSION {
+                return Err(SnapshotError::UnsupportedVersion {
+                    expected: REF_DMA_SNAPSHOT_SCHEMA_VERSION,
+                    found: schema_version,
+                });
+            }
+            RefDmaSnapshot::decode(bytes).map(|_| ())
+        }
+        other => Err(SnapshotError::malformed(format!(
+            "unknown ruscv-ref-soc device '{other}'"
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -1394,5 +1825,84 @@ mod tests {
                 start_pc: 0x8000_0400
             })]
         );
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn crg_syscon_and_ref_dma_snapshots_round_trip() {
+        let mut crg =
+            CrgSyscon::new(2, REF_SOC_BOOT_ROM_BASE, 0x55, false, ResetKind::Por).unwrap();
+        crg.write(
+            crg_reg::WDT_LOAD,
+            PhysicalWidth::Doubleword,
+            &1234u64.to_le_bytes(),
+            &mut BusAccessContext::new(None, 0, 10, &mut |_| {}, None),
+        )
+        .unwrap();
+        crg.write(
+            crg_reg::WDT_CTRL,
+            PhysicalWidth::Word,
+            &crg_reg::WDT_CTRL_ENABLE.to_le_bytes(),
+            &mut BusAccessContext::new(None, 0, 10, &mut |_| {}, None),
+        )
+        .unwrap();
+        crg.write(
+            crg_reg::HART_WINDOW_BASE + crg_reg::HART_WINDOW_STRIDE,
+            PhysicalWidth::Doubleword,
+            &0x8000_0400u64.to_le_bytes(),
+            &mut BusAccessContext::new(None, 0, 10, &mut |_| {}, None),
+        )
+        .unwrap();
+        let snapshot = crg.snapshot_state().unwrap();
+        let mut fresh =
+            CrgSyscon::new(2, REF_SOC_BOOT_ROM_BASE, 0x55, false, ResetKind::Por).unwrap();
+        fresh
+            .restore_state(snapshot.schema_version, &snapshot.bytes)
+            .unwrap();
+        assert_eq!(fresh.snapshot_state().unwrap(), snapshot);
+
+        let mut dma = RefDmaAccel::new();
+        dma.src_addr = 0x1000;
+        dma.dst_addr = 0x2000;
+        dma.len = 64;
+        dma.op = ref_dma_reg::OP_XOR_KEY;
+        dma.irq_en = true;
+        dma.status_done = true;
+        dma.xor_key = 0xAA;
+        dma.crc32 = 0x1234;
+        dma.xfer_count = 7;
+        let snapshot = dma.snapshot_state().unwrap();
+        let mut fresh_dma = RefDmaAccel::new();
+        fresh_dma
+            .restore_state(snapshot.schema_version, &snapshot.bytes)
+            .unwrap();
+        assert_eq!(fresh_dma.snapshot_state().unwrap(), snapshot);
+        assert_eq!(fresh_dma.irq_mask(), 1);
+    }
+
+    #[test]
+    fn boot_rom_and_flash_hooks_round_trip_and_materialize_memory() {
+        let rom = BootRom::new(Arc::from([1u8, 2, 3])).unwrap();
+        let snapshot = rom.snapshot_state().unwrap();
+        let mut fresh_rom = BootRom::new(Arc::from([1u8, 2, 3])).unwrap();
+        fresh_rom
+            .restore_state(snapshot.schema_version, &snapshot.bytes)
+            .unwrap();
+        let mut wrong = BootFlash::new(Arc::from([9u8; 4])).unwrap();
+        assert!(wrong
+            .restore_state(snapshot.schema_version, &snapshot.bytes)
+            .is_err());
+
+        let flash = BootFlash::new(Arc::from([4u8, 5, 6])).unwrap();
+        let snapshot = flash.snapshot_state().unwrap();
+        let mut fresh_flash = BootFlash::new(Arc::from([4u8, 5, 6])).unwrap();
+        fresh_flash
+            .restore_state(snapshot.schema_version, &snapshot.bytes)
+            .unwrap();
+        assert_eq!(fresh_flash.bytes().as_ref(), &[4, 5, 6]);
     }
 }

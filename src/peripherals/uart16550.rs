@@ -6,6 +6,9 @@
 //! - 中断支持
 //! - 流控支持（RTS/CTS）
 
+mod snapshot;
+pub(crate) use snapshot::{UartSnapshot, UART_SNAPSHOT_SCHEMA_VERSION};
+
 /// UART 寄存器偏移
 pub mod reg_offset {
     /// 接收缓冲寄存器（读）/ 发送保持寄存器（写）

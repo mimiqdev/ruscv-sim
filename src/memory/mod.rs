@@ -10,6 +10,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use thiserror::Error;
 
+mod snapshot;
+pub(crate) use snapshot::{
+    LrWatchSnapshot, LR_WATCH_SNAPSHOT_SCHEMA_VERSION, RAM_SNAPSHOT_SCHEMA_VERSION,
+};
+
 /// Memory errors
 #[derive(Error, Debug)]
 pub enum MemoryError {

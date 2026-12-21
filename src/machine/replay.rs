@@ -684,6 +684,45 @@ impl ReplayPlayer {
     }
 }
 
+/// Computes the canonical image-and-boot-blob manifest SHA-256 shared with
+/// checkpoint metadata (ADR-0006 §6.3.3, ADR-0007 §6.2).
+pub(super) fn image_and_blob_manifest_digest(
+    config: &MachineConfig,
+    image: &LoadImage,
+) -> [u8; 32] {
+    let mut manifest = Sha256::new();
+    manifest.update(&(image.segments().len() as u64).to_le_bytes());
+    for seg in image.segments() {
+        let len = (seg.file_bytes.len() + seg.zero_fill) as u64;
+        let read_only = u8::from(!seg.flags.write());
+        let mut seg_hasher = Sha256::new();
+        seg_hasher.update(&seg.file_bytes);
+        if seg.zero_fill > 0 {
+            let zeros = [0u8; 4096];
+            let mut rem = seg.zero_fill;
+            while rem > 0 {
+                let n = rem.min(zeros.len());
+                seg_hasher.update(&zeros[..n]);
+                rem -= n;
+            }
+        }
+        let seg_digest = seg_hasher.finalize();
+        manifest.update(&seg.guest_address.to_le_bytes());
+        manifest.update(&len.to_le_bytes());
+        manifest.update(&[read_only]);
+        manifest.update(&seg_digest);
+    }
+    manifest.update(&(config.boot_blobs.len() as u64).to_le_bytes());
+    for blob in &config.boot_blobs {
+        let blob_digest = Sha256::digest(&blob.bytes);
+        manifest.update(&blob.paddr.to_le_bytes());
+        manifest.update(&(blob.bytes.len() as u64).to_le_bytes());
+        manifest.update(&[0u8]);
+        manifest.update(&blob_digest);
+    }
+    manifest.finalize()
+}
+
 /// Computes the canonical [`ReplayHeader`] for the effective machine config.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn compute_replay_header(
@@ -765,37 +804,7 @@ pub(super) fn compute_replay_header(
     .to_string();
 
     // image_and_blob_manifest_sha256: ordered (load_paddr, len, read_only, payload_sha256).
-    let mut manifest = Sha256::new();
-    manifest.update(&(image.segments().len() as u64).to_le_bytes());
-    for seg in image.segments() {
-        let len = (seg.file_bytes.len() + seg.zero_fill) as u64;
-        let read_only = u8::from(!seg.flags.write());
-        let mut seg_hasher = Sha256::new();
-        seg_hasher.update(&seg.file_bytes);
-        if seg.zero_fill > 0 {
-            let zeros = [0u8; 4096];
-            let mut rem = seg.zero_fill;
-            while rem > 0 {
-                let n = rem.min(zeros.len());
-                seg_hasher.update(&zeros[..n]);
-                rem -= n;
-            }
-        }
-        let seg_digest = seg_hasher.finalize();
-        manifest.update(&seg.guest_address.to_le_bytes());
-        manifest.update(&len.to_le_bytes());
-        manifest.update(&[read_only]);
-        manifest.update(&seg_digest);
-    }
-    manifest.update(&(config.boot_blobs.len() as u64).to_le_bytes());
-    for blob in &config.boot_blobs {
-        let blob_digest = Sha256::digest(&blob.bytes);
-        manifest.update(&blob.paddr.to_le_bytes());
-        manifest.update(&(blob.bytes.len() as u64).to_le_bytes());
-        manifest.update(&[0u8]);
-        manifest.update(&blob_digest);
-    }
-    let image_and_blob_manifest_sha256 = to_hex(&manifest.finalize());
+    let image_and_blob_manifest_sha256 = to_hex(&image_and_blob_manifest_digest(config, image));
 
     // board_rom_flash_straps_sha256: preserve the exact pre-M8-A byte layout
     // for an unmodified default `ruscv-virt` board so existing M7-C v1 replay
@@ -940,7 +949,7 @@ pub(super) fn compute_replay_header(
     })
 }
 
-fn to_hex(bytes: &[u8]) -> String {
+pub(super) fn to_hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut s = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -951,7 +960,7 @@ fn to_hex(bytes: &[u8]) -> String {
 
 /// Minimal zero-dependency FIPS 180-4 SHA-256 implementation.
 #[derive(Clone)]
-pub(crate) struct Sha256 {
+pub(super) struct Sha256 {
     state: [u32; 8],
     bit_len: u64,
     buf: [u8; 64],

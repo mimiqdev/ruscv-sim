@@ -321,6 +321,9 @@ pub struct LoadImage {
     signature: Option<SignatureInfo>,
     tohost: Option<u64>,
     fromhost: Option<u64>,
+    /// Manifest digest restored from a checkpoint header; original images leave
+    /// this `None` and compute their digest from segments and boot blobs.
+    checkpoint_manifest_sha256: Option<[u8; 32]>,
 }
 
 /// File bytes followed by an explicit zero-filled tail, in loader order.
@@ -344,6 +347,7 @@ impl LoadImage {
             signature: None,
             tohost: None,
             fromhost: None,
+            checkpoint_manifest_sha256: None,
         }
     }
 
@@ -359,7 +363,37 @@ impl LoadImage {
             signature: None,
             tohost: None,
             fromhost: None,
+            checkpoint_manifest_sha256: None,
         }
+    }
+
+    /// Reconstructs immutable load-image metadata for a restored checkpoint.
+    ///
+    /// RAM already holds the image bytes; this carries only the metadata later
+    /// behavior depends on (entry point, tohost/fromhost, signature range).
+    pub(crate) fn from_checkpoint_metadata(
+        entry_point: u64,
+        base_addr: u64,
+        memory_size: usize,
+        signature: Option<SignatureInfo>,
+        tohost: Option<u64>,
+        fromhost: Option<u64>,
+        checkpoint_manifest_sha256: Option<[u8; 32]>,
+    ) -> Self {
+        Self {
+            entry_point,
+            base_addr,
+            memory_size,
+            segments: Vec::new(),
+            signature,
+            tohost,
+            fromhost,
+            checkpoint_manifest_sha256,
+        }
+    }
+
+    pub(crate) fn checkpoint_manifest_digest(&self) -> Option<[u8; 32]> {
+        self.checkpoint_manifest_sha256
     }
 
     /// Construct a [`LoadImage`] from a flat raw binary (e.g. OpenSBI `fw_jump.bin`)
@@ -390,6 +424,7 @@ impl LoadImage {
             signature: None,
             tohost: None,
             fromhost: None,
+            checkpoint_manifest_sha256: None,
         })
     }
     /// Parse using the existing ELF profile and memory-size/metadata rules.
@@ -445,6 +480,7 @@ impl LoadImage {
             signature: loader.signature_section().cloned(),
             tohost: loader.tohost_addr(),
             fromhost: loader.fromhost_addr(),
+            checkpoint_manifest_sha256: None,
         })
     }
     pub fn entry_point(&self) -> u64 {
