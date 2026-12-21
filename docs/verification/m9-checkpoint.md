@@ -2,12 +2,13 @@
 
 **Status:** Current
 
-**Authority:** Milestone 9-B verification report and observed evidence for architectural checkpoint/restore CLI, real-OS continuation equivalence (ADR-0007 §8.1 / §10 Real OS), §11 benchmark gate, and exit-gate non-regression under [docs/dev-plan.md](../dev-plan.md) and accepted [ADR-0007](../architecture/decisions/0007-architectural-checkpoint-and-restore.md). Source code and passing tests define implemented behavior.
+**Authority:** Milestone 9-B verification report and observed evidence for the architectural checkpoint/restore CLI, real-OS continuation equivalence (ADR-0007 §8.1 / §10 Real OS), the §11 benchmark gate, and exit-gate non-regression under [docs/dev-plan.md](../dev-plan.md) and accepted [ADR-0007](../architecture/decisions/0007-architectural-checkpoint-and-restore.md). Source code and passing tests define implemented behavior.
 
 ## Verification Level
 
 - **Level reached:** Public CLI + Real OS (4-hart Linux 6.12 on `ruscv-virt` and `ruscv-ref-soc`; KVM guest checkpointed with `V = 1` active), plus the ADR-0007 §11 paired benchmark gate and exit-gate non-regression as listed below.
 - **Harness:** [`scripts/verify_checkpoint.sh`](../../scripts/verify_checkpoint.sh) with [`scripts/checkpoint/verify_case.py`](../../scripts/checkpoint/verify_case.py).
+- **Code revision:** verification ran on commit `43e222c34b925a1136f7d641a16d3bc6954b3f8d` (the final code commit; later commits in the PR are documentation/verification-record commits only).
 
 ## Method and Pinned Inputs
 
@@ -38,15 +39,15 @@ The comparison verifier [`scripts/checkpoint/verify_case.py`](../../scripts/chec
 
 ## Real-OS Results
 
-Run command: `./scripts/verify_checkpoint.sh` (tested with the release binary built from this change; clean code commit recorded after the final code commit).
+Run command: `./scripts/verify_checkpoint.sh` (release binary built from commit `43e222c`). All three cases passed.
 
 | Case | Trigger | Checkpoint `virtual_time` | Deferral steps | `V=1` at checkpoint | Checkpoint size | UART bytes (ckpt + restored = uninterrupted) | Turns (ckpt + restored = uninterrupted) | Final `virtual_time` | Exit |
 | --- | --- | ---: | ---: | --- | ---: | --- | --- | ---: | ---: |
-| 4-hart Linux 6.12 `ruscv-virt` (`fw_jump.bin`, ext4/VirtIO, smp-slice 64) | `--checkpoint-on-uart '===CHECKPOINT-9B-READY==='` | 391,713,592 | 0 | `[false, false, false, false]` | 27,134,206 B | `12777 + 4134 = 16911` | `389,762,412 + 296,460,624 = 686,223,036` | 688,216,795 | 0 |
-| 4-hart Linux 6.12 `ruscv-ref-soc` (`BootROM -> fw_dynamic.bin -> ruscv_ref_dma.ko` DMA/IRQ, smp-slice 64) | `--checkpoint-on-uart '===CHECKPOINT-9B-READY==='` | 408,165,845 | 0 | `[false, false, false, false]` | 51,259,561 B | `12991 + 5109 = 18100` | `408,165,845 + 257,157,129 = 665,322,974` | 665,370,478 | 0 |
-| KVM guest under host `rva23s64` (256M host RAM, 1 vCPU `lkvm`) | `--checkpoint-at-vtime 310000000` | 310,001,600 | 0 | `[true]` | 21,271,541 B | `10167 + 1727 = 11894` | `310,001,600 + 295,815,776 = 605,817,376` | 605,906,213 | 0 |
+| 4-hart Linux 6.12 `ruscv-virt` (`fw_jump.bin`, ext4/VirtIO, smp-slice 64) | `--checkpoint-on-uart '===CHECKPOINT-9B-READY==='` | 392,817,208 | 0 | `[false, false, false, false]` | 26,798,334 B | `12777 + 4133 = 16910` | `390,877,599 + 296,405,722 = 687,283,321` | 689,270,519 | 0 |
+| 4-hart Linux 6.12 `ruscv-ref-soc` (`BootROM -> fw_dynamic.bin -> ruscv_ref_dma.ko` DMA/IRQ, smp-slice 64) | `--checkpoint-on-uart '===CHECKPOINT-9B-READY==='` | 410,260,705 | 0 | `[false, false, false, false]` | 50,706,603 B | `12991 + 5109 = 18100` | `408,356,280 + 257,288,897 = 665,645,177` | 667,597,018 | 0 |
+| KVM guest under host `rva23s64` (256M host RAM, 1 vCPU `lkvm`) | `--checkpoint-at-vtime 310000000` | 310,002,029 | 0 | `[true]` | 21,267,445 B | `10167 + 1727 = 11894` | `310,002,029 + 295,795,403 = 605,797,432` | 605,886,269 | 0 |
 
-*Note:* For the `ruscv-ref-soc` row, the checkpoint turn count is the sum of per-hart checkpoint `completed_turns` (`154,471,296 + 38,733,683 + 50,304,364 + 164,656,502 = 408,165,845`; the uninterrupted/restored totals are computed from `Cycles` and the per-hart final counts in the saved result JSON). The KVM checkpoint file contains the full host+guest RAM/state and was restored with `V = 1` active (`checkpoint` and `restore start` `virtualized=[true]`).
+The `ruscv-ref-soc` checkpoint completed-turn total is the sum of the four per-hart `completed_turns` (`125,791,560 + 47,355,918 + 51,830,535 + 183,378,267 = 408,356,280`). For the KVM case, `checkpoint` and `restore start` both record `virtualized=[true]`, proving the checkpoint was taken and restored with `V = 1` active; the restored run finishes with `virtualized=[false]` after guest poweroff and host shutdown.
 
 ### Boot-to-Shell Wall Time Saved (observation; not gated)
 
@@ -54,14 +55,61 @@ Measured wall-clock duration of each full CLI invocation by the harness (same ho
 
 | Case | Boot-to-checkpoint (s) | Restore run (s) | Uninterrupted (s) | Time saved (s) | Checkpoint bytes |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 4-hart Linux `ruscv-virt` | 21.53 | 15.60 | 36.62 | 21.02 | 27,134,206 |
-| 4-hart Linux `ruscv-ref-soc` | 45.30 | 19.58 | 63.53 | 43.95 | 51,259,561 |
-| KVM guest (`V=1`) | 2.78 | 5.28 | 7.57 | 2.29 | 21,271,541 |
+| 4-hart Linux `ruscv-virt` | 21.82 | 15.62 | 36.72 | 21.11 | 26,798,334 |
+| 4-hart Linux `ruscv-ref-soc` | 45.54 | 19.60 | 63.93 | 44.32 | 50,706,603 |
+| KVM guest (`V=1`) | 2.81 | 5.20 | 7.52 | 2.32 | 21,267,445 |
 
 ## ADR-0007 §11 Benchmark Gate
 
-*Pending completion of the paired 5+5 benchmark run against `4bb1b8f`; results will be recorded here and in the Milestone 9 exit-bench JSON record.*
+Machine-readable raw records: [`m9-exit-bench-results.json`](m9-exit-bench-results.json). Procedure (same as the Milestone 8 exit run):
+
+```bash
+python3 -E scripts/bench_m6_baseline.py \
+  --trials 5 --overhead-trials 5 --cross-prep-cycle-check \
+  --skip-tlm --pair-kvm \
+  --candidate-bin target/release/ruscv-sim \
+  --baseline-bin /tmp/ruscv-baseline-target/release/ruscv-sim \
+  --baseline-rev 4bb1b8f \
+  --output-json docs/verification/m9-exit-bench-results.json \
+  --allow-overhead-fail
+```
+
+The run recorded `dirty_tree: false`, candidate head `43e222c34b925a1136f7d641a16d3bc6954b3f8d`, baseline `4bb1b8f` (built from `git archive 4bb1b8f` in a separate directory), host `WorkOmarchy` / `Intel(R) Core(TM) i9-14900K`, and `rustc 1.100.1`. All `12/12` generated artifact SHA-256 digests were identical across two independent preparations, and the cross-preparation cycle delta was `0` on all three workloads.
+
+### Candidate 5-Trial Medians (uninstrumented release)
+
+| Workload | Cycles | Wall median (s) | Throughput median (M turns/s) | Cycle spread |
+| --- | ---: | ---: | ---: | ---: |
+| `rva23u64_native` | 360,255,946 | 3.586 | 100.46 | 0 |
+| `rva23s64_native` | 361,446,017 | 3.936 | 91.84 | 0 |
+| `rva23s64_kvm` | 364,652,855 | 4.517 | 80.73 | 0 |
+
+### Paired 5+5 Gate vs `4bb1b8f` (ADR-0007 §11: `>= 0.97x`, `0` cycle delta)
+
+| Workload | Baseline median (M turns/s) | Candidate median (M turns/s) | Candidate / baseline | Cycle delta | Gate |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `rva23u64_native` | 102.39 | 100.72 | **0.9837x** | 0 | **PASS** |
+| `rva23s64_native` | 93.11 | 91.71 | **0.9850x** | 0 | **PASS** |
+| `rva23s64_kvm` (full run) | 81.37 | 80.01 | **0.9833x** | 0 | **PASS** |
+| `rva23s64_kvm` (`--fast-path-stats` V=1 diagnostic phase) | 98.63 | 98.30 | **0.9966x** | 0 cycles, 0 `v1_turns` (`98,194,980`) | **PASS** |
+
+The M6-A harness's own stricter default-build overhead diagnostic (`<= 1.0%`) measured `+1.66%` for `rva23u64_native` and `+1.52%` for `rva23s64_native`, so the script's `--allow-overhead-fail` flag was used as in the Milestone 8 exit run; the ADR-0007 §11 gate at `>= 0.97x` with `0` cycle delta passed on every workload.
 
 ## Exit-Gate Non-Regression
 
-*Pending completion of the full local gate and real-OS/ACT4/Sail/C-ABI/SystemC checks; commands, results, and any unavailable toolchains will be recorded here.*
+All listed exit-gate checks ran on the final code commit (or the documented container for SystemC):
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Full local gate | `./scripts/check.sh` | **PASS** (`fmt --check`, `check --all-features`, `clippy -D warnings`, `cargo test --all-features`, `cargo doc`) |
+| Stage 6 mutation controls | `scripts/verify_stage6_mutations.py --source-ref HEAD --shard I/10` (10 shards, with pinned `riscv64-unknown-elf-*` on `PATH` for the guest-assembly controls) | **184/184 controls passed** (original passes, intended defect fails, restored source passes in all 10/10 shards) |
+| ACT4 compliance | `python3 scripts/act4/run_act4.py --selection <S> --skip-provision --sim-bin target/release/ruscv-sim` for all 24 selections in `scripts/act4/selections.json` | **1,228/1,228 passed**, 0 failed, 0 excluded, **24/24 `corrupt_control` OK** (ACT4 `0c9b3c9`, pin-verified cached toolchain) |
+| Sail 0.17.1 differential suites | `scripts/act4/run_priv_m3b_sail_diff.py`, `run_priv_m4a_sail_diff.py`, `run_priv_m4b_sail_diff.py`, `run_rvv_sail_diff.py --vlen all` (`--skip-provision --sim-bin target/release/ruscv-sim`) | **4/4 suites passed**: `priv-m3b-sail` 1/1, `priv-m4a-sail` exact 84 words + HUpmm 10 words with negative control, `priv-m4b-sail` exact 57 words with negative control, `rvv-sail-vlen128` 6/6, `rvv-sail-vlen256` 6/6; ACT4/Sail harness unit tests **55/55** |
+| Linux boot | `scripts/verify_linux_boot.sh --require-ext4` | **8/8 PASS**, including OpenSBI native `5,152,278` == TLM+DMI `5,152,278`, ext4 cold-reboot persistence, RVV VLEN=128/256, `rva23u64` and `rva23s64` presets |
+| Linux SMP | `scripts/verify_linux_smp.sh` | **3/3 PASS**: `fw_dynamic.bin` 4-hart handoff `15,332,362` turns; 4-hart Alpine Linux SMP `656,962,497` turns; record == replay1 == replay2 byte-identical `393,173,759` turns with 53 RX events |
+| Reference SoC | `TMPDIR="$PWD/target/tmp" scripts/verify_ref_soc.sh` | **PASS**: BootROM `1,702` B; 3-boot `POR -> SW_RESET -> WDT_RESET -> poweroff` lifecycle; `ruscv_ref_dma` 3 transfers, 3 IRQs, `virq=14`, CRCs `0x401175e6`/`0x44f7520d`/`0x3814f010`; record == replay1 == replay2 byte-identical `413,651,021` turns with 92 RX events |
+| KVM guest | `scripts/verify_kvm_guest.sh` | **PASS**: host `367,920,777` cycles (observation only, `4.53s`), guest `sv57`, 1 vCPU, clean `LKVM-EXIT-RC:0` and host shutdown |
+| C ABI smoke | `scripts/test_capi_smoke.sh` | **PASS** (`C ABI smoke: PASS`) |
+| SystemC 3.0.2 smoke | `./scripts/test_systemc_smoke.sh` inside the pinned `ruscv-sim-dev:local` container | **PASS**; the host lacks `riscv64-unknown-elf-as`, so the check ran in the development container carrying the pinned SystemC 3.0.2 kernel and RISC-V toolchain (all SystemC sections passed) |
+
+No required exit-gate item was skipped; the only environment limitation was the host's missing `riscv64-unknown-elf-as`/`ld`/`nm`, resolved by running the SystemC smoke in the pinned development container and adding the pinned RISC-V toolchain to `PATH` for the three Stage 6 mutation shards that assemble guest ELFs.
