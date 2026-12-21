@@ -41,11 +41,14 @@ use platform::{Platform, SharedMemory};
 use std::num::NonZeroU64;
 use std::sync::{Arc, Condvar, Mutex};
 
+mod access;
 mod config;
 mod facts;
 mod installed;
 mod turn;
 
+pub use access::DebugPort;
+pub(crate) use access::DebugSessionGuard;
 pub use config::{
     BootBlob, BootRegs, FwDynamicInfo, HartLifecycle, HartSlot, MachineConfig, MachineError,
     PlatformKind, VirtioBlkBackend, VirtioBlkConfig, OPENSBI_FW_DYNAMIC_INFO_MAGIC,
@@ -63,12 +66,12 @@ use installed::AfterTurnStart;
 use installed::{acknowledge_drain, Installed};
 
 #[derive(Clone)]
-struct HostView {
-    memory: SharedMemory,
-    writer: HostMemory,
-    tohost_offset: Option<u64>,
+pub(in crate::machine) struct HostView {
+    pub(in crate::machine) memory: SharedMemory,
+    pub(in crate::machine) writer: HostMemory,
+    pub(in crate::machine) tohost_offset: Option<u64>,
 }
-struct Inner {
+pub(in crate::machine) struct Inner {
     config: MachineConfig,
     gate: Gate,
     installed: Mutex<Option<Installed>>,
@@ -113,7 +116,7 @@ impl Drop for Inner {
 /// the old typed Hart constructors remain explicit unmanaged compatibility routes.
 #[derive(Clone)]
 pub struct Machine {
-    inner: Arc<Inner>,
+    pub(in crate::machine) inner: Arc<Inner>,
 }
 impl Machine {
     pub fn new(config: MachineConfig) -> Self {
@@ -494,574 +497,425 @@ impl Machine {
         }
         Ok(RoundStepResult { turns, events })
     }
+}
 
-    fn require_single_hart(&self) -> Result<(), MachineError> {
-        if self.inner.config.num_harts > 1 {
-            Err(MachineError::AmbiguousHartSelection)
-        } else {
-            Ok(())
+impl Installed {
+    /// Sole Machine-to-Hart invocation used by shared controls and facades.
+    pub(super) fn turn(
+        &mut self,
+        lease: Lease,
+        observe: bool,
+        sample: bool,
+        single_step: bool,
+    ) -> Result<MachineTurn, MachineError> {
+        if self.num_harts > 1 {
+            return self.turn_smp(lease, observe, sample, single_step);
         }
-    }
-
-    fn with_core_at_mut<T>(
-        &self,
-        hart_id: u32,
-        update: impl FnOnce(&mut RiscvCore) -> T,
-    ) -> Result<T, MachineError> {
-        let mut domain = self
-            .inner
-            .installed
-            .lock()
-            .map_err(|_| MachineError::Poisoned)?;
-        let installed = domain.as_mut().ok_or(MachineError::NoImage)?;
-        let slot = installed
-            .harts
-            .get_mut(hart_id as usize)
-            .ok_or(MachineError::InvalidHartId(hart_id))?;
-        Ok(update(&mut slot.core))
-    }
-
-    fn with_core_mut<T>(
-        &self,
-        update: impl FnOnce(&mut RiscvCore) -> T,
-    ) -> Result<T, MachineError> {
-        self.require_single_hart()?;
-        self.with_core_at_mut(0, update)
-    }
-
-    /// Set the DM's Hart `hart_id` request and drive its Hart input.
-    pub fn set_haltreq_at(&self, hart_id: u32, haltreq: bool) -> Result<(), MachineError> {
-        if self.inner.config.has_replay_mode() {
-            return Err(MachineError::Replay(
-                "set_haltreq is disallowed while --record-inputs or --replay-inputs is active"
-                    .into(),
-            ));
+        #[cfg(test)]
+        if let Some(hook) = &self.before_turn {
+            hook();
         }
-        let mut domain = self
-            .inner
-            .installed
-            .lock()
-            .map_err(|_| MachineError::Poisoned)?;
-        let installed = domain.as_mut().ok_or(MachineError::NoImage)?;
-        let slot = installed
-            .harts
-            .get_mut(hart_id as usize)
-            .ok_or(MachineError::InvalidHartId(hart_id))?;
-        self.inner
-            .debug
-            .dm
-            .lock()
-            .map_err(|_| MachineError::Poisoned)?
-            .set_haltreq_for_hart(hart_id, &mut slot.core, haltreq);
-        slot.dm_haltreq = haltreq;
-        Ok(())
-    }
-
-    /// Set the DM's Hart 0 request and drive its Hart input.
-    /// Fails closed with [`MachineError::AmbiguousHartSelection`] when `num_harts > 1`.
-    pub fn set_haltreq(&self, haltreq: bool) -> Result<(), MachineError> {
-        self.require_single_hart()?;
-        self.set_haltreq_at(0, haltreq)
-    }
-
-    pub fn dcsr(&self) -> Result<u64, MachineError> {
-        self.with_core_mut(|core| core.dcsr())
-    }
-
-    /// Debugger write of `dcsr` on `hart_id`. Returns the stored value.
-    pub fn write_dcsr_at(&self, hart_id: u32, value: u64) -> Result<u64, MachineError> {
-        if self.inner.config.has_replay_mode() {
-            return Err(MachineError::Replay(
-                "write_dcsr is disallowed while --record-inputs or --replay-inputs is active"
-                    .into(),
-            ));
-        }
-        self.with_core_at_mut(hart_id, |core| core.write_dcsr(value))
-    }
-
-    /// Debugger write of `dcsr`. Returns the stored value.
-    /// Fails closed with [`MachineError::AmbiguousHartSelection`] when `num_harts > 1`.
-    pub fn write_dcsr(&self, value: u64) -> Result<u64, MachineError> {
-        self.require_single_hart()?;
-        self.write_dcsr_at(0, value)
-    }
-
-    pub fn dpc(&self) -> Result<u64, MachineError> {
-        self.with_core_mut(|core| core.dpc())
-    }
-
-    /// Leave Debug Mode on `hart_id`. See [`RiscvCore::debug_resume`].
-    pub fn debug_resume_at(&self, hart_id: u32) -> Result<bool, MachineError> {
-        if self.inner.config.has_replay_mode() {
-            return Err(MachineError::Replay(
-                "debug_resume is disallowed while --record-inputs or --replay-inputs is active"
-                    .into(),
-            ));
-        }
-        self.with_core_at_mut(hart_id, |core| core.debug_resume())
-    }
-
-    /// Leave Debug Mode. See [`RiscvCore::debug_resume`].
-    /// Fails closed with [`MachineError::AmbiguousHartSelection`] when `num_harts > 1`.
-    pub fn debug_resume(&self) -> Result<bool, MachineError> {
-        self.require_single_hart()?;
-        self.debug_resume_at(0)
-    }
-
-    /// Coherent inspection of `hart_id` under admission exclusion.
-    pub fn inspect_hart(&self, hart_id: u32) -> Result<MachineInspection, MachineError> {
-        let admission = lock(&self.inner.gate)?;
-        if admission.uncertain {
-            return Err(MachineError::UnknownCompletion);
-        }
-        if !admission.work.is_empty() {
-            return Err(MachineError::Busy);
-        }
-        let domain = self
-            .inner
-            .installed
-            .lock()
-            .map_err(|_| MachineError::Poisoned)?;
-        let installed = domain.as_ref().ok_or(MachineError::NoImage)?;
-        let slot = installed
-            .harts
-            .get(hart_id as usize)
-            .ok_or(MachineError::InvalidHartId(hart_id))?;
-        let signature = installed.platform.signature(&installed.image);
-        Ok(MachineInspection {
-            generation: admission.generation,
-            image: installed.image.clone(),
-            hart: slot.core.state().clone(),
-            extensions: slot.core.extensions().cloned(),
-            ext_states: slot
+        // `time` and the hart lines are the values from the previous boundary.
+        // A CLINT or PLIC write below shows up on the next boundary
+        // (privileged §3.2.1, contract D1). This pre-fetch sample is the only
+        // acceptance sample. An idle jump republishes and uses that same
+        // sample again. It is not a second Hart entry point.
+        self.platform.begin_transport_turn()?;
+        let host_elapsed_before = self.platform.transport_host_elapsed_femtoseconds();
+        let mut idle_stop = (false, false);
+        let mut jumped = false;
+        let mut on_time_unknown = false;
+        let mut synthetic_terminal_boundary = false;
+        #[cfg(feature = "capi")]
+        let mut wake_blocked = false;
+        // Whether a boundary sync moved committed time during this exchange,
+        // so the turn-end publish re-presents it (quantum D3).
+        let mut synced = false;
+        let mut hart = loop {
+            if self.diagnostics_enabled {
+                self.platform.set_diagnostic_context(
+                    Some(self.harts[0].core.state().pc),
+                    Some(self.harts[0].core.state().privilege),
+                );
+            }
+            if let Some((failure, is_unknown)) = self.pending_on_time_failure.take() {
+                on_time_unknown = is_unknown;
+                break self.failure_transition(failure);
+            }
+            if self.pending_terminal_event {
+                self.pending_terminal_event = false;
+                synthetic_terminal_boundary = !self.harts[0].core.is_wfi_waiting();
+                break self.waiting_transition();
+            }
+            if self.has_replay_player() {
+                let now_vtime = self.platform.read_virtual_time()?;
+                if self.has_due_replay_event(now_vtime) {
+                    if let Err(err) = self.admit_due_replay_inputs(now_vtime) {
+                        let (failure, is_unknown) = Self::replay_error_to_failure(
+                            self.harts[self.active_hart_cursor as usize].core.state().pc,
+                            err,
+                        );
+                        on_time_unknown = is_unknown;
+                        break self.failure_transition(failure);
+                    }
+                }
+            }
+            if self.has_custom_devices {
+                let was_wfi_waiting = self.harts[0].core.is_wfi_waiting();
+                let now_vtime = self.platform.read_virtual_time()?;
+                if let Some((failure, is_unknown)) = self.admit_due_events_or_failure(now_vtime)? {
+                    on_time_unknown = is_unknown;
+                    break self.failure_transition(failure);
+                }
+                if self.pending_terminal_event {
+                    self.pending_terminal_event = false;
+                    synthetic_terminal_boundary = !was_wfi_waiting;
+                    break self.waiting_transition();
+                }
+            }
+            // quantum D3: each turn start presents the Hart's local time `L`,
+            // which is committed time when the quantum is off.
+            let mtime = self.platform.read_local_time()?;
+            self.harts[0].core.state_mut().csr.set_time(mtime);
+            let lines = self.platform.machine_interrupt_lines()?;
+            self.harts[0]
                 .core
-                .ext_states()
-                .iter()
-                .map(|s| s.clone_box())
-                .collect(),
-            uart: installed.platform.uart_inspection()?,
-            tohost: installed.sample(),
-            events: installed.platform.queued_events()?,
-            signature,
+                .state_mut()
+                .csr
+                .set_machine_interrupt_lines(lines.msip, lines.mtip, lines.meip);
+            self.harts[0]
+                .core
+                .state_mut()
+                .csr
+                .set_seip_external(lines.seip);
+            // A test injects the mid-turn device flush here, after the turn-start
+            // sample and before the Hart's own access (quantum F1).
+            #[cfg(test)]
+            if let Some(hook) = &self.after_turn_start {
+                hook(&self.platform);
+            }
+            let hart = self.harts[0].core.step_transition(observe);
+            if matches!(hart.outcome, StepOutcome::Waiting) && self.pending_terminal_event {
+                self.pending_terminal_event = false;
+                break hart;
+            }
+            if !matches!(hart.outcome, StepOutcome::Waiting) || single_step || jumped {
+                if jumped && matches!(hart.outcome, StepOutcome::Waiting) {
+                    if self.harts[0].core.in_debug_mode() {
+                        break HartTransition {
+                            outcome: StepOutcome::DebugHalted {
+                                cause: crate::core::DebugCause::HaltReq,
+                                completed_turn: false,
+                            },
+                            ..hart
+                        };
+                    }
+                    idle_stop = (true, false);
+                }
+                break hart;
+            }
+            // quantum F3: a waiting turn syncs ahead of the wake check, so
+            // `settle_wait` and the idle jump see committed local time and
+            // the jump lands with a zero offset.
+            if self.quantum != 0 {
+                synced |= self.platform.commit_local_time(!synced)?;
+            }
+            let timed_devices_active =
+                self.has_custom_devices && self.platform.next_device_deadline()?.is_some();
+            let replay_active = self.has_replay_player();
+            match self.settle_wait() {
+                WaitSettlement::NoProgress | WaitSettlement::DebugHalted => {
+                    if self.harts[0].core.in_debug_mode() {
+                        break HartTransition {
+                            outcome: StepOutcome::DebugHalted {
+                                cause: crate::core::DebugCause::HaltReq,
+                                completed_turn: false,
+                            },
+                            ..hart
+                        };
+                    }
+                    idle_stop = (true, false);
+                    break hart;
+                }
+                WaitSettlement::Deadline => {
+                    idle_stop = (false, true);
+                    break hart;
+                }
+                settlement @ (WaitSettlement::Jumped | WaitSettlement::NotWaiting) => {
+                    if let Some((failure, is_unknown)) = self.pending_on_time_failure.take() {
+                        on_time_unknown = is_unknown;
+                        break self.failure_transition(failure);
+                    }
+                    if self.pending_terminal_event {
+                        self.pending_terminal_event = false;
+                        break hart;
+                    }
+                    // A settlement at or after the inclusive deadline admits the
+                    // event due there but starts no normal turn (ADR-0004 §7.2),
+                    // so the exchange returns `DeadlineReached` instead of a
+                    // wake turn the granted horizon did not reserve.
+                    if self.reached_virtual_deadline() {
+                        idle_stop = (false, true);
+                        break hart;
+                    }
+                    // The idle jump consumed slack the exchange was granted for
+                    // the waiting turn only.  A wake turn may begin only when its
+                    // own conservative completion bound still fits the deadline
+                    // (ADR-0004 §7.2); otherwise the exchange ends here and the
+                    // host re-evaluates the bound before any further work.
+                    if !self.wake_turn_fits() {
+                        #[cfg(feature = "capi")]
+                        {
+                            wake_blocked = true;
+                        }
+                        break hart;
+                    }
+                    // quantum D12: a bounded exchange with a quantum ends at the
+                    // idle jump, before the wake turn, so the exchange returns a
+                    // grant boundary with `waiting` set and `deadline_blocked`
+                    // clear, and the next grant runs the wake turn at zero
+                    // offset.  The Runner sets no virtual deadline and has no
+                    // external clock, so it keeps the jump and its wake turn in
+                    // one `turn()`.
+                    if matches!(settlement, WaitSettlement::Jumped)
+                        && self.quantum != 0
+                        && self.virtual_deadline.is_some()
+                    {
+                        break hart;
+                    }
+                    // Preserve single-jump NoProgress semantics when no timed
+                    // device or replay stream is active; otherwise let the
+                    // bounded consecutive zero-wake jump guard govern termination.
+                    if !timed_devices_active && !replay_active {
+                        jumped = true;
+                    }
+                }
+            }
+        };
+        let waiting = matches!(hart.outcome, StepOutcome::Waiting);
+        let debug_without_turn = matches!(
+            hart.outcome,
+            StepOutcome::DebugHalted {
+                completed_turn: false,
+                ..
+            }
+        );
+        let outcome_failed = matches!(hart.outcome, StepOutcome::SimulatorFailure(_));
+        let uncertain =
+            on_time_unknown || self.harts[0].core.unresolved_physical_access().is_some();
+        let completed_turn = !(outcome_failed || waiting || debug_without_turn);
+        if completed_turn {
+            self.consecutive_idle_jumps_without_turn = 0;
+            self.harts[0].completed_turns += 1;
+            if matches!(hart.outcome, StepOutcome::InstructionRetired(_)) {
+                self.harts[0].retired_instructions += 1;
+            }
+        }
+        // A completed turn contributes one framework `iss_tick` plus the
+        // converted transport delay; a started failed turn contributes only
+        // its known delay and no turn tick (ADR-0004 §5.3/§5.1).  Delay never
+        // enters `mcycle` or `minstret`.
+        let delay = self.platform.take_transport_turn_delay();
+        let advance = delay.ticks + u64::from(completed_turn);
+        // quantum D9: a guest store to `mtime` during this turn is a rebase that
+        // starts the identity at the stored value, before this turn's charges.
+        #[cfg(test)]
+        self.reconcile_ledger()?;
+        let events = if completed_turn || waiting {
+            self.pending_terminal_event = false;
+            self.platform.take_events()?
+        } else {
+            Vec::new()
+        };
+        let mut clock_failure = None;
+        #[cfg(test)]
+        let mut fallback_ticks = 0u64;
+        let mut quantum_reached = false;
+        if self.quantum == 0 {
+            if advance != 0 {
+                // Native and zero-delay turns keep the existing wrapping one-tick
+                // path.  A transport-derived advance is checked, and an overflow
+                // becomes a simulator failure that retains the completed facts
+                // and the already-accounted delay instead of rewinding time.
+                let advanced = if delay.ticks == 0 {
+                    self.platform.advance_mtime()
+                } else {
+                    self.platform.advance_mtime_by(advance)
+                };
+                match advanced {
+                    // The instruction read the pre-turn snapshot. Park `time`
+                    // and the machine lines on the post-tick device so a host
+                    // inspect matches the store plus the tick.
+                    Ok(_) => self.publish_platform_time()?,
+                    Err(error) => {
+                        // When the full delay advance overflows virtual time on
+                        // a suspending turn, preserve the host elapsed time
+                        // that already passed if it fits, so committed time
+                        // never trails real host time (nb D5).
+                        let turn_host_elapsed = self
+                            .platform
+                            .transport_host_elapsed_femtoseconds()
+                            .saturating_sub(host_elapsed_before);
+                        if turn_host_elapsed != 0 {
+                            if let Ok(elapsed_ticks) =
+                                crate::blocking::Femtoseconds::new(turn_host_elapsed)
+                                    .to_platform_ticks(self.platform.tick_period())
+                            {
+                                if elapsed_ticks != 0
+                                    && self.platform.advance_mtime_by(elapsed_ticks).is_ok()
+                                {
+                                    #[cfg(test)]
+                                    {
+                                        fallback_ticks = elapsed_ticks;
+                                    }
+                                    self.publish_platform_time()?;
+                                }
+                            }
+                        }
+                        clock_failure = Some(error);
+                    }
+                }
+            }
+        } else {
+            // quantum D4: with a quantum selected the same once-converted
+            // `advance` enters the Platform's local offset `O` in place of
+            // committed time.  The two overflow rules apply to `L` at the same
+            // point: a turn with no delay ticks wraps, a turn with delay ticks
+            // is checked, and a failed check is today's simulator failure,
+            // retaining the completed facts.  That turn's advance enters
+            // neither `C` nor `O`.
+            if advance != 0 {
+                let checked = delay.ticks != 0;
+                if let Err(error) = self.platform.accumulate_local_offset(advance, checked) {
+                    clock_failure = Some(error);
+                }
+            }
+            // quantum F10: a zero-delay turn that left local time below
+            // committed time wrapped past `u64::MAX`.
+            let wrapped = advance != 0
+                && delay.ticks == 0
+                && self.platform.read_local_time()? < self.platform.read_mtime()?;
+            // quantum D5: the threshold test runs first, on `O` after the
+            // advance, so a coincident forced sync cannot clear `reached`.
+            // A refused advance left `O` unchanged, so the test still reads
+            // the pre-turn offset, which D5 keeps below `Q`.
+            quantum_reached = self.platform.local_offset()? >= self.quantum;
+            if quantum_reached {
+                synced |= self.platform.commit_local_time(!synced)?;
+            }
+            // quantum F4: a debug halt of either form ends the turn in a sync,
+            // so a debugger and its DMI work see parity time.
+            if matches!(hart.outcome, StepOutcome::DebugHalted { .. }) {
+                synced |= self.platform.commit_local_time(!synced)?;
+            }
+            // quantum F1: a marked turn ends with a sync, even when the flush
+            // found `O` zero and this turn added nothing, so `C` = `L` and
+            // `E` is re-anchored before the boundary returns.
+            if self.platform.device_access_marked()? {
+                synced |= self.platform.commit_local_time(!synced)?;
+            }
+            // quantum F6: a failed turn, including one that fails only this
+            // D4 clock check, syncs the offset it knows, including known
+            // delay, without touching the transport.
+            if outcome_failed || clock_failure.is_some() {
+                synced |= self.platform.commit_local_time(!synced)?;
+            } else if single_step {
+                // quantum F5: a single-step turn ends in a sync, so every
+                // shared Machine control runs at a zero offset.
+                synced |= self.platform.commit_local_time(!synced)?;
+            }
+            if wrapped {
+                // quantum F10: the wrapped value presents as in a parity run,
+                // so committed time takes the wrapped offset at turn end and
+                // MTIP is never stale high.
+                synced |= self.platform.commit_local_time(!synced)?;
+            }
+            if synced || (clock_failure.is_none() && advance != 0) {
+                self.publish_platform_time()?;
+            }
+        }
+        // quantum D9: charged ticks, the completed tick and no idle jump here.
+        // A turn refused by the D4 clock check adds nothing beyond any
+        // preserved host-elapsed fallback.
+        #[cfg(test)]
+        if clock_failure.is_none() {
+            let mut ledger = self.ledger.get();
+            ledger.charge_turn(delay.ticks, completed_turn);
+            self.ledger.set(ledger);
+        } else if fallback_ticks != 0 {
+            let mut ledger = self.ledger.get();
+            ledger.charge_turn(fallback_ticks, false);
+            self.ledger.set(ledger);
+        }
+        // Apply deferred MMIO-triggered warm reset (`Software` or `Watchdog`)
+        // after the originating turn's tick has been charged so post-reset
+        // `mtime` starts at `0` while `virtual_time` retains the originating
+        // turn's tick. Coincident poweroff/HTIF exit wins over any reset.
+        if completed_turn && self.has_custom_devices {
+            if let Some(kind) = self.platform.take_pending_warm_reset()? {
+                let dominated = self.warm_reboot_on_syscon_reset
+                    && events.iter().any(PlatformEvent::is_poweroff_or_htif_exit);
+                if !dominated {
+                    if self.quantum != 0 {
+                        let _ = self.platform.commit_local_time(!synced)?;
+                    }
+                    self.platform.apply_warm_reset(kind)?;
+                    self.handle_warm_reset(kind)?;
+                }
+            }
+        }
+        if let Some(error) = clock_failure {
+            // Preserve a transport-failure diagnostic already produced
+            // by this turn and append the clock failure, so the
+            // original overshoot/maximum context is not lost.
+            match &mut hart.outcome {
+                StepOutcome::SimulatorFailure(existing) => {
+                    existing.message.push_str("; clock advance also failed: ");
+                    existing.message.push_str(&error.to_string());
+                }
+                _ => {
+                    hart.outcome = StepOutcome::SimulatorFailure(crate::core::SimulatorFailure {
+                        pc: self.harts[0].core.state().pc,
+                        kind: crate::core::SimulatorFailureKind::Invariant,
+                        message: format!("Platform time: {error}"),
+                    });
+                }
+            }
+        }
+        let failure = match &hart.outcome {
+            StepOutcome::SimulatorFailure(failure) => Some(failure.clone()),
+            StepOutcome::DebugHalted { .. }
+            | StepOutcome::InstructionRetired(_)
+            | StepOutcome::InstructionInProgress(_)
+            | StepOutcome::TrapEntered(_)
+            | StepOutcome::Waiting => None,
+        };
+        let failed = failure.is_some();
+        let tohost = (sample && !failed).then(|| self.sample());
+        let receipt = lease.boundary(uncertain, failure)?;
+        let (lifecycle, uncertain) = receipt.boundary_state()?;
+        Ok(MachineTurn {
+            hart_id: 0,
+            hart,
+            events,
+            tohost,
+            boundary: BoundaryFacts {
+                single_step,
+                lifecycle,
+                uncertain,
+                waiting,
+                no_progress: idle_stop.0,
+                deadline_stop: idle_stop.1,
+                transport_delay_femtoseconds: self.platform.transport_delay_femtoseconds(),
+                host_elapsed_femtoseconds: self.platform.transport_host_elapsed_femtoseconds(),
+                quantum: self.quantum_facts(quantum_reached)?,
+                ..BoundaryFacts::default()
+            },
+            #[cfg(feature = "capi")]
+            wake_blocked,
+            synthetic_terminal_boundary,
+            _receipt: receipt,
         })
-    }
-
-    /// Coherent inspection of all harts `0..num_harts` under one admission hold.
-    pub fn inspect_all(&self) -> Result<Vec<MachineInspection>, MachineError> {
-        let admission = lock(&self.inner.gate)?;
-        if admission.uncertain {
-            return Err(MachineError::UnknownCompletion);
-        }
-        if !admission.work.is_empty() {
-            return Err(MachineError::Busy);
-        }
-        let domain = self
-            .inner
-            .installed
-            .lock()
-            .map_err(|_| MachineError::Poisoned)?;
-        let installed = domain.as_ref().ok_or(MachineError::NoImage)?;
-        let signature = installed.platform.signature(&installed.image);
-        let uart = installed.platform.uart_inspection()?;
-        let events = installed.platform.queued_events()?;
-        let mut out = Vec::with_capacity(installed.harts.len());
-        for slot in &installed.harts {
-            out.push(MachineInspection {
-                generation: admission.generation,
-                image: installed.image.clone(),
-                hart: slot.core.state().clone(),
-                extensions: slot.core.extensions().cloned(),
-                ext_states: slot
-                    .core
-                    .ext_states()
-                    .iter()
-                    .map(|s| s.clone_box())
-                    .collect(),
-                uart: uart.clone(),
-                tohost: installed.sample(),
-                events: events.clone(),
-                signature: signature.clone(),
-            });
-        }
-        Ok(out)
-    }
-
-    /// Coherent inspection under admission exclusion, not raw volatile handles.
-    pub fn inspect(&self) -> Result<MachineInspection, MachineError> {
-        self.inspect_hart(0)
-    }
-
-    /// Reads any architectural or extension CSR on `hart_id` under admission exclusion.
-    pub fn read_hart_csr(
-        &self,
-        hart_id: u32,
-        addr: u16,
-    ) -> Result<Result<u64, crate::csr::CsrError>, MachineError> {
-        let admission = lock(&self.inner.gate)?;
-        if admission.uncertain {
-            return Err(MachineError::UnknownCompletion);
-        }
-        if !admission.work.is_empty() {
-            return Err(MachineError::Busy);
-        }
-        let domain = self
-            .inner
-            .installed
-            .lock()
-            .map_err(|_| MachineError::Poisoned)?;
-        let installed = domain.as_ref().ok_or(MachineError::NoImage)?;
-        let slot = installed
-            .harts
-            .get(hart_id as usize)
-            .ok_or(MachineError::InvalidHartId(hart_id))?;
-        Ok(slot.core.read_csr(addr))
-    }
-
-    /// Reads any architectural or extension CSR under admission exclusion.
-    pub fn read_csr(&self, addr: u16) -> Result<Result<u64, crate::csr::CsrError>, MachineError> {
-        self.read_hart_csr(0, addr)
-    }
-
-    /// Reads any architectural or extension CSR as an M-mode abstract access
-    /// under admission exclusion.
-    pub fn read_csr_as_machine(
-        &self,
-        addr: u16,
-    ) -> Result<Result<u64, crate::csr::CsrError>, MachineError> {
-        let admission = lock(&self.inner.gate)?;
-        if admission.uncertain {
-            return Err(MachineError::UnknownCompletion);
-        }
-        if !admission.work.is_empty() {
-            return Err(MachineError::Busy);
-        }
-        let domain = self
-            .inner
-            .installed
-            .lock()
-            .map_err(|_| MachineError::Poisoned)?;
-        let installed = domain.as_ref().ok_or(MachineError::NoImage)?;
-        Ok(installed.harts[0].core.read_csr_as_machine(addr))
-    }
-
-    /// Writes any architectural or extension CSR on `hart_id` under drained control exclusion.
-    pub fn write_hart_csr(
-        &self,
-        hart_id: u32,
-        addr: u16,
-        value: u64,
-    ) -> Result<Result<(), crate::csr::CsrError>, MachineError> {
-        let admission = lock(&self.inner.gate)?;
-        admission.mutation_allowed()?;
-        let mut domain = self
-            .inner
-            .installed
-            .lock()
-            .map_err(|_| MachineError::Poisoned)?;
-        let slot = domain
-            .as_mut()
-            .ok_or(MachineError::NoImage)?
-            .harts
-            .get_mut(hart_id as usize)
-            .ok_or(MachineError::InvalidHartId(hart_id))?;
-        Ok(slot.core.write_csr(addr, value))
-    }
-
-    /// Writes any architectural or extension CSR under drained control exclusion.
-    /// Fails closed with [`MachineError::AmbiguousHartSelection`] when `num_harts > 1`.
-    pub fn write_csr(
-        &self,
-        addr: u16,
-        value: u64,
-    ) -> Result<Result<(), crate::csr::CsrError>, MachineError> {
-        self.require_single_hart()?;
-        self.write_hart_csr(0, addr, value)
-    }
-
-    /// Writes any architectural or extension CSR as an M-mode abstract access
-    /// under drained control exclusion.
-    /// Fails closed with [`MachineError::AmbiguousHartSelection`] when `num_harts > 1`.
-    pub fn write_csr_as_machine(
-        &self,
-        addr: u16,
-        value: u64,
-    ) -> Result<Result<(), crate::csr::CsrError>, MachineError> {
-        self.require_single_hart()?;
-        let admission = lock(&self.inner.gate)?;
-        admission.mutation_allowed()?;
-        let mut domain = self
-            .inner
-            .installed
-            .lock()
-            .map_err(|_| MachineError::Poisoned)?;
-        let core = &mut domain.as_mut().ok_or(MachineError::NoImage)?.harts[0].core;
-        Ok(core.write_csr_as_machine(addr, value))
-    }
-
-    /// Explicit drained control mutation of `hart_id` from an owned inspection value.
-    /// Preserves the hart's immutable `mhartid` and invalidates reservations/caches.
-    pub fn set_hart_state_at(
-        &self,
-        hart_id: u32,
-        mut state: CoreState,
-    ) -> Result<(), MachineError> {
-        let admission = lock(&self.inner.gate)?;
-        admission.mutation_allowed()?;
-        let mut domain = self
-            .inner
-            .installed
-            .lock()
-            .map_err(|_| MachineError::Poisoned)?;
-        state.reservation = None;
-        let slot = domain
-            .as_mut()
-            .ok_or(MachineError::NoImage)?
-            .harts
-            .get_mut(hart_id as usize)
-            .ok_or(MachineError::InvalidHartId(hart_id))?;
-        let core = &mut slot.core;
-        core.clear_reservation();
-        state.csr.enforce_hart_id(u64::from(core.hart_id()));
-        *core.state_mut() = state;
-        core.sync_and_sanitize_csr_metadata();
-        core.invalidate_fast_cache();
-        core.invalidate_tlb();
-        Ok(())
-    }
-
-    /// Explicit drained control mutation from an owned inspection/edit value.
-    /// Fails closed with [`MachineError::AmbiguousHartSelection`] when `num_harts > 1`.
-    pub fn set_hart_state(&self, state: CoreState) -> Result<(), MachineError> {
-        self.require_single_hart()?;
-        self.set_hart_state_at(0, state)
-    }
-    /// Cloneable storage-offset RAM view, including the native image RAM. It
-    /// cannot reach devices/ports/callbacks. Current writes use admission; stale
-    /// writes remain usable on detached RAM and cannot affect a fresh generation.
-    pub fn memory(&self) -> Result<SharedMemory, MachineError> {
-        Ok(self.host_view()?.memory)
-    }
-    fn host_view(&self) -> Result<HostView, MachineError> {
-        self.inner
-            .host
-            .lock()
-            .map_err(|_| MachineError::Poisoned)?
-            .clone()
-            .ok_or(MachineError::NoImage)
-    }
-    pub fn write_mem(&self, offset: u64, bytes: &[u8]) -> Result<(), MachineError> {
-        self.host_view()?.writer.write_bytes(offset, bytes)?;
-        Ok(())
-    }
-    /// Volatile host RAM read, not a coherent MachineInspection.
-    pub fn read_mem(&self, offset: u64, size: usize) -> Result<Vec<u8>, MachineError> {
-        Ok(self.host_view()?.writer.read_bytes(offset, size)?)
-    }
-    pub fn clear_tohost(&self) -> Result<(), MachineError> {
-        let view = self.host_view()?;
-        let offset = view.tohost_offset.ok_or(MachineError::NoRamTohost)?;
-        let mut memory = view.writer;
-        memory.write_dword(offset, 0)?;
-        Ok(())
-    }
-    pub fn receive_uart(&self, byte: u8) -> Result<(), MachineError> {
-        let generation = self.status()?.generation;
-        let _lease =
-            Lease::host_boundary(&self.inner.gate, generation)?.ok_or(MachineError::Busy)?;
-        let mut domain = self
-            .inner
-            .installed
-            .try_lock()
-            .map_err(|_| MachineError::Busy)?;
-        let installed = domain.as_mut().ok_or(MachineError::NoImage)?;
-        if installed.replay_player.is_some() {
-            return Err(MachineError::Replay(
-                "external receive_uart is disallowed during active replay".into(),
-            ));
-        }
-        installed.platform.receive_uart(byte)?;
-        if installed.replay_recorder.is_some() {
-            let vtime = installed.platform.read_virtual_time()?;
-            if let Some(rec) = installed.replay_recorder.as_mut() {
-                rec.record(vtime, replay::ReplayPayload::UartRx(byte))?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Asserts or deasserts one PLIC external interrupt source level
-    /// (`1..SYSTEM_BUS_PLIC_NUM_SOURCES`) under boundary-exclusive host admission.
-    pub fn set_external_irq(&self, source_id: u32, level: bool) -> Result<(), MachineError> {
-        let generation = self.status()?.generation;
-        let _lease =
-            Lease::host_boundary(&self.inner.gate, generation)?.ok_or(MachineError::Busy)?;
-        let mut domain = self
-            .inner
-            .installed
-            .try_lock()
-            .map_err(|_| MachineError::Busy)?;
-        let installed = domain.as_mut().ok_or(MachineError::NoImage)?;
-        if installed.replay_player.is_some() {
-            return Err(MachineError::Replay(
-                "external set_external_irq is disallowed during active replay".into(),
-            ));
-        }
-        installed.platform.set_external_irq(source_id, level)?;
-        if installed.replay_recorder.is_some() {
-            let vtime = installed.platform.read_virtual_time()?;
-            if let Some(rec) = installed.replay_recorder.as_mut() {
-                rec.record(
-                    vtime,
-                    replay::ReplayPayload::ExternalIrqLevel {
-                        source: source_id,
-                        high: level,
-                    },
-                )?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Writes one 64-bit host-to-guest value to the installed image's
-    /// RAM-resident `fromhost` doubleword under boundary-exclusive host admission.
-    pub fn write_fromhost(&self, value: u64) -> Result<(), MachineError> {
-        let generation = self.status()?.generation;
-        let mut lease =
-            Lease::host_boundary(&self.inner.gate, generation)?.ok_or(MachineError::Busy)?;
-        let mut domain = self
-            .inner
-            .installed
-            .try_lock()
-            .map_err(|_| MachineError::Busy)?;
-        let installed = domain.as_mut().ok_or(MachineError::NoImage)?;
-        if installed.replay_player.is_some() {
-            return Err(MachineError::Replay(
-                "external write_fromhost is disallowed during active replay".into(),
-            ));
-        }
-        let result = installed.platform.write_fromhost(value);
-        if matches!(result, Err(MachineError::Memory(MemoryError::Unknown(_)))) {
-            lease.mark_unknown();
-            return Err(MachineError::UnknownCompletion);
-        }
-        result?;
-        if installed.replay_recorder.is_some() {
-            let vtime = installed.platform.read_virtual_time()?;
-            if let Some(rec) = installed.replay_recorder.as_mut() {
-                rec.record(vtime, replay::ReplayPayload::FromhostWrite(value))?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Reads the installed image's RAM-resident `fromhost` doubleword under
-    /// boundary-exclusive host admission (pinning the generation across the
-    /// transfer and propagating unknown transport completion into admission).
-    pub fn read_fromhost(&self) -> Result<u64, MachineError> {
-        let generation = self.status()?.generation;
-        let mut lease =
-            Lease::host_boundary(&self.inner.gate, generation)?.ok_or(MachineError::Busy)?;
-        let domain = self
-            .inner
-            .installed
-            .try_lock()
-            .map_err(|_| MachineError::Busy)?;
-        let result = domain
-            .as_ref()
-            .ok_or(MachineError::NoImage)?
-            .platform
-            .read_fromhost();
-        if matches!(result, Err(MachineError::Memory(MemoryError::Unknown(_)))) {
-            lease.mark_unknown();
-            return Err(MachineError::UnknownCompletion);
-        }
-        result
-    }
-    pub fn teardown(&self) -> Result<(), MachineError> {
-        let mut admission = lock(&self.inner.gate)?;
-        admission.mutation_allowed()?;
-        let generation = admission
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| MachineError::Placement("generation exhausted".into()))?;
-        let mut domain = self
-            .inner
-            .installed
-            .lock()
-            .map_err(|_| MachineError::Poisoned)?;
-        let mut host = self.inner.host.lock().map_err(|_| MachineError::Poisoned)?;
-        *domain = None;
-        *host = None;
-        admission.generation = generation;
-        admission.lifecycle = Lifecycle::TornDown;
-        Ok(())
-    }
-}
-
-/// Cloneable DMI endpoint. Transactions are applied on the hart owner at a
-/// Hart boundary, not on this thread and not mid-instruction.
-pub struct DebugPort {
-    inner: Arc<Inner>,
-}
-
-impl DebugPort {
-    /// Read one DMI register. The low 7 bits are the address.
-    pub fn dmi_read(&self, addr: u8) -> Result<u32, MachineError> {
-        if self.inner.config.has_replay_mode() {
-            return Err(MachineError::Replay(
-                "DebugPort::dmi_read is disallowed while --record-inputs or --replay-inputs is active"
-                    .into(),
-            ));
-        }
-        self.inner.debug.post(addr, None)
-    }
-
-    /// Write one DMI register. The low 7 bits are the address.
-    pub fn dmi_write(&self, addr: u8, value: u32) -> Result<(), MachineError> {
-        if self.inner.config.has_replay_mode() {
-            return Err(MachineError::Replay(
-                "DebugPort::dmi_write is disallowed while --record-inputs or --replay-inputs is active"
-                    .into(),
-            ));
-        }
-        self.inner.debug.post(addr, Some(value)).map(|_| ())
-    }
-
-    /// Completed Hart turns the attached run has counted. This is the value
-    /// `ExecutionResult.cycles` will report. It does not move while the hart
-    /// is halted.
-    pub fn completed_turns(&self) -> u64 {
-        self.inner.debug.completed_turns()
-    }
-}
-
-impl Clone for DebugPort {
-    fn clone(&self) -> Self {
-        self.inner.debug.acquire_port();
-        Self {
-            inner: Arc::clone(&self.inner),
-        }
-    }
-}
-
-impl Drop for DebugPort {
-    fn drop(&mut self) {
-        if self.inner.debug.release_port() {
-            self.inner.debug.close();
-        }
-    }
-}
-
-/// Wakes a debugger blocked in [`DebugPort`] when the run returns.
-pub(crate) struct DebugSessionGuard {
-    inner: Arc<Inner>,
-}
-
-impl Drop for DebugSessionGuard {
-    fn drop(&mut self) {
-        if self.inner.debug.attached() {
-            self.inner.debug.close();
-        }
     }
 }
 
