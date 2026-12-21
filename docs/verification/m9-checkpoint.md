@@ -49,6 +49,18 @@ Run command: `./scripts/verify_checkpoint.sh` (release binary built from commit 
 
 The `ruscv-ref-soc` checkpoint completed-turn total is the sum of the four per-hart `completed_turns` (`125,791,560 + 47,355,918 + 51,830,535 + 183,378,267 = 408,356,280`). For the KVM case, `checkpoint` and `restore start` both record `virtualized=[true]`, proving the checkpoint was taken and restored with `V = 1` active; the restored run finishes with `virtualized=[false]` after guest poweroff and host shutdown.
 
+### Post-Merge Re-Run on `main` (`58c2def`)
+
+The review fixes merged after `43e222c` change checkpoint behavior only when a drain returns queued events, plus `--checkpoint-out` file handling. To confirm they don't change real-OS results, `./scripts/verify_checkpoint.sh` was re-run on the merged `main` commit `58c2def` with a release build. All three cases passed:
+
+| Case | UART bytes (exact) | Turns (ckpt + restored = uninterrupted) | Final `virtual_time` | Deferral steps | Time saved (s) |
+| --- | ---: | --- | ---: | ---: | ---: |
+| 4-hart Linux 6.12 `ruscv-virt` | 16,911 | `389,078,943 + 296,942,753 = 686,021,696` | 686,069,107 | 0 | 21.25 |
+| 4-hart Linux 6.12 `ruscv-ref-soc` | 18,100 | `407,146,671 + 257,035,130 = 664,181,801` | 664,229,222 | 0 | 44.33 |
+| KVM guest (`V = 1` at checkpoint) | 11,894 | `310,001,675 + 295,979,468 = 605,981,143` | 606,069,980 | 0 | 2.39 |
+
+Absolute turn counts differ slightly from the `43e222c` run because the harness rebuilds the guest images on each run. Each equivalence comparison is made within a single run (uninterrupted vs. checkpoint + restore of the same images).
+
 ### Boot-to-Shell Wall Time Saved (observation; not gated)
 
 Measured wall-clock duration of each full CLI invocation by the harness (same host, sequential runs). “Boot-to-checkpoint” is the checkpoint invocation from POR to stopping at the marker/vtime trigger (includes checkpoint write); “restore run” includes checkpoint load and the scripted workload; “time saved” is `uninterrupted - restore run` relative to the uninterrupted run.
