@@ -1,8 +1,9 @@
 # ADR-0007: Architectural checkpoint and restore
 
-**Status:** Draft
-**Authority:** Proposed normative architectural contract for Milestone 9 (architectural checkpoint/restore). It amends [ADR-0003](0003-runner-machine-and-platform-ownership.md) §3 (lifecycle), [ADR-0004](0004-interrupt-time-scheduling-and-stop-boundaries.md) §8.2 and the drain rules that reserve "future checkpoint/restore", [ADR-0005](0005-pluggable-isa-csr-and-fast-path-boundaries.md) (`ExtensionState`), and [ADR-0006](0006-multi-hart-smp-and-pluggable-soc-bus.md) §§6.1 and 6.3 (`MmioDevice`, deterministic replay). It takes effect only after owner acceptance. It is not an implementation-status claim: source code and passing tests establish implemented behavior.
+**Status:** Accepted
+**Authority:** Normative architectural contract for Milestone 9 (architectural checkpoint/restore, active in [docs/dev-plan.md](../../dev-plan.md)). It amends [ADR-0003](0003-runner-machine-and-platform-ownership.md) §3 (lifecycle), [ADR-0004](0004-interrupt-time-scheduling-and-stop-boundaries.md) §8.2 and the drain rules that reserve "future checkpoint/restore", [ADR-0005](0005-pluggable-isa-csr-and-fast-path-boundaries.md) (`ExtensionState`), and [ADR-0006](0006-multi-hart-smp-and-pluggable-soc-bus.md) §§6.1 and 6.3 (`MmioDevice`, deterministic replay). It is not an implementation-status claim: source code and passing tests establish implemented behavior.
 **Date:** 2026-12-21
+**Accepted:** 2026-12-21
 **Owner:** Runtime, lifecycle, and state-ownership architecture
 **Related decisions:** [ADR-0001](0001-hart-execution-outcome-and-observation.md), [ADR-0002](0002-physical-access-transaction-and-fault.md), [ADR-0003](0003-runner-machine-and-platform-ownership.md), [ADR-0004](0004-interrupt-time-scheduling-and-stop-boundaries.md), [ADR-0005](0005-pluggable-isa-csr-and-fast-path-boundaries.md), [ADR-0006](0006-multi-hart-smp-and-pluggable-soc-bus.md)
 
