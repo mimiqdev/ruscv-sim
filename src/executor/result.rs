@@ -1,6 +1,7 @@
 //! Run results and the executor error type.
 
 use crate::elf::{ElfError, SignatureInfo};
+use crate::machine::CheckpointSummary;
 use thiserror::Error;
 
 /// Execution result
@@ -26,6 +27,30 @@ pub struct ExecutionResult {
     /// The run's quantum facts (quantum D10); `None` when the quantum is off,
     /// whose stdout stays byte-identical.
     pub quantum: Option<crate::machine::QuantumFacts>,
+}
+
+/// Checkpoint/restore run facts returned by the checkpoint entry points.
+///
+/// The ordinary run entry points return only [`ExecutionResult`], so runs
+/// without checkpoint flags keep their existing report byte-for-byte.
+#[derive(Debug, Clone, Default)]
+pub struct CheckpointRunOutcome {
+    /// Summary when this run wrote a checkpoint.
+    pub checkpoint: Option<CheckpointSummary>,
+    /// Canonical checkpoint container bytes when a checkpoint was written.
+    pub checkpoint_bytes: Option<Vec<u8>>,
+    /// Restored starting virtual time, when this run resumed a checkpoint.
+    pub restored_start_virtual_time: Option<u64>,
+    /// Restored starting per-hart completed turn counters.
+    pub restored_start_completed_turns: Option<Vec<u64>>,
+    /// Restored starting per-hart `V = 1` states.
+    pub restored_start_virtualized: Option<Vec<bool>>,
+    /// Final scheduling virtual time at the run's ending boundary.
+    pub final_virtual_time: u64,
+    /// Final per-hart completed turn counters at the run's ending boundary.
+    pub final_completed_turns: Vec<u64>,
+    /// Final per-hart `V = 1` states at the run's ending boundary.
+    pub final_virtualized: Vec<bool>,
 }
 
 /// What a configuration's attempt to read its declared signature region produced.

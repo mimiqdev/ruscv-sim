@@ -4,7 +4,10 @@ use crate::core::{commits::CommitLogger, StepOutcome, TrapContinuationPolicy};
 use crate::elf::{ElfError, LoadImage};
 use crate::image::AddressForm;
 use crate::jtag::RemoteBitbangConfig;
-use crate::machine::{IsaProfile, MachineConfig, OwnedMachine, PlatformEvent, PlatformKind};
+use crate::machine::{
+    CheckpointProgress, CheckpointRequest, CheckpointRequestState, CheckpointSummary, IsaProfile,
+    Machine, MachineConfig, OwnedMachine, PlatformEvent, PlatformKind, RestoreHosts,
+};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -175,6 +178,31 @@ pub(super) type NativeObserver =
     Box<dyn crate::core::observation::ObservationSink<Error = std::io::Error> + Send>;
 pub(super) type PrepareMachine = Box<dyn FnOnce(&mut OwnedMachine) + Send>;
 pub(super) type BoundaryObserver = Box<dyn FnMut(&crate::machine::MachineTurn) + Send>;
+
+/// Runner-owned checkpoint request state for one CLI run.
+pub(super) struct CheckpointDriver {
+    pub(super) request: CheckpointRequest,
+    pub(super) buffer: Vec<u8>,
+    pub(super) summary: Option<CheckpointSummary>,
+}
+
+impl CheckpointDriver {
+    fn new(request: CheckpointRequest) -> Self {
+        Self {
+            request,
+            buffer: Vec::new(),
+            summary: None,
+        }
+    }
+}
+
+/// Boundary facts observed immediately after a checkpoint restore.
+pub(super) struct RestoredStartFacts {
+    pub(super) virtual_time: u64,
+    pub(super) completed_turns: Vec<u64>,
+    pub(super) virtualized: Vec<bool>,
+}
+
 #[derive(Default)]
 pub(super) struct NativeHooks {
     pub(super) observer: Option<NativeObserver>,
@@ -189,6 +217,10 @@ pub(super) struct NativeHooks {
     pub(super) fast_path_stats: Option<PathBuf>,
     /// Machine-owned ISA profile forwarded into `MachineConfig` (contract D3).
     pub(super) isa: IsaProfile,
+    /// Optional Runner-owned §4.1 pending checkpoint request.
+    pub(super) checkpoint: Option<CheckpointDriver>,
+    /// Starting boundary facts when this run restored a checkpoint.
+    pub(super) restored_start: Option<RestoredStartFacts>,
 }
 
 // Same native Runner with bounded internal test seams; no alternate engine.
@@ -231,6 +263,7 @@ pub(super) fn run_native_inner(
         logger_override,
         hooks,
     )
+    .map(|(result, _)| result)
 }
 
 pub(super) fn run_native_image(
@@ -241,7 +274,7 @@ pub(super) fn run_native_image(
     verbose: bool,
     logger_override: Option<CommitLogger>,
     mut hooks: NativeHooks,
-) -> Result<ExecutionResult, ExecutorError> {
+) -> Result<(ExecutionResult, CheckpointRunOutcome), ExecutorError> {
     let max_cycles = max_cycles.unwrap_or(DEFAULT_MAX_CYCLES);
 
     let entry_point = hooks
@@ -293,6 +326,57 @@ pub(super) fn run_native_image(
     if let Some(prepare) = hooks.prepare.take() {
         prepare(&mut machine);
     }
+    execute_owned_machine(
+        &mut machine,
+        placement,
+        max_cycles,
+        tohost_addr,
+        log_commits,
+        verbose,
+        logger_override,
+        &mut hooks,
+        tohost,
+        entry_point,
+    )
+}
+
+fn build_checkpoint_outcome(
+    machine: &OwnedMachine,
+    hooks: &mut NativeHooks,
+) -> CheckpointRunOutcome {
+    let mut outcome = CheckpointRunOutcome {
+        final_virtual_time: machine.platform_virtual_time().unwrap_or(0),
+        final_completed_turns: machine.completed_turns_by_hart(),
+        final_virtualized: machine.virtualized_by_hart(),
+        ..CheckpointRunOutcome::default()
+    };
+    if let Some(start) = hooks.restored_start.take() {
+        outcome.restored_start_virtual_time = Some(start.virtual_time);
+        outcome.restored_start_completed_turns = Some(start.completed_turns);
+        outcome.restored_start_virtualized = Some(start.virtualized);
+    }
+    if let Some(driver) = hooks.checkpoint.as_mut() {
+        outcome.checkpoint = driver.summary.take();
+        if outcome.checkpoint.is_some() {
+            outcome.checkpoint_bytes = Some(std::mem::take(&mut driver.buffer));
+        }
+    }
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_owned_machine(
+    machine: &mut OwnedMachine,
+    placement: ImagePlacement,
+    max_cycles: u64,
+    tohost_addr: Option<u64>,
+    log_commits: Option<&Path>,
+    verbose: bool,
+    logger_override: Option<CommitLogger>,
+    hooks: &mut NativeHooks,
+    tohost: u64,
+    entry_point: u64,
+) -> Result<(ExecutionResult, CheckpointRunOutcome), ExecutorError> {
     let stats_path = hooks.fast_path_stats.take();
     let stats_active = stats_path.is_some();
     if stats_active {
@@ -302,14 +386,14 @@ pub(super) fn run_native_image(
         }
     }
     let res = run_native_loop(
-        &mut machine,
+        machine,
         placement,
         max_cycles,
         tohost_addr,
         log_commits,
         verbose,
         logger_override,
-        &mut hooks,
+        hooks,
         tohost,
         entry_point,
         stats_active,
@@ -323,7 +407,73 @@ pub(super) fn run_native_image(
             }
         }
     }
-    res
+    let mut result = res?;
+    if let Some(driver) = hooks.checkpoint.as_ref() {
+        if driver.summary.is_none() {
+            let message = "checkpoint request was not taken before the run ended";
+            result.error = Some(match result.error.take() {
+                Some(error) => format!("{error}; {message}"),
+                None => message.to_string(),
+            });
+        }
+    }
+    let outcome = build_checkpoint_outcome(machine, hooks);
+    Ok((result, outcome))
+}
+
+fn checkpoint_at_boundary(
+    machine: &mut OwnedMachine,
+    placement: &ImagePlacement,
+    control: &RunControl,
+    hooks: &mut NativeHooks,
+    events: &[PlatformEvent],
+) -> Result<Option<ExecutionResult>, ExecutorError> {
+    let Some(driver) = hooks.checkpoint.as_mut() else {
+        return Ok(None);
+    };
+    if driver.request.state() == CheckpointRequestState::Done {
+        return Ok(None);
+    }
+    let virtual_time = machine
+        .platform_virtual_time()
+        .map_err(|error| ExecutorError::ExecutionError(error.to_string()))?;
+    if driver.request.observe_boundary(virtual_time, events) != CheckpointRequestState::Fired {
+        return Ok(None);
+    }
+    let progress = machine
+        .process_checkpoint_request(&mut driver.request, &mut driver.buffer)
+        .map_err(|error| {
+            ExecutorError::ExecutionError(format!("checkpoint request failed: {error}"))
+        })?;
+    match progress {
+        CheckpointProgress::NotFired | CheckpointProgress::Completed => Ok(None),
+        CheckpointProgress::Deferred { report, .. } => {
+            if let Some(code) = extract_terminal_exit(&report.events) {
+                return Ok(Some(cli_result(
+                    machine,
+                    placement,
+                    code,
+                    control.cycles(),
+                    machine.state().pc,
+                    false,
+                    None,
+                )));
+            }
+            Ok(None)
+        }
+        CheckpointProgress::Taken { summary, .. } => {
+            driver.summary = Some(summary);
+            Ok(Some(cli_result(
+                machine,
+                placement,
+                0,
+                control.cycles(),
+                machine.state().pc,
+                false,
+                None,
+            )))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -405,6 +555,11 @@ fn run_native_loop(
     } else {
         hooks.uart_rx.take()
     };
+    if hooks.checkpoint.is_some() {
+        if let Some(stop) = checkpoint_at_boundary(machine, &placement, &control, hooks, &[])? {
+            return Ok(stop);
+        }
+    }
     while matches!(decision, RunDecision::Continue) {
         if let Some(rx) = uart_rx.as_ref() {
             let space = machine.uart_rx_available().map_err(|error| {
@@ -538,6 +693,17 @@ fn run_native_loop(
                                 }
                             } else {
                                 drop(batch);
+                            }
+                            if hooks.checkpoint.is_some() {
+                                if let Some(stop) = checkpoint_at_boundary(
+                                    machine,
+                                    &placement,
+                                    &control,
+                                    hooks,
+                                    &[],
+                                )? {
+                                    return Ok(stop);
+                                }
                             }
                             if !control.may_execute() {
                                 break;
@@ -1090,7 +1256,21 @@ fn run_native_loop(
                 Some(error + &boundary_context),
             ));
         }
+        let checkpoint_events = if hooks.checkpoint.is_some() {
+            Some(turn.events().to_vec())
+        } else {
+            None
+        };
         drop(turn);
+        if let Some(events) = checkpoint_events {
+            if matches!(decision, RunDecision::Continue | RunDecision::Timeout) {
+                if let Some(stop) =
+                    checkpoint_at_boundary(machine, &placement, &control, hooks, &events)?
+                {
+                    return Ok(stop);
+                }
+            }
+        }
         match &decision {
             RunDecision::GuestExit(code) => {
                 return Ok(cli_result(
@@ -1382,5 +1562,107 @@ pub fn load_and_run_image_with_config_and_stats(
         verbose,
         None,
         hooks,
+    )
+    .map(|(result, _)| result)
+}
+
+/// Runs a pre-constructed [`LoadImage`] under an explicit [`MachineConfig`]
+/// with a Runner-owned §4.1 [`CheckpointRequest`] (ADR-0007 §4.1).
+#[allow(clippy::too_many_arguments)]
+pub fn load_and_run_image_with_checkpoint(
+    image: Arc<LoadImage>,
+    config: MachineConfig,
+    request: CheckpointRequest,
+    max_cycles: Option<u64>,
+    tohost_addr: Option<u64>,
+    log_commits: Option<PathBuf>,
+    verbose: bool,
+    uart_rx: Option<std::sync::mpsc::Receiver<u8>>,
+    fast_path_stats: Option<PathBuf>,
+) -> Result<(ExecutionResult, CheckpointRunOutcome), ExecutorError> {
+    let mut config = config;
+    let tohost_addr = tohost_addr.or(config.tohost_override);
+    config.tohost_override = tohost_addr;
+    let hooks = NativeHooks {
+        config: Some(config),
+        uart_rx,
+        fast_path_stats,
+        checkpoint: Some(CheckpointDriver::new(request)),
+        ..NativeHooks::default()
+    };
+    run_native_image(
+        image,
+        max_cycles,
+        tohost_addr,
+        log_commits.as_deref(),
+        verbose,
+        None,
+        hooks,
+    )
+}
+
+/// Restores a checkpoint and runs the restored native Machine, rebinding only
+/// the supplied host bindings (ADR-0007 §6).
+#[allow(clippy::too_many_arguments)]
+pub fn load_and_run_restored_checkpoint<R: std::io::Read>(
+    reader: R,
+    hosts: RestoreHosts,
+    max_cycles: Option<u64>,
+    log_commits: Option<PathBuf>,
+    verbose: bool,
+    uart_rx: Option<std::sync::mpsc::Receiver<u8>>,
+    fast_path_stats: Option<PathBuf>,
+) -> Result<(ExecutionResult, CheckpointRunOutcome), ExecutorError> {
+    let machine = Machine::restore(reader, hosts).map_err(|error| {
+        ExecutorError::ExecutionError(format!("checkpoint restore failed: {error}"))
+    })?;
+    let map_error = |error: crate::machine::MachineError| {
+        ExecutorError::ExecutionError(format!("checkpoint restore failed: {error}"))
+    };
+    let restored_start_virtual_time = machine.virtual_time().map_err(map_error)?;
+    let restored_start_completed_turns = machine
+        .hart_counters()
+        .map_err(map_error)?
+        .into_iter()
+        .map(|counters| counters.completed_turns)
+        .collect();
+    let restored_start_virtualized = machine
+        .inspect_all()
+        .map_err(map_error)?
+        .into_iter()
+        .map(|inspection| inspection.hart.virtualized)
+        .collect();
+    let mut owned = OwnedMachine::from_restored(machine).map_err(map_error)?;
+    let image = owned.image();
+    let placement = ImagePlacement::new(
+        image.base_addr(),
+        image.memory_size(),
+        image.tohost(),
+        image.signature().cloned(),
+    );
+    let entry_point = image.entry_point();
+    let tohost = owned.selected_tohost();
+    let mut hooks = NativeHooks {
+        uart_rx,
+        fast_path_stats,
+        restored_start: Some(RestoredStartFacts {
+            virtual_time: restored_start_virtual_time,
+            completed_turns: restored_start_completed_turns,
+            virtualized: restored_start_virtualized,
+        }),
+        ..NativeHooks::default()
+    };
+    let max_cycles = max_cycles.unwrap_or(DEFAULT_MAX_CYCLES);
+    execute_owned_machine(
+        &mut owned,
+        placement,
+        max_cycles,
+        None,
+        log_commits.as_deref(),
+        verbose,
+        None,
+        &mut hooks,
+        tohost,
+        entry_point,
     )
 }

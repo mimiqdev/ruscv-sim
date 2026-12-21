@@ -51,9 +51,10 @@ pub use executor::{
     load_and_run, load_and_run_file, load_and_run_file_with_config,
     load_and_run_file_with_config_and_rx, load_and_run_file_with_debug,
     load_and_run_file_with_debug_isa, load_and_run_file_with_isa,
-    load_and_run_image_with_config_and_rx, load_and_run_image_with_config_and_stats,
-    load_and_run_with_debug, load_and_run_with_debug_isa, load_and_run_with_isa, ExecutionResult,
-    ExecutorError, RiscVSimulator,
+    load_and_run_image_with_checkpoint, load_and_run_image_with_config_and_rx,
+    load_and_run_image_with_config_and_stats, load_and_run_restored_checkpoint,
+    load_and_run_with_debug, load_and_run_with_debug_isa, load_and_run_with_isa,
+    CheckpointRunOutcome, ExecutionResult, ExecutorError, RiscVSimulator,
 };
 pub use ext::{
     CompositionRoute, CsrAccessContext, CsrRange, CsrSideEffects, CsrWriteOutcome,

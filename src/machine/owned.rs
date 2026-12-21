@@ -2,6 +2,7 @@
 //! Hart is owned here, never copied or exposed as a core. Shared host admission,
 //! composition, transition and last-owner quarantine remain the T2 mechanisms.
 use super::*;
+use std::io::Write;
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -90,6 +91,62 @@ impl OwnedMachine {
             data_replaced: false,
         })
     }
+    /// Wraps a Machine returned by [`Machine::restore`] in the exclusive
+    /// facade adapter, resuming it after construction (ADR-0007 §§5.4, 6).
+    pub(crate) fn from_restored(control: Machine) -> Result<Self, MachineError> {
+        let installed = control
+            .inner
+            .installed
+            .lock()
+            .map_err(|_| MachineError::Poisoned)?
+            .take()
+            .ok_or(MachineError::NoImage)?;
+        let memory = control.memory()?;
+        control.resume()?;
+        Ok(Self {
+            control,
+            installed: Some(installed),
+            memory,
+            edited: false,
+            edit_reservation: None,
+            debug_events: Vec::new(),
+            debug_failure: None,
+            #[cfg(test)]
+            before_drain: None,
+            #[cfg(test)]
+            signal_hooks: SignalHooks::default(),
+            #[cfg(test)]
+            data_replaced: false,
+        })
+    }
+
+    /// Runs one Runner-owned §4.1 checkpoint request against the installed
+    /// Machine, temporarily returning the exclusive domain to its shared
+    /// control handle so `Machine::process_checkpoint_request` owns the
+    /// quiesce/drain/eligibility transition.
+    pub(crate) fn process_checkpoint_request<W: Write + ?Sized>(
+        &mut self,
+        request: &mut CheckpointRequest,
+        writer: &mut W,
+    ) -> Result<CheckpointProgress, MachineError> {
+        let installed = self.installed.take().ok_or(MachineError::NoImage)?;
+        *self
+            .control
+            .inner
+            .installed
+            .lock()
+            .map_err(|_| MachineError::Poisoned)? = Some(installed);
+        let result = self.control.process_checkpoint_request(request, writer);
+        self.installed = self
+            .control
+            .inner
+            .installed
+            .lock()
+            .map_err(|_| MachineError::Poisoned)?
+            .take();
+        result
+    }
+
     fn domain(&self) -> &Installed {
         self.installed
             .as_ref()
@@ -1582,9 +1639,26 @@ impl OwnedMachine {
 
     /// Monotonic committed scheduling virtual time of the installed domain
     /// (ADR-0004 §4.1/§4.4), unaffected by guest/debug MMIO stores to `mtime`.
-    #[cfg(feature = "capi")]
     pub(crate) fn platform_virtual_time(&self) -> Result<u64, MachineError> {
         self.domain().platform.read_virtual_time()
+    }
+
+    /// Per-hart completed scheduler turn counters at the current boundary.
+    pub(crate) fn completed_turns_by_hart(&self) -> Vec<u64> {
+        self.domain()
+            .harts
+            .iter()
+            .map(|slot| slot.completed_turns)
+            .collect()
+    }
+
+    /// Per-hart virtualization state (`V = 1`) at the current boundary.
+    pub(crate) fn virtualized_by_hart(&self) -> Vec<bool> {
+        self.domain()
+            .harts
+            .iter()
+            .map(|slot| slot.core.state().virtualized)
+            .collect()
     }
 
     /// Monotonic local scheduling virtual time (`virtual_time + local_offset`).
@@ -1610,7 +1684,6 @@ impl OwnedMachine {
     /// The C-ABI grant host polls and clears `tohost` through this address
     /// exactly like the native Runner (dev-plan D6), so a fail-closed
     /// observation never guesses the location.
-    #[cfg(feature = "capi")]
     pub(crate) fn selected_tohost(&self) -> u64 {
         self.domain().platform.selected_tohost
     }

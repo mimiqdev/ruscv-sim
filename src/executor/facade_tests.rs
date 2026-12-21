@@ -177,6 +177,8 @@ fn actual_native_runner_callback_then_observer_receipt_block_lifecycle_mutation(
             uart_rx: None,
             fast_path_stats: None,
             isa: IsaProfile::default(),
+            checkpoint: None,
+            restored_start: None,
         };
         let worker = thread::spawn(move || {
             run_native_inner(&bytes, Some(1), None, None, false, None, hooks).unwrap()
@@ -336,6 +338,8 @@ fn native_public_unknown_callback_never_fabricates_commit_exit_budget_or_retry()
         uart_rx: None,
         fast_path_stats: None,
         isa: IsaProfile::default(),
+        checkpoint: None,
+        restored_start: None,
     };
     let result = run_native_inner(&bytes, Some(1), None, None, false, None, hooks).unwrap();
     assert_eq!(
