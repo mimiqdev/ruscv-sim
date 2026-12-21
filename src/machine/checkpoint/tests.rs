@@ -124,3 +124,37 @@ fn attached_debug_server_refuses_checkpoint() {
     );
     assert!(out.is_empty());
 }
+
+#[test]
+fn drained_platform_events_defer_instead_of_being_lost() {
+    use crate::platform::PlatformEvent;
+    let mut config = MachineConfig::new(PlatformKind::Native);
+    config.tohost_override = Some(0x8000_1000);
+    let machine = Machine::new(config);
+    machine.install(loop_image()).unwrap();
+    machine.resume().unwrap();
+    drop(machine.step(false).unwrap());
+    {
+        let domain = machine.inner.installed.lock().unwrap();
+        let installed = domain.as_ref().unwrap();
+        installed
+            .platform
+            .push_event_for_test(PlatformEvent::UartTransmit(b'x'));
+    }
+    let mut request = CheckpointRequest::explicit();
+    let mut out = Vec::new();
+    let progress = machine
+        .process_checkpoint_request(&mut request, &mut out)
+        .unwrap();
+    match progress {
+        CheckpointProgress::Deferred { report, .. } => {
+            assert_eq!(report.events, vec![PlatformEvent::UartTransmit(b'x')]);
+        }
+        other => panic!("expected deferral with the drained event, got {other:?}"),
+    }
+    assert!(
+        out.is_empty(),
+        "no checkpoint may be written over drained events"
+    );
+    assert_eq!(request.state(), CheckpointRequestState::Deferred);
+}

@@ -1833,17 +1833,14 @@ fn run_elf(
                         .iter()
                         .map(std::path::PathBuf::as_path)
                         .collect();
-                    let mut file =
-                        open_output_file_no_alias("--checkpoint-out", checkpoint_path, &refs)
-                            .map_err(|e| e.to_string())?;
-                    file.write_all(bytes)
-                        .and_then(|_| file.flush())
-                        .map_err(|e| {
-                            format!(
-                                "Failed to write checkpoint '{}': {e}",
-                                checkpoint_path.display()
-                            )
-                        })?;
+                    check_output_path_no_alias("--checkpoint-out", checkpoint_path, &refs)
+                        .map_err(|e| e.to_string())?;
+                    write_checkpoint_atomically(checkpoint_path, bytes).map_err(|e| {
+                        format!(
+                            "Failed to write checkpoint '{}': {e}",
+                            checkpoint_path.display()
+                        )
+                    })?;
                 }
             }
             Ok(CliRunOutput {
@@ -1981,6 +1978,33 @@ fn quantum_report_line(quantum: &Option<ruscv_sim::machine::QuantumFacts>) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_write_leaves_no_partial_or_temp_file_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        // The destination is a non-empty directory, so the final rename fails
+        // after the bytes were written to the temporary sibling.
+        let dest = dir.path().join("ckpt");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join("keep"), b"x").unwrap();
+        assert!(write_checkpoint_atomically(&dest, b"checkpoint-bytes").is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("ckpt")]);
+        assert_eq!(std::fs::read(dest.join("keep")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn checkpoint_write_replaces_existing_file_only_when_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("ckpt");
+        std::fs::write(&dest, b"old").unwrap();
+        write_checkpoint_atomically(&dest, b"new-checkpoint").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new-checkpoint");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     fn result(exit_code: u32, timed_out: bool, error: Option<&str>) -> ExecutionResult {
         ExecutionResult {
@@ -2137,4 +2161,39 @@ mod tests {
             None
         );
     }
+}
+
+/// Writes a checkpoint so that a failure never leaves a partial file at
+/// `path` (ADR-0007 §9): the bytes go to a sibling temporary file, which is
+/// synced and then renamed over `path`. The temporary file is removed on
+/// failure. Renaming replaces the directory entry, so even a symlink or hard
+/// link at `path` cannot cause an input artifact to be overwritten.
+fn write_checkpoint_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(file_name);
+    tmp_name.push(format!(".tmp-{}", std::process::id()));
+    let tmp_path = parent.join(tmp_name);
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        std::fs::rename(&tmp_path, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    result
 }
