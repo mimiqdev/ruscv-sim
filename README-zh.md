@@ -65,6 +65,13 @@ cargo run --release -- run fw_dynamic.bin --raw --cpus 4 --isa rva23s64 \
 
 # 复位暂停并启动 OpenOCD remote_bitbang 调试端口
 cargo run --release -- run program.elf --rbb-port 9824 --halted
+
+# 在已提交 UART TX 标记处生成检查点并停止；随后在独立进程中恢复继续
+cargo run --release -- run program.elf --checkpoint-out guest.ckpt --checkpoint-on-uart 'BOOT-OK'
+cargo run --release -- run --restore guest.ckpt --console
+
+# 在调度虚拟时间达到 1,000,000 ticks 时生成检查点
+cargo run --release -- run program.elf --checkpoint-out guest.ckpt --checkpoint-at-vtime 1000000
 ```
 
 ## CLI 选项（`ruscv-sim run`）
@@ -110,6 +117,10 @@ cargo run --release -- run program.elf --rbb-port 9824 --halted
 | `--fw-dynamic-info` | 在 Guest RAM 中生成 48 字节 OpenSBI v1.9 `struct fw_dynamic_info`（`next_addr = --kernel-addr` 或 `ram_base + 0x200000`，`next_mode = S`，`boot_hart = 0`）并通过 `a2` 传入地址 |
 | `--record-inputs <FILE>` | 将边界准入的异步宿主输入（`UartRx`、`ExternalIrqLevel`、`FromhostWrite`）与完整启动/机器配置头摘要记录到 `<FILE>`（仅限原生传输；排斥 `--transport tlm`、`--rbb-port`、`--halted`） |
 | `--replay-inputs <FILE>` | 从 `<FILE>` 回放已记录输入，严格校验完整配置头并在任意不匹配时 fail closed（仅限原生传输；排斥 `--transport tlm`、`--rbb-port`、`--halted`） |
+| `--checkpoint-out <FILE>` | 当 `--checkpoint-at-vtime` 或 `--checkpoint-on-uart` 恰好一个触发时，写出规范架构检查点（[ADR-0007](docs/architecture/decisions/0007-architectural-checkpoint-and-restore.md)）。默认写出后停止运行并输出 `Checkpoint written:` 报告，包含 `virtual_time`、每 hart `completed_turns`、`deferral_steps`、字节大小与 trailer SHA-256。排斥 `--record-inputs`、`--replay-inputs`、`--rbb-port`、`--halted`、`--transport tlm`/`--dmi`/`--quantum`、`--restore`，以及与输入或其他输出别名冲突的路径。 |
+| `--checkpoint-at-vtime <TICKS>` | 在第一个调度 `virtual_time >= TICKS`（十进制或 `0x` 十六进制）的 turn 间边界触发检查点请求。需搭配 `--checkpoint-out`。 |
+| `--checkpoint-on-uart <PATTERN>` | 当已提交的客户机 UART TX 字节包含 `PATTERN` 时触发检查点请求（支持 `\n`、`\r`、`\t`、`\\`、`\0` 与 `\xNN` 转义）。需搭配 `--checkpoint-out`。 |
+| `--restore <FILE>` | 从架构检查点 `<FILE>` 恢复运行，替代镜像输入与全部已记录的架构配置。仅接受宿主绑定/报告类选项：`--console`、`--trace-mmio`、`--trace-mmio-filter`、`--warn-mmio`、`--log-commits`、`--signature`、`--signature-granularity`、`--fast-path-stats`、`--max-cycles`、`--verbose`。排斥位置 ELF/原始/启动镜像、磁盘、板级/ISA/hart/RAM/RVV/能力选项、检查点选项、`--record-inputs`、`--replay-inputs`、`--rbb-port`、`--halted` 与 `--transport tlm`。输出 `Restore start:` 与 `Restore final:` 边界事实；恢复后的磁盘在内存中物化，不会写回原宿主磁盘。 |
 
 进程退出码为 `0` 当且仅当执行结果为 `Status:     SUCCESS`。
 
@@ -142,6 +153,7 @@ machine.teardown()?;
 - **本地与 CI 门禁**：[`scripts/check.sh`](scripts/check.sh) 执行 `cargo fmt --check`、`cargo clippy -- -D warnings`、全部单元/集成/策略/文档测试与 `cargo doc`。
 - **Reference SoC（`ruscv-ref-soc`）端到端 Bring-Up**：[`scripts/verify_ref_soc.sh`](scripts/verify_ref_soc.sh) 构建裸机 RV64 `BootROM`（[`scripts/ref_soc/bootrom.S`](scripts/ref_soc/bootrom.S)）、打包 `BootFlash` 镜像（[`scripts/ref_soc/pack_bootflash.py`](scripts/ref_soc/pack_bootflash.py)）、交叉编译与 Alpine `vermagic` 严格一致的 Linux `6.12.120` 树外内核驱动 [`ruscv_ref_dma.ko`](scripts/ref_soc/kmod/ruscv_ref_dma.c)，并基于 [`docs/platforms/ruscv-ref-soc-4cpu.dts`](docs/platforms/ruscv-ref-soc-4cpu.dts) 端到端验证 `BootROM -> OpenSBI v1.9 fw_dynamic -> 4 核 Alpine linux-lts-6.12.120-r0` SMP、`COPY`/`XOR_KEY`/`CRC32_COPY` DMA 传输与 `/proc/interrupts` 中 PLIC IRQ `16` 计数、连续 `POR -> SW_RESET -> WDT_RESET -> poweroff` 复位生命周期以及逐字节一致的交互式 record/replay。详见 [`docs/verification/ref-soc-bringup.md`](docs/verification/ref-soc-bringup.md)。
 - **真实 OpenSBI + Linux 端到端启动**：[`scripts/verify_linux_boot.sh`](scripts/verify_linux_boot.sh) 基于 [`docs/platforms/`](docs/platforms/) 设备树与 SHA-256 固定的上游 OpenSBI v1.9 + Linux 6.12 LTS（`riscv64`）+ BusyBox，验证 RV64GC、`--isa rva23-scalar`、`--isa rva23u64`、`--isa rva23s64`、`--transport tlm --dmi`、交互式串口 stdin、ext4 VirtIO-blk 冷重启持久化与 RVV 1.0 用户态上下文切换/信号恢复，详见 [`docs/verification/linux-boot.md`](docs/verification/linux-boot.md)。4 核 SMP OpenSBI v1.9（`fw_jump.bin` 与 `fw_dynamic.bin`）+ Alpine `linux-lts-6.12.120-r0` 验证（PLIC 中断亲和性迁移、并行 RVV/ext4 压测、CPU 热插拔与确定性输入回放）见 [`scripts/verify_linux_smp.sh`](scripts/verify_linux_smp.sh) 及设备树 [`docs/platforms/ruscv-virt-2cpu.dts`](docs/platforms/ruscv-virt-2cpu.dts) / [`docs/platforms/ruscv-virt-4cpu.dts`](docs/platforms/ruscv-virt-4cpu.dts)。Milestone 5-D（`--isa rva23s64` 下 Linux 6.12 KVM 宿主机与单 vCPU `kvmtool` 客户机验证）见 [`scripts/verify_kvm_guest.sh`](scripts/verify_kvm_guest.sh) 与 [`scripts/kvm/build_kvm_artifacts.sh`](scripts/kvm/build_kvm_artifacts.sh)。
+- **真实 OS 检查点/恢复（Milestone 9-B）**：[`scripts/verify_checkpoint.sh`](scripts/verify_checkpoint.sh) 对 `ruscv-virt` 与 `ruscv-ref-soc` 上的 4 核 Linux 6.12 以及 `V = 1` 激活状态下的 KVM 客户机执行不间断运行、检查点、恢复，并比对逐字节一致的 UART 续写、退出码、最终 turn 数与虚拟时间。详见 [`docs/verification/m9-checkpoint.md`](docs/verification/m9-checkpoint.md)。
 - **裸机 ELF 套件**：[`scripts/run_elf_tests.sh`](scripts/run_elf_tests.sh) 现场编译并运行 107 个 RISC-V 裸机 ELF 用例（覆盖 RV64I/M/A/F/D/C、陷阱、特权与 Sv39），每例验证 5 遍（`native`、`tlm`、`tlm --dmi`、`tlm --quantum 1`、`tlm --quantum 1024`）并逐字节校验 commit log 一致性，详见 [`tests/bare-metal-riscv-test/README.md`](tests/bare-metal-riscv-test/README.md)。
 - **ACT4 `0c9b3c9` + Sail `0.17.1` 合规验证**：手动触发的 [ACT4 工作流](.github/workflows/act4-compliance.yml) 和[声明式测试工具](scripts/act4/)覆盖全部 24 个[选择集](scripts/act4/selections.json)，**1,228/1,228 个用例通过**，无排除项。其中 M5-A 的 `svade` 通过 6/6、非 H `svadu` 通过 9/9，M5-B 的 5 个 `rva23s64` Hypervisor 1.0 选择集通过 253/253（`h-sv` 196/196、`h-svinval` 6/6、`h-svnapot` 15/15、`h-svpbmt` 18/18、`h-svadu` 18/18，覆盖 `docs/dev-plan.md` 所列全部 78 个 RV64 `H` 用例及 `Sv_HSm`/`Sv_HZicbo`，这五个套件共含 92 个依赖 RV64 `H` 的用例）。
 - **ACT4 4.0.0（固定基线 `a7c9930`）**：手动触发的 [`.github/workflows/a5-feasibility.yml`](.github/workflows/a5-feasibility.yml) 与 [`scripts/a5/`](scripts/a5/) 在 fail-closed 记账下覆盖 7 个冻结选择集（`proposal`、`m`、`a`、`zca`、`fd`、`zcd`、`priv`）。
