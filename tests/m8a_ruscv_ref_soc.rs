@@ -415,9 +415,38 @@ impl RbbDmiClient {
     }
 }
 
-fn free_tcp_port() -> u16 {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    listener.local_addr().unwrap().port()
+/// An RBB server config that binds an ephemeral port itself (port 0) and
+/// publishes the bound port, plus the slot to read it from.
+///
+/// Picking a "free" port by binding and dropping a probe listener races with
+/// every other test in this process: between the drop and the simulator's own
+/// bind another server can take the port, so the simulator fails to bind and
+/// the client talks to the wrong server. Letting the simulator bind port 0
+/// leaves no such window.
+fn ephemeral_rbb() -> (
+    ruscv_sim::RemoteBitbangConfig,
+    Arc<std::sync::atomic::AtomicU16>,
+) {
+    let bound = Arc::new(std::sync::atomic::AtomicU16::new(0));
+    let mut config = ruscv_sim::RemoteBitbangConfig::listen(0).halted(true);
+    config.bound_port = Some(Arc::clone(&bound));
+    (config, bound)
+}
+
+/// Waits until the simulator has bound its RBB listener and returns the port.
+fn wait_bound_port(bound: &std::sync::atomic::AtomicU16) -> u16 {
+    let start = std::time::Instant::now();
+    loop {
+        let port = bound.load(std::sync::atomic::Ordering::Acquire);
+        if port != 0 {
+            return port;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "RBB server did not bind a port"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -962,7 +991,7 @@ fn crg_syscon_watchdog_in_wfi_and_fast_batch_and_reset_kinds() {
         BoardDescriptor::ruscv_ref_soc(Arc::from(encode_words(&[jal(0, 0)])), None, 0).unwrap();
     let mut cfg_c = MachineConfig::new(PlatformKind::Native).with_board(board_c);
     cfg_c.ram_size_override = Some(0x10000);
-    let port_c = free_tcp_port();
+    let (port_c_rbb, port_c_bound) = ephemeral_rbb();
     let handle_c = std::thread::spawn(move || {
         load_and_run_image_with_config_and_stats(
             Arc::new(LoadImage::empty_at(REF_SOC_RAM_BASE)),
@@ -971,12 +1000,12 @@ fn crg_syscon_watchdog_in_wfi_and_fast_batch_and_reset_kinds() {
             None,
             None,
             false,
-            Some(ruscv_sim::RemoteBitbangConfig::listen(port_c).halted(true)),
+            Some(port_c_rbb),
             None,
             None,
         )
     });
-    let mut cli_c = RbbDmiClient::connect(port_c);
+    let mut cli_c = RbbDmiClient::connect(wait_bound_port(&port_c_bound));
     cli_c.dmi_write(0x10, 0x8000_0001); // dmactive=1, haltreq=1
     assert_eq!(
         cli_c.sba_read32(REF_SOC_CRG_SYSCON_BASE + crg_reg::RESET_CAUSE),
@@ -1134,7 +1163,7 @@ fn syscon_reset_warm_reboot_n1_smp_sba_and_coincident_precedence() {
         BoardDescriptor::ruscv_ref_soc(Arc::from(encode_words(&[jal(0, 0)])), None, 0).unwrap();
     let mut cfg_sba = MachineConfig::new(PlatformKind::Native).with_board(board_sba);
     cfg_sba.ram_size_override = Some(0x10000);
-    let port_sba = free_tcp_port();
+    let (port_sba_rbb, port_sba_bound) = ephemeral_rbb();
     let handle_sba = std::thread::spawn(move || {
         load_and_run_image_with_config_and_stats(
             Arc::new(LoadImage::empty_at(REF_SOC_RAM_BASE)),
@@ -1143,13 +1172,13 @@ fn syscon_reset_warm_reboot_n1_smp_sba_and_coincident_precedence() {
             None,
             None,
             false,
-            Some(ruscv_sim::RemoteBitbangConfig::listen(port_sba).halted(true)),
+            Some(port_sba_rbb),
             None,
             None,
         )
         .unwrap()
     });
-    let mut cli_sba = RbbDmiClient::connect(port_sba);
+    let mut cli_sba = RbbDmiClient::connect(wait_bound_port(&port_sba_bound));
     cli_sba.dmi_write(0x10, 0x8000_0001); // dmactive=1, haltreq=1
     cli_sba.sba_write32(REF_SOC_CRG_SYSCON_BASE + crg_reg::SYSCON_REBOOT, 0x7777);
     assert_eq!(
@@ -1947,7 +1976,7 @@ fn p1_2_debugger_sba_and_progbuf_hart_control_lifecycle() {
             .with_num_harts(2)
             .with_board(board);
         cfg.ram_size_override = Some(0x10000);
-        let port = free_tcp_port();
+        let (port_rbb, port_bound) = ephemeral_rbb();
         let handle = std::thread::spawn(move || {
             load_and_run_image_with_config_and_stats(
                 Arc::new(LoadImage::empty_at(REF_SOC_RAM_BASE)),
@@ -1956,13 +1985,13 @@ fn p1_2_debugger_sba_and_progbuf_hart_control_lifecycle() {
                 None,
                 None,
                 false,
-                Some(ruscv_sim::RemoteBitbangConfig::listen(port).halted(true)),
+                Some(port_rbb),
                 None,
                 None,
             )
             .unwrap()
         });
-        (handle, RbbDmiClient::connect(port))
+        (handle, RbbDmiClient::connect(wait_bound_port(&port_bound)))
     };
 
     // Subtest A: SBA START and STOP on Hart 1 via CRG.HART_CTRL[1].
