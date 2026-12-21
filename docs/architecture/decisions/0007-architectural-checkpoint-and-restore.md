@@ -44,7 +44,21 @@ Every piece of mutable state reachable from an installed Machine belongs to exac
 - `HartLifecycle` (`Running`/`Parked`), `reset_pc`, `completed_turns`, `retired_instructions`, and the `dm_haltreq` latch;
 - every installed extension's per-hart `ExtensionState` (for example the RVV register file, `vtype`, `vl`, `vstart`), through the hook defined in §5.2.
 
-`CoreState::branch_taken` and `CoreState::instruction_length` are step-transient. At an eligible boundary they hold their between-step values; the checkpoint asserts that rather than storing them. The same applies to the other non-`CoreState` fields of `RiscvCore`: `memory_journal`, `gpr_destinations`, and `debug_word` must be empty at an eligible boundary. `HartDebug` must show the Hart outside Debug Mode (§9). Construction-time fields (ISA profile, decoder, port wiring, `base_addr`, `verbose`, `smp_mode`) come from the effective configuration (§6.1), not from a state section. The §10 classification test covers every `RiscvCore` field, not only `CoreState`.
+`CoreState::branch_taken` and `CoreState::instruction_length` are step-transient. At an eligible boundary they hold their between-step values; the checkpoint asserts that rather than storing them. Every `RiscvCore` field outside `CoreState` is classified individually. The §10 classification test enumerates exactly this table and fails when a field is added without an entry.
+
+| `RiscvCore` field | Class | Rule at an eligible boundary |
+| --- | --- | --- |
+| `wfi_wait` | Captured | Saved and restored. |
+| `ext_states` | Captured | Saved through the §5.2 hook. |
+| `unresolved_physical_access` | Reject | Must be `None`. `Some` means an unknown physical completion, which ADR-0004 treats as a failed or uncertain Machine, so checkpointing is refused (§4 condition 5). |
+| `memory_journal`, `gpr_destinations`, `current_instruction_length`, `debug_word` | Step-transient | Must hold their between-step values (`None` / `0` / default). The checkpoint asserts this and stores nothing. |
+| `observation_demand`, `observed_before_ext`, `observed_ext_vrf` | Host binding (observation) | `observation_demand` is re-derived from the caller's observation settings on restore. The two `observed_*` buffers must be `None` at the boundary. |
+| `debug` (`HartDebug`) | Reject unless idle | The Hart must be outside Debug Mode with no pending debug request (§9). The idle `HartDebug` value is reconstructed. |
+| `fast_cache`, `fast_stats`, `software_tlb`, `native_ram_tlb` | Derived (§3.2) | Rebuilt empty. |
+| `isa`, `max_paging_mode`, `pmp_entries`, `pointer_masking`, `svinval`, `svnapot`, `svade`, `svadu`, `ssstateen`, `sscofpmf`, `hypervisor`, `capability_overrides`, `extensions`, `smp_mode`, `base_addr`, `verbose`, `trap_handler`, `decoder`, `executor` | Construction | Rebuilt from the effective-configuration record (§6.4), never from a state section. |
+| `instruction_mem`, `data_mem`, `instruction_access`, `data_access`, `physical_storage_alignment`, `ram_window`, `ram_tohost_window`, `native_ram_handle`, `physical_permission_checker` | Construction (port wiring) | Rewired by Machine construction. |
+
+A test-only field such as `inject_haltreq_after_fetch` is outside the contract, but the classification test still lists it.
 
 **Machine scheduler (`Installed`):** `active_hart_cursor`, `slice_turns_completed`, `consecutive_idle_jumps_without_turn`, the virtual deadline currently in force, and the effective boot handoff (`boot_regs`, `boot_a2`, Hart 0 reset vector) that a later warm or watchdog reset re-applies.
 
@@ -95,7 +109,7 @@ A checkpoint request is owned by the Runner (CLI driver or Rust API caller), nev
 
 A request issued on a Machine that is already in `DrainComplete` goes straight to step 3.
 
-**Drain transparency.** On the native transport with quantum `0`, a `request_quiesce` / `try_drain` / `resume` cycle at an inter-turn point must not change any architectural, Platform, or observable state: `acknowledge_drain`'s local-time commit moves no time when the local offset is `0` (always the case without a quantum), any quantum-ledger bookkeeping it touches (anchor, sync count) must be unobservable on that route, and the drained events are delivered unchanged. §10 must prove it: a run that drains and resumes at every boundary is byte-identical to one that never drains. This property, together with boundaries and eligibility being deterministic functions of captured state and admitted inputs, makes the deferral deterministic. The checkpoint records the `virtual_time`, per-hart `completed_turns`, the trigger, and the number of deferral steps taken.
+**Drain transparency.** On the native transport with quantum `0`, a `request_quiesce` / `try_drain` / `resume` cycle at an inter-turn point must not change any architectural, Platform, or observable state: `acknowledge_drain`'s local-time commit moves no time when the local offset is `0` (always the case without a quantum), the sync count does not change. The ledger's private anchor is rewritten on every drain, and the drained events are delivered unchanged. The anchor rewrite is allowed only because the anchor cannot reach architectural state, Platform state, event delivery, checkpoint bytes, or any supported observable on that route; the ledger is not captured (it is TLM-route state, and TLM is refused, §9). §10 must prove it: a run that drains and resumes at every boundary is byte-identical to one that never drains. This property, together with boundaries and eligibility being deterministic functions of captured state and admitted inputs, makes the deferral deterministic. The checkpoint records the `virtual_time`, per-hart `completed_turns`, the trigger, and the number of deferral steps taken.
 
 Triggers in Milestone 9 are:
 
@@ -158,8 +172,9 @@ The checkpoint embeds the disk contents and the VirtIO `read_only` policy, and a
 The header carries one canonical record of every `MachineConfig` value that affects construction. It is validated in full before construction. At minimum, the record holds:
 
 - **Platform and transport:** `platform` and `transport` (must be native), `dmi`, and `quantum` (must be `0`).
-- **Board:** the built-in board ID (`ruscv-virt` or `ruscv-ref-soc`), `boot_straps`, and the `BootRom`/`BootFlash` digests.
-- **Harts and scheduling:** `num_harts`, `smp_slice_turns`, `max_consecutive_idle_jumps`, the secondary-hart reset policy, `warm_reboot_on_syscon_reset`, and the tick period.
+- **Board:** the built-in board ID (`ruscv-virt` or `ruscv-ref-soc`) and every plain-data `BoardDescriptor` parameter: secondary-hart reset policy, reset vector, fixed RAM base, `warm_reboot_on_syscon_reset`, `boot_straps`, and the `BootRom`/`BootFlash` bytes (stored in sections) and digests.
+- **Device targets:** `MachineConfig::devices`, which must be the canonical empty selection (`DeviceTargets::none()`). Any host UART or HTIF target is a TLM-route composition and is refused (§9).
+- **Harts and scheduling:** `num_harts`, `smp_slice_turns`, `max_consecutive_idle_jumps`, and the tick period.
 - **Memory map:** RAM base and size, and the tohost/fromhost addresses.
 - **ISA:** the ISA profile and the **resolved** value of every capability override (`max_paging_mode`, `pmp_entries`, `pointer_masking`, `svinval`, `svnapot`, `svade`, `svadu`, `ssstateen`, `sscofpmf`, `hypervisor`, RVV enablement, VLEN, `Zvbb`, `Zvfhmin`), plus `allow_unbounded_native_extensions`.
 - **Extensions:** the ordered list of installed extensions as stable in-tree extension IDs, each with its schema version.
@@ -168,7 +183,14 @@ The header carries one canonical record of every `MachineConfig` value that affe
 
 "Resolved" means the value after profile defaults are applied, so a checkpoint does not depend on how a later build chooses defaults.
 
-A `BoardDescriptor` holds device factories as runtime closures ([`src/platform/board.rs`](../../../src/platform/board.rs)), and `MachineConfig::extensions` holds caller-supplied `IsaExtension` objects. Neither can be rebuilt from a file. Milestone 9 therefore supports checkpoint and restore only for the two **built-in** boards and for **in-tree** extensions, each resolved by stable ID through a constructor table in the machine layer. A custom `BoardDescriptor` (any board whose ID is not built in, or a built-in ID whose registrations differ from the built-in descriptor) and any extension without an in-tree ID fail closed **at checkpoint time** (§9). A caller-provided constructor registry for custom boards and extensions is a later extension of this ADR (§12).
+A `BoardDescriptor` holds device factories as runtime closures ([`src/platform/board.rs`](../../../src/platform/board.rs)), and `MachineConfig::extensions` holds caller-supplied `IsaExtension` objects. Neither can be rebuilt from a file. Milestone 9 therefore supports checkpoint and restore only for the two **built-in** boards and for **in-tree** extensions, each resolved by stable ID through a constructor table in the machine layer. A board is reconstructed as "built-in constructor for the recorded ID, then the recorded plain-data parameters applied through the same public setters". The device registrations, which are the only part held as closures, must therefore be exactly the built-in set.
+
+Board IDs alone don't prove that, so M9-A defines an **exact-built-in predicate** on `BoardDescriptor` and requires it at checkpoint time:
+
+- the built-in flag for the recorded ID is still set. Today `with_device` and `with_id` clear it ([`src/platform/board.rs`](../../../src/platform/board.rs)); every future mutator that adds, removes, or replaces a registration or closure must also clear it;
+- every other construction-affecting descriptor field is one of the recorded plain-data parameters above.
+
+A test enumerates every public `BoardDescriptor` mutator and asserts that each one either clears the built-in flag or writes a recorded parameter. For each recorded parameter (reset vector, RAM base, boot images, straps, warm-reboot policy, secondary reset policy), a further test checks that a built-in-ID descriptor with that parameter changed round-trips through checkpoint/restore with the changed value. Any descriptor that fails the predicate, and any extension without an in-tree ID, fails closed **at checkpoint time** (§9). A caller-provided constructor registry for custom boards and extensions is a later extension of this ADR (§12).
 
 ## 7. Format (D5)
 
@@ -216,7 +238,7 @@ The fast-vs-single-step equivalence of ADR-0005 still holds across a restore: a 
 Checkpoint and restore return a dedicated `MachineError` variant naming the reason, and write no partial file, when:
 
 - the transport is `Transport::Tlm` (with or without DMI or a nonzero quantum), or a `DevicePath`/C-ABI-attached external device is present;
-- the board is not a built-in board with its built-in registrations, or an installed extension has no stable in-tree ID (§6.4);
+- the board fails the exact-built-in predicate, `MachineConfig::devices` is not the empty selection, or an installed extension has no stable in-tree ID (§6.4);
 - an RBB debug server is attached, the Machine was started `--halted`, or any hart is in Debug Mode;
 - `--record-inputs` or `--replay-inputs` is active (combining checkpoint with record/replay is excluded from Milestone 9, §12);
 - any installed `ExtensionState` or `MmioDevice` keeps the default "not checkpointable" hook;
@@ -230,7 +252,7 @@ A restore additionally fails closed on any format, digest, version, or configura
 
 | Level | Required proof |
 | --- | --- |
-| Component | <ul><li>A round trip of every snapshot type.</li><li>A classification test that fails when a field is added to `CoreState`, `CsrFile` storage, `HartSlot`, `Installed`, `SystemBus`, or a built-in device without a capture/derived/host-binding decision.</li><li>Fail-closed tests for every §9 rule and every §7 corruption class: truncated file, flipped section byte, wrong trailer, unknown section, unknown version, configuration conflict.</li><li>Idempotence (§8.2).</li><li>Fail-closed checkpoint of a custom board and of a caller-defined extension.</li><li>§4.1 requests while already drained, requests whose trigger fires inside a fast batch, and drain transparency (drain and resume at every boundary leaves the run byte-identical).</li></ul> |
+| Component | <ul><li>A round trip of every snapshot type.</li><li>A classification test that fails when a field is added to `CoreState`, `CsrFile` storage, `HartSlot`, `Installed`, `SystemBus`, or a built-in device without a capture/derived/host-binding decision.</li><li>Fail-closed tests for every §9 rule and every §7 corruption class: truncated file, flipped section byte, wrong trailer, unknown section, unknown version, configuration conflict.</li><li>Idempotence (§8.2).</li><li>Fail-closed checkpoint of a custom board and of a caller-defined extension.</li><li>§4.1 requests while already drained, requests whose trigger fires inside a fast batch, and drain transparency (drain and resume at every boundary leaves the run byte-identical, and a checkpoint taken right after a drain-and-resume cycle is byte-identical to one taken without it).</li></ul> |
 | Public ELF path | <ul><li>Bare-metal ELFs on `ruscv-virt` (`N = 1` and `N = 4`) and `ruscv-ref-soc`, covering a Hart in WFI across `B` (it must stay `Waiting` until the same interrupt wakes it), timer interrupts across `B`, a pending PLIC claim across `B`, a live LR reservation across `B` (both own-hart `SC` and remote-hart invalidation), RVV with nonzero `vstart`, `V = 1` guest execution under `H`, a watchdog armed across `B`, and a VirtIO request issued after `B`.</li><li>Each runs uninterrupted and checkpointed at several `B`, then compares per §8.1.</li><li>A sweep that checkpoints at every eligible boundary of one short SMP program.</li></ul> |
 | Real OS | <ul><li>4-hart Linux 6.12 on `ruscv-virt` and on `ruscv-ref-soc`: checkpoint at the shell prompt (`--checkpoint-on-uart`), restore, run a scripted workload, and compare with an uninterrupted run per §8.1.</li><li>KVM guest checkpointed with `V = 1` active.</li><li>Record the boot-to-shell wall time saved.</li></ul> |
 | ACT4 | No change expected. ACT4 runs without checkpointing, and 1,228/1,228 non-regression is required. |
