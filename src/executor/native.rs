@@ -385,19 +385,35 @@ fn execute_owned_machine(
             stats.start_run();
         }
     }
-    let res = run_native_loop(
-        machine,
-        placement,
-        max_cycles,
-        tohost_addr,
-        log_commits,
-        verbose,
-        logger_override,
-        hooks,
-        tohost,
-        entry_point,
-        stats_active,
-    );
+    let res = if hooks.checkpoint.is_some() {
+        run_native_loop::<true>(
+            machine,
+            placement,
+            max_cycles,
+            tohost_addr,
+            log_commits,
+            verbose,
+            logger_override,
+            hooks,
+            tohost,
+            entry_point,
+            stats_active,
+        )
+    } else {
+        run_native_loop::<false>(
+            machine,
+            placement,
+            max_cycles,
+            tohost_addr,
+            log_commits,
+            verbose,
+            logger_override,
+            hooks,
+            tohost,
+            entry_point,
+            stats_active,
+        )
+    };
     if let Some(path) = stats_path {
         if let Some(mut stats) = machine.take_fast_stats() {
             let final_cycles = res.as_ref().map(|r| r.cycles).unwrap_or(0);
@@ -477,7 +493,7 @@ fn checkpoint_at_boundary(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_native_loop(
+fn run_native_loop<const CHECKPOINT: bool>(
     machine: &mut OwnedMachine,
     placement: ImagePlacement,
     max_cycles: u64,
@@ -555,7 +571,7 @@ fn run_native_loop(
     } else {
         hooks.uart_rx.take()
     };
-    if hooks.checkpoint.is_some() {
+    if CHECKPOINT && hooks.checkpoint.is_some() {
         if let Some(stop) = checkpoint_at_boundary(machine, &placement, &control, hooks, &[])? {
             return Ok(stop);
         }
@@ -694,7 +710,7 @@ fn run_native_loop(
                             } else {
                                 drop(batch);
                             }
-                            if hooks.checkpoint.is_some() {
+                            if CHECKPOINT && hooks.checkpoint.is_some() {
                                 if let Some(stop) = checkpoint_at_boundary(
                                     machine,
                                     &placement,
@@ -1256,18 +1272,20 @@ fn run_native_loop(
                 Some(error + &boundary_context),
             ));
         }
-        let checkpoint_events = if hooks.checkpoint.is_some() {
+        let checkpoint_events = if CHECKPOINT && hooks.checkpoint.is_some() {
             Some(turn.events().to_vec())
         } else {
             None
         };
         drop(turn);
-        if let Some(events) = checkpoint_events {
-            if matches!(decision, RunDecision::Continue | RunDecision::Timeout) {
-                if let Some(stop) =
-                    checkpoint_at_boundary(machine, &placement, &control, hooks, &events)?
-                {
-                    return Ok(stop);
+        if CHECKPOINT {
+            if let Some(events) = checkpoint_events {
+                if matches!(decision, RunDecision::Continue | RunDecision::Timeout) {
+                    if let Some(stop) =
+                        checkpoint_at_boundary(machine, &placement, &control, hooks, &events)?
+                    {
+                        return Ok(stop);
+                    }
                 }
             }
         }
