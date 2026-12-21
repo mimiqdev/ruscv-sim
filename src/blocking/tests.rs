@@ -1078,6 +1078,21 @@ fn guest_turn_window_audit() -> Vec<(&'static str, &'static str, usize)> {
         ("platform/board.rs", include_str!("../platform/board.rs"), 0),
         ("platform/bus.rs", include_str!("../platform/bus.rs"), 1),
         (
+            "platform/bus/backends.rs",
+            include_str!("../platform/bus/backends.rs"),
+            0,
+        ),
+        (
+            "platform/bus/config.rs",
+            include_str!("../platform/bus/config.rs"),
+            0,
+        ),
+        (
+            "platform/bus/routing.rs",
+            include_str!("../platform/bus/routing.rs"),
+            0,
+        ),
+        (
             "platform/device.rs",
             include_str!("../platform/device.rs"),
             0,
@@ -1129,12 +1144,22 @@ fn begin_transport_turn_audit_lists_every_executor_product_file() {
             "platform",
             concat!(env!("CARGO_MANIFEST_DIR"), "/src/platform"),
         ),
+        (
+            "platform/bus",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/src/platform/bus"),
+        ),
     ] {
         for entry in std::fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name().to_string_lossy().into_owned();
             // A subdirectory would hide its files from the flat table below.
             // `fs::metadata` follows symlinks, so a symlinked directory counts too.
+            if subdir == "platform"
+                && name == "bus"
+                && std::fs::metadata(entry.path()).unwrap().is_dir()
+            {
+                continue;
+            }
             assert!(
                 !std::fs::metadata(entry.path()).unwrap().is_dir(),
                 "src/{subdir}/{name}/ is a directory; extend guest_turn_window_audit and this guard"
