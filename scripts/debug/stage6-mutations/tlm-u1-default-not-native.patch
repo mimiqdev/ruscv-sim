@@ -1,6 +1,6 @@
---- a/src/machine/mod.rs
-+++ b/src/machine/mod.rs
-@@ -201,7 +201,7 @@
+--- a/src/machine/config.rs
++++ b/src/machine/config.rs
+@@ -276,7 +276,7 @@
              platform,
              // Machine composition default is `rv64imafdc` (contract D2).
              isa: IsaProfile::default(),

@@ -1,11 +1,11 @@
-diff --git i/src/csr/mod.rs w/src/csr/mod.rs
+diff --git i/src/csr/config.rs w/src/csr/config.rs
 index 51150bc..3d7ff07 100644
---- i/src/csr/mod.rs
-+++ w/src/csr/mod.rs
-@@ -273,11 +273,7 @@ impl CsrFile {
+--- i/src/csr/config.rs
++++ w/src/csr/config.rs
+@@ -1200,11 +1200,7 @@ impl CsrFile {
  
      /// The mask `mepc` and `sepc` apply to a written value (contract D5).
-     fn epc_mask(&self) -> u64 {
+     pub(super) fn epc_mask(&self) -> u64 {
 -        if self.epc_ialign32 {
 -            !0b11
 -        } else {

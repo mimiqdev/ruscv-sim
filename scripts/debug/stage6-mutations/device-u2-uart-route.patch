@@ -1,7 +1,7 @@
-diff --git a/src/platform/bus.rs b/src/platform/bus.rs
---- a/src/platform/bus.rs
-+++ b/src/platform/bus.rs
-@@ -1448,7 +1448,7 @@
+diff --git a/src/platform/bus/routing.rs b/src/platform/bus/routing.rs
+--- a/src/platform/bus/routing.rs
++++ b/src/platform/bus/routing.rs
+@@ -256,7 +256,7 @@
 
          // TLM route preserves external device targets for built-in UART and HTIF.
          if self.devices.is_some() {

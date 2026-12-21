@@ -1,8 +1,8 @@
-diff --git i/src/core/mod.rs w/src/core/mod.rs
+diff --git i/src/core/exec.rs w/src/core/exec.rs
 index f420136..0245445 100644
---- i/src/core/mod.rs
-+++ w/src/core/mod.rs
-@@ -1518,13 +1518,7 @@ impl RiscvCore {
+--- i/src/core/exec.rs
++++ w/src/core/exec.rs
+@@ -375,13 +375,7 @@ impl RiscvCore {
              return Ok((first_bits as u32, width.bytes() as u8));
          }
          let second_va = pc_before.wrapping_add(2);

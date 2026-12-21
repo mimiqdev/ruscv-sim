@@ -1,6 +1,6 @@
---- a/src/core/mod.rs
-+++ b/src/core/mod.rs
-@@ -1622,7 +1622,7 @@
+--- a/src/core/exec.rs
++++ b/src/core/exec.rs
+@@ -1018,7 +1018,7 @@
  
          if self
              .debug_word

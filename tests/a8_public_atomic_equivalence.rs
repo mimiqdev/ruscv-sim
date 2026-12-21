@@ -403,7 +403,9 @@ fn standard_facades_route_admitted_atomics_only_through_one_validated_envelope()
     // AMO opcode branch invokes only the Hart envelope dispatcher.  The
     // unported constructor's typed path remains an explicit compatibility
     // adapter, not a facade route.
-    let core = std::fs::read_to_string("src/core/mod.rs").unwrap();
+    let mut core = std::fs::read_to_string("src/core/mod.rs").unwrap();
+    core.push_str(&std::fs::read_to_string("src/core/config.rs").unwrap());
+    core.push_str(&std::fs::read_to_string("src/core/exec.rs").unwrap());
     let native = std::fs::read_to_string("src/executor/native.rs").unwrap();
     // Every non-test executor source file, so the construction count below
     // covers the whole module.
@@ -1171,7 +1173,7 @@ fn typed_adapter_is_not_mistaken_for_a_standard_facade_route() {
     // The compatibility path remains available, but the constructor itself
     // and its typed route are expressly labeled. The source-level guard above
     // proves the standard installation paths instead use their physical ports.
-    let source = std::fs::read_to_string("src/core/mod.rs").unwrap();
+    let source = std::fs::read_to_string("src/core/config.rs").unwrap();
     assert!(source.contains("Create a core over legacy typed `MemoryInterface` handles"));
     assert!(source.contains("labeled non-conforming adapter"));
 }

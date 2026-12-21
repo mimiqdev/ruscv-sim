@@ -1,7 +1,7 @@
-diff --git a/src/platform/bus.rs b/src/platform/bus.rs
---- a/src/platform/bus.rs
-+++ b/src/platform/bus.rs
-@@ -1775,12 +1775,8 @@
+diff --git a/src/platform/bus/routing.rs b/src/platform/bus/routing.rs
+--- a/src/platform/bus/routing.rs
++++ b/src/platform/bus/routing.rs
+@@ -811,12 +811,8 @@
              let offset = addr - self.uart_base;
 -            let transmitted = self
 -                .uart

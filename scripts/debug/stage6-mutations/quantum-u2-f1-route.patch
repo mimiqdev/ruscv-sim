@@ -1,7 +1,7 @@
-diff --git a/src/platform/bus.rs b/src/platform/bus.rs
---- a/src/platform/bus.rs
-+++ b/src/platform/bus.rs
-@@ -1444,7 +1444,6 @@
+diff --git a/src/platform/bus/routing.rs b/src/platform/bus/routing.rs
+--- a/src/platform/bus/routing.rs
++++ b/src/platform/bus/routing.rs
+@@ -252,7 +252,6 @@
          // quantum F1: Hart-origin access to a device window flushes local offset.
          if initiator == BlockingInitiator::Hart {
 -            self.ledger.flush_local_time(&mut self.clint);

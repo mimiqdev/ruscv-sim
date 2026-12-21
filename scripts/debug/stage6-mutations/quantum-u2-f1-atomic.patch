@@ -1,7 +1,7 @@
-diff --git a/src/platform/bus.rs b/src/platform/bus.rs
---- a/src/platform/bus.rs
-+++ b/src/platform/bus.rs
-@@ -1780,7 +1780,6 @@
+diff --git a/src/platform/bus/routing.rs b/src/platform/bus/routing.rs
+--- a/src/platform/bus/routing.rs
++++ b/src/platform/bus/routing.rs
+@@ -606,7 +606,6 @@
          let offset = descriptor.paddr - ap_base;
 
          // quantum F1: every atomic envelope is Hart-origin.
