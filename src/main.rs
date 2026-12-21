@@ -2,7 +2,8 @@
 //!
 //! For testing and debugging RISC-V simulator
 
-use clap::{Parser, Subcommand};
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use ruscv_sim::elf::LoadImage;
 use ruscv_sim::ext::rvv::{is_valid_vlen, RvvFeatures, RVV_DEFAULT_VLEN};
 use ruscv_sim::machine::{
@@ -16,8 +17,10 @@ use ruscv_sim::platform::{
 };
 use ruscv_sim::{
     load_and_run_file_with_debug_isa, load_and_run_file_with_isa,
-    load_and_run_image_with_config_and_stats, ExecutionResult, IsaProfile, MaxPagingMode,
-    PmpEntries, RemoteBitbangConfig, Transport, ZeroDelayRam,
+    load_and_run_image_with_checkpoint, load_and_run_image_with_config_and_stats,
+    load_and_run_restored_checkpoint, CheckpointRequest, CheckpointRunOutcome, CheckpointTrigger,
+    ExecutionResult, IsaProfile, MaxPagingMode, PmpEntries, RemoteBitbangConfig, RestoreHosts,
+    Transport, ZeroDelayRam,
 };
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -383,6 +386,30 @@ enum Commands {
         /// Requires `--transport native` and excludes `--rbb-port` / `--halted`.
         #[arg(long = "replay-inputs", value_name = "FILE")]
         replay_inputs: Option<PathBuf>,
+
+        /// Write an architectural checkpoint to `<FILE>` when a trigger fires.
+        /// Requires exactly one of `--checkpoint-at-vtime` or `--checkpoint-on-uart`,
+        /// and stops after writing with a report unless a continuation flag exists.
+        #[arg(long = "checkpoint-out", value_name = "FILE")]
+        checkpoint_out: Option<PathBuf>,
+
+        /// Fire the checkpoint request at the first inter-turn boundary whose
+        /// scheduling `virtual_time >= TICKS` (decimal or `0x` hex).
+        #[arg(long = "checkpoint-at-vtime", value_name = "TICKS", value_parser = parse_addr)]
+        checkpoint_at_vtime: Option<u64>,
+
+        /// Fire the checkpoint request when committed guest UART TX bytes contain
+        /// PATTERN. Supports `\n`, `\r`, `\t`, `\\`, `\0`, and `\xNN` escapes.
+        #[arg(long = "checkpoint-on-uart", value_name = "PATTERN")]
+        checkpoint_on_uart: Option<String>,
+
+        /// Restore a run from architectural checkpoint `<FILE>`. Replaces the image
+        /// input and accepts only host-binding/reporting flags (`--console`,
+        /// `--trace-mmio`, `--trace-mmio-filter`, `--warn-mmio`, `--log-commits`,
+        /// `--signature`, `--signature-granularity`, `--fast-path-stats`,
+        /// `--max-cycles`, `--verbose`).
+        #[arg(long, value_name = "FILE")]
+        restore: Option<PathBuf>,
     },
 }
 
@@ -499,8 +526,278 @@ fn parse_bool_flag_value(flag_label: &str, name: &str) -> Result<bool, String> {
     }
 }
 
+fn fail_arg(message: impl AsRef<str>) -> ! {
+    eprintln!("error: {}", message.as_ref());
+    std::process::exit(2);
+}
+
+/// Parses a `--checkpoint-on-uart` byte pattern, expanding common escapes.
+fn parse_uart_pattern(pattern: &str) -> Result<Vec<u8>, String> {
+    let bytes = pattern.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let Some(&escape) = bytes.get(i) else {
+            return Err("invalid --checkpoint-on-uart pattern: trailing backslash".into());
+        };
+        match escape {
+            b'\\' => out.push(b'\\'),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'0' => out.push(0),
+            b'x' => {
+                let Some(hi) = bytes.get(i + 1).and_then(|b| (*b as char).to_digit(16)) else {
+                    return Err(
+                        "invalid --checkpoint-on-uart pattern: \\x requires two hex digits".into(),
+                    );
+                };
+                let Some(lo) = bytes.get(i + 2).and_then(|b| (*b as char).to_digit(16)) else {
+                    return Err(
+                        "invalid --checkpoint-on-uart pattern: \\x requires two hex digits".into(),
+                    );
+                };
+                out.push(((hi << 4) | lo) as u8);
+                i += 2;
+            }
+            other => {
+                return Err(format!(
+                    "invalid --checkpoint-on-uart escape '\\{}': expected \\\\, \\n, \\r, \\t, \\0, or \\xNN",
+                    other as char
+                ));
+            }
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn host_uart_output(console: bool) -> Arc<dyn Fn(u8) + Send + Sync> {
+    if console {
+        Arc::new(|byte| {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(&[byte]);
+            let _ = out.flush();
+        })
+    } else {
+        Arc::new(|byte| print!("{}", byte as char))
+    }
+}
+
+fn spawn_console_uart_rx() -> std::sync::mpsc::Receiver<u8> {
+    const CONSOLE_RX_CHANNEL_CAPACITY: usize = 4096;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<u8>(CONSOLE_RX_CHANNEL_CAPACITY);
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = [0u8; 64];
+        while let Ok(n) = stdin.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            for &b in &buf[..n] {
+                if tx.send(b).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    rx
+}
+
+struct CliRunOutput {
+    result: ExecutionResult,
+    checkpoint_outcome: Option<CheckpointRunOutcome>,
+    checkpoint_requested: bool,
+    checkpoint_out: Option<PathBuf>,
+    restore_in: Option<PathBuf>,
+}
+
+impl CliRunOutput {
+    fn plain(result: ExecutionResult) -> Self {
+        Self {
+            result,
+            checkpoint_outcome: None,
+            checkpoint_requested: false,
+            checkpoint_out: None,
+            restore_in: None,
+        }
+    }
+}
+
+struct RestoreCliOptions {
+    restore: PathBuf,
+    max_cycles: Option<u64>,
+    log_commits: Option<PathBuf>,
+    verbose: bool,
+    console: bool,
+    signature: Option<PathBuf>,
+    fast_path_stats: Option<PathBuf>,
+    trace_mmio: Option<PathBuf>,
+    trace_mmio_filter: Option<String>,
+    warn_mmio: bool,
+}
+
+fn run_restore_cli(options: RestoreCliOptions) -> Result<CliRunOutput, String> {
+    let restore_path = options.restore;
+    let forbidden = [restore_path.as_path()];
+    for (flag, path) in [
+        ("--log-commits", options.log_commits.as_deref()),
+        ("--signature", options.signature.as_deref()),
+        ("--fast-path-stats", options.fast_path_stats.as_deref()),
+        ("--trace-mmio", options.trace_mmio.as_deref()),
+    ] {
+        if let Some(path) = path {
+            check_output_path_no_alias(flag, path, &forbidden).map_err(|e| e.to_string())?;
+        }
+    }
+    let trace_sink = if let Some(ref trace_path) = options.trace_mmio {
+        let trace_filter = match options.trace_mmio_filter.as_deref() {
+            Some(spec) => MmioTraceFilter::parse(spec)
+                .map_err(|e| format!("invalid --trace-mmio-filter: {e}"))?,
+            None => MmioTraceFilter::All,
+        };
+        let file = open_output_file_no_alias("--trace-mmio", trace_path, &forbidden)
+            .map_err(|e| e.to_string())?;
+        let sink = Arc::new(FileMmioTraceSink::from_file(file, trace_filter));
+        Some((trace_path.clone(), sink))
+    } else {
+        if options.trace_mmio_filter.is_some() {
+            return Err("--trace-mmio-filter requires --trace-mmio".to_string());
+        }
+        None
+    };
+    let uart_rx = options.console.then(spawn_console_uart_rx);
+    let hosts = RestoreHosts {
+        uart_output: Some(host_uart_output(options.console)),
+        htif_write: None,
+        mmio_trace: trace_sink
+            .as_ref()
+            .map(|(_, sink)| sink.clone() as Arc<dyn ruscv_sim::platform::MmioTraceSink>),
+        warn_mmio: options.warn_mmio,
+    };
+    let file = std::fs::File::open(&restore_path).map_err(|e| {
+        format!(
+            "Failed to open checkpoint '{}': {e}",
+            restore_path.display()
+        )
+    })?;
+    let run_result = load_and_run_restored_checkpoint(
+        std::io::BufReader::new(file),
+        hosts,
+        options.max_cycles,
+        options.log_commits.clone(),
+        options.verbose,
+        uart_rx,
+        options.fast_path_stats.clone(),
+    );
+    let trace_err = trace_sink.and_then(|(trace_path, sink)| {
+        sink.finish().err().map(|e| {
+            format!(
+                "Failed to write MMIO trace file '{}': {e}",
+                trace_path.display()
+            )
+        })
+    });
+    match (run_result, trace_err) {
+        (Ok((result, outcome)), None) => Ok(CliRunOutput {
+            result,
+            checkpoint_outcome: Some(outcome),
+            checkpoint_requested: false,
+            checkpoint_out: None,
+            restore_in: Some(restore_path),
+        }),
+        (Ok(_), Some(err)) => Err(err),
+        (Err(e), Some(err)) => Err(format!("Execution failed: {e}; {err}")),
+        (Err(e), None) => Err(format!("Execution failed: {e}")),
+    }
+}
+
+fn format_u64_list(values: &[u64]) -> String {
+    values
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn format_bool_list(values: &[bool]) -> String {
+    values
+        .iter()
+        .map(bool::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn finish_cli_run(output: CliRunOutput, signature: Option<(PathBuf, usize)>) -> ! {
+    if let Some((sig_path, granularity)) = signature {
+        let Some(bytes) = output.result.signature_data.as_ref() else {
+            eprintln!("Error: --signature requested, but no signature data was produced");
+            std::process::exit(1);
+        };
+        if let Err(err) = write_signature_file(&sig_path, bytes, granularity) {
+            eprintln!("Error: {err}");
+            std::process::exit(1);
+        }
+    }
+    print_result(&output.result);
+    if let Some(outcome) = &output.checkpoint_outcome {
+        if let Some(path) = &output.restore_in {
+            println!(
+                "Restore start: path={} virtual_time={} completed_turns={} virtualized={}",
+                path.display(),
+                outcome.restored_start_virtual_time.unwrap_or(0),
+                format_u64_list(
+                    outcome
+                        .restored_start_completed_turns
+                        .as_deref()
+                        .unwrap_or(&[])
+                ),
+                format_bool_list(outcome.restored_start_virtualized.as_deref().unwrap_or(&[])),
+            );
+            println!(
+                "Restore final: virtual_time={} completed_turns={} virtualized={}",
+                outcome.final_virtual_time,
+                format_u64_list(&outcome.final_completed_turns),
+                format_bool_list(&outcome.final_virtualized),
+            );
+        }
+        if let Some(summary) = &outcome.checkpoint {
+            println!(
+                "Checkpoint written: path={} virtual_time={} completed_turns={} deferral_steps={} bytes={} sha256={} virtualized={}",
+                output
+                    .checkpoint_out
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default(),
+                summary.virtual_time,
+                format_u64_list(&summary.completed_turns),
+                summary.deferral_steps,
+                summary.bytes_written,
+                summary.sha256,
+                format_bool_list(&outcome.final_virtualized),
+            );
+        } else if output.checkpoint_requested {
+            println!(
+                "Checkpoint not taken: requested checkpoint was not taken before the run ended"
+            );
+        }
+    }
+    std::process::exit(process_exit_code(&output.result));
+}
+
 fn main() {
-    let args = Args::parse();
+    let matches = Args::command().get_matches();
+    let args = match Args::from_arg_matches(&matches) {
+        Ok(args) => args,
+        Err(err) => err.exit(),
+    };
+    let run_matches = matches.subcommand_matches("run");
 
     match args.command {
         Commands::Run {
@@ -557,7 +854,177 @@ fn main() {
             fw_dynamic_info,
             record_inputs,
             replay_inputs,
+            checkpoint_out,
+            checkpoint_at_vtime,
+            checkpoint_on_uart,
+            restore,
         } => {
+            if let Some(restore_path) = restore {
+                let explicit = |name: &str| {
+                    run_matches
+                        .is_some_and(|m| m.value_source(name) == Some(ValueSource::CommandLine))
+                };
+                if elf.is_some() {
+                    fail_arg("--restore does not accept a positional ELF input");
+                }
+                if explicit("board") {
+                    fail_arg("--restore does not accept --board");
+                }
+                if bootrom.is_some() || boot_flash.is_some() || boot_straps.is_some() {
+                    fail_arg("--restore does not accept --bootrom, --boot-flash, or --boot-straps");
+                }
+                if tohost.is_some() {
+                    fail_arg("--restore does not accept --tohost");
+                }
+                if rbb_port.is_some() || halted {
+                    fail_arg("--restore cannot be combined with --rbb-port or --halted");
+                }
+                if record_inputs.is_some() {
+                    fail_arg("--restore cannot be combined with --record-inputs");
+                }
+                if replay_inputs.is_some() {
+                    fail_arg("--restore cannot be combined with --replay-inputs");
+                }
+                if checkpoint_out.is_some()
+                    || checkpoint_at_vtime.is_some()
+                    || checkpoint_on_uart.is_some()
+                {
+                    fail_arg("--restore cannot be combined with checkpoint flags");
+                }
+                if transport == TransportArg::Tlm {
+                    fail_arg("--restore cannot use --transport tlm (TLM is not checkpointable)");
+                }
+                if explicit("transport") {
+                    fail_arg("--restore does not accept --transport");
+                }
+                if explicit("isa") {
+                    fail_arg("--restore does not accept --isa");
+                }
+                if explicit("cpus") {
+                    fail_arg("--restore does not accept --cpus");
+                }
+                if direct_mem {
+                    fail_arg("--restore does not accept --dmi");
+                }
+                if quantum.is_some() {
+                    fail_arg("--restore does not accept --quantum");
+                }
+                if ram_size.is_some() {
+                    fail_arg("--restore does not accept --ram-size");
+                }
+                if dtb.is_some() || dtb_addr.is_some() {
+                    fail_arg("--restore does not accept --dtb or --dtb-addr");
+                }
+                if kernel.is_some() || kernel_addr.is_some() {
+                    fail_arg("--restore does not accept --kernel or --kernel-addr");
+                }
+                if initrd.is_some() || initrd_addr.is_some() {
+                    fail_arg("--restore does not accept --initrd or --initrd-addr");
+                }
+                if raw || load_addr.is_some() {
+                    fail_arg("--restore does not accept --raw or --load-addr");
+                }
+                if disk.is_some() || disk_ro {
+                    fail_arg("--restore does not accept --disk or --disk-ro");
+                }
+                if rvv || vlen.is_some() || zvbb || zvfhmin {
+                    fail_arg("--restore does not accept RVV flags");
+                }
+                if max_paging.is_some()
+                    || pmp_entries.is_some()
+                    || pointer_masking.is_some()
+                    || svinval.is_some()
+                    || svnapot.is_some()
+                    || svade.is_some()
+                    || svadu.is_some()
+                    || ssstateen.is_some()
+                    || sscofpmf.is_some()
+                    || hypervisor.is_some()
+                {
+                    fail_arg("--restore does not accept ISA capability flags");
+                }
+                if smp_slice.is_some() {
+                    fail_arg("--restore does not accept --smp-slice");
+                }
+                if boot_a2.is_some() || fw_dynamic_info {
+                    fail_arg("--restore does not accept --boot-a2 or --fw-dynamic-info");
+                }
+                if signature_granularity.is_some() && signature.is_none() {
+                    fail_arg("--signature-granularity requires --signature");
+                }
+                let effective_sig_granularity = signature_granularity.unwrap_or(8);
+                if !matches!(effective_sig_granularity, 1 | 2 | 4 | 8 | 16) {
+                    fail_arg(format!(
+                        "invalid signature granularity '{effective_sig_granularity}': expected 1, 2, 4, 8, or 16"
+                    ));
+                }
+                let output = match run_restore_cli(RestoreCliOptions {
+                    restore: restore_path,
+                    max_cycles,
+                    log_commits,
+                    verbose,
+                    console,
+                    signature: signature.clone(),
+                    fast_path_stats,
+                    trace_mmio,
+                    trace_mmio_filter,
+                    warn_mmio,
+                }) {
+                    Ok(output) => output,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                finish_cli_run(output, signature.map(|p| (p, effective_sig_granularity)));
+            }
+
+            if checkpoint_out.is_some()
+                || checkpoint_at_vtime.is_some()
+                || checkpoint_on_uart.is_some()
+            {
+                if checkpoint_out.is_none() {
+                    fail_arg(
+                        "--checkpoint-at-vtime and --checkpoint-on-uart require --checkpoint-out",
+                    );
+                }
+                match (checkpoint_at_vtime.is_some(), checkpoint_on_uart.is_some()) {
+                    (false, false) => fail_arg(
+                        "--checkpoint-out requires exactly one of --checkpoint-at-vtime or --checkpoint-on-uart",
+                    ),
+                    (true, true) => fail_arg(
+                        "--checkpoint-at-vtime and --checkpoint-on-uart cannot be used together",
+                    ),
+                    _ => {}
+                }
+                if record_inputs.is_some() {
+                    fail_arg("--checkpoint-out cannot be combined with --record-inputs");
+                }
+                if replay_inputs.is_some() {
+                    fail_arg("--checkpoint-out cannot be combined with --replay-inputs");
+                }
+                if rbb_port.is_some() || halted {
+                    fail_arg("--checkpoint-out cannot be combined with --rbb-port or --halted");
+                }
+                if transport == TransportArg::Tlm {
+                    fail_arg(
+                        "--checkpoint-out cannot be combined with --transport tlm (TLM is not checkpointable)",
+                    );
+                }
+            }
+            let checkpoint_trigger = if checkpoint_out.is_some() {
+                match (checkpoint_at_vtime, checkpoint_on_uart.as_deref()) {
+                    (Some(target), None) => Some(CheckpointTrigger::virtual_time(target)),
+                    (None, Some(pattern)) => match parse_uart_pattern(pattern) {
+                        Ok(bytes) => Some(CheckpointTrigger::uart_pattern(bytes)),
+                        Err(error) => fail_arg(error),
+                    },
+                    _ => unreachable!("checkpoint trigger combination validated above"),
+                }
+            } else {
+                None
+            };
+
             if board == BoardArg::RuscvVirt {
                 if elf.is_none() {
                     eprintln!("error: ELF_FILE is required for --board ruscv-virt");
@@ -780,25 +1247,13 @@ fn main() {
                     fw_dynamic_info,
                     record_inputs,
                     replay_inputs,
+                    signature: signature.clone(),
+                    checkpoint_out,
+                    checkpoint_trigger,
                 },
             ) {
-                Ok(result) => {
-                    if let Some(ref sig_path) = signature {
-                        let Some(ref bytes) = result.signature_data else {
-                            eprintln!(
-                                "Error: --signature requested, but no signature data was produced"
-                            );
-                            std::process::exit(1);
-                        };
-                        if let Err(err) =
-                            write_signature_file(sig_path, bytes, effective_sig_granularity)
-                        {
-                            eprintln!("Error: {err}");
-                            std::process::exit(1);
-                        }
-                    }
-                    print_result(&result);
-                    std::process::exit(process_exit_code(&result));
+                Ok(output) => {
+                    finish_cli_run(output, signature.map(|p| (p, effective_sig_granularity)))
                 }
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -861,6 +1316,9 @@ struct RunOptions {
     fw_dynamic_info: bool,
     record_inputs: Option<PathBuf>,
     replay_inputs: Option<PathBuf>,
+    signature: Option<PathBuf>,
+    checkpoint_out: Option<PathBuf>,
+    checkpoint_trigger: Option<CheckpointTrigger>,
 }
 
 /// Computes a 4 KiB-aligned high-RAM placement address for a boot blob of
@@ -920,38 +1378,35 @@ fn default_free_high_blob_addr(
 fn run_elf(
     elf_path: Option<&std::path::Path>,
     options: RunOptions,
-) -> Result<ExecutionResult, String> {
-    let cli_forbidden_inputs: Vec<PathBuf> =
-        if options.record_inputs.is_some() || options.trace_mmio.is_some() {
-            let mut paths = Vec::new();
-            if let Some(p) = elf_path {
-                paths.push(p.to_path_buf());
-            }
-            if let Some(ref p) = options.bootrom {
-                paths.push(p.clone());
-            }
-            if let Some(ref p) = options.boot_flash {
-                paths.push(p.clone());
-            }
-            if let Some(ref p) = options.dtb {
-                paths.push(p.clone());
-            }
-            if let Some(ref p) = options.initrd {
-                paths.push(p.clone());
-            }
-            if let Some(ref p) = options.kernel {
-                paths.push(p.clone());
-            }
-            if let Some(ref p) = options.disk {
-                paths.push(p.clone());
-            }
-            if let Some(ref p) = options.replay_inputs {
-                paths.push(p.clone());
-            }
-            paths
-        } else {
-            Vec::new()
-        };
+) -> Result<CliRunOutput, String> {
+    let cli_forbidden_inputs: Vec<PathBuf> = {
+        let mut paths = Vec::new();
+        if let Some(p) = elf_path {
+            paths.push(p.to_path_buf());
+        }
+        if let Some(ref p) = options.bootrom {
+            paths.push(p.clone());
+        }
+        if let Some(ref p) = options.boot_flash {
+            paths.push(p.clone());
+        }
+        if let Some(ref p) = options.dtb {
+            paths.push(p.clone());
+        }
+        if let Some(ref p) = options.initrd {
+            paths.push(p.clone());
+        }
+        if let Some(ref p) = options.kernel {
+            paths.push(p.clone());
+        }
+        if let Some(ref p) = options.disk {
+            paths.push(p.clone());
+        }
+        if let Some(ref p) = options.replay_inputs {
+            paths.push(p.clone());
+        }
+        paths
+    };
     if !cli_forbidden_inputs.is_empty() {
         let input_paths: Vec<&std::path::Path> = cli_forbidden_inputs
             .iter()
@@ -960,15 +1415,47 @@ fn run_elf(
         if let Some(ref record_path) = options.record_inputs {
             check_record_path_no_alias(record_path, &input_paths).map_err(|e| e.to_string())?;
         }
-        if let Some(ref trace_path) = options.trace_mmio {
-            check_output_path_no_alias("--trace-mmio", trace_path, &input_paths)
-                .map_err(|e| e.to_string())?;
+    }
+    if let Some(ref trace_path) = options.trace_mmio {
+        let mut trace_forbidden = cli_forbidden_inputs.clone();
+        if let Some(ref checkpoint_path) = options.checkpoint_out {
+            trace_forbidden.push(checkpoint_path.clone());
         }
+        let trace_paths: Vec<&std::path::Path> = trace_forbidden
+            .iter()
+            .map(std::path::PathBuf::as_path)
+            .collect();
+        check_output_path_no_alias("--trace-mmio", trace_path, &trace_paths)
+            .map_err(|e| e.to_string())?;
     }
     if let (Some(ref record_path), Some(ref trace_path)) =
         (&options.record_inputs, &options.trace_mmio)
     {
         check_output_path_no_alias("--trace-mmio", trace_path, &[record_path.as_path()])
+            .map_err(|e| e.to_string())?;
+    }
+    let checkpoint_forbidden: Vec<PathBuf> = {
+        let mut paths = cli_forbidden_inputs.clone();
+        for path in [
+            &options.record_inputs,
+            &options.trace_mmio,
+            &options.log_commits,
+            &options.signature,
+            &options.fast_path_stats,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            paths.push(path.clone());
+        }
+        paths
+    };
+    if let Some(ref checkpoint_path) = options.checkpoint_out {
+        let refs: Vec<&std::path::Path> = checkpoint_forbidden
+            .iter()
+            .map(std::path::PathBuf::as_path)
+            .collect();
+        check_output_path_no_alias("--checkpoint-out", checkpoint_path, &refs)
             .map_err(|e| e.to_string())?;
     }
     let has_boot_options = options.ram_size.is_some()
@@ -1004,6 +1491,7 @@ fn run_elf(
         && !options.fw_dynamic_info
         && options.record_inputs.is_none()
         && options.replay_inputs.is_none()
+        && options.checkpoint_out.is_none()
     {
         let path = elf_path
             .ok_or_else(|| "ELF_FILE is required for --board ruscv-virt".to_string())?
@@ -1028,6 +1516,7 @@ fn run_elf(
                 options.isa,
             ),
         }
+        .map(CliRunOutput::plain)
         .map_err(|e| format!("Execution failed: {}", e));
     }
 
@@ -1130,15 +1619,7 @@ fn run_elf(
         }
         None
     };
-    if options.console {
-        config.uart_output = Some(Arc::new(|byte| {
-            let mut out = std::io::stdout().lock();
-            let _ = out.write_all(&[byte]);
-            let _ = out.flush();
-        }));
-    } else {
-        config.uart_output = Some(Arc::new(|byte| print!("{}", byte as char)));
-    }
+    config.uart_output = Some(host_uart_output(options.console));
     if options.transport == TransportArg::Tlm {
         config.transport = Transport::tlm(Arc::new(ZeroDelayRam::new()));
         config.dmi = options.direct_mem;
@@ -1301,42 +1782,39 @@ fn run_elf(
         }
     }
 
-    const CONSOLE_RX_CHANNEL_CAPACITY: usize = 4096;
-    let uart_rx = if options.console {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<u8>(CONSOLE_RX_CHANNEL_CAPACITY);
-        std::thread::spawn(move || {
-            let mut stdin = std::io::stdin().lock();
-            let mut buf = [0u8; 64];
-            while let Ok(n) = stdin.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                for &b in &buf[..n] {
-                    if tx.send(b).is_err() {
-                        return;
-                    }
-                }
-            }
-        });
-        Some(rx)
-    } else {
-        None
-    };
+    let uart_rx = options.console.then(spawn_console_uart_rx);
 
     let debug = options
         .rbb_port
         .map(|port| RemoteBitbangConfig::listen(port).halted(options.halted));
-    let run_result = load_and_run_image_with_config_and_stats(
-        image,
-        config,
-        options.max_cycles,
-        options.tohost,
-        options.log_commits,
-        options.verbose,
-        debug,
-        uart_rx,
-        options.fast_path_stats,
-    );
+    let checkpoint_request = options.checkpoint_trigger.map(CheckpointRequest::new);
+    let run_result = if let Some(request) = checkpoint_request {
+        load_and_run_image_with_checkpoint(
+            image,
+            config,
+            request,
+            options.max_cycles,
+            options.tohost,
+            options.log_commits,
+            options.verbose,
+            uart_rx,
+            options.fast_path_stats,
+        )
+        .map(|(result, outcome)| (result, Some(outcome)))
+    } else {
+        load_and_run_image_with_config_and_stats(
+            image,
+            config,
+            options.max_cycles,
+            options.tohost,
+            options.log_commits,
+            options.verbose,
+            debug,
+            uart_rx,
+            options.fast_path_stats,
+        )
+        .map(|result| (result, None))
+    };
     let trace_err = trace_sink.and_then(|(trace_path, sink)| {
         sink.finish().err().map(|e| {
             format!(
@@ -1346,9 +1824,35 @@ fn run_elf(
         })
     });
     match (run_result, trace_err) {
+        (Ok((result, outcome)), None) => {
+            if let (Some(checkpoint_path), Some(outcome)) =
+                (options.checkpoint_out.as_ref(), outcome.as_ref())
+            {
+                if let Some(bytes) = outcome.checkpoint_bytes.as_ref() {
+                    let refs: Vec<&std::path::Path> = checkpoint_forbidden
+                        .iter()
+                        .map(std::path::PathBuf::as_path)
+                        .collect();
+                    check_output_path_no_alias("--checkpoint-out", checkpoint_path, &refs)
+                        .map_err(|e| e.to_string())?;
+                    write_checkpoint_atomically(checkpoint_path, bytes).map_err(|e| {
+                        format!(
+                            "Failed to write checkpoint '{}': {e}",
+                            checkpoint_path.display()
+                        )
+                    })?;
+                }
+            }
+            Ok(CliRunOutput {
+                result,
+                checkpoint_outcome: outcome,
+                checkpoint_requested: options.checkpoint_out.is_some(),
+                checkpoint_out: options.checkpoint_out,
+                restore_in: None,
+            })
+        }
         (Ok(_), Some(err)) => Err(err),
         (Err(e), Some(err)) => Err(format!("Execution failed: {e}; {err}")),
-        (Ok(result), None) => Ok(result),
         (Err(e), None) => Err(format!("Execution failed: {e}")),
     }
 }
@@ -1453,6 +1957,62 @@ fn print_result(result: &ExecutionResult) {
     println!("=====================================");
 }
 
+/// Writes a checkpoint so that a failure never leaves a partial file at
+/// `path` (ADR-0007 §9): the bytes go to a sibling temporary file, which is
+/// synced and then renamed over `path`. The temporary file is removed on
+/// failure. Renaming replaces the directory entry, so even a symlink or hard
+/// link at `path` cannot cause an input artifact to be overwritten.
+fn write_checkpoint_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?;
+    // Find a temporary name this call creates itself (`create_new`), retrying
+    // on collision, so cleanup can never remove a file owned by someone else.
+    let mut created = None;
+    for attempt in 0u32..64 {
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".tmp-{}-{attempt}", std::process::id()));
+        let tmp_path = parent.join(tmp_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => {
+                created = Some((tmp_path, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let (tmp_path, mut file) = created.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "no free temporary checkpoint name",
+        )
+    })?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)
+    })();
+    if result.is_err() {
+        // Only the temporary file this call created is removed.
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    result
+}
+
 /// quantum D10: the single `Quantum:` report line, or `None` when the run has
 /// no quantum fact so the stdout stays byte-identical.
 fn quantum_report_line(quantum: &Option<ruscv_sim::machine::QuantumFacts>) -> Option<String> {
@@ -1474,6 +2034,66 @@ fn quantum_report_line(quantum: &Option<ruscv_sim::machine::QuantumFacts>) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_write_leaves_no_partial_or_temp_file_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        // The destination is a non-empty directory, so the final rename fails
+        // after the bytes were written to the temporary sibling.
+        let dest = dir.path().join("ckpt");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join("keep"), b"x").unwrap();
+        assert!(write_checkpoint_atomically(&dest, b"checkpoint-bytes").is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("ckpt")]);
+        assert_eq!(std::fs::read(dest.join("keep")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn checkpoint_write_never_removes_a_colliding_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("ckpt");
+        let pid = std::process::id();
+        // Someone else already owns candidate temporary names (both the bare
+        // `.ckpt.tmp-<pid>` and the first numbered one).
+        let foreign: Vec<String> = vec![format!(".ckpt.tmp-{pid}"), format!(".ckpt.tmp-{pid}-0")];
+        for name in &foreign {
+            std::fs::write(dir.path().join(name), b"foreign").unwrap();
+        }
+        // Make the write fail after a temporary file is created, so cleanup runs.
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join("keep"), b"x").unwrap();
+        assert!(write_checkpoint_atomically(&dest, b"checkpoint-bytes").is_err());
+        for name in &foreign {
+            assert_eq!(
+                std::fs::read(dir.path().join(name)).unwrap(),
+                b"foreign",
+                "{name}"
+            );
+        }
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        let mut expected = foreign.clone();
+        expected.push("ckpt".into());
+        expected.sort();
+        assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn checkpoint_write_replaces_existing_file_only_when_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("ckpt");
+        std::fs::write(&dest, b"old").unwrap();
+        write_checkpoint_atomically(&dest, b"new-checkpoint").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new-checkpoint");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     fn result(exit_code: u32, timed_out: bool, error: Option<&str>) -> ExecutionResult {
         ExecutionResult {

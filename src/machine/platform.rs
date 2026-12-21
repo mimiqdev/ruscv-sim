@@ -746,6 +746,12 @@ impl Platform {
         Ok(None)
     }
 
+    /// Test-only: queue a Platform event between turns.
+    #[cfg(test)]
+    pub(super) fn push_event_for_test(&self, event: PlatformEvent) {
+        self.events.lock().expect("Platform event lock").push(event);
+    }
+
     /// True when the queued Platform events buffer is empty.
     pub(super) fn events_empty(&self) -> Result<bool, MachineError> {
         Ok(self

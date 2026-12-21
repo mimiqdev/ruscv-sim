@@ -986,6 +986,18 @@ impl Machine {
         }
         self.request_quiesce()?;
         let report = self.try_drain()?;
+        // ADR-0007 §4 condition 3: events the drain returned were queued for
+        // return at this boundary. Capture would consume them without saving
+        // them, so the boundary is ineligible: hand them to the caller for
+        // normal delivery and defer to the next boundary.
+        if !report.events.is_empty() {
+            self.resume()?;
+            request.mark_deferred();
+            return Ok(CheckpointProgress::Deferred {
+                report,
+                reason: "drain returned queued Platform events at boundary".into(),
+            });
+        }
         match capture_checkpoint(self, request.trigger().clone(), request.deferral_steps()) {
             Ok((bytes, summary)) => {
                 writer.write_all(&bytes).map_err(|error| {
