@@ -1628,53 +1628,61 @@ fn parse_restore_plan(
         }
     }
 
-    // Exact section tag set and scheduler/core/extension section decoding.
-    let mut expected_tags: HashSet<String> = HashSet::new();
-    expected_tags.insert(RAM_SECTION_TAG.into());
-    expected_tags.insert(LR_WATCH_SECTION_TAG.into());
-    expected_tags.insert(SCHEDULER_SECTION_TAG.into());
-    if board_rom.is_some() {
-        expected_tags.insert(BOARD_BOOT_ROM_SECTION_TAG.into());
-    }
-    if board_flash.is_some() {
-        expected_tags.insert(BOARD_BOOT_FLASH_SECTION_TAG.into());
-    }
+    // Exact canonical section sequence (ADR-0007 §7.2): the same order
+    // `capture_checkpoint` emits. Unknown tags, missing tags, and reordered
+    // sections all fail closed, so `checkpoint(restore(C))` stays canonical.
+    let mut expected_order: Vec<String> = vec![RAM_SECTION_TAG.into(), LR_WATCH_SECTION_TAG.into()];
     match platform {
         PlatformKind::Native => {
-            expected_tags.insert(CLINT_SECTION_TAG.into());
-            expected_tags.insert(PLIC_SECTION_TAG.into());
-            expected_tags.insert(HTIF_SECTION_TAG.into());
+            expected_order.push(CLINT_SECTION_TAG.into());
+            expected_order.push(PLIC_SECTION_TAG.into());
+            expected_order.push(HTIF_SECTION_TAG.into());
+            for (base, name, _) in &device_entries {
+                expected_order.push(format!("device.{base:016x}.{name}"));
+            }
         }
         PlatformKind::Flat => {
-            expected_tags.insert(FLAT_SECTION_TAG.into());
+            expected_order.push(FLAT_SECTION_TAG.into());
         }
     }
-    for (base, name, _) in &device_entries {
-        expected_tags.insert(format!("device.{base:016x}.{name}"));
+    if board_rom.is_some() {
+        expected_order.push(BOARD_BOOT_ROM_SECTION_TAG.into());
     }
+    if board_flash.is_some() {
+        expected_order.push(BOARD_BOOT_FLASH_SECTION_TAG.into());
+    }
+    expected_order.push(SCHEDULER_SECTION_TAG.into());
     for hart_id in 0..rec.num_harts {
-        expected_tags.insert(format!("core.{hart_id}"));
+        expected_order.push(format!("core.{hart_id}"));
         for record in &rec.extensions {
-            expected_tags.insert(format!(
+            expected_order.push(format!(
                 "extension.{hart_id}.{}@{}",
                 record.name, record.version
             ));
         }
     }
+    let expected_tags: HashSet<&str> = expected_order.iter().map(String::as_str).collect();
     for section in sections {
-        if !expected_tags.contains(&section.tag) {
+        if !expected_tags.contains(section.tag.as_str()) {
             return Err(checkpoint_error(format!(
                 "unknown checkpoint section '{}'",
                 section.tag
             )));
         }
     }
-    for tag in &expected_tags {
+    for tag in &expected_order {
         if !by_tag.contains_key(tag.as_str()) {
             return Err(checkpoint_error(format!(
                 "missing checkpoint section '{tag}'"
             )));
         }
+    }
+    if sections
+        .iter()
+        .map(|section| section.tag.as_str())
+        .ne(expected_order.iter().map(String::as_str))
+    {
+        return Err(checkpoint_error("non-canonical checkpoint section order"));
     }
     let scheduler_section = find(SCHEDULER_SECTION_TAG).expect("checked present");
     if scheduler_section.schema_version != MACHINE_SCHEDULER_SCHEMA_VERSION {

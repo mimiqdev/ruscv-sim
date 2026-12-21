@@ -775,6 +775,50 @@ fn restore_fail_closed_for_every_corruption_class() {
     let missing = rebuild_container(&missing_header, &missing_payload);
     assert!(restore_error(&missing).contains("missing checkpoint section"));
 
+    // Extra unknown section appended to an otherwise complete container.
+    let extra_bytes = vec![0xA5u8; 16];
+    let extra_sha: String = test_sha256(&extra_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mut extra_section_header = header.clone();
+    extra_section_header["sections"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "tag": "unknown.extra",
+            "schema_version": 1,
+            "length": extra_bytes.len() as u64,
+            "sha256": extra_sha,
+        }));
+    let mut extra_section_payload = payload.clone();
+    extra_section_payload.extend_from_slice(&extra_bytes);
+    let extra_section = rebuild_container(&extra_section_header, &extra_section_payload);
+    let message = restore_error(&extra_section);
+    assert!(
+        message.contains("unknown checkpoint section 'unknown.extra'"),
+        "{message}"
+    );
+
+    // Reordered sections (both table entries and payloads swapped, all
+    // digests valid) are non-canonical and must fail closed.
+    let len0 = header["sections"][0]["length"].as_u64().unwrap() as usize;
+    let len1 = header["sections"][1]["length"].as_u64().unwrap() as usize;
+    let mut reordered_header = header.clone();
+    reordered_header["sections"]
+        .as_array_mut()
+        .unwrap()
+        .swap(0, 1);
+    let mut reordered_payload = payload[len0..len0 + len1].to_vec();
+    reordered_payload.extend_from_slice(&payload[..len0]);
+    reordered_payload.extend_from_slice(&payload[len0 + len1..]);
+    let reordered = rebuild_container(&reordered_header, &reordered_payload);
+    let message = restore_error(&reordered);
+    assert!(
+        message.contains("non-canonical checkpoint section order"),
+        "{message}"
+    );
+
     // Invalid container magic.
     let mut bad_magic = valid.clone();
     bad_magic[0] ^= 0x01;
