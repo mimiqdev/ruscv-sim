@@ -1990,21 +1990,42 @@ fn write_checkpoint_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io:
     let file_name = path
         .file_name()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?;
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(file_name);
-    tmp_name.push(format!(".tmp-{}", std::process::id()));
-    let tmp_path = parent.join(tmp_name);
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
+    // Find a temporary name this call creates itself (`create_new`), retrying
+    // on collision, so cleanup can never remove a file owned by someone else.
+    let mut created = None;
+    for attempt in 0u32..64 {
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".tmp-{}-{attempt}", std::process::id()));
+        let tmp_path = parent.join(tmp_name);
+        match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&tmp_path)?;
+            .open(&tmp_path)
+        {
+            Ok(file) => {
+                created = Some((tmp_path, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let (tmp_path, mut file) = created.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "no free temporary checkpoint name",
+        )
+    })?;
+    let result = (|| {
         file.write_all(bytes)?;
         file.flush()?;
         file.sync_all()?;
+        drop(file);
         std::fs::rename(&tmp_path, path)
     })();
     if result.is_err() {
+        // Only the temporary file this call created is removed.
         let _ = std::fs::remove_file(&tmp_path);
     }
     result
@@ -2029,6 +2050,39 @@ mod tests {
             .collect();
         assert_eq!(leftovers, vec![std::ffi::OsString::from("ckpt")]);
         assert_eq!(std::fs::read(dest.join("keep")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn checkpoint_write_never_removes_a_colliding_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("ckpt");
+        let pid = std::process::id();
+        // Someone else already owns candidate temporary names (both the bare
+        // `.ckpt.tmp-<pid>` and the first numbered one).
+        let foreign: Vec<String> = vec![format!(".ckpt.tmp-{pid}"), format!(".ckpt.tmp-{pid}-0")];
+        for name in &foreign {
+            std::fs::write(dir.path().join(name), b"foreign").unwrap();
+        }
+        // Make the write fail after a temporary file is created, so cleanup runs.
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join("keep"), b"x").unwrap();
+        assert!(write_checkpoint_atomically(&dest, b"checkpoint-bytes").is_err());
+        for name in &foreign {
+            assert_eq!(
+                std::fs::read(dir.path().join(name)).unwrap(),
+                b"foreign",
+                "{name}"
+            );
+        }
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        let mut expected = foreign.clone();
+        expected.push("ckpt".into());
+        expected.sort();
+        assert_eq!(names, expected);
     }
 
     #[test]
