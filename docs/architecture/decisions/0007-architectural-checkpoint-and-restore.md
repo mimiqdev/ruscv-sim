@@ -24,10 +24,10 @@ After Milestones 1–8, `ruscv-sim` boots unmodified OpenSBI v1.9 and 4-hart Lin
 | D1 | A checkpoint captures **architectural and Platform state only**. Derived caches are never captured; a restore rebuilds them cold. Host bindings are never captured; a restore rebinds them. (§3) |
 | D2 | A checkpoint may be taken only at a **checkpoint-eligible `DrainComplete` boundary** (§4). A request that lands elsewhere is deferred deterministically to the next eligible boundary. |
 | D3 | Each layer **owns the encoding of its own state** through plain snapshot data types defined in that layer. The Machine composes them. No layer reaches into another, and the dependency directions of ADR-0003 and `tests/repo_policy.rs` are unchanged. (§5) |
-| D4 | A restore **constructs a fresh Machine from the checkpoint's recorded effective configuration**, then installs the captured state over it. It never patches a running Machine. (§6) |
+| D4 | A restore **constructs a fresh Machine from the checkpoint's canonical effective-configuration record**, then installs the captured state over it. It never patches a running Machine. Milestone 9 restores only built-in boards and in-tree extensions, identified by stable IDs. (§6) |
 | D5 | The format is a **versioned, self-describing, canonical, digest-bound container**. Unknown versions, unknown sections, missing sections, and digest mismatches fail closed. There is no cross-version migration in Milestone 9. (§7) |
 | D6 | **Determinism contract:** continuing from a restored checkpoint is observably byte-identical to the uninterrupted run, and checkpoint encoding is idempotent. (§8) |
-| D7 | Unsupported compositions (TLM transport, external C-ABI/callback devices, an attached debugger, active record/replay, a device or extension without a snapshot implementation) **fail closed** with a dedicated error rather than producing a partial checkpoint. (§9) |
+| D7 | Unsupported compositions (TLM transport, external C-ABI/callback devices, a custom `BoardDescriptor` or caller-defined `IsaExtension`, an attached debugger, active record/replay, a device or extension without a snapshot implementation) **fail closed** with a dedicated error rather than producing a partial checkpoint. (§9) |
 
 ## 3. State classification (D1)
 
@@ -39,13 +39,14 @@ Every piece of mutable state reachable from an installed Machine belongs to exac
 
 - `CoreState`: `pc`, `regs` (with `x0` captured as `0` and validated as `0` on restore), `privilege`, `virtualized`, `fpr`, `fcsr`, and the complete `CsrFile` storage, including PMP bank, counters, `mcountinhibit`, `Sscofpmf` overflow state, `stimecmp`/`vstimecmp`, `htimedelta`, `H`-extension and `Smstateen` state, and any CSR capability overrides that were applied at construction;
 - `reservation` (the LR reservation record), so an `SC` after restore succeeds or fails exactly as it would have;
+- `RiscvCore` execution state held outside `CoreState`, most importantly `wfi_wait` (a retired WFI whose wake sample is still pending). Losing it would make a restored Hart fetch instead of returning `Waiting`, changing scheduling and time;
 - the immutable `hart_id` (validated, not restored, since it is construction identity);
 - `HartLifecycle` (`Running`/`Parked`), `reset_pc`, `completed_turns`, `retired_instructions`, and the `dm_haltreq` latch;
 - every installed extension's per-hart `ExtensionState` (for example the RVV register file, `vtype`, `vl`, `vstart`), through the hook defined in §5.2.
 
-`CoreState::branch_taken` and `CoreState::instruction_length` are step-transient. At an eligible boundary they hold their between-step values; the checkpoint asserts that rather than storing them.
+`CoreState::branch_taken` and `CoreState::instruction_length` are step-transient. At an eligible boundary they hold their between-step values; the checkpoint asserts that rather than storing them. The same applies to the other non-`CoreState` fields of `RiscvCore`: `memory_journal`, `gpr_destinations`, and `debug_word` must be empty at an eligible boundary. `HartDebug` must show the Hart outside Debug Mode (§9). Construction-time fields (ISA profile, decoder, port wiring, `base_addr`, `verbose`, `smp_mode`) come from the effective configuration (§6.1), not from a state section. The §10 classification test covers every `RiscvCore` field, not only `CoreState`.
 
-**Machine scheduler (`Installed`):** `active_hart_cursor`, `slice_turns_completed`, `consecutive_idle_jumps_without_turn`, the virtual deadline currently in force, the Machine `generation`, and the effective boot handoff (`boot_regs`, `boot_a2`, Hart 0 reset vector) that a later warm or watchdog reset re-applies.
+**Machine scheduler (`Installed`):** `active_hart_cursor`, `slice_turns_completed`, `consecutive_idle_jumps_without_turn`, the virtual deadline currently in force, and the effective boot handoff (`boot_regs`, `boot_a2`, Hart 0 reset vector) that a later warm or watchdog reset re-applies.
 
 **Platform (`SystemBus` and devices):**
 
@@ -65,7 +66,11 @@ Every piece of mutable state reachable from an installed Machine belongs to exac
 
 A derived structure that cannot be rebuilt from captured state is, by definition, misclassified hidden state. That is a defect to be fixed in the owning layer, not a reason to capture the cache.
 
-### 3.3 Host bindings: rebound, never captured
+### 3.3 Lifecycle identity: never captured
+
+The admission `generation` (owned by `Admission` in [`src/machine/admission.rs`](../../../src/machine/admission.rs), advanced on install and reset) identifies a Machine incarnation, not guest state. It is not part of any state section. A restore allocates a fresh generation (§5.4), and §8.2 idempotence is therefore unaffected by it. The checkpoint header may record the source generation as non-semantic diagnostic metadata that is excluded from every equivalence comparison.
+
+### 3.4 Host bindings: rebound, never captured
 
 Console stdin/stdout, `uart_sink`, `htif_write_callback`, `syscon_callback`, `platform_event_sink`, `MmioTraceSink` and `--warn-mmio`, commit-log writers, signature output paths, host file paths, and the RBB/OpenOCD socket. The restoring caller supplies them again. Their absence or presence must not change architectural behavior. Only host-observable output (what bytes arrive and where) may differ.
 
@@ -79,7 +84,18 @@ A checkpoint is legal only when **all** of the following hold:
 4. no device holds host-side work it has not yet committed to captured state (in the current design, DMA engines and VirtIO requests complete synchronously within a turn, so this is a validation, not a new mechanism);
 5. the Machine is not in a failed or uncertain state (`MachineStatus::failed == false`, `uncertain == false`).
 
-A checkpoint request is sampled only at the boundaries where ADR-0004 already samples control requests. If the boundary that satisfies the request's trigger is not eligible, the Machine defers the checkpoint to the next eligible boundary. Because boundaries and their eligibility are deterministic functions of captured state and admitted inputs, the deferral is itself deterministic. The checkpoint records the `virtual_time`, per-hart `completed_turns`, and the trigger that produced it.
+### 4.1 Pending-request state machine
+
+A checkpoint request is owned by the Runner (CLI driver or Rust API caller), never by a Hart or device, and moves through these states:
+
+1. **Armed.** The trigger is registered. The Runner evaluates it only **between** returned `MachineTurn` / `step_round` / fast-batch results, after it has fully consumed that result's events and boundary facts. It is never evaluated during a turn, during a fast batch, or while a boundary receipt is being delivered. A fast batch is not cut short by a UART trigger. For a vtime trigger the Runner may bound batches with the existing virtual deadline (`set_virtual_deadline`), which is not observable because fast batches and single steps are architecturally equivalent (ADR-0005).
+2. **Fired.** The trigger is satisfied at the first such inter-turn point: `virtual_time >= T` for `--checkpoint-at-vtime`, or the pattern completes within committed TX bytes for `--checkpoint-on-uart`. The Runner admits no further turn and calls `request_quiesce()` followed by `try_drain()`. Because the Runner is between turns, no work is in flight, and `try_drain()` succeeds without running guest code. The Runner delivers the `DrainReport` events exactly as it would deliver them at that point in a run without a checkpoint.
+3. **Eligibility check.** At `DrainComplete` the Machine evaluates §4 conditions 2–5. If they hold, it writes the checkpoint (§5.4), and the request is **done**.
+4. **Deferred.** If they do not hold, the Runner calls `resume()`, admits exactly one more turn (or round), and returns to step 2. It never skips a turn and never drops an event.
+
+A request issued on a Machine that is already in `DrainComplete` goes straight to step 3.
+
+**Drain transparency.** On the native transport with quantum `0`, a `request_quiesce` / `try_drain` / `resume` cycle at an inter-turn point must not change any architectural, Platform, or observable state: `acknowledge_drain`'s local-time commit moves no time when the local offset is `0` (always the case without a quantum), any quantum-ledger bookkeeping it touches (anchor, sync count) must be unobservable on that route, and the drained events are delivered unchanged. §10 must prove it: a run that drains and resumes at every boundary is byte-identical to one that never drains. This property, together with boundaries and eligibility being deterministic functions of captured state and admitted inputs, makes the deferral deterministic. The checkpoint records the `virtual_time`, per-hart `completed_turns`, the trigger, and the number of deferral steps taken.
 
 Triggers in Milestone 9 are:
 
@@ -121,10 +137,10 @@ Every in-tree extension with per-hart state (including RVV 1.0 and any `rva23` s
 A restore:
 
 1. reads and fully validates the container (§7) before allocating guest RAM;
-2. rebuilds the effective `MachineConfig` from the checkpoint header. Architectural configuration (board, ISA profile and capabilities, VLEN, paging mode, PMP entries, hart count, `smp_slice_turns`, `max_consecutive_idle_jumps`, secondary reset policy, tick period, RAM base/size, tohost/fromhost addresses, `BootRom`/`BootFlash`/straps digests) comes **only** from the checkpoint. A caller-supplied value that conflicts with it is a hard error, not an override;
+2. rebuilds the effective `MachineConfig` from the checkpoint's **canonical effective-configuration record** (§6.4). Every construction-affecting value comes **only** from that record. A caller-supplied value that conflicts with it is a hard error, not an override;
 3. constructs the Machine exactly as POR construction would, including all derived structures in their empty state;
 4. installs each layer's snapshot into its freshly constructed owner;
-5. rebinds host bindings supplied by the caller (§3.3);
+5. rebinds host bindings supplied by the caller (§3.4);
 6. returns the Machine in `DrainComplete`.
 
 No step may run guest instructions, advance time, deliver interrupts, or emit Platform events.
@@ -135,7 +151,24 @@ A restored Machine does not need the original ELF or raw image: RAM already hold
 
 ### 6.3 Disk backends
 
-The checkpoint embeds the disk contents. On restore, the disk is materialized as `VirtioBlkBackend::Memory` by default, so a restored run never writes to the host file the original run used. The restore never needs that file; if a later run still holds it open, it can no longer corrupt the restored run. Persisting a restored run's disk back to a host file is excluded from Milestone 9 (§12).
+The checkpoint embeds the disk contents and the VirtIO `read_only` policy, and a restore reapplies that policy unchanged. On restore, the disk is materialized as `VirtioBlkBackend::Memory` by default, so a restored run never writes to the host file the original run used. The restore never needs that file; if a later run still holds it open, it can no longer corrupt the restored run. Persisting a restored run's disk back to a host file is excluded from Milestone 9 (§12).
+
+### 6.4 Effective-configuration record and reconstructible compositions
+
+The header carries one canonical record of every `MachineConfig` value that affects construction. It is validated in full before construction. At minimum, the record holds:
+
+- **Platform and transport:** `platform` and `transport` (must be native), `dmi`, and `quantum` (must be `0`).
+- **Board:** the built-in board ID (`ruscv-virt` or `ruscv-ref-soc`), `boot_straps`, and the `BootRom`/`BootFlash` digests.
+- **Harts and scheduling:** `num_harts`, `smp_slice_turns`, `max_consecutive_idle_jumps`, the secondary-hart reset policy, `warm_reboot_on_syscon_reset`, and the tick period.
+- **Memory map:** RAM base and size, and the tohost/fromhost addresses.
+- **ISA:** the ISA profile and the **resolved** value of every capability override (`max_paging_mode`, `pmp_entries`, `pointer_masking`, `svinval`, `svnapot`, `svade`, `svadu`, `ssstateen`, `sscofpmf`, `hypervisor`, RVV enablement, VLEN, `Zvbb`, `Zvfhmin`), plus `allow_unbounded_native_extensions`.
+- **Extensions:** the ordered list of installed extensions as stable in-tree extension IDs, each with its schema version.
+- **Boot:** the boot handoff registers, `boot_a2`, and the boot blob manifest digest.
+- **VirtIO:** presence, capacity, and `read_only`.
+
+"Resolved" means the value after profile defaults are applied, so a checkpoint does not depend on how a later build chooses defaults.
+
+A `BoardDescriptor` holds device factories as runtime closures ([`src/platform/board.rs`](../../../src/platform/board.rs)), and `MachineConfig::extensions` holds caller-supplied `IsaExtension` objects. Neither can be rebuilt from a file. Milestone 9 therefore supports checkpoint and restore only for the two **built-in** boards and for **in-tree** extensions, each resolved by stable ID through a constructor table in the machine layer. A custom `BoardDescriptor` (any board whose ID is not built in, or a built-in ID whose registrations differ from the built-in descriptor) and any extension without an in-tree ID fail closed **at checkpoint time** (§9). A caller-provided constructor registry for custom boards and extensions is a later extension of this ADR (§12).
 
 ## 7. Format (D5)
 
@@ -172,7 +205,7 @@ Let `R` be a native run from POR with a fixed configuration and fixed admitted i
    - signature output;
    - per-hart `completed_turns` and `retired_instructions`, `virtual_time`, and `mtime` at every later boundary;
    - the final architectural state digest (the same snapshot types, encoded canonically).
-2. **Idempotence.** `checkpoint(restore(C))`, taken immediately with no further execution, is byte-identical to `C`, except for the header field that records the trigger.
+2. **Idempotence.** `checkpoint(restore(C))`, taken immediately with no further execution, is byte-identical to `C`, except for the non-semantic header metadata (trigger, deferral count, source generation, §§3.3 and 4.1), which is excluded from the comparison.
 3. **Cache independence.** Restoring `C` into a process whose other Machines have warm caches, or after a different prior history in the same process, does not change `R'`.
 4. **No-checkpoint transparency.** A run that requests no checkpoint is unchanged in every observable by this ADR, including throughput (§11).
 
@@ -183,6 +216,7 @@ The fast-vs-single-step equivalence of ADR-0005 still holds across a restore: a 
 Checkpoint and restore return a dedicated `MachineError` variant naming the reason, and write no partial file, when:
 
 - the transport is `Transport::Tlm` (with or without DMI or a nonzero quantum), or a `DevicePath`/C-ABI-attached external device is present;
+- the board is not a built-in board with its built-in registrations, or an installed extension has no stable in-tree ID (§6.4);
 - an RBB debug server is attached, the Machine was started `--halted`, or any hart is in Debug Mode;
 - `--record-inputs` or `--replay-inputs` is active (combining checkpoint with record/replay is excluded from Milestone 9, §12);
 - any installed `ExtensionState` or `MmioDevice` keeps the default "not checkpointable" hook;
@@ -196,8 +230,8 @@ A restore additionally fails closed on any format, digest, version, or configura
 
 | Level | Required proof |
 | --- | --- |
-| Component | <ul><li>A round trip of every snapshot type.</li><li>A classification test that fails when a field is added to `CoreState`, `CsrFile` storage, `HartSlot`, `Installed`, `SystemBus`, or a built-in device without a capture/derived/host-binding decision.</li><li>Fail-closed tests for every §9 rule and every §7 corruption class: truncated file, flipped section byte, wrong trailer, unknown section, unknown version, configuration conflict.</li><li>Idempotence (§8.2).</li></ul> |
-| Public ELF path | <ul><li>Bare-metal ELFs on `ruscv-virt` (`N = 1` and `N = 4`) and `ruscv-ref-soc`, covering timer interrupts across `B`, a pending PLIC claim across `B`, a live LR reservation across `B` (both own-hart `SC` and remote-hart invalidation), RVV with nonzero `vstart`, `V = 1` guest execution under `H`, a watchdog armed across `B`, and a VirtIO request issued after `B`.</li><li>Each runs uninterrupted and checkpointed at several `B`, then compares per §8.1.</li><li>A sweep that checkpoints at every eligible boundary of one short SMP program.</li></ul> |
+| Component | <ul><li>A round trip of every snapshot type.</li><li>A classification test that fails when a field is added to `CoreState`, `CsrFile` storage, `HartSlot`, `Installed`, `SystemBus`, or a built-in device without a capture/derived/host-binding decision.</li><li>Fail-closed tests for every §9 rule and every §7 corruption class: truncated file, flipped section byte, wrong trailer, unknown section, unknown version, configuration conflict.</li><li>Idempotence (§8.2).</li><li>Fail-closed checkpoint of a custom board and of a caller-defined extension.</li><li>§4.1 requests while already drained, requests whose trigger fires inside a fast batch, and drain transparency (drain and resume at every boundary leaves the run byte-identical).</li></ul> |
+| Public ELF path | <ul><li>Bare-metal ELFs on `ruscv-virt` (`N = 1` and `N = 4`) and `ruscv-ref-soc`, covering a Hart in WFI across `B` (it must stay `Waiting` until the same interrupt wakes it), timer interrupts across `B`, a pending PLIC claim across `B`, a live LR reservation across `B` (both own-hart `SC` and remote-hart invalidation), RVV with nonzero `vstart`, `V = 1` guest execution under `H`, a watchdog armed across `B`, and a VirtIO request issued after `B`.</li><li>Each runs uninterrupted and checkpointed at several `B`, then compares per §8.1.</li><li>A sweep that checkpoints at every eligible boundary of one short SMP program.</li></ul> |
 | Real OS | <ul><li>4-hart Linux 6.12 on `ruscv-virt` and on `ruscv-ref-soc`: checkpoint at the shell prompt (`--checkpoint-on-uart`), restore, run a scripted workload, and compare with an uninterrupted run per §8.1.</li><li>KVM guest checkpointed with `V = 1` active.</li><li>Record the boot-to-shell wall time saved.</li></ul> |
 | ACT4 | No change expected. ACT4 runs without checkpointing, and 1,228/1,228 non-regression is required. |
 
@@ -210,6 +244,7 @@ A run without checkpoint requests must stay within the existing paired-benchmark
 - Incremental, differential, or copy-on-write checkpoints, and compression.
 - Cross-version format migration.
 - Checkpointing TLM/SystemC compositions and C-ABI checkpoint entry points.
+- Custom `BoardDescriptor` instances and caller-defined `IsaExtension`s (a later milestone may add a caller-provided constructor registry keyed by stable ID and schema version).
 - Combining checkpoint/restore with `--record-inputs` / `--replay-inputs` (a later milestone may bind a replay stream to a checkpoint digest and resume it mid-stream).
 - Checkpointing with a debugger attached, and reverse execution.
 - Persisting a restored run's disk to a host file.
