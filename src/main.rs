@@ -1957,24 +1957,6 @@ fn print_result(result: &ExecutionResult) {
     println!("=====================================");
 }
 
-/// quantum D10: the single `Quantum:` report line, or `None` when the run has
-/// no quantum fact so the stdout stays byte-identical.
-fn quantum_report_line(quantum: &Option<ruscv_sim::machine::QuantumFacts>) -> Option<String> {
-    quantum.as_ref().map(|quantum| {
-        format!(
-            "Quantum:    {} ticks, {} syncs, latency bound {} ticks{}",
-            quantum.ticks,
-            quantum.syncs,
-            quantum.interrupt_latency_bound_ticks,
-            if quantum.reduced_accuracy {
-                " (reduced accuracy)"
-            } else {
-                ""
-            }
-        )
-    })
-}
-
 /// Writes a checkpoint so that a failure never leaves a partial file at
 /// `path` (ADR-0007 §9): the bytes go to a sibling temporary file, which is
 /// synced and then renamed over `path`. The temporary file is removed on
@@ -2029,6 +2011,24 @@ fn write_checkpoint_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io:
         let _ = std::fs::remove_file(&tmp_path);
     }
     result
+}
+
+/// quantum D10: the single `Quantum:` report line, or `None` when the run has
+/// no quantum fact so the stdout stays byte-identical.
+fn quantum_report_line(quantum: &Option<ruscv_sim::machine::QuantumFacts>) -> Option<String> {
+    quantum.as_ref().map(|quantum| {
+        format!(
+            "Quantum:    {} ticks, {} syncs, latency bound {} ticks{}",
+            quantum.ticks,
+            quantum.syncs,
+            quantum.interrupt_latency_bound_ticks,
+            if quantum.reduced_accuracy {
+                " (reduced accuracy)"
+            } else {
+                ""
+            }
+        )
+    })
 }
 
 #[cfg(test)]
