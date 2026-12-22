@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "kind": "aia-on-vs-off-recorded-not-gated",
-  "candidate_head_sha": "237212467b3d0772dd5205e5a9462807ee8583ce",
-  "candidate_bin": "/data/Workspace/t3ws/worktrees/ruscv-sim/t3-b8c6613c-f978fe4ed4abe6f8/target/release/ruscv-sim",
+  "candidate_head_sha": "2f53c7b5d86d57ff4f389f52690e07a87eb6c52f",
+  "candidate_bin": "target/release/ruscv-sim",
   "dirty_tree": false,
   "host": {
     "hostname": "WorkOmarchy",
@@ -13,7 +13,7 @@
     "workload": "4-hart Linux 6.12.120 boot-to-poweroff (OpenSBI v1.9 fw_jump.bin + Alpine linux-lts Image + BusyBox initramfs printing === RUSCV-AIA-BENCH-READY ===, evaluating /proc/cpuinfo, and powering off)",
     "common_args": [
       "--raw",
-      "/data/Workspace/t3ws/worktrees/ruscv-sim/t3-b8c6613c-f978fe4ed4abe6f8/target/tmp/aia-bench/opensbi-1.9-rv-bin/share/opensbi/lp64/generic/firmware/fw_jump.bin",
+      "target/perfab/gate/aia-bench/opensbi-1.9-rv-bin/share/opensbi/lp64/generic/firmware/fw_jump.bin",
       "--cpus",
       "4",
       "--smp-slice",
@@ -25,9 +25,9 @@
       "--dtb-addr",
       "0x87000000",
       "--kernel",
-      "/data/Workspace/t3ws/worktrees/ruscv-sim/t3-b8c6613c-f978fe4ed4abe6f8/target/tmp/aia-bench/Image",
+      "target/perfab/gate/aia-bench/Image",
       "--initrd",
-      "/data/Workspace/t3ws/worktrees/ruscv-sim/t3-b8c6613c-f978fe4ed4abe6f8/target/tmp/aia-bench/initramfs.cpio.gz",
+      "target/perfab/gate/aia-bench/initramfs.cpio.gz",
       "--initrd-addr",
       "0x85000000",
       "--console",
@@ -47,76 +47,76 @@
   "trials": {
     "aia_off": [
       {
-        "wall_s": 22.7177994690137,
+        "wall_s": 15.28594636399066,
         "cycles": 390674219,
-        "turns_per_s": 17196833.67805347,
+        "turns_per_s": 25557738.441390667,
         "exit_code": 0,
-        "log": "target/tmp/aia-bench/logs/aia_off_0.log"
+        "log": "target/perfab/gate/aia-bench/logs/aia_off_0.log"
       },
       {
-        "wall_s": 22.665582332992926,
+        "wall_s": 15.431053217034787,
         "cycles": 390674219,
-        "turns_per_s": 17236451.870522603,
+        "turns_per_s": 25317404.684258584,
         "exit_code": 0,
-        "log": "target/tmp/aia-bench/logs/aia_off_1.log"
+        "log": "target/perfab/gate/aia-bench/logs/aia_off_1.log"
       },
       {
-        "wall_s": 22.578996199008543,
+        "wall_s": 15.563447799009737,
         "cycles": 390674219,
-        "turns_per_s": 17302550.368344307,
+        "turns_per_s": 25102035.490160324,
         "exit_code": 0,
-        "log": "target/tmp/aia-bench/logs/aia_off_2.log"
+        "log": "target/perfab/gate/aia-bench/logs/aia_off_2.log"
       },
       {
-        "wall_s": 22.82709298102418,
+        "wall_s": 15.482988320989534,
         "cycles": 390674219,
-        "turns_per_s": 17114497.204035643,
+        "turns_per_s": 25232481.669600043,
         "exit_code": 0,
-        "log": "target/tmp/aia-bench/logs/aia_off_3.log"
+        "log": "target/perfab/gate/aia-bench/logs/aia_off_3.log"
       },
       {
-        "wall_s": 22.799611349008046,
+        "wall_s": 16.26379271497717,
         "cycles": 390674219,
-        "turns_per_s": 17135126.253676128,
+        "turns_per_s": 24021101.7101953,
         "exit_code": 0,
-        "log": "target/tmp/aia-bench/logs/aia_off_4.log"
+        "log": "target/perfab/gate/aia-bench/logs/aia_off_4.log"
       }
     ],
     "aia_on": [
       {
-        "wall_s": 16.17708598903846,
+        "wall_s": 15.852791793993674,
         "cycles": 397720049,
-        "turns_per_s": 24585395.000650536,
+        "turns_per_s": 25088328.552368212,
         "exit_code": 0,
-        "log": "target/tmp/aia-bench/logs/aia_on_0.log"
+        "log": "target/perfab/gate/aia-bench/logs/aia_on_0.log"
       },
       {
-        "wall_s": 16.092747011047322,
+        "wall_s": 15.966042595973704,
         "cycles": 397720049,
-        "turns_per_s": 24714242.305988766,
+        "turns_per_s": 24910371.28388324,
         "exit_code": 0,
-        "log": "target/tmp/aia-bench/logs/aia_on_1.log"
+        "log": "target/perfab/gate/aia-bench/logs/aia_on_1.log"
       },
       {
-        "wall_s": 16.062203232955653,
+        "wall_s": 16.194742016959935,
         "cycles": 397720049,
-        "turns_per_s": 24761238.743634947,
+        "turns_per_s": 24558591.21333874,
         "exit_code": 0,
-        "log": "target/tmp/aia-bench/logs/aia_on_2.log"
+        "log": "target/perfab/gate/aia-bench/logs/aia_on_2.log"
       },
       {
-        "wall_s": 16.194133323966525,
+        "wall_s": 16.318690182990395,
         "cycles": 397720049,
-        "turns_per_s": 24559514.303330686,
+        "turns_per_s": 24372057.103857458,
         "exit_code": 0,
-        "log": "target/tmp/aia-bench/logs/aia_on_3.log"
+        "log": "target/perfab/gate/aia-bench/logs/aia_on_3.log"
       },
       {
-        "wall_s": 15.87294455501251,
+        "wall_s": 16.53222715703305,
         "cycles": 397720049,
-        "turns_per_s": 25056475.6666024,
+        "turns_per_s": 24057257.695664078,
         "exit_code": 0,
-        "log": "target/tmp/aia-bench/logs/aia_on_4.log"
+        "log": "target/perfab/gate/aia-bench/logs/aia_on_4.log"
       }
     ]
   },
@@ -131,15 +131,15 @@
     "cycle_spread": 0,
     "wall_s": {
       "n": 5,
-      "median": 22.7177994690137,
-      "min": 22.578996199008543,
-      "max": 22.82709298102418
+      "median": 15.482988320989534,
+      "min": 15.28594636399066,
+      "max": 16.26379271497717
     },
     "turns_per_s": {
       "n": 5,
-      "median": 17196833.67805347,
-      "min": 17114497.204035643,
-      "max": 17302550.368344307
+      "median": 25232481.669600043,
+      "min": 24021101.7101953,
+      "max": 25557738.441390667
     }
   },
   "aia_on": {
@@ -153,18 +153,18 @@
     "cycle_spread": 0,
     "wall_s": {
       "n": 5,
-      "median": 16.092747011047322,
-      "min": 15.87294455501251,
-      "max": 16.194133323966525
+      "median": 16.194742016959935,
+      "min": 15.852791793993674,
+      "max": 16.53222715703305
     },
     "turns_per_s": {
       "n": 5,
-      "median": 24714242.305988766,
-      "min": 24559514.303330686,
-      "max": 25056475.6666024
+      "median": 24558591.21333874,
+      "min": 24057257.695664078,
+      "max": 25088328.552368212
     }
   },
-  "aia_on_vs_off_turns_per_s_ratio": 1.4371391134362708,
-  "aia_on_vs_off_wall_ratio": 0.7083761362097275,
+  "aia_on_vs_off_turns_per_s_ratio": 0.9732927396882566,
+  "aia_on_vs_off_wall_ratio": 1.0459700466870152,
   "gated": false
 }
