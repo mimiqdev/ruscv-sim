@@ -394,3 +394,64 @@ fn test_plic_context_boundary() {
     let claimed = plic.claim_interrupt(3);
     assert_eq!(claimed, 1);
 }
+
+/// The word-wise scan must pick the same source as a scan of every ID in
+/// order: highest priority above the floor, smallest ID on a tie.
+#[test]
+fn test_plic_scan_matches_per_source_reference() {
+    // xorshift64: fixed seed, so a failure reproduces.
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for num_sources in [1u32, 2, 31, 32, 33, 64, 100, 1023, 1024] {
+        for round in 0..64 {
+            let mut plic = Plic::new(0x0C00_0000, num_sources, 1);
+            // Alternate sparse and dense pending/enable patterns.
+            let sparse = round % 2 == 0;
+            for irq in 0..num_sources {
+                plic.write_priority(irq, (next() % 8) as u32);
+                if next() % if sparse { 40 } else { 2 } == 0 {
+                    plic.trigger_interrupt(irq);
+                }
+            }
+            for word in 0..32 {
+                plic.write_enable(0, word, next() as u32);
+            }
+            // Out-of-range and source-0 pending bits must never be selected.
+            if let Some(last) = plic.pending.last_mut() {
+                if num_sources % 32 != 0 {
+                    *last |= u32::MAX << (num_sources % 32);
+                }
+            }
+            plic.pending[0] |= 1;
+            plic.contexts[0].enabled[0] |= 1;
+            let threshold = (next() % 8) as u32;
+            plic.write_threshold(0, threshold);
+
+            let reference = |floor: u32| {
+                let (mut best, mut best_priority) = (0, floor);
+                for irq in 1..num_sources {
+                    let priority = plic.read_priority(irq);
+                    if plic.is_pending(irq)
+                        && plic.contexts[0].is_enabled(irq)
+                        && priority > best_priority
+                    {
+                        (best, best_priority) = (irq, priority);
+                    }
+                }
+                best
+            };
+            let label = format!("sources {num_sources} round {round} threshold {threshold}");
+            assert_eq!(
+                plic.find_highest_priority_interrupt(0),
+                reference(threshold),
+                "{label}"
+            );
+            assert_eq!(plic.highest_enabled_pending(0), reference(0), "{label}");
+        }
+    }
+}

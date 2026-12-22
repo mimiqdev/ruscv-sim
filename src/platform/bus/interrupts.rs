@@ -21,6 +21,17 @@ impl InterruptController {
         }
     }
 
+    /// True when no level of `source` can change controller state now, so the
+    /// caller need not compute it: the PLIC gateway holds an in-service or
+    /// already pending source. An APLIC always takes the level.
+    #[inline]
+    pub(super) fn ignores_source_level(&self, source: u32) -> bool {
+        match self {
+            Self::Plic(plic) => plic.is_in_service(source) || plic.is_pending(source),
+            Self::Aplic(_) => false,
+        }
+    }
+
     /// "Source `source` now has level `level`" input.
     pub(super) fn apply_source_level(&mut self, source: u32, level: bool) {
         match self {

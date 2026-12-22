@@ -1371,7 +1371,10 @@ impl SystemBus {
     /// Samples one source wire level into the controller without draining MSIs.
     fn reconcile_plic_source_level(&mut self, source_id: u32) {
         let num_sources = self.interrupts.num_sources();
-        if source_id == 0 || source_id >= num_sources {
+        if source_id == 0
+            || source_id >= num_sources
+            || self.interrupts.ignores_source_level(source_id)
+        {
             return;
         }
         let level = self.plic_source_effective_level(source_id);
