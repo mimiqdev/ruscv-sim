@@ -103,6 +103,8 @@ impl Platform {
         extensions: Option<&crate::ext::ExtensionRegistry>,
         reset_kind: ResetKind,
     ) -> Result<Self, MachineError> {
+        // ADR-0008 §9 fail-closed rules run before any guest RAM is allocated.
+        super::config::validate_aia_config(config)?;
         // Validate built-in `ruscv-ref-soc` fixed ADR-0006 §6.2 contract and
         // ensure scheduler and `CrgSyscon` reset policy never diverge.
         if config.board.is_ruscv_ref_soc() {

@@ -242,6 +242,13 @@ pub struct MachineConfig {
     /// CSRs, and traps. When `None`, defaults to [`IsaProfile::default_hypervisor`]
     /// (`true` for `Rva23S64`, `false` otherwise).
     pub hypervisor: Option<bool>,
+    /// Advanced Interrupt Architecture selection (ADR-0008 §3). Defaults to
+    /// [`AiaMode::None`], which keeps the PLIC and every pre-AIA observable
+    /// unchanged.
+    pub aia: AiaMode,
+    /// Number of guest interrupt files per Hart (`GEILEN`), `0..=7` (default
+    /// `0`). A non-zero value requires [`AiaMode::AplicImsic`] and `H`.
+    pub geilen: u8,
     /// Declarative board descriptor (defaults to built-in `ruscv-virt`).
     ///
     /// Custom boards reject `Transport::Tlm` and `PlatformKind::Flat` with
@@ -270,6 +277,51 @@ pub struct MachineConfig {
     /// Optional deterministic input replay source path (ADR-0006 §6.3.3).
     pub replay_inputs: Option<std::path::PathBuf>,
 }
+/// Fail-closed AIA composition rules (ADR-0008 §9).
+///
+/// Runs before any guest RAM is allocated. AIA supports only the built-in
+/// `ruscv-virt` board on the native transport, and a non-zero `GEILEN`
+/// requires the IMSIC selection, the `H` extension, and `GEILEN <= 7`.
+pub(crate) fn validate_aia_config(config: &MachineConfig) -> Result<(), MachineError> {
+    if config.aia == AiaMode::None {
+        if config.geilen != 0 {
+            return Err(MachineError::UnsupportedAia(
+                "GEILEN > 0 requires AIA mode aplic-imsic".into(),
+            ));
+        }
+        return Ok(());
+    }
+    if config.platform != PlatformKind::Native || !config.transport.is_native() {
+        return Err(MachineError::UnsupportedAia(
+            "AIA requires Transport::Native and PlatformKind::Native (TLM and Flat are unsupported)"
+                .into(),
+        ));
+    }
+    if !config.board.is_ruscv_virt() {
+        return Err(MachineError::UnsupportedAia(format!(
+            "AIA supports only the built-in ruscv-virt board, not '{}'",
+            config.board.id()
+        )));
+    }
+    if config.geilen > 7 {
+        return Err(MachineError::UnsupportedAia(format!(
+            "GEILEN {} is outside the supported range 0..=7",
+            config.geilen
+        )));
+    }
+    if config.geilen > 0 && config.aia != AiaMode::AplicImsic {
+        return Err(MachineError::UnsupportedAia(
+            "GEILEN > 0 requires AIA mode aplic-imsic".into(),
+        ));
+    }
+    if config.geilen > 0 && !config.effective_hypervisor() {
+        return Err(MachineError::UnsupportedAia(
+            "GEILEN > 0 requires the H extension".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl MachineConfig {
     pub fn new(platform: PlatformKind) -> Self {
         Self {
@@ -302,6 +354,8 @@ impl MachineConfig {
             ssstateen: None,
             sscofpmf: None,
             hypervisor: None,
+            aia: AiaMode::None,
+            geilen: 0,
             board: BoardDescriptor::ruscv_virt(),
             max_consecutive_idle_jumps: NonZeroU64::MIN,
             mmio_trace: None,
@@ -445,6 +499,18 @@ impl MachineConfig {
     /// Explicitly enables or disables `H` (Hypervisor 1.0).
     pub fn with_hypervisor(mut self, enabled: bool) -> Self {
         self.hypervisor = Some(enabled);
+        self
+    }
+
+    /// Selects the Advanced Interrupt Architecture mode (ADR-0008 §3).
+    pub fn with_aia(mut self, mode: AiaMode) -> Self {
+        self.aia = mode;
+        self
+    }
+
+    /// Sets `GEILEN`, the number of guest interrupt files per Hart (`0..=7`).
+    pub fn with_geilen(mut self, geilen: u8) -> Self {
+        self.geilen = geilen;
         self
     }
 
@@ -610,6 +676,8 @@ pub enum MachineError {
     Debug(String),
     #[error("replay error: {0}")]
     Replay(String),
+    #[error("unsupported AIA configuration: {0}")]
+    UnsupportedAia(String),
     #[error("checkpoint/restore refused: {0}")]
     Checkpoint(String),
     #[error(transparent)]

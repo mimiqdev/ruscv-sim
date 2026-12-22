@@ -73,6 +73,7 @@ impl Installed {
         image: Arc<LoadImage>,
         reset_kind: ResetKind,
     ) -> Result<Self, MachineError> {
+        super::config::validate_aia_config(config)?;
         if config.isa != IsaProfile::Rva23S64
             && (config.svade == Some(true) || config.svadu == Some(true))
         {

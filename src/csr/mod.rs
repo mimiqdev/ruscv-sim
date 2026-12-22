@@ -26,6 +26,7 @@ pub enum CsrError {
 
 mod access;
 mod addrs;
+mod aia;
 mod config;
 mod snapshot;
 mod storage;
@@ -44,6 +45,7 @@ pub use addrs::{
 use addrs::{
     MACHINE_LINE_BITS, SATP_ASID_MASK, SEIP_BIT, SSIP_BIT, STIP_BIT, VSEI_BIT, VSSI_BIT, VSTI_BIT,
 };
+pub use aia::AiaMode;
 pub(crate) use storage::PmpBank;
 pub use storage::{CsrAccess, CsrPermission, CsrSideEffects};
 use storage::{CsrCapabilityOverrides, CsrStorage};

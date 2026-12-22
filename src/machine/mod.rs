@@ -26,6 +26,7 @@ pub use replay::{
 use crate::blocking::{DeviceTargets, TickPeriod, Transport};
 use crate::core::observation::{HartTransition, ObservationSink};
 use crate::core::{CoreState, RiscvCore, StepOutcome};
+pub use crate::csr::AiaMode;
 use crate::elf::LoadImage;
 pub use crate::isa::{InvalidPmpEntriesError, IsaProfile, MaxPagingMode, PmpEntries};
 pub use crate::memory::MAX_SMP_HARTS;
