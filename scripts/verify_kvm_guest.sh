@@ -21,7 +21,10 @@ BOOT_CACHE_DIR="${RUSCV_LINUX_BOOT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/ruscv-
 KVM_CACHE_DIR="${RUSCV_LINUX_KVM_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/ruscv-sim/linux-kvm}"
 VERIFY_LOG=""
 KEEP_LOG=""
+VALIDATE_TRACE=""
 SELF_TEST=0
+AIA_MODE="none"
+AIA_GUESTS=""
 MAX_CYCLES="${RUSCV_KVM_MAX_CYCLES:-4000000000}"
 
 while (($# > 0)); do
@@ -30,8 +33,20 @@ while (($# > 0)); do
             VERIFY_LOG="${2:?--verify-log requires a file path}"
             shift 2
             ;;
+        --validate-trace)
+            VALIDATE_TRACE="${2:?--validate-trace requires a trace file path}"
+            shift 2
+            ;;
         --keep-log)
             KEEP_LOG="${2:?--keep-log requires a file path}"
+            shift 2
+            ;;
+        --aia)
+            AIA_MODE="${2:?--aia requires none or aplic-imsic}"
+            shift 2
+            ;;
+        --aia-guests)
+            AIA_GUESTS="${2:?--aia-guests requires a count 0..=7}"
             shift 2
             ;;
         --self-test)
@@ -40,7 +55,14 @@ while (($# > 0)); do
             ;;
         -h|--help)
             cat <<'USAGE'
-Usage: scripts/verify_kvm_guest.sh [--verify-log FILE] [--keep-log FILE] [--self-test]
+Usage: scripts/verify_kvm_guest.sh [--aia none|aplic-imsic] [--aia-guests N]
+                                  [--verify-log FILE [--validate-trace FILE]]
+                                  [--keep-log FILE] [--self-test]
+
+  --aia none          Default: PLIC 1.0.0 host/guest AIA off (unchanged).
+  --aia aplic-imsic   Opt-in AIA mode: KVM host on APLIC + IMSIC with hardware
+                      guest interrupt files (--aia-guests N, default 1).
+                      N=0 is a real negative run the validator must reject.
 
 Environment variables:
   RUSCV_LINUX_BOOT_CACHE  Cache for pinned OpenSBI v1.9 & BusyBox 1.37.0
@@ -59,6 +81,32 @@ USAGE
             ;;
     esac
 done
+
+case "$AIA_MODE" in
+    none|aplic-imsic) ;;
+    *)
+        echo "error: --aia must be none or aplic-imsic (got '$AIA_MODE')" >&2
+        exit 2
+        ;;
+esac
+if [ "$AIA_MODE" = "aplic-imsic" ] && [ -z "$AIA_GUESTS" ]; then
+    AIA_GUESTS=1
+fi
+if [ -n "$AIA_GUESTS" ]; then
+    if ! [[ "$AIA_GUESTS" =~ ^[0-7]$ ]]; then
+        echo "error: --aia-guests must be an integer 0..=7 (got '$AIA_GUESTS')" >&2
+        exit 2
+    fi
+    if [ "$AIA_MODE" != "aplic-imsic" ]; then
+        echo "error: --aia-guests requires --aia aplic-imsic" >&2
+        exit 2
+    fi
+fi
+if [ "$AIA_MODE" = "none" ] && [ -n "$VALIDATE_TRACE" ]; then
+    echo "error: --validate-trace requires --aia aplic-imsic" >&2
+    exit 2
+fi
+AIA_GUESTS_EXPECTED="${AIA_GUESTS:-0}"
 
 get_expected_source_stamp() {
     "$REPO_ROOT/scripts/kvm/build_kvm_artifacts.sh" --print-source-stamp
@@ -124,14 +172,17 @@ PY
 run_log_verifier() {
     local mode="$1"
     local arg="$2"
+    local aia_mode="${3:-none}"
+    local aia_guests="${4:-0}"
+    local trace_path="${5:-}"
     local expected_linux_ver
     expected_linux_ver="$(get_expected_linux_ver)"
     if [ -z "$expected_linux_ver" ]; then
         echo "error: failed to read expected linux_version from build_kvm_artifacts.sh --print-source-stamp" >&2
         exit 1
     fi
-    python3 -E - "$mode" "$arg" "$expected_linux_ver" <<'PY'
-import pathlib, re, shlex, sys
+    python3 -E - "$mode" "$arg" "$expected_linux_ver" "$aia_mode" "$aia_guests" "$trace_path" <<'PY'
+import json, pathlib, re, shlex, sys
 
 class VerifyError(Exception):
     pass
@@ -140,7 +191,101 @@ def require(cond: bool, msg: str) -> None:
     if not cond:
         raise VerifyError(msg)
 
-def verify_lines(lines: list[str], expected_linux_ver: str) -> list[str]:
+def verify_aia_trace(trace_path: str | None, aia_guests: int) -> tuple[int, int, int, int]:
+    require(aia_guests >= 1, f"AIA KVM guest-file count {aia_guests} is not a hardware guest-file configuration (need 1..=7; 0 is KVM software/swfile fallback)")
+    require(bool(trace_path), "AIA KVM validation requires --validate-trace <trace.jsonl>")
+    path = pathlib.Path(trace_path)
+    require(path.is_file(), f"trace file not found: {trace_path}")
+    recs: list[dict] = []
+    last_seq = -1
+    for lineno, raw in enumerate(path.read_text(errors="replace").splitlines(), 1):
+        if not raw.strip():
+            continue
+        try:
+            rec = json.loads(raw)
+        except ValueError as exc:
+            raise VerifyError(f"invalid JSON in trace line {lineno}: {exc}") from exc
+        require(isinstance(rec, dict), f"trace line {lineno} is not an object")
+        seq = rec.get("seq")
+        require(isinstance(seq, int) and seq > last_seq, f"trace seq not strictly increasing at line {lineno}")
+        last_seq = seq
+        recs.append(rec)
+    require(bool(recs), "MMIO trace is empty")
+    uart = []
+    for r in recs:
+        if (
+            r.get("device") == "uart16550"
+            and r.get("access") == "Write"
+            and r.get("offset") == "0x0"
+            and r.get("width") == 1
+            and r.get("status") == "Ok"
+        ):
+            uart.append((r["seq"], int(str(r["value"]), 16) & 0xFF))
+    stream = bytes(b for _, b in uart)
+    launch_marker = b"=== LAUNCHING-LKVM ==="
+    ready_marker = b"=== RUSCV-KVM-GUEST-READY ==="
+    exit_marker = b"LKVM-EXIT-RC:"
+    for marker in (launch_marker, ready_marker, exit_marker):
+        require(
+            stream.count(marker) == 1,
+            f"expected exactly one {marker!r} UART marker in trace, got {stream.count(marker)}",
+        )
+    launch_seq = uart[stream.index(launch_marker) + len(launch_marker) - 1][0]
+    ready_seq = uart[stream.index(ready_marker) + len(ready_marker) - 1][0]
+    exit_seq = uart[stream.index(exit_marker)][0]
+    require(launch_seq < ready_seq < exit_seq, "guest launch/ready/exit UART markers out of order in trace")
+    guest_file_writes = 0
+    after_ready_writes = 0
+    for r in recs:
+        if r.get("device") != "imsic-s" or r.get("access") != "Write":
+            continue
+        try:
+            paddr = int(str(r.get("paddr")), 16)
+        except ValueError:
+            continue
+        if not (0x2800_0000 <= paddr < 0x2800_8000):
+            continue
+        off = paddr - 0x2800_0000
+        page = off // 0x1000
+        if page == 0:
+            continue  # S-level supervisor file, not a guest interrupt file
+        require(
+            r.get("status") == "Ok" and r.get("width") == 4 and r.get("offset") == "0x0",
+            f"guest IMSIC file page access is not a successful 32-bit seteipnum_le write: {r}",
+        )
+        if page > aia_guests:
+            continue  # ignored write to an unimplemented guest-file page
+        value = int(str(r.get("value")), 16)
+        require(1 <= value <= 255, f"guest file MSI identity out of range: {r}")
+        require(
+            r.get("hart_id") == 0 and r.get("privilege") == "Supervisor" and isinstance(r.get("pc"), str),
+            f"guest file MSI write missing Hart-origin supervisor/pc provenance: {r}",
+        )
+        seq = r["seq"]
+        require(
+            launch_seq < seq < exit_seq,
+            f"guest file page MSI write occurred outside the guest run (launch seq={launch_seq}, exit seq={exit_seq}): {r}",
+        )
+        guest_file_writes += 1
+        if seq > ready_seq:
+            after_ready_writes += 1
+    require(
+        guest_file_writes >= 1,
+        "trace has no successful MSI writes to an implemented guest interrupt-file page (KVM software/swfile fallback or missing hardware guest file)",
+    )
+    require(
+        after_ready_writes >= 1,
+        "trace has no guest interrupt-file MSI write after the guest-ready console marker",
+    )
+    return (len(recs), guest_file_writes, after_ready_writes, launch_seq)
+
+def verify_lines(
+    lines: list[str],
+    expected_linux_ver: str,
+    aia_mode: str = "none",
+    aia_guests: int = 0,
+    trace_path: str | None = None,
+) -> list[str]:
     def find_unique_index(pred, msg: str, start: int = 0, end: int | None = None) -> int:
         if end is None:
             end = len(lines)
@@ -305,6 +450,25 @@ def verify_lines(lines: list[str], expected_linux_ver: str) -> list[str]:
         "unexpected ordering of host OpenSBI / Linux / SBI identity / KVM init / lkvm launch",
     )
 
+    aia_host_idx = None
+    if aia_mode == "aplic-imsic":
+        require(
+            aia_guests >= 1,
+            f"AIA KVM verification requires hardware guest files (--aia-guests 1..=7), got {aia_guests}; 0 is KVM software/swfile fallback",
+        )
+        aia_host_idx = find_unique_index(
+            lambda l: bool(re.fullmatch(r"kvm \[\d+\]: AIA available with \d+ guest external interrupts", l)),
+            "missing or duplicate host KVM 'AIA available with N guest external interrupts' line",
+        )
+        aia_count_match = re.fullmatch(r"kvm \[\d+\]: AIA available with (\d+) guest external interrupts", lines[aia_host_idx])
+        require(bool(aia_count_match), f"malformed host KVM AIA line: {lines[aia_host_idx]!r}")
+        reported = int(aia_count_match.group(1))
+        require(
+            reported == aia_guests,
+            f"host KVM reports {reported} hardware guest external interrupts, expected --aia-guests {aia_guests}",
+        )
+        require(vmid_idx < aia_host_idx < host_ready_idx, "host KVM AIA line is out of order with KVM init / host-ready")
+
     # 3. Guest kernel boot, non-nested KVM identity, and single-vCPU /proc/cpuinfo.
     guest_ready_idx = find_unique_exact(
         "=== RUSCV-KVM-GUEST-READY ===",
@@ -338,6 +502,38 @@ def verify_lines(lines: list[str], expected_linux_ver: str) -> list[str]:
         and guest_linux_idx < guest_no_h_idx < guest_ready_idx,
         "guest boot banner / SBI identity / non-nested KVM line out of order",
     )
+    if aia_mode == "aplic-imsic":
+        guest_boot = "\n".join(lines[guest_linux_idx + 1 : guest_ready_idx])
+        require(
+            "riscv-intc: 64 local interrupts mapped using AIA" in guest_boot,
+            "guest log is missing the AIA local interrupt controller line",
+        )
+        require(
+            "riscv-imsic: imsics@08000000:" in guest_boot,
+            "guest did not bind the KVM in-kernel AIA IMSIC node imsics@08000000",
+        )
+        require(
+            bool(re.search(r"riscv-imsic: imsics@08000000:\s+hart-index-bits:\s*0,\s+guest-index-bits:\s*0", guest_boot)),
+            "guest KVM IMSIC geometry is not hart-index-bits 0, guest-index-bits 0",
+        )
+        require(
+            "riscv-imsic: imsics@08000000: per-CPU IDs 255 at base address 0x0000000008000000" in guest_boot,
+            "guest KVM IMSIC is missing per-CPU IDs 255 at 0x08000000",
+        )
+        require(
+            bool(re.search(r"riscv-aplic 8001000\.aplic: \d+ interrupts forwarded to MSI base 0x0000000008000000", guest_boot)),
+            "guest did not bind the KVM in-kernel AIA APLIC node 8001000.aplic in MSI mode",
+        )
+        log_text = "\n".join(lines)
+        require("riscv-plic:" not in log_text and "SiFive PLIC" not in log_text, "AIA log unexpectedly contains PLIC fallback output")
+        require(
+            "riscv-imsic: interrupt-controller@28000000:" in log_text,
+            "host log is missing the AIA host S-level IMSIC driver",
+        )
+        require(
+            bool(re.search(r"riscv-aplic d000000\.interrupt-controller: \d+ interrupts forwarded to MSI base 0x0000000028000000", log_text)),
+            "host log is missing the AIA host S-level APLIC MSI-forwarding driver",
+        )
 
     # Strict single-vCPU guest /proc/cpuinfo validation.
     cpuinfo_lines = [l for l in lines[cpu_begin_idx + 1 : cpu_end_idx] if l.strip()]
@@ -428,6 +624,13 @@ def verify_lines(lines: list[str], expected_linux_ver: str) -> list[str]:
         "svnapot",
         "svpbmt",
     }
+    if aia_mode == "aplic-imsic":
+        expected_guest_exts.add("ssaia")
+        expected_guest_exts.add("sscofpmf")
+        require(
+            "ssaia" in guest_exts,
+            "guest ISA is missing Ssaia under KVM hardware guest-file AIA",
+        )
     missing_exts = sorted(expected_guest_exts - set(guest_exts))
     unexpected_exts = sorted(set(guest_exts) - expected_guest_exts)
     require(
@@ -501,7 +704,11 @@ def verify_lines(lines: list[str], expected_linux_ver: str) -> list[str]:
         "unexpected ordering of post-guest host marker / Exit Code / Cycles / Status",
     )
 
-    return [
+    trace_summary = None
+    if aia_mode == "aplic-imsic":
+        trace_summary = verify_aia_trace(trace_path, aia_guests)
+
+    result = [
         "VERIFIED KVM LOG:",
         f"  Host Base ISA: {base_isa}",
         f"  KVM init: {lines[kvm_init_idx]}",
@@ -512,6 +719,17 @@ def verify_lines(lines: list[str], expected_linux_ver: str) -> list[str]:
         "  Guest vCPUs: 1",
         f"  Host {lines[cycles_idx]}",
     ]
+    if aia_mode == "aplic-imsic":
+        assert aia_host_idx is not None
+        result.append(f"  Host KVM AIA: {lines[aia_host_idx]}")
+        result.append("  Guest AIA: KVM in-kernel imsics@08000000 + aplic 8001000.aplic (Ssaia)")
+        assert trace_summary is not None
+        nrec, gwrites, after_ready, launch_seq = trace_summary
+        result.append(
+            f"  AIA guest-page MSI trace: {nrec} records; {gwrites} successful guest-file writes "
+            f"({after_ready} after guest-ready), guest launch seq={launch_seq}"
+        )
+    return result
 
 def run_self_test(expected_linux_ver: str) -> None:
     guest_isa_ok = (
@@ -809,7 +1027,7 @@ def run_self_test(expected_linux_ver: str) -> None:
 
     print(f"SELF-TEST PASS: valid baseline accepted and {len(bad_cases)}/{len(bad_cases)} negative controls rejected")
 
-mode, arg, expected_linux_ver = sys.argv[1], sys.argv[2], sys.argv[3]
+mode, arg, expected_linux_ver, aia_mode_arg, aia_guests_arg, trace_arg = sys.argv[1:7]
 if mode == "self-test":
     run_self_test(expected_linux_ver)
 elif mode == "verify":
@@ -819,7 +1037,13 @@ elif mode == "verify":
     raw = log_path.read_text(errors="replace")
     lines = [l.rstrip("\r") for l in raw.splitlines()]
     try:
-        summary = verify_lines(lines, expected_linux_ver)
+        summary = verify_lines(
+            lines,
+            expected_linux_ver,
+            aia_mode_arg,
+            int(aia_guests_arg),
+            trace_arg or None,
+        )
     except VerifyError as exc:
         raise SystemExit(f"ERROR: {exc}")
     for line in summary:
@@ -830,11 +1054,11 @@ PY
 }
 
 verify_kvm_log() {
-    run_log_verifier verify "$1"
+    run_log_verifier verify "$1" "$AIA_MODE" "$AIA_GUESTS_EXPECTED" "$VALIDATE_TRACE"
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then
-    run_log_verifier self-test ""
+    run_log_verifier self-test "" "$AIA_MODE" "$AIA_GUESTS_EXPECTED" "$VALIDATE_TRACE"
     exit 0
 fi
 
@@ -1022,22 +1246,96 @@ INIT_EOF
 chmod +x "$HOST_ROOT/init"
 (cd "$HOST_ROOT" && find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -9) > "$WORKDIR/host_initramfs.cpio.gz"
 
-# Compile 256 MiB host DTB from canonical rva23s64 DTS (without modifying M5-C's 128 MiB DTS).
+# Compile 256 MiB host DTB from the canonical profile DTS. In AIA mode derive a
+# single-Hart tree from the committed 4-Hart AIA tree (the KVM host kernel is
+# uniprocessor and only one guest vCPU is supported).
 INITRD_START="0x85000000"
 DTB_ADDR="0x8f000000"
 INITRD_SIZE="$(stat -c %s "$WORKDIR/host_initramfs.cpio.gz")"
 INITRD_END="$(printf "0x%x" $((INITRD_START + INITRD_SIZE)))"
+AIA_DTS_SRC="$REPO_ROOT/docs/platforms/ruscv-virt-rva23s64.dts"
+AIA_SIM_ARGS=()
+TRACE_ARGS=()
+TRACE_PATH=""
+if [ "$AIA_MODE" = "aplic-imsic" ]; then
+    AIA_DTS_SRC="$REPO_ROOT/docs/platforms/ruscv-virt-4cpu-aplic-imsic.dts"
+    if [ ! -f "$AIA_DTS_SRC" ]; then
+        echo "error: missing committed AIA device tree: $AIA_DTS_SRC" >&2
+        exit 1
+    fi
+    AIA_SIM_ARGS=(--aia aplic-imsic --aia-guests "$AIA_GUESTS_EXPECTED")
+    TRACE_PATH="$WORKDIR/kvm_guest_trace.jsonl"
+    TRACE_ARGS=(--trace-mmio "$TRACE_PATH" --trace-mmio-filter "0x02000000..0x28020000")
+fi
 
-python3 -E - "$REPO_ROOT/docs/platforms/ruscv-virt-rva23s64.dts" "$WORKDIR/kvm_host.dts" "$INITRD_START" "$INITRD_END" <<'PY'
+python3 -E - "$AIA_DTS_SRC" "$WORKDIR/kvm_host.dts" "$INITRD_START" "$INITRD_END" "$AIA_MODE" <<'PY'
 import pathlib, sys
 
-src, dst, start, end = sys.argv[1:]
+src, dst, start, end, aia_mode = sys.argv[1:]
 text = pathlib.Path(src).read_text()
+
+if aia_mode == "aplic-imsic":
+    # Keep only cpu0 from the 4-CPU AIA tree.
+    for n in (1, 2, 3):
+        marker = f"\n\t\tcpu{n}: cpu@{n} {{"
+        if marker not in text:
+            raise SystemExit(f"ERROR: cpu{n} node anchor missing in 4-Hart AIA DTS")
+        start_idx = text.index(marker)
+        brace = text.index("{", start_idx)
+        depth = 0
+        k = brace
+        while k < len(text):
+            if text[k] == "{":
+                depth += 1
+            elif text[k] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            k += 1
+        if k + 1 >= len(text) or text[k + 1] != ";":
+            raise SystemExit(f"ERROR: malformed cpu{n} node in AIA DTS")
+        remove_end = k + 2
+        if text[remove_end : remove_end + 1] == "\n":
+            remove_end += 1
+        text = text[:start_idx] + text[remove_end:]
+    if any(f"cpu{n}: cpu@{n}" in text for n in (1, 2, 3)):
+        raise SystemExit("ERROR: failed to remove secondary CPU nodes from AIA DTS")
+    # Single-Hart interrupt lists on CLINT and both IMSIC nodes.
+    for old, new in [
+        (
+            "interrupts-extended =\n\t\t\t\t<&cpu0_intc 3>, <&cpu0_intc 7>,\n\t\t\t\t<&cpu1_intc 3>, <&cpu1_intc 7>,\n\t\t\t\t<&cpu2_intc 3>, <&cpu2_intc 7>,\n\t\t\t\t<&cpu3_intc 3>, <&cpu3_intc 7>;",
+            "interrupts-extended =\n\t\t\t\t<&cpu0_intc 3>, <&cpu0_intc 7>;",
+        ),
+        (
+            "interrupts-extended =\n\t\t\t\t<&cpu0_intc 11>, <&cpu1_intc 11>,\n\t\t\t\t<&cpu2_intc 11>, <&cpu3_intc 11>;",
+            "interrupts-extended =\n\t\t\t\t<&cpu0_intc 11>;",
+        ),
+        (
+            "interrupts-extended =\n\t\t\t\t<&cpu0_intc 9>, <&cpu1_intc 9>,\n\t\t\t\t<&cpu2_intc 9>, <&cpu3_intc 9>;",
+            "interrupts-extended =\n\t\t\t\t<&cpu0_intc 9>;",
+        ),
+    ]:
+        if old not in text:
+            raise SystemExit(f"ERROR: CPU interrupt-list anchor missing in AIA DTS: {old!r}")
+        text = text.replace(old, new, 1)
+    for old, new in [
+        ("reg = <0x0 0x24000000 0x0 0x4000>;", "reg = <0x0 0x24000000 0x0 0x1000>;"),
+        ("reg = <0x0 0x28000000 0x0 0x20000>;", "reg = <0x0 0x28000000 0x0 0x8000>;"),
+    ]:
+        if old not in text:
+            raise SystemExit(f"ERROR: IMSIC reg anchor missing in AIA DTS: {old!r}")
+        text = text.replace(old, new, 1)
+    if text.count("riscv,hart-index-bits = <2>;") != 2:
+        raise SystemExit("ERROR: expected two hart-index-bits=2 fields in AIA DTS")
+    text = text.replace("riscv,hart-index-bits = <2>;", "riscv,hart-index-bits = <0>;")
+    text = text.replace("-4cpu-aplic-imsic\";", "-aplic-imsic\";", 1)
+    if "riscv,guest-index-bits = <3>;" not in text:
+        raise SystemExit("ERROR: guest-index-bits=3 missing after single-Hart AIA DTS derivation")
 
 mem_old = "reg = <0x0 0x80000000 0x0 0x08000000>;"
 mem_new = "reg = <0x0 0x80000000 0x0 0x10000000>;"
 if mem_old not in text:
-    raise SystemExit("ERROR: memory reg anchor missing in ruscv-virt-rva23s64.dts")
+    raise SystemExit("ERROR: memory reg anchor missing in host DTS")
 text = text.replace(mem_old, mem_new, 1)
 
 stdout_old = 'stdout-path = "/soc/serial@10000000";'
@@ -1047,7 +1345,7 @@ stdout_new = (
     + f"\n\t\tlinux,initrd-end = <0x0 {end}>;"
 )
 if stdout_old not in text:
-    raise SystemExit("ERROR: stdout-path anchor missing in ruscv-virt-rva23s64.dts")
+    raise SystemExit("ERROR: stdout-path anchor missing in host DTS")
 text = text.replace(stdout_old, stdout_new, 1)
 
 pathlib.Path(dst).write_text(text)
@@ -1061,17 +1359,22 @@ if [ -n "$DTC_ERR" ]; then
 fi
 
 LOG_PATH="$WORKDIR/kvm_guest.log"
-echo "==> Booting Linux 6.12.120 KVM host + single-vCPU kvmtool guest under --isa rva23s64 (256M RAM)"
+if [ "$AIA_MODE" = "aplic-imsic" ]; then
+    echo "==> Booting Linux 6.12.120 KVM host + single-vCPU kvmtool guest under --isa rva23s64 (256M RAM, AIA=aplic-imsic --aia-guests $AIA_GUESTS_EXPECTED)"
+else
+    echo "==> Booting Linux 6.12.120 KVM host + single-vCPU kvmtool guest under --isa rva23s64 (256M RAM)"
+fi
 T0="$(python3 -E -c 'import time; print(time.monotonic_ns())')"
 sim_rc=0
 "$SIM_BIN" run \
     --raw "$FW_JUMP" \
     --isa rva23s64 \
     --ram-size 256M \
+    "${AIA_SIM_ARGS[@]}" \
     --dtb "$WORKDIR/kvm_host.dtb" --dtb-addr "$DTB_ADDR" \
     --kernel "$KVM_IMAGE" \
     --initrd "$WORKDIR/host_initramfs.cpio.gz" --initrd-addr "$INITRD_START" \
-    --console --max-cycles "$MAX_CYCLES" < /dev/null > "$LOG_PATH" 2>&1 || sim_rc=$?
+    --console "${TRACE_ARGS[@]}" --max-cycles "$MAX_CYCLES" < /dev/null > "$LOG_PATH" 2>&1 || sim_rc=$?
 T1="$(python3 -E -c 'import time; print(time.monotonic_ns())')"
 
 if [ -n "$KEEP_LOG" ]; then
@@ -1087,6 +1390,9 @@ if [ "$sim_rc" -ne 0 ]; then
     exit "$sim_rc"
 fi
 
+if [ "$AIA_MODE" = "aplic-imsic" ]; then
+    VALIDATE_TRACE="$TRACE_PATH"
+fi
 verify_kvm_log "$LOG_PATH"
 CYCLES="$(grep -E '^Cycles:' "$LOG_PATH" | awk '{print $2}')"
 python3 -E - "$CYCLES" "$T0" "$T1" <<'PY'

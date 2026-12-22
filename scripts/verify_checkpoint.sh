@@ -4,6 +4,10 @@
 #   2. 4-hart Linux 6.12.120 on ruscv-ref-soc (BootROM -> OpenSBI v1.9 fw_dynamic
 #      + out-of-tree ruscv_ref_dma.ko DMA/IRQ workload)
 #   3. Linux 6.12.120 KVM guest checkpointed while V = 1 is active
+#   4. 4-hart Linux 6.12.120 on ruscv-virt in AIA aplic-imsic mode (APLIC MSI
+#      delivery to IMSIC; device and IPI work after the checkpoint)
+#   5. Linux 6.12.120 KVM guest on AIA hardware guest files checkpointed while
+#      V = 1 is active (optional M10-C proof)
 #
 # For each case the harness runs the workload uninterrupted, checkpoints at a
 # deterministic trigger (UART TX marker for Linux cases; virtual_time inside the
@@ -13,7 +17,7 @@
 # boot-to-shell wall time saved. Reuses only existing pinned artifacts/builders;
 # no pin changes.
 #
-# Usage: scripts/verify_checkpoint.sh [--case all|virt|ref-soc|kvm]
+# Usage: scripts/verify_checkpoint.sh [--case all|virt|ref-soc|kvm|aia|kvm-aia]
 
 set -euo pipefail
 
@@ -21,11 +25,11 @@ CASE_FILTER="all"
 while (($# > 0)); do
     case "$1" in
         --case)
-            CASE_FILTER="${2:?--case requires all|virt|ref-soc|kvm}"
+            CASE_FILTER="${2:?--case requires all|virt|ref-soc|kvm|aia|kvm-aia}"
             shift 2
             ;;
         -h|--help)
-            sed -n '2,18p' "$0"
+            sed -n '2,22p' "$0"
             exit 0
             ;;
         *)
@@ -35,8 +39,8 @@ while (($# > 0)); do
     esac
 done
 case "$CASE_FILTER" in
-    all|virt|ref-soc|kvm) ;;
-    *) echo "error: --case must be all, virt, ref-soc, or kvm" >&2; exit 2 ;;
+    all|virt|ref-soc|kvm|aia|kvm-aia) ;;
+    *) echo "error: --case must be all, virt, ref-soc, kvm, aia, or kvm-aia" >&2; exit 2 ;;
 esac
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -71,7 +75,7 @@ if command -v mkfs.ext4 >/dev/null 2>&1; then
     MKFS_EXT4="$(command -v mkfs.ext4)"
 elif [ -x /sbin/mkfs.ext4 ]; then
     MKFS_EXT4="/sbin/mkfs.ext4"
-elif [ "$CASE_FILTER" = "all" ] || [ "$CASE_FILTER" = "virt" ]; then
+elif [ "$CASE_FILTER" = "all" ] || [ "$CASE_FILTER" = "virt" ] || [ "$CASE_FILTER" = "aia" ]; then
     echo "error: mkfs.ext4 is required for the ruscv-virt checkpoint case" >&2
     exit 1
 fi
@@ -99,12 +103,14 @@ fetch_verified() {
     mv -f "$tmp" "$dst"
 }
 
-need_virt=0; need_ref=0; need_kvm=0
+need_virt=0; need_ref=0; need_kvm=0; need_aia=0; need_kvm_aia=0
 case "$CASE_FILTER" in
     virt) need_virt=1 ;;
     ref-soc) need_ref=1 ;;
     kvm) need_kvm=1 ;;
-    all) need_virt=1; need_ref=1; need_kvm=1 ;;
+    aia) need_aia=1 ;;
+    kvm-aia) need_kvm_aia=1 ;;
+    all) need_virt=1; need_ref=1; need_kvm=1; need_aia=1; need_kvm_aia=1 ;;
 esac
 
 OPENSBI_TAR="$BOOT_CACHE/opensbi-1.9-rv-bin.tar.xz"
@@ -143,7 +149,7 @@ print(exe)
     )"
 fi
 
-if [ "$need_kvm" -eq 1 ]; then
+if [ "$need_kvm" -eq 1 ] || [ "$need_kvm_aia" -eq 1 ]; then
     KVM_IMAGE="$KVM_CACHE/out/Image"
     KVM_LKVM="$KVM_CACHE/out/lkvm"
     KVM_STAMP="$KVM_CACHE/out/build.stamp"
@@ -475,6 +481,79 @@ EOF
 fi
 
 # ---------------------------------------------------------------------------
+# Case 4: 4-hart Linux 6.12 on ruscv-virt with AIA aplic-imsic
+# ---------------------------------------------------------------------------
+if [ "$need_aia" -eq 1 ]; then
+    echo "==> Preparing 4-hart Linux 6.12 AIA aplic-imsic checkpoint case"
+    cat > "$WORKDIR/init_aia.sh" <<'EOF'
+#!/bin/sh
+export PATH=/bin:/sbin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+fail() { echo "CHECKPOINT_FAIL: $1"; poweroff -f; exit 1; }
+echo "===CHECKPOINT-10C-AIA-READY==="
+echo "===AIA_WORKLOAD_BEGIN==="
+echo "KERNEL=$(uname -r)"
+echo "CPU_COUNT=$(grep -c '^processor' /proc/cpuinfo)"
+cat /proc/cpuinfo
+echo "===CPUINFO_END==="
+insmod /lib/modules/virtio_ring.ko || fail "insmod virtio_ring"
+insmod /lib/modules/virtio.ko || fail "insmod virtio"
+insmod /lib/modules/virtio_mmio.ko || fail "insmod virtio_mmio"
+insmod /lib/modules/virtio_blk.ko || fail "insmod virtio_blk"
+mount -t ext4 /dev/vda /mnt || fail "mount ext4"
+i=0
+: > /tmp/payload
+while [ "$i" -lt 128 ]; do
+    printf "RUSCV-AIA-CKPT-%03d-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n" "$i" >> /tmp/payload
+    i=$((i + 1))
+done
+dd if=/tmp/payload of=/mnt/ckpt.bin bs=4096 conv=fsync 2>&1 || fail "dd write"
+sync || fail "sync"
+dd if=/mnt/ckpt.bin of=/tmp/ckpt_rb.bin bs=4096 2>&1 || fail "dd read"
+cmp /tmp/payload /tmp/ckpt_rb.bin || fail "cmp payload"
+echo "PAYLOAD_SHA256=$(sha256sum /tmp/ckpt_rb.bin | awk '{print $1}')"
+echo "===WORKERS-BEGIN==="
+for w in 1 2 3 4; do
+    awk -v w="$w" 'BEGIN{s=0; for(i=1;i<=4000;i++) s=(s+i*7+w)%1000003; printf "AIA_WORKER_%d=%d\n", w, s}' > "/tmp/w${w}.out" &
+done
+wait
+echo "===WORKERS-DONE==="
+cat /tmp/w1.out /tmp/w2.out /tmp/w3.out /tmp/w4.out
+awk 'BEGIN{s=0; for(i=1;i<=20000;i++) s=(s+i*7)%1000003; printf "ARITH=%d\n", s}'
+umount /mnt || fail "umount"
+cat /proc/interrupts
+echo "===AIA_WORKLOAD_DONE==="
+poweroff -f
+EOF
+    build_initramfs "$WORKDIR/init_aia.sh" "$WORKDIR/initramfs_aia.cpio.gz" virt
+    compile_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-4cpu-aplic-imsic.dts" "$WORKDIR/aia_4cpu.dtb" \
+        0x85000000 "$WORKDIR/initramfs_aia.cpio.gz"
+    dd if=/dev/zero of="$WORKDIR/base_ext4_aia.img" bs=1M count=8 2>/dev/null
+    "$MKFS_EXT4" -q -F "$WORKDIR/base_ext4_aia.img"
+    python3 "$REPO_ROOT/scripts/checkpoint/verify_case.py" \
+        --name "aia-4hart-linux612" \
+        --sim "$SIM_BIN" \
+        --out-dir "$OUT_DIR/aia-4hart" \
+        --syscon-filter "sifive-test-syscon" \
+        --trace-filter all \
+        --trigger uart \
+        --trigger-value '===CHECKPOINT-10C-AIA-READY===' \
+        --max-cycles 6000000000 \
+        --disk-template "$WORKDIR/base_ext4_aia.img" \
+        --require-aia --aia-guests 0 \
+        --require-aia-restore-work \
+        -- \
+        --raw "$FW_JUMP" --cpus 4 --smp-slice 64 --isa "$ISA" --ram-size 128M \
+        --aia aplic-imsic \
+        --dtb "$WORKDIR/aia_4cpu.dtb" --dtb-addr 0x87000000 \
+        --kernel "$WORKDIR/Image" \
+        --initrd "$WORKDIR/initramfs_aia.cpio.gz" --initrd-addr 0x85000000 \
+        --disk '{disk}'
+fi
+
+# ---------------------------------------------------------------------------
 # Case 2: 4-hart Linux 6.12 on ruscv-ref-soc
 # ---------------------------------------------------------------------------
 if [ "$need_ref" -eq 1 ]; then
@@ -634,6 +713,175 @@ PY
         --dtb "$WORKDIR/kvm_host.dtb" --dtb-addr "$KVM_DTB_ADDR" \
         --kernel "$KVM_IMAGE" \
         --initrd "$WORKDIR/kvm_host_initramfs.cpio.gz" --initrd-addr "$KVM_INITRD_START"
+fi
+
+# ---------------------------------------------------------------------------
+# Case 5: KVM guest on AIA hardware guest files checkpointed while V = 1
+# ---------------------------------------------------------------------------
+if [ "$need_kvm_aia" -eq 1 ]; then
+    echo "==> Preparing KVM guest on AIA hardware guest files V=1 checkpoint case"
+    cat > "$WORKDIR/init_kvm_aia_guest.sh" <<'EOF'
+#!/bin/sh
+export PATH=/bin:/sbin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+echo "===KVM_AIA_GUEST_READY==="
+echo "KERNEL=$(uname -r)"
+cat /proc/cpuinfo
+awk 'BEGIN{s=0; for(i=1;i<=20000;i++) s=(s+i*7)%1000003; printf "GUEST_ARITH=%d\n", s}'
+echo "===KVM_AIA_GUEST_DONE==="
+poweroff -f
+EOF
+    build_initramfs "$WORKDIR/init_kvm_aia_guest.sh" "$WORKDIR/kvm_aia_guest_initramfs.cpio.gz" kvm-guest
+    KVM_AIA_HOST_ROOT="$WORKDIR/kvm_aia_host_root"
+    mkdir -p "$KVM_AIA_HOST_ROOT"/{bin,sbin,dev,proc,sys,tmp,run,guest}
+    cp "$BUSYBOX_BIN" "$KVM_AIA_HOST_ROOT/bin/busybox"
+    chmod +x "$KVM_AIA_HOST_ROOT/bin/busybox"
+    for app in sh mount ls cat echo uname poweroff mkdir true; do
+        ln -sf busybox "$KVM_AIA_HOST_ROOT/bin/$app"
+    done
+    cp "$KVM_LKVM" "$KVM_AIA_HOST_ROOT/bin/lkvm"
+    chmod +x "$KVM_AIA_HOST_ROOT/bin/lkvm"
+    cp "$KVM_IMAGE" "$KVM_AIA_HOST_ROOT/guest/Image"
+    cp "$WORKDIR/kvm_aia_guest_initramfs.cpio.gz" "$KVM_AIA_HOST_ROOT/guest/initramfs.cpio.gz"
+    cat > "$KVM_AIA_HOST_ROOT/init" <<'EOF'
+#!/bin/sh
+export PATH=/bin:/sbin
+export HOME=/tmp
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /dev/shm /tmp /run
+mount -t tmpfs tmpfs /tmp
+echo "===KVM_AIA_HOST_READY==="
+if [ ! -c /dev/kvm ]; then
+    echo "HOST-DEV-KVM:MISSING"
+    poweroff -f
+fi
+echo "HOST-DEV-KVM:OK"
+echo "===LAUNCHING-LKVM==="
+/bin/lkvm run \
+    -c 1 \
+    -m 64 \
+    -k /guest/Image \
+    -i /guest/initramfs.cpio.gz \
+    --console serial \
+    --network mode=none \
+    --name ruscv-guest \
+    -p "console=ttyS0 earlycon=sbi rdinit=/init"
+LKVM_RC=$?
+echo "LKVM-EXIT-RC:$LKVM_RC"
+echo "===KVM_AIA_HOST_AFTER_GUEST==="
+poweroff -f
+EOF
+    chmod +x "$KVM_AIA_HOST_ROOT/init"
+    (cd "$KVM_AIA_HOST_ROOT" && find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -9) \
+        > "$WORKDIR/kvm_aia_host_initramfs.cpio.gz"
+    KVM_AIA_DTB_ADDR="0x8f000000"
+    KVM_AIA_INITRD_START="0x85000000"
+    KVM_AIA_INITRD_SIZE="$(stat -c %s "$WORKDIR/kvm_aia_host_initramfs.cpio.gz")"
+    KVM_AIA_INITRD_END="$(printf "0x%x" $((KVM_AIA_INITRD_START + KVM_AIA_INITRD_SIZE)))"
+    python3 - "$REPO_ROOT/docs/platforms/ruscv-virt-4cpu-aplic-imsic.dts" "$WORKDIR/kvm_aia_host.dts" \
+        "$KVM_AIA_INITRD_START" "$KVM_AIA_INITRD_END" <<'PY'
+import pathlib, sys
+src, dst, start, end = sys.argv[1:]
+text = pathlib.Path(src).read_text()
+for n in (1, 2, 3):
+    marker = f"\n\t\tcpu{n}: cpu@{n} {{"
+    if marker not in text:
+        raise SystemExit(f"ERROR: cpu{n} node anchor missing in 4-Hart AIA DTS")
+    start_idx = text.index(marker)
+    brace = text.index("{", start_idx)
+    depth = 0
+    k = brace
+    while k < len(text):
+        if text[k] == "{":
+            depth += 1
+        elif text[k] == "}":
+            depth -= 1
+            if depth == 0:
+                break
+        k += 1
+    if k + 1 >= len(text) or text[k + 1] != ";":
+        raise SystemExit(f"ERROR: malformed cpu{n} node in AIA DTS")
+    remove_end = k + 2
+    if text[remove_end : remove_end + 1] == "\n":
+        remove_end += 1
+    text = text[:start_idx] + text[remove_end:]
+if any(f"cpu{n}: cpu@{n}" in text for n in (1, 2, 3)):
+    raise SystemExit("ERROR: failed to remove secondary CPU nodes from AIA DTS")
+for old, new in [
+    (
+        "interrupts-extended =\n\t\t\t\t<&cpu0_intc 3>, <&cpu0_intc 7>,\n\t\t\t\t<&cpu1_intc 3>, <&cpu1_intc 7>,\n\t\t\t\t<&cpu2_intc 3>, <&cpu2_intc 7>,\n\t\t\t\t<&cpu3_intc 3>, <&cpu3_intc 7>;",
+        "interrupts-extended =\n\t\t\t\t<&cpu0_intc 3>, <&cpu0_intc 7>;",
+    ),
+    (
+        "interrupts-extended =\n\t\t\t\t<&cpu0_intc 11>, <&cpu1_intc 11>,\n\t\t\t\t<&cpu2_intc 11>, <&cpu3_intc 11>;",
+        "interrupts-extended =\n\t\t\t\t<&cpu0_intc 11>;",
+    ),
+    (
+        "interrupts-extended =\n\t\t\t\t<&cpu0_intc 9>, <&cpu1_intc 9>,\n\t\t\t\t<&cpu2_intc 9>, <&cpu3_intc 9>;",
+        "interrupts-extended =\n\t\t\t\t<&cpu0_intc 9>;",
+    ),
+]:
+    if old not in text:
+        raise SystemExit(f"ERROR: CPU interrupt-list anchor missing in AIA DTS: {old!r}")
+    text = text.replace(old, new, 1)
+for old, new in [
+    ("reg = <0x0 0x24000000 0x0 0x4000>;", "reg = <0x0 0x24000000 0x0 0x1000>;"),
+    ("reg = <0x0 0x28000000 0x0 0x20000>;", "reg = <0x0 0x28000000 0x0 0x8000>;"),
+]:
+    if old not in text:
+        raise SystemExit(f"ERROR: IMSIC reg anchor missing in AIA DTS: {old!r}")
+    text = text.replace(old, new, 1)
+if text.count("riscv,hart-index-bits = <2>;") != 2:
+    raise SystemExit("ERROR: expected two hart-index-bits=2 fields in AIA DTS")
+text = text.replace("riscv,hart-index-bits = <2>;", "riscv,hart-index-bits = <0>;")
+text = text.replace("-4cpu-aplic-imsic\";", "-aplic-imsic\";", 1)
+if "riscv,guest-index-bits = <3>;" not in text:
+    raise SystemExit("ERROR: guest-index-bits=3 missing after single-Hart AIA DTS derivation")
+mem_old = "reg = <0x0 0x80000000 0x0 0x08000000>;"
+mem_new = "reg = <0x0 0x80000000 0x0 0x10000000>;"
+if mem_old not in text:
+    raise SystemExit("ERROR: memory reg anchor missing in AIA host DTS")
+text = text.replace(mem_old, mem_new, 1)
+stdout_old = 'stdout-path = "/soc/serial@10000000";'
+stdout_new = (
+    stdout_old
+    + f"\n\t\tlinux,initrd-start = <0x0 {start}>;"
+    + f"\n\t\tlinux,initrd-end = <0x0 {end}>;"
+)
+if stdout_old not in text:
+    raise SystemExit("ERROR: stdout-path anchor missing in AIA host DTS")
+text = text.replace(stdout_old, stdout_new, 1)
+pathlib.Path(dst).write_text(text)
+PY
+    DTC_ERR="$(dtc -I dts -O dtb -o "$WORKDIR/kvm_aia_host.dtb" "$WORKDIR/kvm_aia_host.dts" 2>&1)"
+    if [ -n "$DTC_ERR" ]; then
+        echo "error: dtc emitted warnings/errors:" >&2
+        echo "$DTC_ERR" >&2
+        exit 1
+    fi
+    KVM_AIA_CHECKPOINT_VTIME="${RUSCV_KVM_AIA_CHECKPOINT_VTIME:-310000000}"
+    python3 "$REPO_ROOT/scripts/checkpoint/verify_case.py" \
+        --name "kvm-aia-guest-v1-linux612" \
+        --sim "$SIM_BIN" \
+        --out-dir "$OUT_DIR/kvm-aia-guest-v1" \
+        --syscon-filter "sifive-test-syscon" \
+        --trace-filter all \
+        --trigger vtime \
+        --trigger-value "$KVM_AIA_CHECKPOINT_VTIME" \
+        --max-cycles 4000000000 \
+        --require-checkpoint-virtualized \
+        --require-aia --aia-guests 1 \
+        --require-guest-file-trace 1 \
+        -- \
+        --raw "$FW_JUMP" --isa "$ISA" --ram-size 256M \
+        --aia aplic-imsic --aia-guests 1 \
+        --dtb "$WORKDIR/kvm_aia_host.dtb" --dtb-addr "$KVM_AIA_DTB_ADDR" \
+        --kernel "$KVM_IMAGE" \
+        --initrd "$WORKDIR/kvm_aia_host_initramfs.cpio.gz" --initrd-addr "$KVM_AIA_INITRD_START"
 fi
 
 echo "==> ALL MILESTONE 9-B CHECKPOINT CASES PASSED"

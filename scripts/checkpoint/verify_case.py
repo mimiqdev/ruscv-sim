@@ -152,19 +152,153 @@ def parse_checkpoint_header(path: pathlib.Path) -> dict[str, object]:
     return json.loads(data[16 : 16 + header_len].decode("utf-8"))
 
 
-def final_virtual_time_from_trace(path: pathlib.Path, syscon_filter: str) -> int:
-    require(path.is_file(), f"missing syscon trace {path}")
-    writes = []
-    for raw in path.read_text(errors="replace").splitlines():
+def read_trace(path: pathlib.Path) -> list[dict]:
+    require(path.is_file(), f"missing trace {path}")
+    recs: list[dict] = []
+    last_seq = -1
+    for lineno, raw in enumerate(path.read_text(errors="replace").splitlines(), 1):
         if not raw.strip():
             continue
-        record = json.loads(raw)
-        if record.get("device") == syscon_filter and record.get("access") == "Write":
-            writes.append(record)
+        try:
+            record = json.loads(raw)
+        except ValueError as exc:
+            raise SystemExit(f"ERROR: invalid JSON in trace {path} line {lineno}: {exc}")
+        require(isinstance(record, dict), f"trace {path} line {lineno} is not an object")
+        seq = record.get("seq")
+        require(
+            isinstance(seq, int) and seq > last_seq,
+            f"trace {path} seq not strictly increasing at line {lineno}",
+        )
+        last_seq = seq
+        recs.append(record)
+    require(bool(recs), f"trace {path} is empty")
+    return recs
+
+
+def final_virtual_time_from_trace(path: pathlib.Path, syscon_filter: str) -> int:
+    records = read_trace(path)
+    writes = [
+        record
+        for record in records
+        if record.get("device") == syscon_filter and record.get("access") == "Write"
+    ]
     require(writes, f"no {syscon_filter} write records in {path}")
     # The syscon MMIO write commits during a completed turn, whose single tick
     # advances virtual_time by one after the trace record is emitted.
     return int(writes[-1]["virtual_time"]) + 1
+
+
+def verify_aia_checkpoint_header(header: dict, guests: int) -> None:
+    config = header.get("effective_config", {})
+    aia = config.get("aia")
+    require(isinstance(aia, dict), "checkpoint header is missing the AIA configuration record")
+    require(
+        aia.get("mode") == "aplic-imsic",
+        f"checkpoint AIA mode is {aia.get('mode')!r}, expected 'aplic-imsic'",
+    )
+    require(
+        aia.get("geilen") == guests,
+        f"checkpoint AIA GEILEN is {aia.get('geilen')!r}, expected {guests}",
+    )
+    tags = [section.get("tag") for section in header.get("sections", [])]
+    require("platform.aplic" in tags, "AIA checkpoint is missing the platform.aplic section")
+    require("platform.plic" not in tags, "AIA checkpoint unexpectedly has a platform.plic section")
+    num_harts = int(config.get("num_harts", 0))
+    require(num_harts >= 1, f"invalid checkpoint hart count {num_harts}")
+    for hart in range(num_harts):
+        require(f"aia.{hart}" in tags, f"AIA checkpoint is missing per-Hart section aia.{hart}")
+
+
+def verify_aia_restore_work(trace_path: pathlib.Path, header: dict) -> dict[str, int]:
+    records = read_trace(trace_path)
+    config = header.get("effective_config", {})
+    num_harts = int(config.get("num_harts", 0))
+    require(num_harts >= 1, f"invalid checkpoint hart count {num_harts}")
+    s_pages = [0x2800_0000 + hart * 0x8000 for hart in range(num_harts)]
+    platform_msis = []
+    ipi_writes = []
+    for r in records:
+        if (
+            r.get("device") != "imsic-s"
+            or r.get("access") != "Write"
+            or r.get("width") != 4
+            or r.get("status") != "Ok"
+            or r.get("offset") != "0x0"
+        ):
+            continue
+        try:
+            paddr = int(str(r.get("paddr")), 16)
+            value = int(str(r.get("value")), 16)
+        except ValueError:
+            continue
+        if paddr not in s_pages:
+            continue
+        if r.get("hart_id") is None and r.get("pc") is None and r.get("privilege") is None:
+            if 1 <= value <= 255:
+                platform_msis.append((paddr, value))
+        elif (
+            isinstance(r.get("hart_id"), int)
+            and isinstance(r.get("pc"), str)
+            and r.get("privilege") == "Supervisor"
+            and value == 1
+        ):
+            ipi_writes.append((r["hart_id"], paddr))
+    require(
+        platform_msis,
+        "restored AIA run traced no APLIC-forwarded MSI to an S-level IMSIC page",
+    )
+    require(
+        ipi_writes,
+        "restored AIA run traced no S-mode IMSIC IPI doorbell write",
+    )
+    target_harts = {paddr for _, paddr in ipi_writes}
+    require(
+        len(target_harts) >= 2,
+        f"restored AIA run traced S-mode IMSIC IPIs to only {len(target_harts)} Hart page(s): {sorted(target_harts)}",
+    )
+    return {
+        "aplic_s_msis": len(platform_msis),
+        "s_mode_ipi_doorbells": len(ipi_writes),
+        "ipi_target_harts": len(target_harts),
+    }
+
+
+def verify_guest_file_trace(trace_path: pathlib.Path, header: dict, guests: int) -> dict[str, int]:
+    records = read_trace(trace_path)
+    config = header.get("effective_config", {})
+    num_harts = int(config.get("num_harts", 0))
+    require(num_harts >= 1, f"invalid checkpoint hart count {num_harts}")
+    require(guests >= 1, f"guest file trace check requires GEILEN >= 1, got {guests}")
+    writes = []
+    for r in records:
+        if (
+            r.get("device") != "imsic-s"
+            or r.get("access") != "Write"
+            or r.get("width") != 4
+            or r.get("status") != "Ok"
+            or r.get("offset") != "0x0"
+            or not isinstance(r.get("hart_id"), int)
+            or not isinstance(r.get("pc"), str)
+            or r.get("privilege") != "Supervisor"
+        ):
+            continue
+        try:
+            paddr = int(str(r.get("paddr")), 16)
+            value = int(str(r.get("value")), 16)
+        except ValueError:
+            continue
+        if not (1 <= value <= 255):
+            continue
+        hart = (paddr - 0x2800_0000) // 0x8000
+        within = (paddr - 0x2800_0000) % 0x8000
+        g = within // 0x1000
+        if 0 <= hart < num_harts and within % 0x1000 == 0 and 1 <= g <= guests:
+            writes.append((hart, g, value))
+    require(
+        writes,
+        "restored AIA KVM run traced no successful MSI write to an implemented guest interrupt-file page",
+    )
+    return {"guest_file_writes": len(writes)}
 
 
 def run_sim(
@@ -196,7 +330,13 @@ def main() -> int:
     parser.add_argument("--trigger-value", required=True)
     parser.add_argument("--max-cycles", required=True)
     parser.add_argument("--disk-template", type=pathlib.Path)
+    parser.add_argument("--trace-filter", default=None,
+                        help="--trace-mmio-filter value (default: --syscon-filter)")
     parser.add_argument("--require-checkpoint-virtualized", action="store_true")
+    parser.add_argument("--require-aia", action="store_true")
+    parser.add_argument("--aia-guests", type=int, default=0)
+    parser.add_argument("--require-aia-restore-work", action="store_true")
+    parser.add_argument("--require-guest-file-trace", type=int, default=None, metavar="GEILEN")
     parser.add_argument("base_args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     base_args = args.base_args
@@ -218,6 +358,7 @@ def main() -> int:
     trace_ckpt = out_dir / "trace_checkpoint.jsonl"
     trace_restore = out_dir / "trace_restore.jsonl"
     checkpoint_path = out_dir / "checkpoint.bin"
+    trace_filter = args.trace_filter if args.trace_filter is not None else args.syscon_filter
 
     # 1. Uninterrupted baseline.
     unint_args = concrete_base_args("uninterrupted") + [
@@ -227,7 +368,7 @@ def main() -> int:
         "--trace-mmio",
         str(trace_unint),
         "--trace-mmio-filter",
-        args.syscon_filter,
+        trace_filter,
     ]
     rc_u, t_unint, stdout_u, stderr_u = run_sim(
         args.sim,
@@ -253,7 +394,7 @@ def main() -> int:
         "--trace-mmio",
         str(trace_ckpt),
         "--trace-mmio-filter",
-        args.syscon_filter,
+        trace_filter,
     ]
     rc_c, t_ckpt, stdout_c, stderr_c = run_sim(
         args.sim,
@@ -274,7 +415,7 @@ def main() -> int:
         "--trace-mmio",
         str(trace_restore),
         "--trace-mmio-filter",
-        args.syscon_filter,
+        trace_filter,
     ]
     rc_r, t_restore, stdout_r, stderr_r = run_sim(
         args.sim,
@@ -295,6 +436,8 @@ def main() -> int:
     ckpt_report = parse_checkpoint_report(stdout_c_text)
     restore_start, restore_final = parse_restore_reports(stdout_r_text)
     header = parse_checkpoint_header(checkpoint_path)
+    if args.require_aia:
+        verify_aia_checkpoint_header(header, args.aia_guests)
 
     # Header / report / file consistency.
     boundary = header["boundary"]
@@ -404,6 +547,14 @@ def main() -> int:
             any(restore_start["virtualized"]),
             f"restore start did not record any V=1 active hart: {restore_start['virtualized']}",
         )
+    restore_work = None
+    if args.require_aia_restore_work:
+        restore_work = verify_aia_restore_work(trace_restore, header)
+    guest_file_trace = None
+    if args.require_guest_file_trace is not None:
+        guest_file_trace = verify_guest_file_trace(
+            trace_restore, header, args.require_guest_file_trace
+        )
 
     result = {
         "name": args.name,
@@ -440,6 +591,10 @@ def main() -> int:
             "saved_vs_uninterrupted": t_unint - t_restore,
         },
     }
+    if restore_work is not None:
+        result["aia_restore_work"] = restore_work
+    if guest_file_trace is not None:
+        result["guest_file_trace"] = guest_file_trace
     (out_dir / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(
         f"PASS [{args.name}]: UART concatenation exact ({len(uart_u)} bytes), "
@@ -451,6 +606,16 @@ def main() -> int:
     )
     if args.require_checkpoint_virtualized:
         print(f"    V=1 at checkpoint: {ckpt_report['virtualized']}")
+    if restore_work is not None:
+        print(
+            f"    AIA restore work: {restore_work['aplic_s_msis']} APLIC->IMSIC MSIs, "
+            f"{restore_work['s_mode_ipi_doorbells']} S-mode IMSIC IPIs on "
+            f"{restore_work['ipi_target_harts']} Hart page(s)"
+        )
+    if guest_file_trace is not None:
+        print(
+            f"    AIA KVM guest-file MSIs after restore: {guest_file_trace['guest_file_writes']}"
+        )
     return 0
 
 
