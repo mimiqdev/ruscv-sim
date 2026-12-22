@@ -138,6 +138,7 @@ impl Installed {
             max_consecutive_idle_jumps,
             consecutive_idle_jumps_without_turn,
             diagnostics_enabled,
+            imsic_present,
             has_custom_devices,
             warm_reboot_on_syscon_reset,
             reset_pc,
@@ -165,6 +166,7 @@ impl Installed {
             reset_pc,
             boot_regs,
             diagnostics_enabled,
+            imsic_present,
         );
         #[cfg(test)]
         {
@@ -252,6 +254,7 @@ impl Installed {
             max_consecutive_idle_jumps: _,
             consecutive_idle_jumps_without_turn,
             diagnostics_enabled: _,
+            imsic_present: _,
             has_custom_devices: _,
             warm_reboot_on_syscon_reset: _,
             reset_pc: _,

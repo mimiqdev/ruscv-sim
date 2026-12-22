@@ -311,8 +311,9 @@ fn compute_vs_aia_top(csr: &crate::csr::CsrFile) -> Option<TopInterrupt> {
     let guest_topei = csr.guest_topei_value();
     let ext_pending = (pending & (1u64 << 9)) != 0;
 
-    let mut candidates: Vec<VsCandidate> = Vec::new();
-    if ext_pending {
+    // The AIA candidate list reduces to at most two finalists: one virtual
+    // supervisor external interrupt and one non-external candidate.
+    let external = ext_pending.then(|| {
         let (num, tie_rank) = if vgein_valid && guest_topei != 0 {
             ((guest_topei & 0x7FF) as u16, 1)
         } else if vgein == 0 && iid == 9 && hvictl_iprio != 0 {
@@ -320,46 +321,63 @@ fn compute_vs_aia_top(csr: &crate::csr::CsrFile) -> Option<TopInterrupt> {
         } else {
             (256, 1)
         };
-        candidates.push(VsCandidate {
+        VsCandidate {
             identity: 9,
             priority_number: num,
             default_above_sei: true,
             tie_rank,
             hvictl: false,
             dpr: false,
-        });
-    }
-    if !vti {
-        let mut mask = pending & !(1u64 << 9);
+        }
+    });
+    let other = if !vti {
+        let mask = pending & !(1u64 << 9);
         // Only VS-numbered standard supervisor interrupts exist here: 1,5,13.
+        let mut best: Option<VsCandidate> = None;
         for id in [1u8, 5, 13] {
-            let bit = 1u64 << id;
-            if mask & bit != 0 {
-                mask &= !bit;
-                let _ = (geilen, has_imsic);
-                candidates.push(VsCandidate {
-                    identity: id,
-                    priority_number: 0,
-                    default_above_sei: false,
-                    tie_rank: default_rank_vs(id),
-                    hvictl: false,
-                    dpr: false,
-                });
+            if mask & (1u64 << id) == 0 {
+                continue;
+            }
+            let candidate = VsCandidate {
+                identity: id,
+                priority_number: 0,
+                default_above_sei: false,
+                tie_rank: default_rank_vs(id),
+                hvictl: false,
+                dpr: false,
+            };
+            if best
+                .as_ref()
+                .is_none_or(|current| effective_vs_key(&candidate) < effective_vs_key(current))
+            {
+                best = Some(candidate);
             }
         }
+        best
     } else if iid != 9 {
-        candidates.push(VsCandidate {
+        Some(VsCandidate {
             identity: iid,
             priority_number: u16::from(hvictl_iprio),
             default_above_sei: !hvictl_dpr,
             tie_rank: default_rank_vs(iid),
             hvictl: true,
             dpr: hvictl_dpr,
-        });
-    }
-    let winner = *candidates
-        .iter()
-        .min_by_key(|cand| effective_vs_key(cand))?;
+        })
+    } else {
+        None
+    };
+    let winner = match (external, other) {
+        (Some(a), Some(b)) => {
+            if effective_vs_key(&a) <= effective_vs_key(&b) {
+                a
+            } else {
+                b
+            }
+        }
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
     let iprio = if !ipriom {
         1
     } else if winner.priority_number == 0 {

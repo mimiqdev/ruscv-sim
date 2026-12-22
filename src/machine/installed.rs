@@ -36,6 +36,9 @@ pub(super) struct Installed {
     pub(super) consecutive_idle_jumps_without_turn: u64,
     /// Whether `--trace-mmio` or `--warn-mmio` diagnostics are enabled.
     pub(super) diagnostics_enabled: bool,
+    /// Cached construction predicate: true only when the selected AIA mode has
+    /// an IMSIC, so `transfer_deposits()` is one failed branch when it does not.
+    pub(super) imsic_present: bool,
     /// Whether a non-`ruscv-virt` custom board is installed (timed hooks / watchdog reset).
     pub(super) has_custom_devices: bool,
     /// Whether `PlatformEvent::SysconReset` executes an in-run `ResetKind::Software`
@@ -263,6 +266,7 @@ impl Installed {
             max_consecutive_idle_jumps: config.max_consecutive_idle_jumps,
             consecutive_idle_jumps_without_turn: 0,
             diagnostics_enabled: config.mmio_trace.is_some() || config.warn_mmio,
+            imsic_present: config.aia.has_imsic(),
             has_custom_devices: !config.board.is_ruscv_virt(),
             warm_reboot_on_syscon_reset: config.board.warm_reboot_on_syscon_reset(),
             reset_pc,
@@ -281,7 +285,11 @@ impl Installed {
     ///
     /// ORs every Platform deposit bitset into the target Hart's interrupt file
     /// and clears the bitsets. It cannot fail and does not advance time.
+    #[inline]
     pub(super) fn transfer_deposits(&mut self) {
+        if !self.imsic_present {
+            return;
+        }
         let deposits = self.platform.take_imsic_deposits();
         for deposit in deposits {
             let Some(slot) = self.harts.get_mut(deposit.hart as usize) else {
