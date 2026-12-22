@@ -58,6 +58,13 @@ pub(crate) struct VirtioBlkRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct AiaRecord {
+    pub(crate) mode: String,
+    pub(crate) geilen: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct EffectiveConfigRecord {
     pub(crate) platform: String,
     pub(crate) transport_native: bool,
@@ -110,6 +117,8 @@ pub(crate) struct EffectiveConfigRecord {
     pub(crate) extensions: Vec<ExtensionRecord>,
     pub(crate) virtio_blk: Option<VirtioBlkRecord>,
     pub(crate) verbose: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) aia: Option<AiaRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

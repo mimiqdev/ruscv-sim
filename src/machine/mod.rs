@@ -950,3 +950,7 @@ mod m7b_tests;
 
 #[cfg(test)]
 mod m7c_tests;
+
+#[cfg(test)]
+#[path = "aia_tests.rs"]
+mod aia_tests;
