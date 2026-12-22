@@ -165,6 +165,11 @@ pub(crate) fn expected_builtin_device_slots(
 
 impl SystemBus {
     pub(crate) fn snapshot_state(&mut self) -> Result<SystemBusSnapshot, SnapshotError> {
+        if !self.imsic_deposits_empty() {
+            return Err(SnapshotError::malformed(
+                "IMSIC deposit bitset is non-empty at checkpoint boundary",
+            ));
+        }
         // Exhaustive classification of every SystemBus field without `..`.
         let SystemBus {
             ram: _,
@@ -189,6 +194,9 @@ impl SystemBus {
             uart_sink: _,
             devices,
             num_harts: _,
+            aia_mode: _,
+            aia_geilen: _,
+            aia_deposits,
             clint,
             clint_size: _,
             plic,
@@ -216,7 +224,7 @@ impl SystemBus {
                 "pending warm reset is queued at checkpoint boundary",
             ));
         }
-        let _ = (ledger, last_mmio_write_committed);
+        let _ = (aia_deposits, ledger, last_mmio_write_committed);
         let mut snapped_slots = Vec::new();
         for slot in device_slots.iter_mut() {
             if !matches!(slot.device, SlotBackend::Device(_)) {
@@ -276,6 +284,9 @@ impl SystemBus {
             uart_sink: _,
             devices,
             num_harts: _,
+            aia_mode: _,
+            aia_geilen: _,
+            aia_deposits,
             clint,
             clint_size: _,
             plic,
@@ -297,6 +308,13 @@ impl SystemBus {
             return Err(SnapshotError::malformed(
                 "TLM/device-target SystemBus composition is not restorable",
             ));
+        }
+        if let Some(deposits) = aia_deposits.as_mut() {
+            for files in deposits.iter_mut() {
+                for words in files.iter_mut() {
+                    *words = [0; 4];
+                }
+            }
         }
         // Validate the device-slot sequence against this freshly built bus
         // before mutating any state.

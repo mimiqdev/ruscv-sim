@@ -97,17 +97,17 @@ pub(crate) use self::bus::expected_builtin_device_slots;
 #[cfg(test)]
 pub(crate) use self::bus::DeviceTimes;
 pub(crate) use self::bus::{
-    DeviceSlotSnapshot, DueEventOutcome, HartSystemBusBackend, InboundSystemBusBackend,
-    SystemBusSnapshot,
+    DeviceSlotSnapshot, DueEventOutcome, HartSystemBusBackend, ImsicDeposit, ImsicFileKind,
+    InboundSystemBusBackend, SystemBusSnapshot,
 };
 pub use self::bus::{
     PresentedInterruptLines, SysconAction, SystemBus, SystemBusConfig, SYSCON_FINISHER_FAIL,
     SYSCON_FINISHER_PASS, SYSCON_FINISHER_RESET, SYSTEM_BUS_CLINT_BASE, SYSTEM_BUS_CLINT_SIZE,
-    SYSTEM_BUS_HTIF_BASE, SYSTEM_BUS_HTIF_SIZE, SYSTEM_BUS_PLIC_BASE, SYSTEM_BUS_PLIC_GATEWAY,
-    SYSTEM_BUS_PLIC_NUM_SOURCES, SYSTEM_BUS_PLIC_SIZE, SYSTEM_BUS_PLIC_UART_SOURCE,
-    SYSTEM_BUS_PLIC_VIRTIO_BLK_SOURCE, SYSTEM_BUS_SYSCON_BASE, SYSTEM_BUS_SYSCON_SIZE,
-    SYSTEM_BUS_UART_BASE, SYSTEM_BUS_UART_WINDOW, SYSTEM_BUS_VIRTIO_BLK_BASE,
-    SYSTEM_BUS_VIRTIO_BLK_SIZE,
+    SYSTEM_BUS_HTIF_BASE, SYSTEM_BUS_HTIF_SIZE, SYSTEM_BUS_IMSIC_M_BASE, SYSTEM_BUS_IMSIC_S_BASE,
+    SYSTEM_BUS_PLIC_BASE, SYSTEM_BUS_PLIC_GATEWAY, SYSTEM_BUS_PLIC_NUM_SOURCES,
+    SYSTEM_BUS_PLIC_SIZE, SYSTEM_BUS_PLIC_UART_SOURCE, SYSTEM_BUS_PLIC_VIRTIO_BLK_SOURCE,
+    SYSTEM_BUS_SYSCON_BASE, SYSTEM_BUS_SYSCON_SIZE, SYSTEM_BUS_UART_BASE, SYSTEM_BUS_UART_WINDOW,
+    SYSTEM_BUS_VIRTIO_BLK_BASE, SYSTEM_BUS_VIRTIO_BLK_SIZE,
 };
 pub use self::device::{
     BusAccessContext, DmaPolicy, DmaPort, MmioDevice, ResetKind, MAX_DMA_CHUNK_BYTES,

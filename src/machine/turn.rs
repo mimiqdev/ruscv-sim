@@ -43,6 +43,7 @@ impl Installed {
                 }
             }
         }
+        self.transfer_deposits();
         Ok(())
     }
 
@@ -72,6 +73,7 @@ impl Installed {
                 if let Some(kind) = outcome.warm_reset {
                     self.handle_warm_reset(kind)?;
                 }
+                self.transfer_deposits();
                 Ok(None)
             }
             Err((device, err)) => Ok(Some(Self::on_time_error_to_failure(
@@ -207,7 +209,6 @@ impl Installed {
     /// locally enabled future timer compare is armed).
     pub(super) fn wfi_wake_pending(&mut self) -> Result<bool, MachineError> {
         const STIE: u64 = 1 << 5;
-        const VSTIE: u64 = 1 << 6;
         const MTIE: u64 = 1 << 7;
         if self.harts[0].core.haltreq() {
             return Ok(true);
@@ -227,7 +228,7 @@ impl Installed {
         if csr.sstc_enabled() && (csr.mie() & STIE) != 0 && csr.stimecmp() > mtime {
             return Ok(true);
         }
-        if csr.vsstc_enabled() && (csr.mie() & VSTIE) != 0 {
+        if csr.vs_timer_can_wake() {
             let vtime = mtime.wrapping_add(csr.htimedelta());
             if csr.vstimecmp() > vtime {
                 return Ok(true);
@@ -244,7 +245,6 @@ impl Installed {
     /// and `VSTIE` set.
     pub(super) fn settle_wait(&mut self) -> WaitSettlement {
         const STIE: u64 = 1 << 5;
-        const VSTIE: u64 = 1 << 6;
         const MTIE: u64 = 1 << 7;
         let Ok(mtime) = self.platform.read_mtime() else {
             return WaitSettlement::NoProgress;
@@ -275,7 +275,7 @@ impl Installed {
         } else {
             None
         };
-        let vstimer_delta = if csr.vsstc_enabled() && (csr.mie() & VSTIE) != 0 {
+        let vstimer_delta = if csr.vs_timer_can_wake() {
             let vtime_guest = mtime.wrapping_add(csr.htimedelta());
             let compare = csr.vstimecmp();
             (compare > vtime_guest)
@@ -406,6 +406,7 @@ impl Installed {
         } else {
             vtime
         };
+        self.transfer_deposits();
         let _ = self.publish_platform_time();
         if timed_devices_active
             && !warm_reset_fired

@@ -602,6 +602,7 @@ impl Installed {
                 hook(&self.platform);
             }
             let hart = self.harts[0].core.step_transition(observe);
+            self.transfer_deposits();
             if matches!(hart.outcome, StepOutcome::Waiting) && self.pending_terminal_event {
                 self.pending_terminal_event = false;
                 break hart;
