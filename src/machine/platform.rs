@@ -514,6 +514,7 @@ impl Platform {
                         config.num_harts,
                         config.aia,
                         config.geilen,
+                        config.effective_hypervisor(),
                     )
                     .map_err(MachineError::Placement)?,
                 ));

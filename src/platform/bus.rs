@@ -3,6 +3,9 @@
 use crate::blocking::{BlockingDeviceEvent, BlockingInitiator, DeviceOutcome, DevicePath};
 use crate::csr::AiaMode;
 use crate::memory::{MemoryError, MemoryInterface, SimpleMemory};
+use crate::peripherals::aplic::{
+    Aplic, AplicDeliveryMode, APLIC_DOMAIN_SIZE, APLIC_ROOT_BASE, APLIC_S_BASE,
+};
 use crate::peripherals::{
     Clint, Plic, Uart16550, VirtioMmioBlk, CLINT_SIZE, PLIC_SIZE, VIRTIO_MMIO_SIZE,
 };
@@ -33,9 +36,9 @@ use super::ref_soc_devices::{
 };
 use super::region::{AddressMap, AddressRegion, IrqBinding, MmioAperture, RegionKind, RegionMap};
 use super::virt_devices::{
-    clint_mmio_read, clint_mmio_reset, clint_mmio_write, plic_mmio_read, plic_mmio_reset,
-    plic_mmio_write, HtifDevice, PlicGatewayDevice, TestSysconDevice, Uart16550Device,
-    VirtioBlkDevice,
+    aplic_mmio_read, aplic_mmio_write, clint_mmio_read, clint_mmio_reset, clint_mmio_write,
+    plic_mmio_read, plic_mmio_write, HtifDevice, PlicGatewayDevice, TestSysconDevice,
+    Uart16550Device, VirtioBlkDevice,
 };
 use super::{merge_warm_reset_kind, PlatformEvent, SecondaryHartResetPolicy};
 
@@ -87,6 +90,12 @@ pub const IMSIC_PAGE_SIZE: u64 = 0x1000;
 pub const IMSIC_S_HART_STRIDE: u64 = 0x8000;
 /// Number of interrupt files per Hart in the doorbell map (M, S, 7 guest).
 pub(crate) const IMSIC_FILES_PER_HART: usize = 9;
+/// APLIC root M-domain control region base (ADR-0008 §5.1).
+pub const SYSTEM_BUS_APLIC_ROOT_BASE: u64 = APLIC_ROOT_BASE;
+/// APLIC supervisor child-domain control region base (ADR-0008 §5.1).
+pub const SYSTEM_BUS_APLIC_S_BASE: u64 = APLIC_S_BASE;
+/// Byte length of one APLIC domain control region.
+pub const SYSTEM_BUS_APLIC_SIZE: usize = APLIC_DOMAIN_SIZE;
 
 /// Which interrupt file a drained Platform deposit targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +115,7 @@ pub(crate) struct ImsicDeposit {
 
 mod backends;
 mod config;
+mod interrupts;
 mod routing;
 mod snapshot;
 
@@ -115,7 +125,11 @@ pub(crate) use config::DeviceTimes;
 pub(crate) use config::DueEventOutcome;
 use config::{BuiltinSlotKind, MmioDeviceSlot, SlotBackend};
 pub use config::{PresentedInterruptLines, SysconAction, SystemBusConfig};
-pub(crate) use snapshot::{expected_builtin_device_slots, DeviceSlotSnapshot, SystemBusSnapshot};
+use interrupts::InterruptController;
+pub(crate) use snapshot::{
+    expected_builtin_device_slots, DeviceSlotSnapshot, InterruptControllerSnapshot,
+    InterruptSectionKind, SystemBusSnapshot,
+};
 
 /// System Bus connecting CPU, RAM, and pluggable [`MmioDevice`] peripherals.
 pub struct SystemBus {
@@ -155,8 +169,7 @@ pub struct SystemBus {
     pub(in crate::platform::bus) aia_deposits: Option<Vec<[[u64; 4]; IMSIC_FILES_PER_HART]>>,
     pub(in crate::platform::bus) clint: Clint,
     pub(in crate::platform::bus) clint_size: usize,
-    pub(in crate::platform::bus) plic: Plic,
-    pub(in crate::platform::bus) plic_base: u64,
+    pub(in crate::platform::bus) interrupts: InterruptController,
     /// Host/gateway level bitmask for PLIC sources `1..=63` (shared with `PlicGatewayDevice`).
     pub(in crate::platform::bus) plic_source_levels: Arc<AtomicU64>,
     /// Set when a Hart-origin MMIO write (or non-RAM AMO RMW) committed during the current turn.
@@ -261,6 +274,7 @@ impl SystemBus {
             1,
             AiaMode::None,
             0,
+            false,
         )
     }
 
@@ -277,6 +291,7 @@ impl SystemBus {
         num_harts: u32,
         aia_mode: AiaMode,
         aia_geilen: u8,
+        has_hypervisor: bool,
     ) -> Result<Self, String> {
         if num_harts == 0 || num_harts as usize > crate::memory::MAX_SMP_HARTS {
             return Err(format!(
@@ -297,7 +312,16 @@ impl SystemBus {
                 board.plic_num_sources(),
             )
         };
-        let plic = Plic::new(plic_base, plic_num_sources, num_harts * 2);
+        let interrupts = if aia_mode.has_csrs() {
+            let mode = if aia_mode.has_imsic() {
+                AplicDeliveryMode::Msi
+            } else {
+                AplicDeliveryMode::Direct
+            };
+            InterruptController::Aplic(Box::new(Aplic::new(mode, num_harts, has_hypervisor)))
+        } else {
+            InterruptController::Plic(Plic::new(plic_base, plic_num_sources, num_harts * 2))
+        };
         let plic_source_levels = Arc::new(AtomicU64::new(0));
         let mut regions = config.build_region_map();
         let mut raw_slots: Vec<MmioDeviceSlot> = Vec::new();
@@ -348,15 +372,36 @@ impl SystemBus {
                 irq_bindings: Vec::new(),
                 last_irq_mask: 0,
             });
-            raw_slots.push(MmioDeviceSlot {
-                device: SlotBackend::DirectPlic,
-                builtin: BuiltinSlotKind::Plic,
-                base: config.plic_base,
-                size: config.plic_size as u64,
-                dma_policy: DmaPolicy::None,
-                irq_bindings: Vec::new(),
-                last_irq_mask: 0,
-            });
+            if aia_mode.has_csrs() {
+                raw_slots.push(MmioDeviceSlot {
+                    device: SlotBackend::DirectAplicRoot,
+                    builtin: BuiltinSlotKind::Aplic,
+                    base: SYSTEM_BUS_APLIC_ROOT_BASE,
+                    size: APLIC_DOMAIN_SIZE as u64,
+                    dma_policy: DmaPolicy::None,
+                    irq_bindings: Vec::new(),
+                    last_irq_mask: 0,
+                });
+                raw_slots.push(MmioDeviceSlot {
+                    device: SlotBackend::DirectAplicSupervisor,
+                    builtin: BuiltinSlotKind::Aplic,
+                    base: SYSTEM_BUS_APLIC_S_BASE,
+                    size: APLIC_DOMAIN_SIZE as u64,
+                    dma_policy: DmaPolicy::None,
+                    irq_bindings: Vec::new(),
+                    last_irq_mask: 0,
+                });
+            } else {
+                raw_slots.push(MmioDeviceSlot {
+                    device: SlotBackend::DirectPlic,
+                    builtin: BuiltinSlotKind::Plic,
+                    base: config.plic_base,
+                    size: config.plic_size as u64,
+                    dma_policy: DmaPolicy::None,
+                    irq_bindings: Vec::new(),
+                    last_irq_mask: 0,
+                });
+            }
             raw_slots.push(MmioDeviceSlot {
                 device: SlotBackend::Device(Mutex::new(Box::new(Uart16550Device::new(
                     uart.clone(),
@@ -635,8 +680,7 @@ impl SystemBus {
                 .then(|| vec![[[0u64; 4]; IMSIC_FILES_PER_HART]; num_harts as usize]),
             clint,
             clint_size,
-            plic,
-            plic_base,
+            interrupts,
             plic_source_levels,
             last_mmio_write_committed: false,
             virtual_time_bias: 0,
@@ -879,7 +923,7 @@ impl SystemBus {
         clint_mmio_reset(&mut self.clint);
         self.virtual_time_bias = old_vtime;
         self.ledger.reanchor(0);
-        plic_mmio_reset(&mut self.plic, self.plic_base);
+        self.interrupts.reset();
         self.plic_source_levels.store(0, Ordering::Relaxed);
         if let Some(deposits) = self.aia_deposits.as_mut() {
             for files in deposits.iter_mut() {
@@ -933,18 +977,7 @@ impl SystemBus {
             .clint
             .read_mtimecmp(hart_id)
             .is_some_and(|compare| mtime >= compare);
-        let m_ctx = hart_id.saturating_mul(2);
-        let s_ctx = m_ctx.saturating_add(1);
-        let (meip, seip) = if self.aia_mode.has_csrs() {
-            // In AIA modes the PLIC is replaced by the APLIC (not yet wired in
-            // Milestone 10-A); until M10-B wired sources are unconnected.
-            (false, false)
-        } else {
-            (
-                self.plic.find_highest_priority_interrupt(m_ctx) != 0,
-                self.plic.find_highest_priority_interrupt(s_ctx) != 0,
-            )
-        };
+        let (meip, seip) = self.interrupts.lines_for_hart(hart_id);
         PresentedInterruptLines {
             msip,
             mtip,
@@ -1306,12 +1339,8 @@ impl SystemBus {
             .is_some_and(DevicePath::uart_window_is_host_served)
     }
 
-    pub(in crate::platform::bus) fn plic_source_in_service(&self, source_id: u32) -> bool {
-        self.plic.is_in_service(source_id)
-    }
-
     pub(in crate::platform::bus) fn plic_source_effective_level(&self, source_id: u32) -> bool {
-        let num_sources = self.plic.num_sources();
+        let num_sources = self.interrupts.num_sources();
         if source_id == 0 || source_id >= num_sources {
             return false;
         }
@@ -1339,18 +1368,19 @@ impl SystemBus {
         false
     }
 
-    pub(in crate::platform::bus) fn reconcile_plic_source(&mut self, source_id: u32) {
-        let num_sources = self.plic.num_sources();
+    /// Samples one source wire level into the controller without draining MSIs.
+    fn reconcile_plic_source_level(&mut self, source_id: u32) {
+        let num_sources = self.interrupts.num_sources();
         if source_id == 0 || source_id >= num_sources {
             return;
         }
-        if self.plic_source_in_service(source_id)
-            || !self.plic_source_effective_level(source_id)
-            || self.plic.is_pending(source_id)
-        {
-            return;
-        }
-        self.plic.trigger_interrupt(source_id);
+        let level = self.plic_source_effective_level(source_id);
+        self.interrupts.apply_source_level(source_id, level);
+    }
+
+    pub(in crate::platform::bus) fn reconcile_plic_source(&mut self, source_id: u32) {
+        self.reconcile_plic_source_level(source_id);
+        self.drain_aplic_msis();
     }
 
     pub(in crate::platform::bus) fn reconcile_device_irqs(&mut self, slot_idx: usize) {
@@ -1362,21 +1392,23 @@ impl SystemBus {
         let bindings_len = self.device_slots[slot_idx].irq_bindings.len();
         for i in 0..bindings_len {
             let source_id = self.device_slots[slot_idx].irq_bindings[i].plic_source;
-            self.reconcile_plic_source(source_id);
+            self.reconcile_plic_source_level(source_id);
         }
+        self.drain_aplic_msis();
     }
 
     pub(in crate::platform::bus) fn reconcile_all_plic_sources(&mut self) {
-        let num_sources = self.plic.num_sources();
+        let num_sources = self.interrupts.num_sources();
         for source_id in 1..num_sources {
-            self.reconcile_plic_source(source_id);
+            self.reconcile_plic_source_level(source_id);
         }
+        self.drain_aplic_msis();
     }
 
-    /// Sets the host/gateway level for PLIC external interrupt `source_id`
+    /// Sets the host/gateway level for external interrupt `source_id`
     /// (`1..num_sources`) and reconciles its level gateway.
     pub fn set_plic_source_level(&mut self, source_id: u32, level: bool) -> bool {
-        let num_sources = self.plic.num_sources();
+        let num_sources = self.interrupts.num_sources();
         if source_id == 0 || source_id >= num_sources || source_id >= 64 {
             return false;
         }

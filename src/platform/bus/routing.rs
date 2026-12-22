@@ -158,7 +158,10 @@ impl SystemBus {
     }
 
     /// Map an address to (hart, implemented file kind, offset inside its 4-KiB page).
-    fn imsic_doorbell_target(&self, paddr: u64) -> Option<(u32, Option<ImsicFileKind>, u64)> {
+    pub(super) fn imsic_doorbell_target(
+        &self,
+        paddr: u64,
+    ) -> Option<(u32, Option<ImsicFileKind>, u64)> {
         if !self.aia_mode.has_imsic() {
             return None;
         }
@@ -463,6 +466,7 @@ impl SystemBus {
                 BuiltinSlotKind::Htif => "HTIF",
                 BuiltinSlotKind::Clint => "CLINT",
                 BuiltinSlotKind::Plic => "PLIC",
+                BuiltinSlotKind::Aplic => "APLIC",
                 _ => ap_name,
             };
             let err = PhysicalBackendError::target(
@@ -489,6 +493,7 @@ impl SystemBus {
         let cur_mtime = self.mtime();
         let is_direct_clint = self.device_slots[slot_idx].is_direct_clint();
         let is_direct_plic = self.device_slots[slot_idx].is_direct_plic();
+        let direct_aplic_domain = self.device_slots[slot_idx].direct_aplic_domain();
         let mut clint_mtime_written = false;
         let mut plic_reconcile_all = false;
         let mut emitted = Vec::new();
@@ -522,30 +527,90 @@ impl SystemBus {
             }
         } else if is_direct_plic {
             match descriptor.category {
-                PhysicalAccessKind::Fetch | PhysicalAccessKind::DataRead => plic_mmio_read(
-                    &mut self.plic,
-                    offset,
-                    descriptor.width,
-                    descriptor.category,
-                )
-                .map(|bytes| {
-                    PhysicalResponse::new(descriptor, PhysicalResponseCompletion::Read(bytes))
-                }),
+                PhysicalAccessKind::Fetch | PhysicalAccessKind::DataRead => {
+                    match &mut self.interrupts {
+                        InterruptController::Plic(plic) => {
+                            plic_mmio_read(plic, offset, descriptor.width, descriptor.category).map(
+                                |bytes| {
+                                    PhysicalResponse::new(
+                                        descriptor,
+                                        PhysicalResponseCompletion::Read(bytes),
+                                    )
+                                },
+                            )
+                        }
+                        InterruptController::Aplic(_) => Err(PhysicalBackendError::host(
+                            "PLIC slot with APLIC controller",
+                        )),
+                    }
+                }
                 PhysicalAccessKind::DataWrite => {
                     let payload = request.write_payload().ok_or_else(|| {
                         PhysicalBackendError::protocol(format!(
                             "validated native {ap_name} write was missing its payload"
                         ))
                     })?;
-                    plic_mmio_write(&mut self.plic, offset, descriptor.width, payload).map(
-                        |reconcile| {
-                            plic_reconcile_all = reconcile;
+                    match &mut self.interrupts {
+                        InterruptController::Plic(plic) => {
+                            plic_mmio_write(plic, offset, descriptor.width, payload).map(
+                                |reconcile| {
+                                    plic_reconcile_all = reconcile;
+                                    PhysicalResponse::new(
+                                        descriptor,
+                                        PhysicalResponseCompletion::WriteAcknowledgement,
+                                    )
+                                },
+                            )
+                        }
+                        InterruptController::Aplic(_) => Err(PhysicalBackendError::host(
+                            "PLIC slot with APLIC controller",
+                        )),
+                    }
+                }
+            }
+        } else if let Some(domain) = direct_aplic_domain {
+            match descriptor.category {
+                PhysicalAccessKind::Fetch | PhysicalAccessKind::DataRead => {
+                    match &mut self.interrupts {
+                        InterruptController::Aplic(aplic) => aplic_mmio_read(
+                            aplic,
+                            domain,
+                            offset,
+                            descriptor.width,
+                            descriptor.category,
+                        )
+                        .map(|bytes| {
                             PhysicalResponse::new(
                                 descriptor,
-                                PhysicalResponseCompletion::WriteAcknowledgement,
+                                PhysicalResponseCompletion::Read(bytes),
                             )
-                        },
-                    )
+                        }),
+                        InterruptController::Plic(_) => Err(PhysicalBackendError::host(
+                            "APLIC slot with PLIC controller",
+                        )),
+                    }
+                }
+                PhysicalAccessKind::DataWrite => {
+                    let payload = request.write_payload().ok_or_else(|| {
+                        PhysicalBackendError::protocol(format!(
+                            "validated native {ap_name} write was missing its payload"
+                        ))
+                    })?;
+                    match &mut self.interrupts {
+                        InterruptController::Aplic(aplic) => {
+                            aplic_mmio_write(aplic, domain, offset, descriptor.width, payload).map(
+                                |()| {
+                                    PhysicalResponse::new(
+                                        descriptor,
+                                        PhysicalResponseCompletion::WriteAcknowledgement,
+                                    )
+                                },
+                            )
+                        }
+                        InterruptController::Plic(_) => Err(PhysicalBackendError::host(
+                            "APLIC slot with PLIC controller",
+                        )),
+                    }
                 }
             }
         } else {
@@ -617,8 +682,11 @@ impl SystemBus {
             }
             if plic_reconcile_all {
                 self.reconcile_all_plic_sources();
-            } else if !is_direct_clint && !is_direct_plic {
+            } else if !is_direct_clint && !is_direct_plic && direct_aplic_domain.is_none() {
                 self.reconcile_device_irqs(slot_idx);
+            }
+            if direct_aplic_domain.is_some() {
+                self.drain_aplic_msis();
             }
             let _ = self.publish_emitted_events(emitted, false);
         }
