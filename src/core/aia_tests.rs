@@ -690,7 +690,7 @@ fn aia_sgei_guest_files_hgeip_hgeie_vgein_and_vseip() {
     assert_ne!(read_m(&core, machine::MIP) & (1 << 10), 0);
 }
 
-// ---------- Brute-force top model (ADR-0008 §10) ----------
+// ---------- Independent brute-force top model (ADR-0008 §10) ----------
 
 struct SplitMix64(u64);
 impl SplitMix64 {
@@ -703,314 +703,1085 @@ impl SplitMix64 {
     }
 }
 
-#[test]
-fn aia_top_matches_bruteforce_model_over_randomized_state() {
-    // Separate brute-force model for the AIA candidate rules: parse the
-    // candidate sets from CSR state and verify top(M)/top(S)/top(VS) identities.
-    let mut rng = SplitMix64(0x000A_2A2A_5EED_0002);
-    let mut hits_m = 0usize;
-    let mut hits_s = 0usize;
-    let mut hits_vs = 0usize;
-    let mut hvictl_hits = 0usize;
-    let mut guest_hits = 0usize;
-    let mut mvip_hits = 0usize;
-    for case in 0..5000 {
-        let geilen = (rng.next() % 4) as u8; // 0..3
-        let mut core = new_core(AiaMode::AplicImsic, geilen, true, false, true);
-        // Randomize pending/enable bits and virtual bits via CSRs.
-        let mideleg_mask = crate::csr::SUPERVISOR_INTERRUPTS
-            | crate::csr::VIRTUAL_SUPERVISOR_INTERRUPTS
-            | SGEI_BIT
-            | (1 << 13);
-        write_m(&mut core, machine::MIDELEG, rng.next() & mideleg_mask);
-        write_m(
-            &mut core,
-            hypervisor::HIDELEG,
-            rng.next() & crate::csr::VIRTUAL_SUPERVISOR_INTERRUPTS,
-        );
-        write_m(&mut core, machine::MIE, rng.next() & ((1 << 14) - 1));
-        write_m(&mut core, machine::MIP, rng.next() & ((1 << 14) - 1));
-        write_m(&mut core, hypervisor::HVIEN, (rng.next() & 1) << 13);
-        write_m(
-            &mut core,
-            hypervisor::HVIP,
-            rng.next() & crate::csr::VIRTUAL_SUPERVISOR_INTERRUPTS,
-        );
-        // Populate M/S files and random identity state.
-        let mut files: Vec<(u16, u64, u64, bool)> = Vec::new();
-        for (level, select_sel, reg_sel, sel_reg) in [
-            (0usize, machine::MISELECT, machine::MIREG, machine::MISELECT),
-            (
-                1usize,
-                supervisor::SISELECT,
-                supervisor::SIREG,
-                supervisor::SISELECT,
-            ),
-        ] {
-            let _ = select_sel;
-            write_m(&mut core, sel_reg, 0x70);
-            let deliv = u64::from(rng.next() & 1 == 1);
-            write_m(&mut core, reg_sel, deliv);
-            write_m(&mut core, sel_reg, 0x72);
-            write_m(&mut core, reg_sel, rng.next() & 0xFF);
-            let pending = rng.next() & ((1 << 14) - 1);
-            let enabled = rng.next() & ((1 << 14) - 1);
-            write_m(&mut core, sel_reg, 0x80);
-            write_m(&mut core, reg_sel, pending);
-            write_m(&mut core, sel_reg, 0xC0);
-            write_m(&mut core, reg_sel, enabled);
-            let _ = level;
-            files.push((0, pending, enabled, deliv != 0));
-        }
-        // Guest file 1 if GEILEN>0.
-        let mut guest_topei = 0u64;
-        if geilen >= 1 {
-            write_m(&mut core, hypervisor::HSTATUS, 1 << hstatus::VGEIN_SHIFT);
-            write_m(&mut core, virtualization::VSISELECT, 0x70);
-            write_m(&mut core, virtualization::VSIREG, 1);
-            write_m(&mut core, virtualization::VSISELECT, 0x72);
-            write_m(&mut core, virtualization::VSIREG, rng.next() & 0xFF);
-            write_m(&mut core, virtualization::VSISELECT, 0x80);
-            write_m(
-                &mut core,
-                virtualization::VSIREG,
-                rng.next() & ((1 << 14) - 1),
-            );
-            write_m(&mut core, virtualization::VSISELECT, 0xC0);
-            write_m(
-                &mut core,
-                virtualization::VSIREG,
-                rng.next() & ((1 << 14) - 1),
-            );
-            // read back topei via M-mode m? guest file only via vstopei with VGEIN=1
-            guest_topei = read_m(&core, virtualization::VSTOPEI);
-        }
-        // Random hvictl/vsip injections.
-        let vti = rng.next() & 3 == 0;
-        let iid = rng.next() % 20;
-        let iprio = rng.next() & 0xFF;
-        let dpr = rng.next() & 1;
-        let ipriom = rng.next() & 1;
-        write_m(
-            &mut core,
-            hypervisor::HVICTL,
-            (u64::from(vti) << 30) | (iid << 16) | (dpr << 9) | (ipriom << 8) | iprio,
-        );
-        // mvien arbitrary bits 1,9,13; mvip values.
-        write_m(
-            &mut core,
-            machine::MVIEN,
-            rng.next() & ((1 << 1) | (1 << 9) | (1 << 13)),
-        );
-        write_m(
-            &mut core,
-            machine::MVIP,
-            rng.next() & ((1 << 1) | (1 << 9) | (1 << 13)),
-        );
-        // VSIP/VSIE aliases through direct hypervisor CSRs.
-        write_m(&mut core, virtualization::VSIP, rng.next());
-        write_m(&mut core, virtualization::VSIE, rng.next());
+// Independent architectural constants from the Privileged/AIA specs.
+const REF_SSIP: u64 = 1 << 1;
+const REF_STIP: u64 = 1 << 5;
+const REF_SEIP: u64 = 1 << 9;
+const REF_LCOFI: u64 = 1 << 13;
+const REF_SGEI: u64 = 1 << 12;
+const REF_VIRT: u64 = (1 << 2) | (1 << 6) | (1 << 10);
+const REF_SUPERVISOR: u64 = REF_SSIP | REF_STIP | REF_SEIP;
+const REF_MACHINE_LINES: u64 = (1 << 3) | (1 << 7) | (1 << 11);
+const REF_AI_A_PRIORITY_ORDER: [u8; 11] = [11, 3, 7, 9, 1, 5, 12, 10, 2, 6, 13];
 
-        let candidates = core.interrupt_candidates();
-        // Brute model M: mip & mie & ~mideleg priority default order.
-        let mip = core.state().csr.mip();
-        let mie = core.state().csr.mie();
-        let mideleg = core.state().csr.mideleg();
-        let hideleg = core.state().csr.hideleg();
-        let m_mask = mip & mie & !mideleg;
-        let expected_m = [11u8, 3, 7, 9, 1, 5, 12, 10, 2, 6, 13]
-            .into_iter()
-            .find(|&id| m_mask & (1u64 << id) != 0);
-        let got_m = candidates.top_m().map(|t| t.identity);
-        assert_eq!(got_m, expected_m, "M top case {case}");
-        // Brute model S: (mip&mie&mideleg&!hideleg) | mvien extra bits
-        let mask_s = crate::csr::SUPERVISOR_INTERRUPTS
-            | SGEI_BIT
-            | (1 << 13)
-            | crate::csr::VIRTUAL_SUPERVISOR_INTERRUPTS;
-        let base_s = mip & mie & mideleg & !hideleg & mask_s;
-        let mvip = core.state().csr.mvip_value();
-        let mvien = core.state().csr.mvien_value();
-        let sie_extra = core.state().csr.sie_extra_for_test();
-        let extra_s = mvip & mvien & !mideleg & !hideleg & mask_s & sie_extra;
-        let s_mask = base_s | extra_s;
-        let expected_s = [11u8, 3, 7, 9, 1, 5, 12, 10, 2, 6, 13]
-            .into_iter()
-            .find(|&id| s_mask & (1u64 << id) != 0);
-        let got_s = candidates.top_s().map(|t| t.identity);
-        assert_eq!(got_s, expected_s, "S top case {case}");
-        // Brute model VS: read vsip/vsie and vstopi values independently.
-        let vsip = core.state().csr.vsip_value();
-        let vsie = core.state().csr.vsie_value();
-        let pending = vsip & vsie;
-        let ext = (pending & (1 << 9)) != 0;
-        let vgein = (read_m(&core, hypervisor::HSTATUS) & hstatus::VGEIN_MASK) >> 12;
-        let vgein_valid = geilen >= 1 && vgein == 1;
-        let hvictl = read_m(&core, hypervisor::HVICTL);
-        let vti = (hvictl & (1 << 30)) != 0;
-        let iid = ((hvictl >> 16) & 0x3F) as u8;
-        let iprio = (hvictl & 0xFF) as u16;
-        let dpr = (hvictl & (1 << 9)) != 0;
-        let ipriom = (hvictl & (1 << 8)) != 0;
-        // Build brute candidates with explicit ordering model.
-        #[derive(Clone, Copy)]
-        struct C {
-            id: u8,
-            prio: u16,
-            above: bool,
-            rank: u16,
-            hv: bool,
-            dpr: bool,
+#[derive(Clone, Copy, Default)]
+struct RefFile {
+    eidelivery: bool,
+    eithreshold: u8,
+    eip: [u64; 4],
+    eie: [u64; 4],
+}
+
+impl RefFile {
+    fn top_identity(self) -> Option<u8> {
+        for id in 1u16..=255 {
+            if self.eithreshold != 0 && id >= u16::from(self.eithreshold) {
+                break;
+            }
+            let word = (id / 64) as usize;
+            let bit = 1u64 << (id % 64);
+            if (self.eip[word] & self.eie[word] & bit) != 0 {
+                return Some(id as u8);
+            }
         }
-        let mut list: Vec<C> = Vec::new();
-        let rank = |id: u8| match id {
-            9 => 1,
-            1 => 2,
-            5 => 3,
-            13 => 4,
-            _ => 5,
+        None
+    }
+    fn signal(self) -> bool {
+        self.eidelivery && self.top_identity().is_some()
+    }
+    fn topei(self) -> u64 {
+        self.top_identity()
+            .map_or(0, |id| (u64::from(id) << 16) | u64::from(id))
+    }
+}
+
+fn random_ref_file(rng: &mut SplitMix64) -> RefFile {
+    let eidelivery = rng.next() & 1 == 0;
+    let eithreshold = match rng.next() % 4 {
+        0 => 0,
+        1 => (rng.next() % 16) as u8,
+        2 => (rng.next() % 80) as u8,
+        _ => (rng.next() & 0xFF) as u8,
+    };
+    let mut eip = [0u64; 4];
+    let mut eie = [0u64; 4];
+    for word in 0..4 {
+        eip[word] = rng.next();
+        eie[word] = rng.next();
+    }
+    // Identity 0 is reserved in word 0 bit 0.
+    eip[0] &= !1;
+    eie[0] &= !1;
+    if rng.next() & 1 == 0 {
+        // Bias some cases toward low identities so every candidate is exercised.
+        eip[0] &= 0xFFFF;
+        eie[0] &= 0xFFFF;
+    }
+    RefFile {
+        eidelivery,
+        eithreshold,
+        eip,
+        eie,
+    }
+}
+
+fn write_ref_file_mhs(core: &mut RiscvCore, kind: u8, file: RefFile) {
+    let (select, reg) = match kind {
+        0 => (machine::MISELECT, machine::MIREG),
+        1 => (supervisor::SISELECT, supervisor::SIREG),
+        _ => (virtualization::VSISELECT, virtualization::VSIREG),
+    };
+    write_m(core, select, 0x70);
+    write_m(core, reg, u64::from(file.eidelivery));
+    write_m(core, select, 0x72);
+    write_m(core, reg, u64::from(file.eithreshold));
+    for word in 0..4u64 {
+        write_m(core, select, 0x80 + 2 * word);
+        write_m(core, reg, file.eip[word as usize]);
+    }
+    for word in 0..4u64 {
+        write_m(core, select, 0xC0 + 2 * word);
+        write_m(core, reg, file.eie[word as usize]);
+    }
+}
+
+#[derive(Clone, Default)]
+struct RefState {
+    has_imsic: bool,
+    hypervisor: bool,
+    geilen: u8,
+    sscofpmf: bool,
+    stce_m: bool,
+    stce_h: bool,
+    htimedelta: u64,
+    time: u64,
+    stimecmp: u64,
+    vstimecmp: u64,
+    mideleg: u64,
+    hideleg: u64,
+    mvien: u64,
+    mip_ssip: bool,
+    mip_stip_sw: bool,
+    mip_lcofi_sw: bool,
+    mvip_bit1_sep: bool,
+    mvip_seip: bool,
+    mvip_lcofi: bool,
+    hvip: u64,
+    hvip13: bool,
+    hvien: u64,
+    hvictl_vti: bool,
+    hvictl_iid: u8,
+    hvictl_dpr: bool,
+    hvictl_ipriom: bool,
+    hvictl_iprio: u8,
+    mie: u64,
+    sie_extra: u64,
+    vsie_extra: u64,
+    vgein: u64,
+    hgeie: u64,
+    m_file: RefFile,
+    s_file: RefFile,
+    guest_files: Vec<RefFile>,
+}
+
+impl RefState {
+    fn sgei_enabled(&self) -> bool {
+        self.hypervisor && self.geilen > 0
+    }
+    fn guest_file(&self, index: u64) -> Option<RefFile> {
+        if index >= 1 && index <= u64::from(self.geilen) {
+            self.guest_files.get(index as usize).copied()
+        } else {
+            None
+        }
+    }
+    fn hgeip(&self) -> u64 {
+        let mut value = 0u64;
+        for index in 1..=u64::from(self.geilen) {
+            if self.guest_file(index).is_some_and(RefFile::signal) {
+                value |= 1 << index;
+            }
+        }
+        value
+    }
+    fn mip(&self) -> u64 {
+        let mut value = 0u64;
+        if self.mip_ssip {
+            value |= REF_SSIP;
+        }
+        let stip = if self.stce_m {
+            self.time >= self.stimecmp
+        } else {
+            self.mip_stip_sw
         };
-        if ext {
-            let (p, r) = if vgein_valid && guest_topei != 0 {
-                ((guest_topei & 0x7FF) as u16, 1)
-            } else if vgein == 0 && iid == 9 && (iprio & 0xFF) != 0 {
-                (iprio, 1)
-            } else {
-                (256, 1)
-            };
-            list.push(C {
-                id: 9,
-                prio: p,
-                above: true,
-                rank: r,
-                hv: false,
-                dpr: false,
-            });
+        if stip {
+            value |= REF_STIP;
         }
-        if !vti {
-            for id in [1u8, 5, 13] {
-                if pending & (1u64 << id) != 0 {
-                    list.push(C {
-                        id,
-                        prio: 0,
-                        above: false,
-                        rank: rank(id),
-                        hv: false,
-                        dpr: false,
-                    });
+        let s_signal = self.has_imsic && self.s_file.signal();
+        let sw_seip = (self.mvien & REF_SEIP) == 0 && self.mvip_seip;
+        if s_signal || sw_seip {
+            value |= REF_SEIP;
+        }
+        if self.has_imsic && self.m_file.signal() {
+            value |= 1 << 11;
+        }
+        if self.sgei_enabled() && (self.hgeip() & self.hgeie) != 0 {
+            value |= REF_SGEI;
+        }
+        if self.sscofpmf && self.mip_lcofi_sw {
+            value |= REF_LCOFI;
+        }
+        if self.hypervisor {
+            let mut virt = self.hvip & REF_VIRT;
+            if self.has_imsic {
+                if let Some(file) = self.guest_file(self.vgein) {
+                    if file.signal() {
+                        virt |= 1 << 10;
+                    }
                 }
             }
-        } else if iid != 9 {
-            list.push(C {
-                id: iid,
-                prio: iprio,
-                above: !dpr,
-                rank: rank(iid),
-                hv: true,
-                dpr,
-            });
+            if self.stce_m && self.stce_h {
+                let vtime = self.time.wrapping_add(self.htimedelta);
+                if vtime >= self.vstimecmp {
+                    virt |= 1 << 6;
+                }
+            }
+            value |= virt;
         }
-        let predicted = if list.is_empty() {
-            None
+        value
+    }
+    fn mvip(&self) -> u64 {
+        let mut value = 0u64;
+        if self.mvien & REF_SSIP != 0 {
+            if self.mvip_bit1_sep {
+                value |= REF_SSIP;
+            }
+        } else if self.mip_ssip {
+            value |= REF_SSIP;
+        }
+        if !self.stce_m && self.mip_stip_sw {
+            value |= REF_STIP;
+        }
+        if self.mvip_seip {
+            value |= REF_SEIP;
+        }
+        if self.sscofpmf && self.mvip_lcofi {
+            value |= REF_LCOFI;
+        }
+        value
+    }
+    fn hs_mask(&self) -> u64 {
+        REF_SUPERVISOR | if self.sscofpmf { REF_LCOFI } else { 0 }
+    }
+    fn sip(&self) -> u64 {
+        let mask = self.hs_mask();
+        (self.mip() & self.mideleg & mask) | (self.mvip() & self.mvien & !self.mideleg & mask)
+    }
+    fn sie(&self) -> u64 {
+        let mask = self.hs_mask();
+        (self.mie & self.mideleg & mask) | (self.sie_extra & self.mvien & !self.mideleg & mask)
+    }
+    fn hip(&self) -> u64 {
+        let mask = REF_VIRT | if self.sgei_enabled() { REF_SGEI } else { 0 };
+        self.mip() & mask
+    }
+    fn hie(&self) -> u64 {
+        let mask = REF_VIRT | if self.sgei_enabled() { REF_SGEI } else { 0 };
+        self.mie & mask
+    }
+    fn hvip_value(&self) -> u64 {
+        (self.hvip & REF_VIRT)
+            | if self.sscofpmf && self.hvip13 {
+                REF_LCOFI
+            } else {
+                0
+            }
+    }
+    fn vsip(&self) -> u64 {
+        let mut value = (self.mip() & self.hideleg & REF_VIRT) >> 1;
+        if self.sscofpmf {
+            if self.hideleg & REF_LCOFI != 0 {
+                value |= self.sip() & REF_LCOFI;
+            } else if self.hvien & REF_LCOFI != 0 && self.hvip13 {
+                value |= REF_LCOFI;
+            }
+        }
+        value
+    }
+    fn vsie(&self) -> u64 {
+        let mut value = (self.mie & self.hideleg & REF_VIRT) >> 1;
+        if self.sscofpmf {
+            if self.hideleg & REF_LCOFI != 0 {
+                value |= self.sie() & REF_LCOFI;
+            } else if self.hvien & REF_LCOFI != 0 {
+                value |= self.vsie_extra & REF_LCOFI;
+            }
+        }
+        value
+    }
+    fn top_by_order(mask: u64) -> Option<u8> {
+        REF_AI_A_PRIORITY_ORDER
+            .into_iter()
+            .find(|&id| mask & (1u64 << id) != 0)
+    }
+    fn top_m_mask(&self) -> u64 {
+        (self.mip() & self.mie) & !self.mideleg
+    }
+    fn top_m(&self) -> Option<u8> {
+        Self::top_by_order(self.top_m_mask())
+    }
+    fn top_s_mask(&self) -> u64 {
+        let pending = self.mip() & self.mie;
+        let base = pending & self.mideleg & !self.hideleg;
+        let mask = self.hs_mask();
+        let extra =
+            self.mvip() & self.mvien & !self.mideleg & !self.hideleg & mask & self.sie_extra;
+        base | extra
+    }
+    fn top_s(&self) -> Option<u8> {
+        Self::top_by_order(self.top_s_mask())
+    }
+    fn vstopi(&self) -> (Option<(u8, u8)>, [bool; 5], Option<bool>) {
+        let vsip = self.vsip();
+        let vsie = self.vsie();
+        let pending = vsip & vsie;
+        let ext_pending = pending & (1 << 9) != 0;
+        let guest_topei = if self.has_imsic && self.hypervisor {
+            self.guest_file(self.vgein).map_or(0, RefFile::topei)
         } else {
-            let key = |c: &C| -> (u8, u16, u16) {
-                let class = if c.prio == 0 {
-                    if c.above {
-                        0
-                    } else {
-                        2
-                    }
-                } else {
-                    1
+            0
+        };
+        let vgein_valid = self.has_imsic
+            && self.hypervisor
+            && self.vgein >= 1
+            && self.vgein <= u64::from(self.geilen);
+        let mut cases = [false; 5];
+        #[derive(Clone, Copy)]
+        struct Cand {
+            id: u8,
+            prio: u16,
+            above_sei: bool,
+            hvictl: bool,
+            dpr: bool,
+            default_rank: u16,
+        }
+        let default_rank = |id: u8| -> u16 {
+            match id {
+                9 => 1,
+                1 => 2,
+                5 => 3,
+                13 => 4,
+                _ => 5,
+            }
+        };
+        let default_beats = |a: &Cand, b: &Cand| -> bool {
+            match (a.hvictl, b.hvictl) {
+                (true, true) => false,
+                (true, false) => !a.dpr,
+                (false, true) => b.dpr,
+                (false, false) => a.default_rank < b.default_rank,
+            }
+        };
+        let beats = |a: &Cand, b: &Cand| -> bool {
+            let a_above = a.prio == 0 && a.above_sei;
+            let b_above = b.prio == 0 && b.above_sei;
+            if a_above != b_above {
+                return a_above;
+            }
+            let a_below = a.prio == 0 && !a.above_sei;
+            let b_below = b.prio == 0 && !b.above_sei;
+            if a_below != b_below {
+                return !a_below;
+            }
+            if a.prio == 0 {
+                return default_beats(a, b);
+            }
+            let an = a.prio.min(256);
+            let bn = b.prio.min(256);
+            if an != bn {
+                return an < bn;
+            }
+            default_beats(a, b)
+        };
+        let external = if ext_pending {
+            if vgein_valid && guest_topei != 0 {
+                cases[0] = true;
+                Some(Cand {
+                    id: 9,
+                    prio: (guest_topei & 0x7FF) as u16,
+                    above_sei: false,
+                    hvictl: false,
+                    dpr: false,
+                    default_rank: 1,
+                })
+            } else if self.vgein == 0 && self.hvictl_iid == 9 && self.hvictl_iprio != 0 {
+                cases[1] = true;
+                Some(Cand {
+                    id: 9,
+                    prio: u16::from(self.hvictl_iprio),
+                    above_sei: false,
+                    hvictl: false,
+                    dpr: false,
+                    default_rank: 1,
+                })
+            } else {
+                cases[2] = true;
+                Some(Cand {
+                    id: 9,
+                    prio: 256,
+                    above_sei: false,
+                    hvictl: false,
+                    dpr: false,
+                    default_rank: 1,
+                })
+            }
+        } else {
+            None
+        };
+        let other = if !self.hvictl_vti {
+            let mut best: Option<Cand> = None;
+            for id in [1u8, 5, 13] {
+                if pending & (1u64 << id) == 0 {
+                    continue;
+                }
+                let cand = Cand {
+                    id,
+                    prio: 0,
+                    above_sei: false,
+                    hvictl: false,
+                    dpr: false,
+                    default_rank: default_rank(id),
                 };
-                let num = if c.prio == 0 {
-                    0
-                } else if c.prio > 255 {
-                    256
+                if best.as_ref().is_none_or(|b| default_beats(&cand, b)) {
+                    best = Some(cand);
+                }
+            }
+            cases[3] = best.is_some();
+            best
+        } else if self.hvictl_iid != 9 {
+            cases[4] = true;
+            Some(Cand {
+                id: self.hvictl_iid,
+                prio: u16::from(self.hvictl_iprio),
+                above_sei: !self.hvictl_dpr,
+                hvictl: true,
+                dpr: self.hvictl_dpr,
+                default_rank: 5,
+            })
+        } else {
+            None
+        };
+        let dpr_case = if cases[4] {
+            Some(self.hvictl_dpr)
+        } else {
+            None
+        };
+        let winner = match (external, other) {
+            (Some(ext), Some(oth)) => {
+                if beats(&oth, &ext) {
+                    Some(oth)
                 } else {
-                    c.prio
-                };
-                let r = if c.hv {
-                    if c.dpr {
-                        2
-                    } else {
-                        0
-                    }
-                } else {
-                    c.rank
-                };
-                (class, num, r)
-            };
-            let best = list.iter().min_by_key(|c| key(c)).unwrap();
-            let iprio_out = if !ipriom {
+                    Some(ext)
+                }
+            }
+            (Some(ext), None) => Some(ext),
+            (None, Some(oth)) => Some(oth),
+            (None, None) => None,
+        };
+        let result = winner.map(|w| {
+            let iprio = if !self.hvictl_ipriom {
                 1
-            } else if best.prio == 0 {
-                if best.hv {
-                    if best.dpr {
+            } else if w.prio == 0 {
+                if w.hvictl {
+                    if w.dpr {
                         255
                     } else {
                         0
                     }
-                } else if best.above {
+                } else if w.above_sei {
                     0
                 } else {
                     255
                 }
-            } else if best.prio > 255 {
+            } else if w.prio > 255 {
                 255
             } else {
-                best.prio
+                w.prio as u8
             };
-            Some((best.id, iprio_out))
-        };
-        let got_vs = candidates.top_vs().map(|t| (t.identity, t.iprio));
-        assert_eq!(got_vs, predicted, "VS top case {case}");
-        // xtopi values must agree with the top functions.
-        for (level, top, topi_addr) in [
-            (crate::core::TopLevel::M, candidates.top_m(), machine::MTOPI),
-            (
-                crate::core::TopLevel::S,
-                candidates.top_s(),
-                supervisor::STOPI,
-            ),
-            (
-                crate::core::TopLevel::VS,
-                candidates.top_vs(),
-                virtualization::VSTOPI,
-            ),
-        ] {
-            let expected = top.map_or(0, |t| {
-                (u64::from(t.identity) << 16)
-                    | crate::core::topi_value_for_csr(&core.state().csr, level) & 0xFF
-            });
-            let got = crate::core::topi_value_for_csr(&core.state().csr, level);
-            assert_eq!(got, expected);
-            // direct CSR read as M uses same value
-            let _ = topi_addr;
-            let _ = top;
-        }
-        if got_m.is_some() {
-            hits_m += 1;
-        }
-        if got_s.is_some() {
-            hits_s += 1;
-        }
-        if got_vs.is_some() {
-            hits_vs += 1;
-        }
-        if hvictl & (1 << 30) != 0 {
-            hvictl_hits += 1;
-        }
-        if guest_topei != 0 {
-            guest_hits += 1;
-        }
-        if extra_s != 0 {
-            mvip_hits += 1;
+            (w.id, iprio)
+        });
+        (result, cases, dpr_case)
+    }
+}
+
+fn ref_topi(top: Option<(u8, u8)>) -> u64 {
+    top.map_or(0, |(id, iprio)| (u64::from(id) << 16) | u64::from(iprio))
+}
+
+fn random_mask_choice(rng: &mut SplitMix64, mask: u64) -> u64 {
+    let mut value = rng.next() & mask;
+    // Bias a few bits on/off so every implemented bit appears in the run.
+    if rng.next() & 1 == 0 {
+        let bit = mask.isolate_lowest_one();
+        if bit != 0 {
+            value |= bit;
         }
     }
-    assert!(hits_m > 0 && hits_s > 0 && hits_vs > 0);
-    assert!(hvictl_hits > 0);
-    assert!(mvip_hits > 0 || guest_hits > 0);
+    value
+}
+
+#[test]
+fn aia_top_matches_bruteforce_model_over_randomized_state() {
+    let mut rng = SplitMix64(0x000A_2A2A_5EED_0002);
+    let mut seen_vs_cases = [0usize; 5];
+    let mut seen_dpr = [0usize; 2];
+    let mut seen_ipriom = [0usize; 2];
+    let mut seen_sgei_candidate = 0usize;
+    let mut seen_sgei_win = 0usize;
+    let mut seen_mvien_bits = [0usize; 3]; // bits 1, 9, 13
+    let mut seen_hvien_lcofi = 0usize;
+    let mut seen_s_timer = 0usize;
+    let mut seen_vs_timer = 0usize;
+    let mut seen_top_m = 0usize;
+    let mut seen_top_s = 0usize;
+    let mut seen_top_vs = 0usize;
+    let mut seen_trap_m = 0usize;
+    let mut seen_trap_s = 0usize;
+    let mut seen_trap_vs = 0usize;
+    let mut seen_mip_stip = 0usize;
+    let mut seen_mip_vstip = 0usize;
+    let mut seen_sgei_mip = 0usize;
+    let mut seen_hvip_lcofi = 0usize;
+
+    for case in 0..5000usize {
+        let has_imsic = rng.next() & 1 == 0;
+        let mode = if has_imsic {
+            AiaMode::AplicImsic
+        } else {
+            AiaMode::Aplic
+        };
+        let hypervisor = rng.next() & 1 == 0;
+        let geilen = if has_imsic && hypervisor {
+            (rng.next() % 4) as u8
+        } else {
+            0
+        };
+        let sscofpmf = rng.next() & 1 == 0;
+        let stce_m = rng.next() & 1 == 0;
+        let stce_h = hypervisor && rng.next() & 1 == 0;
+        let mut core = new_core(mode, geilen, hypervisor, false, sscofpmf);
+
+        let mut state = RefState {
+            has_imsic,
+            hypervisor,
+            geilen,
+            sscofpmf,
+            stce_m,
+            stce_h,
+            guest_files: vec![RefFile::default(); usize::from(geilen) + 1],
+            ..RefState::default()
+        };
+
+        // Timer state and envcfg STCE bits.
+        state.time = rng.next() % 400;
+        state.htimedelta = if hypervisor { rng.next() % 50 } else { 0 };
+        state.stimecmp = match rng.next() % 3 {
+            0 => state.time,
+            1 => state.time.saturating_add(1 + rng.next() % 100),
+            _ => state.time.saturating_sub(1 + rng.next() % 50),
+        };
+        state.vstimecmp = match rng.next() % 3 {
+            0 => state.time.wrapping_add(state.htimedelta),
+            1 => state
+                .time
+                .wrapping_add(state.htimedelta)
+                .wrapping_add(1 + rng.next() % 100),
+            _ => state
+                .time
+                .wrapping_add(state.htimedelta)
+                .wrapping_sub(1 + rng.next() % 50),
+        };
+        write_m(
+            &mut core,
+            machine::MENVCFG,
+            if stce_m { crate::csr::envcfg::STCE } else { 0 },
+        );
+        if hypervisor {
+            write_m(
+                &mut core,
+                hypervisor::HENVCFG,
+                if stce_h { crate::csr::envcfg::STCE } else { 0 },
+            );
+            write_m(&mut core, hypervisor::HTIMEDELTA, state.htimedelta);
+            write_m(&mut core, virtualization::VSTIMECMP, state.vstimecmp);
+        }
+        write_m(&mut core, supervisor::STIMECMP, state.stimecmp);
+        core.state_mut().csr.set_time(state.time);
+
+        // Interrupt files and guest files.
+        if has_imsic {
+            state.m_file = random_ref_file(&mut rng);
+            state.s_file = random_ref_file(&mut rng);
+            write_ref_file_mhs(&mut core, 0, state.m_file);
+            write_ref_file_mhs(&mut core, 1, state.s_file);
+            if hypervisor && geilen > 0 {
+                for index in 1..=geilen {
+                    let file = random_ref_file(&mut rng);
+                    state.guest_files[usize::from(index)] = file;
+                    write_m(
+                        &mut core,
+                        hypervisor::HSTATUS,
+                        u64::from(index) << hstatus::VGEIN_SHIFT,
+                    );
+                    write_ref_file_mhs(&mut core, 2, file);
+                }
+            }
+        }
+        // Final VGEIN and HGEIE.
+        if hypervisor {
+            let raw_vgein = if geilen == 0 {
+                0
+            } else {
+                rng.next() % (u64::from(geilen) + 2)
+            };
+            write_m(
+                &mut core,
+                hypervisor::HSTATUS,
+                raw_vgein << hstatus::VGEIN_SHIFT,
+            );
+            state.vgein = if raw_vgein >= 1 && raw_vgein <= u64::from(geilen) {
+                raw_vgein
+            } else {
+                0
+            };
+            let hgeie_mask = if geilen == 0 {
+                0
+            } else {
+                (1u64 << (u32::from(geilen) + 1)) - 2
+            };
+            let hgeie = random_mask_choice(&mut rng, hgeie_mask);
+            write_m(&mut core, hypervisor::HGEIE, hgeie);
+            state.hgeie = hgeie & hgeie_mask;
+        }
+
+        // Delegation.
+        let s_deleg_mask = REF_SUPERVISOR | if sscofpmf { REF_LCOFI } else { 0 };
+        let mideleg_choice = rng.next() & s_deleg_mask;
+        let mideleg = mideleg_choice
+            | if hypervisor {
+                REF_VIRT | if geilen > 0 { REF_SGEI } else { 0 }
+            } else {
+                0
+            };
+        write_m(&mut core, machine::MIDELEG, mideleg_choice);
+        state.mideleg = mideleg;
+        if hypervisor {
+            let hideleg = rng.next() & REF_VIRT;
+            write_m(&mut core, hypervisor::HIDELEG, hideleg);
+            state.hideleg = hideleg;
+        }
+
+        // MVIP/MVIEN and software MIP/MVIP bits.
+        let mvien_mask = REF_SSIP | REF_SEIP | if sscofpmf { REF_LCOFI } else { 0 };
+        let mvien = random_mask_choice(&mut rng, mvien_mask);
+        write_m(&mut core, machine::MVIEN, mvien);
+        state.mvien = mvien;
+
+        let mip_value = (if rng.next() & 1 == 0 { REF_SSIP } else { 0 })
+            | (if !stce_m && rng.next() & 1 == 0 {
+                REF_STIP
+            } else {
+                0
+            })
+            | (if (mvien & REF_SEIP) == 0 && rng.next() & 1 == 0 {
+                REF_SEIP
+            } else {
+                0
+            })
+            | (if sscofpmf && rng.next() & 1 == 0 {
+                REF_LCOFI
+            } else {
+                0
+            });
+        write_m(&mut core, machine::MIP, mip_value);
+        state.mip_ssip = mip_value & REF_SSIP != 0;
+        state.mip_stip_sw = !stce_m && mip_value & REF_STIP != 0;
+        state.mip_lcofi_sw = sscofpmf && mip_value & REF_LCOFI != 0;
+        if mvien & REF_SEIP == 0 {
+            state.mvip_seip = mip_value & REF_SEIP != 0;
+        }
+
+        let mvip_value = (if rng.next() & 1 == 0 { REF_SSIP } else { 0 })
+            | (if rng.next() & 1 == 0 { REF_STIP } else { 0 })
+            | (if rng.next() & 1 == 0 { REF_SEIP } else { 0 })
+            | (if sscofpmf && rng.next() & 1 == 0 {
+                REF_LCOFI
+            } else {
+                0
+            });
+        write_m(&mut core, machine::MVIP, mvip_value);
+        if mvien & REF_SSIP != 0 {
+            state.mvip_bit1_sep = mvip_value & REF_SSIP != 0;
+        } else {
+            state.mip_ssip = mvip_value & REF_SSIP != 0;
+        }
+        if !stce_m {
+            state.mip_stip_sw = mvip_value & REF_STIP != 0;
+        }
+        state.mvip_seip = mvip_value & REF_SEIP != 0;
+        if sscofpmf {
+            state.mvip_lcofi = mvip_value & REF_LCOFI != 0;
+        }
+
+        // Hypervisor injection and control.
+        if hypervisor {
+            let hvip_choice = (rng.next() & REF_VIRT)
+                | (if sscofpmf && rng.next() & 1 == 0 {
+                    REF_LCOFI
+                } else {
+                    0
+                });
+            write_m(&mut core, hypervisor::HVIP, hvip_choice);
+            state.hvip = hvip_choice & REF_VIRT;
+            state.hvip13 = sscofpmf && hvip_choice & REF_LCOFI != 0;
+            let hvien_choice = if sscofpmf && rng.next() & 1 == 0 {
+                REF_LCOFI
+            } else {
+                0
+            };
+            write_m(&mut core, hypervisor::HVIEN, hvien_choice);
+            state.hvien = hvien_choice;
+            let vti = rng.next() & 1 == 0;
+            let iid = (rng.next() % 24) as u8;
+            let dpr = rng.next() & 1 == 0;
+            let ipriom = rng.next() & 1 == 0;
+            let iprio = (rng.next() & 0xFF) as u8;
+            let hvictl = (u64::from(vti) << 30)
+                | (u64::from(iid) << 16)
+                | (u64::from(dpr) << 9)
+                | (u64::from(ipriom) << 8)
+                | u64::from(iprio);
+            write_m(&mut core, hypervisor::HVICTL, hvictl);
+            state.hvictl_vti = vti;
+            state.hvictl_iid = iid;
+            state.hvictl_dpr = dpr;
+            state.hvictl_ipriom = ipriom;
+            state.hvictl_iprio = iprio;
+        }
+
+        // MIE, then SIE/HIE/VSIE writes with their spec-defined aliasing.
+        let mie_mask = s_deleg_mask
+            | REF_MACHINE_LINES
+            | if hypervisor { REF_VIRT } else { 0 }
+            | if hypervisor && geilen > 0 {
+                REF_SGEI
+            } else {
+                0
+            };
+        let mie_choice = random_mask_choice(&mut rng, mie_mask);
+        write_m(&mut core, machine::MIE, mie_choice);
+        state.mie = mie_choice & mie_mask;
+
+        let sie_value = rng.next() & ((1 << 14) - 1);
+        write_m(&mut core, supervisor::SIE, sie_value);
+        let hs_mask = s_deleg_mask;
+        let delegated = state.mideleg & hs_mask;
+        state.mie = (state.mie & !delegated) | (sie_value & delegated);
+        let extra = state.mvien & !state.mideleg & hs_mask;
+        state.sie_extra = (state.sie_extra & !extra) | (sie_value & extra);
+
+        if hypervisor {
+            let hie_value = rng.next() & ((1 << 14) - 1);
+            write_m(&mut core, hypervisor::HIE, hie_value);
+            let hie_mask = REF_VIRT | if geilen > 0 { REF_SGEI } else { 0 };
+            state.mie = (state.mie & !hie_mask) | (hie_value & hie_mask);
+
+            let vsie_value = rng.next() & ((1 << 14) - 1);
+            write_m(&mut core, virtualization::VSIE, vsie_value);
+            let deleg = state.hideleg & REF_VIRT;
+            state.mie = (state.mie & !deleg) | ((vsie_value << 1) & deleg);
+            if sscofpmf && ((state.hideleg & REF_LCOFI) != 0 || (state.hvien & REF_LCOFI) != 0) {
+                state.vsie_extra = (state.vsie_extra & !REF_LCOFI) | (vsie_value & REF_LCOFI);
+            }
+        }
+
+        // Global enables and current mode.
+        let mstatus_mie = rng.next() & 1 == 0;
+        let mstatus_sie = rng.next() & 1 == 0;
+        let mstatus =
+            (if mstatus_mie { 1 << 3 } else { 0 }) | (if mstatus_sie { 1 << 1 } else { 0 });
+        write_m(&mut core, machine::MSTATUS, mstatus);
+        let vs_sie = if hypervisor {
+            let enabled = rng.next() & 1 == 0;
+            write_m(
+                &mut core,
+                virtualization::VSSTATUS,
+                if enabled { 1 << 1 } else { 0 },
+            );
+            enabled
+        } else {
+            false
+        };
+        let choices: &[(PrivilegeMode, bool)] = if hypervisor {
+            &[
+                (PrivilegeMode::Machine, false),
+                (PrivilegeMode::Supervisor, false),
+                (PrivilegeMode::User, false),
+                (PrivilegeMode::Supervisor, true),
+                (PrivilegeMode::User, true),
+            ]
+        } else {
+            &[
+                (PrivilegeMode::Machine, false),
+                (PrivilegeMode::Supervisor, false),
+                (PrivilegeMode::User, false),
+            ]
+        };
+        let (current_priv, current_v) = choices[(rng.next() as usize) % choices.len()];
+        set_mode(&mut core, current_priv, current_v);
+
+        // ----- Independent expected values from the shadow state -----
+        let expected_mip = state.mip();
+        let expected_mvip = state.mvip();
+        let expected_sip = state.sip();
+        let expected_sie = state.sie();
+        let expected_m = state.top_m();
+        let expected_s = state.top_s();
+        let expected_s_mask = state.top_s_mask();
+        let (expected_vs, vs_cases, dpr_case) = state.vstopi();
+        let expected_mtopi = ref_topi(expected_m.map(|id| (id, 1)));
+        let expected_stopi = ref_topi(expected_s.map(|id| (id, 1)));
+        let expected_vstopi = ref_topi(expected_vs);
+
+        assert_eq!(
+            read_m(&core, machine::MIP),
+            expected_mip,
+            "case {case}: mip"
+        );
+        if hypervisor {
+            assert_eq!(
+                read_m(&core, machine::MIP) & REF_SGEI,
+                expected_mip & REF_SGEI,
+                "case {case}: SGEIP"
+            );
+        }
+        assert_eq!(
+            read_m(&core, machine::MVIP),
+            expected_mvip,
+            "case {case}: mvip"
+        );
+        assert_eq!(
+            read_m(&core, supervisor::SIP),
+            expected_sip,
+            "case {case}: sip"
+        );
+        assert_eq!(
+            read_m(&core, supervisor::SIE),
+            expected_sie,
+            "case {case}: sie"
+        );
+        assert_eq!(read_m(&core, machine::MIE), state.mie, "case {case}: mie");
+        if hypervisor {
+            assert_eq!(
+                read_m(&core, hypervisor::HIE),
+                state.hie(),
+                "case {case}: hie"
+            );
+            assert_eq!(
+                read_m(&core, hypervisor::HIP),
+                state.hip(),
+                "case {case}: hip"
+            );
+            assert_eq!(
+                read_m(&core, hypervisor::HVIP),
+                state.hvip_value(),
+                "case {case}: hvip"
+            );
+            assert_eq!(
+                read_m(&core, virtualization::VSIP),
+                state.vsip(),
+                "case {case}: vsip"
+            );
+            assert_eq!(
+                read_m(&core, virtualization::VSIE),
+                state.vsie(),
+                "case {case}: vsie"
+            );
+            assert_eq!(
+                read_m(&core, hypervisor::HGEIE),
+                state.hgeie,
+                "case {case}: hgeie"
+            );
+            assert_eq!(
+                read_m(&core, hypervisor::HGEIP),
+                state.hgeip(),
+                "case {case}: hgeip"
+            );
+            assert_eq!(
+                (read_m(&core, hypervisor::HSTATUS) & hstatus::VGEIN_MASK) >> hstatus::VGEIN_SHIFT,
+                state.vgein,
+                "case {case}: VGEIN"
+            );
+            assert_eq!(
+                read_m(&core, machine::MVIEN),
+                state.mvien,
+                "case {case}: mvien"
+            );
+        }
+
+        assert_eq!(
+            read_m(&core, machine::MTOPI),
+            expected_mtopi,
+            "case {case}: mtopi"
+        );
+        assert_eq!(
+            read_m(&core, supervisor::STOPI),
+            expected_stopi,
+            "case {case}: stopi"
+        );
+        if hypervisor {
+            assert_eq!(
+                read_m(&core, virtualization::VSTOPI),
+                expected_vstopi,
+                "case {case}: vstopi"
+            );
+        }
+
+        let candidates = core.interrupt_candidates();
+        assert_eq!(
+            candidates.top_m().map(|t| (t.identity, t.iprio as u8)),
+            expected_m.map(|id| (id, 1)),
+            "case {case}: top(M) mask {:#x}",
+            state.top_m_mask()
+        );
+        assert_eq!(
+            candidates.top_s().map(|t| (t.identity, t.iprio as u8)),
+            expected_s.map(|id| (id, 1)),
+            "case {case}: top(S) mask {:#x}",
+            expected_s_mask
+        );
+        assert_eq!(
+            candidates.top_vs().map(|t| (t.identity, t.iprio as u8)),
+            expected_vs,
+            "case {case}: top(VS) vsip={:#x} vsie={:#x}",
+            state.vsip(),
+            state.vsie()
+        );
+
+        // Trap acceptance: level, identity/IPRIO, and architectural cause.
+        let m_enabled = current_priv != PrivilegeMode::Machine || mstatus_mie;
+        let hs_enabled = current_v
+            || match current_priv {
+                PrivilegeMode::Supervisor => mstatus_sie,
+                PrivilegeMode::User => true,
+                PrivilegeMode::Machine => false,
+            };
+        let vs_enabled = hypervisor
+            && current_v
+            && match current_priv {
+                PrivilegeMode::Supervisor => vs_sie,
+                PrivilegeMode::User => true,
+                PrivilegeMode::Machine => false,
+            };
+        let mut expected_trap = None;
+        if m_enabled {
+            if let Some(id) = expected_m {
+                expected_trap = Some((crate::core::TopLevel::M, id, 1u8));
+            }
+        }
+        if expected_trap.is_none() && current_priv != PrivilegeMode::Machine && hs_enabled {
+            if let Some(id) = expected_s {
+                expected_trap = Some((crate::core::TopLevel::S, id, 1u8));
+            }
+        }
+        if expected_trap.is_none() && vs_enabled {
+            if let Some((id, iprio)) = expected_vs {
+                expected_trap = Some((crate::core::TopLevel::VS, id, iprio));
+            }
+        }
+        let actual = core.accepted_interrupt_full();
+        match expected_trap {
+            None => assert!(
+                actual.is_none(),
+                "case {case}: expected no interrupt, got {:?}",
+                actual
+            ),
+            Some((level, identity, iprio)) => {
+                let accepted = actual.unwrap_or_else(|| {
+                    panic!("case {case}: expected trap {level:?} id {identity}, got none")
+                });
+                assert_eq!(accepted.level, level, "case {case}: trap level");
+                assert_eq!(
+                    accepted.top.identity, identity,
+                    "case {case}: trap identity"
+                );
+                assert_eq!(accepted.top.iprio as u8, iprio, "case {case}: trap iprio");
+                let (trap, target) = accepted.into_trap();
+                assert_eq!(
+                    trap.cause_code(),
+                    (1u64 << 63) | u64::from(identity),
+                    "case {case}: trap cause"
+                );
+                let expected_target = match level {
+                    crate::core::TopLevel::M => crate::core::trap::InterruptTarget::Machine,
+                    crate::core::TopLevel::S => crate::core::trap::InterruptTarget::Supervisor,
+                    crate::core::TopLevel::VS => {
+                        crate::core::trap::InterruptTarget::VirtualSupervisor
+                    }
+                };
+                assert_eq!(target, Some(expected_target), "case {case}: trap target");
+            }
+        }
+
+        // Coverage accounting.
+        for index in 0..5 {
+            if vs_cases[index] {
+                seen_vs_cases[index] += 1;
+            }
+        }
+        if let Some(dpr) = dpr_case {
+            seen_dpr[usize::from(dpr)] += 1;
+        }
+        if expected_vs.is_some() {
+            seen_ipriom[usize::from(state.hvictl_ipriom)] += 1;
+            seen_top_vs += 1;
+        }
+        let s_mask = state.top_s_mask();
+        if s_mask & REF_SGEI != 0 {
+            seen_sgei_candidate += 1;
+            if expected_s == Some(12) {
+                seen_sgei_win += 1;
+            }
+        }
+        let mvip_mvien_extra = state.mvip()
+            & state.mvien
+            & !state.mideleg
+            & !state.hideleg
+            & state.hs_mask()
+            & state.sie_extra;
+        for (idx, bit) in [REF_SSIP, REF_SEIP, REF_LCOFI].into_iter().enumerate() {
+            if mvip_mvien_extra & bit != 0 {
+                seen_mvien_bits[idx] += 1;
+            }
+        }
+        let vs_pending = state.vsip() & state.vsie();
+        if !state.hvictl_vti && vs_pending & (1 << 5) != 0 {
+            seen_vs_timer += 1;
+        }
+        if vs_pending & REF_LCOFI != 0 {
+            seen_hvien_lcofi += 1;
+        }
+        if s_mask & REF_STIP != 0 {
+            seen_s_timer += 1;
+        }
+        if expected_m.is_some() {
+            seen_top_m += 1;
+        }
+        if expected_s.is_some() {
+            seen_top_s += 1;
+        }
+        if expected_mip & REF_STIP != 0 {
+            seen_mip_stip += 1;
+        }
+        if expected_mip & (1 << 6) != 0 {
+            seen_mip_vstip += 1;
+        }
+        if expected_mip & REF_SGEI != 0 {
+            seen_sgei_mip += 1;
+        }
+        if state.hvip_value() & REF_LCOFI != 0 {
+            seen_hvip_lcofi += 1;
+        }
+        if let Some((level, _, _)) = expected_trap {
+            match level {
+                crate::core::TopLevel::M => seen_trap_m += 1,
+                crate::core::TopLevel::S => seen_trap_s += 1,
+                crate::core::TopLevel::VS => seen_trap_vs += 1,
+            }
+        }
+    }
+
+    for (index, count) in seen_vs_cases.iter().enumerate() {
+        assert!(*count > 0, "vstopi candidate case {index} never covered");
+    }
+    assert!(
+        seen_dpr[0] > 0 && seen_dpr[1] > 0,
+        "DPR coverage {seen_dpr:?}"
+    );
+    assert!(
+        seen_ipriom[0] > 0 && seen_ipriom[1] > 0,
+        "IPRIOM coverage {seen_ipriom:?}"
+    );
+    assert!(seen_sgei_candidate > 0, "SGEI S candidate not covered");
+    assert!(seen_sgei_win > 0, "SGEI S winner not covered");
+    for (index, count) in seen_mvien_bits.iter().enumerate() {
+        assert!(*count > 0, "mvien bit coverage {index} = {count}");
+    }
+    assert!(seen_hvien_lcofi > 0, "hvien-injected LCOFI not covered");
+    assert!(seen_s_timer > 0, "S timer candidate not covered");
+    assert!(seen_vs_timer > 0, "VS timer candidate not covered");
+    assert!(
+        seen_top_m > 0 && seen_top_s > 0 && seen_top_vs > 0,
+        "top coverage"
+    );
+    assert!(
+        seen_trap_m > 0 && seen_trap_s > 0 && seen_trap_vs > 0,
+        "trap coverage"
+    );
+    assert!(seen_mip_stip > 0, "S timer mip coverage");
+    assert!(seen_mip_vstip > 0, "VS timer mip coverage");
+    assert!(seen_sgei_mip > 0, "SGEIP mip coverage");
+    assert!(seen_hvip_lcofi > 0, "HVIP LCOFI coverage");
 }
 
 #[test]
@@ -1290,4 +2061,210 @@ fn aia_stateen_and_mvien9_precedence_matrix() {
     }
     assert!(core.read_csr(supervisor::STOPI).is_ok());
     assert!(core.read_csr(supervisor::STOPEI).is_ok());
+}
+
+#[test]
+fn aia_sstc_stip_pending_clear_and_rearm_for_both_aia_modes() {
+    // ADR-0008 §6.2 + Sstc: mip.STIP follows time >= stimecmp in every AIA mode.
+    for mode in [AiaMode::Aplic, AiaMode::AplicImsic] {
+        let mut core = new_core(mode, 0, false, false, false);
+        write_m(&mut core, machine::MENVCFG, crate::csr::envcfg::STCE);
+        write_m(&mut core, supervisor::STIMECMP, 50);
+        core.state_mut().csr.set_time(49);
+        assert_eq!(read_m(&core, machine::MIP) & (1 << 5), 0, "{mode:?} t=49");
+        core.state_mut().csr.set_time(50);
+        assert_ne!(
+            read_m(&core, machine::MIP) & (1 << 5),
+            0,
+            "{mode:?} pending when due"
+        );
+        // Moving stimecmp into the future clears the pending bit.
+        write_m(&mut core, supervisor::STIMECMP, 100);
+        assert_eq!(
+            read_m(&core, machine::MIP) & (1 << 5),
+            0,
+            "{mode:?} cleared when future"
+        );
+        core.state_mut().csr.set_time(99);
+        assert_eq!(read_m(&core, machine::MIP) & (1 << 5), 0, "{mode:?} t=99");
+        core.state_mut().csr.set_time(100);
+        assert_ne!(
+            read_m(&core, machine::MIP) & (1 << 5),
+            0,
+            "{mode:?} re-armed when due"
+        );
+        // Clear again, then re-arm for a later deadline.
+        write_m(&mut core, supervisor::STIMECMP, 120);
+        assert_eq!(
+            read_m(&core, machine::MIP) & (1 << 5),
+            0,
+            "{mode:?} cleared again"
+        );
+        core.state_mut().csr.set_time(120);
+        assert_ne!(
+            read_m(&core, machine::MIP) & (1 << 5),
+            0,
+            "{mode:?} re-armed at 120"
+        );
+    }
+    // vstimecmp drives mip.VSTIP in the AIA-with-IMSIC mode as well.
+    let mut core = new_core(AiaMode::AplicImsic, 0, true, false, false);
+    write_m(&mut core, machine::MENVCFG, crate::csr::envcfg::STCE);
+    write_m(&mut core, hypervisor::HENVCFG, crate::csr::envcfg::STCE);
+    write_m(&mut core, machine::MCOUNTEREN, 1 << 1);
+    write_m(&mut core, hypervisor::HCOUNTEREN, 1 << 1);
+    write_m(&mut core, hypervisor::HTIMEDELTA, 100);
+    write_m(&mut core, virtualization::VSTIMECMP, 250);
+    core.state_mut().csr.set_time(149); // vtime = 249
+    assert_eq!(read_m(&core, machine::MIP) & (1 << 6), 0);
+    core.state_mut().csr.set_time(150); // vtime = 250
+    assert_ne!(read_m(&core, machine::MIP) & (1 << 6), 0);
+    write_m(&mut core, virtualization::VSTIMECMP, 300);
+    assert_eq!(read_m(&core, machine::MIP) & (1 << 6), 0);
+    core.state_mut().csr.set_time(200); // vtime = 300
+    assert_ne!(read_m(&core, machine::MIP) & (1 << 6), 0);
+}
+
+#[test]
+fn aia_sie_sip_hide_sgei_while_hip_hie_and_top_s_expose_it() {
+    let mut core = new_core(AiaMode::AplicImsic, 2, true, false, true);
+    // With only SGEI (plus forced VS bits) delegated, sie/sip bit 12 are RO0.
+    write_m(&mut core, machine::MIDELEG, 0);
+    assert_eq!(read_m(&core, machine::MIDELEG) & SGEI_BIT, SGEI_BIT);
+    write_m(&mut core, supervisor::SIE, u64::MAX);
+    assert_eq!(read_m(&core, supervisor::SIE), 0);
+    assert_eq!(read_m(&core, supervisor::SIP) & SGEI_BIT, 0);
+    // Configure guest file 1 signal: eidelivery=1, identity 9 pending+enabled.
+    write_m(&mut core, hypervisor::HSTATUS, 1 << hstatus::VGEIN_SHIFT);
+    write_m(&mut core, virtualization::VSISELECT, 0x70);
+    write_m(&mut core, virtualization::VSIREG, 1);
+    write_m(&mut core, virtualization::VSISELECT, 0x72);
+    write_m(&mut core, virtualization::VSIREG, 0);
+    write_m(&mut core, virtualization::VSISELECT, 0x80);
+    write_m(&mut core, virtualization::VSIREG, 1 << 9);
+    write_m(&mut core, virtualization::VSISELECT, 0xC0);
+    write_m(&mut core, virtualization::VSIREG, 1 << 9);
+    write_m(&mut core, hypervisor::HGEIE, 1 << 1);
+    assert_eq!(read_m(&core, hypervisor::HGEIP) & (1 << 1), 1 << 1);
+    assert_ne!(read_m(&core, machine::MIP) & SGEI_BIT, 0);
+    assert_ne!(read_m(&core, hypervisor::HIP) & SGEI_BIT, 0);
+    assert_eq!(read_m(&core, supervisor::SIP) & SGEI_BIT, 0);
+    // hie bit 12 aliases mie bit 12 and is the writable SGEIE bit.
+    write_m(&mut core, hypervisor::HIE, SGEI_BIT);
+    assert_ne!(read_m(&core, machine::MIE) & SGEI_BIT, 0);
+    assert_eq!(read_m(&core, hypervisor::HIE) & SGEI_BIT, SGEI_BIT);
+    write_m(&mut core, supervisor::SIE, u64::MAX);
+    assert_eq!(read_m(&core, supervisor::SIE) & SGEI_BIT, 0);
+    // top(S) still sees SGEI through hip & hie (BIT 12) even though sip/sie hide it.
+    let candidates = core.interrupt_candidates();
+    assert_eq!(candidates.top_s().map(|t| t.identity), Some(12));
+    assert_eq!(read_m(&core, supervisor::STOPI), (12u64 << 16) | 1);
+}
+
+#[test]
+fn aia_csrind_stateen_precedence_rules() {
+    let mut core = new_core(AiaMode::AplicImsic, 1, true, true, true);
+    write_m(&mut core, hypervisor::HSTATUS, 1 << hstatus::VGEIN_SHIFT);
+    write_m(&mut core, supervisor::SISELECT, 0x70);
+    write_m(&mut core, virtualization::VSISELECT, 0x70);
+
+    // (a) mstateen0.CSRIND=1 and hstateen0.CSRIND=0: all VS/VU siselect/sireg
+    // accesses are virtual regardless of vsiselect and other mstateen bits.
+    write_m(&mut core, machine::MSTATEEN0, stateen::CSRIND);
+    write_m(&mut core, hypervisor::HSTATEEN0, 0);
+    for (priv_mode, v) in [
+        (PrivilegeMode::Supervisor, true),
+        (PrivilegeMode::User, true),
+    ] {
+        set_mode(&mut core, priv_mode, v);
+        for addr in [supervisor::SISELECT, supervisor::SIREG] {
+            assert!(
+                matches!(core.read_csr(addr), Err(CsrError::VirtualInstruction(_))),
+                "(a) {priv_mode:?} v={v} 0x{addr:03x}: {:?}",
+                core.read_csr(addr)
+            );
+        }
+    }
+
+    // (b) mstateen0.CSRIND=1: VU sireg and VS/VU direct vsireg are always
+    // virtual regardless of the AIA and IMSIC state-enable bits.
+    write_m(&mut core, machine::MSTATEEN0, stateen::CSRIND);
+    write_m(&mut core, hypervisor::HSTATEEN0, stateen::CSRIND);
+    for (select, expected_virtual) in [(0x70u64, true), (0x30u64, true), (0x00u64, true)] {
+        write_m(&mut core, virtualization::VSISELECT, select);
+        set_mode(&mut core, PrivilegeMode::User, true);
+        let res = core.read_csr(supervisor::SIREG);
+        assert!(
+            matches!(res, Err(CsrError::VirtualInstruction(_))),
+            "(b) VU sireg select={select:#x}: {res:?}"
+        );
+        let _ = expected_virtual;
+        for priv_mode in [PrivilegeMode::Supervisor, PrivilegeMode::User] {
+            set_mode(&mut core, priv_mode, true);
+            let res = core.read_csr(virtualization::VSIREG);
+            assert!(
+                matches!(res, Err(CsrError::VirtualInstruction(_))),
+                "(b) direct vsireg {priv_mode:?} v select={select:#x}: {res:?}"
+            );
+        }
+    }
+
+    // (c) mstateen0.AIA covers only the supervisor iprio array: VS sireg with
+    // vsiselect 0x30..=0x3F is inaccessible and stays virtual even with AIA=0.
+    write_m(
+        &mut core,
+        machine::MSTATEEN0,
+        stateen::CSRIND | stateen::IMSIC,
+    );
+    write_m(
+        &mut core,
+        hypervisor::HSTATEEN0,
+        stateen::CSRIND | stateen::IMSIC,
+    );
+    for select in [0x30u64, 0x31, 0x3E, 0x3F] {
+        write_m(&mut core, virtualization::VSISELECT, select);
+        set_mode(&mut core, PrivilegeMode::Supervisor, true);
+        let res = core.read_csr(supervisor::SIREG);
+        assert!(
+            matches!(res, Err(CsrError::VirtualInstruction(_))),
+            "(c) VS sireg select={select:#x}: {res:?}"
+        );
+    }
+    // Guest file access still follows mstateen/hstateen IMSIC bits.
+    write_m(&mut core, virtualization::VSISELECT, 0x70);
+    set_mode(&mut core, PrivilegeMode::Supervisor, true);
+    assert!(core.read_csr(supervisor::SIREG).is_ok());
+    set_mode(&mut core, PrivilegeMode::Machine, false);
+    write_m(
+        &mut core,
+        hypervisor::HSTATEEN0,
+        stateen::CSRIND, // IMSIC=0
+    );
+    set_mode(&mut core, PrivilegeMode::Supervisor, true);
+    assert!(matches!(
+        core.read_csr(supervisor::SIREG),
+        Err(CsrError::VirtualInstruction(_))
+    ));
+    set_mode(&mut core, PrivilegeMode::Machine, false);
+    write_m(
+        &mut core,
+        hypervisor::HSTATEEN0,
+        stateen::CSRIND | stateen::IMSIC,
+    );
+    write_m(&mut core, machine::MSTATEEN0, stateen::CSRIND); // m IMSIC=0
+    set_mode(&mut core, PrivilegeMode::Supervisor, true);
+    assert!(matches!(
+        core.read_csr(supervisor::SIREG),
+        Err(CsrError::PrivilegeViolation(_))
+    ));
+    // mstateen0.CSRIND=0 still denies siselect/sireg as illegal instruction.
+    set_mode(&mut core, PrivilegeMode::Machine, false);
+    write_m(&mut core, machine::MSTATEEN0, 0);
+    set_mode(&mut core, PrivilegeMode::Supervisor, true);
+    for addr in [supervisor::SISELECT, supervisor::SIREG] {
+        assert!(matches!(
+            core.read_csr(addr),
+            Err(CsrError::PrivilegeViolation(_))
+        ));
+    }
 }

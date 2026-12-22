@@ -141,11 +141,11 @@ impl AiaStateSnapshot {
             s_file,
             guest_files,
         } = state;
-        let Some(tag) = mode_tag(*mode) else {
+        if mode_tag(*mode).is_none() {
             return Err(SnapshotError::malformed(
                 "AIA state exists with AIA selection none",
             ));
-        };
+        }
         if *geilen > AIA_MAX_GEILEN {
             return Err(SnapshotError::malformed("GEILEN exceeds 7"));
         }
@@ -156,7 +156,6 @@ impl AiaStateSnapshot {
                 ));
             }
         }
-        let _ = tag;
         let guest = guest_files[..usize::from(*geilen)]
             .iter()
             .map(AiaFileSnapshot::from_live)

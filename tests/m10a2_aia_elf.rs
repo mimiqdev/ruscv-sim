@@ -865,6 +865,145 @@ fn vs_level_imsic_claim_threshold_eidelivery_and_trap_elf() {
 }
 
 // ---------------------------------------------------------------------------
+// 3b. Sstc supervisor timer from WFI with AIA (AplicImsic)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn s_mode_stimecmp_wfi_timer_interrupt_with_aia_elf() {
+    let mut a = Asm::new();
+    // M setup: enable Sstc STCE and mcounteren.TM, delegate STIP, enter S.
+    a.li(10, 1 << 63);
+    a.emit(csrw(machine::MENVCFG, 10));
+    a.li(10, 1 << 1);
+    a.emit(csrw(machine::MCOUNTEREN, 10));
+    a.li(10, 1 << 5);
+    a.emit(csrw(machine::MIDELEG, 10));
+    a.emit(csrw(machine::MIE, 10));
+    a.la(5, "s_timer_handler");
+    a.emit(csrw(supervisor::STVEC, 5));
+    a.la(5, "s_timer_entry");
+    a.emit(csrw(machine::MEPC, 5));
+    a.li(5, 1 << 11); // MPP = S
+    a.emit(csrw(machine::MSTATUS, 5));
+    a.emit(mret());
+
+    a.label("s_timer_entry");
+    a.li(25, 0);
+    a.li(26, 0);
+    a.emit(csrr(10, ruscv_sim::csr::unprivileged::TIME));
+    a.li(11, 80);
+    a.emit(add(10, 10, 11));
+    a.emit(csrw(supervisor::STIMECMP, 10));
+    a.li(11, mstatus::SIE);
+    a.emit(csrs(supervisor::SSTATUS, 11));
+    a.emit(wfi());
+    a.emit(addi(25, 25, 1));
+    a.li(20, 1);
+    a.bne(25, 20, "s_timer_fail_wfi");
+    a.bne(26, 20, "s_timer_fail_handler");
+    a.emit_exit_ok();
+
+    a.label("s_timer_handler");
+    a.emit(csrr(5, supervisor::SCAUSE));
+    emit_expected_cause(&mut a, 6, 5);
+    a.bne(5, 6, "s_timer_fail_scause");
+    a.li(26, 1);
+    a.li(7, u64::MAX);
+    a.emit(csrw(supervisor::STIMECMP, 7));
+    a.emit(sret());
+
+    a.label("s_timer_fail_wfi");
+    a.exit_with_code(95);
+    a.label("s_timer_fail_handler");
+    a.exit_with_code(96);
+    a.label("s_timer_fail_scause");
+    a.exit_with_code(97);
+
+    let words = a.finish();
+    let image = raw_image(&words);
+    let cfg = aia_config(0);
+    let result = run_runner_parity(image, cfg, 20000);
+    assert_eq!(result.exit_code, 0);
+    assert!(!result.timed_out);
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert!(
+        result.cycles < 5000,
+        "S timer WFI should jump to stimecmp, got {} cycles",
+        result.cycles
+    );
+}
+
+#[test]
+fn vs_mode_vstimecmp_wfi_timer_interrupt_with_aia_elf() {
+    let mut a = Asm::new();
+    // M setup: enable Sstc in both envcfg registers, permit TM in both
+    // counteren registers, delegate VSTI to VS, and enter VS at V=1.
+    a.li(10, 1 << 63);
+    a.emit(csrw(machine::MENVCFG, 10));
+    a.emit(csrw(hypervisor::HENVCFG, 10));
+    a.li(10, 1 << 1);
+    a.emit(csrw(machine::MCOUNTEREN, 10));
+    a.emit(csrw(hypervisor::HCOUNTEREN, 10));
+    a.li(10, 1 << 6);
+    a.emit(csrw(hypervisor::HIDELEG, 10));
+    a.emit(csrw(machine::MIE, 10));
+    a.la(5, "vs_timer_handler");
+    a.emit(csrw(virtualization::VSTVEC, 5));
+    a.la(5, "vs_timer_entry");
+    a.emit(csrw(machine::MEPC, 5));
+    a.li(5, 1 << 11); // MPP = S
+    a.li(6, 1 << 39); // MPV
+    a.emit(or(5, 5, 6));
+    a.emit(csrw(machine::MSTATUS, 5));
+    a.emit(mret());
+
+    a.label("vs_timer_entry");
+    a.li(25, 0);
+    a.li(26, 0);
+    a.emit(csrr(10, ruscv_sim::csr::unprivileged::TIME));
+    a.li(11, 80);
+    a.emit(add(10, 10, 11));
+    a.emit(csrw(supervisor::STIMECMP, 10)); // VS alias of vstimecmp
+    a.li(11, mstatus::SIE);
+    a.emit(csrs(supervisor::SSTATUS, 11));
+    a.emit(wfi());
+    a.emit(addi(25, 25, 1));
+    a.li(20, 1);
+    a.bne(25, 20, "vs_timer_fail_wfi");
+    a.bne(26, 20, "vs_timer_fail_handler");
+    a.emit_exit_ok();
+
+    a.label("vs_timer_handler");
+    a.emit(csrr(5, supervisor::SCAUSE));
+    emit_expected_cause(&mut a, 6, 5);
+    a.bne(5, 6, "vs_timer_fail_scause");
+    a.li(26, 1);
+    a.li(7, u64::MAX);
+    a.emit(csrw(supervisor::STIMECMP, 7));
+    a.emit(sret());
+
+    a.label("vs_timer_fail_wfi");
+    a.exit_with_code(98);
+    a.label("vs_timer_fail_handler");
+    a.exit_with_code(99);
+    a.label("vs_timer_fail_scause");
+    a.exit_with_code(100);
+
+    let words = a.finish();
+    let image = raw_image(&words);
+    let cfg = aia_config(0);
+    let result = run_runner_parity(image, cfg, 20000);
+    assert_eq!(result.exit_code, 0);
+    assert!(!result.timed_out);
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert!(
+        result.cycles < 5000,
+        "VS timer WFI should jump to vstimecmp, got {} cycles",
+        result.cycles
+    );
+}
+
+// ---------------------------------------------------------------------------
 // 4. Self-IPI and cross-Hart IPI with N = 4 (target in WFI)
 // ---------------------------------------------------------------------------
 
@@ -882,7 +1021,7 @@ fn run_machine_to_exit(machine: Machine, max_steps: usize) -> u32 {
         }
     }
     let mem = machine.read_mem(0x1000, 8).unwrap();
-    let flags = machine.read_mem(0x1800, 16).unwrap();
+    let flags = machine.read_mem(0x1800, 32).unwrap();
     let states: Vec<_> = match machine.inspect_all() {
         Ok(all) => all
             .iter()
@@ -940,14 +1079,14 @@ fn smp_four_hart_ipi_self_and_cross_hart_wfi_elf() {
     a.jal(0, "common_m");
 
     a.label("common_m");
-    // S file: eidelivery=1, eie bits 8 and 9, threshold 0.
+    // S file: eidelivery=1, eie bits 7, 8 and 9, threshold 0.
     a.li(10, 0x70);
     a.emit(csrw(supervisor::SISELECT, 10));
     a.li(11, 1);
     a.emit(csrw(supervisor::SIREG, 11));
     a.li(10, 0xC0);
     a.emit(csrw(supervisor::SISELECT, 10));
-    a.li(11, (1 << 8) | (1 << 9));
+    a.li(11, (1 << 7) | (1 << 8) | (1 << 9));
     a.emit(csrw(supervisor::SIREG, 11));
     a.li(10, 1 << 9);
     a.emit(csrw(machine::MIDELEG, 10));
@@ -964,8 +1103,13 @@ fn smp_four_hart_ipi_self_and_cross_hart_wfi_elf() {
     a.label("h0_wait_ready");
     a.emit(lw(11, 10, 0));
     a.beq(11, 0, "h0_wait_ready");
+    a.emit(lw(11, 10, 12));
+    a.beq(11, 0, "h0_wait_ready");
     a.li(12, 0x2800_8000); // Hart 1 S-level file page
     a.li(13, 9);
+    a.emit(sw(13, 12, 0));
+    a.li(12, 0x2801_8000); // Hart 3 S-level file page (highest file index)
+    a.li(13, 7);
     a.emit(sw(13, 12, 0));
     a.label("h0_wait_done");
     a.emit(lw(11, 10, 4));
@@ -973,6 +1117,9 @@ fn smp_four_hart_ipi_self_and_cross_hart_wfi_elf() {
     a.bne(11, 14, "h0_wait_done");
     a.emit(lw(11, 10, 8));
     a.li(14, 8);
+    a.bne(11, 14, "h0_wait_done");
+    a.emit(lw(11, 10, 16));
+    a.li(14, 7);
     a.bne(11, 14, "h0_wait_done");
     a.emit_exit_ok();
 
@@ -1008,8 +1155,19 @@ fn smp_four_hart_ipi_self_and_cross_hart_wfi_elf() {
     a.label("s2_spin");
     a.jal(0, "s2_spin");
 
-    // Hart 3: idle.
+    // Hart 3: WFI target at the highest S/guest file index; claim identity 7.
     a.label("s3");
+    a.li(10, FLAGS);
+    a.li(11, 1);
+    a.emit(sw(11, 10, 12));
+    a.emit(wfi());
+    a.emit(csrr(12, supervisor::STOPEI));
+    a.li(13, (7 << 16) | 7);
+    a.bne(12, 13, "s_fail_h3");
+    a.emit(csrrw(14, supervisor::STOPEI, 0));
+    a.bne(14, 13, "s_fail_h3_claim");
+    a.li(11, 7);
+    a.emit(sw(11, 10, 16));
     a.label("s3_spin");
     a.jal(0, "s3_spin");
 
@@ -1021,6 +1179,10 @@ fn smp_four_hart_ipi_self_and_cross_hart_wfi_elf() {
     a.exit_with_code(72);
     a.label("s_fail_h2_claim");
     a.exit_with_code(73);
+    a.label("s_fail_h3");
+    a.exit_with_code(74);
+    a.label("s_fail_h3_claim");
+    a.exit_with_code(75);
 
     let words = a.finish();
     let image = raw_image(&words);
@@ -1167,9 +1329,15 @@ fn sgei_for_non_running_guest_file_interrupts_s_mode_elf() {
     a.label("s_entry");
     a.la(5, "s_handler");
     a.emit(csrw(supervisor::STVEC, 5));
-    // SIE bit 12: SGEIE alias of mie bit 12 (mideleg[12] is read-only one).
-    a.li(11, 1 << 12);
+    // SIE bit 12 is read-only zero (SGEI is only in hip/hie and mip/mie).
+    a.li(11, u64::MAX);
     a.emit(csrw(supervisor::SIE, 11));
+    a.emit(csrr(12, supervisor::SIE));
+    a.li(20, 0);
+    a.bne(12, 20, "sgei_fail_sie");
+    // SGEIE is bit 12 of hie (alias of mie bit 12; mideleg[12] is RO1).
+    a.li(11, 1 << 12);
+    a.emit(csrw(hypervisor::HIE, 11));
     a.emit(csrr(12, supervisor::STOPI));
     a.li(20, (12 << 16) | 1);
     a.bne(12, 20, "sgei_fail_stopi");
@@ -1200,6 +1368,8 @@ fn sgei_for_non_running_guest_file_interrupts_s_mode_elf() {
     a.exit_with_code(92);
     a.label("sgei_fail_scause");
     a.exit_with_code(93);
+    a.label("sgei_fail_sie");
+    a.exit_with_code(94);
 
     let words = a.finish();
     // Patch the unused dummy load? None: remove it below by constructing cleanly.

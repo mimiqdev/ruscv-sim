@@ -7,7 +7,7 @@
 //! pending-deposit bitsets (ADR-0008 §4.1).
 
 use super::addrs::{
-    self, hstatus, hvictl as hvictl_bits, hypervisor, machine, supervisor, virtualization, SGEI_BIT,
+    hstatus, hvictl as hvictl_bits, hypervisor, machine, supervisor, virtualization, SGEI_BIT,
 };
 use super::*;
 
@@ -767,39 +767,29 @@ impl CsrFile {
                 } else {
                     0
                 };
-            // Machine line bits 3/7/11 remain as published by the Platform.
-            // Virtual supervisor interrupt bits overlay hvip/guest signals.
-            if self.hypervisor {
-                let mut virt = self.csrs.hvip & VIRTUAL_SUPERVISOR_INTERRUPTS;
-                if let Some(AiaFileKind::Guest(index)) = self.vgein_file() {
-                    if aia.guest_signal(index) {
-                        virt |= VSEI_BIT;
-                    }
-                }
-                if self.vsstc_enabled() {
-                    let vtime = self.time.wrapping_add(self.csrs.htimedelta);
-                    if vtime >= self.csrs.vstimecmp {
-                        virt |= VSTI_BIT;
-                    }
-                }
-                value = (value & !VIRTUAL_SUPERVISOR_INTERRUPTS) | virt;
-            }
         } else {
             value |= u64::from(self.seip_external) * SEIP_BIT;
-            if self.sstc_enabled() {
-                value =
-                    (value & !STIP_BIT) | (u64::from(self.time >= self.csrs.stimecmp) * STIP_BIT);
-            }
-            if self.hypervisor {
-                value = (value & !VIRTUAL_SUPERVISOR_INTERRUPTS)
-                    | (self.csrs.hvip & VIRTUAL_SUPERVISOR_INTERRUPTS);
-                if self.vsstc_enabled() {
-                    let vtime = self.time.wrapping_add(self.csrs.htimedelta);
-                    if vtime >= self.csrs.vstimecmp {
-                        value |= VSTI_BIT;
-                    }
+        }
+        // Sstc STIP is driven by stimecmp in every AIA mode.
+        if self.sstc_enabled() {
+            value = (value & !STIP_BIT) | (u64::from(self.time >= self.csrs.stimecmp) * STIP_BIT);
+        }
+        // Virtual supervisor interrupt bits overlay hvip, guest-file signals,
+        // and the Sstc vstimecmp comparison in both AIA and non-AIA modes.
+        if self.hypervisor {
+            let mut virt = self.csrs.hvip & VIRTUAL_SUPERVISOR_INTERRUPTS;
+            if let Some(AiaFileKind::Guest(index)) = self.vgein_file() {
+                if self.aia().is_some_and(|aia| aia.guest_signal(index)) {
+                    virt |= VSEI_BIT;
                 }
             }
+            if self.vsstc_enabled() {
+                let vtime = self.time.wrapping_add(self.csrs.htimedelta);
+                if vtime >= self.csrs.vstimecmp {
+                    virt |= VSTI_BIT;
+                }
+            }
+            value = (value & !VIRTUAL_SUPERVISOR_INTERRUPTS) | virt;
         }
         value
     }
@@ -1187,11 +1177,6 @@ impl CsrFile {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn sie_extra_for_test(&self) -> u64 {
-        self.aia().map_or(0, |aia| aia.sie_extra)
-    }
-
     /// Current guest-file `*topei` value selected by `hstatus.VGEIN`, or zero.
     pub(crate) fn guest_topei_value(&self) -> u64 {
         self.vgein_file()
@@ -1255,75 +1240,97 @@ impl CsrFile {
                 Ok(())
             }
         };
-        // Collect the minimum required (mstate, hstate) bits for this address.
-        let (mut need_m, mut need_h) = (0u64, 0u64);
-        match addr {
-            hypervisor::HVIEN
-            | hypervisor::HVICTL
-            | hypervisor::HVIPRIO1
-            | hypervisor::HVIPRIO2
-            | virtualization::VSTOPI => {
-                need_m |= stateen::AIA;
-                need_h |= stateen::AIA;
-            }
-            virtualization::VSTOPEI => {
-                if has_imsic {
-                    need_m |= stateen::IMSIC;
-                    need_h |= stateen::IMSIC;
+
+        // CSRs.adoc §1.1.5 CSRIND precedence rules. When mstateen0.CSRIND is
+        // one, hstateen0.CSRIND=0 makes every VS/VU siselect/sireg access
+        // virtual regardless of vsiselect or other mstateen bits; VU sireg and
+        // direct VS/VU vsireg are always virtual regardless of AIA/IMSIC bits.
+        let is_sindirect = matches!(
+            addr,
+            supervisor::SISELECT
+                | supervisor::SIREG
+                | virtualization::VSISELECT
+                | virtualization::VSIREG
+        );
+        let mut need_m = 0u64;
+        let mut need_h = 0u64;
+        if is_sindirect {
+            deny_m(stateen::CSRIND)?;
+            if v && self.hypervisor {
+                match addr {
+                    virtualization::VSIREG => {
+                        return Err(CsrError::VirtualInstruction(addr));
+                    }
+                    supervisor::SISELECT | virtualization::VSISELECT => {
+                        if hstate & stateen::CSRIND == 0 {
+                            return Err(CsrError::VirtualInstruction(addr));
+                        }
+                        return Ok(());
+                    }
+                    supervisor::SIREG => {
+                        if hstate & stateen::CSRIND == 0 {
+                            return Err(CsrError::VirtualInstruction(addr));
+                        }
+                        if privilege == PrivilegeMode::User {
+                            // VU-mode access to sireg (really vsireg) is always
+                            // a virtual instruction exception when CSRIND=1.
+                            return Err(CsrError::VirtualInstruction(addr));
+                        }
+                        // VS-mode sireg selects the guest file only for
+                        // vsiselect 0x70..=0xFF with an IMSIC; iprio selects
+                        // (0x30..=0x3F) are inaccessible and do not depend on
+                        // the AIA or IMSIC state-enable bits.
+                        let select = aia.vsiselect;
+                        if (0x70..=0xFF).contains(&select) && has_imsic {
+                            deny_m(stateen::IMSIC)?;
+                            deny_h(stateen::IMSIC)?;
+                        }
+                        return Ok(());
+                    }
+                    _ => unreachable!(),
                 }
             }
-            virtualization::VSISELECT => {
-                need_m |= stateen::CSRIND;
-                need_h |= stateen::CSRIND;
-            }
-            virtualization::VSIREG => {
-                need_m |= stateen::CSRIND;
-                if !v {
-                    let select = aia.vsiselect;
+            // HS/M-mode indirect access: only the indirect window and the
+            // selected supervisor iprio or IMSIC state are gated below.
+            match addr {
+                supervisor::SISELECT | virtualization::VSISELECT => return Ok(()),
+                supervisor::SIREG => {
+                    let select = aia.siselect;
                     if (0x30..=0x3F).contains(&select) {
                         need_m |= stateen::AIA;
                     }
                     if (0x70..=0xFF).contains(&select) && has_imsic {
                         need_m |= stateen::IMSIC;
                     }
-                } else {
-                    // CSRIND=1 alone yields virtual instruction regardless of
-                    // other mstate bits for direct vsireg access from VS/VU.
-                    need_h |= stateen::CSRIND;
                 }
-            }
-            supervisor::SISELECT => {
-                need_m |= stateen::CSRIND;
-                need_h |= stateen::CSRIND;
-            }
-            supervisor::SIREG => {
-                let select = if v { aia.vsiselect } else { aia.siselect };
-                need_m |= stateen::CSRIND;
-                need_h |= stateen::CSRIND;
-                if (0x30..=0x3F).contains(&select) {
-                    need_m |= stateen::AIA;
-                    if v {
-                        need_h |= stateen::AIA;
+                virtualization::VSIREG => {
+                    // VS level has no iprio array (0x30..=0x3F inaccessible),
+                    // so only guest-file IMSIC state can be gated here.
+                    if (0x70..=0xFF).contains(&aia.vsiselect) && has_imsic {
+                        need_m |= stateen::IMSIC;
                     }
                 }
-                if (0x70..=0xFF).contains(&select) && has_imsic {
-                    need_m |= stateen::IMSIC;
-                    if v {
+                _ => unreachable!(),
+            }
+        } else {
+            match addr {
+                hypervisor::HVIEN
+                | hypervisor::HVICTL
+                | hypervisor::HVIPRIO1
+                | hypervisor::HVIPRIO2
+                | virtualization::VSTOPI
+                | supervisor::STOPI => {
+                    need_m |= stateen::AIA;
+                    need_h |= stateen::AIA;
+                }
+                virtualization::VSTOPEI | supervisor::STOPEI => {
+                    if has_imsic {
+                        need_m |= stateen::IMSIC;
                         need_h |= stateen::IMSIC;
                     }
                 }
+                _ => return Ok(()),
             }
-            supervisor::STOPI => {
-                need_m |= stateen::AIA;
-                need_h |= stateen::AIA;
-            }
-            supervisor::STOPEI => {
-                if has_imsic {
-                    need_m |= stateen::IMSIC;
-                    need_h |= stateen::IMSIC;
-                }
-            }
-            _ => return Ok(()),
         }
         let mut bits = need_m;
         while bits != 0 {
@@ -1443,8 +1450,3 @@ impl CsrFile {
         }
     }
 }
-
-// Suppress dead-code for addrs import used only by mask helpers above.
-const _: () = {
-    let _ = addrs::SGEI_BIT;
-};

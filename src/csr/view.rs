@@ -25,12 +25,11 @@ impl CsrFile {
 
     #[inline]
     pub(super) fn hs_supervisor_interrupt_mask(&self) -> u64 {
+        // `sip`/`sie` expose supervisor interrupts but never SGEI (bit 12);
+        // SGEI lives only in `mip`/`mie` and `hip`/`hie` (Privileged H chapter).
         let mut mask = SUPERVISOR_INTERRUPTS;
         if self.sscofpmf {
             mask |= LCOFI_BIT;
-        }
-        if self.sgei_enabled() {
-            mask |= SGEI_BIT;
         }
         mask
     }
@@ -40,6 +39,9 @@ impl CsrFile {
         let mut mask = self.hs_supervisor_interrupt_mask();
         if self.hypervisor {
             mask |= VIRTUAL_SUPERVISOR_INTERRUPTS;
+        }
+        if self.sgei_enabled() {
+            mask |= SGEI_BIT;
         }
         mask
     }
