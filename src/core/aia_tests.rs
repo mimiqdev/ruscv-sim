@@ -252,6 +252,68 @@ fn aia_ireg_table_covers_every_row_for_mireg_sireg_and_vsireg() {
     }
 }
 
+/// ADR-0008 §10: a write to a read-only-zero `*ireg` row is ignored. It
+/// succeeds, reads back zero, and changes no register of any interrupt file.
+#[test]
+fn aia_ireg_ignored_writes_change_nothing_for_mireg_sireg_and_vsireg() {
+    let mut core = new_core(AiaMode::AplicImsic, 2, true, false, true);
+    write_m(&mut core, hypervisor::HSTATUS, 1 << hstatus::VGEIN_SHIFT); // VGEIN = 1
+    let paths = [
+        (machine::MISELECT, machine::MIREG, true),
+        (supervisor::SISELECT, supervisor::SIREG, true),
+        (virtualization::VSISELECT, virtualization::VSIREG, false),
+    ];
+    let file_rows: Vec<u64> = [0x70, 0x72]
+        .into_iter()
+        .chain((0x80..0x88).step_by(2))
+        .chain((0xC0..0xC8).step_by(2))
+        .collect();
+
+    // Nonzero and different contents in each file, so a stray write shows.
+    for (index, (select, ireg, _)) in paths.into_iter().enumerate() {
+        for &row in &file_rows {
+            write_m(&mut core, select, row);
+            let value = match row {
+                0x70 => 1,
+                0x72 => 5 + index as u64,
+                _ => 0x5A5A_0000 + ((index as u64) << 8) + row * 2,
+            };
+            write_m(&mut core, ireg, value);
+        }
+    }
+    let files = |core: &mut RiscvCore| -> Vec<u64> {
+        let mut values = Vec::new();
+        for (select, ireg, _) in paths {
+            for &row in &file_rows {
+                write_m(core, select, row);
+                values.push(read_m(core, ireg));
+            }
+        }
+        values
+    };
+    let before = files(&mut core);
+    assert!(before.iter().all(|&value| value != 0), "{before:x?}");
+
+    for (select, ireg, has_iprio) in paths {
+        let iprio = (0x30u64..=0x3F).step_by(2).filter(|_| has_iprio);
+        let ignored = iprio
+            .chain([0x71])
+            .chain(0x73..=0x7F)
+            .chain((0x88..=0xBF).step_by(2))
+            .chain((0xC8..=0xFF).step_by(2));
+        for row in ignored {
+            write_m(&mut core, select, row);
+            assert_eq!(
+                core.write_csr_as_machine(ireg, u64::MAX),
+                Ok(()),
+                "write {ireg:#x} row {row:#x}"
+            );
+            assert_eq!(read_m(&core, ireg), 0, "read back {ireg:#x} row {row:#x}");
+            assert_eq!(files(&mut core), before, "after {ireg:#x} row {row:#x}");
+        }
+    }
+}
+
 #[test]
 fn aia_select_warl_mask_and_existence_by_mode() {
     // AIA off: every new CSR is absent.

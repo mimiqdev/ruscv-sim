@@ -345,44 +345,38 @@ impl Plic {
     }
 
     /// 查找最高优先级的中断
+    ///
+    /// 优先级必须大于阈值。
     pub fn find_highest_priority_interrupt(&self, context_id: u32) -> u32 {
-        let ctx = match self.contexts.get(context_id as usize) {
-            Some(c) => c,
-            None => return 0,
-        };
-
-        let mut highest_irq: u32 = 0;
-        let mut highest_priority: u32 = 0;
-
-        // 遍历所有中断源
-        for irq_id in 1..self.num_sources {
-            // 检查是否挂起且使能
-            if self.is_pending(irq_id) && ctx.is_enabled(irq_id) {
-                let priority = self.priorities[irq_id as usize];
-                // 优先级必须大于阈值
-                if priority > ctx.threshold && priority > highest_priority {
-                    highest_priority = priority;
-                    highest_irq = irq_id;
-                }
-            }
-        }
-
-        highest_irq
+        self.contexts
+            .get(context_id as usize)
+            .map_or(0, |ctx| self.highest_above(ctx, ctx.threshold))
     }
 
     /// Highest pending, enabled source with priority greater than 0.
     /// The threshold masks the presented line, not this scan.
     fn highest_enabled_pending(&self, context_id: u32) -> u32 {
-        let ctx = match self.contexts.get(context_id as usize) {
-            Some(c) => c,
-            None => return 0,
-        };
+        self.contexts
+            .get(context_id as usize)
+            .map_or(0, |ctx| self.highest_above(ctx, 0))
+    }
+
+    /// Highest-priority pending and enabled source whose priority exceeds
+    /// `floor`; the smallest ID wins a tie, and 0 means none. Every boundary
+    /// samples this, so it skips words with no candidate.
+    fn highest_above(&self, ctx: &PlicContext, floor: u32) -> u32 {
         let mut highest_irq: u32 = 0;
-        let mut highest_priority: u32 = 0;
-        for irq_id in 1..self.num_sources {
-            if self.is_pending(irq_id) && ctx.is_enabled(irq_id) {
+        let mut highest_priority = floor;
+        for (word, (&pending, &enabled)) in self.pending.iter().zip(&ctx.enabled).enumerate() {
+            let mut candidates = pending & enabled;
+            while candidates != 0 {
+                let irq_id = word as u32 * 32 + candidates.trailing_zeros();
+                candidates &= candidates - 1;
+                if irq_id == 0 || irq_id >= self.num_sources {
+                    continue;
+                }
                 let priority = self.priorities[irq_id as usize];
-                if priority > 0 && priority > highest_priority {
+                if priority > highest_priority {
                     highest_priority = priority;
                     highest_irq = irq_id;
                 }
