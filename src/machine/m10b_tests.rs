@@ -563,3 +563,221 @@ fn aplic_checkpoint_restores_level_awaiting_setipnum_and_rejects_bad_section() {
         "expected APLIC section rejection, got {err}"
     );
 }
+
+fn owned_port(owned: &OwnedMachine) -> crate::core::SharedDataAccess {
+    owned.test_domain().platform.data.clone()
+}
+
+fn port_write_word(port: &crate::core::SharedDataAccess, addr: u64, value: u32) {
+    let bytes = value.to_le_bytes();
+    let req = PhysicalRequest::data_write(addr, PhysicalWidth::Word, &bytes).unwrap();
+    port.lock().unwrap().access(req).unwrap();
+}
+
+fn port_write_byte(port: &crate::core::SharedDataAccess, addr: u64, value: u8) {
+    let bytes = [value];
+    let req = PhysicalRequest::data_write(addr, PhysicalWidth::Byte, &bytes).unwrap();
+    port.lock().unwrap().access(req).unwrap();
+}
+
+fn owned_msi_machine() -> OwnedMachine {
+    let mut cfg = MachineConfig::new(PlatformKind::Native)
+        .with_aia(AiaMode::AplicImsic)
+        .with_hypervisor(true);
+    cfg.ram_size_override = Some(RAM_SIZE);
+    cfg.tohost_override = Some(TOHOST);
+    OwnedMachine::new(cfg, loop_image()).unwrap()
+}
+
+fn configure_owned_msi_root(owned: &OwnedMachine, source: u32, sm: u32, eiid: u32) {
+    let port = owned_port(owned);
+    port_write_word(&port, ROOT_BASE + MMSI_LOW, 0x0002_4000);
+    port_write_word(&port, ROOT_BASE + MMSI_HIGH, 1 << 12);
+    port_write_word(&port, ROOT_BASE + SMSI_LOW, 0x0002_8000);
+    port_write_word(&port, ROOT_BASE + SMSI_HIGH, 3 << 20);
+    port_write_word(&port, ROOT_BASE + sourcecfg_off(source), sm);
+    port_write_word(&port, ROOT_BASE + target_off(source), eiid);
+    port_write_word(&port, ROOT_BASE + SETIENUM, source);
+    port_write_word(&port, ROOT_BASE + DOMAINCFG, 1 << 8);
+}
+
+#[test]
+fn owned_host_inputs_transfer_aplic_msi_before_return() {
+    let mut owned = owned_msi_machine();
+    // UART source 10: enable UART IER first so the host byte raises the wire now.
+    configure_owned_msi_root(&owned, 10, 6, 10);
+    let port = owned_port(&owned);
+    port_write_byte(&port, SYSTEM_BUS_UART_BASE + 4, 0x08);
+    port_write_byte(&port, SYSTEM_BUS_UART_BASE + 1, 0x01);
+    owned.receive_uart(b'X').unwrap();
+    {
+        let csr = &owned.test_domain().harts[0].core.state().csr;
+        assert_ne!(
+            csr.aia().unwrap().m_file.eip[0] & (1 << 10),
+            0,
+            "OwnedMachine::receive_uart must transfer the APLIC MSI deposit before returning"
+        );
+        let bus = owned.test_domain().platform.native_bus().unwrap();
+        assert!(bus.lock().unwrap().imsic_deposits_empty());
+    }
+    // set_external_irq source 5 Edge1 -> APLIC MSI deposited and transferred immediately.
+    configure_owned_msi_root(&owned, 5, 4, 5);
+    owned.set_external_irq(5, true).unwrap();
+    {
+        let csr = &owned.test_domain().harts[0].core.state().csr;
+        assert_ne!(
+            csr.aia().unwrap().m_file.eip[0] & (1 << 5),
+            0,
+            "OwnedMachine::set_external_irq must transfer the APLIC MSI deposit before returning"
+        );
+        let bus = owned.test_domain().platform.native_bus().unwrap();
+        assert!(bus.lock().unwrap().imsic_deposits_empty());
+    }
+}
+
+#[test]
+fn debugger_sba_and_program_buffer_aplic_writes_transfer_deposits() {
+    // SBA write to APLIC setipnum triggers an APLIC MSI that must be transferred
+    // before the DMI transaction returns.
+    let mut owned = owned_msi_machine();
+    configure_owned_msi_root(&owned, 6, 1, 6);
+    let setipnum = ROOT_BASE + 0x1CDC;
+    owned.dmi_write(0x10, 0x0000_0001).unwrap(); // dmactive
+    owned.dmi_write(0x38, 2 << 17).unwrap(); // sbcs: sbaccess=2 (32-bit)
+    owned.dmi_write(0x39, setipnum as u32).unwrap();
+    owned.dmi_write(0x3A, (setipnum >> 32) as u32).unwrap();
+    owned.dmi_write(0x3C, 6).unwrap();
+    owned.debug_boundary(false).unwrap();
+    {
+        let csr = &owned.test_domain().harts[0].core.state().csr;
+        assert_ne!(
+            csr.aia().unwrap().m_file.eip[0] & (1 << 6),
+            0,
+            "SBA APLIC write must transfer its APLIC MSI deposit before returning"
+        );
+        let bus = owned.test_domain().platform.native_bus().unwrap();
+        assert!(bus.lock().unwrap().imsic_deposits_empty());
+    }
+
+    // Program-buffer instruction writing APLIC setipnum for source 7.
+    let mut owned = owned_msi_machine();
+    configure_owned_msi_root(&owned, 7, 1, 7);
+    owned.dmi_write(0x10, 0x0000_0001 | (1 << 31)).unwrap(); // dmactive | haltreq
+    let _ = owned.step(false).unwrap();
+    let setipnum = ROOT_BASE + 0x1CDC;
+    // Access Register write x5 = setipnum, x6 = 7.
+    let write_gpr = |owned: &mut OwnedMachine, reg: u32, value: u64| {
+        owned.dmi_write(0x04, value as u32).unwrap();
+        owned.dmi_write(0x05, (value >> 32) as u32).unwrap();
+        owned
+            .dmi_write(0x17, (3 << 20) | (1 << 17) | (1 << 16) | 0x1000 | reg)
+            .unwrap();
+    };
+    write_gpr(&mut owned, 5, setipnum);
+    write_gpr(&mut owned, 6, 7);
+    // sw x6, 0(x5); nop, started by Access Register postexec.
+    let sw = (6u32 << 20) | (5u32 << 15) | (2 << 12) | 0x23;
+    owned.dmi_write(0x20, sw).unwrap();
+    owned.dmi_write(0x21, 0x0000_0013).unwrap();
+    owned.dmi_write(0x17, (3 << 20) | (1 << 18)).unwrap();
+    for _ in 0..4 {
+        owned.debug_boundary(false).unwrap();
+        if !owned.debug_command_busy().unwrap() {
+            break;
+        }
+    }
+    assert!(!owned.debug_command_busy().unwrap());
+    {
+        let csr = &owned.test_domain().harts[0].core.state().csr;
+        assert_ne!(
+            csr.aia().unwrap().m_file.eip[0] & (1 << 7),
+            0,
+            "program-buffer APLIC write must transfer its APLIC MSI deposit after the instruction"
+        );
+        let bus = owned.test_domain().platform.native_bus().unwrap();
+        assert!(bus.lock().unwrap().imsic_deposits_empty());
+    }
+}
+
+#[test]
+fn replay_admission_transfers_aplic_msi_before_events() {
+    let tmp = tempfile::tempdir().unwrap();
+    let replay_path = tmp.path().join("aplic_uart_replay.jsonl");
+    // Record one UART event at tick 0 with the APLIC/UART configured so live
+    // host admission creates and transfers an APLIC MSI deposit.
+    let rec_cfg = {
+        let mut cfg = MachineConfig::new(PlatformKind::Native)
+            .with_aia(AiaMode::AplicImsic)
+            .with_hypervisor(true)
+            .with_record_inputs(&replay_path);
+        cfg.ram_size_override = Some(RAM_SIZE);
+        cfg.tohost_override = Some(TOHOST);
+        cfg
+    };
+    let recorded = Machine::new(rec_cfg);
+    recorded.install(loop_image()).unwrap();
+    recorded.resume().unwrap();
+    configure_machine_msi_root(&recorded, 10, 6, 10);
+    {
+        let port = data_port(&recorded);
+        let req =
+            PhysicalRequest::data_write(SYSTEM_BUS_UART_BASE + 4, PhysicalWidth::Byte, &[0x08])
+                .unwrap();
+        port.lock().unwrap().access(req).unwrap();
+        let req =
+            PhysicalRequest::data_write(SYSTEM_BUS_UART_BASE + 1, PhysicalWidth::Byte, &[0x01])
+                .unwrap();
+        port.lock().unwrap().access(req).unwrap();
+    }
+    recorded.receive_uart(b'R').unwrap();
+    drop(recorded);
+
+    let rep_cfg = {
+        let mut cfg = MachineConfig::new(PlatformKind::Native)
+            .with_aia(AiaMode::AplicImsic)
+            .with_hypervisor(true)
+            .with_replay_inputs(&replay_path);
+        cfg.ram_size_override = Some(RAM_SIZE);
+        cfg.tohost_override = Some(TOHOST);
+        cfg
+    };
+    let replayed = Machine::new(rep_cfg);
+    replayed.install(loop_image()).unwrap();
+    replayed.resume().unwrap();
+    configure_machine_msi_root(&replayed, 10, 6, 10);
+    {
+        let port = data_port(&replayed);
+        let req =
+            PhysicalRequest::data_write(SYSTEM_BUS_UART_BASE + 4, PhysicalWidth::Byte, &[0x08])
+                .unwrap();
+        port.lock().unwrap().access(req).unwrap();
+        let req =
+            PhysicalRequest::data_write(SYSTEM_BUS_UART_BASE + 1, PhysicalWidth::Byte, &[0x01])
+                .unwrap();
+        port.lock().unwrap().access(req).unwrap();
+    }
+    {
+        let mut domain = replayed.inner.installed.lock().unwrap();
+        let installed = domain.as_mut().unwrap();
+        installed.admit_due_replay_inputs(0).unwrap();
+        let csr = &installed.harts[0].core.state().csr;
+        assert_ne!(
+            csr.aia().unwrap().m_file.eip[0] & (1 << 10),
+            0,
+            "replay admission must transfer APLIC MSI deposits before the next step"
+        );
+        let bus = installed.platform.native_bus().unwrap();
+        assert!(bus.lock().unwrap().imsic_deposits_empty());
+    }
+}
+
+fn configure_machine_msi_root(machine: &Machine, source: u32, sm: u32, eiid: u32) {
+    write_word(machine, ROOT_BASE + MMSI_LOW, 0x0002_4000).unwrap();
+    write_word(machine, ROOT_BASE + MMSI_HIGH, 1 << 12).unwrap();
+    write_word(machine, ROOT_BASE + SMSI_LOW, 0x0002_8000).unwrap();
+    write_word(machine, ROOT_BASE + SMSI_HIGH, 3 << 20).unwrap();
+    write_word(machine, ROOT_BASE + sourcecfg_off(source), sm).unwrap();
+    write_word(machine, ROOT_BASE + target_off(source), eiid).unwrap();
+    write_word(machine, ROOT_BASE + SETIENUM, source).unwrap();
+    write_word(machine, ROOT_BASE + DOMAINCFG, 1 << 8).unwrap();
+}

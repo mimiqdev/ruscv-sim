@@ -969,7 +969,9 @@ fn build_record_replay_uart_elf() -> Arc<LoadImage> {
     a.li(5, mstatus::MIE);
     a.emit(csrs(machine::MSTATUS, 5));
     a.li(21, 1); // ready marker
+    a.li(27, 0);
     a.label("wait");
+    a.emit(addi(27, 27, 1));
     a.li(5, 2);
     a.bne(20, 5, "wait");
     // 'H' + 'i' = 177.
@@ -1037,7 +1039,9 @@ fn record_replay_host_uart_input_in_aplic_imsic_mode_elf() {
         }
     }
     assert_eq!(rec_exit, Some(0));
-    let rec_sum = recorded.inspect().unwrap().hart.regs[25];
+    let rec_insp = recorded.inspect().unwrap();
+    let rec_sum = rec_insp.hart.regs[25];
+    let rec_loop = rec_insp.hart.regs[27];
     assert_eq!(rec_sum, 177);
     let rec_turns = recorded.hart_counters().unwrap()[0].completed_turns;
     // The replay header records the omitted-when-off AIA entry when AIA is on.
@@ -1068,7 +1072,9 @@ fn record_replay_host_uart_input_in_aplic_imsic_mode_elf() {
         }
     }
     assert_eq!(rep_exit, Some(0));
-    assert_eq!(replayed.inspect().unwrap().hart.regs[25], 177);
+    let rep_insp = replayed.inspect().unwrap();
+    assert_eq!(rep_insp.hart.regs[25], 177);
+    assert_eq!(rep_insp.hart.regs[27], rec_loop);
     assert_eq!(
         replayed.hart_counters().unwrap()[0].completed_turns,
         rec_turns
