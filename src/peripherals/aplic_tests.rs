@@ -2090,3 +2090,75 @@ fn aplic_matches_independent_shadow_model_randomized() {
     run_model(AplicDeliveryMode::Direct, 0x1234_5678_9ABC_DEF0);
     run_model(AplicDeliveryMode::Msi, 0x0FED_CBA9_8765_4321);
 }
+
+#[test]
+fn registers_of_unimplemented_sources_never_alias_implemented_ones() {
+    for mode in [AplicDeliveryMode::Direct, AplicDeliveryMode::Msi] {
+        for domain in [AplicDomain::Root, AplicDomain::Supervisor] {
+            let mut app = Aplic::new(mode, 1, true);
+            for source in 1..=APLIC_NUM_SOURCES {
+                if domain == AplicDomain::Supervisor {
+                    app.write_guest_word(AplicDomain::Root, scfg_off(source), SOURCECFG_D);
+                }
+                app.write_guest_word(domain, scfg_off(source), sourcecfg(1));
+                app.write_guest_word(domain, target_off(source), source);
+            }
+            let before = app.snapshot_state().unwrap();
+            for source in APLIC_SOURCE_BOUND..=1023 {
+                for offset in [scfg_off(source), target_off(source)] {
+                    app.write_guest_word(domain, offset, 0x0004_0006);
+                    assert_eq!(app.read_guest_word(domain, offset), 0, "source {source}");
+                }
+            }
+            assert_eq!(app.snapshot_state().unwrap(), before);
+        }
+    }
+}
+
+#[test]
+fn direct_mode_snapshot_round_trips_live_idc_state() {
+    let mut app = Aplic::new(AplicDeliveryMode::Direct, 2, true);
+    for domain in [AplicDomain::Root, AplicDomain::Supervisor] {
+        app.write_guest_word(domain, idc_off(1, 0x00), 1);
+        app.write_guest_word(domain, idc_off(1, 0x04), 1);
+        app.write_guest_word(domain, idc_off(1, 0x08), 7);
+    }
+    let snapshot = app.snapshot_state().unwrap();
+    let decoded = AplicSnapshot::decode(&snapshot.encode()).unwrap();
+    assert_eq!(decoded, snapshot);
+    let mut restored = Aplic::new(AplicDeliveryMode::Direct, 2, true);
+    restored.restore_state(&decoded).unwrap();
+    assert_eq!(restored.snapshot_state().unwrap(), snapshot);
+
+    // MSI-only state is still impossible in direct mode.
+    let mut bad = snapshot.clone();
+    bad.genmsi[0] = 1;
+    assert!(AplicSnapshot::decode(&bad.encode()).is_err());
+    let mut bad = snapshot;
+    bad.msi_cfg[0] = 1;
+    assert!(AplicSnapshot::decode(&bad.encode()).is_err());
+}
+
+#[test]
+fn snapshot_rejects_impossible_level_pending_bits() {
+    for (mode, wire, pending, legal) in [
+        (AplicDeliveryMode::Direct, false, true, false),
+        (AplicDeliveryMode::Direct, true, false, false),
+        (AplicDeliveryMode::Direct, true, true, true),
+        (AplicDeliveryMode::Msi, false, true, false),
+        (AplicDeliveryMode::Msi, true, false, true),
+        (AplicDeliveryMode::Msi, true, true, true),
+    ] {
+        let mut app = Aplic::new(mode, 1, false);
+        app.write_guest_word(AplicDomain::Root, scfg_off(3), sourcecfg(6));
+        app.write_guest_word(AplicDomain::Root, target_off(3), 1);
+        set_wire(&mut app, 3, wire);
+        let mut snapshot = app.snapshot_state().unwrap();
+        snapshot.pending[0] = u32::from(pending) << 3;
+        assert_eq!(
+            AplicSnapshot::decode(&snapshot.encode()).is_ok(),
+            legal,
+            "{mode:?} wire={wire} pending={pending}"
+        );
+    }
+}

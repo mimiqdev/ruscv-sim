@@ -187,6 +187,17 @@ impl Aplic {
         source as usize
     }
 
+    /// Source selected by a per-source register index. Unimplemented indices
+    /// map to source 0, which is read-only zero, and never alias another source.
+    #[inline]
+    fn source_of_word(index: u64) -> u8 {
+        if index <= u64::from(APLIC_NUM_SOURCES) {
+            index as u8
+        } else {
+            0
+        }
+    }
+
     #[inline]
     fn legal_sm(raw: u32) -> u32 {
         match raw & SOURCECFG_SM_MASK {
@@ -843,7 +854,7 @@ impl Aplic {
                 if (SOURCECFG_BASE..=SOURCECFG_END).contains(&offset)
                     && offset.is_multiple_of(4) =>
             {
-                self.read_sourcecfg(domain, (offset / 4) as u8)
+                self.read_sourcecfg(domain, Self::source_of_word(offset / 4))
             }
             MMSIADDRCFG_OFFSET | MMSIADDRCFGH_OFFSET | SMSIADDRCFG_OFFSET | SMSIADDRCFGH_OFFSET => {
                 self.read_msi_cfg(domain, offset)
@@ -868,7 +879,7 @@ impl Aplic {
             offset
                 if (TARGET_BASE + 4..=TARGET_END).contains(&offset) && offset.is_multiple_of(4) =>
             {
-                self.read_target(domain, ((offset - TARGET_BASE) / 4) as u8)
+                self.read_target(domain, Self::source_of_word((offset - TARGET_BASE) / 4))
             }
             _ => 0,
         }
@@ -886,7 +897,7 @@ impl Aplic {
                 if (SOURCECFG_BASE..=SOURCECFG_END).contains(&offset)
                     && offset.is_multiple_of(4) =>
             {
-                self.write_sourcecfg(domain, (offset / 4) as u8, value);
+                self.write_sourcecfg(domain, Self::source_of_word(offset / 4), value);
             }
             MMSIADDRCFG_OFFSET | MMSIADDRCFGH_OFFSET | SMSIADDRCFG_OFFSET | SMSIADDRCFGH_OFFSET => {
                 self.write_msi_cfg(domain, offset, value);
@@ -930,7 +941,11 @@ impl Aplic {
             offset
                 if (TARGET_BASE + 4..=TARGET_END).contains(&offset) && offset.is_multiple_of(4) =>
             {
-                self.write_target(domain, ((offset - TARGET_BASE) / 4) as u8, value);
+                self.write_target(
+                    domain,
+                    Self::source_of_word((offset - TARGET_BASE) / 4),
+                    value,
+                );
             }
             _ => {}
         }

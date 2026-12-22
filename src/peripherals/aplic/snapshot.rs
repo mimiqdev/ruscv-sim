@@ -209,12 +209,7 @@ impl AplicSnapshot {
             }
         }
         if self.mode == AplicDeliveryMode::Direct {
-            if self.idelivery != [0; 2]
-                || self.iforce != [0; 2]
-                || self.ithreshold != [[0; MAX_SMP_HARTS]; 2]
-                || self.msi_cfg != [0; 4]
-                || self.genmsi != [0; 2]
-            {
+            if self.msi_cfg != [0; 4] || self.genmsi != [0; 2] {
                 return Err(SnapshotError::malformed(
                     "APLIC snapshot has MSI state in direct delivery mode",
                 ));
@@ -263,6 +258,17 @@ impl AplicSnapshot {
             }
             let _ = _delegated;
             if let Some(d) = active_domain {
+                // A level source is never pending while its input is low, and in
+                // direct mode its pending bit is a copy of the rectified input.
+                let pending = self.pending[d] & bit != 0;
+                if matches!(sm, 6 | 7)
+                    && (pending && !rect
+                        || self.mode == AplicDeliveryMode::Direct && pending != rect)
+                {
+                    return Err(SnapshotError::malformed(
+                        "APLIC snapshot level-source pending bit disagrees with its input",
+                    ));
+                }
                 let target = self.target[d][slot];
                 let canonical = match self.mode {
                     AplicDeliveryMode::Direct => {

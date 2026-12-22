@@ -781,3 +781,31 @@ fn configure_machine_msi_root(machine: &Machine, source: u32, sm: u32, eiid: u32
     write_word(machine, ROOT_BASE + SETIENUM, source).unwrap();
     write_word(machine, ROOT_BASE + DOMAINCFG, 1 << 8).unwrap();
 }
+
+#[test]
+fn direct_mode_checkpoint_restores_enabled_idc_and_pending_source() {
+    let machine = aplic_machine(AiaMode::Aplic, 0, true, 1, None);
+    write_word(&machine, ROOT_BASE + sourcecfg_off(5), 6).unwrap();
+    write_word(&machine, ROOT_BASE + target_off(5), 3).unwrap();
+    write_word(&machine, ROOT_BASE + SETIENUM, 5).unwrap();
+    write_word(&machine, ROOT_BASE + DOMAINCFG, 1 << 8).unwrap();
+    write_word(&machine, ROOT_BASE + IDC_BASE, 1).unwrap();
+    write_word(&machine, ROOT_BASE + IDC_BASE + 8, 9).unwrap();
+    machine.set_external_irq(5, true).unwrap();
+    machine.request_quiesce().unwrap();
+    let _ = machine.try_drain().unwrap();
+    let mut bytes = Vec::new();
+    machine.checkpoint(&mut bytes).unwrap();
+
+    let restored = Machine::restore(std::io::Cursor::new(&bytes), RestoreHosts::default()).unwrap();
+    assert_eq!(
+        restored.architectural_digest().unwrap(),
+        machine.architectural_digest().unwrap()
+    );
+    assert_eq!(read_word(&restored, ROOT_BASE + IDC_BASE).unwrap(), 1);
+    assert_eq!(read_word(&restored, ROOT_BASE + IDC_BASE + 8).unwrap(), 9);
+    assert_eq!(
+        read_word(&restored, ROOT_BASE + IDC_BASE + 0x18).unwrap(),
+        (5 << 16) | 3
+    );
+}
