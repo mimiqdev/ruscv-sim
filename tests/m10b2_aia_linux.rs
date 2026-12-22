@@ -346,8 +346,10 @@ fn validate(dir: &TempDir, mode: &str, log: &str, trace: Option<&[Value]>) -> st
 
 #[test]
 fn aia_4cpu_device_trees_compile_without_warnings_and_meet_contract() {
-    if Command::new("dtc").arg("--version").output().is_err() {
-        return;
+    // Only the compile step needs `dtc`; the contract checks always run.
+    let has_dtc = Command::new("dtc").arg("--version").output().is_ok();
+    if !has_dtc {
+        eprintln!("SKIPPED: dtc not found, device trees are not compiled");
     }
     let tmp = TempDir::new().unwrap();
     let direct_path = repo_root().join("docs/platforms/ruscv-virt-4cpu-aplic.dts");
@@ -356,25 +358,27 @@ fn aia_4cpu_device_trees_compile_without_warnings_and_meet_contract() {
         (&direct_path, "ruscv-sim,virt-rva23s64-4cpu-aplic"),
         (&msi_path, "ruscv-sim,virt-rva23s64-4cpu-aplic-imsic"),
     ] {
-        let out = tmp.path().join("out.dtb");
-        let output = Command::new("dtc")
-            .args(["-I", "dts", "-O", "dtb", "-o"])
-            .arg(&out)
-            .arg(path)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "dtc failed for {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            output.stderr.is_empty(),
-            "dtc emitted warnings for {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        if has_dtc {
+            let out = tmp.path().join("out.dtb");
+            let output = Command::new("dtc")
+                .args(["-I", "dts", "-O", "dtb", "-o"])
+                .arg(&out)
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "dtc failed for {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                output.stderr.is_empty(),
+                "dtc emitted warnings for {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         let text = fs::read_to_string(path).unwrap();
         assert!(text.contains(expected_model), "{} model", path.display());
         assert_eq!(
