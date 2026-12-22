@@ -223,6 +223,7 @@ pub(crate) fn clint_mmio_write(
         || offset == crate::peripherals::clint::reg_offset::MTIME + 4)
 }
 
+#[allow(dead_code)]
 pub(crate) fn plic_mmio_reset(plic: &mut Plic, base: u64) {
     let num_sources = plic.num_sources();
     let num_contexts = plic.num_contexts();
@@ -278,6 +279,60 @@ pub(crate) fn plic_mmio_write(
     let mut raw = [0u8; 4];
     raw.copy_from_slice(payload);
     Ok(plic.write_guest_word(offset, u32::from_le_bytes(raw)))
+}
+
+pub(crate) fn aplic_mmio_read(
+    aplic: &mut crate::peripherals::aplic::Aplic,
+    domain: crate::peripherals::aplic::AplicDomain,
+    offset: u64,
+    width: PhysicalWidth,
+    access: PhysicalAccessKind,
+) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
+    if access == PhysicalAccessKind::Fetch {
+        return Err(PhysicalBackendError::target(
+            PhysicalTargetRejectionReason::UnsupportedCategory,
+            "APLIC does not support instruction fetches",
+        ));
+    }
+    if width.bytes() != 4 {
+        return Err(PhysicalBackendError::target(
+            PhysicalTargetRejectionReason::UnsupportedWidth,
+            "APLIC native accesses are 4 bytes",
+        ));
+    }
+    if !offset.is_multiple_of(4) {
+        return Err(PhysicalBackendError::target(
+            PhysicalTargetRejectionReason::TargetError,
+            "APLIC access is not naturally aligned",
+        ));
+    }
+    let value = aplic.read_guest_word(domain, offset);
+    Ok(PhysicalResponseBytes::from_slice(&value.to_le_bytes()))
+}
+
+pub(crate) fn aplic_mmio_write(
+    aplic: &mut crate::peripherals::aplic::Aplic,
+    domain: crate::peripherals::aplic::AplicDomain,
+    offset: u64,
+    width: PhysicalWidth,
+    payload: &[u8],
+) -> Result<(), PhysicalBackendError> {
+    if width.bytes() != 4 {
+        return Err(PhysicalBackendError::target(
+            PhysicalTargetRejectionReason::UnsupportedWidth,
+            "APLIC native accesses are 4 bytes",
+        ));
+    }
+    if !offset.is_multiple_of(4) {
+        return Err(PhysicalBackendError::target(
+            PhysicalTargetRejectionReason::TargetError,
+            "APLIC access is not naturally aligned",
+        ));
+    }
+    let mut raw = [0u8; 4];
+    raw.copy_from_slice(payload);
+    aplic.write_guest_word(domain, offset, u32::from_le_bytes(raw));
+    Ok(())
 }
 
 /// SiFive CLINT adapter sharing the bus's [`Clint`] instance.

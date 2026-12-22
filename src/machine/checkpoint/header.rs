@@ -16,6 +16,7 @@ pub(crate) const RAM_SECTION_TAG: &str = "platform.ram";
 pub(crate) const LR_WATCH_SECTION_TAG: &str = "platform.lr_watch";
 pub(crate) const CLINT_SECTION_TAG: &str = "platform.clint";
 pub(crate) const PLIC_SECTION_TAG: &str = "platform.plic";
+pub(crate) const APLIC_SECTION_TAG: &str = "platform.aplic";
 pub(crate) const HTIF_SECTION_TAG: &str = "platform.htif";
 pub(crate) const FLAT_SECTION_TAG: &str = "platform.flat";
 pub(crate) const SCHEDULER_SECTION_TAG: &str = "machine.scheduler";

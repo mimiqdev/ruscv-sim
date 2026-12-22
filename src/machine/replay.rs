@@ -80,6 +80,15 @@ const REQUIRED_HEADER_KEYS: &[&str] = &[
     "virtio_blk_initial_sha256",
 ];
 
+/// Optional AIA selection recorded in the replay header, omitted when off
+/// (ADR-0008 §8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayAiaRecord {
+    pub mode: String,
+    pub geilen: u8,
+}
+
 /// Complete effective boot and machine configuration header bound by
 /// `--record-inputs` / `--replay-inputs` (ADR-0006 §6.3.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +111,8 @@ pub struct ReplayHeader {
     pub image_and_blob_manifest_sha256: String,
     pub board_rom_flash_straps_sha256: String,
     pub virtio_blk_initial_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aia: Option<ReplayAiaRecord>,
 }
 
 impl ReplayHeader {
@@ -136,6 +147,7 @@ impl ReplayHeader {
         check_field!(image_and_blob_manifest_sha256);
         check_field!(board_rom_flash_straps_sha256);
         check_field!(virtio_blk_initial_sha256);
+        check_field!(aia);
         Ok(())
     }
 }
@@ -946,6 +958,10 @@ pub(super) fn compute_replay_header(
         image_and_blob_manifest_sha256,
         board_rom_flash_straps_sha256,
         virtio_blk_initial_sha256,
+        aia: (config.aia != crate::csr::AiaMode::None).then(|| ReplayAiaRecord {
+            mode: config.aia.as_str().into(),
+            geilen: config.geilen,
+        }),
     })
 }
 

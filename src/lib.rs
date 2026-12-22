@@ -71,10 +71,10 @@ pub use machine::{
     check_output_path_no_alias, check_record_path_no_alias, open_output_file_no_alias, AiaMode,
     BootBlob, BootRegs, CheckpointProgress, CheckpointRequest, CheckpointRequestState,
     CheckpointSummary, CheckpointTrigger, DebugPort, FwDynamicInfo, HartCounters, Machine,
-    MachineConfig, MachineError, ReplayEvent, ReplayHeader, ReplayPayload, RestoreHosts,
-    SecondaryHartResetPolicy, VirtioBlkBackend, VirtioBlkConfig, OPENSBI_FW_DYNAMIC_INFO_MAGIC,
-    OPENSBI_FW_DYNAMIC_INFO_VERSION, REPLAY_FORMAT_VERSION, REPLAY_SOURCE_EXTERNAL_IRQ,
-    REPLAY_SOURCE_FROMHOST, REPLAY_SOURCE_UART_RX,
+    MachineConfig, MachineError, ReplayAiaRecord, ReplayEvent, ReplayHeader, ReplayPayload,
+    RestoreHosts, SecondaryHartResetPolicy, VirtioBlkBackend, VirtioBlkConfig,
+    OPENSBI_FW_DYNAMIC_INFO_MAGIC, OPENSBI_FW_DYNAMIC_INFO_VERSION, REPLAY_FORMAT_VERSION,
+    REPLAY_SOURCE_EXTERNAL_IRQ, REPLAY_SOURCE_FROMHOST, REPLAY_SOURCE_UART_RX,
 };
 pub use memory::{MemoryError, MemoryInterface, SimpleMemory};
 pub use mmu::{AccessType, MmuError, Satp, TranslationMode};

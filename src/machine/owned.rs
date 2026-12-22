@@ -1716,6 +1716,7 @@ impl OwnedMachine {
             ));
         }
         installed.platform.receive_uart(byte)?;
+        installed.transfer_deposits();
         if installed.replay_recorder.is_some() {
             let vtime = installed.platform.read_virtual_time()?;
             if let Some(rec) = installed.replay_recorder.as_mut() {
@@ -1743,6 +1744,7 @@ impl OwnedMachine {
             ));
         }
         installed.platform.set_external_irq(source_id, level)?;
+        installed.transfer_deposits();
         if installed.replay_recorder.is_some() {
             let vtime = installed.platform.read_virtual_time()?;
             if let Some(rec) = installed.replay_recorder.as_mut() {
@@ -1772,6 +1774,7 @@ impl OwnedMachine {
             ));
         }
         let result = installed.platform.write_fromhost(value);
+        installed.transfer_deposits();
         if matches!(result, Err(MachineError::Memory(MemoryError::Unknown(_)))) {
             lease.mark_unknown();
             return Err(MachineError::UnknownCompletion);

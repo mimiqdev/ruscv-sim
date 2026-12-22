@@ -26,10 +26,11 @@ use crate::machine::replay::image_and_blob_manifest_digest;
 use crate::memory::{
     LrWatchSnapshot, LR_WATCH_SNAPSHOT_SCHEMA_VERSION, RAM_SNAPSHOT_SCHEMA_VERSION,
 };
+use crate::peripherals::aplic::AplicDeliveryMode;
 use crate::platform::{
     expected_builtin_device_slots, validate_ref_soc_device_snapshot, validate_virt_device_snapshot,
     BoardDescriptor, BuiltinBoardDeviceParams, BuiltinBoardParams, DeviceSlotSnapshot, DmaPolicy,
-    ResetKind, SystemBusSnapshot,
+    InterruptControllerSnapshot, InterruptSectionKind, ResetKind, SystemBusSnapshot,
 };
 use crate::snapshot::{decode_zero_elided_pages, encode_zero_elided_pages, SNAPSHOT_PAGE_SIZE};
 use crate::snapshot::{SnapshotError, SnapshotReader, SnapshotSection, SnapshotWriter};
@@ -838,8 +839,16 @@ fn capture_checkpoint(
         Some(bus) => {
             let clint = bus.clint_section();
             sections.push((CLINT_SECTION_TAG.into(), clint.schema_version, clint.bytes));
-            let plic = bus.plic_section();
-            sections.push((PLIC_SECTION_TAG.into(), plic.schema_version, plic.bytes));
+            let (interrupt_kind, interrupt_section) = bus.interrupt_section();
+            let (interrupt_tag, interrupt_section) = match interrupt_kind {
+                InterruptSectionKind::Plic => (PLIC_SECTION_TAG, interrupt_section),
+                InterruptSectionKind::Aplic => (APLIC_SECTION_TAG, interrupt_section),
+            };
+            sections.push((
+                interrupt_tag.into(),
+                interrupt_section.schema_version,
+                interrupt_section.bytes,
+            ));
             let htif = bus.htif_section();
             sections.push((HTIF_SECTION_TAG.into(), htif.schema_version, htif.bytes));
             for slot in &bus.device_slots {
@@ -1722,7 +1731,11 @@ fn parse_restore_plan(
     match platform {
         PlatformKind::Native => {
             expected_order.push(CLINT_SECTION_TAG.into());
-            expected_order.push(PLIC_SECTION_TAG.into());
+            if aia_mode == AiaMode::None {
+                expected_order.push(PLIC_SECTION_TAG.into());
+            } else {
+                expected_order.push(APLIC_SECTION_TAG.into());
+            }
             expected_order.push(HTIF_SECTION_TAG.into());
             for (base, name, _) in &device_entries {
                 expected_order.push(format!("device.{base:016x}.{name}"));
@@ -1928,27 +1941,67 @@ fn parse_restore_plan(
                     "configuration conflict: CLINT snapshot hart count disagrees with header",
                 ));
             }
-            let plic_section = find(PLIC_SECTION_TAG).expect("checked present");
-            let (plic, plic_source_levels) = SystemBusSnapshot::decode_plic_section(
-                plic_section.schema_version,
-                plic_section.payload,
-            )
-            .map_err(|error| {
-                checkpoint_error(format!(
-                    "configuration conflict in section '{PLIC_SECTION_TAG}': {error}"
-                ))
-            })?;
-            if plic.num_sources != rec.board_plic_num_sources
-                || plic.num_contexts != rec.num_harts.saturating_mul(2)
-            {
-                return Err(checkpoint_error(
-                    "configuration conflict: PLIC snapshot shape disagrees with header",
-                ));
-            }
-            if let Some(levels) = plic_gateway_levels {
-                if levels != plic_source_levels {
+            let (interrupts, source_levels) = if aia_mode == AiaMode::None {
+                let plic_section = find(PLIC_SECTION_TAG).expect("checked present");
+                let (plic, source_levels) = SystemBusSnapshot::decode_plic_section(
+                    plic_section.schema_version,
+                    plic_section.payload,
+                )
+                .map_err(|error| {
+                    checkpoint_error(format!(
+                        "configuration conflict in section '{PLIC_SECTION_TAG}': {error}"
+                    ))
+                })?;
+                if plic.num_sources != rec.board_plic_num_sources
+                    || plic.num_contexts != rec.num_harts.saturating_mul(2)
+                {
                     return Err(checkpoint_error(
-                        "configuration conflict: PLIC gateway section disagrees with PLIC source levels",
+                        "configuration conflict: PLIC snapshot shape disagrees with header",
+                    ));
+                }
+                (
+                    InterruptControllerSnapshot::Plic {
+                        plic,
+                        source_levels,
+                    },
+                    source_levels,
+                )
+            } else {
+                let aplic_section = find(APLIC_SECTION_TAG).expect("checked present");
+                let (aplic, source_levels) = SystemBusSnapshot::decode_aplic_section(
+                    aplic_section.schema_version,
+                    aplic_section.payload,
+                )
+                .map_err(|error| {
+                    checkpoint_error(format!(
+                        "configuration conflict in section '{APLIC_SECTION_TAG}': {error}"
+                    ))
+                })?;
+                let expected_mode = if aia_mode == AiaMode::Aplic {
+                    AplicDeliveryMode::Direct
+                } else {
+                    AplicDeliveryMode::Msi
+                };
+                if aplic.mode != expected_mode
+                    || aplic.num_harts != rec.num_harts
+                    || aplic.has_hypervisor != rec.hypervisor
+                {
+                    return Err(checkpoint_error(
+                        "configuration conflict: APLIC snapshot shape disagrees with header",
+                    ));
+                }
+                (
+                    InterruptControllerSnapshot::Aplic {
+                        aplic: Box::new(aplic),
+                        source_levels,
+                    },
+                    source_levels,
+                )
+            };
+            if let Some(levels) = plic_gateway_levels {
+                if levels != source_levels {
+                    return Err(checkpoint_error(
+                        "configuration conflict: source-gateway section disagrees with interrupt controller source levels",
                     ));
                 }
             }
@@ -1975,8 +2028,7 @@ fn parse_restore_plan(
                 Some(SystemBusSnapshot {
                     clint,
                     virtual_time_bias,
-                    plic,
-                    plic_source_levels,
+                    interrupts,
                     htif_committed_writes,
                     device_slots,
                 }),

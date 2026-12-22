@@ -96,6 +96,7 @@ pub(super) enum BuiltinSlotKind {
     None,
     Clint,
     Plic,
+    Aplic,
     Uart16550,
     Htif,
     TestSyscon,
@@ -107,6 +108,8 @@ pub(super) enum SlotBackend {
     Device(Mutex<Box<dyn MmioDevice>>),
     DirectClint,
     DirectPlic,
+    DirectAplicRoot,
+    DirectAplicSupervisor,
 }
 
 pub(super) struct MmioDeviceSlot {
@@ -128,7 +131,10 @@ impl MmioDeviceSlot {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .as_mut(),
             ),
-            SlotBackend::DirectClint | SlotBackend::DirectPlic => None,
+            SlotBackend::DirectClint
+            | SlotBackend::DirectPlic
+            | SlotBackend::DirectAplicRoot
+            | SlotBackend::DirectAplicSupervisor => None,
         }
     }
 
@@ -141,6 +147,8 @@ impl MmioDeviceSlot {
                 .name(),
             SlotBackend::DirectClint => "clint",
             SlotBackend::DirectPlic => "plic",
+            SlotBackend::DirectAplicRoot => "aplic-m",
+            SlotBackend::DirectAplicSupervisor => "aplic-s",
         }
     }
 
@@ -151,7 +159,10 @@ impl MmioDeviceSlot {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .next_deadline(),
-            SlotBackend::DirectClint | SlotBackend::DirectPlic => None,
+            SlotBackend::DirectClint
+            | SlotBackend::DirectPlic
+            | SlotBackend::DirectAplicRoot
+            | SlotBackend::DirectAplicSupervisor => None,
         }
     }
 
@@ -163,6 +174,17 @@ impl MmioDeviceSlot {
     #[inline]
     pub(super) fn is_direct_plic(&self) -> bool {
         matches!(self.device, SlotBackend::DirectPlic)
+    }
+
+    #[inline]
+    pub(super) fn direct_aplic_domain(&self) -> Option<crate::peripherals::aplic::AplicDomain> {
+        match self.device {
+            SlotBackend::DirectAplicRoot => Some(crate::peripherals::aplic::AplicDomain::Root),
+            SlotBackend::DirectAplicSupervisor => {
+                Some(crate::peripherals::aplic::AplicDomain::Supervisor)
+            }
+            _ => None,
+        }
     }
 }
 

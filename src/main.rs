@@ -7,9 +7,9 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use ruscv_sim::elf::LoadImage;
 use ruscv_sim::ext::rvv::{is_valid_vlen, RvvFeatures, RVV_DEFAULT_VLEN};
 use ruscv_sim::machine::{
-    check_output_path_no_alias, check_record_path_no_alias, open_output_file_no_alias, BootBlob,
-    BootRegs, FwDynamicInfo, MachineConfig, PlatformKind, VirtioBlkBackend, VirtioBlkConfig,
-    MAX_SMP_HARTS,
+    check_output_path_no_alias, check_record_path_no_alias, open_output_file_no_alias, AiaMode,
+    BootBlob, BootRegs, FwDynamicInfo, MachineConfig, PlatformKind, VirtioBlkBackend,
+    VirtioBlkConfig, MAX_SMP_HARTS,
 };
 use ruscv_sim::platform::{
     BoardDescriptor, FileMmioTraceSink, MmioTraceFilter, REF_SOC_BOOT_FLASH_SIZE,
@@ -329,6 +329,19 @@ enum Commands {
         )]
         hypervisor: Option<BoolFlagArg>,
 
+        /// Advanced Interrupt Architecture selection: `none` (default PLIC),
+        /// `aplic` (APLIC direct delivery, no IMSIC), or `aplic-imsic` (APLIC
+        /// MSI delivery with per-Hart IMSIC files). AIA requires the native
+        /// transport and built-in `ruscv-virt` board.
+        #[arg(long, value_name = "MODE", default_value = "none")]
+        aia: AiaArg,
+
+        /// Number of guest interrupt files per Hart (`GEILEN`, `0..=7`,
+        /// default `0`). Non-zero requires `--aia aplic-imsic` and the `H`
+        /// extension.
+        #[arg(long = "aia-guests", value_name = "COUNT", default_value_t = 0)]
+        aia_guests: u8,
+
         /// Write opt-in fast-path diagnostic counters as JSON to `<FILE>`.
         /// Opt-in diagnostics; default release hot loop runs uninstrumented (verified <= 1% default overhead).
         #[arg(long = "fast-path-stats", value_name = "FILE")]
@@ -411,6 +424,19 @@ enum Commands {
         #[arg(long, value_name = "FILE")]
         restore: Option<PathBuf>,
     },
+}
+
+/// Approved `--aia` selections (ADR-0008 §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AiaArg(AiaMode);
+
+impl std::str::FromStr for AiaArg {
+    type Err = String;
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        AiaMode::parse(name).map(Self).ok_or_else(|| {
+            format!("invalid --aia mode '{name}': expected none, aplic, or aplic-imsic")
+        })
+    }
 }
 
 /// Approved `--board` names (ADR-0006 §6.2).
@@ -844,6 +870,8 @@ fn main() {
             ssstateen,
             sscofpmf,
             hypervisor,
+            aia,
+            aia_guests,
             fast_path_stats,
             trace_mmio,
             trace_mmio_filter,
@@ -942,6 +970,9 @@ fn main() {
                     || hypervisor.is_some()
                 {
                     fail_arg("--restore does not accept ISA capability flags");
+                }
+                if explicit("aia") || explicit("aia_guests") {
+                    fail_arg("--restore does not accept --aia or --aia-guests");
                 }
                 if smp_slice.is_some() {
                     fail_arg("--restore does not accept --smp-slice");
@@ -1219,6 +1250,8 @@ fn main() {
                     ssstateen: ssstateen.map(|v| v.0),
                     sscofpmf: sscofpmf.map(|v| v.0),
                     hypervisor: hypervisor.map(|v| v.0),
+                    aia: aia.0,
+                    aia_guests,
                     rvv,
                     vlen: effective_vlen,
                     rvv_features: RvvFeatures { zvbb, zvfhmin },
@@ -1287,6 +1320,8 @@ struct RunOptions {
     ssstateen: Option<bool>,
     sscofpmf: Option<bool>,
     hypervisor: Option<bool>,
+    aia: AiaMode,
+    aia_guests: u8,
     rvv: bool,
     vlen: u32,
     rvv_features: RvvFeatures,
@@ -1481,6 +1516,8 @@ fn run_elf(
         && options.ssstateen.is_none()
         && options.sscofpmf.is_none()
         && options.hypervisor.is_none()
+        && options.aia == AiaMode::None
+        && options.aia_guests == 0
         && options.fast_path_stats.is_none()
         && options.trace_mmio.is_none()
         && options.trace_mmio_filter.is_none()
@@ -1569,6 +1606,8 @@ fn run_elf(
     config.ssstateen = options.ssstateen;
     config.sscofpmf = options.sscofpmf;
     config.hypervisor = options.hypervisor;
+    config.aia = options.aia;
+    config.geilen = options.aia_guests;
     if options.isa.has_rva23_vector() {
         if options.vlen != RVV_DEFAULT_VLEN {
             config = config

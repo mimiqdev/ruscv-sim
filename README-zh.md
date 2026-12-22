@@ -12,7 +12,7 @@ Rust 实现的 RV64 RISC-V 指令集模拟器与虚拟原型平台，提供公�
 - **ISA Profile**：默认 `rv64imafdc`（RV64GC，`IALIGN=16`，`misa = 0x800000000014112D`）；可选 `rv64ima`、`rv64imac`、`rv64imafd`、opt-in 的 `rva23-scalar`（`Zba`、`Zbb`、`Zbs`、`Zicond`、`Zcb`、`Zfa`、`Zfhmin`、`Zicbom`、`Zicboz`、`Zicbop`/`Zic64b`、`Zimop`、`Zcmop`、`Zawrs`、`Zihintpause`、`Zihintntl`、`Zicclsm`）、`rva23u64`（`rva23-scalar` + `RVV 1.0 VLEN=128` + `Zvbb` + `Zvfhmin` + `Supm` 指针掩码 + `Sv57`）以及 `rva23s64` 预设（`rva23u64` + `Sv57` + `PMP(16)` + `Svinval` + `Svnapot` + `Smstateen`/`Ssstateen` + `Sscofpmf` + `H` 1.0 + `Sha` + `Svade`；`Svadu` 可选，默认关闭）。
 - **特权架构与虚拟内存**：M/S/U 三级特权、可写 `medeleg`/`mideleg`、S 模式异常与中断委派、`Zicntr` 计数器门控、`Sstc`（`menvcfg.STCE`、`stimecmp`），以及带未观察软件 TLB 的 Sv39 分页。其他 ISA 预设默认保留硬件 A/D 原子更新。
 - **执行引擎**：精确单步核心 + 面向未观察原生 RAM 路径的 4096 槽 PA 标记基本块缓存（覆盖 RV64I/M/F/D/Zca/Zcd 与 RVA23 标量）；异常、MMIO、CSR、调试模式与 commit log 自动回落精确单步。
-- **原生平台与 OS 启动**：CLINT（`0x0200_0000`）、PLIC 1.0.0（`0x0C00_0000`，源 `1..=31`）、NS16550A UART（`0x1000_0000`，PLIC 10，`--console`）、VirtIO-MMIO v2 `virtio-blk`（`0x1000_1000`，PLIC 8，`--disk`/`--disk-ro`）、SiFive Test Finisher syscon（`0x0010_0000`）、HTIF（`0x4000_8000` + `fromhost`），以及原始二进制与 DTB/内核/initrd 装载和 `a0`/`a1` 启动交接。
+- **原生平台与 OS 启动**：CLINT（`0x0200_0000`）、PLIC 1.0.0（`0x0C00_0000`，源 `1..=31`）或可选的 APLIC 根/子域（`0x0C00_0000`/`0x0D00_0000`，源 `1..=31`），支持直接投递或 IMSIC MSI 投递（`--aia`）、NS16550A UART（`0x1000_0000`，PLIC/APLIC 10，`--console`）、VirtIO-MMIO v2 `virtio-blk`（`0x1000_1000`，PLIC/APLIC 8，`--disk`/`--disk-ro`）、SiFive Test Finisher syscon（`0x0010_0000`）、HTIF（`0x4000_8000` + `fromhost`），以及原始二进制与 DTB/内核/initrd 装载和 `a0`/`a1` 启动交接。
 - **调试与协同仿真**：RISC-V Debug Spec 1.0（`--rbb-port` OpenOCD `remote_bitbang`、program buffer、SBA）、CLI 可选 TLM RAM 传输（`--transport tlm`、`--dmi`、`--quantum`）、独立 Accellera SystemC 3.0.2 宿主（`integration/systemc/`，支持 `--nb` 非阻塞 AT 与 `--device-delay-fs` 设备延迟）以及追加式 C ABI（`include/ruscv_sim.h`）。
 
 当前里程碑合同见 [`docs/dev-plan.md`](docs/dev-plan.md)，已接受的架构决策见 [`docs/architecture/decisions/`](docs/architecture/decisions/)。
@@ -95,6 +95,8 @@ cargo run --release -- run program.elf --checkpoint-out guest.ckpt --checkpoint-
 | `--ssstateen[=<BOOL>]` | 启用或禁用 `Smstateen`/`Ssstateen` 1.0 状态使能 CSR（`mstateen0..3`、`sstateen0..3`、`SE0`/`ENVCFG` 访问控制；`rva23s64` 默认为 `true`，其余默认为 `false`） |
 | `--sscofpmf[=<BOOL>]` | 启用或禁用 `Sscofpmf` 1.0 计数器溢出与特权级事件过滤（`scountovf`、`mhpmevent3..31`、本地溢出中断 `LCOFI`；`rva23s64` 默认为 `true`，其余默认为 `false`） |
 | `--hypervisor[=<BOOL>]` | 启用或禁用 `H` 1.0 虚拟化扩展状态（`V`）、`h*`/`vs*` CSR、两阶段 G-stage 地址翻译（`hgatp` `Sv39x4`/`Sv48x4`/`Sv57x4`）、`hfence.*`/`hlv.*`/`hlvx.*`/`hsv.*`（`hinval.*` 需同时启用 `Svinval`；完整 `Sha` 另需 `--ssstateen`，`--isa rva23s64` 已默认一并开启）、陷入与委托以及 `V` 模式 `xRET`（`rva23s64` 默认为 `true`，其余默认为 `false`） |
+| `--aia <MODE>` | 高级中断架构选择：`none`（默认，PLIC 1.0.0 保持不变）、`aplic`（APLIC 根 M 域与子 S 域，直接投递、无 IMSIC）或 `aplic-imsic`（APLIC MSI 投递到每 Hart IMSIC 文件，并启用 `Smaia`/`Ssaia`）。AIA 需要 `--transport native` 与内置 `ruscv-virt` 板；不支持的组合会在分配 RAM 之前 fail closed。 |
+| `--aia-guests <COUNT>` | 每 Hart 客户机中断文件数（`GEILEN`，`0..=7`，默认 `0`）。非零值需要 `--aia aplic-imsic` 与 `H` 扩展（`--hypervisor=true` 或 `--isa rva23s64`）。 |
 | `--fast-path-stats <FILE>` | 将可选的 fast-path 诊断计数以 JSON 写入 `<FILE>`（省略时默认 release 热路径不带插桩，已验证默认开销 `<= 1%`）。JSON 分别报告已完成 turn 数与宿主机侧 retired 指令数（独立于客户机 `minstret`）；非原生传输（`--transport tlm`，无论是否启用 `--dmi`）不会进入原生 RAM fast batch 路径。 |
 | `--trace-mmio <FILE>` | 将可选的结构化 JSONL MMIO 访问跟踪记录（包含 `Fetch`、`Read`、`Write`、`Atomic` 及被拒绝访问的 `virtual_time`、`mtime`、`hart_id`、`pc`、`device`、`paddr`、`offset`、`width`、`value`/`old_value` 和 `status`）写入 `<FILE>`。严格在原生 RAM fast path 之外拦截（省略时零开销）。 |
 | `--trace-mmio-filter <FILTER>` | 将 `--trace-mmio` 记录限制为 `all`（默认；空字符串 `""` 同样选择 `all`）、设备名（如 `crg-syscon`）或物理地址区间（`<start>..<end>`）。需搭配 `--trace-mmio`。 |
@@ -120,7 +122,7 @@ cargo run --release -- run program.elf --checkpoint-out guest.ckpt --checkpoint-
 | `--checkpoint-out <FILE>` | 当 `--checkpoint-at-vtime` 或 `--checkpoint-on-uart` 恰好一个触发时，写出规范架构检查点（[ADR-0007](docs/architecture/decisions/0007-architectural-checkpoint-and-restore.md)）。默认写出后停止运行并输出 `Checkpoint written:` 报告，包含 `virtual_time`、每 hart `completed_turns`、`deferral_steps`、字节大小与 trailer SHA-256。排斥 `--record-inputs`、`--replay-inputs`、`--rbb-port`、`--halted`、`--transport tlm`/`--dmi`/`--quantum`、`--restore`，以及与输入或其他输出别名冲突的路径。 |
 | `--checkpoint-at-vtime <TICKS>` | 在第一个调度 `virtual_time >= TICKS`（十进制或 `0x` 十六进制）的 turn 间边界触发检查点请求。需搭配 `--checkpoint-out`。 |
 | `--checkpoint-on-uart <PATTERN>` | 当已提交的客户机 UART TX 字节包含 `PATTERN` 时触发检查点请求（支持 `\n`、`\r`、`\t`、`\\`、`\0` 与 `\xNN` 转义）。需搭配 `--checkpoint-out`。 |
-| `--restore <FILE>` | 从架构检查点 `<FILE>` 恢复运行，替代镜像输入与全部已记录的架构配置。仅接受宿主绑定/报告类选项：`--console`、`--trace-mmio`、`--trace-mmio-filter`、`--warn-mmio`、`--log-commits`、`--signature`、`--signature-granularity`、`--fast-path-stats`、`--max-cycles`、`--verbose`。排斥位置 ELF/原始/启动镜像、磁盘、板级/ISA/hart/RAM/RVV/能力选项、检查点选项、`--record-inputs`、`--replay-inputs`、`--rbb-port`、`--halted` 与 `--transport tlm`。输出 `Restore start:` 与 `Restore final:` 边界事实；恢复后的磁盘在内存中物化，不会写回原宿主磁盘。 |
+| `--restore <FILE>` | 从架构检查点 `<FILE>` 恢复运行，替代镜像输入与全部已记录的架构配置。仅接受宿主绑定/报告类选项：`--console`、`--trace-mmio`、`--trace-mmio-filter`、`--warn-mmio`、`--log-commits`、`--signature`、`--signature-granularity`、`--fast-path-stats`、`--max-cycles`、`--verbose`。排斥位置 ELF/原始/启动镜像、磁盘、板级/ISA/hart/RAM/RVV/能力选项、`--aia`/`--aia-guests`、检查点选项、`--record-inputs`、`--replay-inputs`、`--rbb-port`、`--halted` 与 `--transport tlm`。输出 `Restore start:` 与 `Restore final:` 边界事实；恢复后的磁盘在内存中物化，不会写回原宿主磁盘。 |
 
 进程退出码为 `0` 当且仅当执行结果为 `Status:     SUCCESS`。
 
@@ -144,7 +146,7 @@ machine.try_drain()?;
 machine.teardown()?;
 ```
 
-Milestone 10-A2 在 Rust API 中提供 AIA 选择：`MachineConfig::with_aia(AiaMode::AplicImsic)` 与 `MachineConfig::with_geilen(n)`（0..=7；非零要求 `AplicImsic` 与 `H` 扩展）。AIA 模式目前只能通过 Rust API 使用，并要求 Native 传输、Native 平台与内置 `ruscv-virt` 板；在 M10-B 的 APLIC 落地前，接线的中断源保持未连接。CLI 选项与设备树将在 M10-B 提供。
+Milestone 10 为 Rust API 与 CLI 增加 AIA 选择：`MachineConfig::with_aia(AiaMode::AplicImsic)` / `--aia aplic-imsic` 与 `MachineConfig::with_geilen(n)` / `--aia-guests <n>`（0..=7；非零要求 `aplic-imsic` 与 `H` 扩展）。AIA 要求 Native 传输、Native 平台与内置 `ruscv-virt` 板。APLIC 在相同中断源编号（`1..=31`）上替代 PLIC：UART 为源 10，VirtIO-blk 为源 8，源网关地址窗口与 `set_external_irq` 语义保持不变。`aplic-imsic` 模式下 APLIC 转发的 MSI 在 `--trace-mmio` 中不带发起 Hart，被丢弃的 MSI 通过 `--warn-mmio` 报告。AIA 设备树与 4 核 Linux 验证脚本将在 M10-B 的第二部分交付；关闭 AIA 时所有既有 PLIC、检查点、回放与吞吐行为保持不变。
 
 - **C ABI（`--features capi`）**：手写头文件 [`include/ruscv_sim.h`](include/ruscv_sim.h)，涵盖 blocking TLM RAM/设备回调、DMI grant 与失效、时间解耦（`quantum_ticks`）、可挂起非阻塞 target（`suspends_host_time`）、设备延迟标注及宿主 IRQ/UART/HTIF 注入，由 [`scripts/test_capi_smoke.sh`](scripts/test_capi_smoke.sh) 与 [`tests/capi/smoke.c`](tests/capi/smoke.c) 验证。
 - **SystemC 3.0.2 宿主**：[`integration/systemc/`](integration/systemc/) 提供参考 C++17 initiator 与 RAM/UART/HTIF target，支持 `--dmi`、`--quantum`、`--nb`（TLM-2.0 AT 非阻塞）、`--uart-target`、`--htif-target` 与 `--device-delay-fs`。规范边界见 [`docs/integration/systemc-tlm.md`](docs/integration/systemc-tlm.md)，由 [`scripts/test_systemc_smoke.sh`](scripts/test_systemc_smoke.sh) 验证（Linux x86-64）。

@@ -163,10 +163,11 @@ extern "C" {
 #define RUSCV_DEVICE_UART 0
 #define RUSCV_DEVICE_HTIF 1
 
-/* PLIC external interrupt source bounds for the native Platform.
+/* External interrupt source bounds for the native Platform (PLIC 1.0.0, or
+ * the APLIC with the same source numbers when AIA is selected).
  * Valid source IDs are `1 <= source_id < RUSCV_PLIC_NUM_SOURCES` (source 0 is
- * reserved by PLIC 1.0.0).  Source 10 is wired to the in-tree UART16550 when
- * no host target is attached to RUSCV_DEVICE_UART. */
+ * reserved).  Source 10 is wired to the in-tree UART16550 when no host target
+ * is attached to RUSCV_DEVICE_UART. */
 #define RUSCV_PLIC_NUM_SOURCES 32u
 #define RUSCV_PLIC_UART_SOURCE 10u
 
@@ -701,15 +702,18 @@ int32_t ruscv_machine_invalidate_direct_mem(ruscv_machine *machine, uint64_t sta
                                             uint64_t end);
 
 /*
- * Asserts (`level != 0`) or deasserts (`level == 0`) one PLIC external
- * interrupt source (`1 <= source_id < RUSCV_PLIC_NUM_SOURCES`) between grants.
+ * Asserts (`level != 0`) or deasserts (`level == 0`) one external interrupt
+ * source (`1 <= source_id < RUSCV_PLIC_NUM_SOURCES`) between grants.
  *
- * Follows PLIC 1.0.0 level-gateway semantics: asserting sets pending only when
- * the source is not claimed/in-service, deasserting never retracts an already
- * forwarded pending bit, and guest PLIC completion re-evaluates the level.
- * Presented MEIP/SEIP lines are sampled at the next grant (and wake a
- * WFI-waiting Hart whose `mip & mie` becomes non-zero).  All source levels
- * clear on ruscv_machine_reset and ruscv_machine_load_elf.
+ * With AIA off this follows PLIC 1.0.0 level-gateway semantics: asserting sets
+ * pending only when the source is not claimed/in-service, deasserting never
+ * retracts an already forwarded pending bit, and guest PLIC completion
+ * re-evaluates the level.  With an APLIC it drives the same-numbered source
+ * wire, following that source's APLIC mode and pending/forwarding rules, and
+ * any APLIC MSI deposit is transferred before the call returns.  Presented
+ * MEIP/SEIP lines are sampled at the next grant (and wake a WFI-waiting Hart
+ * whose `mip & mie` becomes non-zero).  All source levels clear on
+ * ruscv_machine_reset and ruscv_machine_load_elf.
  *
  * Refused with RUSCV_ERROR_INVALID_ARGUMENT for a NULL handle or out-of-range
  * `source_id` (`0` or `>= RUSCV_PLIC_NUM_SOURCES`), RUSCV_ERROR_NOT_CREATOR_THREAD
@@ -724,7 +728,8 @@ int32_t ruscv_machine_set_external_irq(ruscv_machine *machine, uint32_t source_i
  * Pushes one host-to-guest byte into the UART receive path between grants.
  *
  * On an in-tree UART window this pushes `byte` into the Uart16550 RX FIFO,
- * updates LSR/IIR, and reconciles PLIC source RUSCV_PLIC_UART_SOURCE (10).  On
+ * updates LSR/IIR, and reconciles source RUSCV_PLIC_UART_SOURCE (10) (PLIC or
+ * APLIC), transferring any APLIC MSI deposit before returning.  On
  * a host-served RUSCV_DEVICE_UART window this invokes `ruscv_device.receive` on
  * the creator thread under the non-reentrant callback guard.  Enforces the same
  * creator-thread, non-reentrancy, poison, loaded-image, and non-terminal run

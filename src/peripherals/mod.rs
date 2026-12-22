@@ -21,12 +21,14 @@
 //! ```
 
 // 子模块声明
+pub mod aplic;
 pub mod clint;
 pub mod plic;
 pub mod uart16550;
 pub mod virtio_blk;
 
 // 公开导出
+pub use aplic::{APLIC_DOMAIN_SIZE, APLIC_NUM_SOURCES, APLIC_ROOT_BASE, APLIC_S_BASE};
 pub use clint::{Clint, CLINT_SIZE};
 pub use plic::{Plic, MAX_INTERRUPT_SOURCES, MAX_PRIORITY, PLIC_SIZE};
 pub use uart16550::{Uart16550, FIFO_DEPTH, UART_SIZE};

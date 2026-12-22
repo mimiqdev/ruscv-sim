@@ -1088,6 +1088,11 @@ fn guest_turn_window_audit() -> Vec<(&'static str, &'static str, usize)> {
             0,
         ),
         (
+            "platform/bus/interrupts.rs",
+            include_str!("../platform/bus/interrupts.rs"),
+            0,
+        ),
+        (
             "platform/bus/routing.rs",
             include_str!("../platform/bus/routing.rs"),
             0,
