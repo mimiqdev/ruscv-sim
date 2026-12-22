@@ -1186,6 +1186,8 @@ fn aia_top_matches_bruteforce_model_over_randomized_state() {
     let mut seen_vs_cases = [0usize; 5];
     let mut seen_dpr = [0usize; 2];
     let mut seen_ipriom = [0usize; 2];
+    // [IPRIO zero, IPRIO tied with the external candidate][DPR]
+    let mut seen_dpr_decides = [[0usize; 2]; 2];
     let mut seen_sgei_candidate = 0usize;
     let mut seen_sgei_win = 0usize;
     let mut seen_mvien_bits = [0usize; 3]; // bits 1, 9, 13
@@ -1405,7 +1407,14 @@ fn aia_top_matches_bruteforce_model_over_randomized_state() {
             let iid = (rng.next() % 24) as u8;
             let dpr = rng.next() & 1 == 0;
             let ipriom = rng.next() & 1 == 0;
-            let iprio = (rng.next() & 0xFF) as u8;
+            // DPR decides only when IPRIO is zero or equals the priority number
+            // of the external candidate, so bias IPRIO towards both.
+            let guest_topei = state.guest_file(state.vgein).map_or(0, RefFile::topei);
+            let iprio = match rng.next() % 4 {
+                0 => 0,
+                1 => (guest_topei & 0xFF) as u8,
+                _ => (rng.next() & 0xFF) as u8,
+            };
             let hvictl = (u64::from(vti) << 30)
                 | (u64::from(iid) << 16)
                 | (u64::from(dpr) << 9)
@@ -1691,6 +1700,17 @@ fn aia_top_matches_bruteforce_model_over_randomized_state() {
         }
         if let Some(dpr) = dpr_case {
             seen_dpr[usize::from(dpr)] += 1;
+            // cases[0] and cases[4]: a guest-file external candidate competes
+            // with the interrupt injected through hvictl.
+            if vs_cases[0] {
+                let external = state.guest_file(state.vgein).map_or(0, RefFile::topei) & 0x7FF;
+                let injected = u64::from(state.hvictl_iprio);
+                if injected == 0 {
+                    seen_dpr_decides[0][usize::from(dpr)] += 1;
+                } else if injected == external {
+                    seen_dpr_decides[1][usize::from(dpr)] += 1;
+                }
+            }
         }
         if expected_vs.is_some() {
             seen_ipriom[usize::from(state.hvictl_ipriom)] += 1;
@@ -1757,6 +1777,10 @@ fn aia_top_matches_bruteforce_model_over_randomized_state() {
     assert!(
         seen_dpr[0] > 0 && seen_dpr[1] > 0,
         "DPR coverage {seen_dpr:?}"
+    );
+    assert!(
+        seen_dpr_decides.iter().flatten().all(|&count| count > 0),
+        "DPR never decided the winner: {seen_dpr_decides:?}"
     );
     assert!(
         seen_ipriom[0] > 0 && seen_ipriom[1] > 0,
