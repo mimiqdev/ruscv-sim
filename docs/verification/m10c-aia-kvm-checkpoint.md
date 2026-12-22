@@ -60,7 +60,7 @@ Thus the guest-file page writes are **host KVM injection** from `kvm_riscv_vcpu_
 
 ## 4. Commands, observed results, and levels
 
-Final verification commands were run on the commit recorded below (and the local check gate was re-run on the documentation commit):
+Final verification commands were run on code commit `70b281c` (and the local check gate was re-run on the final documentation commit):
 
 ```text
 PATH=<pinned riscv toolchain>:$PATH RISCV_REQUIRE_RISCV_TOOLCHAIN=1 scripts/check.sh
@@ -73,11 +73,13 @@ scripts/verify_checkpoint.sh
 
 Observed results:
 
-- KVM default: `PASS` with host `Cycles: 367322484`.
-- KVM AIA `--aia-guests 1`: `PASS`, host `kvm [1]: AIA available with 1 guest external interrupts`, guest in-kernel IMSIC/APLIC lines present, trace `75333` records with `41` successful guest-file writes (`37` after guest-ready), launch seq `15385`, host `Cycles: 370514290`.
-- KVM AIA `--aia-guests 0`: non-zero exit with the validator error above (real software-emulation fallback rejection).
-- 4-Hart `verify_linux_smp.sh --aia aplic-imsic`: `3/3 PASS` including `record == replay1 == replay2` byte-identical, plus the existing AIA trace checks.
-- Checkpoint `--case aia`: `PASS`, UART concatenation exact `17788` bytes, turns `397555975 + 492796021 = 890351996`, final virtual time `892748702`, checkpoint `26574040` bytes, `0` deferral steps; restored trace `612` APLIC-forwarded MSIs and `479` S-mode IMSIC IPIs on `4` Hart pages.
-- Checkpoint `--case kvm-aia`: `PASS`, UART concatenation exact `12769` bytes, turns `310000540 + 299650894 = 609651434`, final virtual time `609694755`, `V = 1` active at checkpoint, `41` guest-file MSIs traced after restore.
+- KVM default: `PASS` with host `Cycles: 368027958` (`4.56s` wall time); [`scripts/verify_kvm_guest.sh --self-test`](../../scripts/verify_kvm_guest.sh) accepts the baseline and rejects `44/44` negative controls.
+- KVM AIA `--aia-guests 1`: `PASS`, host `kvm [1]: AIA available with 1 guest external interrupts`, guest in-kernel IMSIC/APLIC lines present, trace `75333` records with `41` successful guest-file writes (`37` after guest-ready), launch seq `15385`, host `Cycles: 371721494` (`4.49s` wall time).
+- KVM AIA `--aia-guests 0`: non-zero exit (`rc=1`) with the validator error above (real software-emulation fallback rejection).
+- 4-Hart `verify_linux_smp.sh --aia aplic-imsic`: `3/3 PASS`: OpenSBI handoff `24,136,317` turns in `0.64s`; 4-Hart SMP `663,935,308` turns in `30.47s` with trace `42065` records, boot marker seq `27409`, IMSIC-S IPI doorbells per Hart `[202, 334, 273, 312]`, `1052` APLIC S MSIs; `record == replay1 == replay2` byte-identical `401,076,664` turns with `53` UART RX events.
+- Checkpoint `--case aia`: `PASS`, UART concatenation exact `17788` bytes, turns `397726338 + 492165737 = 889892075`, final virtual time `889939663`, checkpoint `26438744` bytes, `0` deferral steps; restored trace `487` APLIC-forwarded MSIs and `473` S-mode IMSIC IPIs on `4` Hart pages.
+- Checkpoint `--case kvm-aia`: `PASS`, UART concatenation exact `12769` bytes, turns `310000266 + 299570009 = 609570275`, final virtual time `609613596`, checkpoint `20911722` bytes, `0` deferral steps, `V = 1` active at checkpoint, `41` guest-file MSIs traced after restore.
+- All five checkpoint cases including the unchanged `virt` (`687414026` turns), `ref-soc` (`665731197` turns), and `kvm` (`605738323` turns) cases passed (`==> ALL MILESTONE 9-B CHECKPOINT CASES PASSED`).
+- `scripts/check.sh` passed with `PATH` prepended by the pinned RISC-V toolchain and `RISCV_REQUIRE_RISCV_TOOLCHAIN=1` (including `tests/m10c1_kvm_aia.rs` and repository policy).
 - No simulator bug was found in these paths; no `src/` file changed, so the Stage 6 mutation suite and paired `4bb1b8f` benchmark were not triggered.
 - Levels: component (`tests/m10c1_kvm_aia.rs` validator controls), public ELF path (existing AIA tests unchanged), and real OS (4-Hart Linux `aplic-imsic` boot/replay/checkpoint and KVM guest on hardware guest files). No ACT4-level AIA conformance is claimed; KVM guest evidence is single-vCPU only per ADR-0008 §12.
