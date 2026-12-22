@@ -398,8 +398,9 @@ impl Machine {
         Ok(())
     }
 
-    /// Asserts or deasserts one PLIC external interrupt source level
-    /// (`1..SYSTEM_BUS_PLIC_NUM_SOURCES`) under boundary-exclusive host admission.
+    /// Asserts or deasserts one external interrupt source level
+    /// (`1..SYSTEM_BUS_PLIC_NUM_SOURCES`, PLIC or APLIC) under
+    /// boundary-exclusive host admission.
     pub fn set_external_irq(&self, source_id: u32, level: bool) -> Result<(), MachineError> {
         let generation = self.status()?.generation;
         let _lease =

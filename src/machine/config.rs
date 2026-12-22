@@ -125,7 +125,7 @@ pub enum VirtioBlkBackend {
 }
 
 /// Configuration for the optional native Platform VirtIO-MMIO block device
-/// mapped at `0x1000_1000` (PLIC source `8`).
+/// mapped at `0x1000_1000` (PLIC/APLIC source `8`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtioBlkConfig {
     pub backend: VirtioBlkBackend,
@@ -197,7 +197,7 @@ pub struct MachineConfig {
     pub boot_blobs: Vec<BootBlob>,
     /// Optional RISC-V boot handoff registers (`a0`, `a1`) applied on install/reset.
     pub boot_regs: Option<BootRegs>,
-    /// Optional VirtIO-MMIO block device attached at `0x1000_1000` (PLIC source `8`).
+    /// Optional VirtIO-MMIO block device attached at `0x1000_1000` (PLIC/APLIC source `8`).
     pub virtio_blk: Option<VirtioBlkConfig>,
     /// Pluggable ISA/CSR extensions composed at Machine build time (ADR-0005 §2.1).
     pub extensions: Vec<Arc<dyn crate::ext::IsaExtension>>,
