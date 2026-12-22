@@ -1,0 +1,170 @@
+{
+  "schema_version": 1,
+  "kind": "aia-on-vs-off-recorded-not-gated",
+  "candidate_head_sha": "2f53c7b5d86d57ff4f389f52690e07a87eb6c52f",
+  "candidate_bin": "target/release/ruscv-sim",
+  "dirty_tree": false,
+  "host": {
+    "hostname": "WorkOmarchy",
+    "cpu_model": "Intel(R) Core(TM) i9-14900K",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "compared": {
+    "workload": "4-hart Linux 6.12.120 boot-to-poweroff (OpenSBI v1.9 fw_jump.bin + Alpine linux-lts Image + BusyBox initramfs printing === RUSCV-AIA-BENCH-READY ===, evaluating /proc/cpuinfo, and powering off)",
+    "common_args": [
+      "--raw",
+      "target/perfab/gate/aia-bench/opensbi-1.9-rv-bin/share/opensbi/lp64/generic/firmware/fw_jump.bin",
+      "--cpus",
+      "4",
+      "--smp-slice",
+      "64",
+      "--isa",
+      "rva23s64",
+      "--ram-size",
+      "128M",
+      "--dtb-addr",
+      "0x87000000",
+      "--kernel",
+      "target/perfab/gate/aia-bench/Image",
+      "--initrd",
+      "target/perfab/gate/aia-bench/initramfs.cpio.gz",
+      "--initrd-addr",
+      "0x85000000",
+      "--console",
+      "--max-cycles",
+      "2000000000"
+    ],
+    "aia_off": {
+      "dtb": "docs/platforms/ruscv-virt-4cpu.dts",
+      "aia": "none (default PLIC 1.0.0)"
+    },
+    "aia_on": {
+      "dtb": "docs/platforms/ruscv-virt-4cpu-aplic-imsic.dts",
+      "aia": "aplic-imsic (APLIC MSI to per-Hart IMSIC)"
+    }
+  },
+  "trials_per_side": 5,
+  "trials": {
+    "aia_off": [
+      {
+        "wall_s": 15.28594636399066,
+        "cycles": 390674219,
+        "turns_per_s": 25557738.441390667,
+        "exit_code": 0,
+        "log": "target/perfab/gate/aia-bench/logs/aia_off_0.log"
+      },
+      {
+        "wall_s": 15.431053217034787,
+        "cycles": 390674219,
+        "turns_per_s": 25317404.684258584,
+        "exit_code": 0,
+        "log": "target/perfab/gate/aia-bench/logs/aia_off_1.log"
+      },
+      {
+        "wall_s": 15.563447799009737,
+        "cycles": 390674219,
+        "turns_per_s": 25102035.490160324,
+        "exit_code": 0,
+        "log": "target/perfab/gate/aia-bench/logs/aia_off_2.log"
+      },
+      {
+        "wall_s": 15.482988320989534,
+        "cycles": 390674219,
+        "turns_per_s": 25232481.669600043,
+        "exit_code": 0,
+        "log": "target/perfab/gate/aia-bench/logs/aia_off_3.log"
+      },
+      {
+        "wall_s": 16.26379271497717,
+        "cycles": 390674219,
+        "turns_per_s": 24021101.7101953,
+        "exit_code": 0,
+        "log": "target/perfab/gate/aia-bench/logs/aia_off_4.log"
+      }
+    ],
+    "aia_on": [
+      {
+        "wall_s": 15.852791793993674,
+        "cycles": 397720049,
+        "turns_per_s": 25088328.552368212,
+        "exit_code": 0,
+        "log": "target/perfab/gate/aia-bench/logs/aia_on_0.log"
+      },
+      {
+        "wall_s": 15.966042595973704,
+        "cycles": 397720049,
+        "turns_per_s": 24910371.28388324,
+        "exit_code": 0,
+        "log": "target/perfab/gate/aia-bench/logs/aia_on_1.log"
+      },
+      {
+        "wall_s": 16.194742016959935,
+        "cycles": 397720049,
+        "turns_per_s": 24558591.21333874,
+        "exit_code": 0,
+        "log": "target/perfab/gate/aia-bench/logs/aia_on_2.log"
+      },
+      {
+        "wall_s": 16.318690182990395,
+        "cycles": 397720049,
+        "turns_per_s": 24372057.103857458,
+        "exit_code": 0,
+        "log": "target/perfab/gate/aia-bench/logs/aia_on_3.log"
+      },
+      {
+        "wall_s": 16.53222715703305,
+        "cycles": 397720049,
+        "turns_per_s": 24057257.695664078,
+        "exit_code": 0,
+        "log": "target/perfab/gate/aia-bench/logs/aia_on_4.log"
+      }
+    ]
+  },
+  "aia_off": {
+    "cycles": [
+      390674219,
+      390674219,
+      390674219,
+      390674219,
+      390674219
+    ],
+    "cycle_spread": 0,
+    "wall_s": {
+      "n": 5,
+      "median": 15.482988320989534,
+      "min": 15.28594636399066,
+      "max": 16.26379271497717
+    },
+    "turns_per_s": {
+      "n": 5,
+      "median": 25232481.669600043,
+      "min": 24021101.7101953,
+      "max": 25557738.441390667
+    }
+  },
+  "aia_on": {
+    "cycles": [
+      397720049,
+      397720049,
+      397720049,
+      397720049,
+      397720049
+    ],
+    "cycle_spread": 0,
+    "wall_s": {
+      "n": 5,
+      "median": 16.194742016959935,
+      "min": 15.852791793993674,
+      "max": 16.53222715703305
+    },
+    "turns_per_s": {
+      "n": 5,
+      "median": 24558591.21333874,
+      "min": 24057257.695664078,
+      "max": 25088328.552368212
+    }
+  },
+  "aia_on_vs_off_turns_per_s_ratio": 0.9732927396882566,
+  "aia_on_vs_off_wall_ratio": 1.0459700466870152,
+  "gated": false
+}
