@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Milestone 7-C end-to-end 4-hart SMP real-OS verification for ruscv-sim:
+# Milestone 7-C / 10-B end-to-end 4-hart SMP real-OS verification for ruscv-sim:
 #   1. OpenSBI v1.9 fw_dynamic.bin 4-hart handoff (`--cpus 4 --fw-dynamic-info`)
 #   2. 4-hart Alpine linux-lts-6.12.120-r0 (`--isa rva23s64 --cpus 4`):
 #      - /proc/cpuinfo confirms Harts 0..3 online with `mmu : sv57`
 #      - /proc/interrupts shows non-zero per-CPU timer & IPI counts on Harts 0..3
 #      - Verified ext4 mount (/proc/mounts confirms /dev/vda on /mnt as ext4),
-#        PLIC external IRQ (`virtio0`) delivery & `/proc/irq/<irq>/smp_affinity`
+#        external IRQ (`virtio0`) delivery & `/proc/irq/<irq>/smp_affinity`
 #        migration onto CPU1 and CPU2 with byte-exact payload verification
 #      - Concurrent multi-process userspace stress with /mnt kept mounted:
 #        4 pipe/subshell workers + concurrent verified ext4 R/W/fsync worker +
@@ -18,8 +18,22 @@
 #   3. Deterministic 4-hart interactive input record & replay across repeated runs
 #      (bit-identical stdout, exit code, and cycle count)
 #
-# Supports `--validate-log <path>` to run only the strict SMP log validator
-# (for negative testing against synthetic failing logs).
+# `--aia none` (default) uses ruscv-virt-4cpu.dts (PLIC 1.0.0) and behaves as
+# before. `--aia aplic` selects ruscv-virt-4cpu-aplic.dts (APLIC direct), and
+# `--aia aplic-imsic` selects ruscv-virt-4cpu-aplic-imsic.dts (APLIC MSI to
+# IMSIC). The strict validator requires the real IRQ chip names on the UART and
+# virtio rows in both AIA modes. In `aplic-imsic` mode the boot also records an MMIO
+# trace (`--trace-mmio-filter 0x02000000..0x28020000`): the validator requires
+# S-mode IPI doorbell writes (value 1) to every S-level IMSIC page, APLIC MSI
+# writes to S-level IMSIC pages, and no CLINT msip writes from S/U mode or from
+# S-mode IPI requests after boot. "After boot" is the last UART THR trace write
+# of the `=== RUSCV-SMP-READY ===` marker; every post-boot CLINT msip write must
+# be an M-mode OpenSBI HSM hart start/stop broadcast (offline clear, start,
+# wake clear) for the three hotplug Harts.
+#
+# Supports `--validate-log <path>` / `--aia <mode> --validate-log <path>
+# [--validate-trace <trace.jsonl>]` to run only the strict SMP validator (for
+# negative testing against synthetic failing logs/traces).
 #
 # Reuses exact already-pinned artifacts in RUSCV_LINUX_BOOT_CACHE (no pin changes).
 # All temporary work stays inside TMPDIR (defaults to target/tmp, never /tmp).
@@ -27,12 +41,16 @@
 set -euo pipefail
 
 validate_smp_log() {
-    python3 - "$1" <<'PY'
-import pathlib, re, sys
+    python3 - "$1" "$2" "${3:-}" <<'PY'
+import collections, json, pathlib, re, sys
 
 def require(cond: bool, msg: str) -> None:
     if not cond:
         raise SystemExit(f"ERROR: {msg}")
+
+mode = sys.argv[2]
+trace_path = sys.argv[3]
+require(mode in ("none", "aplic", "aplic-imsic"), f"invalid --aia mode {mode!r}")
 
 text = pathlib.Path(sys.argv[1]).read_text(errors="replace").replace("\r", "")
 lines = text.splitlines()
@@ -71,7 +89,6 @@ for cpu in (1, 2, 3):
     require(f"CPU{cpu}_OFFLINE=0" in lines, f"cpu{cpu} failed to offline")
     require(f"CPU{cpu}_ONLINE=1" in lines, f"cpu{cpu} failed to come back online")
 
-# Check /proc/cpuinfo has Harts 0..3 with mmu : sv57
 require("=== CPUINFO-BEGIN ===" in lines and "=== CPUINFO-END ===" in lines, "missing CPUINFO delimiters")
 c0 = lines.index("=== CPUINFO-BEGIN ===")
 c1 = lines.index("=== CPUINFO-END ===")
@@ -82,7 +99,6 @@ mmus = re.findall(r"^mmu\s*:\s*(\S+)$", cpuinfo, re.M)
 require(procs == ["0", "1", "2", "3"], f"expected 4 processors 0..3, got {procs}")
 require(mmus == ["sv57"] * 4, f"expected sv57 on all 4 CPUs, got {mmus}")
 
-# Strictly validate each RVV worker strictly inside its own non-overlapping delimiters.
 rvv_cpus = []
 rvv_ctx_counts = []
 for idx in (1, 2):
@@ -115,17 +131,26 @@ require(rvv_cpus[0] != rvv_cpus[1], f"RVV workers did not execute on distinct CP
 distinct_cpus = {f_parent, f_child, *rvv_cpus}
 require(len(distinct_cpus) >= 2, f"expected >= 2 distinct CPUs across futex+RVV workers, got {sorted(distinct_cpus)}")
 
-def parse_irqs(start_marker: str, end_prefix: str) -> dict[str, list[int]]:
+def parse_irqs(start_marker: str, end_prefix: str) -> dict[str, dict]:
     require(start_marker in lines, f"missing IRQ section marker {start_marker}")
     s = lines.index(start_marker) + 1
     e = next((i for i in range(s, len(lines)) if lines[i].startswith(end_prefix)), -1)
     require(e > s, f"missing end prefix {end_prefix!r} after {start_marker}")
-    out: dict[str, list[int]] = {}
+    out: dict[str, dict] = {}
     for l in lines[s:e]:
-        if re.match(r"^\s*(\d+|IPI\d+):", l):
-            parts = l.split()
-            counts = [int(x) for x in parts[1:5]]
-            out[l.strip()] = counts
+        m = re.match(r"^\s*(\d+|IPI\d+):", l)
+        if not m:
+            continue
+        parts = l.split()
+        require(len(parts) >= 6, f"malformed IRQ row in {start_marker}: {l!r}")
+        counts = [int(x) for x in parts[1:5]]
+        out[l.strip()] = {
+            "line": l.strip(),
+            "id": m.group(1),
+            "counts": counts,
+            "tokens": parts,
+            "chip": None if m.group(1).startswith("IPI") else parts[5],
+        }
     return out
 
 irq_before = parse_irqs("=== IRQ-BEFORE ===", "VBLK_IRQ=")
@@ -133,10 +158,10 @@ irq_cpu1 = parse_irqs("=== IRQ-AFTER-CPU1 ===", "SMP_AFFINITY_CPU2=")
 irq_cpu2 = parse_irqs("=== IRQ-AFTER-CPU2 ===", "EXT4_CPU2_VERIFY=")
 irq_final = parse_irqs("=== IRQ-FINAL ===", "=== RUSCV-SMP-DONE ===")
 
-def find_row(table: dict[str, list[int]], needle: str) -> list[int]:
+def find_row(table: dict[str, dict], needle: str) -> list[int]:
     for k, v in table.items():
         if needle in k:
-            return v
+            return v["counts"]
     raise SystemExit(f"ERROR: IRQ row matching {needle!r} not found in {list(table)}")
 
 vblk_before = find_row(irq_before, "virtio0")
@@ -159,6 +184,243 @@ require(
     all(a + b > 0 for a, b in zip(ipi_resched, ipi_call)),
     f"expected non-zero IPIs across all 4 CPUs: resched={ipi_resched} call={ipi_call}",
 )
+
+aia_chip = None
+trace_summary = None
+if mode in ("aplic", "aplic-imsic"):
+    log_text = "\n".join(lines)
+    require(
+        "riscv-intc: 64 local interrupts mapped using AIA" in log_text,
+        "AIA mode requires Linux to report 'riscv-intc: 64 local interrupts mapped using AIA'",
+    )
+    if mode == "aplic":
+        aia_chip = "APLIC-DIRECT"
+        require(
+            "riscv-aplic d000000.interrupt-controller: 31 interrupts directly connected to 4 CPUs" in log_text,
+            "aplic log is missing the S-level APLIC direct-delivery driver line",
+        )
+        require(
+            "riscv: providing IPIs using SBI IPI extension" in log_text,
+            "aplic mode (no IMSIC) should use the SBI IPI extension",
+        )
+        require(
+            "riscv-imsic:" not in log_text,
+            "aplic log unexpectedly contains IMSIC driver output (wrong device tree?)",
+        )
+    else:
+        aia_chip = "APLIC-MSI-d000000.interrupt-controller"
+        require(
+            re.search(r"riscv-imsic: interrupt-controller@28000000: providing IPIs using interrupt 1\b", log_text),
+            "aplic-imsic log is missing IMSIC IPI ownership ('providing IPIs using interrupt 1')",
+        )
+        require(
+            re.search(
+                r"riscv-imsic: interrupt-controller@28000000:.*hart-index-bits:\s*2,.*guest-index-bits:\s*3",
+                log_text,
+            ),
+            "aplic-imsic log is missing the expected IMSIC geometry (hart-index-bits 2, guest-index-bits 3)",
+        )
+        require(
+            "riscv-imsic: interrupt-controller@28000000: per-CPU IDs 255 at base address 0x0000000028000000" in log_text,
+            "aplic-imsic log is missing the S-level IMSIC base/num-ids driver line",
+        )
+        require(
+            "riscv-aplic d000000.interrupt-controller: 31 interrupts forwarded to MSI base 0x0000000028000000" in log_text,
+            "aplic-imsic log is missing the S-level APLIC MSI-forwarding driver line",
+        )
+        require(
+            "providing IPIs using SBI IPI extension" not in log_text,
+            "aplic-imsic log fell back to the SBI IPI extension instead of IMSIC IPIs",
+        )
+        require(
+            "riscv-plic:" not in log_text,
+            "aplic-imsic log unexpectedly contains PLIC driver output (wrong device tree?)",
+        )
+
+    for label, table in (
+        ("IRQ-BEFORE", irq_before),
+        ("IRQ-AFTER-CPU1", irq_cpu1),
+        ("IRQ-AFTER-CPU2", irq_cpu2),
+        ("IRQ-FINAL", irq_final),
+    ):
+        for action, hwirq in (("ttyS0", "10"), ("virtio0", "8")):
+            rows = [
+                v for v in table.values()
+                if v["chip"] is not None and action in v["tokens"][5:]
+            ]
+            require(
+                len(rows) == 1,
+                f"{label}: expected exactly one {action} IRQ row, got {[r['line'] for r in rows]}",
+            )
+            row = rows[0]
+            require(
+                row["chip"] == aia_chip,
+                f"{label}: {action} IRQ chip is {row['chip']!r}, expected {aia_chip!r}: {row['line']}",
+            )
+            require(
+                len(row["tokens"]) > 6 and row["tokens"][6] == hwirq,
+                f"{label}: {action} hwirq is {row['tokens'][6:7]}, expected {hwirq}: {row['line']}",
+            )
+
+if mode == "aplic-imsic":
+    require(trace_path, "aplic-imsic validation requires --validate-trace <trace.jsonl>")
+    trace_file = pathlib.Path(trace_path)
+    require(trace_file.is_file(), f"trace file not found: {trace_path}")
+    recs = []
+    last_seq = -1
+    for lineno, raw in enumerate(trace_file.read_text(errors="replace").splitlines(), 1):
+        if not raw.strip():
+            continue
+        try:
+            rec = json.loads(raw)
+        except ValueError as exc:
+            raise SystemExit(f"ERROR: invalid JSON in trace line {lineno}: {exc}")
+        seq = rec.get("seq")
+        require(isinstance(seq, int) and seq > last_seq, f"trace seq not strictly increasing at line {lineno}")
+        last_seq = seq
+        recs.append(rec)
+    require(recs, "MMIO trace is empty")
+
+    boot_harts = [
+        int(m.group(1)) for l in lines
+        if (m := re.fullmatch(r"Boot HART ID\s*:\s*(\d+)\s*", l))
+    ]
+    require(len(boot_harts) == 1, f"expected one 'Boot HART ID' line in log, got {boot_harts}")
+    boot_hart = boot_harts[0]
+    require(0 <= boot_hart < 4, f"unexpected Boot HART ID {boot_hart}")
+    hotplug_harts = sorted(set(range(4)) - {boot_hart})
+
+    msip_offsets = {"0x0": 0, "0x4": 1, "0x8": 2, "0xc": 3}
+    clint_msip = [
+        r for r in recs
+        if r.get("device") == "clint"
+        and r.get("access") == "Write"
+        and r.get("offset") in msip_offsets
+    ]
+    require(clint_msip, "trace has no CLINT msip writes")
+    for r in clint_msip:
+        require(r.get("width") == 4, f"CLINT msip write width {r.get('width')} != 4: {r}")
+        require(r.get("status") == "Ok", f"CLINT msip write failed: {r}")
+        require(
+            r.get("privilege") == "Machine",
+            f"CLINT msip write from non-M-mode privilege {r.get('privilege')!r}: {r}",
+        )
+        hart = r.get("hart_id")
+        pc = r.get("pc")
+        require(isinstance(hart, int) and isinstance(pc, str), f"CLINT msip write missing hart/pc: {r}")
+        pc_int = int(pc, 16)
+        require(
+            0x0000_0000_8000_0000 <= pc_int < 0x0000_0000_8020_0000,
+            f"CLINT msip write pc {pc_int:#x} is outside OpenSBI firmware (Linux starts at 0x80200000): {r}",
+        )
+
+    uart_bytes = []
+    for r in recs:
+        if (
+            r.get("device") == "uart16550"
+            and r.get("access") == "Write"
+            and r.get("offset") == "0x0"
+            and r.get("width") == 1
+            and r.get("status") == "Ok"
+        ):
+            uart_bytes.append((r["seq"], int(str(r["value"]), 16) & 0xFF))
+    stream = bytes(b for _, b in uart_bytes)
+    marker = b"=== RUSCV-SMP-READY ==="
+    require(
+        stream.count(marker) == 1,
+        f"expected exactly one {marker!r} UART console marker in trace, got {stream.count(marker)}",
+    )
+    marker_idx = stream.index(marker)
+    boot_seq = uart_bytes[marker_idx + len(marker) - 1][0]
+
+    post_msip = [r for r in clint_msip if r["seq"] > boot_seq]
+    starts: dict[int, list] = collections.defaultdict(list)
+    clears: dict[int, list] = collections.defaultdict(list)
+    for r in post_msip:
+        target = msip_offsets[r["offset"]]
+        hart = r["hart_id"]
+        value = int(str(r["value"]), 16)
+        if value == 1:
+            require(
+                hart != target,
+                f"post-boot CLINT msip=1 HSM broadcast targets its own hart {target}: {r}",
+            )
+            require(
+                target in hotplug_harts,
+                f"post-boot CLINT msip=1 targets boot hart {target}: {r}",
+            )
+            starts[target].append(r)
+        elif value == 0:
+            require(
+                hart == target,
+                f"post-boot CLINT msip clear written by hart {hart}, expected target hart {target}: {r}",
+            )
+            clears[target].append(r)
+        else:
+            require(False, f"unexpected post-boot CLINT msip value {value:#x}: {r}")
+
+    require(
+        sorted(starts) == hotplug_harts and all(len(v) == 1 for v in starts.values()),
+        f"expected exactly one post-boot HSM start per hotplug hart {hotplug_harts}, got {dict(starts)}",
+    )
+    require(
+        set(clears) <= set(hotplug_harts) and all(len(clears[t]) == 2 for t in hotplug_harts),
+        f"expected offline+wake CLINT msip clears only on hotplug harts {hotplug_harts}, got {dict(clears)}",
+    )
+    for target in hotplug_harts:
+        clear_pair = sorted(clears[target], key=lambda r: r["seq"])
+        start_rec = starts[target][0]
+        require(
+            clear_pair[0]["seq"] < start_rec["seq"] < clear_pair[1]["seq"],
+            f"hotplug hart {target} CLINT msip order is not offline-clear/start/wake-clear: "
+            f"{clear_pair[0]['seq']}, {start_rec['seq']}, {clear_pair[1]['seq']}",
+        )
+
+    s_pages = [0x2800_0000 + hart * 0x8000 for hart in range(4)]
+    ipi_pages = collections.Counter()
+    for r in recs:
+        if (
+            r.get("device") == "imsic-s"
+            and r.get("access") == "Write"
+            and r.get("width") == 4
+            and r.get("status") == "Ok"
+            and r.get("offset") == "0x0"
+            and r.get("privilege") == "Supervisor"
+            and int(str(r.get("value")), 16) == 1
+        ):
+            paddr = int(str(r.get("paddr")), 16)
+            require(
+                paddr in s_pages,
+                f"S-mode IPI doorbell write targets unexpected address {paddr:#x}: {r}",
+            )
+            ipi_pages[paddr] += 1
+    require(
+        all(ipi_pages[page] > 0 for page in s_pages),
+        "expected S-mode IMSIC IPI doorbell writes (value 1) on all four S-level pages, got "
+        f"{ {hex(k): v for k, v in ipi_pages.items()} }",
+    )
+
+    platform_msis = [
+        r for r in recs
+        if r.get("device") == "imsic-s"
+        and r.get("access") == "Write"
+        and r.get("width") == 4
+        and r.get("status") == "Ok"
+        and r.get("hart_id") is None
+        and r.get("pc") is None
+        and r.get("privilege") is None
+        and 1 <= int(str(r.get("value")), 16) <= 255
+        and int(str(r.get("paddr")), 16) in s_pages
+    ]
+    require(platform_msis, "trace has no APLIC-forwarded MSI writes to S-level IMSIC pages")
+
+    trace_summary = (
+        len(recs),
+        boot_seq,
+        [ipi_pages[page] for page in s_pages],
+        len(platform_msis),
+    )
+
 print(f"    /proc/cpuinfo: processors={procs} mmu={mmus}")
 print(f"    futex CPUs:    parent={f_parent} child={f_child} (rounds=16 final=32 waited={f_waited} woke={f_woke})")
 print(f"    RVV workers:   cpus={rvv_cpus} ctx_switches={rvv_ctx_counts}")
@@ -169,19 +431,86 @@ print(f"    IPI call:      {ipi_call}")
 print(f"    virtio0 bef:   {vblk_before}")
 print(f"    virtio0 cpu1:  {vblk_cpu1}")
 print(f"    virtio0 cpu2:  {vblk_cpu2}")
+if aia_chip is not None:
+    print(f"    AIA mode:      {mode}, UART/virtio IRQ chip={aia_chip}")
+if trace_summary is not None:
+    nrec, boot_seq, ipi_per_hart, nplatform = trace_summary
+    print(f"    MSI trace:     {nrec} records; boot marker seq={boot_seq}")
+    print(f"    IMSIC-S IPIs:  doorbell value=1 writes per Hart={ipi_per_hart}")
+    print(f"    APLIC S MSIs:  {nplatform} Platform-origin doorbell writes")
+    print(f"    CLINT msip:    3 hotplug HSM starts + 6 clears, all M-mode OpenSBI; no S-mode IPI msip writes")
 PY
 }
 
-if [ "${1:-}" = "--validate-log" ]; then
-    if [ $# -ne 2 ]; then
-        echo "usage: $0 --validate-log <path>" >&2
+AIA_MODE="none"
+VALIDATE_LOG=""
+VALIDATE_TRACE=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --aia)
+            if [ $# -lt 2 ]; then
+                echo "usage: $0 [--aia none|aplic|aplic-imsic] [--validate-log <path> [--validate-trace <trace.jsonl>]]" >&2
+                exit 2
+            fi
+            AIA_MODE="$2"
+            shift 2
+            ;;
+        --validate-log)
+            if [ $# -lt 2 ]; then
+                echo "usage: $0 [--aia none|aplic|aplic-imsic] [--validate-log <path> [--validate-trace <trace.jsonl>]]" >&2
+                exit 2
+            fi
+            VALIDATE_LOG="$2"
+            shift 2
+            ;;
+        --validate-trace)
+            if [ $# -lt 2 ]; then
+                echo "usage: $0 [--aia none|aplic|aplic-imsic] [--validate-log <path> [--validate-trace <trace.jsonl>]]" >&2
+                exit 2
+            fi
+            VALIDATE_TRACE="$2"
+            shift 2
+            ;;
+        *)
+            echo "usage: $0 [--aia none|aplic|aplic-imsic] [--validate-log <path> [--validate-trace <trace.jsonl>]]" >&2
+            exit 2
+            ;;
+    esac
+done
+
+case "$AIA_MODE" in
+    none|aplic|aplic-imsic) ;;
+    *)
+        echo "error: invalid --aia mode '$AIA_MODE': expected none, aplic, or aplic-imsic" >&2
         exit 2
-    fi
-    validate_smp_log "$2"
+        ;;
+esac
+
+if [ -n "$VALIDATE_LOG" ]; then
+    validate_smp_log "$VALIDATE_LOG" "$AIA_MODE" "$VALIDATE_TRACE"
     exit 0
+fi
+if [ -n "$VALIDATE_TRACE" ]; then
+    echo "error: --validate-trace requires --validate-log" >&2
+    exit 2
 fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+AIA_DTS="$REPO_ROOT/docs/platforms/ruscv-virt-4cpu.dts"
+SIM_AIA_ARGS=()
+case "$AIA_MODE" in
+    aplic)
+        AIA_DTS="$REPO_ROOT/docs/platforms/ruscv-virt-4cpu-aplic.dts"
+        SIM_AIA_ARGS=(--aia aplic)
+        ;;
+    aplic-imsic)
+        AIA_DTS="$REPO_ROOT/docs/platforms/ruscv-virt-4cpu-aplic-imsic.dts"
+        SIM_AIA_ARGS=(--aia aplic-imsic)
+        ;;
+esac
+if [ "$AIA_MODE" != "none" ]; then
+    echo "==> AIA mode: $AIA_MODE ($(basename "$AIA_DTS"))"
+fi
 CACHE_DIR="${RUSCV_LINUX_BOOT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/ruscv-sim/linux-boot}"
 export TMPDIR="${TMPDIR:-$REPO_ROOT/target/tmp}"
 mkdir -p "$TMPDIR" "$CACHE_DIR"
@@ -1061,11 +1390,12 @@ insns = [
 ]
 pathlib.Path(sys.argv[1]).write_bytes(b"".join(struct.pack("<I", i) for i in insns))
 PY
-compile_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-4cpu.dts" "$WORKDIR/opensbi_4cpu.dtb"
+compile_dtb "$AIA_DTS" "$WORKDIR/opensbi_4cpu.dtb"
 
 T0="$(now_ns)"
 "$SIM_BIN" run \
     --raw "$FW_DYNAMIC" --cpus 4 --isa rva23s64 --ram-size 128M \
+    "${SIM_AIA_ARGS[@]}" \
     --dtb "$WORKDIR/opensbi_4cpu.dtb" \
     --kernel "$WORKDIR/tiny_shutdown.bin" --fw-dynamic-info \
     --console --max-cycles 50000000 < /dev/null > "$WORKDIR/opensbi_fwdyn.log"
@@ -1226,19 +1556,28 @@ EOF
 
 build_initramfs "$WORKDIR/init_smp.sh" "$WORKDIR/initramfs_smp.cpio.gz" \
     "$WORKDIR/rvv_user_test" "$WORKDIR/futex_cpu_test" "$WORKDIR/cpu_pin_exec"
-compile_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-4cpu.dts" "$WORKDIR/linux_4cpu.dtb" "$INITRD_START" "$WORKDIR/initramfs_smp.cpio.gz"
+compile_dtb "$AIA_DTS" "$WORKDIR/linux_4cpu.dtb" "$INITRD_START" "$WORKDIR/initramfs_smp.cpio.gz"
+
+TRACE_ARGS=()
+MSI_TRACE=""
+if [ "$AIA_MODE" = "aplic-imsic" ]; then
+    MSI_TRACE="$WORKDIR/linux_smp_trace.jsonl"
+    TRACE_ARGS=(--trace-mmio "$MSI_TRACE" --trace-mmio-filter "0x02000000..0x28020000")
+fi
 
 T0="$(now_ns)"
 "$SIM_BIN" run \
     --raw "$FW_JUMP" --cpus 4 --isa rva23s64 --ram-size 128M \
+    "${SIM_AIA_ARGS[@]}" \
     --dtb "$WORKDIR/linux_4cpu.dtb" --dtb-addr 0x87000000 \
     --kernel "$WORKDIR/Image" \
     --initrd "$WORKDIR/initramfs_smp.cpio.gz" --initrd-addr "$INITRD_START" \
     --disk "$WORKDIR/smp_ext4.img" --console \
+    "${TRACE_ARGS[@]}" \
     --max-cycles 6000000000 < /dev/null > "$WORKDIR/linux_smp.log"
 T1="$(now_ns)"
 
-validate_smp_log "$WORKDIR/linux_smp.log"
+validate_smp_log "$WORKDIR/linux_smp.log" "$AIA_MODE" "$MSI_TRACE"
 
 SMP_CYCLES="$(grep -E '^Cycles:' "$WORKDIR/linux_smp.log" | awk '{print $2}')"
 echo "    PASS: 4-hart Linux 6.12.120 SMP ($(format_timing "$SMP_CYCLES" "$T0" "$T1"))"
@@ -1260,17 +1599,19 @@ eval "$CMD"
 poweroff -f
 EOF
 build_initramfs "$WORKDIR/init_replay.sh" "$WORKDIR/initramfs_replay.cpio.gz"
-compile_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-4cpu.dts" "$WORKDIR/replay_4cpu.dtb" "$INITRD_START" "$WORKDIR/initramfs_replay.cpio.gz"
+compile_dtb "$AIA_DTS" "$WORKDIR/replay_4cpu.dtb" "$INITRD_START" "$WORKDIR/initramfs_replay.cpio.gz"
 
 REPLAY_LOG="$WORKDIR/smp_inputs.jsonl"
-python3 - "$SIM_BIN" "$FW_JUMP" "$WORKDIR/replay_4cpu.dtb" "$WORKDIR/Image" "$WORKDIR/initramfs_replay.cpio.gz" "$INITRD_START" "$REPLAY_LOG" "$WORKDIR/replay_rec.log" <<'PY'
+python3 - "$SIM_BIN" "$FW_JUMP" "$WORKDIR/replay_4cpu.dtb" "$WORKDIR/Image" "$WORKDIR/initramfs_replay.cpio.gz" "$INITRD_START" "$REPLAY_LOG" "$WORKDIR/replay_rec.log" "$AIA_MODE" <<'PY'
 import pathlib, subprocess, sys
-sim_bin, fw_jump, dtb, kernel, initrd, initrd_start, rec_path, log_path = sys.argv[1:]
+sim_bin, fw_jump, dtb, kernel, initrd, initrd_start, rec_path, log_path, aia_mode = sys.argv[1:]
+aia_args = [] if aia_mode == "none" else ["--aia", aia_mode]
 cmd = [
     sim_bin, "run",
     "--raw", fw_jump,
     "--cpus", "4", "--smp-slice", "64",
     "--isa", "rva23s64", "--ram-size", "128M",
+    *aia_args,
     "--dtb", dtb, "--dtb-addr", "0x87000000",
     "--kernel", kernel,
     "--initrd", initrd, "--initrd-addr", initrd_start,
@@ -1300,6 +1641,7 @@ for pass in 1 2; do
     "$SIM_BIN" run \
         --raw "$FW_JUMP" --cpus 4 --smp-slice 64 \
         --isa rva23s64 --ram-size 128M \
+        "${SIM_AIA_ARGS[@]}" \
         --dtb "$WORKDIR/replay_4cpu.dtb" --dtb-addr 0x87000000 \
         --kernel "$WORKDIR/Image" \
         --initrd "$WORKDIR/initramfs_replay.cpio.gz" --initrd-addr "$INITRD_START" \
