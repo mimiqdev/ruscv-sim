@@ -394,6 +394,36 @@ pub(crate) fn validate_core_snapshot_bytes(
 }
 
 impl RiscvCore {
+    /// Captures this Hart's optional AIA section (ADR-0008 §8).
+    pub(crate) fn snapshot_aia_section(&self) -> Result<Option<SnapshotSection>, SnapshotError> {
+        Ok(self
+            .state
+            .csr
+            .snapshot_aia_bytes()?
+            .map(|bytes| SnapshotSection::new(crate::csr::AIA_SNAPSHOT_SCHEMA_VERSION, bytes)))
+    }
+
+    /// Installs a captured AIA section into this freshly constructed Hart.
+    pub(crate) fn restore_aia_section(
+        &mut self,
+        schema_version: u32,
+        bytes: &[u8],
+    ) -> Result<(), SnapshotError> {
+        self.state
+            .csr
+            .restore_aia_snapshot_bytes(schema_version, bytes)
+    }
+
+    /// Validates an AIA section before guest RAM is allocated on restore.
+    pub(crate) fn validate_aia_section_bytes(
+        schema_version: u32,
+        bytes: &[u8],
+        mode: crate::csr::AiaMode,
+        geilen: u8,
+    ) -> Result<(), SnapshotError> {
+        CsrFile::validate_aia_snapshot_bytes(schema_version, bytes, mode, geilen)
+    }
+
     /// Captures this core and each installed extension's per-Hart section.
     pub(crate) fn snapshot_core(&self) -> Result<CoreSnapshotBundle, SnapshotError> {
         // Classification checks for RiscvCore fields outside CoreState.
@@ -667,6 +697,8 @@ mod tests {
             ssstateen,
             sscofpmf,
             hypervisor,
+            aia_mode,
+            aia_geilen,
             capability_overrides,
             ext_states,
             observed_before_ext,
@@ -705,6 +737,8 @@ mod tests {
             ssstateen,
             sscofpmf,
             hypervisor,
+            aia_mode,
+            aia_geilen,
             capability_overrides,
             extensions,
             smp_mode,

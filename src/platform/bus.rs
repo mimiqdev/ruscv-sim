@@ -1,6 +1,7 @@
 //! The native `SystemBus`: RAM and pluggable `MmioDevice` SoC bus over `AddressMap`.
 
 use crate::blocking::{BlockingDeviceEvent, BlockingInitiator, DeviceOutcome, DevicePath};
+use crate::csr::AiaMode;
 use crate::memory::{MemoryError, MemoryInterface, SimpleMemory};
 use crate::peripherals::{
     Clint, Plic, Uart16550, VirtioMmioBlk, CLINT_SIZE, PLIC_SIZE, VIRTIO_MMIO_SIZE,
@@ -76,6 +77,32 @@ pub const SYSCON_FINISHER_FAIL: u32 = 0x3333;
 pub const SYSCON_FINISHER_PASS: u32 = 0x5555;
 /// SiFive Test Finisher command: reboot/reset (`0x7777`).
 pub const SYSCON_FINISHER_RESET: u32 = 0x7777;
+/// M-level IMSIC doorbell aperture base (ADR-0008 §4.4).
+pub const SYSTEM_BUS_IMSIC_M_BASE: u64 = 0x2400_0000;
+/// Supervisor and guest IMSIC doorbell aperture base (ADR-0008 §4.4).
+pub const SYSTEM_BUS_IMSIC_S_BASE: u64 = 0x2800_0000;
+/// One IMSIC interrupt-file doorbell page.
+pub const IMSIC_PAGE_SIZE: u64 = 0x1000;
+/// Supervisor/guest doorbell stride per Hart (S page + 7 guest pages).
+pub const IMSIC_S_HART_STRIDE: u64 = 0x8000;
+/// Number of interrupt files per Hart in the doorbell map (M, S, 7 guest).
+pub(crate) const IMSIC_FILES_PER_HART: usize = 9;
+
+/// Which interrupt file a drained Platform deposit targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImsicFileKind {
+    Machine,
+    Supervisor,
+    Guest(u8),
+}
+
+/// One non-empty per-file deposit bitset drained from the Platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ImsicDeposit {
+    pub(crate) hart: u32,
+    pub(crate) file: ImsicFileKind,
+    pub(crate) bits: [u64; 4],
+}
 
 mod backends;
 mod config;
@@ -121,6 +148,11 @@ pub struct SystemBus {
     pub(in crate::platform::bus) devices: Option<DevicePath>,
     /// Configured hart count (`1..=MAX_SMP_HARTS`).
     pub(in crate::platform::bus) num_harts: u32,
+    /// AIA selection and guest-file count (construction metadata).
+    pub(in crate::platform::bus) aia_mode: AiaMode,
+    pub(in crate::platform::bus) aia_geilen: u8,
+    /// Per-Hart transient IMSIC deposit bitsets, indexed [hart][M,S,G1..G7].
+    pub(in crate::platform::bus) aia_deposits: Option<Vec<[[u64; 4]; IMSIC_FILES_PER_HART]>>,
     pub(in crate::platform::bus) clint: Clint,
     pub(in crate::platform::bus) clint_size: usize,
     pub(in crate::platform::bus) plic: Plic,
@@ -227,6 +259,8 @@ impl SystemBus {
             reset_kind,
             allow_ram_first_match,
             1,
+            AiaMode::None,
+            0,
         )
     }
 
@@ -241,6 +275,8 @@ impl SystemBus {
         reset_kind: ResetKind,
         allow_ram_first_match: bool,
         num_harts: u32,
+        aia_mode: AiaMode,
+        aia_geilen: u8,
     ) -> Result<Self, String> {
         if num_harts == 0 || num_harts as usize > crate::memory::MAX_SMP_HARTS {
             return Err(format!(
@@ -592,6 +628,11 @@ impl SystemBus {
             uart_sink: None,
             devices,
             num_harts,
+            aia_mode,
+            aia_geilen,
+            aia_deposits: aia_mode
+                .has_imsic()
+                .then(|| vec![[[0u64; 4]; IMSIC_FILES_PER_HART]; num_harts as usize]),
             clint,
             clint_size,
             plic,
@@ -780,6 +821,54 @@ impl SystemBus {
         Ok(outcome)
     }
 
+    /// Drains every non-empty per-file deposit bitset and clears it.
+    pub(crate) fn take_imsic_deposits(&mut self) -> Vec<ImsicDeposit> {
+        let Some(deposits) = self.aia_deposits.as_mut() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (hart, files) in deposits.iter_mut().enumerate() {
+            for (index, words) in files.iter_mut().enumerate() {
+                if words.iter().any(|&word| word != 0) {
+                    let file = match index {
+                        0 => ImsicFileKind::Machine,
+                        1 => ImsicFileKind::Supervisor,
+                        other => ImsicFileKind::Guest((other - 1) as u8),
+                    };
+                    out.push(ImsicDeposit {
+                        hart: hart as u32,
+                        file,
+                        bits: std::mem::take(words),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// True when all transient IMSIC deposit bitsets are empty.
+    pub(crate) fn imsic_deposits_empty(&self) -> bool {
+        self.aia_deposits.as_ref().is_none_or(|deposits| {
+            deposits
+                .iter()
+                .all(|files| files.iter().all(|words| words.iter().all(|&w| w == 0)))
+        })
+    }
+
+    /// Test-only direct injection of a transient deposit bit.
+    #[cfg(test)]
+    pub(crate) fn inject_imsic_deposit_for_test(
+        &mut self,
+        hart: usize,
+        file: usize,
+        word: usize,
+        bit: u32,
+    ) {
+        if let Some(deposits) = self.aia_deposits.as_mut() {
+            deposits[hart][file][word] |= 1u64 << bit;
+        }
+    }
+
     /// Executes an in-run warm SoC reset (`ResetKind::Software` or
     /// `ResetKind::Watchdog`): resets `mtime` to `0` while preserving monotonic
     /// `virtual_time` via `virtual_time_bias`, resets `CLINT`, `PLIC`, all
@@ -792,6 +881,13 @@ impl SystemBus {
         self.ledger.reanchor(0);
         plic_mmio_reset(&mut self.plic, self.plic_base);
         self.plic_source_levels.store(0, Ordering::Relaxed);
+        if let Some(deposits) = self.aia_deposits.as_mut() {
+            for files in deposits.iter_mut() {
+                for words in files.iter_mut() {
+                    *words = [0; 4];
+                }
+            }
+        }
         self.htif_committed_writes = 0;
         if let Some(mem) = self.ram.native_memory() {
             if let Ok(ram) = mem.lock() {
@@ -839,11 +935,21 @@ impl SystemBus {
             .is_some_and(|compare| mtime >= compare);
         let m_ctx = hart_id.saturating_mul(2);
         let s_ctx = m_ctx.saturating_add(1);
+        let (meip, seip) = if self.aia_mode.has_csrs() {
+            // In AIA modes the PLIC is replaced by the APLIC (not yet wired in
+            // Milestone 10-A); until M10-B wired sources are unconnected.
+            (false, false)
+        } else {
+            (
+                self.plic.find_highest_priority_interrupt(m_ctx) != 0,
+                self.plic.find_highest_priority_interrupt(s_ctx) != 0,
+            )
+        };
         PresentedInterruptLines {
             msip,
             mtip,
-            meip: self.plic.find_highest_priority_interrupt(m_ctx) != 0,
-            seip: self.plic.find_highest_priority_interrupt(s_ctx) != 0,
+            meip,
+            seip,
         }
     }
 

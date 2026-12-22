@@ -103,6 +103,8 @@ impl Platform {
         extensions: Option<&crate::ext::ExtensionRegistry>,
         reset_kind: ResetKind,
     ) -> Result<Self, MachineError> {
+        // ADR-0008 §9 fail-closed rules run before any guest RAM is allocated.
+        super::config::validate_aia_config(config)?;
         // Validate built-in `ruscv-ref-soc` fixed ADR-0006 §6.2 contract and
         // ensure scheduler and `CrgSyscon` reset policy never diverge.
         if config.board.is_ruscv_ref_soc() {
@@ -510,6 +512,8 @@ impl Platform {
                         reset_kind,
                         allow_ram_first_match,
                         config.num_harts,
+                        config.aia,
+                        config.geilen,
                     )
                     .map_err(MachineError::Placement)?,
                 ));
@@ -734,6 +738,17 @@ impl Platform {
                 .apply_warm_reset(kind);
         }
         Ok(())
+    }
+
+    /// Drains transient IMSIC deposits from the native bus (cannot fail or advance time).
+    pub(super) fn take_imsic_deposits(&self) -> Vec<crate::platform::ImsicDeposit> {
+        let Some(bus) = &self.bus else {
+            return Vec::new();
+        };
+        match bus.lock() {
+            Ok(mut bus) => bus.take_imsic_deposits(),
+            Err(_) => Vec::new(),
+        }
     }
 
     pub(super) fn take_pending_warm_reset(&self) -> Result<Option<ResetKind>, MachineError> {

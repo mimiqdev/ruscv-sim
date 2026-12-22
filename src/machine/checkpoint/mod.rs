@@ -18,6 +18,7 @@ use super::{
 };
 use crate::blocking::{DeviceTargets, Femtoseconds, TickPeriod, Transport};
 use crate::core::validate_core_snapshot_bytes;
+use crate::csr::AiaMode;
 use crate::elf::{LoadImage, SignatureInfo};
 use crate::ext::{InTreeExtensionKind, IsaExtension};
 use crate::isa::{IsaProfile, MaxPagingMode, PmpEntries};
@@ -492,6 +493,10 @@ fn effective_config_record(
         extensions: extension_records,
         virtio_blk,
         verbose: config.verbose,
+        aia: (config.aia != AiaMode::None).then(|| AiaRecord {
+            mode: config.aia.as_str().into(),
+            geilen: config.geilen,
+        }),
     }
 }
 
@@ -896,6 +901,30 @@ fn capture_checkpoint(
                 extension.section.bytes.clone(),
             ));
         }
+        let aia_section = slot
+            .core
+            .snapshot_aia_section()
+            .map_err(|error| refused_snapshot("AIA snapshot", error))?;
+        match (aia_section, config.aia != AiaMode::None) {
+            (Some(section), true) => {
+                sections.push((
+                    format!("aia.{hart_id}"),
+                    section.schema_version,
+                    section.bytes,
+                ));
+            }
+            (None, false) => {}
+            (Some(_), false) => {
+                return Err(AttemptError::Refused(
+                    "AIA section present while AIA selection is none".into(),
+                ));
+            }
+            (None, true) => {
+                return Err(AttemptError::Refused(
+                    "AIA section missing while AIA selection is enabled".into(),
+                ));
+            }
+        }
     }
     let mut seen_tags = HashSet::new();
     let mut table = Vec::with_capacity(sections.len());
@@ -1028,6 +1057,7 @@ struct HartRestore {
     hart_id: u32,
     core: SnapshotSection,
     extensions: Vec<(String, String, SnapshotSection)>,
+    aia: Option<SnapshotSection>,
 }
 
 struct RestorePlan {
@@ -1225,6 +1255,29 @@ fn parse_restore_plan(
             "configuration conflict: invalid PMP entries: {error}"
         ))
     })?;
+    let (aia_mode, aia_geilen) = match &rec.aia {
+        None => (AiaMode::None, 0u8),
+        Some(record) => {
+            let mode = AiaMode::parse(&record.mode).ok_or_else(|| {
+                checkpoint_error(format!(
+                    "configuration conflict: unknown AIA selection '{}'",
+                    record.mode
+                ))
+            })?;
+            if mode == AiaMode::None {
+                return Err(checkpoint_error(
+                    "configuration conflict: AIA entry must be omitted when AIA is off",
+                ));
+            }
+            if record.geilen > crate::csr::AIA_MAX_GEILEN {
+                return Err(checkpoint_error(format!(
+                    "configuration conflict: GEILEN {} is outside 0..=7",
+                    record.geilen
+                )));
+            }
+            (mode, record.geilen)
+        }
+    };
     if rec.tick_period_fs == 0 {
         return Err(checkpoint_error(
             "configuration conflict: tick period must be non-zero",
@@ -1346,6 +1399,28 @@ fn parse_restore_plan(
         return Err(checkpoint_error(
             "configuration conflict: ruscv-ref-soc requires SecondaryHartResetPolicy::SecondaryParkedAtReset",
         ));
+    }
+    if aia_mode != AiaMode::None {
+        if platform != PlatformKind::Native || !rec.transport_native {
+            return Err(checkpoint_error(
+                "configuration conflict: AIA requires Transport::Native and PlatformKind::Native",
+            ));
+        }
+        if !board.is_ruscv_virt() {
+            return Err(checkpoint_error(
+                "configuration conflict: AIA supports only the built-in ruscv-virt board",
+            ));
+        }
+        if aia_geilen > 0 && aia_mode != AiaMode::AplicImsic {
+            return Err(checkpoint_error(
+                "configuration conflict: GEILEN > 0 requires AIA mode aplic-imsic",
+            ));
+        }
+        if aia_geilen > 0 && !rec.hypervisor {
+            return Err(checkpoint_error(
+                "configuration conflict: GEILEN > 0 requires the H extension",
+            ));
+        }
     }
 
     // Device sections and expected built-in slot layout.
@@ -1672,6 +1747,9 @@ fn parse_restore_plan(
                 record.name, record.version
             ));
         }
+        if aia_mode != AiaMode::None {
+            expected_order.push(format!("aia.{hart_id}"));
+        }
     }
     let expected_tags: HashSet<&str> = expected_order.iter().map(String::as_str).collect();
     for section in sections {
@@ -1752,10 +1830,32 @@ fn parse_restore_plan(
                 SnapshotSection::new(section.schema_version, section.payload.to_vec()),
             ));
         }
+        let aia_section = if aia_mode != AiaMode::None {
+            let tag = format!("aia.{hart_id}");
+            let section = find(&tag).expect("checked present");
+            crate::core::RiscvCore::validate_aia_section_bytes(
+                section.schema_version,
+                section.payload,
+                aia_mode,
+                aia_geilen,
+            )
+            .map_err(|error| {
+                checkpoint_error(format!(
+                    "configuration conflict in section '{tag}': {error}"
+                ))
+            })?;
+            Some(SnapshotSection::new(
+                section.schema_version,
+                section.payload.to_vec(),
+            ))
+        } else {
+            None
+        };
         harts.push(HartRestore {
             hart_id,
             core: SnapshotSection::new(core_section.schema_version, core_section.payload.to_vec()),
             extensions: extension_sections,
+            aia: aia_section,
         });
     }
     // Platform sections (validated before decoding/allocating RAM bytes).
@@ -1996,6 +2096,8 @@ fn parse_restore_plan(
     config.ssstateen = Some(rec.ssstateen);
     config.sscofpmf = Some(rec.sscofpmf);
     config.hypervisor = Some(rec.hypervisor);
+    config.aia = aia_mode;
+    config.geilen = aia_geilen;
     config.board = board;
     config.max_consecutive_idle_jumps = max_consecutive_idle_jumps;
     config.mmio_trace = hosts.mmio_trace.clone();
@@ -2082,6 +2184,16 @@ impl Machine {
                         hart.hart_id
                     ))
                 })?;
+            if let Some(aia) = &hart.aia {
+                slot.core
+                    .restore_aia_section(aia.schema_version, &aia.bytes)
+                    .map_err(|error| {
+                        checkpoint_error(format!(
+                            "restore hart {} AIA snapshot failed: {error}",
+                            hart.hart_id
+                        ))
+                    })?;
+            }
         }
         installed
             .restore_scheduler(&plan.scheduler)

@@ -26,6 +26,8 @@ pub enum CsrError {
 
 mod access;
 mod addrs;
+mod aia;
+mod aia_snapshot;
 mod config;
 mod snapshot;
 mod storage;
@@ -33,17 +35,20 @@ mod view;
 
 pub(crate) use addrs::SATP_ASID_IMPLEMENTED_MASK;
 pub use addrs::{
-    envcfg, hstatus, hypervisor, is_fp_csr, machine, mhpmevent, mstatus, pmpcfg, stateen,
+    envcfg, hstatus, hvictl, hypervisor, is_fp_csr, machine, mhpmevent, mstatus, pmpcfg, stateen,
     supervisor, unprivileged, virtualization, CboInvalMode, COUNTEREN_MASK,
     COUNTEREN_MASK_SSCOFPMF, HEDELEG_MASK, HGATP_MODE_BARE, HGATP_MODE_SV39X4, HGATP_MODE_SV48X4,
     HGATP_MODE_SV57X4, HGATP_PPN_ALIGN_MASK, HGATP_PPN_MASK, HGATP_VMID_MASK, LCOFI_BIT,
     MCOUNTINHIBIT_MASK, MEDELEG_MASK, MEDELEG_MASK_HYPERVISOR, MISA_C_BIT, MISA_D_BIT, MISA_F_BIT,
     MISA_H_BIT, MISA_VALUE, MISA_V_BIT, MISA_X_BIT, PMPADDR_MASK, SATP_MODE_BARE, SATP_MODE_SV39,
-    SATP_MODE_SV48, SATP_MODE_SV57, SUPERVISOR_INTERRUPTS, VIRTUAL_SUPERVISOR_INTERRUPTS,
+    SATP_MODE_SV48, SATP_MODE_SV57, SGEI_BIT, SUPERVISOR_INTERRUPTS, VIRTUAL_SUPERVISOR_INTERRUPTS,
 };
 use addrs::{
     MACHINE_LINE_BITS, SATP_ASID_MASK, SEIP_BIT, SSIP_BIT, STIP_BIT, VSEI_BIT, VSSI_BIT, VSTI_BIT,
 };
+pub(crate) use aia::AiaFileKind;
+pub use aia::{AiaMode, AIA_MAX_GEILEN};
+pub(crate) use aia_snapshot::AIA_SNAPSHOT_SCHEMA_VERSION;
 pub(crate) use storage::PmpBank;
 pub use storage::{CsrAccess, CsrPermission, CsrSideEffects};
 use storage::{CsrCapabilityOverrides, CsrStorage};
@@ -135,6 +140,8 @@ pub struct CsrFile {
     pub(in crate::csr) pmp_epoch: u64,
     /// Latched when a routed CSR bank write signals `invalidate_fast_cache`.
     pub(in crate::csr) pending_fast_cache_invalidation: bool,
+    /// Per-Hart AIA state (new CSRs and interrupt files), `None` when AIA is off.
+    pub(in crate::csr) aia: Option<Box<aia::AiaState>>,
 }
 
 impl Default for CsrFile {

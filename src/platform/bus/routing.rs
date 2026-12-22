@@ -1,6 +1,7 @@
 //! `SystemBus` MMIO diagnostics, TLM/native transaction routing, and atomic dispatch.
 
 use super::*;
+use crate::physical::{PhysicalResponseBytes, PhysicalWidth};
 
 impl SystemBus {
     #[allow(clippy::too_many_arguments)]
@@ -156,6 +157,136 @@ impl SystemBus {
         )
     }
 
+    /// Map an address to (hart, implemented file kind, offset inside its 4-KiB page).
+    fn imsic_doorbell_target(&self, paddr: u64) -> Option<(u32, Option<ImsicFileKind>, u64)> {
+        if !self.aia_mode.has_imsic() {
+            return None;
+        }
+        let num_harts = u64::from(self.num_harts);
+        let m_base = SYSTEM_BUS_IMSIC_M_BASE;
+        let m_end = m_base.checked_add(num_harts * IMSIC_PAGE_SIZE)?;
+        if paddr >= m_base && paddr < m_end {
+            let hart = ((paddr - m_base) / IMSIC_PAGE_SIZE) as u32;
+            return Some((hart, Some(ImsicFileKind::Machine), paddr % IMSIC_PAGE_SIZE));
+        }
+        let s_base = SYSTEM_BUS_IMSIC_S_BASE;
+        let s_end = s_base.checked_add(num_harts * IMSIC_S_HART_STRIDE)?;
+        if paddr >= s_base && paddr < s_end {
+            let off = paddr - s_base;
+            let hart = (off / IMSIC_S_HART_STRIDE) as u32;
+            let within = off % IMSIC_S_HART_STRIDE;
+            let page = within / IMSIC_PAGE_SIZE;
+            let offset = within % IMSIC_PAGE_SIZE;
+            let file = if page == 0 {
+                Some(ImsicFileKind::Supervisor)
+            } else if page <= u64::from(self.aia_geilen) {
+                Some(ImsicFileKind::Guest(page as u8))
+            } else {
+                None
+            };
+            return Some((hart, file, offset));
+        }
+        None
+    }
+
+    pub(super) fn imsic_doorbell_access(
+        &mut self,
+        request: &PhysicalRequest<'_>,
+        initiator: BlockingInitiator,
+        initiator_hart: Option<u32>,
+        trace_access: MmioTraceAccess,
+        width_u8: u8,
+    ) -> Option<PhysicalBackendResult> {
+        let descriptor = request.descriptor();
+        let (hart, file, file_offset) = self.imsic_doorbell_target(descriptor.paddr)?;
+        if initiator == BlockingInitiator::Hart {
+            self.ledger.flush_local_time(&mut self.clint);
+        }
+        let device_name = if descriptor.paddr < SYSTEM_BUS_IMSIC_S_BASE {
+            "imsic-m"
+        } else {
+            "imsic-s"
+        };
+        let trace_payload = request.write_payload().map_or(0, payload_to_u64);
+        let result: PhysicalBackendResult = if descriptor.category == PhysicalAccessKind::Fetch {
+            Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::UnsupportedCategory,
+                "IMSIC doorbell does not support instruction fetches",
+            ))
+        } else if descriptor.width != PhysicalWidth::Word {
+            Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::UnsupportedWidth,
+                "IMSIC doorbell accepts only aligned 32-bit accesses",
+            ))
+        } else if !descriptor.paddr.is_multiple_of(4) {
+            Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::PermissionDenied,
+                "IMSIC doorbell access is misaligned",
+            ))
+        } else if descriptor.category == PhysicalAccessKind::DataRead {
+            Ok(PhysicalResponse::new(
+                descriptor,
+                PhysicalResponseCompletion::Read(PhysicalResponseBytes::from_slice(&[0; 4])),
+            ))
+        } else {
+            let payload = request.write_payload().unwrap_or(&[0; 4]);
+            if file_offset == 0 {
+                if let Some(kind) = file {
+                    let value = u32::from_le_bytes(payload.try_into().unwrap_or([0; 4]));
+                    if (1..=255).contains(&value) {
+                        if let Some(deposits) = self.aia_deposits.as_mut() {
+                            let file_index = match kind {
+                                ImsicFileKind::Machine => 0,
+                                ImsicFileKind::Supervisor => 1,
+                                ImsicFileKind::Guest(index) => usize::from(index) + 1,
+                            };
+                            let word = (value / 64) as usize;
+                            let bit = value % 64;
+                            if let Some(hart_deposits) = deposits.get_mut(hart as usize) {
+                                if let Some(words) = hart_deposits.get_mut(file_index) {
+                                    words[word] |= 1u64 << bit;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(PhysicalResponse::new(
+                descriptor,
+                PhysicalResponseCompletion::WriteAcknowledgement,
+            ))
+        };
+        if result.is_ok()
+            && initiator == BlockingInitiator::Hart
+            && descriptor.category == PhysicalAccessKind::DataWrite
+        {
+            self.last_mmio_write_committed = true;
+        }
+        if self.diagnostics_enabled() {
+            let (val, status) = match &result {
+                Ok(resp) => (
+                    resp.read_bytes()
+                        .map(payload_to_u64)
+                        .unwrap_or(trace_payload),
+                    MmioTraceResult::Ok,
+                ),
+                Err(error) => (trace_payload, Self::backend_err_to_trace(error)),
+            };
+            self.emit_mmio_diag(
+                initiator_hart,
+                device_name,
+                descriptor.paddr,
+                file_offset,
+                trace_access,
+                width_u8,
+                val,
+                None,
+                status,
+            );
+        }
+        Some(result)
+    }
+
     pub(super) fn native_transact_from_hart(
         &mut self,
         request: &PhysicalRequest<'_>,
@@ -213,6 +344,12 @@ impl SystemBus {
             return self
                 .ram
                 .raw_by(request, offset, initiator, initiator_hart, local_base_ticks);
+        }
+
+        if let Some(result) =
+            self.imsic_doorbell_access(request, initiator, initiator_hart, trace_access, width_u8)
+        {
+            return result;
         }
 
         let Some(ap) = self
@@ -569,6 +706,28 @@ impl SystemBus {
             return self
                 .ram
                 .atomic_by(request, initiator_hart, self.turn_local_base());
+        }
+
+        if self.imsic_doorbell_target(descriptor.paddr).is_some() {
+            self.ledger.flush_local_time(&mut self.clint);
+            let err = PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::UnsupportedCategory,
+                "IMSIC doorbell does not support atomic operations",
+            );
+            if self.diagnostics_enabled() {
+                self.emit_mmio_diag(
+                    initiator_hart,
+                    "imsic-doorbell",
+                    descriptor.paddr,
+                    0,
+                    trace_access,
+                    width_u8,
+                    operand_u64,
+                    None,
+                    Self::backend_err_to_trace(&err),
+                );
+            }
+            return Err(err);
         }
 
         let Some(ap) = self

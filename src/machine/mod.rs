@@ -26,6 +26,7 @@ pub use replay::{
 use crate::blocking::{DeviceTargets, TickPeriod, Transport};
 use crate::core::observation::{HartTransition, ObservationSink};
 use crate::core::{CoreState, RiscvCore, StepOutcome};
+pub use crate::csr::AiaMode;
 use crate::elf::LoadImage;
 pub use crate::isa::{InvalidPmpEntriesError, IsaProfile, MaxPagingMode, PmpEntries};
 pub use crate::memory::MAX_SMP_HARTS;
@@ -601,6 +602,7 @@ impl Installed {
                 hook(&self.platform);
             }
             let hart = self.harts[0].core.step_transition(observe);
+            self.transfer_deposits();
             if matches!(hart.outcome, StepOutcome::Waiting) && self.pending_terminal_event {
                 self.pending_terminal_event = false;
                 break hart;
@@ -948,3 +950,7 @@ mod m7b_tests;
 
 #[cfg(test)]
 mod m7c_tests;
+
+#[cfg(test)]
+#[path = "aia_tests.rs"]
+mod aia_tests;

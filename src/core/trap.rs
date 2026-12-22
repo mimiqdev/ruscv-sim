@@ -29,8 +29,10 @@ use thiserror::Error;
 pub enum Trap {
     /// Exception with cause code
     Exception(ExceptionCause),
-    /// Interrupt with cause code (bit 31 set)
+    /// Interrupt with cause code (bit 63 set)
     Interrupt(InterruptCause),
+    /// Interrupt with an arbitrary major identity (AIA virtual injection).
+    InterruptCode(u64),
 }
 
 /// Exception cause codes (RISC-V Privileged Spec)
@@ -190,6 +192,7 @@ impl Trap {
         match self {
             Self::Exception(cause) => cause.code(),
             Self::Interrupt(cause) => cause.code(),
+            Self::InterruptCode(identity) => (1u64 << 63) | (identity & !(1u64 << 63)),
         }
     }
 }
@@ -221,11 +224,34 @@ pub enum InterruptCause {
     VirtualSupervisorExternal = 10,
     /// 11 - Machine external interrupt
     MachineExternal = 11,
+    /// 12 - Supervisor guest external interrupt (H extension + GEILEN > 0)
+    SupervisorGuestExternal = 12,
     /// 13 - Local counter overflow interrupt (Sscofpmf)
     LocalCounterOverflow = 13,
 }
 
 impl InterruptCause {
+    /// Map a major interrupt identity to the implemented cause, if any.
+    pub const fn from_identity(identity: u16) -> Option<Self> {
+        Some(match identity {
+            0 => Self::UserSoftware,
+            1 => Self::SupervisorSoftware,
+            2 => Self::VirtualSupervisorSoftware,
+            3 => Self::MachineSoftware,
+            4 => Self::UserTimer,
+            5 => Self::SupervisorTimer,
+            6 => Self::VirtualSupervisorTimer,
+            7 => Self::MachineTimer,
+            8 => Self::UserExternal,
+            9 => Self::SupervisorExternal,
+            10 => Self::VirtualSupervisorExternal,
+            11 => Self::MachineExternal,
+            12 => Self::SupervisorGuestExternal,
+            13 => Self::LocalCounterOverflow,
+            _ => return None,
+        })
+    }
+
     /// Get interrupt code value for mcause (with bit 63 set in RV64).
     pub const fn code(self) -> u64 {
         (1u64 << 63) | (self as u64)
@@ -255,7 +281,10 @@ impl InterruptCause {
     pub fn is_supervisor_mode(self) -> bool {
         matches!(
             self,
-            Self::SupervisorSoftware | Self::SupervisorTimer | Self::SupervisorExternal
+            Self::SupervisorSoftware
+                | Self::SupervisorTimer
+                | Self::SupervisorExternal
+                | Self::SupervisorGuestExternal
         )
     }
 
@@ -352,6 +381,14 @@ pub struct TrapExtra {
     pub force_gva: bool,
 }
 
+/// Explicit target level for an interrupt selected by the AIA-capable top functions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InterruptTarget {
+    Machine,
+    Supervisor,
+    VirtualSupervisor,
+}
+
 /// Trap handler
 #[derive(Debug)]
 pub struct TrapHandler {
@@ -407,6 +444,20 @@ impl TrapHandler {
         extra: TrapExtra,
         state: &mut CoreState,
     ) -> Result<u64, TrapEntryError> {
+        self.handle_trap_checked_with_extra_and_target(trap, epc, tval, extra, None, state)
+    }
+
+    /// Apply trap entry with an optional explicit interrupt target from the
+    /// AIA-capable top selection (ADR-0008 §6.1). Exceptions ignore the hint.
+    pub(crate) fn handle_trap_checked_with_extra_and_target(
+        &mut self,
+        trap: Trap,
+        epc: u64,
+        tval: u64,
+        extra: TrapExtra,
+        interrupt_target: Option<InterruptTarget>,
+        state: &mut CoreState,
+    ) -> Result<u64, TrapEntryError> {
         state.sync_csr_mode();
         let source_privilege = state.privilege;
         let prev_v = state.virtualized;
@@ -431,14 +482,44 @@ impl TrapHandler {
                 }
             }
             Trap::Interrupt(cause) => {
-                let m_delegated = ((state.csr.mideleg() >> (cause as u32)) & 1) == 1
-                    || self.delegation.should_delegate_interrupt(cause);
-                if m_delegated && source_privilege != PrivilegeMode::Machine {
-                    let h_delegated =
-                        hypervisor && prev_v && ((state.csr.hideleg() >> (cause as u32)) & 1) == 1;
-                    (PrivilegeMode::Supervisor, h_delegated)
+                if let Some(target) = interrupt_target {
+                    match target {
+                        InterruptTarget::Machine => (PrivilegeMode::Machine, false),
+                        InterruptTarget::Supervisor => (PrivilegeMode::Supervisor, false),
+                        InterruptTarget::VirtualSupervisor => (PrivilegeMode::Supervisor, true),
+                    }
                 } else {
-                    (PrivilegeMode::Machine, false)
+                    let m_delegated = ((state.csr.mideleg() >> (cause as u32)) & 1) == 1
+                        || self.delegation.should_delegate_interrupt(cause);
+                    if m_delegated && source_privilege != PrivilegeMode::Machine {
+                        let h_delegated = hypervisor
+                            && prev_v
+                            && ((state.csr.hideleg() >> (cause as u32)) & 1) == 1;
+                        (PrivilegeMode::Supervisor, h_delegated)
+                    } else {
+                        (PrivilegeMode::Machine, false)
+                    }
+                }
+            }
+            Trap::InterruptCode(identity) => {
+                if let Some(target) = interrupt_target {
+                    match target {
+                        InterruptTarget::Machine => (PrivilegeMode::Machine, false),
+                        InterruptTarget::Supervisor => (PrivilegeMode::Supervisor, false),
+                        InterruptTarget::VirtualSupervisor => (PrivilegeMode::Supervisor, true),
+                    }
+                } else {
+                    let bit = (identity & !(1u64 << 63)) as u32;
+                    let m_delegated = bit < 64 && ((state.csr.mideleg() >> bit) & 1) == 1;
+                    if m_delegated && source_privilege != PrivilegeMode::Machine {
+                        let h_delegated = hypervisor
+                            && prev_v
+                            && bit < 64
+                            && ((state.csr.hideleg() >> bit) & 1) == 1;
+                        (PrivilegeMode::Supervisor, h_delegated)
+                    } else {
+                        (PrivilegeMode::Machine, false)
+                    }
                 }
             }
         };
@@ -448,7 +529,7 @@ impl TrapHandler {
         let cause_value = trap.cause_code();
         let trap_value = match trap {
             Trap::Exception(cause) => cause.mtval(tval),
-            Trap::Interrupt(_) => 0,
+            Trap::Interrupt(_) | Trap::InterruptCode(_) => 0,
         };
         let data_v = state.effective_data_virtualized();
         let is_gva = hypervisor
@@ -549,6 +630,7 @@ impl TrapHandler {
                 let vs_cause = match trap {
                     Trap::Exception(_) => cause_value,
                     Trap::Interrupt(ic) => ic.vs_code(),
+                    Trap::InterruptCode(identity) => (1u64 << 63) | (identity & !(1u64 << 63)),
                 };
                 state.csr.write(supervisor::SEPC, epc)?;
                 state.csr.write(supervisor::SCAUSE, vs_cause)?;

@@ -1,5 +1,6 @@
 //! `CsrFile` construction, reset, capability configuration, HPM accounting, and interrupt line updates.
 
+use super::aia::AiaState;
 use super::*;
 
 impl CsrFile {
@@ -59,6 +60,7 @@ impl CsrFile {
         assert_eq!(self.ssstateen, other.ssstateen, "{label}: csr ssstateen");
         assert_eq!(self.sscofpmf, other.sscofpmf, "{label}: csr sscofpmf");
         assert_eq!(self.hypervisor, other.hypervisor, "{label}: csr hypervisor");
+        assert_eq!(self.aia, other.aia, "{label}: csr aia");
     }
 
     /// Create a new CSR file
@@ -103,6 +105,7 @@ impl CsrFile {
             capability_overrides: CsrCapabilityOverrides::default(),
             pmp_epoch: 0,
             pending_fast_cache_invalidation: false,
+            aia: None,
         }
     }
 
@@ -135,8 +138,15 @@ impl CsrFile {
         self.pending_fast_cache_invalidation = true;
         self.observed_writes = None;
         self.observed_fp_csr_writes = None;
+        if let Some(aia) = self.aia.as_deref_mut() {
+            aia.reset_state();
+        }
         if self.hypervisor {
-            self.csrs.mideleg = VIRTUAL_SUPERVISOR_INTERRUPTS;
+            let mut mideleg = VIRTUAL_SUPERVISOR_INTERRUPTS;
+            if self.sgei_enabled() {
+                mideleg |= SGEI_BIT;
+            }
+            self.csrs.mideleg = mideleg;
         }
         self.sync_xs_sd();
     }
@@ -699,12 +709,14 @@ impl CsrFile {
     }
 
     #[inline]
-    pub(super) const fn mstateen0_writable_mask(&self) -> u64 {
-        if self.has_custom_extension {
+    pub(super) fn mstateen0_writable_mask(&self) -> u64 {
+        let mut mask = if self.has_custom_extension {
             stateen::MSTATEEN0_WRITABLE | stateen::C
         } else {
             stateen::MSTATEEN0_WRITABLE
-        }
+        };
+        mask |= self.aia_stateen_mask();
+        mask
     }
 
     #[inline]
@@ -854,7 +866,8 @@ impl CsrFile {
                 || (self.csrs.hcounteren & !COUNTEREN_MASK) != 0
                 || (self.csrs.mideleg & LCOFI_BIT) != 0
                 || (self.csrs.mie & LCOFI_BIT) != 0
-                || (self.csrs.mip & LCOFI_BIT) != 0;
+                || (self.csrs.mip & LCOFI_BIT) != 0
+                || self.aia.as_deref().is_some_and(AiaState::has_lcofi_state);
             self.csrs.mcountinhibit = 0;
             self.csrs.mhpmcounter = [0; 29];
             self.csrs.mhpmevent = [0; 29];
@@ -864,6 +877,9 @@ impl CsrFile {
             self.csrs.mideleg &= !LCOFI_BIT;
             self.csrs.mie &= !LCOFI_BIT;
             self.csrs.mip &= !LCOFI_BIT;
+            if let Some(aia) = self.aia.as_deref_mut() {
+                aia.clear_lcofi_bits();
+            }
             if self.sscofpmf || had_state {
                 self.sscofpmf = false;
                 self.pending_fast_cache_invalidation = true;
@@ -904,8 +920,10 @@ impl CsrFile {
             self.csrs.misa = self.effective_misa();
             self.csrs.mstatus = self.legal_mstatus(self.csrs.mstatus, self.csrs.mstatus);
             self.csrs.medeleg &= self.writable_medeleg_mask();
-            self.csrs.mideleg = (self.csrs.mideleg & self.writable_supervisor_interrupts())
-                | VIRTUAL_SUPERVISOR_INTERRUPTS;
+            self.csrs.mideleg = self.legal_mideleg(self.csrs.mideleg);
+            if self.sgei_enabled() {
+                self.csrs.mideleg |= SGEI_BIT;
+            }
             self.csrs.hstatus = self.legal_hstatus(0, self.csrs.hstatus);
             self.csrs.hedeleg &= HEDELEG_MASK;
             self.csrs.hideleg &= VIRTUAL_SUPERVISOR_INTERRUPTS;
@@ -961,7 +979,8 @@ impl CsrFile {
                     .csrs
                     .mhpmevent
                     .iter()
-                    .any(|&v| (v & (mhpmevent::VSINH | mhpmevent::VUINH)) != 0);
+                    .any(|&v| (v & (mhpmevent::VSINH | mhpmevent::VUINH)) != 0)
+                || self.aia.as_deref().is_some_and(AiaState::has_h_state);
             self.hypervisor = false;
             self.virtualized = false;
             self.csrs.misa = self.effective_misa();
@@ -992,6 +1011,9 @@ impl CsrFile {
             self.csrs.vstval = 0;
             self.csrs.vsatp = 0;
             self.csrs.vstimecmp = u64::MAX;
+            if let Some(aia) = self.aia.as_deref_mut() {
+                aia.reset_hypervisor_state();
+            }
             let saved_ssstateen = self.capability_overrides.ssstateen;
             let saved_sscofpmf = self.capability_overrides.sscofpmf;
             self.set_ssstateen(self.ssstateen);

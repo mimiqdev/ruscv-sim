@@ -20,6 +20,14 @@ pub mod machine {
 
     // Machine Configuration
     pub const MENVCFG: u16 = 0x30A;
+    // Machine Virtual Interrupt Enables/Pending (AIA)
+    pub const MVIEN: u16 = 0x308;
+    pub const MVIP: u16 = 0x309;
+    // Machine Indirect Select/Alias and Top Interrupt CSRs (AIA)
+    pub const MISELECT: u16 = 0x350;
+    pub const MIREG: u16 = 0x351;
+    pub const MTOPEI: u16 = 0x35C;
+    pub const MTOPI: u16 = 0xFB0;
     // Machine State Enable (Smstateen)
     pub const MSTATEEN0: u16 = 0x30C;
     pub const MSTATEEN1: u16 = 0x30D;
@@ -92,6 +100,11 @@ pub mod supervisor {
 
     // Supervisor Configuration
     pub const SENVCFG: u16 = 0x10A;
+    // Supervisor Indirect Select/Alias and Top Interrupt CSRs (AIA)
+    pub const SISELECT: u16 = 0x150;
+    pub const SIREG: u16 = 0x151;
+    pub const STOPEI: u16 = 0x15C;
+    pub const STOPI: u16 = 0xDB0;
 
     // Supervisor State Enable (Ssstateen)
     pub const SSTATEEN0: u16 = 0x10C;
@@ -198,6 +211,12 @@ pub mod stateen {
     pub const ENVCFG: u64 = 1 << 62;
     /// `SE0` (bit 63): gates S-mode access to `sstateen0..3` (and `hstateen0..3` when H is enabled).
     pub const SE0: u64 = 1 << 63;
+    /// `IMSIC` (bit 58): gates lower-privilege access to AIA IMSIC state.
+    pub const IMSIC: u64 = 1 << 58;
+    /// `AIA` (bit 59): gates lower-privilege access to AIA non-IMSIC state.
+    pub const AIA: u64 = 1 << 59;
+    /// `CSRIND` (bit 60): gates lower-privilege access to `*iselect`/`*ireg`.
+    pub const CSRIND: u64 = 1 << 60;
     /// `SE1`/`SE2`/`SE3` (bit 63 of `mstateen1..3` / `hstateen1..3` when H is enabled).
     pub const SE_HIGH: u64 = 1 << 63;
     /// Base writable bits of `mstateen0` on this non-H RV64 core (matches Sail 0.17.1
@@ -257,6 +276,8 @@ pub mod hypervisor {
     pub const HCOUNTEREN: u16 = 0x606;
     pub const HGEIE: u16 = 0x607;
     pub const HENVCFG: u16 = 0x60A;
+    pub const HVIEN: u16 = 0x608;
+    pub const HVICTL: u16 = 0x609;
     pub const HSTATEEN0: u16 = 0x60C;
     pub const HSTATEEN1: u16 = 0x60D;
     pub const HSTATEEN2: u16 = 0x60E;
@@ -265,6 +286,8 @@ pub mod hypervisor {
     pub const HIP: u16 = 0x644;
     pub const HVIP: u16 = 0x645;
     pub const HTINST: u16 = 0x64A;
+    pub const HVIPRIO1: u16 = 0x646;
+    pub const HVIPRIO2: u16 = 0x647;
     pub const HGATP: u16 = 0x680;
     pub const HGEIP: u16 = 0xE12;
 }
@@ -281,8 +304,10 @@ pub mod hstatus {
     pub const SPVP: u64 = 1 << 8;
     /// Hypervisor in U-mode (bit 9).
     pub const HU: u64 = 1 << 9;
-    /// Virtual Guest External Interrupt Number (`GEILEN = 0`, RO 0).
+    /// Virtual Guest External Interrupt Number (`VGEIN` field, bits 17:12).
     pub const VGEIN_MASK: u64 = 0x3F << 12;
+    /// Virtual Guest External Interrupt Number field shift.
+    pub const VGEIN_SHIFT: u32 = 12;
     /// Virtual Trap Virtual Memory (bit 20).
     pub const VTVM: u64 = 1 << 20;
     /// Virtual Trap Wait for Interrupt (bit 21).
@@ -312,6 +337,10 @@ pub mod virtualization {
     pub const VSTVAL: u16 = 0x243;
     pub const VSIP: u16 = 0x244;
     pub const VSTIMECMP: u16 = 0x24D;
+    pub const VSISELECT: u16 = 0x250;
+    pub const VSIREG: u16 = 0x251;
+    pub const VSTOPEI: u16 = 0x25C;
+    pub const VSTOPI: u16 = 0xEB0;
     pub const VSATP: u16 = 0x280;
 }
 
@@ -436,6 +465,25 @@ pub const MCOUNTINHIBIT_MASK: u64 = 0x0000_0000_FFFF_FFFD;
 
 /// `mip`/`sip` bit for Supervisor Software Interrupt Pending (`SSIP`).
 pub(super) const SSIP_BIT: u64 = 1 << 1;
+/// `mip`/`hip` bit for Supervisor Guest External Interrupt Pending (`SGEIP`, H + GEILEN > 0).
+pub const SGEI_BIT: u64 = 1 << 12;
+/// AIA `hvictl` field masks (AIA §VSLevel).
+pub mod hvictl {
+    /// Virtual Trap Interrupt control (bit 30).
+    pub const VTI: u64 = 1 << 30;
+    /// Interrupt Identity field (6 implemented bits, bits 21:16).
+    pub const IID_MASK: u64 = 0x3F << 16;
+    /// Interrupt Identity field shift.
+    pub const IID_SHIFT: u32 = 16;
+    /// Default Priority Rank (bit 9).
+    pub const DPR: u64 = 1 << 9;
+    /// Priority Mode (bit 8).
+    pub const IPRIOM: u64 = 1 << 8;
+    /// Interrupt Priority field (bits 7:0).
+    pub const IPRIO_MASK: u64 = 0xFF;
+    /// All writable `hvictl` bits.
+    pub const WRITABLE: u64 = VTI | IID_MASK | DPR | IPRIOM | IPRIO_MASK;
+}
 /// `mip`/`sip` bit for Supervisor Timer Interrupt Pending (`STIP`).
 pub(super) const STIP_BIT: u64 = 1 << 5;
 /// `mip`/`sip` bit for Supervisor External Interrupt Pending (`SEIP`).

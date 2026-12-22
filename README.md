@@ -156,6 +156,8 @@ machine.try_drain()?;
 machine.teardown()?;
 ```
 
+Milestone 10-A2 adds AIA selection to the Rust API: `MachineConfig::with_aia(AiaMode::AplicImsic)` and `MachineConfig::with_geilen(n)` (0..=7; nonzero requires `AplicImsic` and the `H` extension). AIA modes are currently reachable only through the Rust API and require the Native transport, Native platform, and built-in `ruscv-virt` board; until the M10-B APLIC lands, wired interrupt sources are unconnected. CLI flags and device trees arrive in M10-B.
+
 - **C ABI (`--features capi`)**: Hand-written header in [`include/ruscv_sim.h`](include/ruscv_sim.h), covering blocking TLM RAM/device callbacks, DMI grants and invalidation, temporal decoupling (`quantum_ticks`), suspending non-blocking targets (`suspends_host_time`), device delay annotations, and host IRQ/UART/HTIF injection. Verified by [`scripts/test_capi_smoke.sh`](scripts/test_capi_smoke.sh) and [`tests/capi/smoke.c`](tests/capi/smoke.c).
 - **SystemC 3.0.2 host**: Reference C++17 initiator and RAM/UART/HTIF targets in [`integration/systemc/`](integration/systemc/), supporting `--dmi`, `--quantum`, `--nb` (TLM-2.0 AT non-blocking), `--uart-target`, `--htif-target`, and `--device-delay-fs`. Normative boundary contract in [`docs/integration/systemc-tlm.md`](docs/integration/systemc-tlm.md); verified by [`scripts/test_systemc_smoke.sh`](scripts/test_systemc_smoke.sh) (Linux x86-64).
 - **OpenOCD / GDB attach**: Verified end-to-end against Spike via [`scripts/debug_attach.sh`](scripts/debug_attach.sh).

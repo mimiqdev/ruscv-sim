@@ -36,6 +36,9 @@ pub(super) struct Installed {
     pub(super) consecutive_idle_jumps_without_turn: u64,
     /// Whether `--trace-mmio` or `--warn-mmio` diagnostics are enabled.
     pub(super) diagnostics_enabled: bool,
+    /// Cached construction predicate: true only when the selected AIA mode has
+    /// an IMSIC, so `transfer_deposits()` is one failed branch when it does not.
+    pub(super) imsic_present: bool,
     /// Whether a non-`ruscv-virt` custom board is installed (timed hooks / watchdog reset).
     pub(super) has_custom_devices: bool,
     /// Whether `PlatformEvent::SysconReset` executes an in-run `ResetKind::Software`
@@ -73,6 +76,7 @@ impl Installed {
         image: Arc<LoadImage>,
         reset_kind: ResetKind,
     ) -> Result<Self, MachineError> {
+        super::config::validate_aia_config(config)?;
         if config.isa != IsaProfile::Rva23S64
             && (config.svade == Some(true) || config.svadu == Some(true))
         {
@@ -145,6 +149,7 @@ impl Installed {
                 h,
             );
             core.set_smp_mode(smp_mode);
+            core.configure_aia(config.aia, config.geilen);
             // The Machine owns the ISA profile + extension recipe and composes them
             // transactionally at Hart construction (ADR-0003, ADR-0005 §2.1.2).
             core.set_max_paging_mode_unchecked(effective_max_paging);
@@ -261,6 +266,7 @@ impl Installed {
             max_consecutive_idle_jumps: config.max_consecutive_idle_jumps,
             consecutive_idle_jumps_without_turn: 0,
             diagnostics_enabled: config.mmio_trace.is_some() || config.warn_mmio,
+            imsic_present: config.aia.has_imsic(),
             has_custom_devices: !config.board.is_ruscv_virt(),
             warm_reboot_on_syscon_reset: config.board.warm_reboot_on_syscon_reset(),
             reset_pc,
@@ -275,6 +281,34 @@ impl Installed {
             ledger: std::cell::Cell::new(TimeLedger::default()),
         })
     }
+    /// The one Machine deposit-transfer function (ADR-0008 §4.2).
+    ///
+    /// ORs every Platform deposit bitset into the target Hart's interrupt file
+    /// and clears the bitsets. It cannot fail and does not advance time.
+    #[inline]
+    pub(super) fn transfer_deposits(&mut self) {
+        if !self.imsic_present {
+            return;
+        }
+        let deposits = self.platform.take_imsic_deposits();
+        for deposit in deposits {
+            let Some(slot) = self.harts.get_mut(deposit.hart as usize) else {
+                continue;
+            };
+            let kind = match deposit.file {
+                crate::platform::ImsicFileKind::Machine => crate::csr::AiaFileKind::Machine,
+                crate::platform::ImsicFileKind::Supervisor => crate::csr::AiaFileKind::Supervisor,
+                crate::platform::ImsicFileKind::Guest(index) => {
+                    crate::csr::AiaFileKind::Guest(index)
+                }
+            };
+            slot.core
+                .state_mut()
+                .csr
+                .apply_imsic_deposit(kind, &deposit.bits);
+        }
+    }
+
     /// Attaches the Hart-owned software TLB after `host_port::attach` installs
     /// the standard physical-port wrappers (dev-plan D2). Only active on the
     /// native RAM route (`platform.native_ram()` is `Some`); TLM routes keep
@@ -476,7 +510,7 @@ impl Installed {
                 }
             }
         }
-        if state.csr.vsstc_enabled() && (state.csr.mie() & (1 << 6)) != 0 {
+        if state.csr.vs_timer_can_wake() {
             let vtime = mtime.wrapping_add(state.csr.htimedelta());
             let vstimecmp = state.csr.vstimecmp();
             if vtime < vstimecmp {
@@ -775,7 +809,6 @@ impl Installed {
     /// saturated target tick strictly `< u64::MAX`, or a finite `virtual_deadline < u64::MAX`).
     pub(super) fn has_finite_non_device_wake(&self, now_tick: u64, mtime: u64) -> bool {
         const STIE: u64 = 1 << 5;
-        const VSTIE: u64 = 1 << 6;
         const MTIE: u64 = 1 << 7;
         if let Some(deadline) = self.virtual_deadline {
             if deadline < u64::MAX {
@@ -813,7 +846,7 @@ impl Installed {
                     }
                 }
             }
-            if csr.vsstc_enabled() && (csr.mie() & VSTIE) != 0 {
+            if csr.vs_timer_can_wake() {
                 let vtime = mtime.wrapping_add(csr.htimedelta());
                 let compare = csr.vstimecmp();
                 if compare < u64::MAX && vtime < compare {

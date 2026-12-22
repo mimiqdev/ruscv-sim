@@ -17,7 +17,7 @@ impl CsrFile {
             // mhpmcounter3..mhpmcounter31, mhpmevent3..mhpmevent31, mcountinhibit are
             // read-only zero unless `Sscofpmf` is enabled; machine IDs are always RO0.
             0xB03..=0xB1F | 0x323..=0x33F | machine::MCOUNTINHIBIT => !self.sscofpmf,
-            hypervisor::HGEIE | hypervisor::HGEIP => self.hypervisor,
+            hypervisor::HGEIE | hypervisor::HGEIP => self.hypervisor && self.aia_geilen() == 0,
             machine::MVENDORID | machine::MARCHID | machine::MIMPID | machine::MCONFIGPTR => true,
             _ => false,
         }
@@ -25,11 +25,13 @@ impl CsrFile {
 
     #[inline]
     pub(super) fn hs_supervisor_interrupt_mask(&self) -> u64 {
+        // `sip`/`sie` expose supervisor interrupts but never SGEI (bit 12);
+        // SGEI lives only in `mip`/`mie` and `hip`/`hie` (Privileged H chapter).
+        let mut mask = SUPERVISOR_INTERRUPTS;
         if self.sscofpmf {
-            SUPERVISOR_INTERRUPTS | LCOFI_BIT
-        } else {
-            SUPERVISOR_INTERRUPTS
+            mask |= LCOFI_BIT;
         }
+        mask
     }
 
     #[inline]
@@ -37,6 +39,18 @@ impl CsrFile {
         let mut mask = self.hs_supervisor_interrupt_mask();
         if self.hypervisor {
             mask |= VIRTUAL_SUPERVISOR_INTERRUPTS;
+        }
+        if self.sgei_enabled() {
+            mask |= SGEI_BIT;
+        }
+        mask
+    }
+
+    #[inline]
+    pub(super) fn hypervisor_interrupt_mask(&self) -> u64 {
+        let mut mask = VIRTUAL_SUPERVISOR_INTERRUPTS;
+        if self.sgei_enabled() {
+            mask |= SGEI_BIT;
         }
         mask
     }
@@ -63,7 +77,11 @@ impl CsrFile {
     pub(super) fn legal_mideleg(&self, value: u64) -> u64 {
         let mask = self.writable_supervisor_interrupts();
         if self.hypervisor {
-            (value & mask) | VIRTUAL_SUPERVISOR_INTERRUPTS
+            let mut legal = (value & mask) | VIRTUAL_SUPERVISOR_INTERRUPTS;
+            if self.sgei_enabled() {
+                legal |= SGEI_BIT;
+            }
+            legal
         } else {
             value & mask
         }
@@ -85,6 +103,10 @@ impl CsrFile {
             supervisor::SIP => virtualization::VSIP,
             supervisor::STIMECMP => virtualization::VSTIMECMP,
             supervisor::SATP => virtualization::VSATP,
+            supervisor::SISELECT => virtualization::VSISELECT,
+            supervisor::SIREG => virtualization::VSIREG,
+            supervisor::STOPEI => virtualization::VSTOPEI,
+            supervisor::STOPI => virtualization::VSTOPI,
             _ => addr,
         }
     }
@@ -121,6 +143,19 @@ impl CsrFile {
                 | virtualization::VSTIMECMP
                 | virtualization::VSATP
         ) || (self.ssstateen && (hypervisor::HSTATEEN0..=hypervisor::HSTATEEN3).contains(&addr))
+            || (self.aia.is_some()
+                && self.hypervisor
+                && matches!(
+                    addr,
+                    hypervisor::HVIEN
+                        | hypervisor::HVICTL
+                        | hypervisor::HVIPRIO1
+                        | hypervisor::HVIPRIO2
+                        | virtualization::VSISELECT
+                        | virtualization::VSIREG
+                        | virtualization::VSTOPI
+                ))
+            || (self.aia_has_imsic() && self.hypervisor && addr == virtualization::VSTOPEI)
     }
 
     #[inline]
@@ -141,10 +176,28 @@ impl CsrFile {
                 | supervisor::SATP
         ) || (self.ssstateen && (supervisor::SSTATEEN0..=supervisor::SSTATEEN3).contains(&addr))
             || (self.sscofpmf && addr == supervisor::SCOUNTOVF)
+            || (self.aia.is_some()
+                && matches!(
+                    addr,
+                    supervisor::SISELECT
+                        | supervisor::SIREG
+                        | supervisor::STOPEI
+                        | supervisor::STOPI
+                ))
     }
 
     #[inline]
     pub(super) fn mip_software_bits(&self) -> u64 {
+        if let Some(aia) = self.aia.as_deref() {
+            let mut value = self.csrs.mip & !(SEIP_BIT | SGEI_BIT);
+            if (aia.mvien & SEIP_BIT) == 0 && aia.mvip_seip {
+                value |= SEIP_BIT;
+            }
+            if self.hypervisor {
+                value |= self.csrs.hvip & VSSI_BIT;
+            }
+            return value;
+        }
         if self.hypervisor {
             self.csrs.mip | (self.csrs.hvip & VSSI_BIT)
         } else {
@@ -200,6 +253,11 @@ impl CsrFile {
         }
         if !self.hypervisor && matches!(resolved, machine::MTINST | machine::MTVAL2) {
             return None;
+        }
+        if self.aia.is_some() {
+            if let Some(value) = self.aia_view_at_mode(privilege, v, resolved) {
+                return value;
+            }
         }
         match resolved {
             supervisor::SSTATUS => Some(self.csrs.mstatus & mstatus::SSTATUS_VIEW),
@@ -331,11 +389,14 @@ impl CsrFile {
     }
 
     pub(super) fn legal_hstatus(&self, old: u64, value: u64) -> u64 {
-        let writable = if self.pointer_masking {
+        let mut writable = if self.pointer_masking {
             hstatus::WRITABLE | hstatus::HUPMM
         } else {
             hstatus::WRITABLE
         };
+        if self.hypervisor && self.aia.is_some() && self.aia_geilen() > 0 {
+            writable |= hstatus::VGEIN_MASK;
+        }
         let mut next = (value & writable) | hstatus::RESET;
         if self.pointer_masking && ((value & hstatus::HUPMM) >> hstatus::HUPMM_SHIFT) == 0b01 {
             let retained = if ((old & hstatus::HUPMM) >> hstatus::HUPMM_SHIFT) == 0b01 {
@@ -344,6 +405,14 @@ impl CsrFile {
                 old & hstatus::HUPMM
             };
             next = (next & !hstatus::HUPMM) | retained;
+        }
+        if self.hypervisor && self.aia.is_some() && self.aia_geilen() > 0 {
+            let field = (value & hstatus::VGEIN_MASK) >> hstatus::VGEIN_SHIFT;
+            if field == 0 || field > u64::from(self.aia_geilen()) {
+                next &= !hstatus::VGEIN_MASK;
+            }
+        } else {
+            next &= !hstatus::VGEIN_MASK;
         }
         next
     }
@@ -429,11 +498,8 @@ impl CsrFile {
             hypervisor::HIDELEG => (hypervisor::HIDELEG, value & VIRTUAL_SUPERVISOR_INTERRUPTS),
             hypervisor::HIE => {
                 let current = self.stored(machine::MIE);
-                (
-                    machine::MIE,
-                    (current & !VIRTUAL_SUPERVISOR_INTERRUPTS)
-                        | (value & VIRTUAL_SUPERVISOR_INTERRUPTS),
-                )
+                let mask = self.hypervisor_interrupt_mask();
+                (machine::MIE, (current & !mask) | (value & mask))
             }
             hypervisor::HGEIE => (hypervisor::HGEIE, 0),
             hypervisor::HIP => {

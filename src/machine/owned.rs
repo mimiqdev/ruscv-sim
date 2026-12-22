@@ -1164,6 +1164,7 @@ impl OwnedMachine {
                 core.unresolved_physical_access().is_some(),
             )
         };
+        self.domain_mut().transfer_deposits();
         hub.debug
             .dm
             .lock()
@@ -1222,6 +1223,7 @@ impl OwnedMachine {
         self.commit_local_time(true)?;
         // The DM lock is released above; only the Platform's target is reached.
         let result = self.domain().platform.sba_access(request);
+        self.domain_mut().transfer_deposits();
         let mut dm = hub.debug.dm.lock().map_err(|_| MachineError::Poisoned)?;
         match result {
             Ok(value) => {
@@ -1456,6 +1458,7 @@ impl OwnedMachine {
             }
             (value, before, after, unresolved)
         };
+        self.domain_mut().transfer_deposits();
         // The DM lock is released above. A system bus access this transaction
         // staged reaches its target here, at this boundary, without that lock
         // — unless this boundary already ended the current machine state: a

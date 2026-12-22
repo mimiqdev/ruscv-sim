@@ -70,7 +70,6 @@ impl Installed {
     /// (ADR-0006 §3.2.2).
     pub(super) fn next_event_tick_smp(&self, now_tick: u64, mtime: u64) -> Option<u64> {
         const STIE: u64 = 1 << 5;
-        const VSTIE: u64 = 1 << 6;
         const MTIE: u64 = 1 << 7;
         let mut earliest: Option<u64> = self.virtual_deadline;
         let mut consider = |tick: u64| {
@@ -103,7 +102,7 @@ impl Installed {
                     }
                 }
             }
-            if csr.vsstc_enabled() && (csr.mie() & VSTIE) != 0 {
+            if csr.vs_timer_can_wake() {
                 let vtime = mtime.wrapping_add(csr.htimedelta());
                 let compare = csr.vstimecmp();
                 if vtime < compare {
@@ -572,6 +571,7 @@ impl Installed {
                 Err(_) => return WaitSettlement::NoProgress,
             }
         }
+        self.transfer_deposits();
         let _ = self.publish_platform_time();
         let _ = self.platform.clear_remote_reservation_invalidated();
 
@@ -697,6 +697,7 @@ impl Installed {
                 }
                 self.harts[idx].core.sync_caches_with_dirty_log();
                 let transition = self.harts[idx].core.step_transition(observe);
+                self.transfer_deposits();
                 let waiting = matches!(transition.outcome, StepOutcome::Waiting);
                 let debug_without_turn = matches!(
                     transition.outcome,

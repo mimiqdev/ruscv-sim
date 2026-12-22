@@ -49,6 +49,12 @@ impl CsrFile {
         is_implemented_ext_csr: bool,
     ) -> Result<(), CsrError> {
         let v = self.hypervisor && privilege != PrivilegeMode::Machine && virtualized;
+        if self.aia.is_some() && Self::is_aia_new_csr(addr) && !self.aia_csr_exists(addr) {
+            if v && addr == supervisor::STOPEI {
+                return Err(CsrError::VirtualInstruction(addr));
+            }
+            return Err(CsrError::InvalidAddress(addr));
+        }
         // Hypervisor/VS CSR space (addr[9:8] == 0b10) exists only for implemented CSRs when H is enabled.
         if self.hypervisor
             && ((addr >> 8) & 0b11) == 0b10
@@ -89,10 +95,12 @@ impl CsrFile {
                             }
                         }
                     }
+                    self.check_aia_stateen(privilege, v, addr)?;
                     if addr == hypervisor::HGATP && (self.mstatus() & mstatus::TVM) != 0 {
                         return Err(CsrError::PrivilegeViolation(addr));
                     }
                 }
+                self.check_aia_stage56(privilege, v, addr, is_write)?;
                 return Ok(());
             } else {
                 // V=1 (VS or VU): M-mode stateen blocks raise IllegalInstruction (2);
@@ -109,6 +117,7 @@ impl CsrFile {
                         }
                     }
                 }
+                self.check_aia_stateen(privilege, v, addr)?;
                 return Err(CsrError::VirtualInstruction(addr));
             }
         }
@@ -131,6 +140,7 @@ impl CsrFile {
                         }
                     }
                 }
+                self.check_aia_stateen(privilege, v, addr)?;
                 if addr == supervisor::STIMECMP {
                     const TM_BIT: u64 = 1 << 1;
                     if !self.sstc_enabled() || (self.csrs.mcounteren & TM_BIT) == 0 {
@@ -225,6 +235,10 @@ impl CsrFile {
                 return Err(CsrError::PrivilegeViolation(addr));
             }
         }
+        if self.aia.is_some() {
+            self.check_aia_stateen(privilege, v, addr)?;
+            self.check_aia_stage56(privilege, v, addr, is_write)?;
+        }
         Ok(())
     }
 
@@ -266,21 +280,7 @@ impl CsrFile {
     /// Interrupt sampling runs in S and U, which cannot read `mip`.
     #[inline]
     pub(crate) fn mip(&self) -> u64 {
-        let mut value = self.csrs.mip | (u64::from(self.seip_external) * SEIP_BIT);
-        if self.sstc_enabled() {
-            value = (value & !STIP_BIT) | (u64::from(self.time >= self.csrs.stimecmp) * STIP_BIT);
-        }
-        if self.hypervisor {
-            value = (value & !VIRTUAL_SUPERVISOR_INTERRUPTS)
-                | (self.csrs.hvip & VIRTUAL_SUPERVISOR_INTERRUPTS);
-            if self.vsstc_enabled() {
-                let vtime = self.time.wrapping_add(self.csrs.htimedelta);
-                if vtime >= self.csrs.vstimecmp {
-                    value |= VSTI_BIT;
-                }
-            }
-        }
-        value
+        self.mip_value()
     }
 
     /// True when Sstc is enabled (`menvcfg.STCE == 1`).
@@ -752,7 +752,8 @@ impl CsrFile {
     ) -> u64 {
         let resolved = self.resolve_csr_addr(virtualized, addr);
         let mut resync_vsstatus_xs = false;
-        if !self.is_read_only_zero(resolved) {
+        let handled_aia = self.aia.is_some() && self.aia_write_special(virtualized, addr, value);
+        if !handled_aia && !self.is_read_only_zero(resolved) {
             let (target, legal) = self.legalize_mode(virtualized, addr, value);
             self.record_csr_write_side_effects(target, legal);
             self.csrs.set(target, legal);
