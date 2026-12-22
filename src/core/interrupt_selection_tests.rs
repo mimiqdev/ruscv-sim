@@ -267,9 +267,10 @@ fn randomized_top_matches_reference_for_acceptance_and_wfi_wake() {
                 let m_candidates = pending & !mideleg;
                 let s_candidates = pending & mideleg & !hideleg;
                 let vs_candidates = pending & mideleg & hideleg;
-                let top_m = core.top_m();
-                let top_s = core.top_s();
-                let top_vs = core.top_vs();
+                let candidates = core.interrupt_candidates();
+                let top_m = candidates.top_m();
+                let top_s = candidates.top_s();
+                let top_vs = candidates.top_vs();
                 assert_eq!(
                     top_m.map(|top| (top.priority, top.cause)),
                     reference_priority(m_candidates),
@@ -330,6 +331,43 @@ fn randomized_top_matches_reference_for_acceptance_and_wfi_wake() {
             } else {
                 assert_eq!(coverage.virtual_supervisor_win, 0);
                 assert_eq!(coverage.top_vs_nonempty, 0);
+            }
+        }
+    }
+}
+
+/// Every bit that can be both pending and enabled has a priority entry, so a
+/// WFI wake always has a top candidate. SGEIP (bit 12) and other unimplemented
+/// identities are not writable in `mie` or `mip`.
+#[test]
+fn every_enabled_pending_bit_has_a_priority_entry() {
+    let prioritized = REFERENCE_PRIORITY
+        .iter()
+        .fold(0, |mask, (bit, _)| mask | bit);
+    for hypervisor_enabled in [false, true] {
+        for sscofpmf_enabled in [false, true] {
+            let mut core = new_core(hypervisor_enabled, sscofpmf_enabled);
+            core.write_csr_as_machine(machine::MIE, u64::MAX).unwrap();
+            core.write_csr_as_machine(machine::MIP, u64::MAX).unwrap();
+            if hypervisor_enabled {
+                core.write_csr_as_machine(hypervisor::HIE, u64::MAX)
+                    .unwrap();
+                core.write_csr_as_machine(hypervisor::HVIP, u64::MAX)
+                    .unwrap();
+            }
+            let csr = &core.state().csr;
+            assert_ne!(csr.mip() & csr.mie(), 0);
+            assert_eq!(csr.mie() & !prioritized, 0);
+            assert_eq!(csr.mip() & !prioritized, 0);
+
+            for bit in (0..64).map(|shift| 1u64 << shift) {
+                core.write_csr_as_machine(machine::MIE, bit).unwrap();
+                let candidates = core.interrupt_candidates();
+                let has_top = candidates.top_m().is_some()
+                    || candidates.top_s().is_some()
+                    || candidates.top_vs().is_some();
+                assert_eq!(core.any_top_pending(), reference_wfi_wake(&core));
+                assert_eq!(core.any_top_pending(), has_top);
             }
         }
     }

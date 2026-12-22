@@ -62,6 +62,57 @@ pub(crate) struct TopInterrupt {
     pub(crate) cause: InterruptCause,
 }
 
+/// One sample of the interrupt candidates at each privilege level, partitioned
+/// from `mip & mie` by delegation (ADR-0008 §6.1).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InterruptCandidates {
+    m: u64,
+    s: u64,
+    vs: u64,
+}
+
+impl InterruptCandidates {
+    /// True when at least one level has a candidate.
+    #[inline]
+    pub(crate) fn any(self) -> bool {
+        (self.m | self.s | self.vs) != 0
+    }
+
+    /// Highest-priority M-level candidate, ignoring privilege and global enables.
+    #[inline]
+    pub(crate) fn top_m(self) -> Option<TopInterrupt> {
+        Self::top(self.m)
+    }
+
+    /// Highest-priority S/HS-level candidate, ignoring privilege and global enables.
+    #[inline]
+    pub(crate) fn top_s(self) -> Option<TopInterrupt> {
+        Self::top(self.s)
+    }
+
+    /// Highest-priority VS-level candidate, ignoring privilege and global enables.
+    #[inline]
+    pub(crate) fn top_vs(self) -> Option<TopInterrupt> {
+        Self::top(self.vs)
+    }
+
+    #[inline]
+    fn top(candidates: u64) -> Option<TopInterrupt> {
+        if candidates == 0 {
+            return None;
+        }
+        INTERRUPT_PRIORITY
+            .iter()
+            .enumerate()
+            .find(|(_, (bit, _))| candidates & bit != 0)
+            .map(|(priority, &(bit, cause))| TopInterrupt {
+                identity: bit.trailing_zeros() as u8,
+                priority: priority as u8,
+                cause,
+            })
+    }
+}
+
 impl RiscvCore {
     /// Execute one Hart turn and return its typed semantic outcome.
     ///
@@ -254,74 +305,40 @@ impl RiscvCore {
         }
     }
 
-    /// Candidate masks `(M, S, VS)` partitioned from `mip & mie`.
+    /// Sample the candidates of all three levels once.
     #[inline]
-    fn interrupt_candidates(&self) -> (u64, u64, u64) {
+    pub(crate) fn interrupt_candidates(&self) -> InterruptCandidates {
         let csr = &self.state.csr;
         let pending = csr.mip() & csr.mie();
         if pending == 0 {
-            return (0, 0, 0);
+            return InterruptCandidates { m: 0, s: 0, vs: 0 };
         }
         let mideleg = csr.mideleg();
         let hideleg = if csr.hypervisor() { csr.hideleg() } else { 0 };
         let delegated = pending & mideleg;
-        (
-            pending & !mideleg,
-            delegated & !hideleg,
-            delegated & hideleg,
-        )
-    }
-
-    #[inline]
-    fn top_from_candidates(candidates: u64) -> Option<TopInterrupt> {
-        if candidates == 0 {
-            return None;
+        InterruptCandidates {
+            m: pending & !mideleg,
+            s: delegated & !hideleg,
+            vs: delegated & hideleg,
         }
-        INTERRUPT_PRIORITY
-            .iter()
-            .enumerate()
-            .find(|(_, (bit, _))| candidates & bit != 0)
-            .map(|(priority, &(bit, cause))| TopInterrupt {
-                identity: bit.trailing_zeros() as u8,
-                priority: priority as u8,
-                cause,
-            })
-    }
-
-    /// Highest-priority M-level candidate, ignoring privilege and global enables.
-    #[inline]
-    pub(crate) fn top_m(&self) -> Option<TopInterrupt> {
-        Self::top_from_candidates(self.interrupt_candidates().0)
-    }
-
-    /// Highest-priority S/HS-level candidate, ignoring privilege and global enables.
-    #[inline]
-    pub(crate) fn top_s(&self) -> Option<TopInterrupt> {
-        Self::top_from_candidates(self.interrupt_candidates().1)
-    }
-
-    /// Highest-priority VS-level candidate, ignoring privilege and global enables.
-    #[inline]
-    pub(crate) fn top_vs(&self) -> Option<TopInterrupt> {
-        Self::top_from_candidates(self.interrupt_candidates().2)
     }
 
     /// True when any of `top(M)`, `top(S)`, or `top(VS)` is non-empty.
     #[inline]
     pub(crate) fn any_top_pending(&self) -> bool {
-        let (m, s, vs) = self.interrupt_candidates();
-        (m | s | vs) != 0
+        self.interrupt_candidates().any()
     }
 
     pub(super) fn accepted_interrupt(&self) -> Option<InterruptCause> {
-        if !self.any_top_pending() {
+        let candidates = self.interrupt_candidates();
+        if !candidates.any() {
             return None;
         }
         let csr = &self.state.csr;
         let m_enabled = self.state.privilege != PrivilegeMode::Machine
             || (csr.mstatus() & crate::csr::mstatus::MIE) != 0;
         if m_enabled {
-            if let Some(top) = self.top_m() {
+            if let Some(top) = candidates.top_m() {
                 return Some(top.cause);
             }
         }
@@ -340,7 +357,7 @@ impl RiscvCore {
                 PrivilegeMode::Machine => false,
             };
         if hs_enabled {
-            if let Some(top) = self.top_s() {
+            if let Some(top) = candidates.top_s() {
                 return Some(top.cause);
             }
         }
@@ -351,7 +368,7 @@ impl RiscvCore {
                 PrivilegeMode::Machine => false,
             };
             if vs_enabled {
-                if let Some(top) = self.top_vs() {
+                if let Some(top) = candidates.top_vs() {
                     return Some(top.cause);
                 }
             }
