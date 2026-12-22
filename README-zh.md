@@ -144,6 +144,8 @@ machine.try_drain()?;
 machine.teardown()?;
 ```
 
+Milestone 10-A2 在 Rust API 中提供 AIA 选择：`MachineConfig::with_aia(AiaMode::AplicImsic)` 与 `MachineConfig::with_geilen(n)`（0..=7；非零要求 `AplicImsic` 与 `H` 扩展）。AIA 模式目前只能通过 Rust API 使用，并要求 Native 传输、Native 平台与内置 `ruscv-virt` 板；在 M10-B 的 APLIC 落地前，接线的中断源保持未连接。CLI 选项与设备树将在 M10-B 提供。
+
 - **C ABI（`--features capi`）**：手写头文件 [`include/ruscv_sim.h`](include/ruscv_sim.h)，涵盖 blocking TLM RAM/设备回调、DMI grant 与失效、时间解耦（`quantum_ticks`）、可挂起非阻塞 target（`suspends_host_time`）、设备延迟标注及宿主 IRQ/UART/HTIF 注入，由 [`scripts/test_capi_smoke.sh`](scripts/test_capi_smoke.sh) 与 [`tests/capi/smoke.c`](tests/capi/smoke.c) 验证。
 - **SystemC 3.0.2 宿主**：[`integration/systemc/`](integration/systemc/) 提供参考 C++17 initiator 与 RAM/UART/HTIF target，支持 `--dmi`、`--quantum`、`--nb`（TLM-2.0 AT 非阻塞）、`--uart-target`、`--htif-target` 与 `--device-delay-fs`。规范边界见 [`docs/integration/systemc-tlm.md`](docs/integration/systemc-tlm.md)，由 [`scripts/test_systemc_smoke.sh`](scripts/test_systemc_smoke.sh) 验证（Linux x86-64）。
 - **OpenOCD / GDB 调试接入**：通过 [`scripts/debug_attach.sh`](scripts/debug_attach.sh) 与 Spike 端到端对拍验证。
