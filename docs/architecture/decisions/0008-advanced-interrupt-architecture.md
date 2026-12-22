@@ -104,7 +104,7 @@ Required properties:
 | M-level files | `0x2400_0000` | 4 KiB |
 | S-level and guest files | `0x2800_0000` | 32 KiB: the S page, then 7 guest pages |
 
-The S stride is fixed for every `GEILEN`, so one device tree (`riscv,guest-index-bits = <3>`) fits every `--aia-guests` value. Linux takes the smaller of the device-tree limit and the number of writable `hgeie` bits. Pages for unimplemented guest files are read-only zero and ignore writes, as the AIA recommends.
+The S stride is fixed for every `GEILEN`, so one device tree (`riscv,guest-index-bits = <3>`) fits every `--aia-guests` value. That property describes the address stride, not the number of implemented files. `GEILEN`, which software discovers through writable `hgeie` bits, is the number of usable files. KVM takes the smaller of the two. Pages for unimplemented guest files are read-only zero and ignore writes, as the AIA recommends.
 
 M-level pages lie in one naturally aligned region, so OpenSBI can protect them with one PMP entry.
 
@@ -119,17 +119,42 @@ M-level pages lie in one naturally aligned region, so OpenSBI can protect them w
 
 PLIC and APLIC are alternatives behind one Platform-internal interface: "source `n` now has level `x`" in, presented lines or deposits out. The PLIC implementation does not change.
 
-### 5.2 Source semantics
+### 5.2 Delegation, targets, and source semantics
+
+**Delegation.** The hardware fixes no source-to-domain assignment. Firmware chooses it at run time through the root domain's `sourcecfg`:
+
+- Reset sets every `sourcecfg`, `target`, enable, and pending bit in both domains to zero. No source is then active or delegated.
+- In the root domain, `sourcecfg[i]` accepts `D = 1` with Child Index `0` for every implemented source. A write with `D = 1` and any other Child Index stores Child Index `0`, the only child. In the S-level domain, which is a leaf, a write with `D = 1` stores zero, as the AIA requires.
+- While source `i` is delegated, its root pending, enable, and `target` fields are read-only zero. While it is not delegated, all its S-level fields are read-only zero. Every change of delegation clears the state of the domain that loses the source, and the new owner starts with `sourcecfg[i] = 0`.
+- Activating a source sets its `target` to the smallest legal value: zero in MSI mode, and `IPRIO = 1` for Hart index `0` in direct mode.
+
+**Targets.** `target` stores the full 14-bit Hart Index. In MSI mode it also stores an 11-bit EIID and, in the S-level domain only, a 6-bit Guest Index. In direct mode a Hart Index with no Hart signals nobody. In direct mode each domain has one IDC structure per configured Hart; other IDC slots are read-only zero.
+
+**Device-tree contract.** The AIA device trees declare both domains with `riscv,num-sources = <31>`. The root node lists the S-level node in `riscv,children` and delegates sources `1..=31` to it in `riscv,delegation`. In MSI mode the domains name the M-level and S-level `riscv,imsics` nodes as `msi-parent`; in direct mode they use `interrupts-extended`. IMSIC nodes declare `riscv,num-ids = <255>`. Every CPU node adds `smaia` and `ssaia`. OpenSBI programs `sourcecfg` from these properties, so a simulator default would be both unnecessary and misleading.
+
+**Source semantics.**
 
 - All source modes are supported: Inactive, Detached, Edge1, Edge0, Level1, Level0.
 - The previous rectified input value is stored per source. Edges, and the low-to-high rule for level sources in MSI mode, are detected from it. It is captured state (§8).
+- Wires are sampled once after each committed Platform transaction or admitted input, at the points where the PLIC gateway is reconciled today. A pulse that begins and ends inside one transaction is not seen.
 - Pending-bit rules follow AIA "Precise effects on interrupt-pending bits" exactly, separately for direct and MSI delivery. In particular, a level source that stays asserted after an MSI is **not** forwarded again until software writes `setipnum`. Linux depends on this.
 - A `sourcecfg` write that activates a source whose rectified input is high sets its pending bit. The AIA allows either choice; this one cannot lose an interrupt that was already asserted at boot.
 
 ### 5.3 MSI forwarding
 
-- `mmsiaddrcfg`, `mmsiaddrcfgh`, `smsiaddrcfg`, and `smsiaddrcfgh` are writable in the root domain until `L` is set, because OpenSBI programs them. Reset clears them, including `L`.
-- The target address is computed by the AIA formula and then decoded **only against the IMSIC doorbell apertures**. An address that does not reach an implemented file drops the MSI and reports it through the existing `--warn-mmio` diagnostics. An APLIC can never write RAM or another device, so a misprogrammed base cannot bypass PMP to reach memory.
+- In `aplic-imsic` mode `mmsiaddrcfg`, `mmsiaddrcfgh`, `smsiaddrcfg`, and `smsiaddrcfgh` exist in the root domain only, because OpenSBI programs them. Every field the AIA defines is writable at its full width: the 44-bit Base PPNs, `HHXS` (5 bits), both `LHXS` (3 bits), `HHXW` (3 bits), and `LHXW` (4 bits). Reserved bits read as zero. Reset clears all four registers, including `L`. Once `L` is set, all four ignore writes until reset, and their values stay readable. In `aplic` mode they are read-only zero.
+- With `HI` the Hart Index from `target` or `genmsi`, the address is exactly the AIA formula:
+
+  ```text
+  g = (HI >> LHXW) & (2^HHXW - 1)
+  h = HI & (2^LHXW - 1)
+  M-level: (mmsi Base PPN | g << (HHXS + 12) | h << mmsi LHXS) << 12
+  S-level: (smsi Base PPN | g << (HHXS + 12) | h << smsi LHXS | Guest Index) << 12
+  ```
+
+  `HHXW`, `LHXW`, and `HHXS` come from `mmsiaddrcfgh` for both levels. Bits of the result above the 56-bit physical address are discarded.
+- For the §4.4 map, the values are `LHXS = 0` at M level and `3` at S level, `HHXW = 0`, and `LHXW` large enough for the Hart count. The device tree gives firmware the inputs to derive them.
+- The result is decoded **only against the IMSIC doorbell apertures**. If it does not reach an implemented file, or the EIID is not an implemented identity, the MSI is dropped and reported through the existing `--warn-mmio` diagnostics. The source's pending bit is cleared exactly as for a delivered MSI. An APLIC can never write RAM or another device, so a misprogrammed base cannot bypass PMP to reach memory.
 - This is a Platform-internal route, not a `DmaPort` transfer. The ADR-0006 §6.1 ban on peer-to-peer MMIO through `DmaPort` is unchanged.
 - Forwarding is synchronous. When several sources become eligible together, they are forwarded in ascending source order. `genmsi.Busy` therefore always reads `0`.
 
@@ -139,10 +164,28 @@ PLIC and APLIC are alternatives behind one Platform-internal interface: "source 
 
 Today, trap acceptance walks a fixed priority list, while WFI and several Machine paths test `(mip & mie) != 0` separately. With AIA those tests are wrong. `mvien`, `hvien`, and `hvictl` create interrupts that never appear in `mip`, and `hvictl.VTI = 1` hides pending bits that do appear there.
 
-The Hart therefore defines three pure functions, `top(M)`, `top(S)`, and `top(VS)`. Each returns the major identity and priority of the highest-priority pending-and-enabled interrupt at that level, or none, ignoring global enables. All of the following must use them:
+The Hart therefore defines three pure functions. Each returns the major identity and priority of the highest-priority candidate at one level, or none. They ignore the current privilege mode and all global enables. Delegation is already part of the candidate sets, so an interrupt is never a candidate at a level it is not routed to:
+
+| Function | Candidates |
+| --- | --- |
+| `top(M)` | Bits set in `mip & mie & ~mideleg` |
+| `top(S)` | Bits set in `sip & sie`, or in `hip & hie`, and clear in `hideleg`. `sip` and `sie` include the `mvien`/`mvip` rules, so a bit with `mideleg = 0` and `mvien = 1` is a candidate here through `mvip` |
+| `top(VS)` | The AIA `vstopi` candidate list, built from `vsip`, `vsie`, `vstopei`, and `hvictl`. Identities use VS numbering (`1`, `5`, `9`, `13`) |
+
+**Trap acceptance** tests the levels in the order M, HS, VS and takes the first one that is both open and non-empty:
+
+| Target level | Open when |
+| --- | --- |
+| M | The current mode is less privileged than M, or it is M and `mstatus.MIE = 1` |
+| HS (or S without `H`) | `V = 1`; or the mode is U; or the mode is HS and `mstatus.SIE = 1`. Never in M |
+| VS | `V = 1` and either the mode is VU, or it is VS and `vsstatus.SIE = 1`. Never when `V = 0` |
+
+This is the routing rule ADR-0004's Milestone 6 amendment already states. Only the candidate sets change.
+
+All of the following must use the three functions:
 
 - `mtopi`, `stopi`, and `vstopi` reads;
-- trap acceptance: the first level in the order M, HS, VS whose global enable permits a trap and whose `top` is not empty;
+- trap acceptance, as above;
 - WFI wake: any of the three is not empty. This replaces the `mip & mie` rule in ADR-0004's Milestone 6 amendment, and equals it when AIA is off;
 - fast-batch admission, `wfi_wake_pending`, and the SMP wait checks.
 
@@ -176,14 +219,28 @@ The Milestone 6 argument for `V = 1` batches relies on masking and pending input
 | `Smcsrind`/`Sscsrind` | Not implemented | Independent extension |
 | `*iselect` range | `0..=0x1FF`; other bits read as zero | Required for `vsiselect`, recommended for `siselect` |
 
-**UNSPECIFIED values.** AIA state that is UNSPECIFIED after reset resets to zero. Fields that become UNSPECIFIED after a configuration change keep the value last stored in them. Accessing `*ireg` with a reserved select value raises an illegal-instruction exception, or a virtual-instruction exception from VS-mode, so that a hypervisor can emulate it.
+**UNSPECIFIED values.** AIA state that is UNSPECIFIED after reset resets to zero. Fields that become UNSPECIFIED after a configuration change keep the value last stored in them.
+
+**`*ireg` access by `*iselect` value**, after the `stateen`, `mvien[9]`, and VU-mode checks in the AIA have passed:
+
+| `*iselect` | `mireg`, `sireg` | `vsireg` from M or HS; `sireg` from VS |
+| --- | --- | --- |
+| `0x30..=0x3F`, even | Reads zero, ignores writes (`iprio`, above) | Inaccessible |
+| `0x30..=0x3F`, odd | Illegal instruction | Inaccessible |
+| `0x70`, `0x72`, even `0x80..=0xFF` | The interrupt-file register | The guest-file register, if `VGEIN` selects an implemented file; otherwise inaccessible |
+| `0x71`, `0x73..=0x7F` | Reads zero, ignores writes | The same, if `VGEIN` selects an implemented file; otherwise inaccessible |
+| Odd `0x81..=0xFF` | Illegal instruction | Inaccessible |
+| `0x70..=0xFF` without an IMSIC | Illegal instruction | Inaccessible |
+| Any other value | Illegal instruction | Inaccessible |
+
+"Inaccessible" means an illegal-instruction exception from M or HS, and a virtual-instruction exception from VS. The last row is outside every AIA range and the AIA does not define it. This ADR chooses a trap so that a hypervisor can emulate registers added later.
 
 **Reset.** A Hart reset clears its files. A warm reset of the Platform also clears the APLIC and any deposits. `ndmreset` does both.
 
 ## 8. Checkpoint, replay, and observability (D7)
 
 - **Classification.** The new CSRs, every interrupt file, and all APLIC state, including the previous rectified inputs, are captured. The deposit bitsets are transient. They must be empty at an eligible boundary, and the checkpoint asserts this next to the ADR-0007 §4 conditions. The exhaustive destructuring rule of ADR-0007 §3.1 applies to every new struct.
-- **Format.** AIA state goes in new sections: one per Hart, plus one for the APLIC, which takes the place of the PLIC section. The configuration record gains an AIA entry that is **omitted** when AIA is off. A checkpoint taken without AIA is therefore byte-identical to a Milestone 9 checkpoint, and existing files still restore. An older build rejects an AIA checkpoint through its existing unknown-field check.
+- **Format.** AIA state goes in new sections: one per Hart, plus one for the APLIC, which takes the place of the PLIC section. The configuration record gains an AIA entry that is **omitted** when AIA is off. The container version and the schema versions of existing sections do not change. A checkpoint taken without AIA is therefore byte-identical to a Milestone 9 checkpoint, and existing files still restore. An older build rejects an AIA checkpoint through its existing unknown-field check.
 - **Replay.** The replay header gains the same omitted-when-off entry. No new host input kind is needed.
 - **Trace.** With `--trace-mmio`, each APLIC-forwarded MSI emits one record with no initiating Hart. The real-OS checks in §10 use these records and the doorbell-write records to prove which file received an interrupt.
 - **Debugger.** Reading a `*topei` CSR through an abstract command does not claim. Writing it does, as for any CSR write.
@@ -206,7 +263,7 @@ To reduce the risk of tests repeating the implementer's misreading, each directe
 
 | Level | Required proof |
 | --- | --- |
-| Component | <ul><li>CSR existence, WARL masks, and exception type for every new CSR and `*iselect` range, across M, HS, U, VS, and VU, `VGEIN` valid and invalid, and `stateen` on and off.</li><li>`top(level)` compared with a separately written brute-force model of the AIA rules, over randomized state.</li><li>With AIA off, `top`-based acceptance and WFI wake equal the previous logic over randomized state.</li><li>The APLIC pending-bit table for every source mode and delivery mode.</li><li>MSI address computation, lock behavior, and dropped MSIs.</li><li>Every §9 rule.</li></ul> |
+| Component | <ul><li>CSR existence, WARL masks, and exception type for every new CSR and `*iselect` range, across M, HS, U, VS, and VU, `VGEIN` valid and invalid, and `stateen` on and off. This includes every row of the §7 `*ireg` table, with read-zero and ignored-write checks for `0x71` and `0x73..=0x7F`.</li><li>`top(level)` compared with a separately written brute-force model of the AIA rules, over randomized state.</li><li>With AIA off, `top`-based acceptance and WFI wake equal the previous logic over randomized state.</li><li>The APLIC pending-bit table for every source mode and delivery mode.</li><li>Source delegation and its removal, seen from both domains, and leaf-domain `D = 1` writes.</li><li>MSI address computation with nonzero values in every field, lock behavior, and dropped MSIs.</li><li>A committed checkpoint fixture and replay header produced by the Milestone 9 build (`58c2def`): the AIA-off build must reproduce both byte for byte, and restore the fixture.</li><li>Every §9 rule.</li></ul> |
 | Public ELF path | <ul><li>IMSIC claim, threshold, and `eidelivery` at M, S, and VS level.</li><li>Self-IPI and cross-Hart IPI with `N = 4`, including a target in WFI.</li><li>UART and VirtIO interrupts through the APLIC in both delivery modes, including a level source that stays asserted.</li><li>A guest file interrupting a running VS guest directly, and raising SGEI for a guest that is not running.</li><li>`mvien`, `hvien`, and `hvictl` injection.</li><li>Fast-batch and single-step parity for all of the above.</li><li>Checkpoint and restore with pending identities in every file and a level source awaiting `setipnum`, per ADR-0007 §8.</li></ul> |
 | Real OS | <ul><li>4-Hart Linux 6.12 in `aplic` and `aplic-imsic` modes: IRQ chips named in `/proc/interrupts`, disk and console working, IRQ affinity migration.</li><li>In `aplic-imsic` mode, IPIs arrive through the IMSIC, and there are no CLINT `msip` writes from S-mode IPI requests after boot.</li><li>A KVM guest under `kvmtool` with `--aia-guests 1` or more. The trace must show writes to a **guest** file page, so a silent fallback to KVM's software emulation fails the check.</li><li>Record/replay, and checkpoint/restore, of the 4-Hart `aplic-imsic` boot.</li></ul> |
 | ACT4 | 1,228/1,228 non-regression with AIA off, and again with `--aia aplic-imsic` for the selections whose tests do not require AIA CSRs to be absent. |
