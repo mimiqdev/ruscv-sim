@@ -1,8 +1,9 @@
 # ADR-0008: Advanced Interrupt Architecture (`Smaia`/`Ssaia`, IMSIC, APLIC)
 
-**Status:** Draft
-**Authority:** Proposed architectural contract for Milestone 10. It is not normative until the owner accepts it and [docs/dev-plan.md](../../dev-plan.md) is rotated to a Milestone 10 contract. When accepted, it amends [ADR-0004](0004-interrupt-time-scheduling-and-stop-boundaries.md) §§6.1, 6.2, 8.1 and its Milestone 6 interrupt amendment, [ADR-0006](0006-multi-hart-smp-and-pluggable-soc-bus.md) §§5, 6.1 and 6.2, and [ADR-0007](0007-architectural-checkpoint-and-restore.md) §§3.1, 4 and 6.4. It is not an implementation-status claim: source code and passing tests establish implemented behavior.
+**Status:** Accepted
+**Authority:** Normative architectural contract for Milestone 10 (active in [docs/dev-plan.md](../../dev-plan.md)). It amends [ADR-0004](0004-interrupt-time-scheduling-and-stop-boundaries.md) §§6.1, 6.2, 8.1 and its Milestone 6 interrupt amendment, [ADR-0006](0006-multi-hart-smp-and-pluggable-soc-bus.md) §§5, 6.1 and 6.2, and [ADR-0007](0007-architectural-checkpoint-and-restore.md) §§3.1, 4 and 6.4. It is not an implementation-status claim: source code and passing tests establish implemented behavior.
 **Date:** 2026-12-22
+**Accepted:** 2026-12-22
 **Owner:** Interrupt architecture and state ownership
 **Related decisions:** [ADR-0002](0002-physical-access-transaction-and-fault.md), [ADR-0003](0003-runner-machine-and-platform-ownership.md), [ADR-0004](0004-interrupt-time-scheduling-and-stop-boundaries.md), [ADR-0005](0005-pluggable-isa-csr-and-fast-path-boundaries.md), [ADR-0006](0006-multi-hart-smp-and-pluggable-soc-bus.md), [ADR-0007](0007-architectural-checkpoint-and-restore.md)
 
