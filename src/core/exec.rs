@@ -3,7 +3,7 @@
 use super::*;
 
 /// Fixed default priority order of the implemented major interrupts
-/// (ADR-0004 Milestone 6 amendment, ADR-0008 §6.1).
+/// (ADR-0004 Milestone 6 amendment, ADR-0008 §6.1). Kept unchanged for AIA-off.
 const INTERRUPT_PRIORITY: [(u64, InterruptCause); 10] = [
     (
         1u64 << (InterruptCause::MachineExternal as u32),
@@ -47,6 +47,54 @@ const INTERRUPT_PRIORITY: [(u64, InterruptCause); 10] = [
     ),
 ];
 
+/// AIA default priority order: SGEI (12) sits between STI (5) and VSEI (10).
+const INTERRUPT_PRIORITY_AIA: [(u64, InterruptCause); 11] = [
+    (
+        1u64 << (InterruptCause::MachineExternal as u32),
+        InterruptCause::MachineExternal,
+    ),
+    (
+        1u64 << (InterruptCause::MachineSoftware as u32),
+        InterruptCause::MachineSoftware,
+    ),
+    (
+        1u64 << (InterruptCause::MachineTimer as u32),
+        InterruptCause::MachineTimer,
+    ),
+    (
+        1u64 << (InterruptCause::SupervisorExternal as u32),
+        InterruptCause::SupervisorExternal,
+    ),
+    (
+        1u64 << (InterruptCause::SupervisorSoftware as u32),
+        InterruptCause::SupervisorSoftware,
+    ),
+    (
+        1u64 << (InterruptCause::SupervisorTimer as u32),
+        InterruptCause::SupervisorTimer,
+    ),
+    (
+        1u64 << (InterruptCause::SupervisorGuestExternal as u32),
+        InterruptCause::SupervisorGuestExternal,
+    ),
+    (
+        1u64 << (InterruptCause::VirtualSupervisorExternal as u32),
+        InterruptCause::VirtualSupervisorExternal,
+    ),
+    (
+        1u64 << (InterruptCause::VirtualSupervisorSoftware as u32),
+        InterruptCause::VirtualSupervisorSoftware,
+    ),
+    (
+        1u64 << (InterruptCause::VirtualSupervisorTimer as u32),
+        InterruptCause::VirtualSupervisorTimer,
+    ),
+    (
+        1u64 << (InterruptCause::LocalCounterOverflow as u32),
+        InterruptCause::LocalCounterOverflow,
+    ),
+];
+
 /// Highest-priority candidate at one privilege level (ADR-0008 §6.1).
 ///
 /// Returns the major identity, fixed priority rank (0 is highest), and
@@ -60,6 +108,66 @@ pub(crate) struct TopInterrupt {
     pub(crate) priority: u8,
     /// Architectural trap cause for this candidate.
     pub(crate) cause: InterruptCause,
+    /// Priority number reported by `*topi` (bits 7:0).
+    pub(crate) iprio: u16,
+}
+
+/// Privilege level a `top` candidate belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TopLevel {
+    M,
+    S,
+    VS,
+}
+
+/// One selected interrupt from the three `top` functions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AcceptedInterrupt {
+    pub(crate) level: TopLevel,
+    pub(crate) top: TopInterrupt,
+    aia: bool,
+}
+
+impl AcceptedInterrupt {
+    pub(crate) fn into_trap(self) -> (Trap, Option<crate::core::trap::InterruptTarget>) {
+        use crate::core::trap::InterruptTarget;
+        let identity = u16::from(self.top.identity);
+        let target = match self.level {
+            TopLevel::M => InterruptTarget::Machine,
+            TopLevel::S => InterruptTarget::Supervisor,
+            TopLevel::VS => InterruptTarget::VirtualSupervisor,
+        };
+        let cause = self.top.cause;
+        // A VS-level candidate with AIA uses VS numbering. Never translate its
+        // identity through `InterruptCause::vs_code`; the legacy pre-AIA path
+        // keeps the HS-numbered VirtualSupervisor* causes and their mapping.
+        let trap = match self.level {
+            TopLevel::VS if !self.aia => Trap::Interrupt(cause),
+            TopLevel::VS => match cause {
+                InterruptCause::VirtualSupervisorSoftware
+                | InterruptCause::VirtualSupervisorTimer
+                | InterruptCause::VirtualSupervisorExternal => {
+                    Trap::InterruptCode(u64::from(identity))
+                }
+                _ if (cause as u64) == u64::from(identity) => Trap::Interrupt(cause),
+                _ => Trap::InterruptCode(u64::from(identity)),
+            },
+            _ => {
+                if (cause as u64) == u64::from(identity) {
+                    Trap::Interrupt(cause)
+                } else if let Some(c) = InterruptCause::from_identity(identity) {
+                    Trap::Interrupt(c)
+                } else {
+                    Trap::InterruptCode(u64::from(identity))
+                }
+            }
+        };
+        (trap, Some(target))
+    }
+
+    fn to_trap(self) -> (Trap, Option<crate::core::trap::InterruptTarget>) {
+        self.into_trap()
+    }
 }
 
 /// One sample of the interrupt candidates at each privilege level, partitioned
@@ -69,48 +177,268 @@ pub(crate) struct InterruptCandidates {
     m: u64,
     s: u64,
     vs: u64,
+    aia: bool,
+    vs_aia: Option<TopInterrupt>,
 }
 
 impl InterruptCandidates {
     /// True when at least one level has a candidate.
     #[inline]
     pub(crate) fn any(self) -> bool {
-        (self.m | self.s | self.vs) != 0
+        if self.aia {
+            self.m != 0 || self.s != 0 || self.vs_aia.is_some()
+        } else {
+            (self.m | self.s | self.vs) != 0
+        }
     }
 
     /// Highest-priority M-level candidate, ignoring privilege and global enables.
     #[inline]
     pub(crate) fn top_m(self) -> Option<TopInterrupt> {
-        Self::top(self.m)
+        Self::top(self.m, self.aia)
     }
 
     /// Highest-priority S/HS-level candidate, ignoring privilege and global enables.
     #[inline]
     pub(crate) fn top_s(self) -> Option<TopInterrupt> {
-        Self::top(self.s)
+        Self::top(self.s, self.aia)
     }
 
     /// Highest-priority VS-level candidate, ignoring privilege and global enables.
     #[inline]
     pub(crate) fn top_vs(self) -> Option<TopInterrupt> {
-        Self::top(self.vs)
+        if self.aia {
+            self.vs_aia
+        } else {
+            Self::top(self.vs, false)
+        }
     }
 
     #[inline]
-    fn top(candidates: u64) -> Option<TopInterrupt> {
+    fn top(candidates: u64, aia: bool) -> Option<TopInterrupt> {
         if candidates == 0 {
             return None;
         }
-        INTERRUPT_PRIORITY
-            .iter()
-            .enumerate()
-            .find(|(_, (bit, _))| candidates & bit != 0)
-            .map(|(priority, &(bit, cause))| TopInterrupt {
-                identity: bit.trailing_zeros() as u8,
-                priority: priority as u8,
-                cause,
-            })
+        if aia {
+            INTERRUPT_PRIORITY_AIA
+                .iter()
+                .enumerate()
+                .find(|(_, (bit, _))| candidates & bit != 0)
+                .map(|(priority, &(bit, cause))| TopInterrupt {
+                    identity: bit.trailing_zeros() as u8,
+                    priority: priority as u8,
+                    cause,
+                    iprio: 1,
+                })
+        } else {
+            INTERRUPT_PRIORITY
+                .iter()
+                .enumerate()
+                .find(|(_, (bit, _))| candidates & bit != 0)
+                .map(|(priority, &(bit, cause))| TopInterrupt {
+                    identity: bit.trailing_zeros() as u8,
+                    priority: priority as u8,
+                    cause,
+                    iprio: 1,
+                })
+        }
     }
+}
+
+/// One VS-level candidate before ordering (AIA §VSLevel `vstopi` list).
+#[derive(Debug, Clone, Copy)]
+struct VsCandidate {
+    identity: u8,
+    priority_number: u16,
+    default_above_sei: bool,
+    tie_rank: u16,
+    hvictl: bool,
+    dpr: bool,
+}
+
+fn default_rank_vs(identity: u8) -> u16 {
+    match identity {
+        9 => 1,
+        1 => 2,
+        5 => 3,
+        13 => 4,
+        _ => 5,
+    }
+}
+
+fn effective_vs_key(cand: &VsCandidate) -> (u16, u16, u16) {
+    let class = if cand.priority_number == 0 {
+        if cand.default_above_sei {
+            0
+        } else {
+            2
+        }
+    } else {
+        1
+    };
+    let number = if cand.priority_number == 0 {
+        0
+    } else if cand.priority_number > 255 {
+        256
+    } else {
+        cand.priority_number
+    };
+    let rank = if cand.hvictl {
+        if cand.dpr {
+            2
+        } else {
+            0
+        }
+    } else {
+        cand.tie_rank
+    };
+    (class, number, rank)
+}
+
+fn compute_vs_aia_top(csr: &crate::csr::CsrFile) -> Option<TopInterrupt> {
+    let vsip = csr.vsip_value();
+    let vsie = csr.vsie_value();
+    let pending = vsip & vsie;
+    let vti = csr.hvictl_vti();
+    let iid = csr.hvictl_iid();
+    let hvictl_dpr = csr.hvictl_dpr();
+    let hvictl_iprio = csr.hvictl_iprio();
+    let ipriom = csr.hvictl_ipriom();
+    let geilen = csr.aia_geilen();
+    let has_imsic = csr.aia_has_imsic();
+    let vgein = csr.vgein();
+    let vgein_valid = has_imsic && vgein >= 1 && vgein <= u64::from(geilen);
+    let guest_topei = csr.guest_topei_value();
+    let ext_pending = (pending & (1u64 << 9)) != 0;
+
+    let mut candidates: Vec<VsCandidate> = Vec::new();
+    if ext_pending {
+        let (num, tie_rank) = if vgein_valid && guest_topei != 0 {
+            ((guest_topei & 0x7FF) as u16, 1)
+        } else if vgein == 0 && iid == 9 && hvictl_iprio != 0 {
+            (u16::from(hvictl_iprio), 1)
+        } else {
+            (256, 1)
+        };
+        candidates.push(VsCandidate {
+            identity: 9,
+            priority_number: num,
+            default_above_sei: true,
+            tie_rank,
+            hvictl: false,
+            dpr: false,
+        });
+    }
+    if !vti {
+        let mut mask = pending & !(1u64 << 9);
+        // Only VS-numbered standard supervisor interrupts exist here: 1,5,13.
+        for id in [1u8, 5, 13] {
+            let bit = 1u64 << id;
+            if mask & bit != 0 {
+                mask &= !bit;
+                let _ = (geilen, has_imsic);
+                candidates.push(VsCandidate {
+                    identity: id,
+                    priority_number: 0,
+                    default_above_sei: false,
+                    tie_rank: default_rank_vs(id),
+                    hvictl: false,
+                    dpr: false,
+                });
+            }
+        }
+    } else if iid != 9 {
+        candidates.push(VsCandidate {
+            identity: iid,
+            priority_number: u16::from(hvictl_iprio),
+            default_above_sei: !hvictl_dpr,
+            tie_rank: default_rank_vs(iid),
+            hvictl: true,
+            dpr: hvictl_dpr,
+        });
+    }
+    let winner = *candidates
+        .iter()
+        .min_by_key(|cand| effective_vs_key(cand))?;
+    let iprio = if !ipriom {
+        1
+    } else if winner.priority_number == 0 {
+        if winner.hvictl {
+            if hvictl_dpr {
+                255
+            } else {
+                0
+            }
+        } else if winner.default_above_sei {
+            0
+        } else {
+            255
+        }
+    } else if winner.priority_number > 255 {
+        255
+    } else {
+        winner.priority_number
+    };
+    Some(TopInterrupt {
+        identity: winner.identity,
+        priority: default_rank_vs(winner.identity) as u8,
+        cause: InterruptCause::from_identity(u16::from(winner.identity))
+            .unwrap_or(InterruptCause::SupervisorExternal),
+        iprio,
+    })
+}
+
+/// Sample the `top` candidates for one CSR state.
+pub(crate) fn interrupt_candidates_for_csr(csr: &crate::csr::CsrFile) -> InterruptCandidates {
+    if csr.aia().is_some() {
+        let pending = csr.mip() & csr.mie();
+        let mideleg = csr.mideleg();
+        let hideleg = if csr.hypervisor() { csr.hideleg() } else { 0 };
+        let m = pending & !mideleg;
+        let delegated = pending & mideleg & !hideleg;
+        let s = delegated | csr.mvien_s_candidates();
+        InterruptCandidates {
+            m,
+            s,
+            vs: 0,
+            aia: true,
+            vs_aia: compute_vs_aia_top(csr),
+        }
+    } else {
+        let pending = csr.mip() & csr.mie();
+        if pending == 0 {
+            return InterruptCandidates {
+                m: 0,
+                s: 0,
+                vs: 0,
+                aia: false,
+                vs_aia: None,
+            };
+        }
+        let mideleg = csr.mideleg();
+        let hideleg = if csr.hypervisor() { csr.hideleg() } else { 0 };
+        let delegated = pending & mideleg;
+        InterruptCandidates {
+            m: pending & !mideleg,
+            s: delegated & !hideleg,
+            vs: delegated & hideleg,
+            aia: false,
+            vs_aia: None,
+        }
+    }
+}
+
+/// Read the `*topi` CSR value for one level from the single `top` source.
+pub(crate) fn topi_value_for_csr(csr: &crate::csr::CsrFile, level: TopLevel) -> u64 {
+    let candidates = interrupt_candidates_for_csr(csr);
+    let top = match level {
+        TopLevel::M => candidates.top_m(),
+        TopLevel::S => candidates.top_s(),
+        TopLevel::VS => candidates.top_vs(),
+    };
+    top.map_or(0, |top| {
+        (u64::from(top.identity) << 16) | (u64::from(top.iprio) & 0xFF)
+    })
 }
 
 impl RiscvCore {
@@ -247,12 +575,20 @@ impl RiscvCore {
 
         // stepie is fixed 0, so a takeable interrupt waits until after the step.
         if self.debug.take_interrupt_this_turn() {
-            if let Some(cause) = self.accepted_interrupt() {
+            if let Some(accepted) = self.accepted_interrupt_full() {
                 // Privileged §3.1.9 evaluates the interrupt before the next
                 // instruction. A takeable pending interrupt is taken at this
                 // PC, including a WFI. mepc is that address.
+                let (trap, target) = accepted.to_trap();
                 return (
-                    self.enter_trap(Trap::Interrupt(cause), self.state.pc, 0, None),
+                    self.enter_trap_commit_with_target(
+                        trap,
+                        self.state.pc,
+                        0,
+                        TrapExtra::default(),
+                        None,
+                        target,
+                    ),
                     false,
                     None,
                 );
@@ -308,19 +644,7 @@ impl RiscvCore {
     /// Sample the candidates of all three levels once.
     #[inline]
     pub(crate) fn interrupt_candidates(&self) -> InterruptCandidates {
-        let csr = &self.state.csr;
-        let pending = csr.mip() & csr.mie();
-        if pending == 0 {
-            return InterruptCandidates { m: 0, s: 0, vs: 0 };
-        }
-        let mideleg = csr.mideleg();
-        let hideleg = if csr.hypervisor() { csr.hideleg() } else { 0 };
-        let delegated = pending & mideleg;
-        InterruptCandidates {
-            m: pending & !mideleg,
-            s: delegated & !hideleg,
-            vs: delegated & hideleg,
-        }
+        interrupt_candidates_for_csr(&self.state.csr)
     }
 
     /// True when any of `top(M)`, `top(S)`, or `top(VS)` is non-empty.
@@ -329,7 +653,7 @@ impl RiscvCore {
         self.interrupt_candidates().any()
     }
 
-    pub(super) fn accepted_interrupt(&self) -> Option<InterruptCause> {
+    pub(super) fn accepted_interrupt_full(&self) -> Option<AcceptedInterrupt> {
         let candidates = self.interrupt_candidates();
         if !candidates.any() {
             return None;
@@ -339,7 +663,11 @@ impl RiscvCore {
             || (csr.mstatus() & crate::csr::mstatus::MIE) != 0;
         if m_enabled {
             if let Some(top) = candidates.top_m() {
-                return Some(top.cause);
+                return Some(AcceptedInterrupt {
+                    level: TopLevel::M,
+                    top,
+                    aia: candidates.aia,
+                });
             }
         }
         if self.state.privilege == PrivilegeMode::Machine {
@@ -358,7 +686,11 @@ impl RiscvCore {
             };
         if hs_enabled {
             if let Some(top) = candidates.top_s() {
-                return Some(top.cause);
+                return Some(AcceptedInterrupt {
+                    level: TopLevel::S,
+                    top,
+                    aia: candidates.aia,
+                });
             }
         }
         if v {
@@ -369,11 +701,20 @@ impl RiscvCore {
             };
             if vs_enabled {
                 if let Some(top) = candidates.top_vs() {
-                    return Some(top.cause);
+                    return Some(AcceptedInterrupt {
+                        level: TopLevel::VS,
+                        top,
+                        aia: candidates.aia,
+                    });
                 }
             }
         }
         None
+    }
+
+    pub(super) fn accepted_interrupt(&self) -> Option<InterruptCause> {
+        self.accepted_interrupt_full()
+            .map(|accepted| accepted.top.cause)
     }
 
     /// One parcel fetch's raw bytes. `va`/`paddr` are the same address

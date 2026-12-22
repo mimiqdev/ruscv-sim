@@ -76,6 +76,18 @@ impl RiscvCore {
         extra: TrapExtra,
         instruction: Option<u32>,
     ) -> StepOutcome {
+        self.enter_trap_commit_with_target(trap, faulting_pc, tval, extra, instruction, None)
+    }
+
+    pub(super) fn enter_trap_commit_with_target(
+        &mut self,
+        trap: Trap,
+        faulting_pc: u64,
+        tval: u64,
+        extra: TrapExtra,
+        instruction: Option<u32>,
+        interrupt_target: Option<crate::core::trap::InterruptTarget>,
+    ) -> StepOutcome {
         let source_privilege = self.state.privilege;
         let mut staged = self.state.clone();
         staged.csr.ensure_observation(self.observation_demand);
@@ -84,13 +96,14 @@ impl RiscvCore {
         staged.branch_taken = false;
         let mtval = match trap {
             Trap::Exception(cause) => cause.mtval(tval),
-            Trap::Interrupt(_) => 0,
+            Trap::Interrupt(_) | Trap::InterruptCode(_) => 0,
         };
-        let vector_pc = match self.trap_handler.handle_trap_checked_with_extra(
+        let vector_pc = match self.trap_handler.handle_trap_checked_with_extra_and_target(
             trap,
             faulting_pc,
             mtval,
             extra,
+            interrupt_target,
             &mut staged,
         ) {
             Ok(vector_pc) => vector_pc,

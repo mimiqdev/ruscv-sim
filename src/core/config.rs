@@ -64,6 +64,8 @@ impl RiscvCore {
             ssstateen: false,
             sscofpmf: false,
             hypervisor: false,
+            aia_mode: crate::csr::AiaMode::None,
+            aia_geilen: 0,
             capability_overrides: CapabilityOverrides::default(),
             ext_states: Vec::new(),
             observed_before_ext: None,
@@ -591,6 +593,13 @@ impl RiscvCore {
         }
     }
 
+    /// Installs the Machine-selected AIA mode and `GEILEN` on this Hart.
+    pub(crate) fn configure_aia(&mut self, mode: crate::csr::AiaMode, geilen: u8) {
+        self.aia_mode = mode;
+        self.aia_geilen = geilen;
+        self.state.csr.configure_aia(mode, geilen);
+    }
+
     /// True when `H` (Hypervisor 1.0) is enabled.
     pub const fn hypervisor(&self) -> bool {
         self.hypervisor
@@ -1029,6 +1038,7 @@ impl RiscvCore {
         self.clear_reservation();
         self.state = CoreState::default();
         self.state.csr.enforce_hart_id(u64::from(self.hart_id));
+        self.state.csr.configure_aia(self.aia_mode, self.aia_geilen);
         self.state.pc = entry_point;
         // The selected ISA profile and composed extensions are fixed for the
         // Hart's lifetime, so a fresh architectural state reinstates `misa`,

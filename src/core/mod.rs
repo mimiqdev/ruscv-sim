@@ -49,6 +49,7 @@ mod config;
 mod csr_access;
 mod debug_access;
 mod exec;
+pub(crate) use exec::{topi_value_for_csr, TopLevel};
 mod exec_support;
 mod state;
 pub use state::{
@@ -179,6 +180,9 @@ pub struct RiscvCore {
     pub(in crate::core) sscofpmf: bool,
     /// True when `H` (Hypervisor 1.0) is enabled.
     pub(in crate::core) hypervisor: bool,
+    /// Machine-selected AIA mode and GEILEN (construction configuration).
+    pub(in crate::core) aia_mode: crate::csr::AiaMode,
+    pub(in crate::core) aia_geilen: u8,
     /// Provenance of explicit capability overrides so preset switches retain them.
     pub(in crate::core) capability_overrides: CapabilityOverrides,
     /// Per-Hart extension state owned by the Hart (not `CsrFile`) so base CSR,
@@ -308,6 +312,10 @@ mod hypervisor_tests;
 #[cfg(test)]
 #[path = "interrupt_selection_tests.rs"]
 mod interrupt_selection_tests;
+
+#[cfg(test)]
+#[path = "aia_tests.rs"]
+mod aia_tests;
 
 pub(in crate::core) enum ExtStoreTracking {
     /// All spans lay inside native RAM and were precisely tracked against TLB and block cache.

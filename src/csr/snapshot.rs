@@ -501,6 +501,7 @@ impl CsrFile {
             capability_overrides,
             pmp_epoch,
             pending_fast_cache_invalidation,
+            aia,
         } = self;
         // Observation journals are transient and must be absent at a boundary.
         if observed_writes.is_some() || observed_fp_csr_writes.is_some() {
@@ -539,6 +540,7 @@ impl CsrFile {
             capability_overrides,
             pmp_epoch,
             pending_fast_cache_invalidation,
+            aia,
         );
         if csrs.mhartid != *hart_id {
             return Err(SnapshotError::malformed(
@@ -598,6 +600,7 @@ impl CsrFile {
             capability_overrides,
             pmp_epoch,
             pending_fast_cache_invalidation,
+            aia,
         } = self;
         if snapshot.storage.mhartid != *hart_id {
             return Err(SnapshotError::malformed(format!(
@@ -635,6 +638,7 @@ impl CsrFile {
             capability_overrides,
             pmp_epoch,
             pending_fast_cache_invalidation,
+            aia,
         );
         snapshot.storage.install(csrs);
         *observed_writes = None;
