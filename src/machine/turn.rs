@@ -202,9 +202,9 @@ impl Installed {
             .is_ok_and(|vtime| vtime >= deadline)
     }
 
-    /// Returns true if a WFI-waiting hart can now wake (either `mip & mie` is
-    /// already non-zero after sampling current platform lines, or a locally
-    /// enabled future timer compare is armed).
+    /// Returns true if a WFI-waiting hart can now wake (either a top interrupt
+    /// candidate is already pending after sampling current platform lines, or a
+    /// locally enabled future timer compare is armed).
     pub(super) fn wfi_wake_pending(&mut self) -> Result<bool, MachineError> {
         const STIE: u64 = 1 << 5;
         const VSTIE: u64 = 1 << 6;
@@ -213,10 +213,11 @@ impl Installed {
             return Ok(true);
         }
         self.publish_platform_time()?;
-        let csr = &self.harts[0].core.state().csr;
-        if (csr.mip() & csr.mie()) != 0 {
+        let core = &self.harts[0].core;
+        if core.any_top_pending() {
             return Ok(true);
         }
+        let csr = &core.state().csr;
         let mtime = self.platform.read_mtime()?;
         if (csr.mie() & MTIE) != 0
             && matches!(self.platform.read_mtimecmp()?, Some(compare) if compare > mtime)
@@ -236,8 +237,8 @@ impl Installed {
     }
 
     /// Jump `mtime` to the next wake, or stop. Does not retire an instruction.
-    /// Privileged §3.3.3 wakes on `mip & mie` only. The future events this
-    /// profile can raise while the hart waits are `mtime` reaching `mtimecmp`
+    /// Privileged §3.3.3 wakes on any top interrupt candidate only. The future
+    /// events this profile can raise while the hart waits are `mtime` reaching `mtimecmp`
     /// with `MTIE` set, `mtime` reaching `stimecmp` with `menvcfg.STCE` and
     /// `STIE` set, or `mtime + htimedelta` reaching `vstimecmp` with `henvcfg.STCE`
     /// and `VSTIE` set.
@@ -415,8 +416,8 @@ impl Installed {
             let has_finite_non_device_after =
                 self.has_finite_non_device_wake(target_vtime, new_mtime);
             let is_device_only = !had_finite_non_device_before && !has_finite_non_device_after;
-            let csr = &self.harts[0].core.state().csr;
-            let woke = self.harts[0].core.haltreq() || (csr.mip() & csr.mie()) != 0;
+            let core = &self.harts[0].core;
+            let woke = core.haltreq() || core.any_top_pending();
             if is_device_only && !woke {
                 self.consecutive_idle_jumps_without_turn =
                     self.consecutive_idle_jumps_without_turn.saturating_add(1);

@@ -2,6 +2,117 @@
 
 use super::*;
 
+/// Fixed default priority order of the implemented major interrupts
+/// (ADR-0004 Milestone 6 amendment, ADR-0008 §6.1).
+const INTERRUPT_PRIORITY: [(u64, InterruptCause); 10] = [
+    (
+        1u64 << (InterruptCause::MachineExternal as u32),
+        InterruptCause::MachineExternal,
+    ),
+    (
+        1u64 << (InterruptCause::MachineSoftware as u32),
+        InterruptCause::MachineSoftware,
+    ),
+    (
+        1u64 << (InterruptCause::MachineTimer as u32),
+        InterruptCause::MachineTimer,
+    ),
+    (
+        1u64 << (InterruptCause::SupervisorExternal as u32),
+        InterruptCause::SupervisorExternal,
+    ),
+    (
+        1u64 << (InterruptCause::SupervisorSoftware as u32),
+        InterruptCause::SupervisorSoftware,
+    ),
+    (
+        1u64 << (InterruptCause::SupervisorTimer as u32),
+        InterruptCause::SupervisorTimer,
+    ),
+    (
+        1u64 << (InterruptCause::VirtualSupervisorExternal as u32),
+        InterruptCause::VirtualSupervisorExternal,
+    ),
+    (
+        1u64 << (InterruptCause::VirtualSupervisorSoftware as u32),
+        InterruptCause::VirtualSupervisorSoftware,
+    ),
+    (
+        1u64 << (InterruptCause::VirtualSupervisorTimer as u32),
+        InterruptCause::VirtualSupervisorTimer,
+    ),
+    (
+        1u64 << (InterruptCause::LocalCounterOverflow as u32),
+        InterruptCause::LocalCounterOverflow,
+    ),
+];
+
+/// Highest-priority candidate at one privilege level (ADR-0008 §6.1).
+///
+/// Returns the major identity, fixed priority rank (0 is highest), and
+/// architectural trap cause. It ignores the current privilege mode and all
+/// global interrupt enables; delegation is already part of the candidate set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TopInterrupt {
+    /// Major interrupt identity (the interrupt cause number).
+    pub(crate) identity: u8,
+    /// Fixed priority rank; smaller values have higher priority.
+    pub(crate) priority: u8,
+    /// Architectural trap cause for this candidate.
+    pub(crate) cause: InterruptCause,
+}
+
+/// One sample of the interrupt candidates at each privilege level, partitioned
+/// from `mip & mie` by delegation (ADR-0008 §6.1).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InterruptCandidates {
+    m: u64,
+    s: u64,
+    vs: u64,
+}
+
+impl InterruptCandidates {
+    /// True when at least one level has a candidate.
+    #[inline]
+    pub(crate) fn any(self) -> bool {
+        (self.m | self.s | self.vs) != 0
+    }
+
+    /// Highest-priority M-level candidate, ignoring privilege and global enables.
+    #[inline]
+    pub(crate) fn top_m(self) -> Option<TopInterrupt> {
+        Self::top(self.m)
+    }
+
+    /// Highest-priority S/HS-level candidate, ignoring privilege and global enables.
+    #[inline]
+    pub(crate) fn top_s(self) -> Option<TopInterrupt> {
+        Self::top(self.s)
+    }
+
+    /// Highest-priority VS-level candidate, ignoring privilege and global enables.
+    #[inline]
+    pub(crate) fn top_vs(self) -> Option<TopInterrupt> {
+        Self::top(self.vs)
+    }
+
+    #[inline]
+    fn top(candidates: u64) -> Option<TopInterrupt> {
+        if candidates == 0 {
+            return None;
+        }
+        INTERRUPT_PRIORITY
+            .iter()
+            .enumerate()
+            .find(|(_, (bit, _))| candidates & bit != 0)
+            .map(|(priority, &(bit, cause))| TopInterrupt {
+                identity: bit.trailing_zeros() as u8,
+                priority: priority as u8,
+                cause,
+            })
+    }
+}
+
 impl RiscvCore {
     /// Execute one Hart turn and return its typed semantic outcome.
     ///
@@ -127,7 +238,7 @@ impl RiscvCore {
 
         // Setting `step` while already in a WFI wait returns Waiting.
         if self.wfi_wait {
-            let wake = self.state.csr.mip() & self.state.csr.mie() != 0;
+            let wake = self.any_top_pending();
             if !wake {
                 return (StepOutcome::Waiting, false, None);
             }
@@ -194,110 +305,71 @@ impl RiscvCore {
         }
     }
 
+    /// Sample the candidates of all three levels once.
+    #[inline]
+    pub(crate) fn interrupt_candidates(&self) -> InterruptCandidates {
+        let csr = &self.state.csr;
+        let pending = csr.mip() & csr.mie();
+        if pending == 0 {
+            return InterruptCandidates { m: 0, s: 0, vs: 0 };
+        }
+        let mideleg = csr.mideleg();
+        let hideleg = if csr.hypervisor() { csr.hideleg() } else { 0 };
+        let delegated = pending & mideleg;
+        InterruptCandidates {
+            m: pending & !mideleg,
+            s: delegated & !hideleg,
+            vs: delegated & hideleg,
+        }
+    }
+
+    /// True when any of `top(M)`, `top(S)`, or `top(VS)` is non-empty.
+    #[inline]
+    pub(crate) fn any_top_pending(&self) -> bool {
+        self.interrupt_candidates().any()
+    }
+
     pub(super) fn accepted_interrupt(&self) -> Option<InterruptCause> {
-        const PRIORITY: [(u64, InterruptCause); 10] = [
-            (
-                1u64 << (InterruptCause::MachineExternal as u32),
-                InterruptCause::MachineExternal,
-            ),
-            (
-                1u64 << (InterruptCause::MachineSoftware as u32),
-                InterruptCause::MachineSoftware,
-            ),
-            (
-                1u64 << (InterruptCause::MachineTimer as u32),
-                InterruptCause::MachineTimer,
-            ),
-            (
-                1u64 << (InterruptCause::SupervisorExternal as u32),
-                InterruptCause::SupervisorExternal,
-            ),
-            (
-                1u64 << (InterruptCause::SupervisorSoftware as u32),
-                InterruptCause::SupervisorSoftware,
-            ),
-            (
-                1u64 << (InterruptCause::SupervisorTimer as u32),
-                InterruptCause::SupervisorTimer,
-            ),
-            (
-                1u64 << (InterruptCause::VirtualSupervisorExternal as u32),
-                InterruptCause::VirtualSupervisorExternal,
-            ),
-            (
-                1u64 << (InterruptCause::VirtualSupervisorSoftware as u32),
-                InterruptCause::VirtualSupervisorSoftware,
-            ),
-            (
-                1u64 << (InterruptCause::VirtualSupervisorTimer as u32),
-                InterruptCause::VirtualSupervisorTimer,
-            ),
-            (
-                1u64 << (InterruptCause::LocalCounterOverflow as u32),
-                InterruptCause::LocalCounterOverflow,
-            ),
-        ];
-        let mip_mie = self.state.csr.mip() & self.state.csr.mie();
-        if mip_mie == 0 {
+        let candidates = self.interrupt_candidates();
+        if !candidates.any() {
             return None;
         }
-        let mideleg = self.state.csr.mideleg();
+        let csr = &self.state.csr;
         let m_enabled = self.state.privilege != PrivilegeMode::Machine
-            || (self.state.csr.mstatus() & crate::csr::mstatus::MIE) != 0;
+            || (csr.mstatus() & crate::csr::mstatus::MIE) != 0;
         if m_enabled {
-            let m_pending = mip_mie & !mideleg;
-            if m_pending != 0 {
-                if let Some((_, cause)) = PRIORITY.into_iter().find(|(bit, _)| m_pending & bit != 0)
-                {
-                    return Some(cause);
-                }
+            if let Some(top) = candidates.top_m() {
+                return Some(top.cause);
             }
         }
         if self.state.privilege == PrivilegeMode::Machine {
             return None;
         }
-        let hypervisor = self.state.csr.hypervisor();
+        let hypervisor = csr.hypervisor();
         let v = hypervisor && self.state.virtualized;
-        let hideleg = if hypervisor {
-            self.state.csr.hideleg()
-        } else {
-            0
-        };
         // Per Privileged Spec §18.5.1, select by target privilege first (M -> HS -> VS),
         // then interrupt priority within that target privilege. HS-level interrupts are
         // always globally enabled while V=1, and include non-hideleg virtual interrupts.
         let hs_enabled = v
             || match self.state.privilege {
-                PrivilegeMode::Supervisor => {
-                    (self.state.csr.mstatus() & crate::csr::mstatus::SIE) != 0
-                }
+                PrivilegeMode::Supervisor => (csr.mstatus() & crate::csr::mstatus::SIE) != 0,
                 PrivilegeMode::User => true,
                 PrivilegeMode::Machine => false,
             };
         if hs_enabled {
-            let hs_pending = mip_mie & mideleg & !hideleg;
-            if hs_pending != 0 {
-                return PRIORITY
-                    .into_iter()
-                    .find(|(bit, _)| hs_pending & bit != 0)
-                    .map(|(_, cause)| cause);
+            if let Some(top) = candidates.top_s() {
+                return Some(top.cause);
             }
         }
         if v {
             let vs_enabled = match self.state.privilege {
-                PrivilegeMode::Supervisor => {
-                    (self.state.csr.vsstatus() & crate::csr::mstatus::SIE) != 0
-                }
+                PrivilegeMode::Supervisor => (csr.vsstatus() & crate::csr::mstatus::SIE) != 0,
                 PrivilegeMode::User => true,
                 PrivilegeMode::Machine => false,
             };
             if vs_enabled {
-                let vs_pending = mip_mie & mideleg & hideleg;
-                if vs_pending != 0 {
-                    return PRIORITY
-                        .into_iter()
-                        .find(|(bit, _)| vs_pending & bit != 0)
-                        .map(|(_, cause)| cause);
+                if let Some(top) = candidates.top_vs() {
+                    return Some(top.cause);
                 }
             }
         }
@@ -833,7 +905,7 @@ impl RiscvCore {
         self.emit_verbose_step_log(plan.pc_before, next_pc, plan.instruction);
 
         if plan.allow_wfi_wait && plan.instruction == 0x1050_0073 && !debugging {
-            let wake = self.state.csr.mip() & self.state.csr.mie() != 0;
+            let wake = self.any_top_pending();
             self.wfi_wait = !wake;
         }
 

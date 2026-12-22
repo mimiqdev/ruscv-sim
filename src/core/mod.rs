@@ -123,9 +123,9 @@ pub struct RiscvCore {
     pub(in crate::core) base_addr: u64,
     /// Verbose output flag
     pub(in crate::core) verbose: bool,
-    /// A legal WFI has retired and `mip & mie` was zero at that sample.
-    /// Privileged specification 20250508 §3.3.3. The next pre-fetch sample
-    /// is the wake check.
+    /// A legal WFI has retired and no top interrupt candidate was pending at
+    /// that sample. Privileged specification 20250508 §3.3.3. The next
+    /// pre-fetch sample is the wake check.
     pub(in crate::core) wfi_wait: bool,
     pub(in crate::core) debug: debug_mode::HartDebug,
     /// Program-buffer opcode being executed in Debug Mode. While set, the
@@ -304,6 +304,10 @@ mod stateen_sscofpmf_tests;
 #[cfg(test)]
 #[path = "hypervisor_tests.rs"]
 mod hypervisor_tests;
+
+#[cfg(test)]
+#[path = "interrupt_selection_tests.rs"]
+mod interrupt_selection_tests;
 
 pub(in crate::core) enum ExtStoreTracking {
     /// All spans lay inside native RAM and were precisely tracked against TLB and block cache.

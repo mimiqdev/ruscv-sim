@@ -35,8 +35,7 @@ impl Installed {
         if core.haltreq() {
             return true;
         }
-        let csr = &core.state().csr;
-        (csr.mip() & csr.mie()) != 0
+        core.any_top_pending()
     }
 
     #[inline]
