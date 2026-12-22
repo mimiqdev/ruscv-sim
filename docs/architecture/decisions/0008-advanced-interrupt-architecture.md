@@ -80,15 +80,28 @@ A **deposit** is the triple (Hart, file, identity).
 
 1. A 32-bit aligned write reaches a doorbell page. The writer is a Hart store, an APLIC forward, or a debugger SBA write.
 2. The Platform checks the access and the identity, then records the deposit in a per-file pending-deposit bitset. The set is bounded by the number of identities, so it cannot overflow.
-3. After the turn's Platform effects commit and before the turn result is returned, the Machine ORs every deposit into the target Hart's `eip` and clears the bitsets.
+3. The Machine performs a **deposit transfer**: it ORs every deposit into the target Hart's `eip` and clears the bitsets. One Machine function does this, and nothing else moves deposits.
+
+The transfer runs immediately after every Platform call that can create a deposit, before any Hart samples interrupts and before control returns to the caller:
+
+| Path | Transfer point |
+| --- | --- |
+| Single step, SMP slice turn | After the turn's Platform effects commit, before the turn result is returned |
+| Fast batch | None needed inside a batch. The MMIO instruction that ends it runs as a single step |
+| Host UART, `set_external_irq`, and `fromhost` admission | Directly after the Platform call, **before** any fallible step such as writing the replay record |
+| Replay admission | After all inputs due at that tick are admitted, before due device events |
+| `on_time` device events, including those reached by a WFI idle jump | After the event pass, before the wake check |
+| Debugger SBA write | After the access completes, before the DMI transaction returns |
+| Program-buffer instruction | After each instruction, so a following `*topei` read in the same buffer sees it |
+| Warm reset and `ndmreset` | None. Outstanding deposits are **discarded**, then files are reset |
+
+A transfer cannot fail and does not advance time.
 
 Required properties:
 
 - **Visibility.** A deposit is visible to its target at the target's next sampling boundary, including when the writer and the target are the same Hart. No instruction runs between the write and the deposit becoming visible. The AIA permits a delay here; this ADR chooses none, so that behavior is deterministic.
 - **Delivery to every Hart.** Files belonging to a `Parked`, waiting, or debug-halted Hart accept deposits. A deposit alone does not change a Hart's lifecycle.
 - **Merging is architectural.** Two MSIs with one identity before a claim are one pending bit under the AIA. ADR-0004 §6.1's rule against collapsing edge tokens does not apply to MSI deposits.
-- **Inputs admitted between turns.** `set_external_irq`, UART input, replay admission, and `on_time` device events can cause an APLIC to forward. They use the same transfer, and it completes before any Hart samples.
-- **Fast batches.** Doorbells are MMIO, so a store to one already leaves the fast path. No deposit can arise inside a batch.
 
 ### 4.3 Doorbell rules
 
@@ -187,19 +200,51 @@ All of the following must use the three functions:
 - `mtopi`, `stopi`, and `vstopi` reads;
 - trap acceptance, as above;
 - WFI wake: any of the three is not empty. This replaces the `mip & mie` rule in ADR-0004's Milestone 6 amendment, and equals it when AIA is off;
-- fast-batch admission, `wfi_wake_pending`, and the SMP wait checks.
+- fast-batch admission and the Machine wait checks.
 
-With AIA off, the three functions must return exactly what the current code computes. The existing tests must pass unmodified.
+These are all the current sites:
+
+| Site | Current test |
+| --- | --- |
+| `RiscvCore` turn entry while waiting, and WFI execution ([`src/core/exec.rs`](../../../src/core/exec.rs)) | `mip & mie` |
+| `accepted_interrupt` ([`src/core/exec.rs`](../../../src/core/exec.rs)) and its three fast-path callers ([`src/core/fast.rs`](../../../src/core/fast.rs)) | Fixed priority list |
+| `wfi_wake_pending` and the post-jump check in `settle_wait` ([`src/machine/turn.rs`](../../../src/machine/turn.rs)); the native executor calls the first | `mip & mie` |
+| `hart_wfi_can_wake` ([`src/machine/smp.rs`](../../../src/machine/smp.rs)), called by the SMP scheduler and [`src/machine/mod.rs`](../../../src/machine/mod.rs) | `mip & mie` |
+
+After the refactor, no interrupt decision outside the three functions may combine `mip` with `mie`. CSR views and the timer-lookahead tests of individual `mie` bits are not interrupt decisions.
+
+With AIA off, the three functions must return exactly what the current code computes, with `H` and `Sscofpmf` each on and off. The existing tests must pass unmodified.
 
 ### 6.2 Changes to interrupt state
 
 - **`mip.MEIP` and `mip.SEIP`** come from the Hart's own files when an IMSIC is present, and from the APLIC lines in direct mode. The software-writable `SEIP` bit keeps its current behavior while `mvien[9] = 0`.
-- **Guest external interrupts.** When `GEILEN > 0`: `hgeip` reports one bit per guest file. `hgeie` bits `GEILEN:1` are writable. `hstatus.VGEIN` holds `0..=GEILEN`. `SGEIP` (bit 12) is set when `hgeip & hgeie` is not zero. `mideleg[12]` is read-only one.
-- **`VSEIP`** becomes `hvip.VSEIP OR hgeip[VGEIN]`. ADR-0004's Milestone 6 amendment derives it from `hvip` alone, which remains true for `GEILEN = 0`.
+- **Guest external interrupts.** These follow the `H` chapter of the Privileged specification, which defines `SGEIP` and `SGEIE` as bit 12 of `mip`/`hip` and `mie`/`hie`:
+
+  | State | `GEILEN > 0` | `GEILEN = 0` (as today) |
+  | --- | --- | --- |
+  | `hgeip` | Bit `i` is guest file `i`'s interrupt signal, for `1..=GEILEN`. Read-only | Zero |
+  | `hgeie` | Bits `GEILEN:1` writable | Zero |
+  | `hstatus.VGEIN` | Holds `0..=GEILEN`. A larger value written is stored as `0` | Zero |
+  | `mip.SGEIP`, `hip.SGEIP` | One when `hgeip & hgeie` is not zero. Read-only | Zero |
+  | `mie.SGEIE`, `hie.SGEIE` | One writable bit, aliased | Zero |
+  | `mideleg[12]` | Read-only one | Zero |
+  | `hideleg[12]` | Zero, so SGEI is only ever a `top(S)` candidate | Zero |
+
+- **`VSEIP`** becomes `hvip.VSEIP OR hgeip[VGEIN]`, where the second term is zero when `VGEIN = 0`. It does not depend on `hgeie`. ADR-0004's Milestone 6 amendment derives it from `hvip` alone, which remains true for `GEILEN = 0`.
+- **`mvien`/`mvip` transitions:**
+
+  | Bit | `mvien` bit = 0 | `mvien` bit = 1 | On a change of the `mvien` bit |
+  | --- | --- | --- | --- |
+  | 1 (SSI) | `mvip[1]` aliases `mip.SSIP` | `mvip[1]` is separate storage | The separate storage and the separate `sie` bit keep their last stored values |
+  | 9 (SEI) | `mvip[9]` is the software-writable `SEIP` bit and is ORed into `mip.SEIP` | `mvip[9]` is the same storage, no longer part of `mip.SEIP`, which becomes read-only and shows only the controller signal | `mvip[9]` does not change |
+  | 13 (LCOFI) | `mvip[13]` is stored but not visible in `sip` | Visible in `sip` when `mideleg[13] = 0` | `mvip[13]` does not change |
+
+  `mvip[5]` aliases `mip.STIP` while that bit is writable, and is read-only zero while `menvcfg.STCE = 1`. `hvien[13]` and `hvip[13]` behave like the bit-13 row, one level down.
 - **Default priority** inserts `SGEI (12)` between `STI (5)` and `VSEI (10)`.
 - **`hvictl`** affects only `vstopi`, VS trap selection, and the instructions the AIA says must trap when `VTI = 1`.
 - **Timer lookahead.** WFI idle jumps and batch caps may stop at a timer compare that turns out not to wake the Hart, for example `vstimecmp` while `VTI = 1`. They must not loop there.
 - **`stateen`.** `mstateen0` and `hstateen0` gain bits 58 (IMSIC), 59 (AIA), and 60 (CSRIND) when both `Smstateen` and AIA are enabled. Bit 58 exists only with an IMSIC.
+- **Exception precedence** for an AIA CSR access, first match wins: (1) the CSR does not exist or the privilege is too low, by the existing rules; (2) an `mstateen0` bit denies it: illegal instruction; (3) an `hstateen0` bit denies it at `V = 1`: virtual instruction; (4) `mvien[9] = 1` denies S-mode access to the S-level file: illegal instruction; (5) an absent or invalid file, or an inaccessible select value, per the §7 table; (6) `hvictl.VTI = 1` denies it: virtual instruction. For `stimecmp` from VS-mode, the existing counter-enable and `STCE` checks come before (6). A faulting access has no side effect, including on a claim.
 
 ### 6.3 Fast path
 
@@ -240,7 +285,7 @@ The Milestone 6 argument for `V = 1` batches relies on masking and pending input
 ## 8. Checkpoint, replay, and observability (D7)
 
 - **Classification.** The new CSRs, every interrupt file, and all APLIC state, including the previous rectified inputs, are captured. The deposit bitsets are transient. They must be empty at an eligible boundary, and the checkpoint asserts this next to the ADR-0007 §4 conditions. The exhaustive destructuring rule of ADR-0007 §3.1 applies to every new struct.
-- **Format.** AIA state goes in new sections: one per Hart, plus one for the APLIC, which takes the place of the PLIC section. The configuration record gains an AIA entry that is **omitted** when AIA is off. The container version and the schema versions of existing sections do not change. A checkpoint taken without AIA is therefore byte-identical to a Milestone 9 checkpoint, and existing files still restore. An older build rejects an AIA checkpoint through its existing unknown-field check.
+- **Format.** AIA state goes in new sections: one per Hart, plus one for the APLIC, which takes the place of the PLIC section. The configuration record gains one optional AIA entry, last in field order. It is **omitted** from the JSON when AIA is off, not written as `null`, and a missing entry reads as AIA off. Existing fields keep their names and order. The container version and the schema versions of existing sections do not change. A checkpoint taken without AIA is therefore byte-identical to a Milestone 9 checkpoint, and existing files still restore. An older build rejects an AIA checkpoint through its existing unknown-field check.
 - **Replay.** The replay header gains the same omitted-when-off entry. No new host input kind is needed.
 - **Trace.** With `--trace-mmio`, each APLIC-forwarded MSI emits one record with no initiating Hart. The real-OS checks in §10 use these records and the doorbell-write records to prove which file received an interrupt.
 - **Debugger.** Reading a `*topei` CSR through an abstract command does not claim. Writing it does, as for any CSR write.
