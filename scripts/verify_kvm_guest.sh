@@ -192,7 +192,6 @@ def require(cond: bool, msg: str) -> None:
         raise VerifyError(msg)
 
 def verify_aia_trace(trace_path: str | None, aia_guests: int) -> tuple[int, int, int, int]:
-    require(aia_guests >= 1, f"AIA KVM guest-file count {aia_guests} is not a hardware guest-file configuration (need 1..=7; 0 is KVM software/swfile fallback)")
     require(bool(trace_path), "AIA KVM validation requires --validate-trace <trace.jsonl>")
     path = pathlib.Path(trace_path)
     require(path.is_file(), f"trace file not found: {trace_path}")
@@ -452,10 +451,6 @@ def verify_lines(
 
     aia_host_idx = None
     if aia_mode == "aplic-imsic":
-        require(
-            aia_guests >= 1,
-            f"AIA KVM verification requires hardware guest files (--aia-guests 1..=7), got {aia_guests}; 0 is KVM software/swfile fallback",
-        )
         aia_host_idx = find_unique_index(
             lambda l: bool(re.fullmatch(r"kvm \[\d+\]: AIA available with \d+ guest external interrupts", l)),
             "missing or duplicate host KVM 'AIA available with N guest external interrupts' line",
@@ -463,6 +458,11 @@ def verify_lines(
         aia_count_match = re.fullmatch(r"kvm \[\d+\]: AIA available with (\d+) guest external interrupts", lines[aia_host_idx])
         require(bool(aia_count_match), f"malformed host KVM AIA line: {lines[aia_host_idx]!r}")
         reported = int(aia_count_match.group(1))
+        # Judge the run by what KVM reported, never by the requested count.
+        require(
+            reported >= 1,
+            "host KVM reports 0 hardware guest external interrupts: KVM is using its software (swfile) fallback",
+        )
         require(
             reported == aia_guests,
             f"host KVM reports {reported} hardware guest external interrupts, expected --aia-guests {aia_guests}",

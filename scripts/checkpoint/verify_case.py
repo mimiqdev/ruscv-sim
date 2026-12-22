@@ -263,7 +263,9 @@ def verify_aia_restore_work(trace_path: pathlib.Path, header: dict) -> dict[str,
     }
 
 
-def verify_guest_file_trace(trace_path: pathlib.Path, header: dict, guests: int) -> dict[str, int]:
+def count_guest_file_writes(
+    trace_path: pathlib.Path, header: dict, guests: int, phase: str
+) -> int:
     records = read_trace(trace_path)
     config = header.get("effective_config", {})
     num_harts = int(config.get("num_harts", 0))
@@ -296,9 +298,9 @@ def verify_guest_file_trace(trace_path: pathlib.Path, header: dict, guests: int)
             writes.append((hart, g, value))
     require(
         writes,
-        "restored AIA KVM run traced no successful MSI write to an implemented guest interrupt-file page",
+        f"AIA KVM run traced no successful MSI write to an implemented guest interrupt-file page {phase}",
     )
-    return {"guest_file_writes": len(writes)}
+    return len(writes)
 
 
 def run_sim(
@@ -552,9 +554,16 @@ def main() -> int:
         restore_work = verify_aia_restore_work(trace_restore, header)
     guest_file_trace = None
     if args.require_guest_file_trace is not None:
-        guest_file_trace = verify_guest_file_trace(
-            trace_restore, header, args.require_guest_file_trace
-        )
+        # Writes on both sides prove the guest file was in use when it was saved.
+        guests = args.require_guest_file_trace
+        guest_file_trace = {
+            "before_checkpoint": count_guest_file_writes(
+                trace_ckpt, header, guests, "before the checkpoint"
+            ),
+            "after_restore": count_guest_file_writes(
+                trace_restore, header, guests, "after the restore"
+            ),
+        }
 
     result = {
         "name": args.name,
@@ -614,7 +623,8 @@ def main() -> int:
         )
     if guest_file_trace is not None:
         print(
-            f"    AIA KVM guest-file MSIs after restore: {guest_file_trace['guest_file_writes']}"
+            f"    AIA KVM guest-file MSIs: {guest_file_trace['before_checkpoint']} before checkpoint, "
+            f"{guest_file_trace['after_restore']} after restore"
         )
     return 0
 

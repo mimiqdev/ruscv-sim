@@ -863,7 +863,9 @@ PY
         echo "$DTC_ERR" >&2
         exit 1
     fi
-    KVM_AIA_CHECKPOINT_VTIME="${RUSCV_KVM_AIA_CHECKPOINT_VTIME:-310000000}"
+    # Inside the guest run, after the guest file has taken interrupts and with
+    # more to come. verify_case.py checks both sides.
+    KVM_AIA_CHECKPOINT_VTIME="${RUSCV_KVM_AIA_CHECKPOINT_VTIME:-480000000}"
     python3 "$REPO_ROOT/scripts/checkpoint/verify_case.py" \
         --name "kvm-aia-guest-v1-linux612" \
         --sim "$SIM_BIN" \

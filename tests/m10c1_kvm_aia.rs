@@ -243,7 +243,10 @@ fn validator_rejects_zero_and_mismatched_guest_file_counts() {
         "software fallback guest-file count 0 was accepted"
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("hardware guest files"), "{stderr}");
+    assert!(
+        stderr.contains("reports 0 hardware guest external interrupts"),
+        "{stderr}"
+    );
 
     // Host reports a different hardware count than requested.
     let out = validate(&dir, "1", &log_two, Some(&trace_two));
