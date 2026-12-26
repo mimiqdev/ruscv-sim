@@ -985,6 +985,131 @@ fn rva23_zfa_and_zfhmin_fp_parity_fs_dirty_and_isolation() {
 }
 
 #[test]
+fn zfa_claims_only_sd_leaves_hq_unclaimed_and_collision_free() {
+    use ruscv_sim::ext::{
+        zfa_extension, CompositionRoute, ContextStatusClass, EncodingClaim, ExtensionClass,
+        ExtensionDescriptor, ExtensionExecError, ExtensionExecOutcome, ExtensionHost, ExtensionId,
+        ExtensionInstruction, ExtensionRegistry, IsaExtension, TransactionBudget,
+    };
+
+    let zfa = zfa_extension();
+    let claims = &zfa.descriptor().encodings;
+    let is_claimed = |word: u32| claims.iter().any(|c| c.matches(word));
+
+    // All fmt-parameterized Zfa ops match fmt=0 (.S) and fmt=1 (.D), never fmt=2 (.H) or fmt=3 (.Q).
+    for (name, base_fmt0) in [
+        ("fli", enc_r(0x78, 1, 16, 0, 1, 0x53)),
+        ("fminm", enc_r(0x14, 2, 1, 2, 3, 0x53)),
+        ("fmaxm", enc_r(0x14, 2, 1, 3, 3, 0x53)),
+        ("fround", enc_r(0x20, 4, 1, 0, 3, 0x53)),
+        ("froundnx", enc_r(0x20, 5, 1, 0, 3, 0x53)),
+        ("fleq", enc_r(0x50, 2, 1, 4, 3, 0x53)),
+        ("fltq", enc_r(0x50, 2, 1, 5, 3, 0x53)),
+    ] {
+        assert!(is_claimed(base_fmt0), "{name}.s (fmt=0) must be claimed");
+        assert!(
+            is_claimed(base_fmt0 | (1 << 25)),
+            "{name}.d (fmt=1) must be claimed"
+        );
+        assert!(
+            !is_claimed(base_fmt0 | (2 << 25)),
+            "{name}.h (fmt=2) must NOT be claimed"
+        );
+        assert!(
+            !is_claimed(base_fmt0 | (3 << 25)),
+            "{name}.q (fmt=3) must NOT be claimed"
+        );
+    }
+
+    // fcvtmod.w.d is strictly fmt=1 (.D).
+    let fcvtmod_d = enc_r(0x61, 8, 1, 1, 3, 0x53);
+    assert!(is_claimed(fcvtmod_d));
+    assert!(!is_claimed(fcvtmod_d & !(3 << 25)));
+    assert!(!is_claimed((fcvtmod_d & !(3 << 25)) | (2 << 25)));
+    assert!(!is_claimed((fcvtmod_d & !(3 << 25)) | (3 << 25)));
+
+    // Dummy Zfh/Q peer claiming fmt=2 (.H) and fmt=3 (.Q) registers alongside Zfa with no collision.
+    #[derive(Debug)]
+    struct DummyHq(ExtensionDescriptor);
+    impl IsaExtension for DummyHq {
+        fn descriptor(&self) -> &ExtensionDescriptor {
+            &self.0
+        }
+        fn execute(
+            &self,
+            _: ExtensionInstruction,
+            _: &mut dyn ExtensionHost,
+        ) -> Result<ExtensionExecOutcome, ExtensionExecError> {
+            Ok(ExtensionExecOutcome::default())
+        }
+    }
+    let hq = Arc::new(DummyHq(ExtensionDescriptor {
+        id: ExtensionId::new("dummy-hq", "1.0"),
+        class: ExtensionClass::StandardOrDraft {
+            spec_name: "ZfhQ".into(),
+            spec_version: "1.0".into(),
+            ratified: true,
+            misa_bit: None,
+        },
+        encodings: vec![
+            EncodingClaim::new_32(0xFFF0_707F, 0xF410_0053), // fli.h
+            EncodingClaim::new_32(0xFE00_707F, 0x2C00_2053), // fminm.h
+            EncodingClaim::new_32(0xFE00_707F, 0x2E00_2053), // fminm.q
+            EncodingClaim::new_32(0xFE00_707F, 0x2C00_3053), // fmaxm.h
+            EncodingClaim::new_32(0xFE00_707F, 0x2E00_3053), // fmaxm.q
+            EncodingClaim::new_32(0xFFF0_007F, 0x4440_0053), // fround.h
+            EncodingClaim::new_32(0xFFF0_007F, 0x4650_0053), // froundnx.q
+            EncodingClaim::new_32(0xFE00_707F, 0xA400_4053), // fleq.h
+            EncodingClaim::new_32(0xFE00_707F, 0xA600_5053), // fltq.q
+        ],
+        csrs: Vec::new(),
+        has_state: false,
+        context_status: ContextStatusClass::None,
+        program_buffer_eligible: true,
+        budget: TransactionBudget::ZERO,
+    }));
+    ExtensionRegistry::build(
+        IsaProfile::Rv64imafdc,
+        CompositionRoute::Bounded,
+        vec![zfa, hq],
+    )
+    .expect("Zfa (.S/.D) must compose collision-free with fmt=2/3 (.H/.Q) claims");
+
+    // Unclaimed fmt=2 (.H) and fmt=3 (.Q) encodings trap IllegalInstruction on Rva23Scalar.
+    for (insn, label) in [
+        (enc_r(0x16, 2, 1, 2, 3, 0x53), "fminm.h"),
+        (enc_r(0x17, 2, 1, 2, 3, 0x53), "fminm.q"),
+        (enc_r(0x52, 2, 1, 4, 3, 0x53), "fleq.h"),
+        (enc_r(0x53, 2, 1, 5, 3, 0x53), "fltq.q"),
+    ] {
+        let mut t = Vec::new();
+        emit_li64(&mut t, 1, BASE + 0x100);
+        t.push(csrrw(0, CSR_MTVEC, 1));
+        emit_li64(&mut t, 2, 0x2000);
+        t.push(csrrw(0, CSR_MSTATUS, 2));
+        t.push(insn);
+        emit_exit(&mut t, 0xFF);
+        while t.len() * 4 < 0x100 {
+            t.push(0x0000_0013);
+        }
+        t.push(csrrs(10, CSR_MCAUSE, 0));
+        emit_expect_eq(&mut t, 10, 2, 1);
+        emit_exit(&mut t, 1);
+
+        let (stop, _) = run_raw(
+            &build_raw_words(&t),
+            IsaProfile::Rva23Scalar,
+            false,
+            Transport::Native,
+            false,
+            0,
+            0x10000,
+        );
+        assert_eq!(stop, 1, "{label} must trap IllegalInstruction");
+    }
+}
+
+#[test]
 fn rva23_zicbom_zicboz_zicbop_warl_privileges_sv39_and_coherence() {
     // Part 1: M-mode WARL, cbo.zero 64B alignment + LR/SC invalidation, prefetch non-faulting,
     // and MMIO cbo.zero / cbo.flush StoreAccessFault with tval = original rs1.

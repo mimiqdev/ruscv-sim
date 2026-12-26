@@ -459,6 +459,19 @@ const fn ranges_overlap(a_start: u8, a_len: u8, b_start: u8, b_len: u8) -> bool 
 }
 
 #[inline]
+fn validate_source_eew_overlaps(sources: &[(u8, u8, u16)]) -> Result<(), ExtensionExecError> {
+    for i in 0..sources.len() {
+        let (reg_a, span_a, eew_a) = sources[i];
+        for &(reg_b, span_b, eew_b) in &sources[i + 1..] {
+            if eew_a != eew_b && ranges_overlap(reg_a, span_a, reg_b, span_b) {
+                return Err(ExtensionExecError::illegal_instruction());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
 const fn span_from_emul8(emul_8: u8) -> u8 {
     let s = emul_8 / 8;
     if s == 0 {
@@ -515,10 +528,20 @@ fn decode_and_validate(raw: u32, state: &RvvState) -> Result<DecodedInstr, Exten
     let base_span = span_from_emul8(lmul_8);
     let is_vec_src1 = src1 == Src1Kind::Vec;
     let mut ext_src_sew = 0u16;
+    let mut sources: [(u8, u8, u16); 4] = [(0, 0, 0); 4];
+    let mut num_sources = 0usize;
+    let mut push_src = |reg: u8, span: u8, eew: u16| {
+        sources[num_sources] = (reg, span, eew);
+        num_sources += 1;
+    };
+    if !vm {
+        push_src(0, 1, 1);
+    }
 
     match op {
         IntAluOp::Single(single) => {
-            if matches!(single, SingleOp::VmergeOrVmv) && vm && vs2 != 0 {
+            let has_vs2 = !(matches!(single, SingleOp::VmergeOrVmv) && vm);
+            if !has_vs2 && vs2 != 0 {
                 return Err(ExtensionExecError::illegal_instruction());
             }
             if !vm && vd == 0 {
@@ -529,6 +552,18 @@ fn decode_and_validate(raw: u32, state: &RvvState) -> Result<DecodedInstr, Exten
             }
             if is_vec_src1 && !vs1_or_imm.is_multiple_of(base_span) {
                 return Err(ExtensionExecError::illegal_instruction());
+            }
+            if has_vs2 {
+                push_src(vs2, base_span, sew_bits);
+            }
+            if is_vec_src1 {
+                push_src(vs1_or_imm, base_span, sew_bits);
+            }
+            if matches!(
+                single,
+                SingleOp::Vmadd | SingleOp::Vnmsub | SingleOp::Vmacc | SingleOp::Vnmsac
+            ) {
+                push_src(vd, base_span, sew_bits);
             }
         }
         IntAluOp::Carry(carry) => {
@@ -557,6 +592,10 @@ fn decode_and_validate(raw: u32, state: &RvvState) -> Result<DecodedInstr, Exten
                     return Err(ExtensionExecError::illegal_instruction());
                 }
             }
+            push_src(vs2, base_span, sew_bits);
+            if is_vec_src1 {
+                push_src(vs1_or_imm, base_span, sew_bits);
+            }
         }
         IntAluOp::Cmp(_) => {
             // Compares write 1-bit mask destination (`vd == 0` is legal even when `vm == 0`).
@@ -569,6 +608,10 @@ fn decode_and_validate(raw: u32, state: &RvvState) -> Result<DecodedInstr, Exten
                 || (is_vec_src1 && ranges_overlap(vd, 1, vs1_or_imm, base_span) && vd != vs1_or_imm)
             {
                 return Err(ExtensionExecError::illegal_instruction());
+            }
+            push_src(vs2, base_span, sew_bits);
+            if is_vec_src1 {
+                push_src(vs1_or_imm, base_span, sew_bits);
             }
         }
         IntAluOp::Narrow(_) => {
@@ -588,6 +631,10 @@ fn decode_and_validate(raw: u32, state: &RvvState) -> Result<DecodedInstr, Exten
             // RVV 1.0 §5.2: `EEW_dest < EEW_vs2` overlap allowed only at lowest-numbered part (`vd == vs2`).
             if ranges_overlap(vd, base_span, vs2, wide_span) && vd != vs2 {
                 return Err(ExtensionExecError::illegal_instruction());
+            }
+            push_src(vs2, wide_span, sew_bits * 2);
+            if is_vec_src1 {
+                push_src(vs1_or_imm, base_span, sew_bits);
             }
         }
         IntAluOp::Ext { factor, .. } => {
@@ -613,6 +660,7 @@ fn decode_and_validate(raw: u32, state: &RvvState) -> Result<DecodedInstr, Exten
             {
                 return Err(ExtensionExecError::illegal_instruction());
             }
+            push_src(vs2, src_span, ext_src_sew);
         }
         IntAluOp::Widen(wop) => {
             if sew_bits > 32 || lmul_8 > 32 {
@@ -626,6 +674,10 @@ fn decode_and_validate(raw: u32, state: &RvvState) -> Result<DecodedInstr, Exten
                 wop,
                 WidenOp::VwadduWv | WidenOp::VwaddWv | WidenOp::VwsubuWv | WidenOp::VwsubWv
             );
+            let is_widen_mac = matches!(
+                wop,
+                WidenOp::Vwmaccu | WidenOp::Vwmacc | WidenOp::Vwmaccus | WidenOp::Vwmaccsu
+            );
             let vs2_span = if is_wv_vs2 { wide_span } else { base_span };
             if !vd.is_multiple_of(wide_span)
                 || !vs2.is_multiple_of(vs2_span)
@@ -633,22 +685,40 @@ fn decode_and_validate(raw: u32, state: &RvvState) -> Result<DecodedInstr, Exten
             {
                 return Err(ExtensionExecError::illegal_instruction());
             }
-            // RVV 1.0 §5.2: widening `vd` cannot overlap narrow source unless `EMUL_src >= 1`
-            // and the overlap is in the highest-numbered part of `vd`.
-            if !is_wv_vs2
-                && ranges_overlap(vd, wide_span, vs2, base_span)
-                && !(lmul_8 >= 8 && (vd + wide_span) == (vs2 + base_span))
-            {
-                return Err(ExtensionExecError::illegal_instruction());
+            if is_widen_mac {
+                // In widening MACs, `vd` is also a source operand at `EEW = 2*SEW`,
+                // while `vs2`/`vs1` have `EEW = SEW`, so `vd` cannot overlap them.
+                push_src(vd, wide_span, sew_bits * 2);
+            } else {
+                // RVV 1.0 §5.2: widening `vd` cannot overlap narrow source unless `EMUL_src >= 1`
+                // and the overlap is in the highest-numbered part of `vd`.
+                if !is_wv_vs2
+                    && ranges_overlap(vd, wide_span, vs2, base_span)
+                    && !(lmul_8 >= 8 && (vd + wide_span) == (vs2 + base_span))
+                {
+                    return Err(ExtensionExecError::illegal_instruction());
+                }
+                if is_vec_src1
+                    && ranges_overlap(vd, wide_span, vs1_or_imm, base_span)
+                    && !(lmul_8 >= 8 && (vd + wide_span) == (vs1_or_imm + base_span))
+                {
+                    return Err(ExtensionExecError::illegal_instruction());
+                }
             }
-            if is_vec_src1
-                && ranges_overlap(vd, wide_span, vs1_or_imm, base_span)
-                && !(lmul_8 >= 8 && (vd + wide_span) == (vs1_or_imm + base_span))
-            {
-                return Err(ExtensionExecError::illegal_instruction());
+            push_src(
+                vs2,
+                vs2_span,
+                if is_wv_vs2 { sew_bits * 2 } else { sew_bits },
+            );
+            if is_vec_src1 {
+                push_src(vs1_or_imm, base_span, sew_bits);
             }
         }
     }
+
+    // RVV 1.0 §5.2: no vector register may be read as source operands at two distinct EEWs
+    // (including the implicit EEW=1 mask source `v0` when `vm == 0`).
+    validate_source_eew_overlaps(&sources[..num_sources])?;
 
     Ok(DecodedInstr {
         op,

@@ -925,13 +925,19 @@ fn fp_compares_qnan_vs_snan_merge_moves_and_slides() {
     ); // vfslide1down (vd == vs2)
     assert_eq!(read_u32_slice(&ram, 0x2090, 1), vec![CANONICAL_NAN_F32]); // vfmv.s.f unboxed
 
-    // Verify vfmv.s.f respects vstart < vl vs vstart >= vl, and vfmv.f.s clears vstart
+    // Verify vfmv.s.f skips elem 0 for any vstart > 0 (RVV 1.0 §16.2), writes only for
+    // vstart == 0 && vl > 0, does not dirty VS for vstart == 0 && vl == 0, and vfmv.f.s clears vstart.
     let code_mv = vec![
         enc_vsetvli(0, 10, vtype_bits(false, false, 2, 0)),
         enc_vle(1, 11, WIDTH_32),
-        enc_opv(0x10, true, 0, 2, FUNCT3_OPFVF, 1), // vfmv.s.f v1, f2 (vstart = 1 < vl=4 -> writes!)
-        enc_opv(0x10, true, 0, 3, FUNCT3_OPFVF, 1), // vfmv.s.f v1, f3 (vstart = 4 >= vl=4 -> no write!)
-        enc_opv(0x10, true, 1, 0, FUNCT3_OPFVV, 4), // vfmv.f.s f4, v1 (vstart = 2 -> clears vstart!)
+        enc_opv(0x10, true, 0, 2, FUNCT3_OPFVF, 1), // vfmv.s.f v1, f2 (vstart = 1 < vl=4 -> NO write!)
+        enc_opv(0x10, true, 0, 3, FUNCT3_OPFVF, 1), // vfmv.s.f v1, f3 (vstart = 4 >= vl=4 -> NO write!)
+        enc_opv(0x10, true, 1, 0, FUNCT3_OPFVV, 4), // vfmv.f.s f4, v1 (vstart = 2 -> clears vstart, reads 1.0!)
+        enc_opv(0x10, true, 0, 2, FUNCT3_OPFVF, 1), // vfmv.s.f v1, f2 (vstart = 0, vl=4 -> writes 9.0!)
+        enc_opv(0x10, true, 1, 0, FUNCT3_OPFVV, 5), // vfmv.f.s f5, v1 -> reads 9.0
+        (0b11 << 30) | ((vtype_bits(false, false, 2, 0) & 0x3FF) << 20) | (0b111 << 12) | 0x57, // vsetivli x0, 0 -> vl = 0
+        enc_opv(0x10, true, 0, 3, FUNCT3_OPFVF, 1), // vfmv.s.f v1, f3 (vstart = 0, vl=0 -> NO write, VS clean!)
+        enc_opv(0x10, true, 1, 0, FUNCT3_OPFVV, 6), // vfmv.f.s f6, v1 -> still reads 9.0
     ];
     let (mut core_mv, ram_mv) = setup_core(
         &code_mv,
@@ -957,8 +963,14 @@ fn fp_compares_qnan_vs_snan_merge_moves_and_slides() {
     step_n(&mut core_mv, 2);
 
     write_vstart(&mut core_mv, 1);
+    set_mstatus_fs_vs(&mut core_mv, mstatus::FS_INITIAL, mstatus::VS_INITIAL);
     step_n(&mut core_mv, 1);
     assert_eq!(read_vstart(&core_mv), 0);
+    assert_eq!(
+        mstatus_vs(&core_mv),
+        mstatus::VS_DIRTY,
+        "vfmv.s.f vstart=1 must dirty mstatus.VS when resetting vstart"
+    );
 
     write_vstart(&mut core_mv, 4);
     set_mstatus_fs_vs(&mut core_mv, mstatus::FS_INITIAL, mstatus::VS_INITIAL);
@@ -974,6 +986,28 @@ fn fp_compares_qnan_vs_snan_merge_moves_and_slides() {
     assert_eq!(mstatus_fs(&core_mv), mstatus::FS_DIRTY);
     assert_eq!(
         core_mv.state().fpr.read(4).bits(),
+        NAN_BOX_MASK | u64::from(1.0f32.to_bits()),
+        "vfmv.s.f with 0 < vstart < vl must NOT overwrite v1[0]"
+    );
+
+    // Positive control: vstart == 0, vl == 4 writes v1[0] = 9.0 and dirties VS.
+    set_mstatus_fs_vs(&mut core_mv, mstatus::FS_INITIAL, mstatus::VS_INITIAL);
+    step_n(&mut core_mv, 1);
+    assert_eq!(mstatus_vs(&core_mv), mstatus::VS_DIRTY);
+    step_n(&mut core_mv, 1);
+    assert_eq!(
+        core_mv.state().fpr.read(5).bits(),
+        NAN_BOX_MASK | u64::from(9.0f32.to_bits())
+    );
+
+    // Positive control: vstart == 0, vl == 0 leaves v1[0] = 9.0 and VS Clean.
+    step_n(&mut core_mv, 1); // vsetvli vl=0
+    set_mstatus_fs_vs(&mut core_mv, mstatus::FS_INITIAL, mstatus::VS_CLEAN);
+    step_n(&mut core_mv, 1); // vfmv.s.f v1, f3
+    assert_eq!(mstatus_vs(&core_mv), mstatus::VS_CLEAN);
+    step_n(&mut core_mv, 1); // vfmv.f.s f6, v1
+    assert_eq!(
+        core_mv.state().fpr.read(6).bits(),
         NAN_BOX_MASK | u64::from(9.0f32.to_bits())
     );
 }
@@ -1901,4 +1935,188 @@ fn multi_eew_source_overlaps_trap_and_masked_compare_into_v0_succeeds() {
     assert_eq!(read_u32_slice(&ram, 0x2020, 4), vec![0xDEAD_BEEF; 4]);
     // v0 mask was 0b0101; lanes 0 and 2 are active and equal (1.0==1.0, 3.0==3.0) -> bits 0 & 2 = 1.
     assert_eq!(read_u32_slice(&ram, 0x2040, 1)[0] & 0xF, 0b0101);
+}
+
+#[test]
+fn public_elf_rva23u64_vfmv_s_f_vstart_semantics() {
+    let enc_addi = |rd: u32, rs1: u32, imm: i32| -> u32 {
+        (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (rd << 7) | 0x13
+    };
+    let enc_auipc = |rd: u32, imm20: u32| -> u32 { (imm20 << 12) | (rd << 7) | 0x17 };
+    let enc_lui = |rd: u32, imm20: u32| -> u32 { (imm20 << 12) | (rd << 7) | 0x37 };
+    let enc_csrrs = |rd: u32, csr: u16, rs1: u32| -> u32 {
+        ((csr as u32) << 20) | (rs1 << 15) | (0b010 << 12) | (rd << 7) | 0x73
+    };
+    let enc_csrrw = |rd: u32, csr: u16, rs1: u32| -> u32 {
+        ((csr as u32) << 20) | (rs1 << 15) | (0b001 << 12) | (rd << 7) | 0x73
+    };
+    let enc_csrrc = |rd: u32, csr: u16, rs1: u32| -> u32 {
+        ((csr as u32) << 20) | (rs1 << 15) | (0b011 << 12) | (rd << 7) | 0x73
+    };
+    let enc_srli = |rd: u32, rs1: u32, sh: u32| -> u32 {
+        (sh << 20) | (rs1 << 15) | (0b101 << 12) | (rd << 7) | 0x13
+    };
+    let enc_andi = |rd: u32, rs1: u32, imm: i32| -> u32 {
+        (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (0b111 << 12) | (rd << 7) | 0x13
+    };
+    let enc_fmv_w_x = |fd: u32, rs1: u32| -> u32 { (0x78 << 25) | (rs1 << 15) | (fd << 7) | 0x53 };
+    let enc_fmv_x_w = |rd: u32, fs1: u32| -> u32 { (0x70 << 25) | (fs1 << 15) | (rd << 7) | 0x53 };
+    let enc_sd = |rs2: u32, rs1: u32, imm: i32| -> u32 {
+        let u = imm as u32;
+        (((u >> 5) & 0x7F) << 25)
+            | (rs2 << 20)
+            | (rs1 << 15)
+            | (0b011 << 12)
+            | ((u & 0x1F) << 7)
+            | 0x23
+    };
+    let enc_bne = |rs1: u32, rs2: u32, imm: i32| -> u32 {
+        let u = imm as u32;
+        (((u >> 12) & 1) << 31)
+            | (((u >> 5) & 0x3F) << 25)
+            | (rs2 << 20)
+            | (rs1 << 15)
+            | (0b001 << 12)
+            | (((u >> 1) & 0xF) << 8)
+            | (((u >> 11) & 1) << 7)
+            | 0x63
+    };
+    let enc_jal = |rd: u32, off: i32| -> u32 {
+        let u = off as u32;
+        (((u >> 20) & 1) << 31)
+            | (((u >> 1) & 0x3FF) << 21)
+            | (((u >> 11) & 1) << 20)
+            | (((u >> 12) & 0xFF) << 12)
+            | (rd << 7)
+            | 0x6F
+    };
+    let mut guest = Vec::<u32>::new();
+    let mut fail_branches = Vec::<(usize, u32, u32)>::new();
+
+    // Enable mstatus.FS = Initial (0x2000) and mstatus.VS = Initial (0x200)
+    guest.push(enc_auipc(11, 0)); // x11 = BASE
+    guest.push(enc_lui(1, 2)); // 0x2000
+    guest.push(enc_addi(1, 1, 0x200));
+    guest.push(enc_csrrs(0, machine::MSTATUS, 1));
+    guest.push(enc_addi(10, 0, 4));
+    guest.push(enc_vsetvli(0, 10, vtype_bits(false, false, 2, 0))); // SEW=32, LMUL=1, vl=4
+
+    // f1 = 1.0f (0x3F80_0000), f2 = 2.0f (0x4000_0000), f3 = 3.0f (0x4040_0000)
+    guest.push(enc_lui(3, 0x3F800));
+    guest.push(enc_fmv_w_x(1, 3));
+    guest.push(enc_lui(4, 0x40000));
+    guest.push(enc_fmv_w_x(2, 4));
+    guest.push(enc_lui(5, 0x40400));
+    guest.push(enc_fmv_w_x(3, 5));
+
+    // Seed v4[0] = 1.0f
+    guest.push(enc_opv(0x10, true, 0, 1, FUNCT3_OPFVF, 4));
+
+    // Case 1: 1) write vstart = 1 (vl = 4), 2) set VS = Clean (0x400), 3) run vfmv.s.f v4, f2,
+    // 4) immediately read vstart (== 0) and mstatus.VS (== Dirty), 5) only then read v4[0] (== 1.0f).
+    guest.push(enc_addi(1, 0, 1));
+    guest.push(enc_csrrw(0, CSR_VSTART, 1));
+    guest.push(enc_addi(1, 0, 0x600));
+    guest.push(enc_csrrc(0, machine::MSTATUS, 1));
+    guest.push(enc_addi(1, 0, 0x400));
+    guest.push(enc_csrrs(0, machine::MSTATUS, 1));
+    guest.push(enc_opv(0x10, true, 0, 2, FUNCT3_OPFVF, 4));
+    guest.push(enc_csrrs(6, CSR_VSTART, 0));
+    guest.push(enc_addi(7, 0, 0));
+    fail_branches.push((guest.len(), 6, 7));
+    guest.push(0);
+    guest.push(enc_csrrs(6, machine::MSTATUS, 0));
+    guest.push(enc_srli(6, 6, 9));
+    guest.push(enc_andi(6, 6, 3));
+    guest.push(enc_addi(7, 0, 3));
+    fail_branches.push((guest.len(), 6, 7));
+    guest.push(0);
+    guest.push(enc_opv(0x10, true, 4, 0, FUNCT3_OPFVV, 4)); // f4 = v4[0]
+    guest.push(enc_fmv_x_w(6, 4));
+    fail_branches.push((guest.len(), 6, 3));
+    guest.push(0);
+
+    // Case 2: vstart = 0, vl = 0, VS = Clean -> vfmv.s.f v4, f3 leaves v4[0] = 1.0f and VS Clean (2)
+    guest.push(
+        (0b11 << 30) | ((vtype_bits(false, false, 2, 0) & 0x3FF) << 20) | (0b111 << 12) | 0x57,
+    );
+    guest.push(enc_addi(1, 0, 0x600));
+    guest.push(enc_csrrc(0, machine::MSTATUS, 1));
+    guest.push(enc_addi(1, 0, 0x400));
+    guest.push(enc_csrrs(0, machine::MSTATUS, 1));
+    guest.push(enc_opv(0x10, true, 0, 3, FUNCT3_OPFVF, 4));
+    guest.push(enc_csrrs(6, machine::MSTATUS, 0));
+    guest.push(enc_srli(6, 6, 9));
+    guest.push(enc_andi(6, 6, 3));
+    guest.push(enc_addi(7, 0, 2));
+    fail_branches.push((guest.len(), 6, 7));
+    guest.push(0);
+    guest.push(enc_opv(0x10, true, 4, 0, FUNCT3_OPFVV, 4));
+    guest.push(enc_fmv_x_w(6, 4));
+    fail_branches.push((guest.len(), 6, 3));
+    guest.push(0);
+
+    // Pass: write 1 to TOHOST
+    guest.push(enc_lui(14, 1));
+    guest.push(0x00E5_8733);
+    guest.push(enc_addi(15, 0, 1));
+    guest.push(enc_sd(15, 14, 0));
+    guest.push(enc_jal(0, 0));
+
+    let fail_idx = guest.len();
+    guest.push(enc_lui(14, 1));
+    guest.push(0x00E5_8733);
+    guest.push(enc_addi(15, 0, 3));
+    guest.push(enc_sd(15, 14, 0));
+    guest.push(enc_jal(0, 0));
+
+    for (idx, r1, r2) in fail_branches {
+        let disp = ((fail_idx as i32) - (idx as i32)) * 4;
+        guest[idx] = enc_bne(r1, r2, disp);
+    }
+
+    let elf_bytes = common::public_elf::elf_with_signature(
+        &guest,
+        0,
+        common::public_elf::BASE,
+        Some(common::public_elf::TOHOST),
+        None,
+        0x4000,
+    );
+    let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
+    let mut cfg = MachineConfig::new(PlatformKind::Native);
+    cfg.isa = IsaProfile::Rva23U64;
+    let res =
+        load_and_run_image_with_config_and_rx(image, cfg, Some(500), None, None, false, None, None)
+            .unwrap();
+    assert!(
+        !res.timed_out && res.error.is_none(),
+        "timed_out={} error={:?}",
+        res.timed_out,
+        res.error
+    );
+    assert_eq!(
+        res.exit_code, 0,
+        "public ELF RVA23U64 vfmv.s.f vstart guest must pass"
+    );
+
+    let target_dir = std::path::Path::new(env!("CARGO_BIN_EXE_ruscv-sim"))
+        .parent()
+        .expect("ruscv-sim binary parent dir");
+    let tmp = tempfile::tempdir_in(target_dir).unwrap();
+    let elf_path = tmp.path().join("vfmv_s_f_vstart.elf");
+    std::fs::write(&elf_path, &elf_bytes).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ruscv-sim"))
+        .arg("run")
+        .arg(&elf_path)
+        .args(["--isa", "rva23u64"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "CLI `--isa rva23u64` vfmv.s.f vstart guest failed: {:?}\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

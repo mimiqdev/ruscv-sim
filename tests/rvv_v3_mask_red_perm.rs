@@ -1472,8 +1472,8 @@ fn public_elf_guest_verifies_mask_reductions_moves_slides_gathers_and_compress()
 }
 
 #[test]
-fn whole_reg_move_sew32_vstart_scales_by_sew_and_vmv_s_x_writes_when_vstart_lt_vl() {
-    // Prepare distinct source (v4) and destination (v8..v11) bytes.
+fn whole_reg_move_sew32_vstart_scales_by_sew_and_vmv_s_x_vstart_gt_0_skips_elem0() {
+    // Prepare distinct source (v4) and destination (v8..v13) bytes.
     let src_bytes: [u8; 16] = [
         0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE,
         0xAF,
@@ -1486,8 +1486,10 @@ fn whole_reg_move_sew32_vstart_scales_by_sew_and_vmv_s_x_writes_when_vstart_lt_v
     // 1) VLEN=128, SEW=32 -> evl = 128/32 = 4.
     //    vmv1r.v v8, v4 with vstart = 1 must keep bytes 0..4 of v8 intact and copy bytes 4..16.
     // 2) vmv1r.v v9, v4 with vstart = 4 (>= evl) must keep all 16 bytes of v9 intact.
-    // 3) vmv.s.x v10, x16 with vl = 4, vstart = 1 must write element 0 and clear vstart.
-    // 4) vmv.s.x v11, x16 with vl = 4, vstart = 4 must leave element 0 at sentinel and clear vstart.
+    // 3) vmv.s.x v10, x16 with vl = 4, vstart = 1 must leave elem 0 unchanged, clear vstart, dirty VS.
+    // 4) vmv.s.x v11, x16 with vl = 4, vstart = 4 must leave elem 0 unchanged, clear vstart, dirty VS.
+    // 5) vmv.s.x v12, x16 with vl = 4, vstart = 0 must write elem 0, clear vstart, dirty VS.
+    // 6) vmv.s.x v13, x16 with vl = 0, vstart = 0 must leave elem 0 unchanged and NOT dirty VS.
     let prog = [
         enc_vsetvli(0, 10, vtype_bits(false, false, 2, 0)), // e32, m1, vl = 4
         enc_vle(4, 11, WIDTH_32, true),                     // v4 = src_bytes (16 bytes)
@@ -1495,6 +1497,8 @@ fn whole_reg_move_sew32_vstart_scales_by_sew_and_vmv_s_x_writes_when_vstart_lt_v
         enc_vle(9, 12, WIDTH_32, true),                     // v9 = dst_bytes (16 bytes)
         enc_vle(10, 12, WIDTH_32, true),                    // v10 = dst_bytes (elem0 = 0x53525150)
         enc_vle(11, 12, WIDTH_32, true),                    // v11 = dst_bytes (elem0 = 0x53525150)
+        enc_vle(12, 12, WIDTH_32, true),                    // v12 = dst_bytes (elem0 = 0x53525150)
+        enc_vle(13, 12, WIDTH_32, true),                    // v13 = dst_bytes (elem0 = 0x53525150)
         // Case 1: vstart = 1, vmv1r.v v8, v4
         enc_vmvnr(1, 8, 4),
         enc_vse(8, 14, WIDTH_32, true),
@@ -1507,6 +1511,14 @@ fn whole_reg_move_sew32_vstart_scales_by_sew_and_vmv_s_x_writes_when_vstart_lt_v
         // Case 4: vl = 4, vstart = 4, vmv.s.x v11, x16
         enc_vmv_s_x(11, 16),
         enc_vse(11, 20, WIDTH_32, true),
+        // Case 5: vl = 4, vstart = 0, vmv.s.x v12, x16
+        enc_vmv_s_x(12, 16),
+        enc_vse(12, 22, WIDTH_32, true),
+        // Case 6: vl = 0, vstart = 0, vmv.s.x v13, x16 (vsetivli x0, 0, e32, m1 sets vl = 0)
+        (0b11 << 30) | ((vtype_bits(false, false, 2, 0) & 0x3FF) << 20) | (0b111 << 12) | 0x57,
+        enc_vmv_s_x(13, 16),
+        enc_vsetvli(0, 10, vtype_bits(false, false, 2, 0)), // restore vl = 4 to store v13
+        enc_vse(13, 24, WIDTH_32, true),
     ];
     let (mut core, ram) = setup_core(
         &prog,
@@ -1530,9 +1542,11 @@ fn whole_reg_move_sew32_vstart_scales_by_sew_and_vmv_s_x_writes_when_vstart_lt_v
     core.state_mut().regs[16] = 0x1234_5678;
     core.state_mut().regs[18] = RAM_BASE + 0x2080;
     core.state_mut().regs[20] = RAM_BASE + 0x20A0;
+    core.state_mut().regs[22] = RAM_BASE + 0x20C0;
+    core.state_mut().regs[24] = RAM_BASE + 0x20E0;
 
-    // Retire setup loads (6 instructions)
-    step_n(&mut core, 6);
+    // Retire setup loads (8 instructions)
+    step_n(&mut core, 8);
 
     // Case 1: vstart = 1, vmv1r.v v8, v4 + vse
     write_vstart(&mut core, 1);
@@ -1548,15 +1562,51 @@ fn whole_reg_move_sew32_vstart_scales_by_sew_and_vmv_s_x_writes_when_vstart_lt_v
 
     // Case 3: vl = 4, vstart = 1, vmv.s.x v10, x16 + vse
     write_vstart(&mut core, 1);
+    set_mstatus_vs(&mut core, mstatus::VS_INITIAL);
     step_n(&mut core, 1);
     assert_eq!(read_vstart(&core), 0, "vmv.s.x vstart=1 must clear vstart");
+    assert_eq!(
+        core.read_csr_as_machine(machine::MSTATUS).unwrap() & mstatus::VS,
+        mstatus::VS_DIRTY,
+        "vmv.s.x vstart=1 must dirty mstatus.VS when clearing vstart"
+    );
     step_n(&mut core, 1);
 
     // Case 4: vl = 4, vstart = 4, vmv.s.x v11, x16 + vse
     write_vstart(&mut core, 4);
+    set_mstatus_vs(&mut core, mstatus::VS_INITIAL);
     step_n(&mut core, 1);
     assert_eq!(read_vstart(&core), 0, "vmv.s.x vstart=4 must clear vstart");
+    assert_eq!(
+        core.read_csr_as_machine(machine::MSTATUS).unwrap() & mstatus::VS,
+        mstatus::VS_DIRTY,
+        "vmv.s.x vstart=4 must dirty mstatus.VS when clearing vstart"
+    );
     step_n(&mut core, 1);
+
+    // Case 5: vl = 4, vstart = 0, vmv.s.x v12, x16 + vse
+    write_vstart(&mut core, 0);
+    set_mstatus_vs(&mut core, mstatus::VS_INITIAL);
+    step_n(&mut core, 1);
+    assert_eq!(read_vstart(&core), 0);
+    assert_eq!(
+        core.read_csr_as_machine(machine::MSTATUS).unwrap() & mstatus::VS,
+        mstatus::VS_DIRTY,
+        "vmv.s.x vstart=0, vl=4 must dirty mstatus.VS"
+    );
+    step_n(&mut core, 1);
+
+    // Case 6: vl = 0, vstart = 0, vmv.s.x v13, x16 + restore vl + vse
+    step_n(&mut core, 1); // vsetvli vl = 0
+    write_vstart(&mut core, 0);
+    set_mstatus_vs(&mut core, mstatus::VS_CLEAN);
+    step_n(&mut core, 1); // vmv.s.x v13, x16
+    assert_eq!(
+        core.read_csr_as_machine(machine::MSTATUS).unwrap() & mstatus::VS,
+        mstatus::VS_CLEAN,
+        "vmv.s.x vstart=0, vl=0 must NOT dirty mstatus.VS"
+    );
+    step_n(&mut core, 2); // restore vl + vse
 
     let m = ram.lock().unwrap();
     // Check Case 1: bytes 0..4 preserved from dst_bytes, bytes 4..16 copied from src_bytes.
@@ -1570,17 +1620,495 @@ fn whole_reg_move_sew32_vstart_scales_by_sew_and_vmv_s_x_writes_when_vstart_lt_v
         let got = m.read_byte(0x2060 + i as u64).unwrap();
         assert_eq!(got, exp, "vmv1r.v SEW=32 vstart=4 byte {i}");
     }
-    // Check Case 3: vmv.s.x with 0 < vstart < vl writes element 0.
+    // Check Case 3: vmv.s.x with 0 < vstart < vl leaves element 0 unchanged (RVV 1.0 §16.1).
     assert_eq!(
         m.read_word(0x2080).unwrap(),
-        0x1234_5678,
-        "vmv.s.x vstart=1 < vl=4 must update element 0"
+        0x5352_5150,
+        "vmv.s.x vstart=1 < vl=4 must NOT update element 0"
     );
     // Check Case 4: vmv.s.x with vstart == vl leaves element 0 at sentinel.
     assert_eq!(
         m.read_word(0x20A0).unwrap(),
         0x5352_5150,
         "vmv.s.x vstart=4 == vl must leave element 0 unchanged"
+    );
+    // Check Case 5: vmv.s.x with vstart == 0, vl == 4 writes element 0.
+    assert_eq!(
+        m.read_word(0x20C0).unwrap(),
+        0x1234_5678,
+        "vmv.s.x vstart=0, vl=4 must update element 0"
+    );
+    // Check Case 6: vmv.s.x with vstart == 0, vl == 0 leaves element 0 at sentinel.
+    assert_eq!(
+        m.read_word(0x20E0).unwrap(),
+        0x5352_5150,
+        "vmv.s.x vstart=0, vl=0 must leave element 0 unchanged"
+    );
+}
+
+#[test]
+fn mask_perm_multi_eew_source_overlaps_and_same_eew_controls() {
+    let (mut core, ram) = setup_core(
+        &[],
+        IsaProfile::Rv64imafdc,
+        CompositionRoute::Bounded,
+        128,
+        0x8000,
+    );
+    core.state_mut().regs[10] = 4;
+    core.state_mut().regs[5] = 1;
+
+    let set_vtype_vl =
+        |core: &mut RiscvCore, ram: &Arc<Mutex<SimpleMemory>>, vtype: u32, vl_req: u64| {
+            core.state_mut().regs[10] = vl_req;
+            core.state_mut().pc = RAM_BASE + 0x100;
+            ram.lock()
+                .unwrap()
+                .write_word(0x100, enc_vsetvli(0, 10, vtype))
+                .unwrap();
+            let res = core.step_transition(false);
+            assert!(matches!(res.outcome, StepOutcome::InstructionRetired(_)));
+        };
+
+    let mut probe =
+        |vtype: u32, vl_req: u64, vstart: u64, insn: u32, illegal: bool, label: &str| {
+            set_vtype_vl(&mut core, &ram, vtype, vl_req);
+            write_vstart(&mut core, vstart);
+            core.state_mut().pc = RAM_BASE + 0x104;
+            ram.lock().unwrap().write_word(0x104, insn).unwrap();
+            let res = core.step_transition(false);
+            if illegal {
+                assert!(
+                    matches!(
+                        res.outcome,
+                        StepOutcome::TrapEntered(info)
+                            if info.cause == Trap::Exception(ExceptionCause::IllegalInstruction)
+                                && info.mtval == u64::from(insn)
+                    ),
+                    "{label} ({insn:#010x}) must trap IllegalInstruction, got {:?}",
+                    res.outcome
+                );
+                assert_eq!(read_vstart(&core), vstart, "{label} must preserve vstart");
+            } else {
+                assert!(
+                    matches!(res.outcome, StepOutcome::InstructionRetired(_)),
+                    "{label} ({insn:#010x}) must retire, got {:?}",
+                    res.outcome
+                );
+            }
+        };
+
+    let vt_e8_m1 = vtype_bits(false, false, 0, 0);
+    let vt_e16_m1 = vtype_bits(false, false, 1, 0);
+    let vt_e16_m2 = vtype_bits(false, false, 1, 1);
+    let vt_e32_m2 = vtype_bits(false, false, 2, 1);
+
+    for (vt, vl_req, vstart, insn, label) in [
+        // Widening reductions: vs1 (2*SEW) overlaps vs2 (SEW), or v0 mask (1) overlaps vs2/vs1
+        (
+            vt_e16_m1,
+            4,
+            0,
+            enc_vwredsum(8, 4, 4, true),
+            "vwredsum.vs vs1==vs2",
+        ),
+        (
+            vt_e16_m2,
+            4,
+            0,
+            enc_vwredsumu(8, 4, 5, true),
+            "vwredsumu.vs vs1 overlaps vs2",
+        ),
+        (
+            vt_e16_m1,
+            4,
+            0,
+            enc_vwredsum(8, 0, 4, false),
+            "vwredsum.vs masked vs2==v0",
+        ),
+        (
+            vt_e16_m1,
+            4,
+            0,
+            enc_vwredsum(8, 4, 0, false),
+            "vwredsum.vs masked vs1==v0",
+        ),
+        // Single reductions: v0 mask (1) overlaps vs2/vs1 (even when vl == 0)
+        (
+            vt_e16_m1,
+            4,
+            0,
+            enc_vredsum(8, 0, 4, false),
+            "vredsum.vs masked vs2==v0",
+        ),
+        (
+            vt_e16_m1,
+            4,
+            0,
+            enc_vredsum(8, 4, 0, false),
+            "vredsum.vs masked vs1==v0",
+        ),
+        (
+            vt_e16_m1,
+            0,
+            0,
+            enc_vredsum(8, 0, 4, false),
+            "vredsum.vs masked vs2==v0 vl=0",
+        ),
+        // Slides: v0 mask (1) overlaps vs2 (SEW) (including when vstart >= vl)
+        (
+            vt_e16_m1,
+            4,
+            4,
+            enc_vslideup_vi(8, 0, 1, false),
+            "vslideup.vi masked vs2==v0 vstart==vl",
+        ),
+        (
+            vt_e16_m1,
+            4,
+            2,
+            enc_vslidedown_vi(8, 0, 1, false),
+            "vslidedown.vi masked vs2==v0",
+        ),
+        (
+            vt_e16_m1,
+            4,
+            2,
+            enc_vslide1up_vx(8, 0, 5, false),
+            "vslide1up.vx masked vs2==v0",
+        ),
+        (
+            vt_e16_m1,
+            4,
+            2,
+            enc_vslide1down_vx(8, 0, 5, false),
+            "vslide1down.vx masked vs2==v0",
+        ),
+        // Gathers: v0 mask (1) overlaps vs2/vs1 (SEW)
+        (
+            vt_e16_m1,
+            4,
+            2,
+            enc_vrgather_vv(8, 0, 4, false),
+            "vrgather.vv masked vs2==v0",
+        ),
+        (
+            vt_e16_m1,
+            4,
+            2,
+            enc_vrgather_vv(8, 4, 0, false),
+            "vrgather.vv masked vs1==v0",
+        ),
+        (
+            vt_e16_m1,
+            4,
+            2,
+            enc_vrgather_vx(8, 0, 5, false),
+            "vrgather.vx masked vs2==v0",
+        ),
+        (
+            vt_e16_m1,
+            4,
+            2,
+            enc_vrgather_vi(8, 0, 1, false),
+            "vrgather.vi masked vs2==v0",
+        ),
+        // vrgatherei16.vv: SEW != 16 with vs2 overlapping vs1, or masked v0 overlap
+        (
+            vt_e32_m2,
+            4,
+            2,
+            enc_vrgatherei16_vv(8, 4, 4, true),
+            "vrgatherei16 SEW=32 vs2 overlaps vs1",
+        ),
+        (
+            vt_e8_m1,
+            4,
+            2,
+            enc_vrgatherei16_vv(8, 4, 4, true),
+            "vrgatherei16 SEW=8 vs2 overlaps vs1",
+        ),
+        (
+            vt_e16_m1,
+            4,
+            2,
+            enc_vrgatherei16_vv(8, 0, 4, false),
+            "vrgatherei16 masked vs2==v0",
+        ),
+        (
+            vt_e16_m1,
+            4,
+            2,
+            enc_vrgatherei16_vv(8, 4, 0, false),
+            "vrgatherei16 masked vs1==v0",
+        ),
+        // vcompress.vm: vs2 (SEW) overlaps vs1 (EEW=1)
+        (
+            vt_e16_m1,
+            4,
+            0,
+            enc_vcompress(8, 4, 4),
+            "vcompress.vm vs2==vs1",
+        ),
+        (
+            vt_e16_m2,
+            4,
+            0,
+            enc_vcompress(8, 4, 5),
+            "vcompress.vm vs2 overlaps vs1",
+        ),
+    ] {
+        probe(vt, vl_req, vstart, insn, true, label);
+    }
+
+    // Same-EEW positive controls that must remain legal
+    for (vt, insn, label) in [
+        (vt_e16_m1, enc_vcpop(5, 0, false), "vcpop.m x5, v0, v0.t"),
+        (vt_e16_m1, enc_vfirst(5, 0, false), "vfirst.m x5, v0, v0.t"),
+        (vt_e16_m1, enc_vmsbf(4, 0, false), "vmsbf.m v4, v0, v0.t"),
+        (vt_e16_m1, enc_viota(4, 0, false), "viota.m v4, v0, v0.t"),
+        (
+            vt_e16_m1,
+            enc_vrgatherei16_vv(8, 4, 4, true),
+            "vrgatherei16 SEW=16 vs2==vs1",
+        ),
+        (
+            vt_e16_m1,
+            enc_vredsum(0, 2, 4, false),
+            "vredsum.vs v0, v2, v4, v0.t",
+        ),
+        (
+            vt_e16_m1,
+            enc_vredsum(8, 4, 4, true),
+            "vredsum.vs v8, v4, v4",
+        ),
+    ] {
+        probe(vt, 4, 0, insn, false, label);
+    }
+}
+
+#[test]
+fn public_elf_rva23u64_vmv_s_x_vstart_and_mask_perm_overlaps() {
+    let enc_addi = |rd: u32, rs1: u32, imm: i32| -> u32 {
+        (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (rd << 7) | 0x13
+    };
+    let enc_auipc = |rd: u32, imm20: u32| -> u32 { (imm20 << 12) | (rd << 7) | 0x17 };
+    let enc_lui = |rd: u32, imm20: u32| -> u32 { (imm20 << 12) | (rd << 7) | 0x37 };
+    let enc_csrrs = |rd: u32, csr: u16, rs1: u32| -> u32 {
+        ((csr as u32) << 20) | (rs1 << 15) | (0b010 << 12) | (rd << 7) | 0x73
+    };
+    let enc_csrrw = |rd: u32, csr: u16, rs1: u32| -> u32 {
+        ((csr as u32) << 20) | (rs1 << 15) | (0b001 << 12) | (rd << 7) | 0x73
+    };
+    let enc_csrrc = |rd: u32, csr: u16, rs1: u32| -> u32 {
+        ((csr as u32) << 20) | (rs1 << 15) | (0b011 << 12) | (rd << 7) | 0x73
+    };
+    let enc_srli = |rd: u32, rs1: u32, sh: u32| -> u32 {
+        (sh << 20) | (rs1 << 15) | (0b101 << 12) | (rd << 7) | 0x13
+    };
+    let enc_andi = |rd: u32, rs1: u32, imm: i32| -> u32 {
+        (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (0b111 << 12) | (rd << 7) | 0x13
+    };
+    let enc_sd = |rs2: u32, rs1: u32, imm: i32| -> u32 {
+        let u = imm as u32;
+        (((u >> 5) & 0x7F) << 25)
+            | (rs2 << 20)
+            | (rs1 << 15)
+            | (0b011 << 12)
+            | ((u & 0x1F) << 7)
+            | 0x23
+    };
+    let enc_bne = |rs1: u32, rs2: u32, imm: i32| -> u32 {
+        let u = imm as u32;
+        (((u >> 12) & 1) << 31)
+            | (((u >> 5) & 0x3F) << 25)
+            | (rs2 << 20)
+            | (rs1 << 15)
+            | (0b001 << 12)
+            | (((u >> 1) & 0xF) << 8)
+            | (((u >> 11) & 1) << 7)
+            | 0x63
+    };
+    let enc_jal = |rd: u32, off: i32| -> u32 {
+        let u = off as u32;
+        (((u >> 20) & 1) << 31)
+            | (((u >> 1) & 0x3FF) << 21)
+            | (((u >> 11) & 1) << 20)
+            | (((u >> 12) & 0xFF) << 12)
+            | (rd << 7)
+            | 0x6F
+    };
+    let mut guest = Vec::<u32>::new();
+    let mut fail_branches = Vec::<(usize, u32, u32)>::new();
+
+    let trap_off = 0x300u32;
+    guest.push(enc_auipc(11, 0)); // x11 = BASE
+    guest.push(enc_addi(1, 11, trap_off as i32));
+    guest.push(enc_csrrw(0, machine::MTVEC, 1));
+    guest.push(enc_addi(1, 0, 0x200)); // mstatus.VS = Initial
+    guest.push(enc_csrrs(0, machine::MSTATUS, 1));
+    guest.push(enc_addi(20, 0, 0));
+    guest.push(enc_addi(25, 0, 0));
+    guest.push(enc_addi(10, 0, 4));
+    guest.push(enc_vsetvli(0, 10, vtype_bits(false, false, 2, 0))); // SEW=32, LMUL=1, vl=4
+
+    // Seed v6[0] = 0x55
+    guest.push(enc_addi(3, 0, 0x55));
+    guest.push(enc_vmv_s_x(6, 3));
+    // 1) Write vstart = 1, 2) set mstatus.VS = Clean (0x400), 3) run vmv.s.x v6, 0x77,
+    // 4) immediately read vstart (== 0) and mstatus.VS (== Dirty), 5) only then read v6[0] (== 0x55).
+    guest.push(enc_addi(1, 0, 1));
+    guest.push(enc_csrrw(0, CSR_VSTART, 1));
+    guest.push(enc_addi(1, 0, 0x600));
+    guest.push(enc_csrrc(0, machine::MSTATUS, 1));
+    guest.push(enc_addi(1, 0, 0x400));
+    guest.push(enc_csrrs(0, machine::MSTATUS, 1));
+    guest.push(enc_addi(3, 0, 0x77));
+    guest.push(enc_vmv_s_x(6, 3));
+    guest.push(enc_csrrs(4, CSR_VSTART, 0));
+    guest.push(enc_addi(5, 0, 0));
+    fail_branches.push((guest.len(), 4, 5));
+    guest.push(0);
+    guest.push(enc_csrrs(4, machine::MSTATUS, 0));
+    guest.push(enc_srli(4, 4, 9));
+    guest.push(enc_andi(4, 4, 3));
+    guest.push(enc_addi(5, 0, 3));
+    fail_branches.push((guest.len(), 4, 5));
+    guest.push(0);
+    guest.push(enc_vmv_x_s(4, 6));
+    guest.push(enc_addi(5, 0, 0x55));
+    fail_branches.push((guest.len(), 4, 5));
+    guest.push(0);
+
+    // vstart = 0, vl = 0 must leave VS Clean (2) and v6[0] == 0x55 (vsetivli x0, 0, e32, m1)
+    guest.push(
+        (0b11 << 30) | ((vtype_bits(false, false, 2, 0) & 0x3FF) << 20) | (0b111 << 12) | 0x57,
+    );
+    guest.push(enc_addi(1, 0, 0x600));
+    guest.push(enc_csrrc(0, machine::MSTATUS, 1));
+    guest.push(enc_addi(1, 0, 0x400));
+    guest.push(enc_csrrs(0, machine::MSTATUS, 1));
+    guest.push(enc_vmv_s_x(6, 3));
+    guest.push(enc_csrrs(4, machine::MSTATUS, 0));
+    guest.push(enc_srli(4, 4, 9));
+    guest.push(enc_andi(4, 4, 3));
+    guest.push(enc_addi(5, 0, 2));
+    fail_branches.push((guest.len(), 4, 5));
+    guest.push(0);
+    guest.push(enc_vmv_x_s(4, 6));
+    guest.push(enc_addi(5, 0, 0x55));
+    fail_branches.push((guest.len(), 4, 5));
+    guest.push(0);
+
+    let mut emit_expect_trap = |guest: &mut Vec<u32>, insn: u32| {
+        guest.push(enc_auipc(25, 0)); // x25 = PC of this auipc
+        guest.push(enc_addi(25, 25, 8)); // x25 = exact PC of faulting insn
+        guest.push(insn);
+        fail_branches.push((guest.len(), 25, 0)); // missed trap leaves x25 != 0
+        guest.push(0);
+    };
+
+    // Positive + negative overlap checks at SEW=32, LMUL=2 then SEW=16, LMUL=1
+    guest.push(enc_vsetvli(0, 10, vtype_bits(false, false, 2, 1)));
+    emit_expect_trap(&mut guest, enc_vrgatherei16_vv(8, 4, 4, true)); // trap #1
+    guest.push(enc_vsetvli(0, 10, vtype_bits(false, false, 1, 0)));
+    emit_expect_trap(&mut guest, enc_vwredsum(8, 4, 4, true)); // trap #2
+    emit_expect_trap(&mut guest, enc_vcompress(8, 4, 4)); // trap #3
+    emit_expect_trap(&mut guest, enc_vslideup_vi(8, 0, 1, false)); // trap #4
+    emit_expect_trap(&mut guest, enc_vredsum(8, 0, 4, false)); // trap #5
+    guest.push(enc_vcpop(4, 0, false)); // legal!
+    guest.push(enc_vrgatherei16_vv(8, 4, 4, true)); // legal at SEW=16!
+
+    guest.push(enc_addi(21, 0, 5));
+    fail_branches.push((guest.len(), 20, 21));
+    guest.push(0);
+
+    guest.push(enc_lui(14, 1));
+    guest.push(0x00E5_8733);
+    guest.push(enc_addi(15, 0, 1));
+    guest.push(enc_sd(15, 14, 0));
+    guest.push(enc_jal(0, 0));
+
+    let fail_idx = guest.len();
+    guest.push(enc_lui(14, 1));
+    guest.push(0x00E5_8733);
+    guest.push(enc_addi(15, 0, 3));
+    guest.push(enc_sd(15, 14, 0));
+    guest.push(enc_jal(0, 0));
+
+    for (idx, r1, r2) in fail_branches {
+        let disp = ((fail_idx as i32) - (idx as i32)) * 4;
+        guest[idx] = enc_bne(r1, r2, disp);
+    }
+
+    assert!(guest.len() * 4 <= trap_off as usize);
+    guest.resize((trap_off / 4) as usize, 0x0000_0013);
+    // Handler: require mcause == 2 (else tohost = 5) and mepc == x25 (else tohost = 7).
+    guest.push(enc_csrrs(22, machine::MCAUSE, 0));
+    guest.push(enc_addi(23, 0, 2));
+    let br_bad_cause = guest.len();
+    guest.push(0);
+    guest.push(enc_csrrs(24, machine::MEPC, 0));
+    let br_bad_mepc = guest.len();
+    guest.push(0);
+    guest.push(enc_addi(25, 0, 0));
+    guest.push(enc_addi(20, 20, 1));
+    guest.push(enc_addi(24, 24, 4));
+    guest.push(enc_csrrw(0, machine::MEPC, 24));
+    guest.push(0x3020_0073); // mret
+    let bad_cause_idx = guest.len();
+    guest.push(enc_lui(24, 1));
+    guest.push(0x0185_8C33); // add x24, x11, x24
+    guest.push(enc_addi(23, 0, 5));
+    guest.push(enc_sd(23, 24, 0));
+    guest.push(enc_jal(0, 0));
+    let bad_mepc_idx = guest.len();
+    guest.push(enc_lui(24, 1));
+    guest.push(0x0185_8C33); // add x24, x11, x24
+    guest.push(enc_addi(23, 0, 7));
+    guest.push(enc_sd(23, 24, 0));
+    guest.push(enc_jal(0, 0));
+    guest[br_bad_cause] = enc_bne(22, 23, ((bad_cause_idx as i32) - (br_bad_cause as i32)) * 4);
+    guest[br_bad_mepc] = enc_bne(24, 25, ((bad_mepc_idx as i32) - (br_bad_mepc as i32)) * 4);
+
+    let elf_bytes = common::public_elf::elf_with_signature(
+        &guest,
+        0,
+        common::public_elf::BASE,
+        Some(common::public_elf::TOHOST),
+        None,
+        0x4000,
+    );
+    let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
+    let mut cfg = MachineConfig::new(PlatformKind::Native);
+    cfg.isa = IsaProfile::Rva23U64;
+    let res =
+        load_and_run_image_with_config_and_rx(image, cfg, Some(500), None, None, false, None, None)
+            .unwrap();
+    assert!(!res.timed_out && res.error.is_none());
+    assert_eq!(
+        res.exit_code, 0,
+        "public ELF RVA23U64 vmv.s.x/mask_perm overlap guest must pass"
+    );
+
+    let target_dir = std::path::Path::new(env!("CARGO_BIN_EXE_ruscv-sim"))
+        .parent()
+        .expect("ruscv-sim binary parent dir");
+    let tmp = tempfile::tempdir_in(target_dir).unwrap();
+    let elf_path = tmp.path().join("vmv_s_x_mask_perm.elf");
+    std::fs::write(&elf_path, &elf_bytes).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ruscv-sim"))
+        .arg("run")
+        .arg(&elf_path)
+        .args(["--isa", "rva23u64"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "CLI `--isa rva23u64` vmv.s.x/mask_perm guest failed: {:?}\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
     );
 }
 
