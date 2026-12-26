@@ -189,6 +189,19 @@ const fn ranges_overlap(a_start: u8, a_len: u8, b_start: u8, b_len: u8) -> bool 
     a_start < b_start + b_len && b_start < a_start + a_len
 }
 
+#[inline]
+fn validate_source_eew_overlaps(sources: &[(u8, u8, u16)]) -> Result<(), ExtensionExecError> {
+    for i in 0..sources.len() {
+        let (reg_a, span_a, eew_a) = sources[i];
+        for &(reg_b, span_b, eew_b) in &sources[i + 1..] {
+            if eew_a != eew_b && ranges_overlap(reg_a, span_a, reg_b, span_b) {
+                return Err(ExtensionExecError::illegal_instruction());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Computes `EMUL * 8 = (eew_bits / sew_bits) * lmul_eighths` when `1/8 <= EMUL <= 8`.
 #[inline]
 const fn compute_emul_eighths(eew_bits: u16, sew_bits: u16, lmul_eighths: u8) -> Option<u8> {
@@ -586,6 +599,17 @@ fn exec_single_reduction(
     if state.vstart() != 0 || !op.vs2.is_multiple_of(src_span) {
         return Err(ExtensionExecError::illegal_instruction());
     }
+    let mut sources = [(0u8, 0u8, 0u16); 3];
+    let mut n = 0usize;
+    if !op.vm {
+        sources[n] = (0, 1, 1);
+        n += 1;
+    }
+    sources[n] = (op.vs2, src_span, sew_bits);
+    n += 1;
+    sources[n] = (op.vs1, 1, sew_bits);
+    n += 1;
+    validate_source_eew_overlaps(&sources[..n])?;
 
     let vl = state.vl() as usize;
     if vl == 0 {
@@ -634,13 +658,24 @@ fn exec_widening_reduction(
     if state.vstart() != 0 || sew_bits > 32 || !op.vs2.is_multiple_of(src_span) {
         return Err(ExtensionExecError::illegal_instruction());
     }
+    let wide_sew = sew_bits * 2;
+    let mut sources = [(0u8, 0u8, 0u16); 3];
+    let mut n = 0usize;
+    if !op.vm {
+        sources[n] = (0, 1, 1);
+        n += 1;
+    }
+    sources[n] = (op.vs2, src_span, sew_bits);
+    n += 1;
+    sources[n] = (op.vs1, 1, wide_sew);
+    n += 1;
+    validate_source_eew_overlaps(&sources[..n])?;
 
     let vl = state.vl() as usize;
     if vl == 0 {
         return ok_outcome(false);
     }
 
-    let wide_sew = sew_bits * 2;
     let is_signed = op.funct6 == FUNCT6_VWREDSUM;
     let mut acc = read_elem_sew(state, op.vs1, 0, wide_sew);
     let v0 = (!op.vm).then(|| state.vreg(0));
@@ -693,7 +728,7 @@ fn exec_vmv_s_x(
     let state = rvv_state_mut(host)?;
     let (sew_bits, _, _) = require_valid_vtype(state)?;
     let vstart_in = state.vstart();
-    let wrote_elem = vstart_in < state.vl();
+    let wrote_elem = vstart_in == 0 && state.vl() > 0;
     if wrote_elem {
         write_elem_sew(state, op.vd, 0, sew_bits, scalar);
     }
@@ -759,6 +794,9 @@ fn exec_slideup(
     {
         return Err(ExtensionExecError::illegal_instruction());
     }
+    if !op.vm {
+        validate_source_eew_overlaps(&[(0, 1, 1), (op.vs2, reg_span, sew_bits)])?;
+    }
 
     let vl = state.vl();
     let vstart = state.vstart();
@@ -792,6 +830,9 @@ fn exec_slidedown(
     if !op.vd.is_multiple_of(reg_span) || !op.vs2.is_multiple_of(reg_span) || (!op.vm && op.vd == 0)
     {
         return Err(ExtensionExecError::illegal_instruction());
+    }
+    if !op.vm {
+        validate_source_eew_overlaps(&[(0, 1, 1), (op.vs2, reg_span, sew_bits)])?;
     }
 
     let vl = state.vl() as usize;
@@ -833,6 +874,9 @@ fn exec_slide1up(
     {
         return Err(ExtensionExecError::illegal_instruction());
     }
+    if !op.vm {
+        validate_source_eew_overlaps(&[(0, 1, 1), (op.vs2, reg_span, sew_bits)])?;
+    }
 
     let vl = state.vl() as usize;
     let vstart = state.vstart() as usize;
@@ -867,6 +911,9 @@ fn exec_slide1down(
     if !op.vd.is_multiple_of(reg_span) || !op.vs2.is_multiple_of(reg_span) || (!op.vm && op.vd == 0)
     {
         return Err(ExtensionExecError::illegal_instruction());
+    }
+    if !op.vm {
+        validate_source_eew_overlaps(&[(0, 1, 1), (op.vs2, reg_span, sew_bits)])?;
     }
 
     let vl = state.vl() as usize;
@@ -908,6 +955,13 @@ fn exec_gather_vv(
     {
         return Err(ExtensionExecError::illegal_instruction());
     }
+    if !op.vm {
+        validate_source_eew_overlaps(&[
+            (0, 1, 1),
+            (op.vs2, reg_span, sew_bits),
+            (op.vs1, reg_span, sew_bits),
+        ])?;
+    }
 
     let vl = state.vl() as usize;
     let vstart = state.vstart() as usize;
@@ -946,6 +1000,9 @@ fn exec_gather_scalar(
         || (!op.vm && op.vd == 0)
     {
         return Err(ExtensionExecError::illegal_instruction());
+    }
+    if !op.vm {
+        validate_source_eew_overlaps(&[(0, 1, 1), (op.vs2, reg_span, sew_bits)])?;
     }
 
     let vl = state.vl() as usize;
@@ -990,6 +1047,17 @@ fn exec_gather_ei16(
     {
         return Err(ExtensionExecError::illegal_instruction());
     }
+    let mut sources = [(0u8, 0u8, 0u16); 3];
+    let mut n = 0usize;
+    if !op.vm {
+        sources[n] = (0, 1, 1);
+        n += 1;
+    }
+    sources[n] = (op.vs2, reg_span, sew_bits);
+    n += 1;
+    sources[n] = (op.vs1, idx_span, 16);
+    n += 1;
+    validate_source_eew_overlaps(&sources[..n])?;
 
     let vl = state.vl() as usize;
     let vstart = state.vstart() as usize;
@@ -1032,6 +1100,7 @@ fn exec_vcompress(
     {
         return Err(ExtensionExecError::illegal_instruction());
     }
+    validate_source_eew_overlaps(&[(op.vs2, reg_span, sew_bits), (op.vs1, 1, 1)])?;
 
     let vl = state.vl() as usize;
     let vs1_snap = state.vreg(op.vs1).to_vec();

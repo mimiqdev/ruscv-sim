@@ -2147,3 +2147,347 @@ _start:
         "cross-compiled RVV 1.0 assembly guest must pass"
     );
 }
+
+#[test]
+fn multi_eew_source_overlaps_trap_and_same_eew_controls() {
+    let (mut core, ram) = setup_core(&[], CompositionRoute::Bounded, 128, 0x8000);
+    core.state_mut().regs[10] = 4;
+
+    let set_vtype = |core: &mut RiscvCore, ram: &Arc<Mutex<SimpleMemory>>, vtype: u32| {
+        let pc = RAM_BASE + 0x100;
+        core.state_mut().pc = pc;
+        ram.lock()
+            .unwrap()
+            .write_word(0x100, enc_vsetvli(0, 10, vtype))
+            .unwrap();
+        let res = core.step_transition(false);
+        assert!(matches!(res.outcome, StepOutcome::InstructionRetired(_)));
+    };
+
+    let mut probe = |vtype: u32, insn: u32, expect_illegal: bool, label: &str| {
+        set_vtype(&mut core, &ram, vtype);
+        let vstart_in = if expect_illegal { 2 } else { 0 };
+        write_vstart(&mut core, vstart_in);
+        let pc = RAM_BASE + 0x104;
+        core.state_mut().pc = pc;
+        ram.lock().unwrap().write_word(0x104, insn).unwrap();
+        let res = core.step_transition(false);
+        if expect_illegal {
+            assert!(
+                matches!(
+                    res.outcome,
+                    StepOutcome::TrapEntered(info)
+                        if info.cause == Trap::Exception(ExceptionCause::IllegalInstruction)
+                            && info.mtval == u64::from(insn)
+                ),
+                "{label} ({insn:#010x}) must trap IllegalInstruction, got {:?}",
+                res.outcome
+            );
+            assert_eq!(
+                read_vstart(&core),
+                vstart_in,
+                "{label} must preserve vstart"
+            );
+        } else {
+            assert!(
+                matches!(res.outcome, StepOutcome::InstructionRetired(_)),
+                "{label} ({insn:#010x}) must retire, got {:?}",
+                res.outcome
+            );
+        }
+    };
+
+    let vt_e16_m1 = vtype_bits(false, false, 1, 0);
+    let vt_e32_m1 = vtype_bits(false, false, 2, 0);
+    let vt_e32_m2 = vtype_bits(false, false, 2, 1);
+
+    // Illegal multi-EEW source overlaps (RVV 1.0 §5.2)
+    for (vt, insn, label) in [
+        // Widening .wv: vs2 (2*SEW) overlaps vs1 (SEW)
+        (
+            vt_e32_m1,
+            enc_opv(0x35, true, 4, 5, OPMVV, 8),
+            "vwadd.wv v8, v4, v5",
+        ),
+        (
+            vt_e32_m1,
+            enc_opv(0x37, true, 4, 4, OPMVV, 8),
+            "vwsub.wv v8, v4, v4",
+        ),
+        (
+            vt_e32_m2,
+            enc_opv(0x34, true, 4, 6, OPMVV, 8),
+            "vwaddu.wv v8, v4, v6",
+        ),
+        // Narrowing .wv: vs2 (2*SEW) overlaps vs1 (SEW)
+        (
+            vt_e16_m1,
+            enc_opv(0x2C, true, 4, 5, OPIVV, 8),
+            "vnsrl.wv v8, v4, v5",
+        ),
+        (
+            vt_e16_m1,
+            enc_opv(0x2F, true, 4, 4, OPIVV, 8),
+            "vnclip.wv v8, v4, v4",
+        ),
+        // Widening MACs: vd (2*SEW source) overlaps vs2/vs1 (SEW source), even at highest part
+        (
+            vt_e16_m1,
+            enc_opv(0x3D, true, 4, 6, OPMVV, 4),
+            "vwmacc.vv v4, v4, v6",
+        ),
+        (
+            vt_e16_m1,
+            enc_opv(0x3D, true, 5, 6, OPMVV, 4),
+            "vwmacc.vv v4, v5, v6 (highest part vs2)",
+        ),
+        (
+            vt_e16_m1,
+            enc_opv(0x3C, true, 6, 5, OPMVV, 4),
+            "vwmaccu.vv v4, v6, v5 (highest part vs1)",
+        ),
+        (
+            vt_e16_m1,
+            enc_opv(0x3F, true, 5, 10, OPMVX, 4),
+            "vwmaccsu.vx v4, x10, v5 (highest part vs2)",
+        ),
+        (
+            vt_e16_m1,
+            enc_opv(0x3E, true, 5, 10, OPMVX, 4),
+            "vwmaccus.vx v4, x10, v5 (highest part vs2)",
+        ),
+        // Masked ops reading v0 at both EEW=1 and EEW=SEW (or 2*SEW / ext_src_sew)
+        (
+            vt_e32_m1,
+            enc_opv(0x00, false, 0, 2, OPIVV, 4),
+            "vadd.vv v4, v0, v2, v0.t",
+        ),
+        (
+            vt_e32_m1,
+            enc_opv(0x00, false, 2, 0, OPIVV, 4),
+            "vadd.vv v4, v2, v0, v0.t",
+        ),
+        (
+            vt_e32_m1,
+            enc_opv(0x18, false, 0, 4, OPIVV, 2),
+            "vmseq.vv v2, v0, v4, v0.t",
+        ),
+        (
+            vt_e32_m1,
+            enc_opv(0x17, false, 0, 2, OPIVV, 4),
+            "vmerge.vvm v4, v0, v2, v0",
+        ),
+        (
+            vt_e32_m1,
+            enc_opv(0x17, false, 0, 10, OPIVX, 4),
+            "vmerge.vxm v4, v0, x10, v0",
+        ),
+        (
+            vt_e32_m1,
+            enc_opv(0x17, false, 0, 1, OPIVI, 4),
+            "vmerge.vim v4, v0, 1, v0",
+        ),
+        (
+            vt_e32_m1,
+            enc_opv(0x10, false, 0, 2, OPIVV, 4),
+            "vadc.vvm v4, v0, v2, v0",
+        ),
+        (
+            vt_e32_m1,
+            enc_opv(0x12, false, 2, 0, OPIVV, 4),
+            "vsbc.vvm v4, v2, v0, v0",
+        ),
+        (
+            vt_e32_m1,
+            enc_opv(0x11, false, 0, 2, OPIVV, 0),
+            "vmadc.vvm v0, v0, v2, v0",
+        ),
+        (
+            vt_e32_m1,
+            enc_opv(0x13, false, 0, 4, OPIVV, 2),
+            "vmsbc.vvm v2, v0, v4, v0",
+        ),
+        (
+            vt_e16_m1,
+            enc_opv(0x2C, false, 0, 1, OPIVI, 4),
+            "vnsrl.wi v4, v0, 1, v0.t",
+        ),
+        (
+            vt_e16_m1,
+            enc_opv(0x12, false, 0, 6, OPMVV, 4),
+            "vzext.vf2 v4, v0, v0.t",
+        ),
+        (
+            vt_e16_m1,
+            enc_opv(0x31, false, 0, 2, OPMVV, 4),
+            "vwadd.vv v4, v0, v2, v0.t",
+        ),
+        (
+            vt_e16_m1,
+            enc_opv(0x3D, false, 0, 2, OPMVV, 4),
+            "vwmacc.vv v4, v0, v2, v0.t",
+        ),
+    ] {
+        probe(vt, insn, true, label);
+    }
+
+    // Positive controls that must remain legal
+    for (vt, insn, label) in [
+        (
+            vt_e32_m1,
+            enc_opv(0x17, true, 0, 0, OPIVV, 4),
+            "vmv.v.v v4, v0",
+        ),
+        (
+            vt_e32_m1,
+            enc_opv(0x18, false, 2, 4, OPIVV, 0),
+            "vmseq.vv v0, v2, v4, v0.t",
+        ),
+        (
+            vt_e32_m1,
+            enc_opv(0x11, true, 0, 2, OPIVV, 0),
+            "vmadc.vv v0, v0, v2",
+        ),
+        (
+            vt_e32_m1,
+            enc_opv(0x35, true, 8, 4, OPMVV, 8),
+            "vwadd.wv v8, v8, v4",
+        ),
+        (
+            vt_e16_m1,
+            enc_opv(0x2C, true, 4, 6, OPIVV, 4),
+            "vnsrl.wv v4, v4, v6",
+        ),
+        (
+            vt_e16_m1,
+            enc_opv(0x31, true, 5, 6, OPMVV, 4),
+            "vwadd.vv v4, v5, v6 (non-MAC highest part)",
+        ),
+    ] {
+        probe(vt, insn, false, label);
+    }
+}
+
+#[test]
+fn public_elf_rva23u64_int_alu_multi_eew_source_overlaps_trap() {
+    let enc_addi = |rd: u32, rs1: u32, imm: i32| -> u32 {
+        (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (rd << 7) | 0x13
+    };
+    let enc_auipc = |rd: u32, imm20: u32| -> u32 { (imm20 << 12) | (rd << 7) | 0x17 };
+    let enc_csrrs = |rd: u32, csr: u16, rs1: u32| -> u32 {
+        ((csr as u32) << 20) | (rs1 << 15) | (0b010 << 12) | (rd << 7) | 0x73
+    };
+    let enc_csrrw = |rd: u32, csr: u16, rs1: u32| -> u32 {
+        ((csr as u32) << 20) | (rs1 << 15) | (0b001 << 12) | (rd << 7) | 0x73
+    };
+    let enc_sd = |rs2: u32, rs1: u32, imm: i32| -> u32 {
+        let u = imm as u32;
+        (((u >> 5) & 0x7F) << 25)
+            | (rs2 << 20)
+            | (rs1 << 15)
+            | (0b011 << 12)
+            | ((u & 0x1F) << 7)
+            | 0x23
+    };
+    let enc_bne = |rs1: u32, rs2: u32, imm: i32| -> u32 {
+        let u = imm as u32;
+        (((u >> 12) & 1) << 31)
+            | (((u >> 5) & 0x3F) << 25)
+            | (rs2 << 20)
+            | (rs1 << 15)
+            | (0b001 << 12)
+            | (((u >> 1) & 0xF) << 8)
+            | (((u >> 11) & 1) << 7)
+            | 0x63
+    };
+    let enc_jal = |rd: u32, off: i32| -> u32 {
+        let u = off as u32;
+        (((u >> 20) & 1) << 31)
+            | (((u >> 1) & 0x3FF) << 21)
+            | (((u >> 11) & 1) << 20)
+            | (((u >> 12) & 0xFF) << 12)
+            | (rd << 7)
+            | 0x6F
+    };
+    let mut guest = Vec::<u32>::new();
+    let mut fail_branches = Vec::<usize>::new();
+
+    // Trap handler at BASE + 0x200 counts IllegalInstruction traps in x20 and skips 4 bytes.
+    let trap_off = 0x200u32;
+    guest.push(enc_auipc(11, 0)); // x11 = BASE
+    guest.push(enc_addi(1, 11, trap_off as i32));
+    guest.push(enc_csrrw(0, machine::MTVEC, 1));
+    guest.push(enc_addi(1, 0, 0x200)); // mstatus.VS = Initial
+    guest.push(enc_csrrs(0, machine::MSTATUS, 1));
+    guest.push(enc_addi(20, 0, 0));
+    guest.push(enc_addi(10, 0, 4));
+
+    // SEW=32, LMUL=1
+    guest.push(enc_vsetvli(0, 10, vtype_bits(false, false, 2, 0)));
+    guest.push(enc_opv(0x35, true, 4, 5, OPMVV, 8)); // vwadd.wv v8, v4, v5 (trap #1)
+    guest.push(enc_opv(0x00, false, 0, 2, OPIVV, 4)); // vadd.vv v4, v0, v2, v0.t (trap #2)
+    guest.push(enc_opv(0x18, false, 0, 4, OPIVV, 2)); // vmseq.vv v2, v0, v4, v0.t (trap #3)
+    guest.push(enc_opv(0x18, false, 2, 4, OPIVV, 0)); // vmseq.vv v0, v2, v4, v0.t (legal!)
+
+    // SEW=16, LMUL=1
+    guest.push(enc_vsetvli(0, 10, vtype_bits(false, false, 1, 0)));
+    guest.push(enc_opv(0x2C, true, 4, 5, OPIVV, 8)); // vnsrl.wv v8, v4, v5 (trap #4)
+    guest.push(enc_opv(0x3D, true, 5, 6, OPMVV, 4)); // vwmacc.vv v4, v5, v6 (trap #5)
+
+    // Expect exactly 5 IllegalInstruction traps
+    guest.push(enc_addi(21, 0, 5));
+    fail_branches.push(guest.len());
+    guest.push(0);
+
+    // Pass: write 1 to TOHOST
+    let enc_lui = |rd: u32, imm20: u32| -> u32 { (imm20 << 12) | (rd << 7) | 0x37 };
+    guest.push(enc_lui(14, 1));
+    guest.push(0x00E5_8733); // add x14, x11, x14
+    guest.push(enc_addi(15, 0, 1));
+    guest.push(enc_sd(15, 14, 0));
+    guest.push(enc_jal(0, 0));
+
+    let fail_idx = guest.len();
+    guest.push(enc_lui(14, 1));
+    guest.push(0x00E5_8733);
+    guest.push(enc_addi(15, 0, 3));
+    guest.push(enc_sd(15, 14, 0));
+    guest.push(enc_jal(0, 0));
+
+    for idx in fail_branches {
+        let disp = ((fail_idx as i32) - (idx as i32)) * 4;
+        guest[idx] = enc_bne(20, 21, disp);
+    }
+
+    assert!(guest.len() * 4 <= trap_off as usize);
+    guest.resize((trap_off / 4) as usize, 0x0000_0013);
+    // Handler: if mcause != 2 skip count; mepc += 4; mret
+    guest.push(enc_csrrs(22, machine::MCAUSE, 0));
+    guest.push(enc_addi(23, 0, 2));
+    guest.push(enc_bne(22, 23, 8));
+    guest.push(enc_addi(20, 20, 1));
+    guest.push(enc_csrrs(24, machine::MEPC, 0));
+    guest.push(enc_addi(24, 24, 4));
+    guest.push(enc_csrrw(0, machine::MEPC, 24));
+    guest.push(0x3020_0073); // mret
+
+    let elf_bytes = common::public_elf::elf_with_signature(
+        &guest,
+        0,
+        common::public_elf::BASE,
+        Some(common::public_elf::TOHOST),
+        None,
+        0x4000,
+    );
+    let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
+    let mut cfg = MachineConfig::new(PlatformKind::Native);
+    cfg.isa = IsaProfile::Rva23U64;
+    let res =
+        load_and_run_image_with_config_and_rx(image, cfg, Some(500), None, None, false, None, None)
+            .unwrap();
+    assert!(!res.timed_out && res.error.is_none());
+    assert_eq!(
+        res.exit_code, 0,
+        "public ELF RVA23U64 int_alu multi-EEW overlap guest must pass"
+    );
+}

@@ -925,7 +925,7 @@ pub(super) fn execute_fp(
 
         if matches!(dec.op, FpOp::MvSF) {
             let vstart_in = state.vstart();
-            let wrote_elem = vstart_in < state.vl();
+            let wrote_elem = vstart_in == 0 && state.vl() > 0;
             if wrote_elem {
                 write_elem_sew(state, dec.vd, 0, dec.sew_bits, scalar_raw);
             }
