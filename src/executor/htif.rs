@@ -46,7 +46,12 @@ pub fn dump_signature(
         )));
     }
 
-    let mut data = Vec::with_capacity(size_usize);
+    let mut data = Vec::new();
+    data.try_reserve_exact(size_usize).map_err(|err| {
+        ExecutorError::ExecutionError(format!(
+            "Signature region size {size} cannot be allocated: {err}"
+        ))
+    })?;
     let mut current_addr = addr;
 
     // Read memory in larger chunks to reduce lock overhead

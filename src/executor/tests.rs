@@ -832,4 +832,11 @@ fn dump_signature_handles_u64_max_boundary_and_rejects_overflow() {
         file_offset: 0,
     };
     assert!(dump_signature(&mem, Some(&overflow_aligned)).is_err());
+
+    let over_isize = SignatureInfo {
+        vaddr: 0,
+        size: (isize::MAX as u64) + 1,
+        file_offset: 0,
+    };
+    assert!(dump_signature(&mem, Some(&over_isize)).is_err());
 }

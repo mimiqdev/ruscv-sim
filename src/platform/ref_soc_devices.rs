@@ -1066,11 +1066,12 @@ impl MmioDevice for CrgSyscon {
             crg_reg::WDT_LOAD => {
                 let w = Self::check_width_align(offset, width, true)?;
                 let val = decode_u64(payload);
-                // Store raw halves so a split 64-bit write with low word 0 (e.g.
-                // 0x1_0000_0000) is not corrupted before WDT_LOAD_HI is written;
+                // Clamp full 64-bit writes immediately. Store raw low 32 bits
+                // on 32-bit writes so a split 64-bit write with low word 0
+                // (e.g. 0x1_0000_0000) is not corrupted before WDT_LOAD_HI;
                 // reads, WDT_CTRL enable, and WDT_KICK clamp to >= 1.
                 self.wdt_load = if w == 8 {
-                    val
+                    val.max(1)
                 } else {
                     (self.wdt_load & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF)
                 };
@@ -1979,6 +1980,28 @@ mod snapshot_tests {
         )
         .unwrap();
         assert_eq!(crg.next_deadline(), Some(11));
+
+        // Full 64-bit write of 0 clamps immediately to 1, so a subsequent
+        // WDT_LOAD_HI = 1 yields 0x0000_0001_0000_0001.
+        crg.write(
+            crg_reg::WDT_LOAD_HI,
+            PhysicalWidth::Word,
+            &1u32.to_le_bytes(),
+            &mut BusAccessContext::new(None, 0, 10, &mut |_| {}, None),
+        )
+        .unwrap();
+        let after_hi = crg
+            .read(
+                crg_reg::WDT_LOAD,
+                PhysicalWidth::Doubleword,
+                PhysicalAccessKind::DataRead,
+                &mut BusAccessContext::new(None, 0, 10, &mut |_| {}, None),
+            )
+            .unwrap();
+        assert_eq!(
+            u64::from_le_bytes(after_hi.as_slice().unwrap().try_into().unwrap()),
+            0x0000_0001_0000_0001
+        );
     }
 
     #[test]

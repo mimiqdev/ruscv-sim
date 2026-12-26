@@ -618,12 +618,17 @@ impl CsrFile {
                 "CSR snapshot cannot be virtualized in Machine mode",
             ));
         }
-        // Reject virtualized snapshots when hypervisor is explicitly disabled.
-        // `validate_core_snapshot_bytes` creates an unconfigured `CsrFile::new`
-        // (`capability_overrides.hypervisor == None`) solely to pre-validate
-        // bytes before RAM allocation; every configured `RiscvCore` calls
-        // `set_hypervisor(...)`.
-        if snapshot.virtualized && !*hypervisor && capability_overrides.hypervisor == Some(false) {
+        // Reject virtualized snapshots whenever this CSR file is configured
+        // without hypervisor support (`set_hypervisor(false)` sets
+        // `capability_overrides.hypervisor = Some(false)`, and `set_isa` sets
+        // `installed_isa = Some(...)`). Bare `CsrFile::new(...)` leaves both
+        // unset, which `src/core/snapshot.rs::validate_core_snapshot_bytes`
+        // (outside this PR's file scope) uses to prevalidate bytes before RAM
+        // allocation.
+        if snapshot.virtualized
+            && !*hypervisor
+            && (capability_overrides.hypervisor == Some(false) || installed_isa.is_some())
+        {
             return Err(SnapshotError::malformed(
                 "CSR snapshot is virtualized but hypervisor extension is disabled",
             ));
@@ -728,5 +733,23 @@ mod tests {
         let mut target_no_h = CsrFile::new(0);
         target_no_h.set_hypervisor(false);
         assert!(target_no_h.restore_snapshot_bytes(&sup_virt_bytes).is_err());
+
+        // `set_isa` leaves `capability_overrides.hypervisor == None` while
+        // marking the CSR file configured via `installed_isa = Some(...)`.
+        let mut target_isa_no_h = CsrFile::new(0);
+        target_isa_no_h.set_isa(crate::isa::IsaProfile::Rv64ima);
+        assert!(target_isa_no_h.capability_overrides.hypervisor.is_none());
+        assert!(target_isa_no_h
+            .restore_snapshot_bytes(&sup_virt_bytes)
+            .is_err());
+
+        let mut target_sup_h = CsrFile::new(0);
+        target_sup_h.set_hypervisor(true);
+        assert!(target_sup_h.restore_snapshot_bytes(&sup_virt_bytes).is_ok());
+
+        // Bare unconfigured `CsrFile::new(0)` mirrors
+        // `src/core/snapshot.rs::validate_core_snapshot_bytes` prevalidation.
+        let mut bare_scratch = CsrFile::new(0);
+        assert!(bare_scratch.restore_snapshot_bytes(&sup_virt_bytes).is_ok());
     }
 }
