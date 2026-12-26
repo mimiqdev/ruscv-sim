@@ -185,6 +185,7 @@ impl Uart16550 {
         *dlm = snapshot.dlm;
         *rx_trigger = snapshot.rx_trigger;
         *thre_ip = snapshot.thre_ip;
+        self.update_lsr();
         Ok(())
     }
 }
@@ -222,5 +223,55 @@ mod tests {
         let mut bad = encoded.clone();
         bad.push(0);
         assert!(UartSnapshot::decode(&bad).is_err());
+    }
+
+    #[test]
+    fn uart_snapshot_restore_reconciles_lsr_and_preserves_sticky_errors() {
+        use super::super::lsr_bits;
+
+        let sticky = lsr_bits::OE | lsr_bits::PE | lsr_bits::FE | lsr_bits::BI | lsr_bits::RFE;
+        let empty_stale = UartSnapshot {
+            rx_fifo: Vec::new(),
+            tx_fifo: Vec::new(),
+            ier: 0,
+            fcr: 0,
+            lcr: 0,
+            mcr: 0,
+            lsr: lsr_bits::DR | sticky,
+            msr: 0,
+            scr: 0,
+            dll: 0,
+            dlm: 0,
+            rx_trigger: 1,
+            thre_ip: false,
+        };
+        let mut uart = Uart16550::new(0x1000_0000);
+        uart.restore_state(&empty_stale).unwrap();
+        assert_eq!(
+            uart.inspect().registers[4],
+            lsr_bits::THRE | lsr_bits::TEMT | sticky
+        );
+
+        let full_stale = UartSnapshot {
+            rx_fifo: vec![0x41],
+            tx_fifo: vec![0x42; FIFO_DEPTH],
+            ier: 0,
+            fcr: super::super::fcr_bits::FIFO_ENABLE,
+            lcr: 0,
+            mcr: 0,
+            lsr: lsr_bits::THRE | lsr_bits::TEMT | lsr_bits::OE,
+            msr: 0,
+            scr: 0,
+            dll: 0,
+            dlm: 0,
+            rx_trigger: 1,
+            thre_ip: true,
+        };
+        let mut non_instant = Uart16550::new(0x1000_0000);
+        non_instant.restore_state(&full_stale).unwrap();
+        assert_eq!(
+            non_instant.inspect().registers[4],
+            lsr_bits::DR | lsr_bits::OE
+        );
     }
 }

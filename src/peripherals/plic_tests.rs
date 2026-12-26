@@ -321,6 +321,51 @@ fn test_plic_enable_boundary() {
 }
 
 #[test]
+fn test_plic_enable_masks_unimplemented_sources() {
+    let mut one = Plic::new(0x0C00_0000, 1, 1);
+    one.write_enable(0, 0, u32::MAX);
+    one.write_enable(0, 1, u32::MAX);
+    assert_eq!(one.read_enable(0, 0), 0);
+    assert_eq!(one.read_enable(0, 1), 0);
+
+    let mut exact = Plic::new(0x0C00_0000, 32, 1);
+    for word in 0..32 {
+        exact.write_enable(0, word, u32::MAX);
+    }
+    assert_eq!(exact.read_enable(0, 0), 0xFFFF_FFFE);
+    for word in 1..32 {
+        assert_eq!(exact.read_enable(0, word), 0, "word {word}");
+    }
+
+    let mut partial = Plic::new(0x0C00_0000, 33, 1);
+    for word in 0..32 {
+        partial.write_enable(0, word, u32::MAX);
+    }
+    assert_eq!(partial.read_enable(0, 0), 0xFFFF_FFFE);
+    assert_eq!(partial.read_enable(0, 1), 0x1);
+    for word in 2..32 {
+        assert_eq!(partial.read_enable(0, word), 0, "word {word}");
+    }
+    // Even if backing storage has unimplemented bits set, read_enable masks them.
+    partial.contexts[0].enabled[1] = u32::MAX;
+    assert_eq!(partial.read_enable(0, 1), 0x1);
+
+    let mut forty = Plic::new(0x0C00_0000, 40, 1);
+    forty.write_enable(0, 1, u32::MAX);
+    forty.write_enable(0, 2, u32::MAX);
+    assert_eq!(forty.read_enable(0, 1), 0xFF);
+    assert_eq!(forty.read_enable(0, 2), 0);
+
+    let mut full = Plic::new(0x0C00_0000, 1024, 1);
+    full.write_enable(0, 0, u32::MAX);
+    full.write_enable(0, 31, u32::MAX);
+    full.write_enable(0, 32, u32::MAX);
+    assert_eq!(full.read_enable(0, 0), 0xFFFF_FFFE);
+    assert_eq!(full.read_enable(0, 31), u32::MAX);
+    assert_eq!(full.read_enable(0, 32), 0);
+}
+
+#[test]
 fn test_plic_complete_invalid_irq() {
     let mut plic = Plic::new(0x0C00_0000, 32, 2);
 

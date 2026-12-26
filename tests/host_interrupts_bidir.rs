@@ -574,6 +574,9 @@ fn in_tree_uart_rx_triggers_plic_source_10_on_native_and_tlm_routes() {
     // then exits via tohost with x25.
     let mut code = Vec::new();
     load_u32(&mut code, 18, SYSTEM_BUS_UART_BASE);
+    // FCR = FIFO_ENABLE (0x01) at offset 2
+    code.push(elf::addi(5, 0, 0x01));
+    code.push(sb(5, 18, 2));
     // MCR = OUT2 (0x08) at offset 4
     code.push(elf::addi(5, 0, 0x08));
     code.push(sb(5, 18, 4));
@@ -678,6 +681,8 @@ fn in_tree_uart_rx_overrun_triggers_elsi_and_clears_on_lsr_read() {
     // and exits with LSR value (containing OE bit 0x02).
     let mut code = Vec::new();
     load_u32(&mut code, 18, SYSTEM_BUS_UART_BASE);
+    code.push(elf::addi(5, 0, 0x01)); // FCR = FIFO_ENABLE
+    code.push(sb(5, 18, 2));
     code.push(elf::addi(5, 0, 0x08)); // MCR = OUT2
     code.push(sb(5, 18, 4));
     code.push(elf::addi(5, 0, 0x04)); // IER = ELSI

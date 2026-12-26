@@ -187,6 +187,10 @@ proptest! {
         write_count in 0usize..50usize
     ) {
         let mut uart = Uart16550::new(0x1000_0000);
+        uart.write_reg(
+            ruscv_sim::peripherals::uart16550::reg_offset::IIR_FCR,
+            ruscv_sim::peripherals::uart16550::fcr_bits::FIFO_ENABLE,
+        );
 
         // 尝试写入多个字节
         let bytes_to_write = write_count.min(20);

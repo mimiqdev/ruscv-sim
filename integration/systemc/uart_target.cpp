@@ -285,10 +285,12 @@ uint8_t UartTarget::read_rbr() {
 }
 
 void UartTarget::write_thr(uint8_t byte) {
-    if (tx_fifo_.size() < kFifoDepth) {
-        tx_fifo_.push_back(byte);
-        update_lsr();
-    }
+    (void)byte;
+    // Transmission completes synchronously inside serve(), so no bytes remain
+    // queued in tx_fifo_; drain immediately to keep LSR.THRE | LSR.TEMT set
+    // past 16 bytes.
+    tx_fifo_.clear();
+    update_lsr();
 }
 
 void UartTarget::receive_byte(uint8_t byte) {

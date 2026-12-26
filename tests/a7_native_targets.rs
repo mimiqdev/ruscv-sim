@@ -309,6 +309,10 @@ fn native_uart_rejections_preserve_fifo_status_and_output_then_success_has_one_e
         .set_output_callback(move |byte| output_copy.lock().unwrap().push(byte));
     {
         let mut guard = uart.lock().unwrap();
+        guard.write_reg(
+            uart16550::reg_offset::IIR_FCR,
+            uart16550::fcr_bits::FIFO_ENABLE,
+        );
         guard.write_reg(uart16550::reg_offset::MCR, uart16550::mcr_bits::OUT2);
         guard.write_reg(
             uart16550::reg_offset::IER,

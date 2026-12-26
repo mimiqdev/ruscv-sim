@@ -378,14 +378,7 @@ impl Uart16550 {
         if (self.ier & ier_bits::ELSI) != 0 && (self.lsr & 0x1E) != 0 {
             iir |= iir_bits::LINE_STATUS;
         } else if (self.ier & ier_bits::ERBFI) != 0 && (self.lsr & lsr_bits::DR) != 0 {
-            if self.fifo_enabled()
-                && self.rx_fifo.len() >= self.rx_trigger as usize
-                && self.rx_trigger == 14
-            {
-                iir |= iir_bits::CHARACTER_TIMEOUT;
-            } else {
-                iir |= iir_bits::RECEIVE_DATA;
-            }
+            iir |= iir_bits::RECEIVE_DATA;
         } else if (self.ier & ier_bits::ETBEI) != 0
             && self.thre_ip
             && (self.lsr & lsr_bits::THRE) != 0
@@ -402,7 +395,8 @@ impl Uart16550 {
 
     /// 接收一个字节（外部调用）
     pub fn receive_byte(&mut self, byte: u8) {
-        if self.rx_fifo.len() < FIFO_DEPTH {
+        let capacity = if self.fifo_enabled() { FIFO_DEPTH } else { 1 };
+        if self.rx_fifo.len() < capacity {
             self.rx_fifo.push(byte);
             self.update_lsr();
             self.check_interrupt();

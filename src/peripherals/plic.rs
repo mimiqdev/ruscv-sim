@@ -271,10 +271,32 @@ impl Plic {
         }
     }
 
+    /// Bitmask of implemented interrupt sources in enable register `word_idx`
+    /// (source 0 and sources `>= num_sources` are hardwired to 0).
+    fn enable_word_mask(&self, word_idx: usize) -> u32 {
+        let base = (word_idx as u32).saturating_mul(32);
+        if base >= self.num_sources {
+            return 0;
+        }
+        let remaining = self.num_sources - base;
+        let implemented = if remaining >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << remaining) - 1
+        };
+        if word_idx == 0 {
+            implemented & !0x1
+        } else {
+            implemented
+        }
+    }
+
     /// 读取中断使能状态
     pub fn read_enable(&self, context_id: u32, word_idx: usize) -> u32 {
         if let Some(ctx) = self.contexts.get(context_id as usize) {
-            ctx.enabled.get(word_idx).copied().unwrap_or(0)
+            ctx.enabled
+                .get(word_idx)
+                .map_or(0, |&word| word & self.enable_word_mask(word_idx))
         } else {
             0
         }
@@ -282,10 +304,9 @@ impl Plic {
 
     /// 写入中断使能状态
     pub fn write_enable(&mut self, context_id: u32, word_idx: usize, value: u32) {
+        let masked_value = value & self.enable_word_mask(word_idx);
         if let Some(ctx) = self.contexts.get_mut(context_id as usize) {
             if word_idx < 32 {
-                // 确保中断源 0 永远禁用
-                let masked_value = if word_idx == 0 { value & !0x1 } else { value };
                 ctx.enabled[word_idx] = masked_value;
             }
         }
