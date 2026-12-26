@@ -917,19 +917,25 @@ fn cold_cache_pmp_write_before_first_batch_counts_once() {
     {
         let mut mem = ram.lock().unwrap();
         mem.write_word(0x00, 0x0010_8093).unwrap(); // addi x1, x1, 1
-        mem.write_word(0x04, 0xFF9F_F06F).unwrap(); // jal x0, -4
+        mem.write_word(0x04, 0x0010_8093).unwrap(); // addi x1, x1, 1
+        mem.write_word(0x08, 0xFF9F_F06F).unwrap(); // jal x0, -8
     }
     let mut core =
         RiscvCore::new(ram.clone(), ram.clone()).with_pmp_entries(crate::isa::PmpEntries::Sixteen);
     core.set_isa_profile(IsaProfile::Rva23S64).unwrap();
     core.reset(RAM_BASE, 0);
+    // `reset()` performs an explicit fast-cache invalidation, so no stale CSR
+    // invalidation latch should remain afterward.
+    assert!(!core.state_mut().csr.take_fast_cache_invalidation());
     core.enable_fast_stats();
 
+    let pre_epoch = core.state().csr.pmp_epoch();
     // Mutate PMPADDR0 before any fast batch has allocated `self.fast_cache`.
     core.state_mut()
         .csr
         .write(machine::PMPADDR0, (1u64 << 54) - 1)
         .expect("write pmpaddr0 on cold cache");
+    assert_ne!(core.state().csr.pmp_epoch(), pre_epoch);
 
     let first = {
         let ram_guard = ram.lock().unwrap();
@@ -952,16 +958,13 @@ fn cold_cache_pmp_write_before_first_batch_counts_once() {
     assert!(first.executed > 0);
 
     let after = core.take_fast_stats().unwrap().block_cache_invalidations;
-    let total = after.full_invalidate
-        + after.page_scoped
-        + after.csr_requested
-        + after.smc_after_batch
-        + after.write_gen_mismatch
-        + after.pmp_epoch_mismatch
-        + after.config_changed;
+    let expected = super::BlockCacheInvalidationCounts {
+        csr_requested: 1,
+        ..Default::default()
+    };
     assert_eq!(
-        total, 1,
-        "cold-cache PMP write before first batch must count exactly once, got {after:?}"
+        after, expected,
+        "cold-cache PMP write before first batch must record only csr_requested once"
     );
 }
 
@@ -1033,5 +1036,68 @@ fn guest_csrrw_pmpaddr0_on_warm_cache_counts_only_pmp_epoch_mismatch() {
     assert_eq!(
         after, expected,
         "guest CSRRW to PMPADDR0 on warm cache must increment only pmp_epoch_mismatch"
+    );
+}
+
+#[test]
+fn set_pmp_entries_on_warm_cache_counts_only_pmp_epoch_mismatch() {
+    use crate::core::fast::FastRamSlice;
+    use crate::core::RiscvCore;
+    use crate::memory::{MemoryInterface, SimpleMemory};
+    use std::sync::Mutex;
+
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x10_000)));
+    {
+        let mut mem = ram.lock().unwrap();
+        mem.write_word(0x00, 0x0010_8093).unwrap(); // addi x1, x1, 1
+        mem.write_word(0x04, 0x0010_8093).unwrap(); // addi x1, x1, 1
+        mem.write_word(0x08, 0xFF9F_F06F).unwrap(); // jal x0, -8
+    }
+    let mut core =
+        RiscvCore::new(ram.clone(), ram.clone()).with_pmp_entries(crate::isa::PmpEntries::Disabled);
+    core.set_isa_profile(IsaProfile::Rva23S64).unwrap();
+    core.reset(RAM_BASE, 0);
+    core.enable_fast_stats();
+
+    let run_batch = |core: &mut RiscvCore| {
+        let ram_guard = ram.lock().unwrap();
+        ram_guard.with_fast_slice(|slice, track_writes, write_gen, rec| {
+            let out = core.run_fast_batch_on_ram(
+                FastRamSlice {
+                    bytes: slice,
+                    base: RAM_BASE,
+                    write_gen,
+                    tohost_offset: None,
+                    track_writes,
+                },
+                8,
+                rec,
+            );
+            let wrote = out.wrote_ram;
+            (out, wrote)
+        })
+    };
+
+    // Warm up the fast block cache.
+    let first = run_batch(&mut core);
+    assert!(first.executed > 0);
+    let before = core
+        .fast_stats_mut()
+        .unwrap()
+        .block_cache_invalidations
+        .clone();
+
+    // `set_pmp_entries` bumps `pmp_epoch`, latches `pending_fast_cache_invalidation`,
+    // and immediately invokes `invalidate_fast_cache()`.
+    core.set_pmp_entries(crate::isa::PmpEntries::Sixteen);
+    let second = run_batch(&mut core);
+    assert!(second.executed > 0);
+
+    let after = core.take_fast_stats().unwrap().block_cache_invalidations;
+    let mut expected = before;
+    expected.pmp_epoch_mismatch += 1;
+    assert_eq!(
+        after, expected,
+        "set_pmp_entries on warm cache must increment only pmp_epoch_mismatch once"
     );
 }

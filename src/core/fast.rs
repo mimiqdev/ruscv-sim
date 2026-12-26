@@ -2004,6 +2004,7 @@ impl RiscvCore {
         if let Some(stats) = self.fast_stats.as_deref_mut() {
             stats.record_cache_invalidation(reason);
         }
+        let _ = self.state.csr.take_fast_cache_invalidation();
         let pmp_epoch = self.state.csr.pmp_epoch();
         if let Some(cache) = self.fast_cache.as_mut() {
             cache.invalidate();
