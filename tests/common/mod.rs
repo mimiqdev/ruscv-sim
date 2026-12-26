@@ -25,6 +25,11 @@ pub mod rv64 {
     }
 
     pub fn enc_b(off: i32, rs2: u32, rs1: u32, funct3: u32) -> u32 {
+        assert!(off % 2 == 0, "branch offset {off} is not 2-byte aligned");
+        assert!(
+            (-4096..=4094).contains(&off),
+            "branch offset {off} out of range (-4096..=4094)"
+        );
         let u = (off as u32) & 0x1FFF;
         (((u >> 12) & 1) << 31)
             | (((u >> 5) & 0x3F) << 25)
@@ -37,6 +42,11 @@ pub mod rv64 {
     }
 
     pub fn enc_j(off: i32, rd: u32) -> u32 {
+        assert!(off % 2 == 0, "jal offset {off} is not 2-byte aligned");
+        assert!(
+            (-1_048_576..=1_048_574).contains(&off),
+            "jal offset {off} out of range (-1048576..=1048574)"
+        );
         let u = (off as u32) & 0x1F_FFFF;
         (((u >> 20) & 1) << 31)
             | (((u >> 1) & 0x3FF) << 21)
@@ -52,6 +62,10 @@ pub mod rv64 {
 
     pub fn addi(rd: u32, rs1: u32, imm: i32) -> u32 {
         enc_i(imm, rs1, 0, rd, 0x13)
+    }
+
+    pub fn addiw(rd: u32, rs1: u32, imm: i32) -> u32 {
+        enc_i(imm, rs1, 0, rd, 0x1B)
     }
 
     pub fn add(rd: u32, rs1: u32, rs2: u32) -> u32 {
@@ -323,7 +337,9 @@ pub mod rv64 {
                 let lo12 = (lo32 << 20) >> 20;
                 self.emit(lui(rd, hi20));
                 if lo12 != 0 {
-                    self.emit(addi(rd, rd, lo12));
+                    // Use ADDIW so values in 0x7fff_f800..=0x7fff_ffff remain zero-extended
+                    // after LUI sign-extends 0x8000_0000 in RV64.
+                    self.emit(addiw(rd, rd, lo12));
                 }
                 return;
             }
@@ -399,6 +415,11 @@ pub mod rv64 {
 
         pub fn finish(mut self) -> Vec<u32> {
             let labels = self.labels;
+            let checked_offset = |idx: usize, target: usize, label: &str| -> i32 {
+                let delta = (target as i128 - idx as i128) * 4;
+                i32::try_from(delta)
+                    .unwrap_or_else(|_| panic!("offset {delta} for label {label} overflows i32"))
+            };
             for fixup in self.fixups {
                 match fixup {
                     Fixup::Branch {
@@ -411,7 +432,7 @@ pub mod rv64 {
                         let target = *labels
                             .get(&label)
                             .unwrap_or_else(|| panic!("undefined label {label}"));
-                        let off = ((target as isize - idx as isize) * 4) as i32;
+                        let off = checked_offset(idx, target, &label);
                         self.code[idx] = if is_bne {
                             bne(rs1, rs2, off)
                         } else {
@@ -422,14 +443,14 @@ pub mod rv64 {
                         let target = *labels
                             .get(&label)
                             .unwrap_or_else(|| panic!("undefined label {label}"));
-                        let off = ((target as isize - idx as isize) * 4) as i32;
+                        let off = checked_offset(idx, target, &label);
                         self.code[idx] = jal(rd, off);
                     }
                     Fixup::La { idx, rd, label } => {
                         let target = *labels
                             .get(&label)
                             .unwrap_or_else(|| panic!("undefined label {label}"));
-                        let off = ((target as isize - idx as isize) * 4) as i32;
+                        let off = checked_offset(idx, target, &label);
                         let hi = ((i64::from(off) + 0x800) >> 12) as u32 & 0xF_FFFF;
                         let lo = (i64::from(off) - (i64::from(hi) << 12)) as i32;
                         self.code[idx] = auipc(rd, hi);
@@ -461,11 +482,12 @@ pub mod elf64 {
 
     pub fn build(entry: u64, segments: &[Segment<'_>]) -> Vec<u8> {
         assert!(!segments.is_empty(), "ELF requires at least one segment");
+        const PAGE_ALIGN: usize = 0x1000;
         let ehdr_size = 64usize;
         let phdr_size = 56usize;
         let headers_end = ehdr_size + segments.len() * phdr_size;
         let mut offsets = Vec::with_capacity(segments.len());
-        let mut cursor = align_up(headers_end, 0x1000);
+        let mut cursor = align_up(headers_end, PAGE_ALIGN);
         for seg in segments {
             assert!(
                 seg.mem_size >= seg.data.len() as u64,
@@ -473,8 +495,13 @@ pub mod elf64 {
                 seg.mem_size,
                 seg.data.len()
             );
-            offsets.push(cursor);
-            cursor = align_up(cursor + seg.data.len(), 0x1000);
+            let align_rem = (seg.vaddr as usize) % PAGE_ALIGN;
+            let offset = align_up_congruent(cursor, PAGE_ALIGN, align_rem);
+            assert_eq!(offset % PAGE_ALIGN, align_rem);
+            offsets.push(offset);
+            cursor = offset
+                .checked_add(seg.data.len())
+                .expect("segment offset overflow");
         }
         let total_size = offsets.last().unwrap() + segments.last().unwrap().data.len();
         let mut elf = vec![0u8; total_size];
@@ -522,6 +549,12 @@ pub mod elf64 {
 
     fn align_up(value: usize, alignment: usize) -> usize {
         (value + alignment - 1) & !(alignment - 1)
+    }
+
+    fn align_up_congruent(value: usize, alignment: usize, remainder: usize) -> usize {
+        let rem = value % alignment;
+        let delta = (remainder + alignment - rem) % alignment;
+        value.checked_add(delta).expect("alignment overflow")
     }
 }
 

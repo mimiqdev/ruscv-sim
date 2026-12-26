@@ -175,16 +175,12 @@ fn test_load_and_run_truncated_elf() {
     assert_eq!(truncated_elf.len(), 64);
 
     let err = load_and_run(&truncated_elf, Some(10), Some(0x40008000), None, false).unwrap_err();
-    let msg = err.to_string();
     assert!(
-        msg.contains("out of bounds")
-            || msg.contains("truncated")
-            || msg.contains("Program header"),
-        "expected truncation/bounds error, got: {msg}"
-    );
-    assert!(
-        !msg.contains("Unsupported machine"),
-        "should reach truncation check rather than rejecting architecture: {msg}"
+        matches!(
+            err,
+            ExecutorError::ElfLoadError(ruscv_sim::elf::ElfError::PhOutOfBounds)
+        ),
+        "expected ElfError::PhOutOfBounds, got: {err:?}"
     );
 }
 
@@ -293,23 +289,69 @@ fn test_simulator_invalid_elf() {
 /// Test: HTIF exit code extraction with zero tohost
 #[test]
 fn test_htif_exit_code_zero() {
-    // Test via the public load_and_run API with invalid ELF (triggers internal exit code checks)
-    let result = load_and_run(&[], Some(10), Some(0x40008000), None, false);
-    // Result should be error since ELF is invalid
-    assert!(result.is_err());
-}
-
-/// Test: HTIF exit code extraction with non-exit value
-#[test]
-fn test_htif_exit_code_non_exit() {
-    // A valid guest that never writes to tohost must reach the cycle limit.
-    let result = load_and_run(&no_exit_elf(), Some(5), Some(FIXED_TOHOST), None, false).unwrap();
+    // A valid guest that leaves .tohost at 0 must not exit before the cycle budget.
+    let mut sim = RiscVSimulator::new(0x10000);
+    sim.load_elf(&no_exit_elf()).unwrap();
+    let result = sim.run(Some(5)).unwrap();
 
     assert_eq!(result.exit_code, 1);
     assert_eq!(result.cycles, 5);
     assert_eq!(result.final_pc, fixture::BASE + 20);
     assert!(result.timed_out);
     assert_eq!(result.error.as_deref(), Some("Timeout after 5 cycles"));
+    let tohost_bytes = sim.read_mem(fixture::TOHOST_SEGMENT_OFFSET, 8).unwrap();
+    assert_eq!(u64::from_le_bytes(tohost_bytes.try_into().unwrap()), 0);
+}
+
+/// Test: HTIF exit code extraction with non-exit value
+#[test]
+fn test_htif_exit_code_non_exit() {
+    // An even nonzero payload written to tohost is not an exit signal:
+    // both the flat RAM path and the native HTIF bus path must continue to timeout.
+    const NON_EXIT_PAYLOAD: u64 = 0x100;
+
+    let flat_code = [
+        fixture::auipc(4, 1),
+        fixture::addi(5, 0, NON_EXIT_PAYLOAD as i32),
+        fixture::sd(5, 4, 0),
+        fixture::nop(),
+        fixture::nop(),
+        fixture::nop(),
+    ];
+    let flat_elf = fixture::elf_with_code(&flat_code, 0, true, false, 0x3000);
+    let mut sim = RiscVSimulator::new(0x10000);
+    sim.load_elf(&flat_elf).unwrap();
+    let flat_result = sim.run(Some(6)).unwrap();
+    assert_eq!(flat_result.exit_code, 1);
+    assert_eq!(flat_result.cycles, 6);
+    assert_eq!(flat_result.final_pc, fixture::BASE + 24);
+    assert!(flat_result.timed_out);
+    assert_eq!(flat_result.error.as_deref(), Some("Timeout after 6 cycles"));
+    let tohost_bytes = sim.read_mem(fixture::TOHOST_SEGMENT_OFFSET, 8).unwrap();
+    assert_eq!(
+        u64::from_le_bytes(tohost_bytes.try_into().unwrap()),
+        NON_EXIT_PAYLOAD
+    );
+
+    let native_code = [
+        fixture::lui(4, 0x40008),
+        fixture::addi(5, 0, NON_EXIT_PAYLOAD as i32),
+        fixture::sd(5, 4, 0),
+        fixture::nop(),
+        fixture::nop(),
+        fixture::nop(),
+    ];
+    let native_elf = fixture::elf_with_code(&native_code, 0, false, false, 0x3000);
+    let native_result =
+        load_and_run(&native_elf, Some(6), Some(FIXED_TOHOST), None, false).unwrap();
+    assert_eq!(native_result.exit_code, 1);
+    assert_eq!(native_result.cycles, 6);
+    assert_eq!(native_result.final_pc, fixture::BASE + 24);
+    assert!(native_result.timed_out);
+    assert_eq!(
+        native_result.error.as_deref(),
+        Some("Timeout after 6 cycles")
+    );
 }
 
 /// Test: HTIF exit code extraction with alternative format
@@ -981,4 +1023,161 @@ fn test_execution_result_display() {
 
     // Debug format should work
     let _ = format!("{:?}", result);
+}
+
+#[test]
+fn test_common_rv64_li_boundary_values_execute_exact_64bit() {
+    let cases: [u64; 11] = [
+        0,
+        2047,
+        (-2048i64) as u64,
+        0x7fff_f7ff,
+        0x7fff_f800,
+        0x7fff_ffff,
+        0x8000_0000,
+        (-0x8000_0000i64) as u64,
+        0xffff_ffff_7fff_ffff,
+        0x7fff_ffff_ffff_ffff,
+        u64::MAX,
+    ];
+
+    let mut asm = common::rv64::Asm::new();
+    let mut pushed = Vec::new();
+    for (idx, &value) in cases.iter().enumerate() {
+        let rd = (idx + 1) as u32;
+        asm.li(rd, value);
+        common::rv64::push_li64(&mut pushed, rd, value);
+    }
+    let asm_code = asm.finish();
+
+    for (label, code) in [("Asm::li", &asm_code), ("push_li64", &pushed)] {
+        let elf = common::elf64::build_code(fixture::BASE, code, 0x1000);
+        let mut sim = RiscVSimulator::new(0x10000);
+        sim.load_elf(&elf).unwrap();
+        let result = sim.run(Some(code.len() as u64)).unwrap();
+        assert_eq!(result.cycles, code.len() as u64, "{label} cycle count");
+        for (idx, &expected) in cases.iter().enumerate() {
+            let rd = idx + 1;
+            assert_eq!(
+                sim.state().regs[rd],
+                expected,
+                "{label} materialized wrong 64-bit value in x{rd} for {expected:#018x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_common_rv64_branch_and_jal_valid_boundaries() {
+    assert_eq!(common::rv64::enc_b(-4096, 2, 1, 0) & 0x7f, 0x63);
+    assert_eq!(common::rv64::enc_b(0, 2, 1, 0) & 0x7f, 0x63);
+    assert_eq!(common::rv64::enc_b(4094, 2, 1, 0) & 0x7f, 0x63);
+    assert_eq!(common::rv64::enc_j(-1_048_576, 0) & 0x7f, 0x6f);
+    assert_eq!(common::rv64::enc_j(0, 0) & 0x7f, 0x6f);
+    assert_eq!(common::rv64::enc_j(1_048_574, 0) & 0x7f, 0x6f);
+
+    let mut asm = common::rv64::Asm::new();
+    asm.beq(0, 0, "fwd");
+    for _ in 0..1022 {
+        asm.emit(common::rv64::nop());
+    }
+    asm.label("fwd");
+    let code = asm.finish();
+    assert_eq!(code[0], common::rv64::beq(0, 0, 4092));
+}
+
+#[test]
+#[should_panic(expected = "out of range")]
+fn test_common_rv64_enc_b_rejects_forward_overflow() {
+    let _ = common::rv64::enc_b(4096, 0, 0, 0);
+}
+
+#[test]
+#[should_panic(expected = "out of range")]
+fn test_common_rv64_enc_b_rejects_backward_overflow() {
+    let _ = common::rv64::enc_b(-4098, 0, 0, 0);
+}
+
+#[test]
+#[should_panic(expected = "not 2-byte aligned")]
+fn test_common_rv64_enc_b_rejects_odd_offset() {
+    let _ = common::rv64::enc_b(2 + 1, 0, 0, 0);
+}
+
+#[test]
+#[should_panic(expected = "out of range")]
+fn test_common_rv64_enc_j_rejects_forward_overflow() {
+    let _ = common::rv64::enc_j(1_048_576, 0);
+}
+
+#[test]
+#[should_panic(expected = "out of range")]
+fn test_common_rv64_enc_j_rejects_backward_overflow() {
+    let _ = common::rv64::enc_j(-1_048_578, 0);
+}
+
+#[test]
+#[should_panic(expected = "not 2-byte aligned")]
+fn test_common_rv64_enc_j_rejects_odd_offset() {
+    let _ = common::rv64::enc_j(1, 0);
+}
+
+#[test]
+#[should_panic(expected = "out of range")]
+fn test_common_rv64_asm_branch_rejects_out_of_range_label() {
+    let mut asm = common::rv64::Asm::new();
+    asm.beq(0, 0, "too_far");
+    for _ in 0..1023 {
+        asm.emit(common::rv64::nop());
+    }
+    asm.label("too_far");
+    let _ = asm.finish();
+}
+
+#[test]
+#[should_panic(expected = "out of range")]
+fn test_common_rv64_asm_jal_rejects_out_of_range_label() {
+    let mut asm = common::rv64::Asm::new();
+    asm.jal(0, "too_far");
+    for _ in 0..262_143 {
+        asm.emit(common::rv64::nop());
+    }
+    asm.label("too_far");
+    let _ = asm.finish();
+}
+
+#[test]
+fn test_common_elf64_build_preserves_segment_alignment_congruence() {
+    let seg0 = common::elf64::words_to_bytes(&[fixture::nop(), fixture::nop()]);
+    let seg1 = common::elf64::words_to_bytes(&[fixture::nop()]);
+    let elf = common::elf64::build(
+        0x8000_0004,
+        &[
+            common::elf64::Segment {
+                vaddr: 0x8000_0004,
+                data: &seg0,
+                mem_size: 0x100,
+            },
+            common::elf64::Segment {
+                vaddr: 0x8001_0088,
+                data: &seg1,
+                mem_size: 0x100,
+            },
+        ],
+    );
+    let ph0_off = u64::from_le_bytes(elf[64 + 8..64 + 16].try_into().unwrap());
+    let ph0_vaddr = u64::from_le_bytes(elf[64 + 16..64 + 24].try_into().unwrap());
+    let ph0_align = u64::from_le_bytes(elf[64 + 48..64 + 56].try_into().unwrap());
+    assert_eq!(ph0_align, 0x1000);
+    assert_eq!(ph0_off % ph0_align, ph0_vaddr % ph0_align);
+
+    let ph1 = 64 + 56;
+    let ph1_off = u64::from_le_bytes(elf[ph1 + 8..ph1 + 16].try_into().unwrap());
+    let ph1_vaddr = u64::from_le_bytes(elf[ph1 + 16..ph1 + 24].try_into().unwrap());
+    let ph1_align = u64::from_le_bytes(elf[ph1 + 48..ph1 + 56].try_into().unwrap());
+    assert_eq!(ph1_align, 0x1000);
+    assert_eq!(ph1_off % ph1_align, ph1_vaddr % ph1_align);
+
+    let image = ruscv_sim::elf::LoadImage::parse(&elf).unwrap();
+    assert_eq!(image.entry_point(), 0x8000_0004);
 }
