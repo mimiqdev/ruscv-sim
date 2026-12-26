@@ -283,14 +283,35 @@ struct SpecialSymbolAddrs {
     end_signature: Option<u64>,
 }
 
+/// ELF header sentinel indicating extended program-header numbering.
+const PN_XNUM: u16 = 0xFFFF;
+/// Special ELF section indices.
+const SHN_UNDEF: u16 = 0;
+const SHN_LORESERVE: u16 = 0xFF00;
+const SHN_XINDEX: u16 = 0xFFFF;
+/// Maximum contiguous dense RAM buffer `load_elf_file` allocates before
+/// returning `ElfError::MemoryAllocationFailed` (prevents overcommit OOM kills
+/// on crafted `p_memsz` or sparse `p_vaddr` spans).
+const MAX_COMPAT_ELF_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
+/// Fixed stack buffer size for on-demand ELF metadata name lookups.
+const MAX_METADATA_NAME_BYTES: usize = 64;
+
+/// File-backed bounds of an ELF string table (`.shstrtab` or `.strtab`).
+#[derive(Clone, Copy)]
+struct StringTableSpan {
+    offset: u64,
+    size: u64,
+}
+
 /// Parsed ELF section header summary.
 struct ParsedSectionHeader {
-    name: String,
+    sh_name: u32,
     sh_type: u32,
     sh_flags: u64,
     sh_addr: u64,
     sh_offset: u64,
     sh_size: u64,
+    sh_entsize: u64,
 }
 
 /// Type alias for section header parsing result
@@ -439,7 +460,12 @@ impl LoadImage {
             .max(0x10000);
         let memory_size = usize::try_from(size).map_err(|_| ElfError::SegmentOutOfBounds)?;
         let mut segments = Vec::new();
+        let mut total_file_bytes = 0usize;
         for segment in loader.load_segments() {
+            loader.validate_segment_file_backing(segment)?;
+            if segment.p_memsz == 0 {
+                continue;
+            }
             let offset =
                 usize::try_from(segment.p_offset).map_err(|_| ElfError::SegmentOutOfBounds)?;
             let filesz =
@@ -451,22 +477,30 @@ impl LoadImage {
                 .checked_sub(base_addr)
                 .and_then(|offset| usize::try_from(offset).ok())
                 .ok_or(ElfError::SegmentOutOfBounds)?;
-            if mem_offset >= memory_size
-                || mem_offset
-                    .checked_add(memsz)
-                    .is_none_or(|end| end > memory_size)
+            if mem_offset
+                .checked_add(memsz)
+                .is_none_or(|end| end > memory_size)
             {
                 return Err(ElfError::SegmentOutOfBounds);
             }
+            total_file_bytes = total_file_bytes
+                .checked_add(filesz)
+                .filter(|&total| total <= data.len())
+                .ok_or(ElfError::SegmentOutOfBounds)?;
             let end = offset
                 .checked_add(filesz)
                 .ok_or(ElfError::SegmentOutOfBounds)?;
             let bytes = data.get(offset..end).ok_or(ElfError::SegmentOutOfBounds)?;
+            let mut file_bytes = Vec::new();
+            file_bytes
+                .try_reserve_exact(filesz)
+                .map_err(|_| ElfError::MemoryAllocationFailed)?;
+            file_bytes.extend_from_slice(bytes);
             segments.push(ImageSegment {
                 guest_address: segment.p_vaddr,
                 physical_address: segment.p_paddr,
                 flags: ElfPhFlags(segment.p_flags),
-                file_bytes: bytes.into(),
+                file_bytes: file_bytes.into(),
                 zero_fill: memsz
                     .checked_sub(filesz)
                     .ok_or(ElfError::SegmentOutOfBounds)?,
@@ -725,8 +759,11 @@ impl ElfLoader {
         header: &Elf64Header,
         file_size: u64,
     ) -> Result<Vec<Elf64Phdr>, ElfError> {
-        if header.e_phoff == 0 || header.e_phnum == 0 {
+        if header.e_phoff == 0 && header.e_phnum == 0 {
             return Ok(Vec::new());
+        }
+        if (header.e_phoff == 0) != (header.e_phnum == 0) || header.e_phnum == PN_XNUM {
+            return Err(ElfError::InvalidPhOffset);
         }
 
         if header.e_phentsize < 56 {
@@ -817,16 +854,27 @@ impl ElfLoader {
         let mut signature_section = None;
         let mut tohost_addr = None;
         let mut fromhost_addr = None;
-        let mut symtab_info: Option<(u64, u64)> = None; // (offset, size)
-        let mut strtab_info: Option<(u64, u64)> = None; // (offset, size)
+        let mut symtab_info: Option<(u64, u64, u64)> = None; // (offset, size, entsize)
+        let mut strtab_info: Option<StringTableSpan> = None;
 
-        // If no section headers, return None
-        if header.e_shoff == 0 || header.e_shnum == 0 {
+        // Preserve stripped ELFs without section headers; reject inconsistent
+        // descriptors and unsupported extended section numbering.
+        if header.e_shoff == 0 {
+            if header.e_shnum != 0 || header.e_shstrndx != 0 {
+                return Err(ElfError::InvalidShOffset);
+            }
+            if header.e_shentsize != 0 && header.e_shentsize < 64 {
+                return Err(ElfError::InvalidShEntrySize);
+            }
             return Ok(SpecialSections {
                 signature: None,
                 tohost: None,
                 fromhost: None,
             });
+        }
+        if header.e_shnum == 0 || header.e_shnum >= SHN_LORESERVE || header.e_shstrndx == SHN_XINDEX
+        {
+            return Err(ElfError::InvalidShOffset);
         }
 
         if header.e_shentsize < 64 {
@@ -843,15 +891,22 @@ impl ElfLoader {
             return Err(ElfError::InvalidShOffset);
         }
 
-        // First, read the section header string table (.shstrtab) if available
-        let shstrtab = if header.e_shstrndx != 0 {
-            Self::read_string_table(reader, header, file_size, header.e_shstrndx)?
+        // Validate and locate `.shstrtab` without allocating the table.
+        let Some(shstrtab) = (if header.e_shstrndx != 0 {
+            Self::find_string_table_span(reader, header, file_size, header.e_shstrndx)?
         } else {
             None
+        }) else {
+            return Ok(SpecialSections {
+                signature: None,
+                tohost: None,
+                fromhost: None,
+            });
         };
 
         // Read section headers to find .signature, .tohost, .fromhost, .symtab, and .strtab
         let mut buf = [0u8; 64];
+        let mut name_buf = [0u8; MAX_METADATA_NAME_BYTES];
         for i in 0..header.e_shnum {
             let offset = (i as u64)
                 .checked_mul(header.e_shentsize as u64)
@@ -872,41 +927,48 @@ impl ElfLoader {
                 .read_exact(&mut buf)
                 .map_err(|e| ElfError::IoError(e.to_string()))?;
 
-            // Parse section header with string table for name resolution
-            if let Some(section) = Self::parse_section_header(&buf, shstrtab.as_deref())? {
+            if let Some(section) = Self::parse_section_header(&buf)? {
+                let Some(name) =
+                    Self::read_strtab_name(reader, shstrtab, section.sh_name, &mut name_buf)?
+                else {
+                    continue;
+                };
                 const SHT_PROGBITS: u32 = 1;
                 const SHT_SYMTAB: u32 = 2;
                 const SHT_STRTAB: u32 = 3;
                 const SHT_NOBITS: u32 = 8;
                 const SHF_ALLOC: u64 = 0x2;
-                // Check for .signature section
-                if section.name == ".signature" && section.sh_type == SHT_PROGBITS {
-                    signature_section = Some(SignatureInfo {
-                        vaddr: section.sh_addr,
-                        size: section.sh_size,
-                        file_offset: section.sh_offset,
-                    });
-                }
-                // Check for .tohost section
-                if section.name == ".tohost" && section.sh_type == SHT_PROGBITS {
-                    tohost_addr = Some(section.sh_addr);
-                }
-                // Check for allocated `.fromhost` section large enough to hold
-                // one 8-byte doubleword (PROGBITS or NOBITS).
-                if section.name == ".fromhost"
-                    && (section.sh_flags & SHF_ALLOC) != 0
-                    && (section.sh_type == SHT_PROGBITS || section.sh_type == SHT_NOBITS)
-                    && section.sh_size >= 8
-                {
-                    fromhost_addr = Some(section.sh_addr);
-                }
-                // Record .symtab section info
-                if section.name == ".symtab" && section.sh_type == SHT_SYMTAB {
-                    symtab_info = Some((section.sh_offset, section.sh_size));
-                }
-                // Record .strtab section info
-                if section.name == ".strtab" && section.sh_type == SHT_STRTAB {
-                    strtab_info = Some((section.sh_offset, section.sh_size));
+                match name {
+                    ".signature" if section.sh_type == SHT_PROGBITS => {
+                        signature_section = Some(SignatureInfo {
+                            vaddr: section.sh_addr,
+                            size: section.sh_size,
+                            file_offset: section.sh_offset,
+                        });
+                    }
+                    ".tohost" if section.sh_type == SHT_PROGBITS => {
+                        tohost_addr = Some(section.sh_addr);
+                    }
+                    // Allocated `.fromhost` large enough for one 8-byte doubleword.
+                    ".fromhost"
+                        if (section.sh_flags & SHF_ALLOC) != 0
+                            && (section.sh_type == SHT_PROGBITS
+                                || section.sh_type == SHT_NOBITS)
+                            && section.sh_size >= 8 =>
+                    {
+                        fromhost_addr = Some(section.sh_addr);
+                    }
+                    ".symtab" if section.sh_type == SHT_SYMTAB => {
+                        symtab_info =
+                            Some((section.sh_offset, section.sh_size, section.sh_entsize));
+                    }
+                    ".strtab" if section.sh_type == SHT_STRTAB => {
+                        strtab_info = Some(StringTableSpan {
+                            offset: section.sh_offset,
+                            size: section.sh_size,
+                        });
+                    }
+                    _ => {}
                 }
             }
         }
@@ -915,11 +977,16 @@ impl ElfLoader {
         // Standard RISC-V ELFs often place both `tohost` and `fromhost` inside `.tohost`,
         // and Sail/ACT4 ELFs mark the signature region with `begin_signature`/`end_signature`.
         if tohost_addr.is_none() || fromhost_addr.is_none() || signature_section.is_none() {
-            if let (Some((sym_offset, sym_size)), Some((str_offset, str_size))) =
+            if let (Some((sym_offset, sym_size, sym_entsize)), Some(strtab)) =
                 (symtab_info, strtab_info)
             {
                 let syms = Self::find_special_symbols(
-                    reader, file_size, sym_offset, sym_size, str_offset, str_size,
+                    reader,
+                    file_size,
+                    sym_offset,
+                    sym_size,
+                    sym_entsize,
+                    strtab,
                 )?;
                 if tohost_addr.is_none() {
                     tohost_addr = syms.tohost;
@@ -952,68 +1019,66 @@ impl ElfLoader {
     }
 
     /// Find `tohost`, `fromhost`, `begin_signature`, and `end_signature` symbol
-    /// addresses from `.symtab`.
+    /// addresses from `.symtab` using O(1) stack memory for string lookups.
     fn find_special_symbols<R: Read + Seek>(
         reader: &mut R,
         file_size: u64,
         sym_offset: u64,
         sym_size: u64,
-        str_offset: u64,
-        str_size: u64,
+        sym_entsize: u64,
+        strtab: StringTableSpan,
     ) -> Result<SpecialSymbolAddrs, ElfError> {
+        const SYM_ENTRY_SIZE: u64 = 24;
+        let sym_stride = match sym_entsize {
+            0 => SYM_ENTRY_SIZE,
+            1..SYM_ENTRY_SIZE => return Err(ElfError::InvalidShEntrySize),
+            size => size,
+        };
+
         // Validate bounds with checked arithmetic
         let sym_end = sym_offset
             .checked_add(sym_size)
             .ok_or(ElfError::InvalidShOffset)?;
-        let str_end = str_offset
-            .checked_add(str_size)
+        let str_end = strtab
+            .offset
+            .checked_add(strtab.size)
             .ok_or(ElfError::InvalidShOffset)?;
         if sym_end > file_size || str_end > file_size {
             return Err(ElfError::InvalidShOffset);
         }
-        let str_len = usize::try_from(str_size).map_err(|_| ElfError::InvalidShOffset)?;
+        if strtab.size == 0 {
+            return Ok(SpecialSymbolAddrs::default());
+        }
 
-        // Read string table
-        reader
-            .seek(SeekFrom::Start(str_offset))
-            .map_err(|e| ElfError::IoError(e.to_string()))?;
-        let mut strtab = Vec::new();
-        strtab
-            .try_reserve_exact(str_len)
-            .map_err(|_| ElfError::MemoryAllocationFailed)?;
-        strtab.resize(str_len, 0);
-        reader
-            .read_exact(&mut strtab)
-            .map_err(|e| ElfError::IoError(e.to_string()))?;
-
-        // Read symbol table (each entry is 24 bytes for ELF64)
-        const SYM_ENTRY_SIZE: u64 = 24;
-        let num_symbols = sym_size / SYM_ENTRY_SIZE;
-
-        reader
-            .seek(SeekFrom::Start(sym_offset))
-            .map_err(|e| ElfError::IoError(e.to_string()))?;
-
+        let num_symbols = sym_size / sym_stride;
         let mut addrs = SpecialSymbolAddrs::default();
-        for _i in 0..num_symbols {
-            let mut buf = [0u8; 24];
+        let mut buf = [0u8; 24];
+        let mut name_buf = [0u8; MAX_METADATA_NAME_BYTES];
+
+        for i in 0..num_symbols {
+            let entry_offset = i
+                .checked_mul(sym_stride)
+                .and_then(|rel| sym_offset.checked_add(rel))
+                .ok_or(ElfError::InvalidShOffset)?;
+            reader
+                .seek(SeekFrom::Start(entry_offset))
+                .map_err(|e| ElfError::IoError(e.to_string()))?;
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| ElfError::IoError(e.to_string()))?;
 
-            // Parse symbol entry (skip SHN_UNDEF undefined references)
+            // Skip undefined (SHN_UNDEF) and extended-index (SHN_XINDEX) symbols.
             let st_name = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
             let st_shndx = u16::from_le_bytes([buf[6], buf[7]]);
-            if st_shndx == 0 {
+            if st_shndx == SHN_UNDEF || st_shndx == SHN_XINDEX {
                 continue;
             }
             let st_value = u64::from_le_bytes([
                 buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
             ]);
 
-            // Get symbol name from string table
-            if let Some(name) = Self::get_string_from_table(&strtab, st_name) {
-                match name.as_str() {
+            if let Some(name) = Self::read_strtab_name(reader, strtab, st_name, &mut name_buf)? {
+                match name {
                     "tohost" if addrs.tohost.is_none() => addrs.tohost = Some(st_value),
                     "fromhost" if addrs.fromhost.is_none() => addrs.fromhost = Some(st_value),
                     "begin_signature" if addrs.begin_signature.is_none() => {
@@ -1037,13 +1102,14 @@ impl ElfLoader {
         Ok(addrs)
     }
 
-    /// Read section header string table (.shstrtab)
-    fn read_string_table<R: Read + Seek>(
+    /// Validate and locate the section-header string table (`.shstrtab`)
+    /// without allocating or reading the table payload.
+    fn find_string_table_span<R: Read + Seek>(
         reader: &mut R,
         header: &Elf64Header,
         file_size: u64,
         strtab_index: u16,
-    ) -> Result<Option<Vec<u8>>, ElfError> {
+    ) -> Result<Option<StringTableSpan>, ElfError> {
         if header.e_shentsize < 64 {
             return Err(ElfError::InvalidShEntrySize);
         }
@@ -1051,7 +1117,6 @@ impl ElfLoader {
             return Err(ElfError::InvalidShOffset);
         }
 
-        // First, read the string table section header to get its offset and size
         let strtab_sh_offset = (strtab_index as u64)
             .checked_mul(header.e_shentsize as u64)
             .and_then(|rel| header.e_shoff.checked_add(rel))
@@ -1072,7 +1137,6 @@ impl ElfLoader {
             .read_exact(&mut sh_buf)
             .map_err(|e| ElfError::IoError(e.to_string()))?;
 
-        // Parse the section header to get offset and size
         let strtab_offset = u64::from_le_bytes([
             sh_buf[24], sh_buf[25], sh_buf[26], sh_buf[27], sh_buf[28], sh_buf[29], sh_buf[30],
             sh_buf[31],
@@ -1092,33 +1156,54 @@ impl ElfLoader {
         if strtab_end > file_size {
             return Err(ElfError::InvalidShOffset);
         }
-        let strtab_len = usize::try_from(strtab_size).map_err(|_| ElfError::InvalidShOffset)?;
 
-        // Read the string table contents
-        reader
-            .seek(SeekFrom::Start(strtab_offset))
-            .map_err(|e| ElfError::IoError(e.to_string()))?;
-
-        let mut strtab = Vec::new();
-        strtab
-            .try_reserve_exact(strtab_len)
-            .map_err(|_| ElfError::MemoryAllocationFailed)?;
-        strtab.resize(strtab_len, 0);
-        reader
-            .read_exact(&mut strtab)
-            .map_err(|e| ElfError::IoError(e.to_string()))?;
-
-        Ok(Some(strtab))
+        Ok(Some(StringTableSpan {
+            offset: strtab_offset,
+            size: strtab_size,
+        }))
     }
 
-    /// Parse a section header and return (name, type, addr, offset, size)
-    /// If string_table is provided, resolve the section name from it
-    fn parse_section_header(buf: &[u8], string_table: Option<&[u8]>) -> SectionHeaderResult {
+    /// Read a bounded NUL-terminated UTF-8 string from a validated string table
+    /// span into `buf`. Strings longer than `buf.len()` return `Ok(None)`.
+    fn read_strtab_name<'a, R: Read + Seek>(
+        reader: &mut R,
+        table: StringTableSpan,
+        name_offset: u32,
+        buf: &'a mut [u8; MAX_METADATA_NAME_BYTES],
+    ) -> Result<Option<&'a str>, ElfError> {
+        let rel = u64::from(name_offset);
+        if rel >= table.size {
+            return Ok(None);
+        }
+        let remaining = table.size - rel;
+        let to_read = remaining.min(buf.len() as u64) as usize;
+        let file_offset = table
+            .offset
+            .checked_add(rel)
+            .ok_or(ElfError::InvalidShOffset)?;
+        reader
+            .seek(SeekFrom::Start(file_offset))
+            .map_err(|e| ElfError::IoError(e.to_string()))?;
+        reader
+            .read_exact(&mut buf[..to_read])
+            .map_err(|e| ElfError::IoError(e.to_string()))?;
+
+        let slice = &buf[..to_read];
+        let len = match slice.iter().position(|&b| b == 0) {
+            Some(pos) => pos,
+            None if (to_read as u64) == remaining => to_read,
+            None => return Ok(None),
+        };
+        Ok(std::str::from_utf8(&slice[..len]).ok())
+    }
+
+    /// Parse raw ELF64 section header fields.
+    fn parse_section_header(buf: &[u8]) -> SectionHeaderResult {
         if buf.len() < 64 {
             return Ok(None);
         }
 
-        let sh_name_offset = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let sh_name = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
         let sh_type = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
         let sh_flags = u64::from_le_bytes([
             buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
@@ -1132,43 +1217,19 @@ impl ElfLoader {
         let sh_size = u64::from_le_bytes([
             buf[32], buf[33], buf[34], buf[35], buf[36], buf[37], buf[38], buf[39],
         ]);
-
-        // Resolve section name from string table if available
-        let name = if let Some(strtab) = string_table {
-            Self::get_string_from_table(strtab, sh_name_offset)
-                .unwrap_or_else(|| format!("sh_{}", sh_name_offset))
-        } else {
-            format!("sh_{}", sh_name_offset)
-        };
+        let sh_entsize = u64::from_le_bytes([
+            buf[56], buf[57], buf[58], buf[59], buf[60], buf[61], buf[62], buf[63],
+        ]);
 
         Ok(Some(ParsedSectionHeader {
-            name,
+            sh_name,
             sh_type,
             sh_flags,
             sh_addr,
             sh_offset,
             sh_size,
+            sh_entsize,
         }))
-    }
-
-    /// Get a null-terminated string from the string table at the given offset
-    fn get_string_from_table(strtab: &[u8], offset: u32) -> Option<String> {
-        let offset = offset as usize;
-        if offset >= strtab.len() {
-            return None;
-        }
-
-        // Find null terminator
-        let end = strtab[offset..]
-            .iter()
-            .position(|&b| b == 0)
-            .map(|pos| offset + pos)
-            .unwrap_or(strtab.len());
-
-        // Convert to String (only valid UTF-8)
-        std::str::from_utf8(&strtab[offset..end])
-            .ok()
-            .map(|s| s.to_string())
     }
 
     /// Get entry point
@@ -1196,30 +1257,45 @@ impl ElfLoader {
         self.fromhost_addr
     }
 
-    /// Get total memory footprint (minimum required memory)
+    /// Validate that a `PT_LOAD` segment's file-backed range is well-formed
+    /// and lies within `self.file_size`.
+    fn validate_segment_file_backing(&self, seg: &Elf64Phdr) -> Result<u64, ElfError> {
+        if seg.p_filesz > seg.p_memsz {
+            return Err(ElfError::InvalidSegmentFileSize);
+        }
+        let file_end = seg
+            .p_offset
+            .checked_add(seg.p_filesz)
+            .ok_or(ElfError::SegmentOutOfBounds)?;
+        if file_end > self.file_size {
+            return Err(ElfError::SegmentOutOfBounds);
+        }
+        Ok(file_end)
+    }
+
+    /// Get total memory footprint (minimum required memory) across non-empty
+    /// `PT_LOAD` segments.
     pub fn memory_footprint(&self) -> (u64, u64) {
-        let mut min_addr = u64::MAX;
+        let mut min_addr: Option<u64> = None;
         let mut max_addr = 0u64;
 
         for seg in &self.load_segments {
-            if seg.p_vaddr < min_addr {
-                min_addr = seg.p_vaddr;
+            if seg.p_memsz == 0 {
+                continue;
             }
+            min_addr = Some(min_addr.map_or(seg.p_vaddr, |min| min.min(seg.p_vaddr)));
             let seg_end = seg.p_vaddr.saturating_add(seg.p_memsz);
             if seg_end > max_addr {
                 max_addr = seg_end;
             }
         }
 
-        if min_addr == u64::MAX {
-            (0, 0)
-        } else {
-            (min_addr, max_addr)
-        }
+        min_addr.map_or((0, 0), |min| (min, max_addr))
     }
 
-    /// Get total memory footprint (minimum required memory), failing on
-    /// overflowing segment ranges or `p_filesz > p_memsz`.
+    /// Get total memory footprint (minimum required memory) across non-empty
+    /// `PT_LOAD` segments, failing on overflowing segment ranges or invalid
+    /// `p_filesz > p_memsz`.
     fn checked_memory_footprint(&self) -> Result<(u64, u64), ElfError> {
         let mut min_addr: Option<u64> = None;
         let mut max_addr = 0u64;
@@ -1232,6 +1308,9 @@ impl ElfLoader {
                 .p_vaddr
                 .checked_add(seg.p_memsz)
                 .ok_or(ElfError::SegmentOutOfBounds)?;
+            if seg.p_memsz == 0 {
+                continue;
+            }
             min_addr = Some(min_addr.map_or(seg.p_vaddr, |min| min.min(seg.p_vaddr)));
             if seg_end > max_addr {
                 max_addr = seg_end;
@@ -1251,8 +1330,9 @@ impl ElfLoader {
         let (base_addr, _) = self.checked_memory_footprint()?;
 
         for seg in &self.load_segments {
-            if seg.p_filesz > seg.p_memsz {
-                return Err(ElfError::InvalidSegmentFileSize);
+            self.validate_segment_file_backing(seg)?;
+            if seg.p_memsz == 0 {
+                continue;
             }
             let mem_offset = seg
                 .p_vaddr
@@ -1263,33 +1343,32 @@ impl ElfLoader {
                 usize::try_from(seg.p_memsz).map_err(|_| ElfError::SegmentOutOfBounds)?;
             let file_size =
                 usize::try_from(seg.p_filesz).map_err(|_| ElfError::SegmentOutOfBounds)?;
-            let file_end = seg
-                .p_offset
-                .checked_add(seg.p_filesz)
+
+            let mem_end = mem_offset
+                .checked_add(mem_size)
                 .ok_or(ElfError::SegmentOutOfBounds)?;
-
-            // Validate memory offset and size with proper bounds checking
-            if mem_offset >= mem.len()
-                || mem_offset
-                    .checked_add(mem_size)
-                    .is_none_or(|end| end > mem.len())
-            {
+            if mem_end > mem.len() {
                 return Err(ElfError::SegmentOutOfBounds);
             }
 
-            // Validate file offsets
-            if file_end > self.file_size {
-                return Err(ElfError::SegmentOutOfBounds);
-            }
+            if file_size > 0 {
+                // Stage file bytes so a partial read error leaves `mem` untouched.
+                let mut file_data = Vec::new();
+                file_data
+                    .try_reserve_exact(file_size)
+                    .map_err(|_| ElfError::MemoryAllocationFailed)?;
+                file_data.resize(file_size, 0);
 
-            // Read file-backed segment bytes and zero-fill the BSS tail
-            reader
-                .seek(SeekFrom::Start(seg.p_offset))
-                .map_err(|e| ElfError::IoError(e.to_string()))?;
-            reader
-                .read_exact(&mut mem[mem_offset..mem_offset + file_size])
-                .map_err(|e| ElfError::IoError(e.to_string()))?;
-            mem[mem_offset + file_size..mem_offset + mem_size].fill(0);
+                reader
+                    .seek(SeekFrom::Start(seg.p_offset))
+                    .map_err(|e| ElfError::IoError(e.to_string()))?;
+                reader
+                    .read_exact(&mut file_data)
+                    .map_err(|e| ElfError::IoError(e.to_string()))?;
+
+                mem[mem_offset..mem_offset + file_size].copy_from_slice(&file_data);
+            }
+            mem[mem_offset + file_size..mem_end].fill(0);
         }
         Ok(())
     }
@@ -1301,12 +1380,18 @@ pub fn load_elf_file(data: &[u8]) -> Result<LoadedElf, ElfError> {
     let loader = ElfLoader::load(&mut cursor)?;
 
     let (base_addr, max_addr) = loader.checked_memory_footprint()?;
+    for seg in loader.load_segments() {
+        loader.validate_segment_file_backing(seg)?;
+    }
 
     let mem_size = max_addr
         .checked_sub(base_addr)
         .and_then(u64::checked_next_power_of_two)
         .ok_or(ElfError::SegmentOutOfBounds)?
         .max(0x10000);
+    if mem_size > MAX_COMPAT_ELF_MEMORY_BYTES {
+        return Err(ElfError::MemoryAllocationFailed);
+    }
     let mem_size = usize::try_from(mem_size).map_err(|_| ElfError::SegmentOutOfBounds)?;
     let mut mem = Vec::new();
     mem.try_reserve_exact(mem_size)

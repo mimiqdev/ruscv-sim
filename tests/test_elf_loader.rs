@@ -357,6 +357,30 @@ fn test_crafted_huge_segment_and_filesz_bounds_return_err() {
         Err(ElfError::MemoryAllocationFailed)
     ));
 
+    // Overcommit-sized 4 GiB span fails deterministically before allocation.
+    let mut four_gib = minimal_rv64_elf(64, 56, 1, 0, 0, 0, 0);
+    push_pt_load(&mut four_gib, 0x100, 0x1000, 0, 4 * 1024 * 1024 * 1024);
+    four_gib.resize(0x100, 0);
+    assert!(matches!(
+        load_elf_file(&four_gib),
+        Err(ElfError::MemoryAllocationFailed)
+    ));
+
+    // Truncated ELF with large p_memsz fails file-backing check before allocating RAM.
+    let mut truncated_large = minimal_rv64_elf(64, 56, 1, 0, 0, 0, 0);
+    push_pt_load(
+        &mut truncated_large,
+        0x100,
+        0x8000_0000,
+        0x100,
+        4 * 1024 * 1024 * 1024,
+    );
+    truncated_large.resize(0x120, 0);
+    assert!(matches!(
+        load_elf_file(&truncated_large),
+        Err(ElfError::SegmentOutOfBounds)
+    ));
+
     // p_filesz > p_memsz
     let mut filesz_gt_memsz = minimal_rv64_elf(64, 56, 1, 0, 0, 0, 0);
     push_pt_load(&mut filesz_gt_memsz, 0x100, 0x8000_0000, 0x20, 0x10);
@@ -380,6 +404,249 @@ fn test_crafted_huge_segment_and_filesz_bounds_return_err() {
         loader.load_into_memory(&mut Cursor::new(&truncated), &mut mem),
         Err(ElfError::SegmentOutOfBounds)
     ));
+}
+
+#[test]
+fn test_inconsistent_header_descriptors_and_stripped_elf() {
+    use ruscv_sim::elf::{ElfError, ElfLoader};
+    use std::io::Cursor;
+
+    for bad_ph in [
+        minimal_rv64_elf(0, 56, 1, 0, 0, 0, 0),
+        minimal_rv64_elf(64, 56, 0, 0, 0, 0, 0),
+        minimal_rv64_elf(64, 56, 0xFFFF, 0, 0, 0, 0),
+    ] {
+        assert!(matches!(
+            ElfLoader::load(&mut Cursor::new(&bad_ph)),
+            Err(ElfError::InvalidPhOffset)
+        ));
+    }
+
+    for bad_sh in [
+        minimal_rv64_elf(0, 0, 0, 0, 0, 1, 0),
+        minimal_rv64_elf(0, 0, 0, 0, 0, 0, 1),
+        minimal_rv64_elf(0, 0, 0, 64, 64, 0, 0),
+        minimal_rv64_elf(0, 0, 0, 64, 64, 0xFF00, 0),
+        minimal_rv64_elf(0, 0, 0, 64, 64, 2, 0xFFFF),
+    ] {
+        assert!(matches!(
+            ElfLoader::load(&mut Cursor::new(&bad_sh)),
+            Err(ElfError::InvalidShOffset)
+        ));
+    }
+
+    let bad_stripped_shent = minimal_rv64_elf(0, 0, 0, 0, 16, 0, 0);
+    assert!(matches!(
+        ElfLoader::load(&mut Cursor::new(&bad_stripped_shent)),
+        Err(ElfError::InvalidShEntrySize)
+    ));
+
+    // Valid stripped ELF (all section-header fields zero) still loads.
+    let stripped = minimal_rv64_elf(0, 0, 0, 0, 0, 0, 0);
+    let loader = ElfLoader::load(&mut Cursor::new(&stripped)).unwrap();
+    assert!(loader.load_segments().is_empty());
+    assert!(loader.tohost_addr().is_none());
+}
+
+#[test]
+fn test_overlapping_pt_load_headers_rejected_by_load_image() {
+    use ruscv_sim::elf::{ElfError, LoadImage};
+
+    let mut elf = minimal_rv64_elf(64, 56, 3, 0, 0, 0, 0);
+    // Three PT_LOAD segments sharing [0x100..0x200] sum to 0x300 > data.len() (0x200).
+    push_pt_load(&mut elf, 0x100, 0x8000_0000, 0x100, 0x100);
+    push_pt_load(&mut elf, 0x100, 0x8000_1000, 0x100, 0x100);
+    push_pt_load(&mut elf, 0x100, 0x8000_2000, 0x100, 0x100);
+    elf.resize(0x200, 0xAB);
+
+    assert!(matches!(
+        LoadImage::parse(&elf),
+        Err(ElfError::SegmentOutOfBounds)
+    ));
+}
+
+#[test]
+fn test_huge_sparse_strtab_resolves_without_allocating_table_and_skips_xindex() {
+    use ruscv_sim::elf::{ElfError, ElfLoader};
+    use std::io::{self, Read, Seek, SeekFrom};
+
+    struct SparseReader {
+        base: Vec<u8>,
+        virtual_len: u64,
+        pos: u64,
+    }
+    impl Read for SparseReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.virtual_len {
+                return Ok(0);
+            }
+            let avail = (self.virtual_len - self.pos).min(buf.len() as u64) as usize;
+            for (i, dst) in buf[..avail].iter_mut().enumerate() {
+                let idx = self.pos + i as u64;
+                *dst = self.base.get(idx as usize).copied().unwrap_or(0);
+            }
+            self.pos += avail as u64;
+            Ok(avail)
+        }
+    }
+    impl Seek for SparseReader {
+        fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+            let next = match style {
+                SeekFrom::Start(off) => Some(off),
+                SeekFrom::End(off) => self.virtual_len.checked_add_signed(off),
+                SeekFrom::Current(off) => self.pos.checked_add_signed(off),
+            }
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek overflow"))?;
+            self.pos = next;
+            Ok(next)
+        }
+    }
+
+    let build_elf = |sym_entsize: u64, tohost_shndx: u16| {
+        let shstrtab = b"\0.symtab\0.strtab\0.shstrtab\0";
+        let strtab = b"\0tohost\0";
+        let shstrtab_off = 0x100usize;
+        let strtab_off = 0x140usize;
+        let symtab_off = 0x180usize;
+        let shoff = 0x200usize;
+        let mut base = minimal_rv64_elf(0, 0, 0, shoff as u64, 64, 4, 3);
+        base.resize(shoff + 4 * 64, 0);
+        base[shstrtab_off..shstrtab_off + shstrtab.len()].copy_from_slice(shstrtab);
+        base[strtab_off..strtab_off + strtab.len()].copy_from_slice(strtab);
+
+        // Symbol 0: STN_UNDEF; Symbol 1: tohost with SHN_XINDEX (skipped); Symbol 2: valid tohost.
+        let write_sym = |buf: &mut [u8], idx: usize, name: u32, shndx: u16, val: u64| {
+            let o = symtab_off + idx * 24;
+            buf[o..o + 4].copy_from_slice(&name.to_le_bytes());
+            buf[o + 6..o + 8].copy_from_slice(&shndx.to_le_bytes());
+            buf[o + 8..o + 16].copy_from_slice(&val.to_le_bytes());
+        };
+        write_sym(&mut base, 1, 1, tohost_shndx, 0xDEAD_BEEF);
+        write_sym(&mut base, 2, 1, 1, 0x8000_2000);
+
+        let write_sh = |buf: &mut [u8],
+                        idx: usize,
+                        name: u32,
+                        sh_type: u32,
+                        off: u64,
+                        size: u64,
+                        entsize: u64| {
+            let o = shoff + idx * 64;
+            buf[o..o + 4].copy_from_slice(&name.to_le_bytes());
+            buf[o + 4..o + 8].copy_from_slice(&sh_type.to_le_bytes());
+            buf[o + 24..o + 32].copy_from_slice(&off.to_le_bytes());
+            buf[o + 32..o + 40].copy_from_slice(&size.to_le_bytes());
+            buf[o + 56..o + 64].copy_from_slice(&entsize.to_le_bytes());
+        };
+        let huge = 4 * 1024 * 1024 * 1024u64;
+        write_sh(&mut base, 1, 1, 2, symtab_off as u64, 3 * 24, sym_entsize);
+        write_sh(&mut base, 2, 9, 3, strtab_off as u64, huge, 0);
+        write_sh(&mut base, 3, 17, 3, shstrtab_off as u64, huge, 0);
+        base
+    };
+
+    let mut sparse = SparseReader {
+        base: build_elf(24, 0xFFFF),
+        virtual_len: 1u64 << 40,
+        pos: 0,
+    };
+    let loader = ElfLoader::load(&mut sparse).unwrap();
+    // SHN_XINDEX symbol 1 (0xDEAD_BEEF) must be skipped in favor of symbol 2.
+    assert_eq!(loader.tohost_addr(), Some(0x8000_2000));
+
+    let mut bad_entsize = SparseReader {
+        base: build_elf(8, 1),
+        virtual_len: 1u64 << 40,
+        pos: 0,
+    };
+    assert!(matches!(
+        ElfLoader::load(&mut bad_entsize),
+        Err(ElfError::InvalidShEntrySize)
+    ));
+}
+
+#[test]
+fn test_load_into_memory_partial_io_preserves_caller_buffer() {
+    use ruscv_sim::elf::{ElfError, ElfLoader};
+    use std::io::{self, Cursor, Read, Seek, SeekFrom};
+
+    struct PartialFailReader {
+        prefix: Vec<u8>,
+        pos: usize,
+        fail_after: usize,
+    }
+    impl Read for PartialFailReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.fail_after {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "injected partial read failure",
+                ));
+            }
+            let n = (self.fail_after - self.pos)
+                .min(buf.len())
+                .min(self.prefix.len().saturating_sub(self.pos));
+            buf[..n].copy_from_slice(&self.prefix[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+    impl Seek for PartialFailReader {
+        fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+            let next = match style {
+                SeekFrom::Start(off) => off as isize,
+                SeekFrom::End(off) => self.prefix.len() as isize + off as isize,
+                SeekFrom::Current(off) => self.pos as isize + off as isize,
+            };
+            if next < 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative seek"));
+            }
+            self.pos = next as usize;
+            Ok(self.pos as u64)
+        }
+    }
+
+    let mut elf = minimal_rv64_elf(64, 56, 1, 0, 0, 0, 0);
+    push_pt_load(&mut elf, 0x100, 0x8000_0000, 0x40, 0x80);
+    elf.resize(0x140, 0x5A);
+    let loader = ElfLoader::load(&mut Cursor::new(&elf)).unwrap();
+
+    let mut mem = vec![0xCCu8; 0x100];
+    let mut reader = PartialFailReader {
+        prefix: elf,
+        pos: 0,
+        fail_after: 0x110, // writes 0x10 bytes before failing
+    };
+    assert!(matches!(
+        loader.load_into_memory(&mut reader, &mut mem),
+        Err(ElfError::IoError(_))
+    ));
+    assert!(
+        mem.iter().all(|&b| b == 0xCC),
+        "caller memory must remain untouched on partial I/O failure"
+    );
+}
+
+#[test]
+fn test_empty_segment_does_not_inflate_footprint_or_fail_load() {
+    use ruscv_sim::elf::{load_elf_file, ElfLoader, LoadImage};
+    use std::io::Cursor;
+
+    let mut elf = minimal_rv64_elf(64, 56, 2, 0, 0, 0, 0);
+    push_pt_load(&mut elf, 0x100, 0x8000_0000, 0, 0);
+    push_pt_load(&mut elf, 0x100, 0x8000_1000, 0x100, 0x100);
+    elf.resize(0x200, 0x33);
+
+    let loader = ElfLoader::load(&mut Cursor::new(&elf)).unwrap();
+    assert_eq!(loader.memory_footprint(), (0x8000_1000, 0x8000_1100));
+
+    let loaded = load_elf_file(&elf).unwrap();
+    assert_eq!(loaded.base_addr, 0x8000_1000);
+    assert_eq!(loaded.memory[0], 0x33);
+
+    let image = LoadImage::parse(&elf).unwrap();
+    assert_eq!(image.base_addr(), 0x8000_1000);
+    assert_eq!(image.segments().len(), 1);
 }
 
 #[test]
