@@ -762,3 +762,100 @@ fn test_cli_checkpoint_help_documents_flags() {
         assert!(help.contains(flag), "help missing {flag}:\n{help}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn test_cli_run_non_utf8_elf_path_executes_cleanly() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let dir = TempDir::new().unwrap();
+    let elf_path = dir
+        .path()
+        .join(OsString::from_vec(b"non_utf8_\xff.elf".to_vec()));
+    std::fs::write(&elf_path, uart_ok_elf()).unwrap();
+
+    let output = cargo_bin_cmd!("ruscv-sim")
+        .arg("run")
+        .arg(&elf_path)
+        .arg("--max-cycles")
+        .arg("100000")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={stdout}\nstderr={stderr}",
+        output.status
+    );
+    assert!(stdout.contains("OK\n"), "stdout={stdout}");
+    assert!(stdout.contains("Status:     SUCCESS"), "stdout={stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cli_non_utf8_and_utf8_error_diagnostics_match() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let dir = TempDir::new().unwrap();
+
+    // Missing ELF
+    let utf8_missing = dir.path().join("missing.elf");
+    let non_utf8_missing = dir
+        .path()
+        .join(OsString::from_vec(b"missing_\xff.elf".to_vec()));
+    let u_miss = cargo_bin_cmd!("ruscv-sim")
+        .arg("run")
+        .arg(&utf8_missing)
+        .output()
+        .unwrap();
+    let n_miss = cargo_bin_cmd!("ruscv-sim")
+        .arg("run")
+        .arg(&non_utf8_missing)
+        .output()
+        .unwrap();
+    assert_eq!(u_miss.status, n_miss.status);
+    assert!(!u_miss.status.success());
+    let u_miss_err = String::from_utf8_lossy(&u_miss.stderr);
+    let n_miss_err = String::from_utf8_lossy(&n_miss.stderr);
+    assert!(
+        u_miss_err.contains("Execution failed: ELF loading failed:"),
+        "{u_miss_err}"
+    );
+    assert_eq!(
+        u_miss.stderr, n_miss.stderr,
+        "stderr mismatch: utf8={u_miss_err:?} non_utf8={n_miss_err:?}"
+    );
+
+    // Invalid ELF
+    let utf8_bad = dir.path().join("bad.elf");
+    let non_utf8_bad = dir
+        .path()
+        .join(OsString::from_vec(b"bad_\xff.elf".to_vec()));
+    std::fs::write(&utf8_bad, b"not an elf").unwrap();
+    std::fs::write(&non_utf8_bad, b"not an elf").unwrap();
+    let u_bad = cargo_bin_cmd!("ruscv-sim")
+        .arg("run")
+        .arg(&utf8_bad)
+        .output()
+        .unwrap();
+    let n_bad = cargo_bin_cmd!("ruscv-sim")
+        .arg("run")
+        .arg(&non_utf8_bad)
+        .output()
+        .unwrap();
+    assert_eq!(u_bad.status, n_bad.status);
+    assert!(!u_bad.status.success());
+    let u_bad_err = String::from_utf8_lossy(&u_bad.stderr);
+    let n_bad_err = String::from_utf8_lossy(&n_bad.stderr);
+    assert!(
+        u_bad_err.contains("Execution failed: ELF loading failed:"),
+        "{u_bad_err}"
+    );
+    assert_eq!(
+        u_bad.stderr, n_bad.stderr,
+        "stderr mismatch: utf8={u_bad_err:?} non_utf8={n_bad_err:?}"
+    );
+}

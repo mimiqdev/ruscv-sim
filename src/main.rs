@@ -4,7 +4,7 @@
 
 use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use ruscv_sim::elf::LoadImage;
+use ruscv_sim::elf::{ElfError, LoadImage};
 use ruscv_sim::ext::rvv::{is_valid_vlen, RvvFeatures, RVV_DEFAULT_VLEN};
 use ruscv_sim::machine::{
     check_output_path_no_alias, check_record_path_no_alias, open_output_file_no_alias, AiaMode,
@@ -16,11 +16,11 @@ use ruscv_sim::platform::{
     REF_SOC_BOOT_ROM_SIZE, REF_SOC_RAM_BASE,
 };
 use ruscv_sim::{
-    load_and_run_file_with_debug_isa, load_and_run_file_with_isa,
     load_and_run_image_with_checkpoint, load_and_run_image_with_config_and_stats,
-    load_and_run_restored_checkpoint, CheckpointRequest, CheckpointRunOutcome, CheckpointTrigger,
-    ExecutionResult, IsaProfile, MaxPagingMode, PmpEntries, RemoteBitbangConfig, RestoreHosts,
-    Transport, ZeroDelayRam,
+    load_and_run_restored_checkpoint, load_and_run_with_debug_isa, load_and_run_with_isa,
+    CheckpointRequest, CheckpointRunOutcome, CheckpointTrigger, ExecutionResult, ExecutorError,
+    IsaProfile, MaxPagingMode, PmpEntries, RemoteBitbangConfig, RestoreHosts, Transport,
+    ZeroDelayRam,
 };
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -1530,31 +1530,31 @@ fn run_elf(
         && options.replay_inputs.is_none()
         && options.checkpoint_out.is_none()
     {
-        let path = elf_path
-            .ok_or_else(|| "ELF_FILE is required for --board ruscv-virt".to_string())?
-            .to_str()
-            .unwrap();
-        return match options.rbb_port {
-            Some(port) => load_and_run_file_with_debug_isa(
-                path,
-                options.max_cycles,
-                options.tohost,
-                options.log_commits,
-                options.verbose,
-                RemoteBitbangConfig::listen(port).halted(options.halted),
-                options.isa,
-            ),
-            None => load_and_run_file_with_isa(
-                path,
-                options.max_cycles,
-                options.tohost,
-                options.log_commits,
-                options.verbose,
-                options.isa,
-            ),
-        }
-        .map(CliRunOutput::plain)
-        .map_err(|e| format!("Execution failed: {}", e));
+        let path =
+            elf_path.ok_or_else(|| "ELF_FILE is required for --board ruscv-virt".to_string())?;
+        return std::fs::read(path)
+            .map_err(|e| ExecutorError::ElfLoadError(ElfError::IoError(e.to_string())))
+            .and_then(|elf_data| match options.rbb_port {
+                Some(port) => load_and_run_with_debug_isa(
+                    &elf_data,
+                    options.max_cycles,
+                    options.tohost,
+                    options.log_commits.as_deref(),
+                    options.verbose,
+                    RemoteBitbangConfig::listen(port).halted(options.halted),
+                    options.isa,
+                ),
+                None => load_and_run_with_isa(
+                    &elf_data,
+                    options.max_cycles,
+                    options.tohost,
+                    options.log_commits.as_deref(),
+                    options.verbose,
+                    options.isa,
+                ),
+            })
+            .map(CliRunOutput::plain)
+            .map_err(|e| format!("Execution failed: {}", e));
     }
 
     let mut config = MachineConfig::new(PlatformKind::Native);
