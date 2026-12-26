@@ -4827,6 +4827,20 @@ fn e3_queued_ram_store_then_uart_rbr_load_and_post_rbr_trap_guard() {
         },
     }));
 
+    let setup_uart_guard_machine = |program: &[u32], rx_byte: u8| {
+        let elf_bytes = common::public_elf::elf_with_code(program, 0, false, false, 0x4000);
+        let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
+        let mut cfg = MachineConfig::new(PlatformKind::Native);
+        cfg.isa = IsaProfile::Rv64imafdc;
+        cfg.extensions = vec![ext.clone()];
+        cfg.allow_unbounded_native_extensions = true;
+        let machine = Machine::new(cfg);
+        machine.install(image).unwrap();
+        machine.resume().unwrap();
+        machine.receive_uart(rx_byte).unwrap();
+        machine
+    };
+
     // Case A: queued RAM store followed by UART RBR load -> LoadAccessFault, RBR 'R' intact!
     {
         let program = [
@@ -4842,16 +4856,7 @@ fn e3_queued_ram_store_then_uart_rbr_load_and_post_rbr_trap_guard() {
                 | ((0x1ECu32 & 0x1F) << 7)
                 | 0x23,
         ];
-        let elf_bytes = common::public_elf::elf_with_code(&program, 0, false, false, 0x4000);
-        let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
-        let mut cfg = MachineConfig::new(PlatformKind::Native);
-        cfg.isa = IsaProfile::Rv64imafdc;
-        cfg.extensions = vec![ext.clone()];
-        cfg.allow_unbounded_native_extensions = true;
-        let machine = Machine::new(cfg);
-        machine.install(image).unwrap();
-        machine.resume().unwrap();
-        machine.receive_uart(b'R').unwrap();
+        let machine = setup_uart_guard_machine(&program, b'R');
 
         for _ in 0..3 {
             assert!(matches!(
@@ -4881,16 +4886,7 @@ fn e3_queued_ram_store_then_uart_rbr_load_and_post_rbr_trap_guard() {
     // Case B: UART RBR load followed by handler IllegalInstruction -> SimulatorFailure!
     {
         let program = [enc_custom0(2, 0, 0, 0)];
-        let elf_bytes = common::public_elf::elf_with_code(&program, 0, false, false, 0x4000);
-        let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
-        let mut cfg = MachineConfig::new(PlatformKind::Native);
-        cfg.isa = IsaProfile::Rv64imafdc;
-        cfg.extensions = vec![ext.clone()];
-        cfg.allow_unbounded_native_extensions = true;
-        let machine = Machine::new(cfg);
-        machine.install(image).unwrap();
-        machine.resume().unwrap();
-        machine.receive_uart(b'Q').unwrap();
+        let machine = setup_uart_guard_machine(&program, b'Q');
 
         let turn = machine.step(true).unwrap();
         assert!(
@@ -4903,16 +4899,7 @@ fn e3_queued_ram_store_then_uart_rbr_load_and_post_rbr_trap_guard() {
     // Case C: UART RBR load followed by handler UnknownCompletion -> preserves sticky quarantine!
     {
         let program = [enc_custom0(3, 0, 0, 0), enc_addi(0, 0, 0)];
-        let elf_bytes = common::public_elf::elf_with_code(&program, 0, false, false, 0x4000);
-        let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
-        let mut cfg = MachineConfig::new(PlatformKind::Native);
-        cfg.isa = IsaProfile::Rv64imafdc;
-        cfg.extensions = vec![ext];
-        cfg.allow_unbounded_native_extensions = true;
-        let machine = Machine::new(cfg);
-        machine.install(image).unwrap();
-        machine.resume().unwrap();
-        machine.receive_uart(b'K').unwrap();
+        let machine = setup_uart_guard_machine(&program, b'K');
 
         let turn1 = machine.step(true).unwrap();
         assert!(matches!(

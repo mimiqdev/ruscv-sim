@@ -28,23 +28,30 @@ def main(path, reader):
     def attempt(label,mutate,coupled=False,mirror_environment=False,expect_valid=False,expected_error=None):
         with tempfile.TemporaryDirectory(dir=parent) as directory:
             root=Path(directory)
+            bad=copy.deepcopy(report);mutate(bad)
             editable={'report.json','raw-report.json','setup.json'}
             if mirror_environment:
-                editable.add(report['environment']['physical_host']['provenance']['artifact'])
+                for source in (report,bad):
+                    for key in ('physical_host','container','ci','filesystem'):
+                        obs_item=source.get('environment',{}).get(key)
+                        prov=obs_item.get('provenance') if isinstance(obs_item,dict) else None
+                        if isinstance(prov,dict) and 'artifact' in prov:
+                            editable.add(prov['artifact'])
             for entry in bundle['files']:
                 if entry['path'] in editable:
                     continue
                 target=root/entry['path'];target.parent.mkdir(parents=True,exist_ok=True)
                 # Never modify these borrowed original bytes or permission bits.
                 os.link(base/entry['path'],target)
-            bad=copy.deepcopy(report);mutate(bad)
             setup=loads(read(base,'setup.json'));raw=copy.deepcopy(rawbase)
             if mirror_environment:
-                host=bad['environment']['physical_host']
-                if host['availability']=='known':
-                    reference=host['provenance']['artifact']
-                    json_new(root/reference,host['value'])
-                    host['provenance']['sha256']=digest(read(root,reference))
+                for key in ('physical_host','container','ci','filesystem'):
+                    item=bad['environment'][key]
+                    prov=item.get('provenance') if isinstance(item,dict) else None
+                    if item.get('availability')=='known' and isinstance(prov,dict) and 'artifact' in prov:
+                        reference=prov['artifact']
+                        json_new(root/reference,item['value'])
+                        prov['sha256']=digest(read(root,reference))
                 setup['environment']=copy.deepcopy(bad['environment'])
                 raw['environment']=copy.deepcopy(bad['environment'])
             if coupled:
@@ -148,8 +155,17 @@ def main(path, reader):
                     value=report['environment']['physical_host']['value'][f]
                     value.update(availability='unavailable',value=None,reason='inspection unavailable in this test');value.pop(n)
                 test(f'unavailable physical host {field}/{nested}',unavailable_missing,True,True)
-    test('non-dict known container value',lambda r:r['environment']['container'].update(availability='known',value=['bad'],reason=None),True,True,expected_error='container observation value must be an object')
-    test('malformed known container metadata',lambda r:r['environment']['container'].update(availability='known',value={'container':'bad','image':{}},reason=None),True,True,expected_error='container/image metadata must be objects')
+    def set_container(report_obj, value):
+        c=report_obj['environment']['container']
+        prov=dict(c.get('provenance',{})) if isinstance(c.get('provenance'),dict) else {}
+        prov.setdefault('artifact','evidence/container.json')
+        prov['sha256']='0'*64
+        c.update(availability='known',value=value,reason=None,provenance=prov)
+    test('non-dict known container value',lambda r:set_container(r,['bad']),True,True,expected_error='container observation value must be an object')
+    test('malformed known container metadata',lambda r:set_container(r,{'container':'bad','image':{}}),True,True,expected_error='container/image metadata must be objects')
+    digest_ref='repo@sha256:'+'a'*64
+    test('missing known container Image/Id',lambda r:set_container(r,{'container':{'Config':{'Image':digest_ref}},'image':{'RepoDigests':[digest_ref],'Os':'linux','Architecture':'amd64'}}),True,True,expected_error='container Image/Id must be non-empty strings')
+    test('null known container Image/Id',lambda r:set_container(r,{'container':{'Image':None,'Config':{'Image':digest_ref}},'image':{'Id':None,'RepoDigests':[digest_ref],'Os':'linux','Architecture':'amd64'}}),True,True,expected_error='container Image/Id must be non-empty strings')
     def unavailable_host(report):
         report['environment']['physical_host']={'availability':'unavailable','value':None,'reason':'physical host inaccessible to execution namespace','provenance':{'observer':'unprivileged container'}}
     attempt('explicit whole-host unavailability',unavailable_host,True,True,expect_valid=True)

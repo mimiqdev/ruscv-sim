@@ -74,11 +74,15 @@ pub fn parse_cli(
         .collect();
     let error = match errors.as_slice() {
         [] => None,
-        [line] => Some(
-            line.strip_prefix("Error:      ")
-                .ok_or("invalid CLI Error field")?
-                .to_string(),
-        ),
+        [line] => {
+            let text = line
+                .strip_prefix("Error:      ")
+                .ok_or("invalid CLI Error field")?;
+            if text.trim().is_empty() {
+                return Err("empty CLI Error field".into());
+            }
+            Some(text.to_string())
+        }
         _ => return Err("duplicate CLI Error field".into()),
     };
     // Optional means absent, not ambiguous: parse the entire field exactly
@@ -260,6 +264,12 @@ mod parse_cli_tests {
 
         let bad_err = cli_stdout("Error: malformed\n", "0x0000000080000000", "FAILED");
         assert!(parse_cli(&bad_err, b"", Some(1), "off", None).is_err());
+
+        let empty_err = cli_stdout("Error:      \n", "0x0000000080000000", "FAILED");
+        assert!(parse_cli(&empty_err, b"", Some(1), "off", None).is_err());
+
+        let blank_err = cli_stdout("Error:         \n", "0x0000000080000000", "FAILED");
+        assert!(parse_cli(&blank_err, b"", Some(1), "off", None).is_err());
 
         let repeated_prefix = cli_stdout("Error:      boom\n", "0x0x80000000", "FAILED");
         assert!(parse_cli(&repeated_prefix, b"", Some(1), "off", None).is_err());

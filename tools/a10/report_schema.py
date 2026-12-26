@@ -366,10 +366,19 @@ def validate(path, reader, expected_digest=None, sealed=True):
             config = container.get('Config')
             repo_digests = image.get('RepoDigests')
             require(type(config) is dict and type(repo_digests) is list, 'container Config/RepoDigests malformed')
+            container_image_id = container.get('Image')
+            image_id = image.get('Id')
+            require(
+                type(container_image_id) is str
+                and bool(container_image_id.strip())
+                and type(image_id) is str
+                and bool(image_id.strip()),
+                'container Image/Id must be non-empty strings',
+            )
             img_ref = config.get('Image')
             require(
                 type(img_ref) is str
-                and container.get('Image') == image.get('Id')
+                and container_image_id == image_id
                 and '@sha256:' in img_ref
                 and img_ref in repo_digests,
                 'actual container digest/platform mismatch',

@@ -1236,7 +1236,7 @@ mod image_cache_tests {
 
     #[test]
     fn scope_audit_and_meter_preserve_first_violation() {
-        let mut audit = ScopeAudit::new("flat", "end_to_end", "off");
+        let mut audit = ScopeAudit::new("end_to_end", "flat", "off");
         audit.event(Op::Start);
         // First fault: out-of-order op (expected Construct, got FlatRun).
         audit.event(Op::FlatRun);
@@ -1255,12 +1255,20 @@ mod image_cache_tests {
         let mut clock = BackwardsClock(5);
         let mut meter = Meter {
             clock: &mut clock,
-            audit: ScopeAudit::new("flat", "execute_only", "off"),
+            audit: ScopeAudit::new("execute_only", "flat", "off"),
             ops: Vec::new(),
         };
         let start = meter.start();
+        // Record an earlier violation before stop so a backwards clock cannot overwrite it.
+        meter.event(Op::Validate);
+        let prior = meter
+            .audit
+            .violation
+            .clone()
+            .expect("expected violation from Op::Validate");
+        assert_eq!(prior, "ordered phase scope mismatch");
         meter.clock.0 = 1;
         let _ = meter.stop(start, "test");
-        assert_eq!(meter.audit.check().unwrap_err(), "nonmonotonic clock");
+        assert_eq!(meter.audit.check().unwrap_err(), prior);
     }
 }
