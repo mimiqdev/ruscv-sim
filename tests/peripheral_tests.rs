@@ -244,6 +244,10 @@ fn test_uart_fifo_enable() {
 #[test]
 fn test_uart_receive_and_read() {
     let mut uart = Uart16550::new(0x1000_0000);
+    uart.write_reg(
+        uart16550::reg_offset::IIR_FCR,
+        uart16550::fcr_bits::FIFO_ENABLE,
+    );
 
     // Receive data
     uart.receive_byte(0x41); // 'A'
@@ -380,6 +384,10 @@ fn test_plic_multi_context() {
 #[test]
 fn test_uart_fifo_reset() {
     let mut uart = Uart16550::new(0x1000_0000);
+    uart.write_reg(
+        uart16550::reg_offset::IIR_FCR,
+        uart16550::fcr_bits::FIFO_ENABLE,
+    );
 
     // Fill FIFOs
     for i in 0..FIFO_DEPTH {

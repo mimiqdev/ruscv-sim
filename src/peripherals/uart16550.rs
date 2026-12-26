@@ -298,16 +298,15 @@ impl Uart16550 {
         (self.mcr & mcr_bits::LOOP) != 0
     }
 
-    /// 更新线路状态寄存器
-    fn update_lsr(&mut self) {
+    /// Recomputes dynamic LSR bits (`DR`, `TEMT`, `THRE`) from FIFO and mode
+    /// state while preserving sticky error bits and `thre_ip`.
+    pub(super) fn reconcile_lsr(&mut self) {
         // 数据就绪位
         if !self.rx_fifo.is_empty() {
             self.lsr |= lsr_bits::DR;
         } else {
             self.lsr &= !lsr_bits::DR;
         }
-
-        let prev_thre = (self.lsr & lsr_bits::THRE) != 0;
 
         // 发送器空位 / 发送保持寄存器空位
         if self.tx_fifo.is_empty() || (self.instant_tx_ready && self.fifo_enabled()) {
@@ -321,6 +320,12 @@ impl Uart16550 {
         } else {
             self.lsr &= !lsr_bits::THRE;
         }
+    }
+
+    /// 更新线路状态寄存器
+    fn update_lsr(&mut self) {
+        let prev_thre = (self.lsr & lsr_bits::THRE) != 0;
+        self.reconcile_lsr();
 
         // Re-arm the NS16550A THRE interrupt latch on a 0 -> 1 THRE edge
         // (e.g., when a full TX FIFO drains via `clear_tx_fifo` or FCR reset).
@@ -378,14 +383,7 @@ impl Uart16550 {
         if (self.ier & ier_bits::ELSI) != 0 && (self.lsr & 0x1E) != 0 {
             iir |= iir_bits::LINE_STATUS;
         } else if (self.ier & ier_bits::ERBFI) != 0 && (self.lsr & lsr_bits::DR) != 0 {
-            if self.fifo_enabled()
-                && self.rx_fifo.len() >= self.rx_trigger as usize
-                && self.rx_trigger == 14
-            {
-                iir |= iir_bits::CHARACTER_TIMEOUT;
-            } else {
-                iir |= iir_bits::RECEIVE_DATA;
-            }
+            iir |= iir_bits::RECEIVE_DATA;
         } else if (self.ier & ier_bits::ETBEI) != 0
             && self.thre_ip
             && (self.lsr & lsr_bits::THRE) != 0
@@ -402,16 +400,23 @@ impl Uart16550 {
 
     /// 接收一个字节（外部调用）
     pub fn receive_byte(&mut self, byte: u8) {
-        if self.rx_fifo.len() < FIFO_DEPTH {
+        if !self.fifo_enabled() {
+            if self.rx_fifo.is_empty() {
+                self.rx_fifo.push(byte);
+            } else {
+                // PC16550D §8.6.3: non-FIFO overrun replaces RBR and sets OE without RFE.
+                self.rx_fifo[0] = byte;
+                self.lsr |= lsr_bits::OE;
+            }
+            self.update_lsr();
+            self.check_interrupt();
+        } else if self.rx_fifo.len() < FIFO_DEPTH {
             self.rx_fifo.push(byte);
             self.update_lsr();
             self.check_interrupt();
         } else {
             // FIFO 溢出
-            self.lsr |= lsr_bits::OE;
-            if self.fifo_enabled() {
-                self.lsr |= lsr_bits::RFE;
-            }
+            self.lsr |= lsr_bits::OE | lsr_bits::RFE;
             self.check_interrupt();
         }
     }
@@ -603,18 +608,18 @@ impl Uart16550 {
                 }
             }
             reg_offset::IIR_FCR => {
+                let prev_fifo_enabled = self.fifo_enabled();
                 // FCR 是只写的
                 self.fcr = value;
 
-                // 处理 FIFO 复位
-                if value & fcr_bits::RCVR_FIFO_RESET != 0 {
+                // PC16550D §8.6.4: toggling FIFO_ENABLE clears both FIFOs.
+                let fifo_toggled = prev_fifo_enabled != self.fifo_enabled();
+                if fifo_toggled || value & fcr_bits::RCVR_FIFO_RESET != 0 {
                     self.rx_fifo.clear();
                 }
-                if value & fcr_bits::XMIT_FIFO_RESET != 0 {
+                if fifo_toggled || value & fcr_bits::XMIT_FIFO_RESET != 0 {
                     self.tx_fifo.clear();
                 }
-                self.update_lsr();
-                self.check_interrupt();
 
                 // 接收触发级别
                 let trigger =
@@ -626,6 +631,9 @@ impl Uart16550 {
                     3 => 14,
                     _ => 1,
                 };
+
+                self.update_lsr();
+                self.check_interrupt();
             }
             reg_offset::LCR => {
                 self.lcr = value;

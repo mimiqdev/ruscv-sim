@@ -51,7 +51,6 @@ constexpr uint8_t kIirModemStatus = 0x00;
 constexpr uint8_t kIirTransmitEmpty = 0x02;
 constexpr uint8_t kIirReceiveData = 0x04;
 constexpr uint8_t kIirLineStatus = 0x06;
-constexpr uint8_t kIirCharacterTimeout = 0x0C;
 
 // The in-tree FCR bits (`fcr_bits`).
 constexpr uint8_t kFcrFifoEnable = 0x01;
@@ -235,15 +234,15 @@ void UartTarget::write_reg(uint64_t offset, uint8_t value) {
             }
             return;
         case kIirFcr: {
+            const bool prev_fifo_enabled = (fcr_ & kFcrFifoEnable) != 0;
             // FCR is write-only.
             fcr_ = value;
-            if ((value & kFcrRcvrFifoReset) != 0) {
+            const bool fifo_toggled = prev_fifo_enabled != ((fcr_ & kFcrFifoEnable) != 0);
+            if (fifo_toggled || (value & kFcrRcvrFifoReset) != 0) {
                 rx_fifo_.clear();
-                update_lsr();
             }
-            if ((value & kFcrXmitFifoReset) != 0) {
+            if (fifo_toggled || (value & kFcrXmitFifoReset) != 0) {
                 tx_fifo_.clear();
-                update_lsr();
             }
             const uint8_t trigger =
                 static_cast<uint8_t>((value & (kFcrRcvrTriggerMsb | kFcrRcvrTriggerLsb)) >> 6);
@@ -254,6 +253,7 @@ void UartTarget::write_reg(uint64_t offset, uint8_t value) {
                 case 3: rx_trigger_ = 14; break;
                 default: rx_trigger_ = 1; break;
             }
+            update_lsr();
             return;
         }
         case kLcr:
@@ -287,21 +287,27 @@ uint8_t UartTarget::read_rbr() {
 void UartTarget::write_thr(uint8_t byte) {
     if (tx_fifo_.size() < kFifoDepth) {
         tx_fifo_.push_back(byte);
-        update_lsr();
     }
+    update_lsr();
 }
 
 void UartTarget::receive_byte(uint8_t byte) {
-    if (rx_fifo_.size() < kFifoDepth) {
+    if ((fcr_ & kFcrFifoEnable) == 0) {
+        if (rx_fifo_.empty()) {
+            rx_fifo_.push_back(byte);
+        } else {
+            // PC16550D §8.6.3: non-FIFO overrun replaces RBR and sets OE without RFE.
+            rx_fifo_[0] = byte;
+            lsr_ |= kLsrOe;
+        }
+        update_lsr();
+    } else if (rx_fifo_.size() < kFifoDepth) {
         rx_fifo_.push_back(byte);
         update_lsr();
     } else {
         // The in-tree model flags an overrun instead of dropping the byte
         // silently.
-        lsr_ |= kLsrOe;
-        if ((fcr_ & kFcrFifoEnable) != 0) {
-            lsr_ |= kLsrRfe;
-        }
+        lsr_ |= static_cast<uint8_t>(kLsrOe | kLsrRfe);
     }
 }
 
@@ -311,16 +317,15 @@ void UartTarget::update_lsr() {
     } else {
         lsr_ &= static_cast<uint8_t>(~kLsrDr);
     }
-    if (tx_fifo_.empty()) {
+    // Mirror Platform-mounted Uart16550 (instant_tx_ready = true): retained
+    // non-FIFO TX bytes clear TEMT while FIFO mode keeps TEMT set, and THRE
+    // stays ready so continuous output never stalls past kFifoDepth bytes.
+    if (tx_fifo_.empty() || (fcr_ & kFcrFifoEnable) != 0) {
         lsr_ |= kLsrTemt;
     } else {
         lsr_ &= static_cast<uint8_t>(~kLsrTemt);
     }
-    if (tx_fifo_.size() < kFifoDepth) {
-        lsr_ |= kLsrThre;
-    } else {
-        lsr_ &= static_cast<uint8_t>(~kLsrThre);
-    }
+    lsr_ |= kLsrThre;
 }
 
 bool UartTarget::interrupt_pending() const {
@@ -353,12 +358,7 @@ uint8_t UartTarget::interrupt_id() const {
     if ((ier_ & kIerElsi) != 0 && (lsr_ & 0x1E) != 0) {
         iir |= kIirLineStatus;
     } else if ((ier_ & kIerErbfi) != 0 && (lsr_ & kLsrDr) != 0) {
-        if ((fcr_ & kFcrFifoEnable) != 0 && rx_fifo_.size() >= rx_trigger_ &&
-            rx_trigger_ == 14) {
-            iir |= kIirCharacterTimeout;
-        } else {
-            iir |= kIirReceiveData;
-        }
+        iir |= kIirReceiveData;
     } else if ((ier_ & kIerEtbei) != 0 && (lsr_ & kLsrThre) != 0) {
         iir |= kIirTransmitEmpty;
     } else if ((ier_ & kIerEdssi) != 0) {

@@ -752,6 +752,10 @@ fn uart_rejects_every_atomic_kind_on_width_before_any_effect() {
     let (_ram, uart, _bus, mut port) = bus_atomic_port(0x8000, 0x40);
     {
         let mut guard = uart.lock().unwrap();
+        guard.write_reg(
+            uart16550::reg_offset::IIR_FCR,
+            uart16550::fcr_bits::FIFO_ENABLE,
+        );
         guard.write_reg(uart16550::reg_offset::IER, uart16550::ier_bits::ERBFI);
         for byte in 0..FIFO_DEPTH {
             guard.receive_byte(byte as u8);

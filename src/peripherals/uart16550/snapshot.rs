@@ -5,6 +5,15 @@ use crate::snapshot::{SnapshotError, SnapshotReader, SnapshotWriter};
 
 pub(crate) const UART_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 
+fn validate_non_fifo_rx_depth(fcr: u8, rx_len: usize) -> Result<(), SnapshotError> {
+    if (fcr & super::fcr_bits::FIFO_ENABLE) == 0 && rx_len > 1 {
+        return Err(SnapshotError::malformed(
+            "UART snapshot RX FIFO holds more than 1 byte with FIFO mode disabled",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UartSnapshot {
     pub(crate) rx_fifo: Vec<u8>,
@@ -60,6 +69,7 @@ impl UartSnapshot {
         }
         let ier = r.read_u8()?;
         let fcr = r.read_u8()?;
+        validate_non_fifo_rx_depth(fcr, rx_fifo.len())?;
         let lcr = r.read_u8()?;
         let mcr = r.read_u8()?;
         let lsr = r.read_u8()?;
@@ -146,6 +156,7 @@ impl Uart16550 {
                 "UART snapshot FIFO exceeds hardware depth",
             ));
         }
+        validate_non_fifo_rx_depth(snapshot.fcr, snapshot.rx_fifo.len())?;
         if !matches!(snapshot.rx_trigger, 1 | 4 | 8 | 14) {
             return Err(SnapshotError::malformed(format!(
                 "UART RX trigger {} is invalid",
@@ -185,6 +196,7 @@ impl Uart16550 {
         *dlm = snapshot.dlm;
         *rx_trigger = snapshot.rx_trigger;
         *thre_ip = snapshot.thre_ip;
+        self.reconcile_lsr();
         Ok(())
     }
 }
@@ -222,5 +234,132 @@ mod tests {
         let mut bad = encoded.clone();
         bad.push(0);
         assert!(UartSnapshot::decode(&bad).is_err());
+    }
+
+    #[test]
+    fn uart_snapshot_restore_reconciles_lsr_and_preserves_sticky_errors() {
+        use super::super::lsr_bits;
+
+        let sticky = lsr_bits::OE | lsr_bits::PE | lsr_bits::FE | lsr_bits::BI | lsr_bits::RFE;
+        let empty_stale = UartSnapshot {
+            rx_fifo: Vec::new(),
+            tx_fifo: Vec::new(),
+            ier: 0,
+            fcr: 0,
+            lcr: 0,
+            mcr: 0,
+            lsr: lsr_bits::DR | sticky,
+            msr: 0,
+            scr: 0,
+            dll: 0,
+            dlm: 0,
+            rx_trigger: 1,
+            thre_ip: false,
+        };
+        let mut uart = Uart16550::new(0x1000_0000);
+        uart.restore_state(&empty_stale).unwrap();
+        assert_eq!(
+            uart.inspect().registers[4],
+            lsr_bits::THRE | lsr_bits::TEMT | sticky
+        );
+
+        let full_stale = UartSnapshot {
+            rx_fifo: vec![0x41],
+            tx_fifo: vec![0x42; FIFO_DEPTH],
+            ier: 0,
+            fcr: super::super::fcr_bits::FIFO_ENABLE,
+            lcr: 0,
+            mcr: 0,
+            lsr: lsr_bits::THRE | lsr_bits::TEMT | lsr_bits::OE,
+            msr: 0,
+            scr: 0,
+            dll: 0,
+            dlm: 0,
+            rx_trigger: 1,
+            thre_ip: true,
+        };
+        let mut non_instant = Uart16550::new(0x1000_0000);
+        non_instant.restore_state(&full_stale).unwrap();
+        assert_eq!(
+            non_instant.inspect().registers[4],
+            lsr_bits::DR | lsr_bits::OE
+        );
+
+        let no_thre_irq_stale = UartSnapshot {
+            rx_fifo: Vec::new(),
+            tx_fifo: Vec::new(),
+            ier: super::super::ier_bits::ETBEI,
+            fcr: 0,
+            lcr: 0,
+            mcr: super::super::mcr_bits::OUT2,
+            lsr: 0,
+            msr: 0,
+            scr: 0,
+            dll: 0,
+            dlm: 0,
+            rx_trigger: 1,
+            thre_ip: false,
+        };
+        let mut quiet = Uart16550::new(0x1000_0000);
+        quiet.restore_state(&no_thre_irq_stale).unwrap();
+        assert_ne!(quiet.inspect().registers[4] & lsr_bits::THRE, 0);
+        assert!(!quiet.interrupt_pending());
+        assert_eq!(
+            quiet.read_reg(super::super::reg_offset::IIR_FCR) & super::super::iir_bits::NO_INT,
+            super::super::iir_bits::NO_INT
+        );
+    }
+
+    #[test]
+    fn uart_snapshot_rejects_non_fifo_multi_byte_rx_without_mutating_state() {
+        let invalid = UartSnapshot {
+            rx_fifo: vec![b'A', b'B'],
+            tx_fifo: Vec::new(),
+            ier: 0,
+            fcr: 0,
+            lcr: 0,
+            mcr: 0,
+            lsr: super::super::lsr_bits::DR
+                | super::super::lsr_bits::THRE
+                | super::super::lsr_bits::TEMT,
+            msr: 0,
+            scr: 0,
+            dll: 0,
+            dlm: 0,
+            rx_trigger: 1,
+            thre_ip: true,
+        };
+        let encoded_invalid = invalid.encode();
+        assert!(matches!(
+            UartSnapshot::decode(&encoded_invalid),
+            Err(SnapshotError::Malformed(_))
+        ));
+
+        let mut target = Uart16550::new(0x1000_0000);
+        target.receive_byte(b'Z');
+        let before = target.snapshot_state();
+        assert!(matches!(
+            target.restore_state(&invalid),
+            Err(SnapshotError::Malformed(_))
+        ));
+        assert_eq!(target.snapshot_state(), before);
+
+        let valid_fifo = UartSnapshot {
+            fcr: super::super::fcr_bits::FIFO_ENABLE,
+            ..invalid.clone()
+        };
+        let decoded_fifo = UartSnapshot::decode(&valid_fifo.encode()).unwrap();
+        let mut fifo_target = Uart16550::new(0x1000_0000);
+        fifo_target.restore_state(&decoded_fifo).unwrap();
+        assert_eq!(fifo_target.rx_fifo_data(), b"AB");
+
+        let valid_non_fifo = UartSnapshot {
+            rx_fifo: vec![b'A'],
+            ..invalid
+        };
+        let decoded_non_fifo = UartSnapshot::decode(&valid_non_fifo.encode()).unwrap();
+        let mut non_fifo_target = Uart16550::new(0x1000_0000);
+        non_fifo_target.restore_state(&decoded_non_fifo).unwrap();
+        assert_eq!(non_fifo_target.rx_fifo_data(), b"A");
     }
 }

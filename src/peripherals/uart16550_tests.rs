@@ -22,6 +22,7 @@ fn test_uart_fifo_enable() {
 #[test]
 fn test_uart_receive() {
     let mut uart = Uart16550::new(0x1000_0000);
+    uart.write_reg(reg_offset::IIR_FCR, fcr_bits::FIFO_ENABLE);
 
     // 接收数据
     uart.receive_byte(0x41); // 'A'
@@ -37,6 +38,7 @@ fn test_uart_receive() {
 #[test]
 fn test_uart_read_rbr() {
     let mut uart = Uart16550::new(0x1000_0000);
+    uart.write_reg(reg_offset::IIR_FCR, fcr_bits::FIFO_ENABLE);
 
     // 接收数据
     uart.receive_byte(0x41);
@@ -137,6 +139,7 @@ fn test_uart_interrupt_id() {
 #[test]
 fn test_uart_fifo_reset() {
     let mut uart = Uart16550::new(0x1000_0000);
+    uart.write_reg(reg_offset::IIR_FCR, fcr_bits::FIFO_ENABLE);
 
     // 填充 FIFO
     uart.receive_byte(0x41);
@@ -216,6 +219,7 @@ fn test_uart_interrupt_callback() {
 #[test]
 fn test_uart_fifo_overflow() {
     let mut uart = Uart16550::new(0x1000_0000);
+    uart.write_reg(reg_offset::IIR_FCR, fcr_bits::FIFO_ENABLE);
 
     // 填满 FIFO
     for i in 0..FIFO_DEPTH {
@@ -226,6 +230,100 @@ fn test_uart_fifo_overflow() {
     uart.receive_byte(0xFF);
 
     assert!((uart.lsr & lsr_bits::OE) != 0);
+}
+
+#[test]
+fn test_uart_non_fifo_rx_overrun() {
+    let mut uart = Uart16550::new(0x1000_0000);
+    assert!(!uart.fifo_enabled());
+    assert_eq!(uart.rx_available(), 1);
+
+    uart.receive_byte(0x41);
+    assert_eq!(uart.rx_fifo_data(), &[0x41]);
+    assert_eq!(uart.rx_available(), 0);
+    assert_eq!(uart.lsr & lsr_bits::OE, 0);
+    assert_ne!(uart.lsr & lsr_bits::DR, 0);
+
+    // PC16550D §8.6.3: non-FIFO overrun replaces the held RBR byte and sets OE without RFE.
+    uart.receive_byte(0x42);
+    assert_eq!(uart.rx_fifo_data(), &[0x42]);
+    assert_ne!(uart.lsr & lsr_bits::OE, 0);
+    assert_eq!(uart.lsr & lsr_bits::RFE, 0);
+
+    assert_eq!(uart.read_reg(reg_offset::RBR_THR), 0x42);
+    assert_eq!(uart.lsr & lsr_bits::DR, 0);
+    assert_eq!(uart.rx_available(), 1);
+    assert_eq!(uart.read_reg(reg_offset::RBR_THR), 0);
+    assert_eq!(uart.lsr & lsr_bits::DR, 0);
+}
+
+#[test]
+fn test_uart_fcr_fifo_enable_toggle_clears_fifos() {
+    let mut uart = Uart16550::new(0x1000_0000);
+    uart.write_reg(reg_offset::MCR, mcr_bits::OUT2);
+    uart.write_reg(reg_offset::IER, ier_bits::ERBFI);
+
+    // 0 -> 1 clears both RX and TX FIFOs and updates DR/interrupt state.
+    uart.receive_byte(0x41);
+    uart.write_reg(reg_offset::RBR_THR, 0x51);
+    assert_ne!(uart.lsr & lsr_bits::DR, 0);
+    assert!(uart.interrupt_pending());
+    uart.write_reg(reg_offset::IIR_FCR, fcr_bits::FIFO_ENABLE);
+    assert!(uart.rx_fifo_data().is_empty());
+    assert!(uart.tx_fifo_data().is_empty());
+    assert_eq!(uart.lsr & lsr_bits::DR, 0);
+    assert!(!uart.interrupt_pending());
+
+    // Rewriting FCR with FIFO_ENABLE unchanged must not clear queued bytes.
+    uart.receive_byte(0x42);
+    uart.receive_byte(0x43);
+    uart.write_reg(reg_offset::RBR_THR, 0x52);
+    uart.write_reg(reg_offset::RBR_THR, 0x53);
+    uart.write_reg(
+        reg_offset::IIR_FCR,
+        fcr_bits::FIFO_ENABLE | fcr_bits::RCVR_TRIGGER_LSB,
+    );
+    assert_eq!(uart.rx_fifo_data(), &[0x42, 0x43]);
+    assert_eq!(uart.tx_fifo_data(), &[0x52, 0x53]);
+    assert_ne!(uart.lsr & lsr_bits::DR, 0);
+    assert!(uart.interrupt_pending());
+
+    // 1 -> 0 clears both RX and TX FIFOs and drops DR/interrupt state.
+    uart.write_reg(reg_offset::IIR_FCR, 0);
+    assert!(uart.rx_fifo_data().is_empty());
+    assert!(uart.tx_fifo_data().is_empty());
+    assert_eq!(uart.lsr & lsr_bits::DR, 0);
+    assert!(!uart.interrupt_pending());
+    assert_eq!(uart.read_reg(reg_offset::RBR_THR), 0);
+}
+
+#[test]
+fn test_uart_instant_tx_ready_lsr_parity() {
+    let mut uart = Uart16550::new(0x1000_0000);
+    uart.set_instant_tx_ready(true);
+    assert_eq!(uart.read_reg(reg_offset::LSR), 0x60);
+
+    for i in 0..25u8 {
+        uart.write_reg(reg_offset::RBR_THR, b'A' + (i % 26));
+        assert_eq!(
+            uart.read_reg(reg_offset::LSR),
+            0x20,
+            "non-FIFO instant_tx_ready write {i} must keep THRE set and TEMT clear"
+        );
+    }
+
+    uart.write_reg(reg_offset::IIR_FCR, fcr_bits::FIFO_ENABLE);
+    assert!(uart.tx_fifo_data().is_empty());
+    assert_eq!(uart.read_reg(reg_offset::LSR), 0x60);
+
+    for i in 0..25u8 {
+        uart.write_reg(reg_offset::RBR_THR, b'a' + (i % 26));
+        assert_eq!(
+            uart.read_reg(reg_offset::LSR),
+            0x60,
+            "FIFO instant_tx_ready write {i} must keep THRE and TEMT set"
+        );
+    }
 }
 
 // ==================== 边界测试 ====================
@@ -355,6 +453,7 @@ fn test_uart_read_empty_fifo() {
 #[test]
 fn test_uart_fifo_reset_boundary() {
     let mut uart = Uart16550::new(0x1000_0000);
+    uart.write_reg(reg_offset::IIR_FCR, fcr_bits::FIFO_ENABLE);
 
     // 填充 FIFO
     for i in 0..FIFO_DEPTH {
@@ -425,9 +524,10 @@ fn test_uart_msr_read() {
     assert_eq!(msr, 0);
 
     // 写入 MSR 应该被忽略
-    let original_lsr = uart.lsr;
+    let original_msr = uart.msr;
     uart.write_reg(reg_offset::MSR, 0xFF);
-    assert_eq!(uart.lsr, original_lsr); // 不受影响
+    assert_eq!(uart.msr, original_msr); // 不受影响
+    assert_eq!(uart.read_reg(reg_offset::MSR), original_msr);
 }
 
 #[test]
@@ -517,26 +617,28 @@ fn test_uart_all_interrupt_types() {
 
 #[test]
 fn test_uart_character_timeout() {
-    let mut uart = Uart16550::new(0x1000_0000);
+    for (fcr_code, trigger) in [(0u8, 1usize), (1, 4), (2, 8), (3, 14)] {
+        let mut uart = Uart16550::new(0x1000_0000);
 
-    // 配置 FIFO 和接收触发级别为 14
-    uart.write_reg(
-        reg_offset::IIR_FCR,
-        fcr_bits::FIFO_ENABLE | (3 << 6), // trigger level 14
-    );
+        // 配置 FIFO 和各接收触发级别（1, 4, 8, 14）
+        uart.write_reg(reg_offset::IIR_FCR, fcr_bits::FIFO_ENABLE | (fcr_code << 6));
 
-    // 使能 OUT2 和接收中断
-    uart.write_reg(reg_offset::MCR, mcr_bits::OUT2);
-    uart.write_reg(reg_offset::IER, ier_bits::ERBFI);
+        // 使能 OUT2 和接收中断
+        uart.write_reg(reg_offset::MCR, mcr_bits::OUT2);
+        uart.write_reg(reg_offset::IER, ier_bits::ERBFI);
 
-    // 接收 14 个字符（触发级别）
-    for i in 0..14 {
-        uart.receive_byte(i as u8);
+        // 达到任意触发级别应报告 RECEIVE_DATA (0x04)，而非 CHARACTER_TIMEOUT (0x0C)
+        for i in 0..trigger {
+            uart.receive_byte(i as u8);
+        }
+
+        let iir = uart.interrupt_id();
+        assert_eq!(
+            iir,
+            iir_bits::FIFO_EN | iir_bits::RECEIVE_DATA,
+            "trigger level {trigger} must report RECEIVE_DATA"
+        );
     }
-
-    // 应该有字符超时中断或接收数据中断
-    let iir = uart.interrupt_id();
-    assert!((iir & iir_bits::NO_INT) == 0); // 有中断
 }
 
 #[test]
