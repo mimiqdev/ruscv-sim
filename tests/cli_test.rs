@@ -824,7 +824,10 @@ fn test_cli_non_utf8_and_utf8_error_diagnostics_match() {
         u_miss_err.contains("Execution failed: ELF loading failed:"),
         "{u_miss_err}"
     );
-    assert_eq!(u_miss_err, n_miss_err);
+    assert_eq!(
+        u_miss.stderr, n_miss.stderr,
+        "stderr mismatch: utf8={u_miss_err:?} non_utf8={n_miss_err:?}"
+    );
 
     // Invalid ELF
     let utf8_bad = dir.path().join("bad.elf");
@@ -851,5 +854,8 @@ fn test_cli_non_utf8_and_utf8_error_diagnostics_match() {
         u_bad_err.contains("Execution failed: ELF loading failed:"),
         "{u_bad_err}"
     );
-    assert_eq!(u_bad_err, n_bad_err);
+    assert_eq!(
+        u_bad.stderr, n_bad.stderr,
+        "stderr mismatch: utf8={u_bad_err:?} non_utf8={n_bad_err:?}"
+    );
 }

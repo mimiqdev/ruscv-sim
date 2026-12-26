@@ -520,7 +520,6 @@ impl LoadImage {
             .max(0x10000);
         let memory_size = usize::try_from(size).map_err(|_| ElfError::SegmentOutOfBounds)?;
         let mut validated = Vec::new();
-        let mut file_span: Option<(usize, usize)> = None;
         for segment in loader.load_segments() {
             loader.validate_segment_file_backing(segment)?;
             if segment.p_memsz == 0 {
@@ -552,28 +551,35 @@ impl LoadImage {
             let zero_fill = memsz
                 .checked_sub(filesz)
                 .ok_or(ElfError::SegmentOutOfBounds)?;
-            if filesz > 0 {
-                file_span = Some(match file_span {
-                    Some((min_off, max_end)) => (min_off.min(offset), max_end.max(end)),
-                    None => (offset, end),
-                });
-            }
             validated.push((segment, offset, filesz, zero_fill));
         }
 
-        let shared_backing = match file_span {
-            Some((min_off, max_end)) => {
-                let slice = data
-                    .get(min_off..max_end)
-                    .ok_or(ElfError::SegmentOutOfBounds)?;
-                let mut backing = Vec::new();
-                backing
-                    .try_reserve_exact(slice.len())
-                    .map_err(|_| ElfError::MemoryAllocationFailed)?;
+        let file_ranges = ElfLoader::coalesce_file_ranges(loader.load_segments())?;
+        let mut total_packed = 0usize;
+        let mut packed_intervals = Vec::with_capacity(file_ranges.len());
+        for (start, end) in file_ranges {
+            let start = usize::try_from(start).map_err(|_| ElfError::SegmentOutOfBounds)?;
+            let end = usize::try_from(end).map_err(|_| ElfError::SegmentOutOfBounds)?;
+            let len = end.checked_sub(start).ok_or(ElfError::SegmentOutOfBounds)?;
+            let packed_start = total_packed;
+            total_packed = total_packed
+                .checked_add(len)
+                .ok_or(ElfError::SegmentOutOfBounds)?;
+            packed_intervals.push((start, end, packed_start));
+        }
+
+        let shared_backing = if total_packed == 0 {
+            None
+        } else {
+            let mut backing = Vec::new();
+            backing
+                .try_reserve_exact(total_packed)
+                .map_err(|_| ElfError::MemoryAllocationFailed)?;
+            for &(start, end, _) in &packed_intervals {
+                let slice = data.get(start..end).ok_or(ElfError::SegmentOutOfBounds)?;
                 backing.extend_from_slice(slice);
-                Some((min_off, std::sync::Arc::new(backing)))
             }
-            None => None,
+            Some(std::sync::Arc::new(backing))
         };
 
         let mut segments = Vec::with_capacity(validated.len());
@@ -581,11 +587,30 @@ impl LoadImage {
             let file_bytes = if filesz == 0 {
                 SegmentBytes::empty()
             } else {
-                let (min_off, ref backing) = shared_backing
+                let backing = shared_backing
                     .as_ref()
                     .expect("non-empty segment implies shared backing");
-                let start = offset - *min_off;
-                SegmentBytes::from_shared(std::sync::Arc::clone(backing), start..start + filesz)
+                let idx = packed_intervals.partition_point(|&(start, _, _)| start <= offset);
+                let (interval_start, interval_end, packed_start) = idx
+                    .checked_sub(1)
+                    .and_then(|i| packed_intervals.get(i).copied())
+                    .ok_or(ElfError::SegmentOutOfBounds)?;
+                let rel = offset
+                    .checked_sub(interval_start)
+                    .ok_or(ElfError::SegmentOutOfBounds)?;
+                let seg_end = offset
+                    .checked_add(filesz)
+                    .ok_or(ElfError::SegmentOutOfBounds)?;
+                if seg_end > interval_end {
+                    return Err(ElfError::SegmentOutOfBounds);
+                }
+                let start = packed_start
+                    .checked_add(rel)
+                    .ok_or(ElfError::SegmentOutOfBounds)?;
+                let end = start
+                    .checked_add(filesz)
+                    .ok_or(ElfError::SegmentOutOfBounds)?;
+                SegmentBytes::from_shared(std::sync::Arc::clone(backing), start..end)
             };
             segments.push(ImageSegment {
                 guest_address: segment.p_vaddr,

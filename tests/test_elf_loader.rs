@@ -470,6 +470,125 @@ fn test_overlapping_pt_load_headers_share_single_backing() {
     assert_eq!(segs[0].file_bytes.as_ptr(), segs[2].file_bytes.as_ptr());
 }
 
+#[cfg(unix)]
+#[test]
+fn test_disjoint_pt_load_headers_with_large_gap_pack_only_coalesced_bytes() {
+    use ruscv_sim::elf::LoadImage;
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::unix::io::AsRawFd;
+
+    struct SparseMmap {
+        ptr: *mut libc::c_void,
+        len: usize,
+    }
+    impl SparseMmap {
+        fn new(file: &std::fs::File, len: usize) -> Self {
+            // SAFETY: `file` is open for reading and `len` is the file size.
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(ptr, libc::MAP_FAILED, "mmap failed");
+            Self { ptr, len }
+        }
+        fn as_slice(&self) -> &[u8] {
+            // SAFETY: `ptr` is valid and immutable for `len` bytes until `Drop`.
+            unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+        }
+    }
+    impl Drop for SparseMmap {
+        fn drop(&mut self) {
+            // SAFETY: `ptr` and `len` came from a successful `libc::mmap` call.
+            unsafe {
+                libc::munmap(self.ptr, self.len);
+            }
+        }
+    }
+
+    const OFF0: u64 = 0x1000;
+    const OFF1: u64 = 0x1020; // overlaps OFF0..OFF0+0x40
+    const OFF2: u64 = 0x1000_0000; // 256 MiB sparse file gap
+    const SEG_LEN: usize = 0x40;
+    const FILE_LEN: u64 = OFF2 + SEG_LEN as u64;
+
+    let mut header = minimal_rv64_elf(64, 56, 4, 0, 0, 0, 0);
+    // Out-of-order file offsets + partial overlap + empty filesz BSS segment.
+    push_pt_load(
+        &mut header,
+        OFF2,
+        0x8000_2000,
+        SEG_LEN as u64,
+        SEG_LEN as u64,
+    );
+    push_pt_load(
+        &mut header,
+        OFF0,
+        0x8000_0000,
+        SEG_LEN as u64,
+        SEG_LEN as u64,
+    );
+    push_pt_load(
+        &mut header,
+        OFF1,
+        0x8000_1000,
+        SEG_LEN as u64,
+        SEG_LEN as u64,
+    );
+    push_pt_load(&mut header, 0, 0x8000_3000, 0, 0x20);
+
+    let mut seg01 = [0u8; 0x60];
+    for (i, b) in seg01.iter_mut().enumerate() {
+        *b = (0x10 + i) as u8;
+    }
+    let mut seg2 = [0u8; SEG_LEN];
+    for (i, b) in seg2.iter_mut().enumerate() {
+        *b = (0xA0 + i) as u8;
+    }
+
+    let mut file = tempfile::tempfile().expect("tempfile");
+    file.set_len(FILE_LEN).expect("set_len sparse file");
+    file.seek(SeekFrom::Start(0)).unwrap();
+    file.write_all(&header).unwrap();
+    file.seek(SeekFrom::Start(OFF0)).unwrap();
+    file.write_all(&seg01).unwrap();
+    file.seek(SeekFrom::Start(OFF2)).unwrap();
+    file.write_all(&seg2).unwrap();
+    file.flush().unwrap();
+
+    let mapping = SparseMmap::new(&file, FILE_LEN as usize);
+    let image = LoadImage::parse(mapping.as_slice())
+        .expect("sparse disjoint PT_LOAD segments should pack cleanly");
+    let segs = image.segments();
+    assert_eq!(segs.len(), 4);
+
+    // Loader order is preserved and every segment holds its exact bytes.
+    assert_eq!(&*segs[0].file_bytes, &seg2);
+    assert_eq!(&*segs[1].file_bytes, &seg01[0..SEG_LEN]);
+    assert_eq!(&*segs[2].file_bytes, &seg01[0x20..0x60]);
+    assert!(segs[3].file_bytes.is_empty());
+    assert_eq!(segs[3].zero_fill, 0x20);
+
+    // Coalesced intervals [0x1000..0x1060) and [0x1000_0000..0x1000_0040)
+    // must be packed contiguously with zero gap bytes in one allocation.
+    let base_ptr = segs[1].file_bytes.as_ptr() as usize;
+    assert_eq!(
+        segs[2].file_bytes.as_ptr() as usize,
+        base_ptr + 0x20,
+        "overlapping segments must share their overlapping bytes"
+    );
+    assert_eq!(
+        segs[0].file_bytes.as_ptr() as usize,
+        base_ptr + seg01.len(),
+        "disjoint segment must be packed directly after the coalesced interval without the 256 MiB gap"
+    );
+}
+
 #[test]
 fn test_unterminated_strtab_and_shstrtab_names_are_ignored() {
     use ruscv_sim::elf::ElfLoader;
