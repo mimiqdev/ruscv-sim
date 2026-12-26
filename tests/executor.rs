@@ -657,8 +657,13 @@ fn test_simulator_state_mut() {
 #[test]
 fn test_simulator_set_max_cycles() {
     let mut sim = RiscVSimulator::new(0x10000);
-    sim.set_max_cycles(1000);
-    // No panic = success
+    sim.load_elf(&no_exit_elf()).unwrap();
+    sim.set_max_cycles(5);
+
+    let result = sim.run(None).unwrap();
+    assert!(result.timed_out);
+    assert_eq!(result.cycles, 5);
+    assert_eq!(result.final_pc, fixture::BASE + 20);
 }
 
 /// Test: RiscVSimulator set_tohost
@@ -683,10 +688,9 @@ fn test_simulator_run_with_max_cycles() {
 /// Test: RiscVSimulator run with default max_cycles
 #[test]
 fn test_simulator_run_default_cycles() {
-    let mut sim = RiscVSimulator::new(0x1000);
-
-    let result = sim.run(None);
-    assert!(result.is_ok());
+    let mut sim = RiscVSimulator::new(0x10000);
+    sim.load_elf(&elf_section_exit_elf()).unwrap();
+    assert_successful_exit(sim.run(None).unwrap(), 4);
 }
 
 /// Test: ExecutorError MemoryAllocationFailed
