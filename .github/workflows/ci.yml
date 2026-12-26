@@ -12,9 +12,9 @@
 # A push to main that changes code, and a manual run, execute every control, so
 # check main after a merge.  `Debug mutation controls` stays one required check
 # that summarizes the shards.  Coverage stays manual.
-# debug-attach builds the development image from the Dockerfile and runs
-# scripts/debug_attach.sh --require-spike inside it.
-# systemc-smoke builds the same image, whose SystemC layer pins Accellera
+# debug-attach runs scripts/debug_attach.sh --require-spike inside the
+# development image, pulled when it matches the Dockerfile and built otherwise.
+# systemc-smoke uses the same image, whose SystemC layer pins Accellera
 # SystemC 3.0.2, and runs scripts/test_systemc_smoke.sh inside it.
 
 name: CI
@@ -353,15 +353,16 @@ jobs:
             test "$RESULT" = success
           fi
 
-  # Stage 6 U5. Build ruscv-sim-dev:ci from this checkout's Dockerfile, using
-  # the same inputs as the development-container workflow, and run the attach
-  # script inside that image. Spike is the Dockerfile pin: commit 5d996117
-  # plus scripts/debug/spike-5d996117-empty-progbuf.patch. --require-spike
-  # makes the live comparison mandatory.
+  # Stage 6 U5. Run the attach script in the development image, whose Spike is
+  # the Dockerfile pin: commit 5d996117 plus
+  # scripts/debug/spike-5d996117-empty-progbuf.patch. --require-spike makes the
+  # live comparison mandatory.
   #
-  # The rolling tag ghcr.io/mimiqdev/ruscv-sim-dev:main is the image published
-  # from main (6fc09766, Spike v1.1.0). This job builds the checkout
-  # Dockerfile so the comparison uses the U5 pin. Pull requests do not publish.
+  # scripts/pull_dev_image.sh uses the published image only when its Dockerfile
+  # inputs equal this checkout's; otherwise the image is built here. The
+  # published image has another user ID, so the container runs as the runner's.
+  # Do not cache target/ here: debug_attach.sh does not rebuild a simulator
+  # that already exists. Pull requests do not publish.
   debug-attach:
     name: Debug attach
     needs: changes
@@ -380,17 +381,24 @@ jobs:
       - name: Check the attach script
         run: bash -n scripts/debug_attach.sh
 
+      - name: Pull the published development image
+        id: pull-image
+        run: scripts/pull_dev_image.sh ruscv-sim-dev:ci
+
       - name: Set up Docker Buildx
+        if: steps.pull-image.outputs.pulled != 'true'
         # v4.3.0
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e
 
       - name: Detect runner account IDs
         id: runner-account
+        if: steps.pull-image.outputs.pulled != 'true'
         run: |
           echo "uid=$(id -u)" >> "$GITHUB_OUTPUT"
           echo "gid=$(id -g)" >> "$GITHUB_OUTPUT"
 
       - name: Build image
+        if: steps.pull-image.outputs.pulled != 'true'
         # v7.3.0
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a
         with:
@@ -408,17 +416,20 @@ jobs:
       - name: Run the OpenOCD and GDB attach script
         run: |
           docker run --rm \
+            --user "$(id -u):$(id -g)" \
             --volume "${{ github.workspace }}:/workspace" \
             --workdir /workspace \
+            --env HOME=/tmp \
+            --env CARGO_HOME=/tmp/cargo \
             --env CARGO_BUILD_JOBS \
             --env CARGO_TERM_COLOR \
             --env CARGO_TARGET_DIR \
             ruscv-sim-dev:ci \
             bash -ceu './scripts/debug_attach.sh --require-spike'
 
-  # Blocking TLM U6 (dev-plan D9/D11). Build the development image from this
-  # checkout's Dockerfile, which builds Accellera SystemC 3.0.2 at the contract
-  # pin and verifies the checked-out commit, then run the SystemC smoke inside
+  # Blocking TLM U6 (dev-plan D9/D11). Get the development image the same way;
+  # its Dockerfile builds Accellera SystemC 3.0.2 at the contract pin and
+  # verifies the checked-out commit. Then run the SystemC smoke inside
   # it: the C ABI static library, `atomic_tohost_exit` and `fd_fma` through the
   # pinned kernel and the blocking RAM target with the same exit code and a
   # byte-identical commit log as the native run, and the early-`sc_stop`
@@ -443,17 +454,24 @@ jobs:
       - name: Check the SystemC smoke script
         run: bash -n scripts/test_systemc_smoke.sh
 
+      - name: Pull the published development image
+        id: pull-image
+        run: scripts/pull_dev_image.sh ruscv-sim-dev:ci
+
       - name: Set up Docker Buildx
+        if: steps.pull-image.outputs.pulled != 'true'
         # v4.3.0
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e
 
       - name: Detect runner account IDs
         id: runner-account
+        if: steps.pull-image.outputs.pulled != 'true'
         run: |
           echo "uid=$(id -u)" >> "$GITHUB_OUTPUT"
           echo "gid=$(id -g)" >> "$GITHUB_OUTPUT"
 
       - name: Build image
+        if: steps.pull-image.outputs.pulled != 'true'
         # v7.3.0
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a
         with:
@@ -471,8 +489,11 @@ jobs:
       - name: Run the SystemC smoke
         run: |
           docker run --rm \
+            --user "$(id -u):$(id -g)" \
             --volume "${{ github.workspace }}:/workspace" \
             --workdir /workspace \
+            --env HOME=/tmp \
+            --env CARGO_HOME=/tmp/cargo \
             --env CARGO_BUILD_JOBS \
             --env CARGO_TERM_COLOR \
             --env CARGO_TARGET_DIR \
