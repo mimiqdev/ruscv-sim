@@ -9,6 +9,7 @@ information in the disposable test builds.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -121,15 +122,25 @@ def shard_count(units: int) -> int:
     return min(MAX_SHARDS, -(-units // UNITS_PER_SHARD))
 
 
-def mutation_workspace() -> tempfile.TemporaryDirectory:
-    # A shard's Cargo output can fill a RAM-backed system temporary directory.
-    parent = None
-    target = ROOT / "target"
-    custom_temp = any(os.environ.get(key) for key in ("TMPDIR", "TEMP", "TMP"))
-    if not custom_temp and os.access(target if target.exists() else ROOT, os.W_OK):
-        target.mkdir(exist_ok=True)
-        parent = target
-    return tempfile.TemporaryDirectory(prefix="ruscv-debug-mutations-", dir=parent)
+@contextmanager
+def mutation_workspace():
+    # Keep the archive outside the checkout so Cargo does not inherit its config.
+    with tempfile.TemporaryDirectory(prefix="ruscv-debug-mutations-") as temporary:
+        work = Path(temporary)
+        target = ROOT / "target"
+        if any(os.environ.get(key) for key in ("TMPDIR", "TEMP", "TMP")):
+            yield work, work / "cargo"
+            return
+        # Only the large, disposable Cargo output needs disk-backed scratch.
+        try:
+            target.mkdir(exist_ok=True)
+            build = tempfile.TemporaryDirectory(prefix="mutations-", dir=target)
+        except OSError:
+            # Read-only checkouts and existing non-directory targets still work.
+            yield work, work / "cargo"
+            return
+        with build as cargo:
+            yield work, Path(cargo)
 
 
 def main() -> None:
@@ -165,8 +176,7 @@ def main() -> None:
     print(f"Mutation source: {commit} ({len(cases)} controls)", flush=True)
     if not cases:
         return
-    with mutation_workspace() as temporary:
-        work = Path(temporary)
+    with mutation_workspace() as (work, cargo):
         source = work / "source"
         source.mkdir()
         archive = work / "source.tar"
@@ -174,7 +184,7 @@ def main() -> None:
             subprocess.run(["git", "-C", str(ROOT), "archive", commit], stdout=stream, check=True)
         with tarfile.open(archive) as stream:
             stream.extractall(source, filter="data")
-        environment = dict(os.environ, CARGO_TARGET_DIR=str(work / "cargo"),
+        environment = dict(os.environ, CARGO_TARGET_DIR=str(cargo),
                            CARGO_TERM_COLOR="never")
         environment.setdefault("CARGO_PROFILE_TEST_DEBUG", "0")
         for key in ["RUSCV_S6_DMSTATUS_VERSION", "RUSCV_S6_DATACOUNT"]:
