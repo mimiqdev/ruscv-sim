@@ -243,40 +243,47 @@ assert_native_parity() {
     LAST_OUTPUT="${run_output}"
 }
 
-# run_negative_control LABEL EXPECT_STATE UNCERTAIN PATTERN... -- CMD...
-#   Runs CMD and asserts it times out never, exits non-zero, matches
+# run_negative_control LABEL EXPECT_STATE UNCERTAIN PASS_MSG STATE_MSG UNCERTAIN_MSG [PATTERN MSG]... -- CMD...
+#   Runs CMD and asserts it does not time out, exits non-zero, matches
 #   EXPECT_STATE (`failed`, `none`, or `any`), optional UNCERTAIN (`0`, `1`,
-#   or `-`), and every grep PATTERN. Sets LAST_OUTPUT and LAST_STATUS.
+#   or `-`), and every grep PATTERN (reporting each case's original MSG).
+#   Sets LAST_OUTPUT and LAST_STATUS.
 run_negative_control() {
     local label="$1"
     local expect_state="$2"
     local expect_uncertain="$3"
-    shift 3
+    local pass_msg="$4"
+    local state_msg="$5"
+    local uncertain_msg="$6"
+    shift 6
     local patterns=()
+    local messages=()
     while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
+        [ "$#" -ge 2 ] || fail "${label}: internal error: pattern missing diagnostic message"
         patterns+=("$1")
-        shift
+        messages+=("$2")
+        shift 2
     done
     [ "$#" -gt 0 ] || fail "${label}: internal error: missing -- separator"
     shift
-    local ctrl_output ctrl_status pat
+    local ctrl_output ctrl_status i
     capture ctrl_output ctrl_status timeout "${RUN_TIMEOUT}" "$@"
     [ "${ctrl_status}" -ne 124 ] || fail "${label} timed out"
     if [ "${ctrl_status}" -eq 0 ]; then
         printf '%s\n' "${ctrl_output}"
-        fail "${label} passed; expected failure"
+        fail "${pass_msg}"
     fi
     case "${expect_state}" in
         failed)
             if ! printf '%s\n' "${ctrl_output}" | grep -q '^systemc-smoke: result state=failed '; then
                 printf '%s\n' "${ctrl_output}"
-                fail "${label} did not report a failed run"
+                fail "${state_msg}"
             fi
             ;;
         none)
             if printf '%s\n' "${ctrl_output}" | grep -q '^systemc-smoke: result state='; then
                 printf '%s\n' "${ctrl_output}"
-                fail "${label} unexpectedly reported a terminal run result"
+                fail "${state_msg}"
             fi
             ;;
         any) ;;
@@ -285,13 +292,13 @@ run_negative_control() {
     if [ "${expect_uncertain}" != "-" ]; then
         if ! printf '%s\n' "${ctrl_output}" | grep -q "^systemc-smoke: failed run facts uncertain=${expect_uncertain}$"; then
             printf '%s\n' "${ctrl_output}"
-            fail "${label} did not report uncertain=${expect_uncertain}"
+            fail "${uncertain_msg}"
         fi
     fi
-    for pat in "${patterns[@]+"${patterns[@]}"}"; do
-        if ! printf '%s\n' "${ctrl_output}" | grep -q "${pat}"; then
+    for ((i = 0; i < ${#patterns[@]}; i++)); do
+        if ! printf '%s\n' "${ctrl_output}" | grep -q "${patterns[i]}"; then
             printf '%s\n' "${ctrl_output}"
-            fail "${label} diagnostic missing pattern: ${pat}"
+            fail "${messages[i]}"
         fi
     done
     LAST_OUTPUT="${ctrl_output}"
@@ -701,7 +708,11 @@ echo -e "${YELLOW}== early sc_stop control (must not pass)${NC}"
 read -r early_guest early_profile early_directory <<<"${GUESTS[0]}"
 early_elf="${ELF_DIR}/${early_directory}/${early_guest}.elf"
 run_negative_control "the early sc_stop control" none - \
+    "the early sc_stop control passed; a host stop before a terminal result must not" \
+    "the early sc_stop control reported a terminal ruscv-sim result" \
+    "" \
     '^systemc-smoke: host stop after 1 grant(s) before a terminal ruscv-sim result$' \
+    "the early sc_stop control did not report an early host stop" \
     -- "${SMOKE_BIN}" "${early_elf}" --isa "${early_profile}" \
     --stop-after-grants 1 --turn-budget "${EARLY_STOP_TURNS}"
 if [ -n "$(smoke_exit_code "${LAST_OUTPUT}")" ]; then
@@ -715,14 +726,22 @@ fault_elf="${ELF_DIR}/${fault_directory}/${fault_guest}.elf"
 
 echo -e "${YELLOW}== --fault-keep-offset under --quantum ${FAULT_QUANTUM} (must not pass)${NC}"
 run_negative_control "the --fault-keep-offset control" failed 0 \
+    "the --fault-keep-offset control passed; a reported offset above the declared maximum must fail" \
+    "the --fault-keep-offset control did not report a failed run" \
+    "the --fault-keep-offset control was not classified as a host failure" \
     'above its declared per-transaction maximum of 0 fs' \
+    "the --fault-keep-offset control's diagnostic did not name the exceeded declared maximum" \
     -- "${SMOKE_BIN}" "${fault_elf}" --isa "${fault_profile}" \
     --max-turns "${MAX_CYCLES}" --quantum "${FAULT_QUANTUM}" --fault-keep-offset
 echo -e "  ${GREEN}[PASS]${NC} the exceeded declared maximum failed the run (status ${LAST_STATUS})"
 
 echo -e "${YELLOW}== --fault-decrease-delay under --quantum ${FAULT_QUANTUM} (must not pass)${NC}"
 run_negative_control "the --fault-decrease-delay control" failed 1 \
+    "the --fault-decrease-delay control passed; a delay below the offset must fail" \
+    "the --fault-decrease-delay control did not report a failed run" \
+    "the --fault-decrease-delay control was not classified as an unknown completion" \
     'could not establish the outcome of ' \
+    "the --fault-decrease-delay control's diagnostic did not name the unestablished outcome" \
     -- "${SMOKE_BIN}" "${fault_elf}" --isa "${fault_profile}" \
     --max-turns "${MAX_CYCLES}" --quantum "${FAULT_QUANTUM}" --fault-decrease-delay
 echo -e "  ${GREEN}[PASS]${NC} the delay below the offset failed the run as an unknown completion (status ${LAST_STATUS})"
@@ -865,7 +884,11 @@ run_late_response completed skipped 0
 
 echo -e "${YELLOW}== --fault-uncounted-elapsed (must not pass)${NC}"
 run_negative_control "the --fault-uncounted-elapsed control" none - \
+    "the --fault-uncounted-elapsed control passed; unreported host time must part the clocks" \
+    "the --fault-uncounted-elapsed control reported a run result instead of a host failure" \
+    "" \
     'does not match the Machine cursor' \
+    "the --fault-uncounted-elapsed control's diagnostic did not name the kernel clock mismatch" \
     -- "${SMOKE_BIN}" "${fault_elf}" --isa "${fault_profile}" \
     --max-turns "${MAX_CYCLES}" --nb --nb-latency "${NB_LATENCY}" \
     --nb-path accepted --fault-uncounted-elapsed
@@ -873,7 +896,11 @@ echo -e "  ${GREEN}[PASS]${NC} the unaccounted host time failed the run (status 
 
 echo -e "${YELLOW}== --fault-short-delay (must not pass)${NC}"
 run_negative_control "the --fault-short-delay control" failed 0 \
+    "the --fault-short-delay control passed; a delay below the host elapsed time must fail" \
+    "the --fault-short-delay control did not report a failed run" \
+    "the --fault-short-delay control was not classified as a host failure" \
     'host elapsed time above its [0-9][0-9]* fs response delay' \
+    "the --fault-short-delay control's diagnostic did not name the elapsed time above the delay" \
     -- "${SMOKE_BIN}" "${fault_elf}" --isa "${fault_profile}" \
     --max-turns "${MAX_CYCLES}" --nb --nb-latency "${NB_LATENCY}" \
     --nb-path accepted --fault-short-delay
@@ -881,21 +908,33 @@ echo -e "  ${GREEN}[PASS]${NC} the short delay failed the run as a host failure 
 
 echo -e "${YELLOW}== --fault-wait-blocking (must not pass)${NC}"
 run_negative_control "the --fault-wait-blocking control" failed 0 \
+    "the --fault-wait-blocking control passed; a blocking wait must fail" \
+    "the --fault-wait-blocking control did not report a failed run" \
+    "the --fault-wait-blocking control was not classified as a host failure" \
     'host elapsed time on a request that may not suspend' \
+    "the --fault-wait-blocking control's diagnostic did not name the request that may not suspend" \
     -- "${SMOKE_BIN}" "${fault_elf}" --isa "${fault_profile}" \
     --max-turns "${MAX_CYCLES}" --fault-wait-blocking
 echo -e "  ${GREEN}[PASS]${NC} the blocking wait failed the run as a host failure (status ${LAST_STATUS})"
 
 echo -e "${YELLOW}== --fault-wait-debug (must not pass)${NC}"
 run_negative_control "the --fault-wait-debug control" none - \
+    "the --fault-wait-debug control passed; a debug wait must fail image installation" \
+    "the --fault-wait-debug control reported a run result after the failed installation" \
+    "" \
     '^systemc-smoke: ruscv_machine_load_elf failed with status ' \
+    "the --fault-wait-debug control did not report a failed ruscv_machine_load_elf" \
     -- "${SMOKE_BIN}" "${fault_elf}" --isa "${fault_profile}" \
     --max-turns "${MAX_CYCLES}" --fault-wait-debug
 echo -e "  ${GREEN}[PASS]${NC} the debug wait failed image installation (status ${LAST_STATUS})"
 
 echo -e "${YELLOW}== --nb --quantum ${FAULT_QUANTUM} (must be refused by create)${NC}"
 run_negative_control "the --nb --quantum control" none - \
+    "the --nb --quantum control passed; a suspending table with a quantum must be refused" \
+    "the --nb --quantum control reported a run result after the create refusal" \
+    "" \
     '^systemc-smoke: ruscv_machine_create failed with status 8$' \
+    "the --nb --quantum control was not refused by ruscv_machine_create as RUSCV_ERROR_CONFIG" \
     -- "${SMOKE_BIN}" "${fault_elf}" --isa "${fault_profile}" \
     --nb --quantum "${FAULT_QUANTUM}"
 echo -e "  ${GREEN}[PASS]${NC} --nb --quantum ${FAULT_QUANTUM} was refused at create"
@@ -1067,7 +1106,11 @@ done
 
 echo -e "${YELLOW}== --fault-uart-no-lsr (must not pass)${NC}"
 run_negative_control "the --fault-uart-no-lsr control" none - \
+    "the --fault-uart-no-lsr control passed; an LSR without the transmit-empty bit must fail the run" \
+    "the --fault-uart-no-lsr control reported a run result after the exhausted bound" \
+    "" \
     "exceeded the ${MAX_CYCLES} turn limit" \
+    "the --fault-uart-no-lsr control did not exhaust the turn limit" \
     -- "${SMOKE_BIN}" "${UART_ELF}" --isa "${UART_PROFILE}" \
     --max-turns "${MAX_CYCLES}" --uart-target host --fault-uart-no-lsr
 no_lsr_transmitted="$(uart_field "${LAST_OUTPUT}" transmitted)"
@@ -1162,7 +1205,11 @@ require_uart_wait_failure "--fault-uart-wait" "${uart_wait_output}" "${uart_wait
 
 echo -e "${YELLOW}== --fault-uart-event-on-fault (must not pass)${NC}"
 run_negative_control "the --fault-uart-event-on-fault control" failed - \
+    "the --fault-uart-event-on-fault control passed; an event on a fault status must fail" \
+    "the --fault-uart-event-on-fault control did not report a failed run" \
+    "" \
     'only an accepted access publishes an event' \
+    "the --fault-uart-event-on-fault control did not fail as a protocol failure of that access" \
     -- "${SMOKE_BIN}" "${UART_ELF}" --isa "${UART_PROFILE}" \
     --max-turns "${MAX_CYCLES}" --uart-target host --fault-uart-event-on-fault
 uart_event_transmitted="$(uart_field "${LAST_OUTPUT}" transmitted)"
@@ -1515,7 +1562,11 @@ done
 
 echo -e "${YELLOW}== --fault-htif-drop-event (must not pass)${NC}"
 run_negative_control "the --fault-htif-drop-event control" none - \
+    "the --fault-htif-drop-event control passed; a dropped exit event must exhaust the turn bound" \
+    "the --fault-htif-drop-event control reported a run result after the exhausted bound" \
+    "" \
     "exceeded the ${MAX_CYCLES} turn limit" \
+    "the --fault-htif-drop-event control did not exhaust the turn limit" \
     -- "${SMOKE_BIN}" "${HTIF_ELF}" --isa "${HTIF_PROFILE}" \
     --max-turns "${MAX_CYCLES}" --htif-target host --fault-htif-drop-event
 drop_event_values="$(htif_field "${LAST_OUTPUT}" values)"
@@ -1539,7 +1590,11 @@ require_htif_wait_failure "--fault-htif-wait" "${htif_wait_output}" "${htif_wait
 
 echo -e "${YELLOW}== --fault-htif-event-on-fault (must not pass)${NC}"
 run_negative_control "the --fault-htif-event-on-fault control" failed - \
+    "the --fault-htif-event-on-fault control passed; an event on a fault status must fail" \
+    "the --fault-htif-event-on-fault control did not report a failed run" \
+    "" \
     'only an accepted access publishes an event' \
+    "the --fault-htif-event-on-fault control did not fail as a protocol failure of that access" \
     -- "${SMOKE_BIN}" "${HTIF_ELF}" --isa "${HTIF_PROFILE}" \
     --max-turns "${MAX_CYCLES}" --htif-target host --fault-htif-event-on-fault
 htif_event_values="$(htif_field "${LAST_OUTPUT}" values)"
@@ -1758,8 +1813,13 @@ echo -e "${YELLOW}== --fault-device-delay-above-max (must not pass)${NC}"
 for window in uart htif; do
     label="--fault-device-delay-above-max on the ${window} window"
     run_negative_control "${label}" failed 0 \
+        "${label} passed; an annotation above the declared maximum must fail the run" \
+        "${label} did not report a failed run" \
+        "${label} did not keep a known outcome (uncertain=0)" \
         "above its declared per-transaction maximum of ${DELAY_DEVICE_FS} fs" \
+        "${label}'s diagnostic did not name the declared maximum" \
         'for one device transaction' \
+        "${label}'s diagnostic did not name the device transaction" \
         -- "${SMOKE_BIN}" "${DELAY_ELF[${window}]}" \
         --isa "${DELAY_PROFILE[${window}]}" --max-turns "${MAX_CYCLES}" \
         "--${window}-target" host --max-delay-fs "${DELAY_DEVICE_FS}" \

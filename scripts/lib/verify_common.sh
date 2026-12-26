@@ -68,7 +68,10 @@ run_dtc() {
         if [ -n "$dtc_err" ]; then
             echo "$dtc_err" >&2
         fi
-        exit 1
+        if [ "$dtc_rc" -ne 0 ]; then
+            return "$dtc_rc"
+        fi
+        return 1
     fi
 }
 

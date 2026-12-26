@@ -27,7 +27,7 @@ else
     echo ""
     echo "Clippy check failed:"
     echo ""
-    echo "$CLIPPY_OUTPUT" | head -40
+    head -n 40 <<< "$CLIPPY_OUTPUT"
     echo ""
     echo "========================================"
     echo "Please fix clippy issues before pushing."

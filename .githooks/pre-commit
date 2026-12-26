@@ -1,6 +1,6 @@
 #!/bin/bash
-# Format staged Rust files with rustfmt --edition 2021 (without staging
-# unstaged working-tree edits) and run cargo check --all-features.
+# Format staged Rust files individually with rustfmt --edition 2021 (without
+# traversing child modules or staging unstaged edits) and run cargo check.
 
 set -euo pipefail
 
@@ -30,11 +30,30 @@ if [ "${#STAGED_RS_FILES[@]}" -eq 0 ]; then
     exit 0
 fi
 
+TMP_ORIG=""
+TMP_FMT=""
+cleanup() {
+    if [ -n "$TMP_ORIG" ]; then
+        rm -f -- "$TMP_ORIG"
+    fi
+    if [ -n "$TMP_FMT" ]; then
+        rm -f -- "$TMP_FMT"
+    fi
+}
+trap cleanup EXIT
+
+TMP_ORIG="$(mktemp "${TMPDIR:-$PROJECT_ROOT/.git}/pre-commit-orig.XXXXXX")"
+TMP_FMT="$(mktemp "${TMPDIR:-$PROJECT_ROOT/.git}/pre-commit-fmt.XXXXXX")"
+
 UNSTAGED_CONFLICTS=()
 CLEAN_RS_FILES=()
 for file in "${STAGED_RS_FILES[@]}"; do
-    if ! git diff --quiet -- "$file"; then
-        if ! git show ":$file" | rustfmt --check --edition 2021 --emit stdout >/dev/null 2>&1; then
+    if ! git --literal-pathspecs diff --quiet -- "$file"; then
+        IFS=$' \t' read -r -d '' _mode blob_oid _stage _rest < <(git --literal-pathspecs ls-files -s -z -- "$file")
+        git cat-file -p "$blob_oid" > "$TMP_ORIG"
+        # Compare formatted stdin output rather than `rustfmt --check` on
+        # stdin, which prints diffs but exits 0 in rustfmt 1.11.0.
+        if ! rustfmt --edition 2021 < "$TMP_ORIG" > "$TMP_FMT" || ! cmp -s -- "$TMP_ORIG" "$TMP_FMT"; then
             UNSTAGED_CONFLICTS+=("$file")
         fi
     else
@@ -52,8 +71,15 @@ fi
 if [ "${#CLEAN_RS_FILES[@]}" -gt 0 ]; then
     echo "Formatting staged Rust files:"
     printf '  %s\n' "${CLEAN_RS_FILES[@]}"
-    rustfmt --edition 2021 -- "${CLEAN_RS_FILES[@]}"
-    git add -- "${CLEAN_RS_FILES[@]}"
+    for file in "${CLEAN_RS_FILES[@]}"; do
+        # Feed rustfmt via stdin so it formats only this file and does not
+        # follow `mod child;` declarations into unstaged modules.
+        rustfmt --edition 2021 < "$file" > "$TMP_FMT"
+        if ! cmp -s -- "$file" "$TMP_FMT"; then
+            cat -- "$TMP_FMT" > "$file"
+        fi
+    done
+    git --literal-pathspecs add -- "${CLEAN_RS_FILES[@]}"
 fi
 
 echo "Pre-commit: cargo check..."

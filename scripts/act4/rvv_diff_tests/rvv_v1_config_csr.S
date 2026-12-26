@@ -65,7 +65,11 @@ rvtest_entry_point:
     vmv.x.s t4, v1
     SIG_U64 t4
     csrr    t1, mstatus
-    and     t1, t1, t2
+    /* Sail 0.17.1 marks VS=Dirty (11) after vse32.v/vmv.x.s, which RVV permits.
+     * Mask VS[9] and SD[63] so both VS=Clean and VS=Dirty match while still
+     * asserting VS >= Clean (bit 10) and unchanged FS bits. */
+    li      t3, (1 << 10) | (3 << 13)
+    and     t1, t1, t3
     SIG_U64 t1
 
     csrwi   vstart, 2
