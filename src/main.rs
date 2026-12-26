@@ -1530,31 +1530,31 @@ fn run_elf(
         && options.replay_inputs.is_none()
         && options.checkpoint_out.is_none()
     {
-        let path = elf_path
-            .ok_or_else(|| "ELF_FILE is required for --board ruscv-virt".to_string())?
-            .to_str()
-            .unwrap();
-        return match options.rbb_port {
-            Some(port) => load_and_run_file_with_debug_isa(
-                path,
-                options.max_cycles,
-                options.tohost,
-                options.log_commits,
-                options.verbose,
-                RemoteBitbangConfig::listen(port).halted(options.halted),
-                options.isa,
-            ),
-            None => load_and_run_file_with_isa(
-                path,
-                options.max_cycles,
-                options.tohost,
-                options.log_commits,
-                options.verbose,
-                options.isa,
-            ),
+        let path =
+            elf_path.ok_or_else(|| "ELF_FILE is required for --board ruscv-virt".to_string())?;
+        if let Some(path) = path.to_str() {
+            return match options.rbb_port {
+                Some(port) => load_and_run_file_with_debug_isa(
+                    path,
+                    options.max_cycles,
+                    options.tohost,
+                    options.log_commits,
+                    options.verbose,
+                    RemoteBitbangConfig::listen(port).halted(options.halted),
+                    options.isa,
+                ),
+                None => load_and_run_file_with_isa(
+                    path,
+                    options.max_cycles,
+                    options.tohost,
+                    options.log_commits,
+                    options.verbose,
+                    options.isa,
+                ),
+            }
+            .map(CliRunOutput::plain)
+            .map_err(|e| format!("Execution failed: {}", e));
         }
-        .map(CliRunOutput::plain)
-        .map_err(|e| format!("Execution failed: {}", e));
     }
 
     let mut config = MachineConfig::new(PlatformKind::Native);

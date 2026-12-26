@@ -431,7 +431,7 @@ impl LoadImage {
     /// `p_vaddr` remains the placement address, as in the compatibility loader.
     pub fn parse(data: &[u8]) -> Result<Self, ElfError> {
         let loader = ElfLoader::load(&mut std::io::Cursor::new(data))?;
-        let (base_addr, end) = loader.memory_footprint();
+        let (base_addr, end) = loader.checked_memory_footprint()?;
         let size = end
             .checked_sub(base_addr)
             .and_then(u64::checked_next_power_of_two)
@@ -729,24 +729,34 @@ impl ElfLoader {
             return Ok(Vec::new());
         }
 
+        if header.e_phentsize < 56 {
+            return Err(ElfError::InvalidPhEntrySize);
+        }
+
         // Check program header bounds
+        let ph_table_size = (header.e_phentsize as u64)
+            .checked_mul(header.e_phnum as u64)
+            .ok_or(ElfError::InvalidPhOffset)?;
         let ph_end = header
             .e_phoff
-            .saturating_add((header.e_phentsize as u64) * (header.e_phnum as u64));
+            .checked_add(ph_table_size)
+            .ok_or(ElfError::InvalidPhOffset)?;
         if ph_end > file_size {
             return Err(ElfError::PhOutOfBounds);
         }
 
         let mut program_headers = Vec::with_capacity(header.e_phnum as usize);
-        let ph_size = header.e_phentsize as usize;
+        let mut buf = [0u8; 56];
 
         for i in 0..header.e_phnum {
-            let offset = header.e_phoff + (i as u64) * (header.e_phentsize as u64);
+            let offset = (i as u64)
+                .checked_mul(header.e_phentsize as u64)
+                .and_then(|rel| header.e_phoff.checked_add(rel))
+                .ok_or(ElfError::InvalidPhOffset)?;
             reader
                 .seek(SeekFrom::Start(offset))
                 .map_err(|e| ElfError::IoError(e.to_string()))?;
 
-            let mut buf = vec![0u8; ph_size];
             reader.read_exact(&mut buf).map_err(|e| {
                 ElfError::IoError(format!("Failed to read program header {}: {}", i, e))
             })?;
@@ -819,6 +829,20 @@ impl ElfLoader {
             });
         }
 
+        if header.e_shentsize < 64 {
+            return Err(ElfError::InvalidShEntrySize);
+        }
+        let sh_table_size = (header.e_shentsize as u64)
+            .checked_mul(header.e_shnum as u64)
+            .ok_or(ElfError::InvalidShOffset)?;
+        let sh_table_end = header
+            .e_shoff
+            .checked_add(sh_table_size)
+            .ok_or(ElfError::InvalidShOffset)?;
+        if sh_table_end > file_size {
+            return Err(ElfError::InvalidShOffset);
+        }
+
         // First, read the section header string table (.shstrtab) if available
         let shstrtab = if header.e_shstrndx != 0 {
             Self::read_string_table(reader, header, file_size, header.e_shstrndx)?
@@ -827,18 +851,23 @@ impl ElfLoader {
         };
 
         // Read section headers to find .signature, .tohost, .fromhost, .symtab, and .strtab
-        let shentsize = header.e_shentsize as usize;
+        let mut buf = [0u8; 64];
         for i in 0..header.e_shnum {
-            let offset = header.e_shoff + (i as u64) * (header.e_shentsize as u64);
-            if offset.saturating_add(shentsize as u64) > file_size {
-                break; // Out of bounds, stop searching
+            let offset = (i as u64)
+                .checked_mul(header.e_shentsize as u64)
+                .and_then(|rel| header.e_shoff.checked_add(rel))
+                .ok_or(ElfError::InvalidShOffset)?;
+            let sh_end = offset
+                .checked_add(header.e_shentsize as u64)
+                .ok_or(ElfError::InvalidShOffset)?;
+            if sh_end > file_size {
+                return Err(ElfError::InvalidShOffset);
             }
 
             reader
                 .seek(SeekFrom::Start(offset))
                 .map_err(|e| ElfError::IoError(e.to_string()))?;
 
-            let mut buf = vec![0u8; shentsize];
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| ElfError::IoError(e.to_string()))?;
@@ -932,18 +961,27 @@ impl ElfLoader {
         str_offset: u64,
         str_size: u64,
     ) -> Result<SpecialSymbolAddrs, ElfError> {
-        // Validate bounds
-        if sym_offset.saturating_add(sym_size) > file_size
-            || str_offset.saturating_add(str_size) > file_size
-        {
-            return Ok(SpecialSymbolAddrs::default());
+        // Validate bounds with checked arithmetic
+        let sym_end = sym_offset
+            .checked_add(sym_size)
+            .ok_or(ElfError::InvalidShOffset)?;
+        let str_end = str_offset
+            .checked_add(str_size)
+            .ok_or(ElfError::InvalidShOffset)?;
+        if sym_end > file_size || str_end > file_size {
+            return Err(ElfError::InvalidShOffset);
         }
+        let str_len = usize::try_from(str_size).map_err(|_| ElfError::InvalidShOffset)?;
 
         // Read string table
         reader
             .seek(SeekFrom::Start(str_offset))
             .map_err(|e| ElfError::IoError(e.to_string()))?;
-        let mut strtab = vec![0u8; str_size as usize];
+        let mut strtab = Vec::new();
+        strtab
+            .try_reserve_exact(str_len)
+            .map_err(|_| ElfError::MemoryAllocationFailed)?;
+        strtab.resize(str_len, 0);
         reader
             .read_exact(&mut strtab)
             .map_err(|e| ElfError::IoError(e.to_string()))?;
@@ -1006,17 +1044,30 @@ impl ElfLoader {
         file_size: u64,
         strtab_index: u16,
     ) -> Result<Option<Vec<u8>>, ElfError> {
+        if header.e_shentsize < 64 {
+            return Err(ElfError::InvalidShEntrySize);
+        }
+        if strtab_index >= header.e_shnum {
+            return Err(ElfError::InvalidShOffset);
+        }
+
         // First, read the string table section header to get its offset and size
-        let strtab_sh_offset = header.e_shoff + (strtab_index as u64) * (header.e_shentsize as u64);
-        if strtab_sh_offset.saturating_add(header.e_shentsize as u64) > file_size {
-            return Ok(None);
+        let strtab_sh_offset = (strtab_index as u64)
+            .checked_mul(header.e_shentsize as u64)
+            .and_then(|rel| header.e_shoff.checked_add(rel))
+            .ok_or(ElfError::InvalidShOffset)?;
+        let strtab_sh_end = strtab_sh_offset
+            .checked_add(header.e_shentsize as u64)
+            .ok_or(ElfError::InvalidShOffset)?;
+        if strtab_sh_end > file_size {
+            return Err(ElfError::InvalidShOffset);
         }
 
         reader
             .seek(SeekFrom::Start(strtab_sh_offset))
             .map_err(|e| ElfError::IoError(e.to_string()))?;
 
-        let mut sh_buf = vec![0u8; header.e_shentsize as usize];
+        let mut sh_buf = [0u8; 64];
         reader
             .read_exact(&mut sh_buf)
             .map_err(|e| ElfError::IoError(e.to_string()))?;
@@ -1035,16 +1086,24 @@ impl ElfLoader {
             return Ok(None);
         }
 
-        if strtab_offset.saturating_add(strtab_size) > file_size {
-            return Ok(None);
+        let strtab_end = strtab_offset
+            .checked_add(strtab_size)
+            .ok_or(ElfError::InvalidShOffset)?;
+        if strtab_end > file_size {
+            return Err(ElfError::InvalidShOffset);
         }
+        let strtab_len = usize::try_from(strtab_size).map_err(|_| ElfError::InvalidShOffset)?;
 
         // Read the string table contents
         reader
             .seek(SeekFrom::Start(strtab_offset))
             .map_err(|e| ElfError::IoError(e.to_string()))?;
 
-        let mut strtab = vec![0u8; strtab_size as usize];
+        let mut strtab = Vec::new();
+        strtab
+            .try_reserve_exact(strtab_len)
+            .map_err(|_| ElfError::MemoryAllocationFailed)?;
+        strtab.resize(strtab_len, 0);
         reader
             .read_exact(&mut strtab)
             .map_err(|e| ElfError::IoError(e.to_string()))?;
@@ -1159,6 +1218,29 @@ impl ElfLoader {
         }
     }
 
+    /// Get total memory footprint (minimum required memory), failing on
+    /// overflowing segment ranges or `p_filesz > p_memsz`.
+    fn checked_memory_footprint(&self) -> Result<(u64, u64), ElfError> {
+        let mut min_addr: Option<u64> = None;
+        let mut max_addr = 0u64;
+
+        for seg in &self.load_segments {
+            if seg.p_filesz > seg.p_memsz {
+                return Err(ElfError::InvalidSegmentFileSize);
+            }
+            let seg_end = seg
+                .p_vaddr
+                .checked_add(seg.p_memsz)
+                .ok_or(ElfError::SegmentOutOfBounds)?;
+            min_addr = Some(min_addr.map_or(seg.p_vaddr, |min| min.min(seg.p_vaddr)));
+            if seg_end > max_addr {
+                max_addr = seg_end;
+            }
+        }
+
+        Ok(min_addr.map_or((0, 0), |min| (min, max_addr)))
+    }
+
     /// Load all segments into memory
     /// Memory buffer should be allocated starting from the base address returned by memory_footprint()
     pub fn load_into_memory<R: Read + Seek>(
@@ -1166,49 +1248,48 @@ impl ElfLoader {
         reader: &mut R,
         mem: &mut [u8],
     ) -> Result<(), ElfError> {
-        let (base_addr, _) = self.memory_footprint();
+        let (base_addr, _) = self.checked_memory_footprint()?;
 
         for seg in &self.load_segments {
-            // Calculate offset from the start of memory buffer
-            // The segment's vaddr is relative to the base_addr
-            let mem_offset = (seg.p_vaddr - base_addr) as usize;
-            let mem_size = seg.p_memsz as usize;
-            let file_offset = seg.p_offset as usize;
-            let file_size = seg.p_filesz as usize;
+            if seg.p_filesz > seg.p_memsz {
+                return Err(ElfError::InvalidSegmentFileSize);
+            }
+            let mem_offset = seg
+                .p_vaddr
+                .checked_sub(base_addr)
+                .and_then(|offset| usize::try_from(offset).ok())
+                .ok_or(ElfError::SegmentOutOfBounds)?;
+            let mem_size =
+                usize::try_from(seg.p_memsz).map_err(|_| ElfError::SegmentOutOfBounds)?;
+            let file_size =
+                usize::try_from(seg.p_filesz).map_err(|_| ElfError::SegmentOutOfBounds)?;
+            let file_end = seg
+                .p_offset
+                .checked_add(seg.p_filesz)
+                .ok_or(ElfError::SegmentOutOfBounds)?;
 
             // Validate memory offset and size with proper bounds checking
-            // mem_offset must be within bounds
-            if mem_offset >= mem.len() {
-                return Err(ElfError::SegmentOutOfBounds);
-            }
-            // The segment must fit entirely within the buffer
-            if mem_offset.saturating_add(mem_size) > mem.len() {
+            if mem_offset >= mem.len()
+                || mem_offset
+                    .checked_add(mem_size)
+                    .is_none_or(|end| end > mem.len())
+            {
                 return Err(ElfError::SegmentOutOfBounds);
             }
 
             // Validate file offsets
-            if file_offset.saturating_add(file_size) > self.file_size as usize {
+            if file_end > self.file_size {
                 return Err(ElfError::SegmentOutOfBounds);
             }
 
-            // Read segment data from file
+            // Read file-backed segment bytes and zero-fill the BSS tail
             reader
-                .seek(SeekFrom::Start(file_offset as u64))
+                .seek(SeekFrom::Start(seg.p_offset))
                 .map_err(|e| ElfError::IoError(e.to_string()))?;
-
-            let mut file_data = vec![0u8; file_size];
             reader
-                .read_exact(&mut file_data)
+                .read_exact(&mut mem[mem_offset..mem_offset + file_size])
                 .map_err(|e| ElfError::IoError(e.to_string()))?;
-
-            // Copy to memory (zero-initialized memory first)
-            for i in 0..mem_size {
-                if i < file_size {
-                    mem[mem_offset + i] = file_data[i];
-                } else {
-                    mem[mem_offset + i] = 0;
-                }
-            }
+            mem[mem_offset + file_size..mem_offset + mem_size].fill(0);
         }
         Ok(())
     }
@@ -1219,12 +1300,18 @@ pub fn load_elf_file(data: &[u8]) -> Result<LoadedElf, ElfError> {
     let mut cursor = std::io::Cursor::new(data);
     let loader = ElfLoader::load(&mut cursor)?;
 
-    let (base_addr, max_addr) = loader.memory_footprint();
+    let (base_addr, max_addr) = loader.checked_memory_footprint()?;
 
-    // Allocate memory - ensure it's large enough to hold all segments
-    // Memory buffer starts from address 0, so we need size = max_addr - base_addr
-    let mem_size = (max_addr - base_addr).next_power_of_two().max(0x10000);
-    let mut mem = vec![0u8; mem_size as usize];
+    let mem_size = max_addr
+        .checked_sub(base_addr)
+        .and_then(u64::checked_next_power_of_two)
+        .ok_or(ElfError::SegmentOutOfBounds)?
+        .max(0x10000);
+    let mem_size = usize::try_from(mem_size).map_err(|_| ElfError::SegmentOutOfBounds)?;
+    let mut mem = Vec::new();
+    mem.try_reserve_exact(mem_size)
+        .map_err(|_| ElfError::MemoryAllocationFailed)?;
+    mem.resize(mem_size, 0);
 
     // Load segments - they will be placed at offset (p_vaddr - base_addr) in the buffer
     loader.load_into_memory(&mut cursor, &mut mem)?;
@@ -1238,11 +1325,24 @@ pub fn load_elf_file(data: &[u8]) -> Result<LoadedElf, ElfError> {
     })
 }
 
-/// Convert virtual address to memory offset
+/// Convert virtual address to file offset for file-backed `PT_LOAD` bytes.
 pub fn vaddr_to_offset(loader: &ElfLoader, vaddr: u64) -> Option<u64> {
     for seg in loader.load_segments() {
-        if vaddr >= seg.p_vaddr && vaddr < seg.p_vaddr + seg.p_memsz {
-            return Some(seg.p_offset + (vaddr - seg.p_vaddr));
+        if seg.p_filesz > seg.p_memsz || seg.p_vaddr.checked_add(seg.p_memsz).is_none() {
+            continue;
+        }
+        if seg
+            .p_offset
+            .checked_add(seg.p_filesz)
+            .is_none_or(|end| end > loader.file_size)
+        {
+            continue;
+        }
+        let Some(delta) = vaddr.checked_sub(seg.p_vaddr) else {
+            continue;
+        };
+        if delta < seg.p_filesz {
+            return seg.p_offset.checked_add(delta);
         }
     }
     None

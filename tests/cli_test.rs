@@ -762,3 +762,33 @@ fn test_cli_checkpoint_help_documents_flags() {
         assert!(help.contains(flag), "help missing {flag}:\n{help}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn test_cli_run_non_utf8_elf_path_executes_cleanly() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let dir = TempDir::new().unwrap();
+    let elf_path = dir
+        .path()
+        .join(OsString::from_vec(b"non_utf8_\xff.elf".to_vec()));
+    std::fs::write(&elf_path, uart_ok_elf()).unwrap();
+
+    let output = cargo_bin_cmd!("ruscv-sim")
+        .arg("run")
+        .arg(&elf_path)
+        .arg("--max-cycles")
+        .arg("100000")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={stdout}\nstderr={stderr}",
+        output.status
+    );
+    assert!(stdout.contains("OK\n"), "stdout={stdout}");
+    assert!(stdout.contains("Status:     SUCCESS"), "stdout={stdout}");
+}
