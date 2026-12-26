@@ -48,6 +48,17 @@ class Selection(unittest.TestCase):
         self.assertEqual(len(parts), len(CASES))
         self.assertEqual(runner.shard_count(0), 0)
 
+    def test_resolve_target_dir_defaults_to_workdir_and_honors_explicit(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            self.assertEqual(runner.resolve_target_dir(None, work), work / "cargo")
+            cached = Path(tmp) / "cached-target"
+            resolved = runner.resolve_target_dir(str(cached), work)
+            self.assertEqual(resolved, cached.resolve())
+            self.assertTrue(resolved.is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()

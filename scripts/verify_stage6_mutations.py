@@ -116,6 +116,20 @@ def shard_count(units: int) -> int:
     return min(MAX_SHARDS, -(-units // UNITS_PER_SHARD))
 
 
+def resolve_target_dir(explicit: str | None, work: Path) -> Path:
+    """Return the Cargo target dir for mutation runs.
+
+    Defaults to an isolated directory inside the temporary workdir so local
+    runs never perturb the checkout's `target/`.  CI can pass `--target-dir`
+    so every shard reuses pre-compiled dependencies restored from cache.
+    """
+    if explicit:
+        path = Path(explicit).expanduser().resolve()
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+    return work / "cargo"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--unit", action="append")
@@ -125,6 +139,8 @@ def main() -> None:
     parser.add_argument("--shard", metavar="I/N", help="run part I of N, counting from 1")
     parser.add_argument("--plan", action="store_true",
                         help="print the shard numbers needed as JSON and exit")
+    parser.add_argument("--target-dir", metavar="DIR",
+                        help="reuse a pre-warmed Cargo target directory across shards")
     args = parser.parse_args()
     cases = json.loads((CASES / "cases.json").read_text())
     units = {case["unit"] for case in cases}
@@ -158,7 +174,8 @@ def main() -> None:
             subprocess.run(["git", "-C", str(ROOT), "archive", commit], stdout=stream, check=True)
         with tarfile.open(archive) as stream:
             stream.extractall(source, filter="data")
-        environment = dict(os.environ, CARGO_TARGET_DIR=str(work / "cargo"),
+        target_dir = resolve_target_dir(args.target_dir, work)
+        environment = dict(os.environ, CARGO_TARGET_DIR=str(target_dir),
                            CARGO_TERM_COLOR="never")
         for key in ["RUSCV_S6_DMSTATUS_VERSION", "RUSCV_S6_DATACOUNT"]:
             environment.pop(key, None)
