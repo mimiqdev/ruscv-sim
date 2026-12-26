@@ -403,7 +403,7 @@ echo -e "${BLUE}== building the native ruscv-sim binary${NC}"
 (
     cd "${PROJECT_DIR}"
     CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
-        cargo build --release --all-features --target-dir "${CARGO_TARGET_ABS}"
+        cargo build --release --all-features --bin ruscv-sim --target-dir "${CARGO_TARGET_ABS}"
 )
 [ -x "${RUSCV_BIN}" ] || fail "simulator binary not found: ${RUSCV_BIN}"
 
