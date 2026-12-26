@@ -28,6 +28,8 @@ cargo test --all-features
 ./scripts/check.sh                    # full local gate matching CI
 ```
 
+Test builds keep file names and line numbers for backtraces. For local variables in a debugger, run `CARGO_PROFILE_TEST_DEBUG=2 cargo test --all-features`.
+
 A pre-built development container (`linux/amd64` and `linux/arm64`) includes Rust, `riscv64-unknown-elf`, OpenOCD 0.12.0, `gdb-multiarch`, Spike, and SystemC 3.0.2 (see [`Dockerfile`](Dockerfile)):
 
 ```bash

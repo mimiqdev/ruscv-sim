@@ -735,7 +735,7 @@ fn atomic_reset_across_core_machine_and_ndmreset() {
         vec![rvv_extension(256).unwrap()],
     )
     .unwrap();
-    let elf_bytes = common::public_elf::elf_with_code(&prog, 0, false, false, 0x8000_0000);
+    let elf_bytes = common::public_elf::elf_with_code(&prog, 0, false, false, 0x4000);
     sim.load_elf(&elf_bytes).unwrap();
     for _ in 0..5 {
         sim.step().unwrap();

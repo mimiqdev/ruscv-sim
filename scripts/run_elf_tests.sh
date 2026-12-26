@@ -172,7 +172,7 @@ else
     echo -e "${BLUE}Building ruscv-sim in ${CARGO_TARGET_ABS}${NC}"
     if ! (cd "${PROJECT_DIR}" && \
         CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
-        cargo build --release --all-features --target-dir "${CARGO_TARGET_ABS}"); then
+        cargo build --release --all-features --bin ruscv-sim --target-dir "${CARGO_TARGET_ABS}"); then
         echo -e "${RED}Error: cargo build --release failed${NC}" >&2
         exit 1
     fi

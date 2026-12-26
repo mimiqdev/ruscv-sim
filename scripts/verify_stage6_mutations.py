@@ -1,16 +1,26 @@
 #!/usr/bin/env python3
-"""Run debug mutation controls against a committed source tree."""
+"""Run debug mutation controls against a committed source tree.
+
+Writable checkouts keep Cargo output under target unless TMPDIR, TEMP or
+TMP selects a scratch location. Set CARGO_PROFILE_TEST_DEBUG=0 to omit debug
+information from disposable builds, as CI does.
+"""
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import queue
 import re
+import shutil
 import subprocess
 import tarfile
 import tempfile
+import threading
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ROOT / "scripts/debug/stage6-mutations"
@@ -116,18 +126,68 @@ def shard_count(units: int) -> int:
     return min(MAX_SHARDS, -(-units // UNITS_PER_SHARD))
 
 
-def resolve_target_dir(explicit: str | None, work: Path) -> Path:
-    """Return the Cargo target dir for mutation runs.
+def seed_target(seed: Path, source: Path, environment: dict) -> None:
+    """Start one worker's Cargo directory from the dependencies built in `seed`.
 
-    Defaults to an isolated directory inside the temporary workdir so local
-    runs never perturb the checkout's `target/`.  CI can pass `--target-dir`
-    so every shard reuses pre-compiled dependencies restored from cache.
+    The archived sources carry the commit's timestamps, so Cargo would accept
+    this crate's own output from an older build as fresh and a control would
+    test the wrong code.  Only dependencies may survive the copy.
     """
-    if explicit:
-        path = Path(explicit).expanduser().resolve()
-        path.mkdir(parents=True, exist_ok=True)
-        return path
-    return work / "cargo"
+    if not seed.is_dir():
+        return
+    target = environment["CARGO_TARGET_DIR"]
+    shutil.copytree(seed, target, symlinks=True, dirs_exist_ok=True)
+    subprocess.run(["cargo", "clean", "--quiet", "--offline", "--package", "ruscv-sim"],
+                   cwd=source, env=environment, check=True)
+
+
+def run_all(cases: list, jobs: int, run) -> None:
+    """Call run(worker, unit) once for every control, on up to `jobs` workers.
+
+    A worker takes the next control when it finishes one.  After a failure no
+    worker starts another control, and the first failure is raised.
+    """
+    pending: queue.SimpleQueue = queue.SimpleQueue()
+    for unit in cases:
+        pending.put(unit)
+    failed = threading.Event()
+
+    def work(worker: int) -> None:
+        while not failed.is_set():
+            try:
+                unit = pending.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                run(worker, unit)
+            except BaseException:
+                failed.set()
+                raise
+
+    with ThreadPoolExecutor(jobs) as pool:
+        for future in [pool.submit(work, worker) for worker in range(jobs)]:
+            future.result()
+
+
+@contextmanager
+def mutation_workspace():
+    # Keep the archive outside the checkout so Cargo does not inherit its config.
+    with tempfile.TemporaryDirectory(prefix="ruscv-debug-mutations-") as temporary:
+        work = Path(temporary)
+        target = ROOT / "target"
+        if any(os.environ.get(key) for key in ("TMPDIR", "TEMP", "TMP")):
+            yield work, work / "cargo"
+            return
+        # Only the large, disposable Cargo output needs disk-backed scratch.
+        try:
+            target.mkdir(exist_ok=True)
+            build = tempfile.TemporaryDirectory(prefix="mutations-", dir=target)
+        except OSError:
+            # Read-only checkouts and existing non-directory targets still work.
+            yield work, work / "cargo"
+            return
+        with build as cargo:
+            yield work, Path(cargo)
 
 
 def main() -> None:
@@ -139,9 +199,13 @@ def main() -> None:
     parser.add_argument("--shard", metavar="I/N", help="run part I of N, counting from 1")
     parser.add_argument("--plan", action="store_true",
                         help="print the shard numbers needed as JSON and exit")
-    parser.add_argument("--target-dir", metavar="DIR",
-                        help="reuse a pre-warmed Cargo target directory across shards")
+    parser.add_argument("--jobs", type=int, default=1, metavar="N",
+                        help="run N controls at once, each worker with its own source and build")
+    parser.add_argument("--seed-target", metavar="DIR", type=Path,
+                        help="copy already built dependencies from this Cargo target directory")
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs needs N >= 1")
     cases = json.loads((CASES / "cases.json").read_text())
     units = {case["unit"] for case in cases}
     unknown = sorted(set(args.unit or ()) - units)
@@ -165,22 +229,30 @@ def main() -> None:
     print(f"Mutation source: {commit} ({len(cases)} controls)", flush=True)
     if not cases:
         return
-    with tempfile.TemporaryDirectory(prefix="ruscv-debug-mutations-") as temporary:
-        work = Path(temporary)
-        source = work / "source"
-        source.mkdir()
+    with mutation_workspace() as (work, cargo):
         archive = work / "source.tar"
         with archive.open("wb") as stream:
             subprocess.run(["git", "-C", str(ROOT), "archive", commit], stdout=stream, check=True)
-        with tarfile.open(archive) as stream:
-            stream.extractall(source, filter="data")
-        target_dir = resolve_target_dir(args.target_dir, work)
-        environment = dict(os.environ, CARGO_TARGET_DIR=str(target_dir),
-                           CARGO_TERM_COLOR="never")
-        for key in ["RUSCV_S6_DMSTATUS_VERSION", "RUSCV_S6_DATACOUNT"]:
-            environment.pop(key, None)
-        for unit in cases:
+        workers = []
+        for worker in range(min(args.jobs, len(cases))):
+            # A control edits its source tree, so workers share nothing.
+            source = work / f"source-{worker}"
+            source.mkdir()
+            with tarfile.open(archive) as stream:
+                stream.extractall(source, filter="data")
+            environment = dict(os.environ, CARGO_TARGET_DIR=str(cargo / str(worker)),
+                               CARGO_TERM_COLOR="never")
+            for key in ["RUSCV_S6_DMSTATUS_VERSION", "RUSCV_S6_DATACOUNT"]:
+                environment.pop(key, None)
+            if args.seed_target:
+                seed_target(args.seed_target, source, environment)
+            workers.append((source, environment))
+
+        def run(worker: int, unit: dict) -> None:
+            source, environment = workers[worker]
             run_unit(source, unit, environment)
+
+        run_all(cases, len(workers), run)
 
 
 if __name__ == "__main__":

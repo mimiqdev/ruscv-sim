@@ -28,6 +28,8 @@ cargo test --all-features
 ./scripts/check.sh                    # 与 CI 一致的完整本地检查
 ```
 
+测试构建会保留回溯所需的文件名和行号。如需在调试器中查看局部变量，请运行 `CARGO_PROFILE_TEST_DEBUG=2 cargo test --all-features`。
+
 仓库提供预构建开发容器镜像（支持 `linux/amd64` 与 `linux/arm64`，内置 Rust、`riscv64-unknown-elf`、OpenOCD 0.12.0、`gdb-multiarch`、Spike 与 SystemC 3.0.2，见 [`Dockerfile`](Dockerfile)）：
 
 ```bash
