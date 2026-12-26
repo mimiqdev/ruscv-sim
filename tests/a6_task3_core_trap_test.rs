@@ -1,5 +1,7 @@
 //! A6 Task 3 regressions for the integrated Hart outcome and trap boundary.
 
+mod shared_harness;
+
 use ruscv_sim::core::{
     ExceptionCause, PrivilegeMode, RiscvCore, SimulatorFailureKind, StepOutcome, Trap,
 };
@@ -39,81 +41,14 @@ impl CountingMemory {
     }
 }
 
-impl MemoryInterface for CountingMemory {
-    fn read_dword(&self, address: u64) -> Result<u64, MemoryError> {
-        self.count();
-        self.inner.read_dword(address)
-    }
-
-    fn read_word(&self, address: u64) -> Result<u32, MemoryError> {
-        self.count();
-        self.inner.read_word(address)
-    }
-
-    fn read_half(&self, address: u64) -> Result<u16, MemoryError> {
-        self.count();
-        self.inner.read_half(address)
-    }
-
-    fn read_byte(&self, address: u64) -> Result<u8, MemoryError> {
-        self.count();
-        self.inner.read_byte(address)
-    }
-
-    fn read_word_zext(&self, address: u64) -> Result<u64, MemoryError> {
-        self.count();
-        self.inner.read_word_zext(address)
-    }
-
-    fn read_half_zext(&self, address: u64) -> Result<u64, MemoryError> {
-        self.count();
-        self.inner.read_half_zext(address)
-    }
-
-    fn read_byte_zext(&self, address: u64) -> Result<u64, MemoryError> {
-        self.count();
-        self.inner.read_byte_zext(address)
-    }
-
-    fn read_word_sext(&self, address: u64) -> Result<u64, MemoryError> {
-        self.count();
-        self.inner.read_word_sext(address)
-    }
-
-    fn read_half_sext(&self, address: u64) -> Result<u64, MemoryError> {
-        self.count();
-        self.inner.read_half_sext(address)
-    }
-
-    fn read_byte_sext(&self, address: u64) -> Result<u64, MemoryError> {
-        self.count();
-        self.inner.read_byte_sext(address)
-    }
-
-    fn write_dword(&mut self, address: u64, value: u64) -> Result<(), MemoryError> {
-        self.count();
-        self.inner.write_dword(address, value)
-    }
-
-    fn write_word(&mut self, address: u64, value: u32) -> Result<(), MemoryError> {
-        self.count();
-        self.inner.write_word(address, value)
-    }
-
-    fn write_half(&mut self, address: u64, value: u16) -> Result<(), MemoryError> {
-        self.count();
-        self.inner.write_half(address, value)
-    }
-
-    fn write_byte(&mut self, address: u64, value: u8) -> Result<(), MemoryError> {
-        self.count();
-        self.inner.write_byte(address, value)
-    }
-
-    fn size(&self) -> usize {
-        self.inner.size()
-    }
-}
+shared_harness::impl_forwarding_memory_interface!(
+    CountingMemory,
+    read_target = |s| s.inner,
+    write_target = |s| s.inner,
+    size = |s| s.inner.size(),
+    on_read = |s, _op, _w, _addr| s.count(),
+    on_write = |s, _op, _w, _addr, _val| s.count(),
+);
 
 fn core_with_program(program: &[(usize, u32)]) -> (RiscvCore, Arc<Mutex<SimpleMemory>>) {
     let memory = Arc::new(Mutex::new(SimpleMemory::new(MEMORY_SIZE)));

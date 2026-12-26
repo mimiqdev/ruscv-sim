@@ -29,22 +29,26 @@ fn boxed_single(bits: u32) -> u64 {
     ruscv_sim::fpu::NAN_BOX_MASK | u64::from(bits)
 }
 
-fn state_with(a: u64, b: u64) -> CoreState {
-    let mut state = CoreState::default();
+fn run(
+    decoded: &DecodedInstruction,
+    state: &mut CoreState,
+    mem: &mut SimpleMemory,
+    a: u64,
+    b: u64,
+) {
     state.fpr.write(1, Fpr::from_bits(a));
     state.fpr.write(2, Fpr::from_bits(b));
-    state
-}
-
-fn run(decoded: &DecodedInstruction, a: u64, b: u64) {
-    let mut state = state_with(a, b);
-    let mut mem = SimpleMemory::new(0x1000);
-    fd::execute(black_box(decoded), &mut state, &mut mem).unwrap();
+    state.fcsr.write(0);
+    fd::execute(black_box(decoded), state, mem).unwrap();
 }
 
 fn arith_group(c: &mut Criterion, name: &str, raw: u32, operand: u64) {
     let decoded = decode(raw);
-    c.bench_function(name, |b| b.iter(|| run(&decoded, operand, operand)));
+    let mut state = CoreState::default();
+    let mut mem = SimpleMemory::new(0x1000);
+    c.bench_function(name, |b| {
+        b.iter(|| run(&decoded, &mut state, &mut mem, operand, operand))
+    });
 }
 
 fn bench_binary_formats(c: &mut Criterion) {
@@ -63,6 +67,8 @@ fn bench_binary_formats(c: &mut Criterion) {
 
 fn bench_operands(c: &mut Criterion) {
     let decoded = decode(op_fp(0x0d, 2, 1, 0, 10));
+    let mut state = CoreState::default();
+    let mut mem = SimpleMemory::new(0x1000);
     let mut group = c.benchmark_group("fdiv_d_operands");
     for (index, (a, b)) in [
         (1.0f64, 3.0f64),
@@ -76,7 +82,17 @@ fn bench_operands(c: &mut Criterion) {
         group.bench_with_input(
             BenchmarkId::new("operands", index),
             &(a, b),
-            |bench, pair| bench.iter(|| run(&decoded, pair.0.to_bits(), pair.1.to_bits())),
+            |bench, pair| {
+                bench.iter(|| {
+                    run(
+                        &decoded,
+                        &mut state,
+                        &mut mem,
+                        pair.0.to_bits(),
+                        pair.1.to_bits(),
+                    )
+                })
+            },
         );
     }
     group.finish();

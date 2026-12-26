@@ -1,7 +1,8 @@
 #![allow(dead_code)]
 mod common;
+mod shared_harness;
 
-use common::public_elf::{self as elf, addi, ld, lui, ori, sd, slli, BASE, TOHOST};
+use common::public_elf::{self as elf, addi, ld, sd, slli, BASE, TOHOST};
 use ruscv_sim::csr::{envcfg, machine, mstatus, supervisor};
 use ruscv_sim::elf::LoadImage;
 use ruscv_sim::executor::load_and_run_image_with_config_and_rx;
@@ -9,6 +10,7 @@ use ruscv_sim::isa::{IsaProfile, MaxPagingMode, PmpEntries};
 use ruscv_sim::machine::{MachineConfig, PlatformKind};
 use ruscv_sim::mmu::pte::flags;
 use ruscv_sim::RiscVSimulator;
+use shared_harness::rv_asm::{patch_fail_branches, patch_fail_branches_after, push_li64};
 use std::process::Command;
 use std::sync::Arc;
 
@@ -91,36 +93,6 @@ fn sfence_w_inval() -> u32 {
 
 fn sfence_inval_ir() -> u32 {
     0x1810_0073
-}
-
-fn push_li64(code: &mut Vec<u32>, rd: u8, val: u64) {
-    let sval = val as i64;
-    if (-2048..=2047).contains(&sval) {
-        code.push(addi(rd, 0, sval as i32));
-        return;
-    }
-    if i64::from(val as i32) == sval {
-        let lo32 = val as i32;
-        let hi20 = ((lo32.wrapping_add(0x800) >> 12) as u32) & 0xfffff;
-        let lo12 = (lo32 << 20) >> 20;
-        code.push(lui(rd, hi20));
-        if lo12 != 0 {
-            code.push(addi(rd, rd, lo12));
-        }
-        return;
-    }
-    let hi32 = (val >> 32) as u32;
-    let hi20 = (hi32.wrapping_add(0x800) >> 12) & 0xfffff;
-    let lo12 = ((hi32 as i32) << 20) >> 20;
-    code.push(lui(rd, hi20));
-    code.push(addi(rd, rd, lo12));
-    let lo32 = val as u32;
-    code.push(slli(rd, rd, 11));
-    code.push(ori(rd, rd, ((lo32 >> 21) & 0x7ff) as i32));
-    code.push(slli(rd, rd, 11));
-    code.push(ori(rd, rd, ((lo32 >> 10) & 0x7ff) as i32));
-    code.push(slli(rd, rd, 10));
-    code.push(ori(rd, rd, (lo32 & 0x3ff) as i32));
 }
 
 fn push_halt_tohost(code: &mut Vec<u32>, payload: u64) {
@@ -266,19 +238,7 @@ fn public_elf_svinval_privileges_tvm_and_invalid_encodings() {
     push_halt_tohost(&mut code, 1);
     let fail_idx = code.len();
     push_halt_tohost(&mut code, 3);
-    for (idx, word) in code.iter_mut().enumerate() {
-        if idx > bne_ecall_idx
-            && idx < fail_idx
-            && (*word & 0x7fff) == 0x1063
-            && (*word >> 25) == 0
-            && ((*word >> 7) & 0x1f) == 0
-        {
-            let off = ((fail_idx as isize - idx as isize) * 4) as i32;
-            let rs1 = ((*word >> 15) & 0x1f) as u8;
-            let rs2 = ((*word >> 20) & 0x1f) as u8;
-            *word = bne(rs1, rs2, off);
-        }
-    }
+    patch_fail_branches_after(&mut code, bne_ecall_idx + 1, fail_idx);
 
     let elf_bytes = elf::elf_with_signature(&code, 0, BASE, Some(TOHOST), None, 0x10000);
     let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
@@ -372,10 +332,15 @@ fn public_elf_svnapot_sv39_sv48_sv57_svpbmt_svadu_and_reserved_faults() {
 
         push_li64(&mut code, 5, BASE + (trap_idx as u64) * 4);
         code.push(csrw(machine::MTVEC, 5));
-        push_li64(&mut code, 5, envcfg::PBMTE);
+        push_li64(&mut code, 5, envcfg::PBMTE | envcfg::ADUE);
         code.push(csrw(machine::MENVCFG, 5));
         // Delegate nothing (handle page faults in M-mode for easy counting).
         code.push(csrw(machine::MEDELEG, 0));
+        // Under Rva23S64 (16 PMP entries), grant S/U full RWX physical access.
+        push_li64(&mut code, 5, 0xFFFF_FFFF);
+        code.push(csrw(machine::PMPADDR0, 5));
+        push_li64(&mut code, 5, 0x1F);
+        code.push(csrw(machine::PMPCFG0, 5));
 
         // Seed magic values in data_a_pa and data_b_pa.
         push_li64(&mut code, 10, data_a_pa);
@@ -454,10 +419,10 @@ fn public_elf_svnapot_sv39_sv48_sv57_svpbmt_svadu_and_reserved_faults() {
         code.push(ld(12, 10, 0));
         push_li64(&mut code, 13, 0x2233_4455_6677_8899);
         code.push(bne(12, 13, 0));
-        push_li64(&mut code, 10, va_base + 0xF000);
+        push_li64(&mut code, 10, va_base + 0xFFF8);
         push_li64(&mut code, 14, 0xCAFE_BABE_1234_5678);
-        code.push(sd(14, 10, 0x7F8)); // va_base + 0xF7F8
-        code.push(ld(15, 10, 0x7F8));
+        code.push(sd(14, 10, 0));
+        code.push(ld(15, 10, 0));
         code.push(bne(14, 15, 0));
 
         // Return to M-mode, remap l0[0..16] to data_b_pa, SFENCE.VMA at va_base+0x5000, re-enter S-mode!
@@ -551,27 +516,16 @@ fn public_elf_svnapot_sv39_sv48_sv57_svpbmt_svadu_and_reserved_faults() {
 
         let fail_idx = code.len();
         push_halt_tohost(&mut code, 3);
-        for (idx, word) in code.iter_mut().enumerate() {
-            if idx > bne_not_pf
-                && idx < fail_idx
-                && (*word & 0x7fff) == 0x1063
-                && (*word >> 25) == 0
-                && ((*word >> 7) & 0x1f) == 0
-            {
-                let off = ((fail_idx as isize - idx as isize) * 4) as i32;
-                let rs1 = ((*word >> 15) & 0x1f) as u8;
-                let rs2 = ((*word >> 20) & 0x1f) as u8;
-                *word = bne(rs1, rs2, off);
-            }
-        }
+        patch_fail_branches_after(&mut code, bne_not_pf + 1, fail_idx);
 
         let elf_bytes = elf::elf_with_signature(&code, 0, BASE, Some(TOHOST), None, 0x80000);
         let image = Arc::new(LoadImage::parse(&elf_bytes).unwrap());
 
         let mut cfg_on = MachineConfig::new(PlatformKind::Native)
             .with_max_paging_mode(paging_mode)
-            .with_svnapot(true);
-        cfg_on.isa = IsaProfile::Rva23Scalar;
+            .with_svnapot(true)
+            .with_svadu(true);
+        cfg_on.isa = IsaProfile::Rva23S64;
         let res_on = load_and_run_image_with_config_and_rx(
             image.clone(),
             cfg_on,
@@ -590,8 +544,9 @@ fn public_elf_svnapot_sv39_sv48_sv57_svpbmt_svadu_and_reserved_faults() {
 
         let mut cfg_off = MachineConfig::new(PlatformKind::Native)
             .with_max_paging_mode(paging_mode)
-            .with_svnapot(false);
-        cfg_off.isa = IsaProfile::Rva23Scalar;
+            .with_svnapot(false)
+            .with_svadu(true);
+        cfg_off.isa = IsaProfile::Rva23S64;
         let res_off = load_and_run_image_with_config_and_rx(
             image,
             cfg_off,
@@ -659,18 +614,7 @@ fn cli_svinval_and_svnapot_flags() {
     push_halt_tohost(&mut code_svnapot, 1);
     let fail_idx = code_svnapot.len();
     push_halt_tohost(&mut code_svnapot, 3);
-    for (idx, word) in code_svnapot.iter_mut().enumerate() {
-        if idx < fail_idx
-            && (*word & 0x7fff) == 0x1063
-            && (*word >> 25) == 0
-            && ((*word >> 7) & 0x1f) == 0
-        {
-            let off = ((fail_idx as isize - idx as isize) * 4) as i32;
-            let rs1 = ((*word >> 15) & 0x1f) as u8;
-            let rs2 = ((*word >> 20) & 0x1f) as u8;
-            *word = bne(rs1, rs2, off);
-        }
-    }
+    patch_fail_branches(&mut code_svnapot, fail_idx);
 
     let tmp_dir = tempfile::tempdir().unwrap();
     let elf_svinval = tmp_dir.path().join("svinval.elf");

@@ -10,10 +10,14 @@ use ruscv_sim::isa::rv64a::amo::{
 };
 use ruscv_sim::memory::{MemoryInterface, SimpleMemory};
 
-fn create_amo_instr(rs1: u8, rs2: u8, rd: u8, funct5: u8, _aq: u8, _rl: u8) -> DecodedInstruction {
+fn create_amo_instr(rs1: u8, rs2: u8, rd: u8, funct5: u8, aq: u8, rl: u8) -> DecodedInstruction {
+    let funct3: u8 = 0b010; // W-width AMO
     let raw = ((funct5 as u32) << 27)
+        | ((u32::from(aq) & 1) << 26)
+        | ((u32::from(rl) & 1) << 25)
         | ((rs2 as u32) << 20)
         | ((rs1 as u32) << 15)
+        | ((funct3 as u32) << 12)
         | ((rd as u32) << 7)
         | 0b010_1111;
     DecodedInstruction {
@@ -32,6 +36,15 @@ fn create_amo_instr(rs1: u8, rs2: u8, rd: u8, funct5: u8, _aq: u8, _rl: u8) -> D
     }
 }
 
+const FUNCT5_AMOADD: u8 = 0b00000;
+const FUNCT5_AMOXOR: u8 = 0b00100;
+const FUNCT5_AMOOR: u8 = 0b01000;
+const FUNCT5_AMOAND: u8 = 0b01100;
+const FUNCT5_AMOMIN: u8 = 0b10000;
+const FUNCT5_AMOMAX: u8 = 0b10100;
+const FUNCT5_AMOMINU: u8 = 0b11000;
+const FUNCT5_AMOMAXU: u8 = 0b11100;
+
 // ========================================
 // AMOADD Tests (10 tests)
 // ========================================
@@ -45,7 +58,7 @@ fn test_amoadd_basic() {
     state.regs[1] = 0x100;
     state.regs[2] = 5;
 
-    let instr = create_amo_instr(1, 2, 3, 0b00001, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOADD, 0, 0);
     let result = exec_amoadd(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
@@ -62,7 +75,7 @@ fn test_amoadd_wrapping() {
     state.regs[1] = 0x100;
     state.regs[2] = 5;
 
-    let instr = create_amo_instr(1, 2, 3, 0b00001, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOADD, 0, 0);
     let result = exec_amoadd(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
@@ -80,7 +93,7 @@ fn test_amoadd_zero() {
     state.regs[1] = 0x100;
     state.regs[2] = 0;
 
-    let instr = create_amo_instr(1, 2, 3, 0b00001, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOADD, 0, 0);
     let result = exec_amoadd(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
@@ -97,7 +110,7 @@ fn test_amoadd_negative_value() {
     state.regs[1] = 0x100;
     state.regs[2] = (-10i64) as u64;
 
-    let instr = create_amo_instr(1, 2, 3, 0b00001, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOADD, 0, 0);
     let result = exec_amoadd(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
@@ -114,7 +127,7 @@ fn test_amoadd_large_numbers() {
     state.regs[1] = 0x100;
     state.regs[2] = 0x8000_0000;
 
-    let instr = create_amo_instr(1, 2, 3, 0b00001, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOADD, 0, 0);
     let result = exec_amoadd(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
@@ -132,7 +145,7 @@ fn test_amoadd_x0_dest() {
     state.regs[1] = 0x100;
     state.regs[2] = 5;
 
-    let instr = create_amo_instr(1, 2, 0, 0b00001, 0, 0);
+    let instr = create_amo_instr(1, 2, 0, FUNCT5_AMOADD, 0, 0);
     let result = exec_amoadd(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
@@ -150,7 +163,7 @@ fn test_amoadd_sequence() {
 
     for i in 0..10 {
         state.regs[2] = 1;
-        let instr = create_amo_instr(1, 2, 3, 0b00001, 0, 0);
+        let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOADD, 0, 0);
         exec_amoadd(&instr, &mut state, &mut mem).unwrap();
         assert_eq!(state.regs[3], i as u64); // Returns previous value
     }
@@ -167,7 +180,7 @@ fn test_amoadd_max_values() {
     state.regs[1] = 0x100;
     state.regs[2] = 1;
 
-    let instr = create_amo_instr(1, 2, 3, 0b00001, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOADD, 0, 0);
     let result = exec_amoadd(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
@@ -184,7 +197,7 @@ fn test_amoadd_min_values() {
     state.regs[1] = 0x100;
     state.regs[2] = 0xFFFF_FFFF; // -1
 
-    let instr = create_amo_instr(1, 2, 3, 0b00001, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOADD, 0, 0);
     let result = exec_amoadd(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
@@ -205,7 +218,7 @@ fn test_amoand_basic() {
     state.regs[1] = 0x100;
     state.regs[2] = 0x0F;
 
-    let instr = create_amo_instr(1, 2, 3, 0b00011, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOAND, 0, 0);
     let result = exec_amoand(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
@@ -222,7 +235,7 @@ fn test_amoand_all_ones() {
     state.regs[1] = 0x100;
     state.regs[2] = 0xAAAA_AAAA;
 
-    let instr = create_amo_instr(1, 2, 3, 0b00011, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOAND, 0, 0);
     let result = exec_amoand(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
@@ -240,7 +253,7 @@ fn test_amoand_zero_mask() {
     state.regs[1] = 0x100;
     state.regs[2] = 0;
 
-    let instr = create_amo_instr(1, 2, 3, 0b00011, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOAND, 0, 0);
     let result = exec_amoand(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
@@ -257,7 +270,7 @@ fn test_amoand_preserves_bits() {
     state.regs[1] = 0x100;
     state.regs[2] = 0x00FF_00FF;
 
-    let instr = create_amo_instr(1, 2, 3, 0b00011, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOAND, 0, 0);
     let result = exec_amoand(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
@@ -279,7 +292,7 @@ fn test_amoor_basic() {
     state.regs[1] = 0x100;
     state.regs[2] = 0xF0;
 
-    let instr = create_amo_instr(1, 2, 3, 0b00110, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOOR, 0, 0);
     let result = exec_amoor(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
@@ -296,7 +309,7 @@ fn test_amoor_zero_operand() {
     state.regs[1] = 0x100;
     state.regs[2] = 0;
 
-    let instr = create_amo_instr(1, 2, 3, 0b00110, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOOR, 0, 0);
     let result = exec_amoor(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
@@ -313,7 +326,7 @@ fn test_amoor_all_ones() {
     state.regs[1] = 0x100;
     state.regs[2] = 0xFFFF_FFFF;
 
-    let instr = create_amo_instr(1, 2, 3, 0b00110, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOOR, 0, 0);
     let result = exec_amoor(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
@@ -334,7 +347,7 @@ fn test_amoxor_basic() {
     state.regs[1] = 0x100;
     state.regs[2] = 0x0F;
 
-    let instr = create_amo_instr(1, 2, 3, 0b00100, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOXOR, 0, 0);
     let result = exec_amoxor(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
@@ -351,13 +364,13 @@ fn test_amoxor_toggle() {
     state.regs[1] = 0x100;
     state.regs[2] = 0xFFFF_FFFF;
 
-    let instr = create_amo_instr(1, 2, 3, 0b00100, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOXOR, 0, 0);
     exec_amoxor(&instr, &mut state, &mut mem).unwrap();
     assert_eq!(mem.read_word(0x100).unwrap(), 0xFFFF_FFFF);
 
     // Toggle again
     state.regs[2] = 0xFFFF_FFFF;
-    let instr2 = create_amo_instr(1, 2, 4, 0b00100, 0, 0);
+    let instr2 = create_amo_instr(1, 2, 4, FUNCT5_AMOXOR, 0, 0);
     exec_amoxor(&instr2, &mut state, &mut mem).unwrap();
     assert_eq!(mem.read_word(0x100).unwrap(), 0);
 }
@@ -371,7 +384,7 @@ fn test_amoxor_zero() {
     state.regs[1] = 0x100;
     state.regs[2] = 0;
 
-    let instr = create_amo_instr(1, 2, 3, 0b00100, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOXOR, 0, 0);
     let result = exec_amoxor(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
@@ -392,7 +405,7 @@ fn test_amomax_basic() {
     state.regs[1] = 0x100;
     state.regs[2] = 20;
 
-    let instr = create_amo_instr(1, 2, 3, 0b01010, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOMAX, 0, 0);
     let result = exec_amomax(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
@@ -409,7 +422,7 @@ fn test_amomax_keeps_larger() {
     state.regs[1] = 0x100;
     state.regs[2] = 50;
 
-    let instr = create_amo_instr(1, 2, 3, 0b01010, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOMAX, 0, 0);
     let result = exec_amomax(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
@@ -426,12 +439,11 @@ fn test_amomax_negative() {
     state.regs[1] = 0x100;
     state.regs[2] = 5;
 
-    let instr = create_amo_instr(1, 2, 3, 0b01010, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOMAX, 0, 0);
     let result = exec_amomax(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
-    assert_eq!(state.regs[3] as i32, -10);
-    assert_eq!(state.regs[3] as i32, -10); // -10 < 5, so 5 wins
+    assert_eq!(state.regs[3], (-10i64) as u64); // -10 < 5, so 5 wins, sign-extended to 64 bits
     assert_eq!(mem.read_word(0x100).unwrap(), 5);
 }
 
@@ -448,7 +460,7 @@ fn test_amomin_basic() {
     state.regs[1] = 0x100;
     state.regs[2] = 10;
 
-    let instr = create_amo_instr(1, 2, 3, 0b01000, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOMIN, 0, 0);
     let result = exec_amomin(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
@@ -465,7 +477,7 @@ fn test_amomin_keeps_smaller() {
     state.regs[1] = 0x100;
     state.regs[2] = 100;
 
-    let instr = create_amo_instr(1, 2, 3, 0b01000, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOMIN, 0, 0);
     let result = exec_amomin(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
@@ -482,12 +494,11 @@ fn test_amomin_negative() {
     state.regs[1] = 0x100;
     state.regs[2] = 5;
 
-    let instr = create_amo_instr(1, 2, 3, 0b01000, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOMIN, 0, 0);
     let result = exec_amomin(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
-    assert_eq!(state.regs[3] as i32, -10);
-    assert_eq!(state.regs[3] as i32, -10); // -10 < 5, so -10 wins
+    assert_eq!(state.regs[3], (-10i64) as u64); // -10 < 5, so -10 wins, sign-extended to 64 bits
     assert_eq!(mem.read_word(0x100).unwrap(), (-10i32) as u32);
 }
 
@@ -504,7 +515,7 @@ fn test_amomaxu_basic() {
     state.regs[1] = 0x100;
     state.regs[2] = 20;
 
-    let instr = create_amo_instr(1, 2, 3, 0b01011, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOMAXU, 0, 0);
     let result = exec_amomaxu(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
@@ -523,7 +534,7 @@ fn test_amomaxu_unsigned_comparison() {
     state.regs[1] = 0x100;
     state.regs[2] = 0x7FFF_FFFF;
 
-    let instr = create_amo_instr(1, 2, 3, 0b01011, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOMAXU, 0, 0);
     let result = exec_amomaxu(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
@@ -546,7 +557,7 @@ fn test_amominu_basic() {
     state.regs[1] = 0x100;
     state.regs[2] = 10;
 
-    let instr = create_amo_instr(1, 2, 3, 0b01001, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOMINU, 0, 0);
     let result = exec_amominu(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
@@ -565,7 +576,7 @@ fn test_amominu_unsigned_comparison() {
     state.regs[1] = 0x100;
     state.regs[2] = 0x7FFF_FFFF;
 
-    let instr = create_amo_instr(1, 2, 3, 0b01001, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOMINU, 0, 0);
     let result = exec_amominu(&instr, &mut state, &mut mem);
 
     assert!(result.is_ok());
@@ -592,7 +603,7 @@ fn test_amo_comparison_signed_vs_unsigned() {
     state.regs[2] = 0x7FFF_FFFF;
 
     // Signed max: -2147483648 < 2147483647, so 0x7FFF_FFFF wins
-    let instr = create_amo_instr(1, 2, 3, 0b01010, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOMAX, 0, 0);
     exec_amomax(&instr, &mut state, &mut mem).unwrap();
     assert_eq!(mem.read_word(0x100).unwrap(), 0x7FFF_FFFF);
 
@@ -600,7 +611,7 @@ fn test_amo_comparison_signed_vs_unsigned() {
     mem.write_word(0x100, 0x8000_0000).unwrap();
 
     // Unsigned max: 2147483648 > 2147483647, so 0x8000_0000 wins
-    let instr2 = create_amo_instr(1, 2, 3, 0b01011, 0, 0);
+    let instr2 = create_amo_instr(1, 2, 3, FUNCT5_AMOMAXU, 0, 0);
     exec_amomaxu(&instr2, &mut state, &mut mem).unwrap();
     assert_eq!(mem.read_word(0x100).unwrap(), 0x8000_0000);
 }
@@ -615,28 +626,28 @@ fn test_amo_all_return_original() {
     state.regs[2] = 100;
 
     // AMOADD
-    let instr = create_amo_instr(1, 2, 3, 0b00001, 0, 0);
+    let instr = create_amo_instr(1, 2, 3, FUNCT5_AMOADD, 0, 0);
     exec_amoadd(&instr, &mut state, &mut mem).unwrap();
     assert_eq!(state.regs[3], 42);
 
     // AMOAND
     mem.write_word(0x100, 0xFF).unwrap();
     state.regs[2] = 0x0F;
-    let instr2 = create_amo_instr(1, 2, 4, 0b00011, 0, 0);
+    let instr2 = create_amo_instr(1, 2, 4, FUNCT5_AMOAND, 0, 0);
     exec_amoand(&instr2, &mut state, &mut mem).unwrap();
     assert_eq!(state.regs[4], 0xFF);
 
     // AMOOR
     mem.write_word(0x100, 0x0F).unwrap();
     state.regs[2] = 0xF0;
-    let instr3 = create_amo_instr(1, 2, 5, 0b00110, 0, 0);
+    let instr3 = create_amo_instr(1, 2, 5, FUNCT5_AMOOR, 0, 0);
     exec_amoor(&instr3, &mut state, &mut mem).unwrap();
     assert_eq!(state.regs[5], 0x0F);
 
     // AMOXOR
     mem.write_word(0x100, 0xFF).unwrap();
     state.regs[2] = 0x0F;
-    let instr4 = create_amo_instr(1, 2, 6, 0b00100, 0, 0);
+    let instr4 = create_amo_instr(1, 2, 6, FUNCT5_AMOXOR, 0, 0);
     exec_amoxor(&instr4, &mut state, &mut mem).unwrap();
     assert_eq!(state.regs[6], 0xFF);
 }

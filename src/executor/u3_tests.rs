@@ -64,17 +64,23 @@ fn write_reg(port: &crate::machine::DebugPort, regno: u32, value: u64) {
     assert_eq!((port.dmi_read(ABSTRACTCS).unwrap() >> 8) & 0b111, 0);
 }
 
-/// §7 item 3 on the native loop. Halt from outside the run, at a boundary,
-/// with frozen counters. Resume retires only the exit sequence.
-#[test]
-fn native_run_halts_a_spinning_hart_from_another_thread() {
-    let mut code = vec![elf::addi(1, 1, 1), JAL_BACK_4];
-    code.extend(exit_from(8));
-    let bytes = program(&code);
+type PrepareHook = Box<dyn FnOnce(&mut crate::machine::OwnedMachine) + Send + 'static>;
+
+fn spawn_attached(
+    bytes: Vec<u8>,
+    max_cycles: u64,
+    replace_data: Option<PrepareHook>,
+) -> (
+    crate::machine::DebugPort,
+    mpsc::Receiver<Result<super::ExecutionResult, super::ExecutorError>>,
+) {
     let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
     let publish = slot.clone();
     let hooks = NativeHooks {
         prepare: Some(Box::new(move |machine| {
+            if let Some(replace) = replace_data {
+                replace(machine);
+            }
             *publish.lock().unwrap() = Some(machine.attach_debugger());
         })),
         ..NativeHooks::default()
@@ -83,7 +89,7 @@ fn native_run_halts_a_spinning_hart_from_another_thread() {
     thread::spawn(move || {
         let _ = tx.send(super::run_native_inner(
             &bytes,
-            Some(1_000_000),
+            Some(max_cycles),
             None,
             None,
             false,
@@ -102,7 +108,12 @@ fn native_run_halts_a_spinning_hart_from_another_thread() {
         );
         thread::sleep(Duration::from_millis(1));
     };
-    while port.completed_turns() <= 1000 {
+    (port, rx)
+}
+
+fn halt_after_turns(port: &crate::machine::DebugPort, min_turns_exclusive: u64) {
+    let start = Instant::now();
+    while port.completed_turns() <= min_turns_exclusive {
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "the native hart made no progress"
@@ -114,6 +125,16 @@ fn native_run_halts_a_spinning_hart_from_another_thread() {
         assert!(start.elapsed() < Duration::from_secs(10));
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// §7 item 3 on the native loop. Halt from outside the run, at a boundary,
+/// with frozen counters. Resume retires only the exit sequence.
+#[test]
+fn native_run_halts_a_spinning_hart_from_another_thread() {
+    let mut code = vec![elf::addi(1, 1, 1), JAL_BACK_4];
+    code.extend(exit_from(8));
+    let (port, rx) = spawn_attached(program(&code), 1_000_000, None);
+    halt_after_turns(&port, 1000);
     let dpc = read_reg(&port, 0x7b1);
     let x1 = read_reg(&port, 0x1001);
     let minstret = read_reg(&port, u32::from(machine::MINSTRET));
@@ -181,29 +202,8 @@ fn native_attached_wfi_waits_for_dmi() {
     assert_eq!(alone.error.as_deref(), Some("NoProgress"));
     assert_eq!(alone.cycles, 1, "{alone:?}");
 
-    let bytes = program(&code);
-    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let publish = slot.clone();
-    let hooks = NativeHooks {
-        prepare: Some(Box::new(move |machine| {
-            *publish.lock().unwrap() = Some(machine.attach_debugger());
-        })),
-        ..NativeHooks::default()
-    };
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = tx.send(
-            super::run_native_inner(&bytes, Some(100), None, None, false, None, hooks).unwrap(),
-        );
-    });
+    let (port, rx) = spawn_attached(program(&code), 100, None);
     let start = Instant::now();
-    let port = loop {
-        if let Some(port) = slot.lock().unwrap().take() {
-            break port;
-        }
-        assert!(start.elapsed() < Duration::from_secs(10));
-        thread::sleep(Duration::from_millis(1));
-    };
     while port.completed_turns() < 1 {
         assert!(rx.try_recv().is_err(), "attached WFI returned NoProgress");
         assert!(start.elapsed() < Duration::from_secs(10));
@@ -225,7 +225,8 @@ fn native_attached_wfi_waits_for_dmi() {
         .unwrap_or_else(|error| {
             drop(port);
             panic!("native WFI run did not finish: {error}");
-        });
+        })
+        .expect("native WFI run");
     assert_eq!(result.exit_code, 0, "{result:?}");
     assert!(result.error.is_none(), "{result:?}");
     assert_eq!(result.cycles, 5, "{result:?}");
@@ -300,44 +301,8 @@ fn silent_bitbang_socket_does_not_block_a_busy_program_buffer_command() {
 fn native_started_command_advances_without_further_dmi_input() {
     let mut code = vec![elf::addi(1, 1, 1), JAL_BACK_4];
     code.extend(exit_from(8));
-    let bytes = program(&code);
-    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let publish = slot.clone();
-    let hooks = NativeHooks {
-        prepare: Some(Box::new(move |machine| {
-            *publish.lock().unwrap() = Some(machine.attach_debugger());
-        })),
-        ..NativeHooks::default()
-    };
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = tx.send(super::run_native_inner(
-            &bytes,
-            Some(1_000_000),
-            None,
-            None,
-            false,
-            None,
-            hooks,
-        ));
-    });
-    let start = Instant::now();
-    let port = loop {
-        if let Some(port) = slot.lock().unwrap().take() {
-            break port;
-        }
-        assert!(start.elapsed() < Duration::from_secs(10));
-        thread::sleep(Duration::from_millis(1));
-    };
-    while port.completed_turns() <= 1000 {
-        assert!(start.elapsed() < Duration::from_secs(10));
-        thread::sleep(Duration::from_millis(1));
-    }
-    port.dmi_write(DMCONTROL, DMACTIVE | HALTREQ).unwrap();
-    while !bit(port.dmi_read(DMSTATUS).unwrap(), 8) {
-        assert!(start.elapsed() < Duration::from_secs(10));
-        thread::sleep(Duration::from_millis(1));
-    }
+    let (port, rx) = spawn_attached(program(&code), 1_000_000, None);
+    halt_after_turns(&port, 1000);
     let frozen = (
         read_reg(&port, u32::from(machine::MINSTRET)),
         read_reg(&port, u32::from(machine::MCYCLE)),
@@ -391,35 +356,8 @@ fn native_started_command_advances_without_further_dmi_input() {
 fn native_wfi_wait_advances_debug_work_instead_of_no_progress() {
     let mut code = vec![WFI];
     code.extend(exit_from(4));
-    let bytes = program(&code);
-    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let publish = slot.clone();
-    let hooks = NativeHooks {
-        prepare: Some(Box::new(move |machine| {
-            *publish.lock().unwrap() = Some(machine.attach_debugger());
-        })),
-        ..NativeHooks::default()
-    };
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = tx.send(super::run_native_inner(
-            &bytes,
-            Some(100),
-            None,
-            None,
-            false,
-            None,
-            hooks,
-        ));
-    });
+    let (port, rx) = spawn_attached(program(&code), 100, None);
     let start = Instant::now();
-    let port = loop {
-        if let Some(port) = slot.lock().unwrap().take() {
-            break port;
-        }
-        assert!(start.elapsed() < Duration::from_secs(10));
-        thread::sleep(Duration::from_millis(1));
-    };
     while port.completed_turns() < 1 {
         assert!(rx.try_recv().is_err(), "the WFI run stopped");
         assert!(start.elapsed() < Duration::from_secs(10));
@@ -490,48 +428,17 @@ fn native_debug_grant_failure_is_reported_at_its_boundary() {
         }
     }
 
-    let bytes = program(&[elf::addi(1, 1, 1), JAL_BACK_4]);
-    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let publish = slot.clone();
-    let hooks = NativeHooks {
-        prepare: Some(Box::new(move |machine| {
+    let (port, rx) = spawn_attached(
+        program(&[elf::addi(1, 1, 1), JAL_BACK_4]),
+        1_000_000,
+        Some(Box::new(|machine| {
             let data = std::sync::Arc::new(std::sync::Mutex::new(
                 crate::physical::ValidatedPhysicalAccess::new(FailingData),
             ));
             machine.test_replace_data(data);
-            *publish.lock().unwrap() = Some(machine.attach_debugger());
         })),
-        ..NativeHooks::default()
-    };
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = tx.send(super::run_native_inner(
-            &bytes,
-            Some(1_000_000),
-            None,
-            None,
-            false,
-            None,
-            hooks,
-        ));
-    });
-    let start = Instant::now();
-    let port = loop {
-        if let Some(port) = slot.lock().unwrap().take() {
-            break port;
-        }
-        assert!(start.elapsed() < Duration::from_secs(10));
-        thread::sleep(Duration::from_millis(1));
-    };
-    while port.completed_turns() <= 100 {
-        assert!(start.elapsed() < Duration::from_secs(10));
-        thread::sleep(Duration::from_millis(1));
-    }
-    port.dmi_write(DMCONTROL, DMACTIVE | HALTREQ).unwrap();
-    while !bit(port.dmi_read(DMSTATUS).unwrap(), 8) {
-        assert!(start.elapsed() < Duration::from_secs(10));
-        thread::sleep(Duration::from_millis(1));
-    }
+    );
+    halt_after_turns(&port, 100);
     let cycles = port.completed_turns();
     port.dmi_write(DATA0, (elf::BASE + 0x200) as u32).unwrap();
     port.dmi_write(DATA0 + 1, 0).unwrap();
@@ -561,44 +468,8 @@ fn native_debug_grant_failure_is_reported_at_its_boundary() {
 /// application cycle count.
 #[test]
 fn native_debug_platform_exit_is_classified_at_its_boundary() {
-    let bytes = program(&[elf::addi(1, 1, 1), JAL_BACK_4]);
-    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let publish = slot.clone();
-    let hooks = NativeHooks {
-        prepare: Some(Box::new(move |machine| {
-            *publish.lock().unwrap() = Some(machine.attach_debugger());
-        })),
-        ..NativeHooks::default()
-    };
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = tx.send(super::run_native_inner(
-            &bytes,
-            Some(1_000_000),
-            None,
-            None,
-            false,
-            None,
-            hooks,
-        ));
-    });
-    let start = Instant::now();
-    let port = loop {
-        if let Some(port) = slot.lock().unwrap().take() {
-            break port;
-        }
-        assert!(start.elapsed() < Duration::from_secs(10));
-        thread::sleep(Duration::from_millis(1));
-    };
-    while port.completed_turns() <= 100 {
-        assert!(start.elapsed() < Duration::from_secs(10));
-        thread::sleep(Duration::from_millis(1));
-    }
-    port.dmi_write(DMCONTROL, DMACTIVE | HALTREQ).unwrap();
-    while !bit(port.dmi_read(DMSTATUS).unwrap(), 8) {
-        assert!(start.elapsed() < Duration::from_secs(10));
-        thread::sleep(Duration::from_millis(1));
-    }
+    let (port, rx) = spawn_attached(program(&[elf::addi(1, 1, 1), JAL_BACK_4]), 1_000_000, None);
+    halt_after_turns(&port, 100);
     let cycles = port.completed_turns();
     // HTIF device 0, command 0, payload 3 decodes to exit code 1.
     write_reg(&port, 0x1005, crate::platform::SYSTEM_BUS_HTIF_BASE);
@@ -625,44 +496,8 @@ fn native_debug_platform_exit_is_classified_at_its_boundary() {
 /// boundary. The run must deliver it instead of waiting for another request.
 #[test]
 fn native_debug_abstract_platform_exit_is_classified_at_its_boundary() {
-    let bytes = program(&[elf::addi(1, 1, 1), JAL_BACK_4]);
-    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let publish = slot.clone();
-    let hooks = NativeHooks {
-        prepare: Some(Box::new(move |machine| {
-            *publish.lock().unwrap() = Some(machine.attach_debugger());
-        })),
-        ..NativeHooks::default()
-    };
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = tx.send(super::run_native_inner(
-            &bytes,
-            Some(1_000_000),
-            None,
-            None,
-            false,
-            None,
-            hooks,
-        ));
-    });
-    let start = Instant::now();
-    let port = loop {
-        if let Some(port) = slot.lock().unwrap().take() {
-            break port;
-        }
-        assert!(start.elapsed() < Duration::from_secs(10));
-        thread::sleep(Duration::from_millis(1));
-    };
-    while port.completed_turns() <= 100 {
-        assert!(start.elapsed() < Duration::from_secs(10));
-        thread::sleep(Duration::from_millis(1));
-    }
-    port.dmi_write(DMCONTROL, DMACTIVE | HALTREQ).unwrap();
-    while !bit(port.dmi_read(DMSTATUS).unwrap(), 8) {
-        assert!(start.elapsed() < Duration::from_secs(10));
-        thread::sleep(Duration::from_millis(1));
-    }
+    let (port, rx) = spawn_attached(program(&[elf::addi(1, 1, 1), JAL_BACK_4]), 1_000_000, None);
+    halt_after_turns(&port, 100);
     let cycles = port.completed_turns();
     let htif = crate::platform::SYSTEM_BUS_HTIF_BASE;
     port.dmi_write(DATA0, 3).unwrap();

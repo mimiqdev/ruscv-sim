@@ -181,7 +181,7 @@ impl ScopeAudit {
                 ("end_to_end", _) => &[Op::NativeCall, Op::UartFlush],
                 _ => &[],
             };
-            if sequence.get(self.progress) != Some(&op) {
+            if sequence.get(self.progress) != Some(&op) && self.violation.is_none() {
                 self.violation = Some("ordered phase scope mismatch".into());
             }
             self.progress += 1;
@@ -194,11 +194,11 @@ impl ScopeAudit {
                 ("end_to_end", _) => 2,
                 _ => usize::MAX,
             };
-            if self.progress < required {
+            if self.progress < required && self.violation.is_none() {
                 self.violation = Some("required phase operation/destruction omitted".into());
             }
         }
-        if !allowed {
+        if !allowed && self.violation.is_none() {
             self.violation = Some(format!(
                 "scope contamination {}/{}/{}: {op:?}",
                 self.route, self.phase, self.mode
@@ -212,7 +212,7 @@ impl ScopeAudit {
             Op::Stop => self.active = false,
             Op::Step => {
                 self.progress += 1;
-                if self.receipt {
+                if self.receipt && self.violation.is_none() {
                     self.violation = Some("unconsumed receipt before next turn".into());
                 }
                 self.receipt = true;
@@ -220,7 +220,7 @@ impl ScopeAudit {
             }
             Op::Deliver => self.delivered = true,
             Op::Consume => {
-                if !self.receipt || !self.delivered {
+                if (!self.receipt || !self.delivered) && self.violation.is_none() {
                     self.violation =
                         Some("receipt consumed before required synchronous delivery".into());
                 }
@@ -256,7 +256,7 @@ impl<C: Clock> Meter<'_, C> {
     }
     fn stop(&mut self, start_ns: u64, origin: &str) -> Interval {
         let stop_ns = self.clock.now_ns();
-        if stop_ns < start_ns {
+        if stop_ns < start_ns && self.audit.violation.is_none() {
             self.audit.violation = Some("nonmonotonic clock".into());
         }
         self.event(Op::Stop);
@@ -1232,5 +1232,35 @@ mod image_cache_tests {
             assert_eq!(cache.observed_hash(&changed), digest::sha256(&changed));
             assert_eq!(cache.observed_hash(&original), hash);
         }
+    }
+
+    #[test]
+    fn scope_audit_and_meter_preserve_first_violation() {
+        let mut audit = ScopeAudit::new("flat", "end_to_end", "off");
+        audit.event(Op::Start);
+        // First fault: out-of-order op (expected Construct, got FlatRun).
+        audit.event(Op::FlatRun);
+        // Second fault: disallowed op and premature Stop.
+        audit.event(Op::Validate);
+        audit.event(Op::Stop);
+        assert_eq!(audit.check().unwrap_err(), "ordered phase scope mismatch");
+
+        struct BackwardsClock(u64);
+        impl Clock for BackwardsClock {
+            fn now_ns(&mut self) -> u64 {
+                self.0
+            }
+            fn event(&mut self, _: Op) {}
+        }
+        let mut clock = BackwardsClock(5);
+        let mut meter = Meter {
+            clock: &mut clock,
+            audit: ScopeAudit::new("flat", "execute_only", "off"),
+            ops: Vec::new(),
+        };
+        let start = meter.start();
+        meter.clock.0 = 1;
+        let _ = meter.stop(start, "test");
+        assert_eq!(meter.audit.check().unwrap_err(), "nonmonotonic clock");
     }
 }

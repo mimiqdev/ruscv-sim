@@ -350,11 +350,43 @@ def validate(path, reader, expected_digest=None, sealed=True):
             data = read(root,env[key]['provenance']['artifact'])
             require(digest(data) == env[key]['provenance']['sha256'] and loads(data) == env[key]['value'], 'environment provenance bytes mismatch')
     host_check(env['execution'],schema)
-    if env['container']['availability'] == 'known' and env['container']['value'].get('kind')=='native-no-known-container':
-        require(env['execution']['container_detected']['value'] is False and env['container']['value']['inspection']==env['execution']['container_detected'],'native container/OS observation mismatch')
-    elif env['container']['availability'] == 'known':
-        c = env['container']['value']; require(c['container']['Image'] == c['image']['Id'] and '@sha256:' in c['container']['Config']['Image'] and c['container']['Config']['Image'] in c['image']['RepoDigests'], 'actual container digest/platform mismatch')
-        require(c['image']['Os'].lower() == env['execution']['os']['value'].lower() and {'arm64':'aarch64','amd64':'x86_64'}.get(c['image']['Architecture'],c['image']['Architecture']) == env['execution']['architecture']['value'], 'container platform vs inspected execution OS')
+    if env['container']['availability'] == 'known':
+        c = env['container']['value']
+        require(type(c) is dict, 'container observation value must be an object')
+        if c.get('kind') == 'native-no-known-container':
+            require(
+                env['execution']['container_detected']['value'] is False
+                and c.get('inspection') == env['execution']['container_detected'],
+                'native container/OS observation mismatch',
+            )
+        else:
+            container = c.get('container')
+            image = c.get('image')
+            require(type(container) is dict and type(image) is dict, 'container/image metadata must be objects')
+            config = container.get('Config')
+            repo_digests = image.get('RepoDigests')
+            require(type(config) is dict and type(repo_digests) is list, 'container Config/RepoDigests malformed')
+            img_ref = config.get('Image')
+            require(
+                type(img_ref) is str
+                and container.get('Image') == image.get('Id')
+                and '@sha256:' in img_ref
+                and img_ref in repo_digests,
+                'actual container digest/platform mismatch',
+            )
+            os_name = image.get('Os')
+            arch = image.get('Architecture')
+            exec_os = env['execution']['os']['value']
+            exec_arch = env['execution']['architecture']['value']
+            require(
+                type(os_name) is str and type(exec_os) is str and type(arch) is str,
+                'container/execution OS metadata malformed',
+            )
+            require(
+                os_name.lower() == exec_os.lower()
+                and {'arm64': 'aarch64', 'amd64': 'x86_64'}.get(arch, arch) == exec_arch,
+                'container platform vs inspected execution OS',
+            )
     if env['physical_host']['availability'] == 'known':
         host_check(env['physical_host']['value'],schema)
         require(env['physical_host']['value']['container_detected']['value'] is False, 'container identity is not physical host inspection')

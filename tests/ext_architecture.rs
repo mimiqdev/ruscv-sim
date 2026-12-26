@@ -28,6 +28,31 @@ use std::any::Any;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+struct CountingDataPort {
+    inner: ruscv_sim::physical::ValidatedPhysicalAccess<ruscv_sim::physical::NativeRamBackend>,
+    requests: Arc<AtomicUsize>,
+}
+
+impl PhysicalAccess for CountingDataPort {
+    fn access(
+        &mut self,
+        request: PhysicalRequest,
+    ) -> Result<PhysicalResponse, PhysicalAccessError> {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        self.inner.access(request)
+    }
+}
+
+impl AtomicAccess for CountingDataPort {
+    fn access_atomic(
+        &mut self,
+        request: AtomicRequest<'_>,
+    ) -> Result<AtomicResponse, AtomicAccessError> {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        self.inner.access_atomic(request)
+    }
+}
+
 // ============================================================================
 // Reference test extension (custom-0..3 + custom CSRs + per-Hart state)
 // ============================================================================
@@ -1109,6 +1134,7 @@ fn e3_multi_chunk_rollback_failure_and_first_write_unknown_completion() {
         port.clone(),
     );
     core.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
+    core.set_ram_window(0, 0x4000);
     core.set_extensions(vec![ext.clone()], CompositionRoute::Bounded)
         .unwrap();
     core.reset(0, 0);
@@ -1427,33 +1453,7 @@ fn e3_swallowed_budget_or_unknown_completion_still_fails_and_blocks_machine_gran
 
     // 1. Swallowed budget overshoot MUST still return SimulatorFailure and issue zero
     //    backend data requests after the budget latch trips!
-    use ruscv_sim::physical::{
-        AtomicAccess, AtomicAccessError, AtomicRequest, AtomicResponse, NativeRamBackend,
-        PhysicalAccess, PhysicalAccessError, PhysicalRequest, PhysicalResponse,
-        ValidatedPhysicalAccess,
-    };
-    struct CountingDataPort {
-        inner: ValidatedPhysicalAccess<NativeRamBackend>,
-        data_requests: Arc<AtomicUsize>,
-    }
-    impl PhysicalAccess for CountingDataPort {
-        fn access(
-            &mut self,
-            request: PhysicalRequest,
-        ) -> Result<PhysicalResponse, PhysicalAccessError> {
-            self.data_requests.fetch_add(1, Ordering::SeqCst);
-            self.inner.access(request)
-        }
-    }
-    impl AtomicAccess for CountingDataPort {
-        fn access_atomic(
-            &mut self,
-            request: AtomicRequest<'_>,
-        ) -> Result<AtomicResponse, AtomicAccessError> {
-            self.data_requests.fetch_add(1, Ordering::SeqCst);
-            self.inner.access_atomic(request)
-        }
-    }
+    use ruscv_sim::physical::{NativeRamBackend, ValidatedPhysicalAccess};
     let ram = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
     ram.lock()
         .unwrap()
@@ -1465,7 +1465,7 @@ fn e3_swallowed_budget_or_unknown_completion_still_fails_and_blocks_machine_gran
     )));
     let port_d = Arc::new(Mutex::new(CountingDataPort {
         inner: ValidatedPhysicalAccess::new(NativeRamBackend::new(ram.clone(), 0, 0x4000)),
-        data_requests: data_requests.clone(),
+        requests: data_requests.clone(),
     }));
     let mut core = RiscvCore::new_with_physical_ports(ram.clone(), ram, port_i, port_d);
     core.set_isa_profile(IsaProfile::Rva23Scalar).unwrap();
@@ -2214,11 +2214,7 @@ fn e2_public_elf_counting_bank_matrix_with_observation_on_and_off() {
 
 #[test]
 fn e3_swallowed_translation_trap_rolls_back_earlier_store_and_preserves_trap_observation() {
-    use ruscv_sim::physical::{
-        AtomicAccess, AtomicAccessError, AtomicRequest, AtomicResponse, NativeRamBackend,
-        PhysicalAccess, PhysicalAccessError, PhysicalRequest, PhysicalResponse,
-        ValidatedPhysicalAccess,
-    };
+    use ruscv_sim::physical::{NativeRamBackend, ValidatedPhysicalAccess};
 
     struct WindowCountingPort {
         inner: ValidatedPhysicalAccess<NativeRamBackend>,
@@ -2387,34 +2383,7 @@ fn e3_swallowed_translation_trap_rolls_back_earlier_store_and_preserves_trap_obs
 
 #[test]
 fn e3_extension_access_enforces_physical_storage_alignment_like_standard_hart() {
-    use ruscv_sim::physical::{
-        AtomicAccess, AtomicAccessError, AtomicRequest, AtomicResponse, NativeRamBackend,
-        PhysicalAccess, PhysicalAccessError, PhysicalRequest, PhysicalResponse,
-        ValidatedPhysicalAccess,
-    };
-
-    struct CountingDataPort {
-        inner: ValidatedPhysicalAccess<NativeRamBackend>,
-        requests: Arc<AtomicUsize>,
-    }
-    impl PhysicalAccess for CountingDataPort {
-        fn access(
-            &mut self,
-            request: PhysicalRequest,
-        ) -> Result<PhysicalResponse, PhysicalAccessError> {
-            self.requests.fetch_add(1, Ordering::SeqCst);
-            self.inner.access(request)
-        }
-    }
-    impl AtomicAccess for CountingDataPort {
-        fn access_atomic(
-            &mut self,
-            request: AtomicRequest<'_>,
-        ) -> Result<AtomicResponse, AtomicAccessError> {
-            self.requests.fetch_add(1, Ordering::SeqCst);
-            self.inner.access_atomic(request)
-        }
-    }
+    use ruscv_sim::physical::{NativeRamBackend, ValidatedPhysicalAccess};
 
     #[derive(Debug)]
     struct WordAccessExt(ExtensionDescriptor);
@@ -2840,34 +2809,7 @@ fn e3_swallowed_target_rejected_load_rolls_back_earlier_store_and_traps() {
 
 #[test]
 fn e3_swallowed_set_next_pc_faults_block_subsequent_accesses_and_do_not_retire() {
-    use ruscv_sim::physical::{
-        AtomicAccess, AtomicAccessError, AtomicRequest, AtomicResponse, NativeRamBackend,
-        PhysicalAccess, PhysicalAccessError, PhysicalRequest, PhysicalResponse,
-        ValidatedPhysicalAccess,
-    };
-
-    struct CountingDataPort {
-        inner: ValidatedPhysicalAccess<NativeRamBackend>,
-        requests: Arc<AtomicUsize>,
-    }
-    impl PhysicalAccess for CountingDataPort {
-        fn access(
-            &mut self,
-            request: PhysicalRequest,
-        ) -> Result<PhysicalResponse, PhysicalAccessError> {
-            self.requests.fetch_add(1, Ordering::SeqCst);
-            self.inner.access(request)
-        }
-    }
-    impl AtomicAccess for CountingDataPort {
-        fn access_atomic(
-            &mut self,
-            request: AtomicRequest<'_>,
-        ) -> Result<AtomicResponse, AtomicAccessError> {
-            self.requests.fetch_add(1, Ordering::SeqCst);
-            self.inner.access_atomic(request)
-        }
-    }
+    use ruscv_sim::physical::{NativeRamBackend, ValidatedPhysicalAccess};
 
     #[derive(Debug)]
     struct SwallowedSetNextPcExt(ExtensionDescriptor);
@@ -2987,34 +2929,7 @@ fn e3_swallowed_set_next_pc_faults_block_subsequent_accesses_and_do_not_retire()
 
 #[test]
 fn e3_short_store_payload_latches_simulator_failure_with_zero_backend_requests() {
-    use ruscv_sim::physical::{
-        AtomicAccess, AtomicAccessError, AtomicRequest, AtomicResponse, NativeRamBackend,
-        PhysicalAccess, PhysicalAccessError, PhysicalRequest, PhysicalResponse,
-        ValidatedPhysicalAccess,
-    };
-
-    struct CountingDataPort {
-        inner: ValidatedPhysicalAccess<NativeRamBackend>,
-        requests: Arc<AtomicUsize>,
-    }
-    impl PhysicalAccess for CountingDataPort {
-        fn access(
-            &mut self,
-            request: PhysicalRequest,
-        ) -> Result<PhysicalResponse, PhysicalAccessError> {
-            self.requests.fetch_add(1, Ordering::SeqCst);
-            self.inner.access(request)
-        }
-    }
-    impl AtomicAccess for CountingDataPort {
-        fn access_atomic(
-            &mut self,
-            request: AtomicRequest<'_>,
-        ) -> Result<AtomicResponse, AtomicAccessError> {
-            self.requests.fetch_add(1, Ordering::SeqCst);
-            self.inner.access_atomic(request)
-        }
-    }
+    use ruscv_sim::physical::{NativeRamBackend, ValidatedPhysicalAccess};
 
     #[derive(Debug)]
     struct ShortStorePayloadExt(ExtensionDescriptor);
@@ -3324,11 +3239,7 @@ fn e3_ram_multi_chunk_then_uart_store_rolls_back_ram_on_trap() {
 
 #[test]
 fn e3_public_hart_without_ram_window_rejects_mmio_multi_chunk_with_zero_requests() {
-    use ruscv_sim::physical::{
-        AtomicAccess, AtomicAccessError, AtomicRequest, AtomicResponse, NativeRamBackend,
-        PhysicalAccess, PhysicalAccessError, PhysicalRequest, PhysicalResponse,
-        ValidatedPhysicalAccess,
-    };
+    use ruscv_sim::physical::{NativeRamBackend, ValidatedPhysicalAccess};
 
     struct CountingPort {
         inner: ValidatedPhysicalAccess<NativeRamBackend>,
@@ -4056,34 +3967,7 @@ fn e3_legacy_core_without_ram_window_rejects_multi_chunk_with_zero_requests() {
 
 #[test]
 fn e3_storage_alignment_fallback_uses_issued_address_with_nonzero_base() {
-    use ruscv_sim::physical::{
-        AtomicAccess, AtomicAccessError, AtomicRequest, AtomicResponse, NativeRamBackend,
-        PhysicalAccess, PhysicalAccessError, PhysicalRequest, PhysicalResponse,
-        ValidatedPhysicalAccess,
-    };
-
-    struct CountingDataPort {
-        inner: ValidatedPhysicalAccess<NativeRamBackend>,
-        requests: Arc<AtomicUsize>,
-    }
-    impl PhysicalAccess for CountingDataPort {
-        fn access(
-            &mut self,
-            request: PhysicalRequest,
-        ) -> Result<PhysicalResponse, PhysicalAccessError> {
-            self.requests.fetch_add(1, Ordering::SeqCst);
-            self.inner.access(request)
-        }
-    }
-    impl AtomicAccess for CountingDataPort {
-        fn access_atomic(
-            &mut self,
-            request: AtomicRequest<'_>,
-        ) -> Result<AtomicResponse, AtomicAccessError> {
-            self.requests.fetch_add(1, Ordering::SeqCst);
-            self.inner.access_atomic(request)
-        }
-    }
+    use ruscv_sim::physical::{NativeRamBackend, ValidatedPhysicalAccess};
 
     #[derive(Debug)]
     struct ChunkAtGpr1Ext(ExtensionDescriptor);

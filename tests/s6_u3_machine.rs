@@ -10,36 +10,24 @@
 #[path = "common/public_elf.rs"]
 #[allow(dead_code)]
 mod public_elf;
+mod shared_harness;
 
 use ruscv_sim::csr::{machine, unprivileged};
 use ruscv_sim::{DebugPort, RiscVSimulator};
+use shared_harness::debug_flat::{
+    bit, loaded as load_flat, read_reg, write_reg, ABSTRACTCS, ACKHAVERESET, COMMAND, DATA0,
+    DMACTIVE, DMCONTROL, DMSTATUS, ENTRY, HALTREQ, JAL_BACK_4, NDMRESET, RESUMEREQ, WFI,
+};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
-
-const ENTRY: u64 = public_elf::BASE;
-const DMCONTROL: u8 = 0x10;
-const DMSTATUS: u8 = 0x11;
-const ABSTRACTCS: u8 = 0x16;
-const COMMAND: u8 = 0x17;
-const DATA0: u8 = 0x04;
-const HALTREQ: u32 = 1 << 31;
-const RESUMEREQ: u32 = 1 << 30;
-const ACKHAVERESET: u32 = 1 << 28;
-const NDMRESET: u32 = 1 << 1;
-const DMACTIVE: u32 = 1;
-/// `jal x0, -4`. The target is the instruction before this one.
-const JAL_BACK_4: u32 = 0xffdf_f06f;
-const WFI: u32 = 0x1050_0073;
 
 fn elf(code: &[u32]) -> Vec<u8> {
     public_elf::elf_with_code(code, 0, true, false, 0x4000)
 }
 
 fn loaded(code: &[u32]) -> RiscVSimulator {
-    let mut sim = RiscVSimulator::new(0x4000);
-    sim.load_elf(&elf(code)).unwrap();
-    sim
+    load_flat(&elf(code))
 }
 
 /// Store 1 to the image tohost. `auipc` sits `auipc_offset` bytes after the
@@ -59,44 +47,11 @@ fn spin_code() -> Vec<u32> {
     code
 }
 
-fn bit(word: u32, index: u32) -> bool {
-    word & (1 << index) != 0
-}
-
-fn cmderr(port: &DebugPort) -> u32 {
-    (port.dmi_read(ABSTRACTCS).unwrap() >> 8) & 0b111
-}
-
-fn access_register(write: bool, regno: u32) -> u32 {
-    (3 << 20) | (1 << 17) | (u32::from(write) << 16) | regno
-}
-
-fn read_reg(port: &DebugPort, regno: u32) -> u64 {
-    port.dmi_write(COMMAND, access_register(false, regno))
-        .unwrap();
-    assert_eq!(cmderr(port), 0, "read regno {regno:#x}");
-    let low = u64::from(port.dmi_read(DATA0).unwrap());
-    let high = u64::from(port.dmi_read(DATA0 + 1).unwrap());
-    low | (high << 32)
-}
-
-fn write_reg(port: &DebugPort, regno: u32, value: u64) {
-    port.dmi_write(DATA0, value as u32).unwrap();
-    port.dmi_write(DATA0 + 1, (value >> 32) as u32).unwrap();
-    port.dmi_write(COMMAND, access_register(true, regno))
-        .unwrap();
-    assert_eq!(cmderr(port), 0, "write regno {regno:#x}");
-}
-
 fn wait_halted(port: &DebugPort) {
-    let start = Instant::now();
-    while !bit(port.dmi_read(DMSTATUS).unwrap(), 8) {
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "haltreq was accepted mid-instruction: the hart never halted at a boundary"
-        );
-        thread::sleep(Duration::from_millis(1));
-    }
+    shared_harness::debug_flat::wait_halted(
+        port,
+        "haltreq was accepted mid-instruction: the hart never halted at a boundary",
+    );
 }
 
 fn counters(port: &DebugPort) -> (u64, u64, u64, u64) {

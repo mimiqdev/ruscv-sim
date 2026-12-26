@@ -110,6 +110,46 @@ const WRS_STO: u32 = 0x01D0_0073;
 const WFI: u32 = 0x1050_0073;
 const NOP: u32 = 0x0000_0013;
 
+/// Runs turns on `installed` from `done` up to `target`, using `fast_batch`
+/// when `use_fast` is true and recording per-instruction hart IDs and events.
+fn advance_installed_turns(
+    gate: &crate::machine::Gate,
+    installed: &mut Installed,
+    done: &mut u64,
+    target: u64,
+    use_fast: bool,
+    trace: &mut Vec<u32>,
+    mut events: Option<&mut Vec<PlatformEvent>>,
+) {
+    while *done < target {
+        if use_fast && installed.fast_batch_configured() {
+            let before: Vec<u64> = installed.harts.iter().map(|s| s.completed_turns).collect();
+            let out = installed.run_fast_batch(target - *done, TOHOST).unwrap();
+            if out.executed > 0 {
+                let hid = installed
+                    .harts
+                    .iter()
+                    .enumerate()
+                    .find(|(h, s)| s.completed_turns > before[*h])
+                    .unwrap()
+                    .0 as u32;
+                trace.extend(std::iter::repeat_n(hid, out.executed as usize));
+                *done += out.executed;
+                continue;
+            }
+        }
+        let lease = Lease::hart(gate).unwrap();
+        let turn = installed.turn(lease, false, true, true).unwrap();
+        let hid = turn.hart_id();
+        if let Some(ref mut evs) = events {
+            evs.extend(turn.events().iter().cloned());
+        }
+        drop(turn);
+        trace.push(hid);
+        *done += 1;
+    }
+}
+
 /// Runs up to `budget` total completed turns using `fast_batch` (when
 /// `use_fast = true`) or pure `single_step` (when `use_fast = false`),
 /// returning the installed domain, per-instruction hart-ID trace (including
@@ -374,31 +414,15 @@ fn run_split_100_plus_100_equals_run_200_bit_exact() {
     let mut split_events = Vec::new();
     let mut done = 0u64;
     for target in [100u64, 200] {
-        while done < target {
-            if split.fast_batch_configured() {
-                let before: Vec<u64> = split.harts.iter().map(|s| s.completed_turns).collect();
-                let out = split.run_fast_batch(target - done, TOHOST).unwrap();
-                if out.executed > 0 {
-                    let hid = split
-                        .harts
-                        .iter()
-                        .enumerate()
-                        .find(|(h, s)| s.completed_turns > before[*h])
-                        .unwrap()
-                        .0 as u32;
-                    split_trace.extend(std::iter::repeat_n(hid, out.executed as usize));
-                    done += out.executed;
-                    continue;
-                }
-            }
-            let lease = Lease::hart(&machine.inner.gate).unwrap();
-            let turn = split.turn(lease, false, true, true).unwrap();
-            let hid = turn.hart_id();
-            split_events.extend(turn.events().iter().cloned());
-            drop(turn);
-            split_trace.push(hid);
-            done += 1;
-        }
+        advance_installed_turns(
+            &machine.inner.gate,
+            &mut split,
+            &mut done,
+            target,
+            true,
+            &mut split_trace,
+            Some(&mut split_events),
+        );
     }
     assert_full_parity(
         (&split, &split_trace, &split_events),
@@ -2186,30 +2210,15 @@ fn cross_hart_pte_update_sfence_vma_tlb_shootdown() {
         inst.harts[1].core.write_csr(0x180, satp_val).unwrap();
         let mut executed = 0u64;
         let mut trace = Vec::new();
-        while executed < 300 {
-            if use_fast && inst.fast_batch_configured() {
-                let before: Vec<u64> = inst.harts.iter().map(|s| s.completed_turns).collect();
-                let out = inst.run_fast_batch(300 - executed, TOHOST).unwrap();
-                if out.executed > 0 {
-                    let hid = inst
-                        .harts
-                        .iter()
-                        .enumerate()
-                        .find(|(h, s)| s.completed_turns > before[*h])
-                        .unwrap()
-                        .0 as u32;
-                    trace.extend(std::iter::repeat_n(hid, out.executed as usize));
-                    executed += out.executed;
-                    continue;
-                }
-            }
-            let lease = Lease::hart(&machine.inner.gate).unwrap();
-            let turn = inst.turn(lease, false, true, true).unwrap();
-            let hid = turn.hart_id();
-            drop(turn);
-            trace.push(hid);
-            executed += 1;
-        }
+        advance_installed_turns(
+            &machine.inner.gate,
+            &mut inst,
+            &mut executed,
+            300,
+            use_fast,
+            &mut trace,
+            None,
+        );
         (inst, trace)
     };
     let (fast, f_trace) = run_shootdown(true);
@@ -2368,30 +2377,15 @@ fn cross_hart_hfence_tlb_shootdown_and_slow_store_matrix() {
         inst.harts[1].core.state_mut().virtualized = true;
         let mut executed = 0u64;
         let mut trace = Vec::new();
-        while executed < 360 {
-            if use_fast && inst.fast_batch_configured() {
-                let before: Vec<u64> = inst.harts.iter().map(|s| s.completed_turns).collect();
-                let out = inst.run_fast_batch(360 - executed, TOHOST).unwrap();
-                if out.executed > 0 {
-                    let hid = inst
-                        .harts
-                        .iter()
-                        .enumerate()
-                        .find(|(h, s)| s.completed_turns > before[*h])
-                        .unwrap()
-                        .0 as u32;
-                    trace.extend(std::iter::repeat_n(hid, out.executed as usize));
-                    executed += out.executed;
-                    continue;
-                }
-            }
-            let lease = Lease::hart(&machine.inner.gate).unwrap();
-            let turn = inst.turn(lease, false, true, true).unwrap();
-            let hid = turn.hart_id();
-            drop(turn);
-            trace.push(hid);
-            executed += 1;
-        }
+        advance_installed_turns(
+            &machine.inner.gate,
+            &mut inst,
+            &mut executed,
+            360,
+            use_fast,
+            &mut trace,
+            None,
+        );
         (inst, trace)
     };
     let (fast, f_trace) = run_hfence(true);
@@ -2496,15 +2490,16 @@ fn cross_hart_hfence_tlb_shootdown_and_slow_store_matrix() {
     assert_eq!(unrelated_val, 1);
 }
 
-struct OneShotTimedEventDevice {
+struct ScriptedTimedEventDevice {
+    name: &'static str,
     deadline: Option<u64>,
-    event: PlatformEvent,
+    events: Vec<PlatformEvent>,
     periodic: bool,
 }
 
-impl MmioDevice for OneShotTimedEventDevice {
+impl MmioDevice for ScriptedTimedEventDevice {
     fn name(&self) -> &'static str {
-        "one-shot-ev"
+        self.name
     }
     fn size(&self) -> u64 {
         0x100
@@ -2518,7 +2513,9 @@ impl MmioDevice for OneShotTimedEventDevice {
         now_tick: u64,
         ctx: &mut BusAccessContext<'_>,
     ) -> Result<(), crate::physical::PhysicalBackendError> {
-        ctx.publish_event(self.event.clone());
+        for ev in &self.events {
+            ctx.publish_event(ev.clone());
+        }
         self.deadline = if self.periodic {
             Some(now_tick + 5)
         } else {
@@ -2546,6 +2543,19 @@ impl MmioDevice for OneShotTimedEventDevice {
     }
 }
 
+fn one_shot_timed_device(
+    deadline: Option<u64>,
+    event: PlatformEvent,
+    periodic: bool,
+) -> ScriptedTimedEventDevice {
+    ScriptedTimedEventDevice {
+        name: "one-shot-ev",
+        deadline,
+        events: vec![event],
+        periodic,
+    }
+}
+
 fn board_with_one_shot(name: &'static str, deadline: u64, event: PlatformEvent) -> BoardDescriptor {
     BoardDescriptor::custom(name, 32).with_device(BoardDeviceRegistration {
         name: "one-shot-ev",
@@ -2554,11 +2564,11 @@ fn board_with_one_shot(name: &'static str, deadline: u64, event: PlatformEvent) 
         dma_policy: DmaPolicy::None,
         irq_bindings: Vec::new(),
         factory: Arc::new(move || {
-            Ok(Box::new(OneShotTimedEventDevice {
-                deadline: Some(deadline),
-                event: event.clone(),
-                periodic: false,
-            }))
+            Ok(Box::new(one_shot_timed_device(
+                Some(deadline),
+                event.clone(),
+                false,
+            )))
         }),
     })
 }
@@ -2571,11 +2581,11 @@ fn board_with_periodic(name: &'static str, deadline: u64, event: PlatformEvent) 
         dma_policy: DmaPolicy::None,
         irq_bindings: Vec::new(),
         factory: Arc::new(move || {
-            Ok(Box::new(OneShotTimedEventDevice {
-                deadline: Some(deadline),
-                event: event.clone(),
-                periodic: true,
-            }))
+            Ok(Box::new(one_shot_timed_device(
+                Some(deadline),
+                event.clone(),
+                true,
+            )))
         }),
     })
 }
@@ -2697,11 +2707,11 @@ fn timed_terminal_events_coincident_with_virtual_deadline_deliver_on_stop_turn()
             dma_policy: DmaPolicy::None,
             irq_bindings: Vec::new(),
             factory: Arc::new(|| {
-                Ok(Box::new(OneShotTimedEventDevice {
-                    deadline: Some(5),
-                    event: PlatformEvent::SysconPoweroff(7),
-                    periodic: false,
-                }))
+                Ok(Box::new(one_shot_timed_device(
+                    Some(5),
+                    PlatformEvent::SysconPoweroff(7),
+                    false,
+                )))
             }),
         });
         let cfg = base_cfg(2, 64).with_board(board);
@@ -2979,11 +2989,11 @@ fn watchdog_reset_preserves_asserted_dm_haltreq_running_and_parked() {
                 dma_policy: DmaPolicy::None,
                 irq_bindings: Vec::new(),
                 factory: Arc::new(|| {
-                    Ok(Box::new(OneShotTimedEventDevice {
-                        deadline: Some(5),
-                        event: PlatformEvent::WatchdogReset,
-                        periodic: false,
-                    }))
+                    Ok(Box::new(one_shot_timed_device(
+                        Some(5),
+                        PlatformEvent::WatchdogReset,
+                        false,
+                    )))
                 }),
             })
             .with_device(BoardDeviceRegistration {
@@ -3118,53 +3128,6 @@ fn settle_wait_mixed_debug_halted_and_wfi_returns_debug_halted() {
     }
 }
 
-struct MultiTimedEventDevice {
-    deadline: Option<u64>,
-    events: Vec<PlatformEvent>,
-}
-
-impl MmioDevice for MultiTimedEventDevice {
-    fn name(&self) -> &'static str {
-        "multi-ev"
-    }
-    fn size(&self) -> u64 {
-        0x100
-    }
-    fn reset(&mut self, _kind: ResetKind) {}
-    fn next_deadline(&self) -> Option<u64> {
-        self.deadline
-    }
-    fn on_time(
-        &mut self,
-        _now_tick: u64,
-        ctx: &mut BusAccessContext<'_>,
-    ) -> Result<(), crate::physical::PhysicalBackendError> {
-        for ev in &self.events {
-            ctx.publish_event(ev.clone());
-        }
-        self.deadline = None;
-        Ok(())
-    }
-    fn read(
-        &mut self,
-        _offset: u64,
-        _width: crate::physical::PhysicalWidth,
-        _access: crate::physical::PhysicalAccessKind,
-        _ctx: &mut BusAccessContext<'_>,
-    ) -> Result<crate::physical::PhysicalResponseBytes, crate::physical::PhysicalBackendError> {
-        Ok(crate::physical::PhysicalResponseBytes::from_slice(&[0; 4]))
-    }
-    fn write(
-        &mut self,
-        _offset: u64,
-        _width: crate::physical::PhysicalWidth,
-        _payload: &[u8],
-        _ctx: &mut BusAccessContext<'_>,
-    ) -> Result<(), crate::physical::PhysicalBackendError> {
-        Ok(())
-    }
-}
-
 #[test]
 fn platform_events_survive_debug_halt_continue_in_turn_smp() {
     let htif_console = PlatformEvent::HtifWrite(0x0101_0000_0000_0041);
@@ -3178,9 +3141,11 @@ fn platform_events_survive_debug_halt_continue_in_turn_smp() {
             dma_policy: DmaPolicy::None,
             irq_bindings: Vec::new(),
             factory: Arc::new(move || {
-                Ok(Box::new(MultiTimedEventDevice {
+                Ok(Box::new(ScriptedTimedEventDevice {
+                    name: "multi-ev",
                     deadline: Some(5),
                     events: events.clone(),
+                    periodic: false,
                 }))
             }),
         });

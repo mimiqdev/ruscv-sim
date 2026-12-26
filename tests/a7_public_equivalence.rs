@@ -12,12 +12,13 @@
 
 #[allow(dead_code)]
 mod common;
+mod shared_harness;
 
 use common::public_elf as fixture;
 use ruscv_sim::core::{RiscvCore, SimulatorFailureKind, StepOutcome};
 use ruscv_sim::csr::machine;
 use ruscv_sim::executor::{load_and_run, ExecutionResult, RiscVSimulator};
-use ruscv_sim::memory::{MemoryError, MemoryInterface, SimpleMemory};
+use ruscv_sim::memory::{MemoryInterface, SimpleMemory};
 use ruscv_sim::physical::{
     AccessCategory, AccessWidth, NativeRamBackend, PhysicalBackend, PhysicalBackendError,
     PhysicalBackendResult, PhysicalRequest, PhysicalResponse, ValidatedPhysicalAccess,
@@ -984,81 +985,23 @@ impl LegacyTraceMemory {
     }
 }
 
-impl MemoryInterface for LegacyTraceMemory {
-    fn read_dword(&self, addr: u64) -> Result<u64, MemoryError> {
-        self.record(LegacyOperation::Read(8), addr);
-        self.inner.read_dword(addr)
-    }
-
-    fn read_word(&self, addr: u64) -> Result<u32, MemoryError> {
-        self.record(LegacyOperation::Read(4), addr);
-        self.inner.read_word(addr)
-    }
-
-    fn read_half(&self, addr: u64) -> Result<u16, MemoryError> {
-        self.record(LegacyOperation::Read(2), addr);
-        self.inner.read_half(addr)
-    }
-
-    fn read_byte(&self, addr: u64) -> Result<u8, MemoryError> {
-        self.record(LegacyOperation::Read(1), addr);
-        self.inner.read_byte(addr)
-    }
-
-    fn read_word_zext(&self, addr: u64) -> Result<u64, MemoryError> {
-        self.record(LegacyOperation::ReadZeroExtend(4), addr);
-        self.inner.read_word_zext(addr)
-    }
-
-    fn read_half_zext(&self, addr: u64) -> Result<u64, MemoryError> {
-        self.record(LegacyOperation::ReadZeroExtend(2), addr);
-        self.inner.read_half_zext(addr)
-    }
-
-    fn read_byte_zext(&self, addr: u64) -> Result<u64, MemoryError> {
-        self.record(LegacyOperation::ReadZeroExtend(1), addr);
-        self.inner.read_byte_zext(addr)
-    }
-
-    fn read_word_sext(&self, addr: u64) -> Result<u64, MemoryError> {
-        self.record(LegacyOperation::ReadSignExtend(4), addr);
-        self.inner.read_word_sext(addr)
-    }
-
-    fn read_half_sext(&self, addr: u64) -> Result<u64, MemoryError> {
-        self.record(LegacyOperation::ReadSignExtend(2), addr);
-        self.inner.read_half_sext(addr)
-    }
-
-    fn read_byte_sext(&self, addr: u64) -> Result<u64, MemoryError> {
-        self.record(LegacyOperation::ReadSignExtend(1), addr);
-        self.inner.read_byte_sext(addr)
-    }
-
-    fn write_dword(&mut self, addr: u64, value: u64) -> Result<(), MemoryError> {
-        self.record(LegacyOperation::Write(8, value), addr);
-        self.inner.write_dword(addr, value)
-    }
-
-    fn write_word(&mut self, addr: u64, value: u32) -> Result<(), MemoryError> {
-        self.record(LegacyOperation::Write(4, value as u64), addr);
-        self.inner.write_word(addr, value)
-    }
-
-    fn write_half(&mut self, addr: u64, value: u16) -> Result<(), MemoryError> {
-        self.record(LegacyOperation::Write(2, value as u64), addr);
-        self.inner.write_half(addr, value)
-    }
-
-    fn write_byte(&mut self, addr: u64, value: u8) -> Result<(), MemoryError> {
-        self.record(LegacyOperation::Write(1, value as u64), addr);
-        self.inner.write_byte(addr, value)
-    }
-
-    fn size(&self) -> usize {
-        self.inner.size()
-    }
-}
+shared_harness::impl_forwarding_memory_interface!(
+    LegacyTraceMemory,
+    read_target = |s| s.inner,
+    write_target = |s| s.inner,
+    size = |s| s.inner.size(),
+    on_read = |s, op, w, addr| {
+        let legacy_op = if op.ends_with("_zext") {
+            LegacyOperation::ReadZeroExtend(w)
+        } else if op.ends_with("_sext") {
+            LegacyOperation::ReadSignExtend(w)
+        } else {
+            LegacyOperation::Read(w)
+        };
+        s.record(legacy_op, addr);
+    },
+    on_write = |s, _op, w, addr, val| s.record(LegacyOperation::Write(w, val), addr),
+);
 
 fn expected_legacy_call(
     owner: &'static str,

@@ -11,12 +11,12 @@
 
 #[allow(dead_code)]
 mod common;
+mod shared_harness;
 
 use common::public_elf::{self as elf, BASE, TOHOST};
 use ruscv_sim::blocking::{
-    BlockingCommand, BlockingDebug, BlockingDirectMemInvalidator, BlockingDirectMemQuery,
-    BlockingDirectMemResponse, BlockingTarget, BlockingTransaction, Femtoseconds, Transport,
-    ZeroDelayRam,
+    BlockingCommand, BlockingDebug, BlockingDirectMemQuery, BlockingDirectMemResponse,
+    BlockingTarget, BlockingTransaction, Transport, ZeroDelayRam,
 };
 use ruscv_sim::elf::LoadImage;
 use ruscv_sim::executor::SystemBus;
@@ -142,7 +142,7 @@ fn load_u32(code: &mut Vec<u32>, rd: u32, value: u64) {
     if lower != 0 {
         code.push(addi(rd, rd, lower));
     }
-    if val >= 0x8000_0000 {
+    if val >= 0x7fff_f800 {
         code.push(slli(rd, rd, 32));
         code.push(srli(rd, rd, 32));
     }
@@ -741,15 +741,7 @@ impl CountingRamTarget {
 }
 
 impl BlockingTarget for CountingRamTarget {
-    fn declared_max_delay(&self) -> Femtoseconds {
-        self.inner.declared_max_delay()
-    }
-    fn b_transport(&self, transaction: &mut BlockingTransaction<'_>) {
-        self.inner.b_transport(transaction);
-    }
-    fn transport_dbg(&self, transaction: &mut BlockingDebug<'_>) -> usize {
-        self.inner.transport_dbg(transaction)
-    }
+    shared_harness::forward_blocking_target!(inner; declared_max_delay, b_transport, transport_dbg);
     fn transport_reset(&self) -> bool {
         self.resets.fetch_add(1, Ordering::SeqCst);
         self.inner.transport_reset()
@@ -1264,9 +1256,13 @@ impl DmiTrackingRamTarget {
 }
 
 impl BlockingTarget for DmiTrackingRamTarget {
-    fn declared_max_delay(&self) -> Femtoseconds {
-        self.inner.declared_max_delay()
-    }
+    shared_harness::forward_blocking_target!(
+        inner;
+        declared_max_delay,
+        transport_dbg,
+        transport_reset,
+        register_direct_mem_invalidator,
+    );
 
     fn b_transport(&self, transaction: &mut BlockingTransaction<'_>) {
         if transaction.address() == self.watched_offset
@@ -1279,24 +1275,12 @@ impl BlockingTarget for DmiTrackingRamTarget {
         self.inner.b_transport(transaction);
     }
 
-    fn transport_dbg(&self, transaction: &mut BlockingDebug<'_>) -> usize {
-        self.inner.transport_dbg(transaction)
-    }
-
-    fn transport_reset(&self) -> bool {
-        self.inner.transport_reset()
-    }
-
     fn get_direct_mem_ptr(&self, query: BlockingDirectMemQuery) -> BlockingDirectMemResponse {
         let resp = self.inner.get_direct_mem_ptr(query);
         if matches!(resp, BlockingDirectMemResponse::Granted(_)) {
             self.dmi_grants.fetch_add(1, Ordering::SeqCst);
         }
         resp
-    }
-
-    fn register_direct_mem_invalidator(&self, invalidator: BlockingDirectMemInvalidator) {
-        self.inner.register_direct_mem_invalidator(invalidator);
     }
 }
 
@@ -1593,13 +1577,7 @@ impl ShortDebugReadRamTarget {
 }
 
 impl BlockingTarget for ShortDebugReadRamTarget {
-    fn declared_max_delay(&self) -> Femtoseconds {
-        self.inner.declared_max_delay()
-    }
-
-    fn b_transport(&self, transaction: &mut BlockingTransaction<'_>) {
-        self.inner.b_transport(transaction);
-    }
+    shared_harness::forward_blocking_target!(inner; declared_max_delay, b_transport, transport_reset);
 
     fn transport_dbg(&self, transaction: &mut BlockingDebug<'_>) -> usize {
         if transaction.command() == BlockingCommand::Read
@@ -1609,10 +1587,6 @@ impl BlockingTarget for ShortDebugReadRamTarget {
             return 0;
         }
         self.inner.transport_dbg(transaction)
-    }
-
-    fn transport_reset(&self) -> bool {
-        self.inner.transport_reset()
     }
 }
 
@@ -1734,13 +1708,7 @@ impl ReadOnlyStatusDebugRamTarget {
 }
 
 impl BlockingTarget for ReadOnlyStatusDebugRamTarget {
-    fn declared_max_delay(&self) -> Femtoseconds {
-        self.inner.declared_max_delay()
-    }
-
-    fn b_transport(&self, transaction: &mut BlockingTransaction<'_>) {
-        self.inner.b_transport(transaction);
-    }
+    shared_harness::forward_blocking_target!(inner; declared_max_delay, b_transport, transport_reset);
 
     fn transport_dbg(&self, transaction: &mut BlockingDebug<'_>) -> usize {
         if transaction.command() == BlockingCommand::Write
@@ -1751,10 +1719,6 @@ impl BlockingTarget for ReadOnlyStatusDebugRamTarget {
             return 0;
         }
         self.inner.transport_dbg(transaction)
-    }
-
-    fn transport_reset(&self) -> bool {
-        self.inner.transport_reset()
     }
 }
 
@@ -1865,13 +1829,7 @@ impl PanickingDebugRamTarget {
 }
 
 impl BlockingTarget for PanickingDebugRamTarget {
-    fn declared_max_delay(&self) -> Femtoseconds {
-        self.inner.declared_max_delay()
-    }
-
-    fn b_transport(&self, transaction: &mut BlockingTransaction<'_>) {
-        self.inner.b_transport(transaction);
-    }
+    shared_harness::forward_blocking_target!(inner; declared_max_delay, b_transport, transport_reset);
 
     fn transport_dbg(&self, transaction: &mut BlockingDebug<'_>) -> usize {
         if transaction.command() == BlockingCommand::Read
@@ -1880,10 +1838,6 @@ impl BlockingTarget for PanickingDebugRamTarget {
             panic!("simulated TLM target panic during virtio-blk DMA debug read");
         }
         self.inner.transport_dbg(transaction)
-    }
-
-    fn transport_reset(&self) -> bool {
-        self.inner.transport_reset()
     }
 }
 

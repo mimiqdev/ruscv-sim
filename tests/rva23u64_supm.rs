@@ -1,7 +1,8 @@
 #![allow(dead_code)]
 mod common;
+mod shared_harness;
 
-use common::public_elf::{self as elf, addi, auipc, ld, lui, ori, sd, slli, BASE, TOHOST};
+use common::public_elf::{self as elf, addi, auipc, ld, sd, BASE, TOHOST};
 use ruscv_sim::blocking::{Femtoseconds, TickPeriod, TurnCompletionBound};
 use ruscv_sim::csr::{envcfg, machine, supervisor, CsrFile, MISA_V_BIT};
 use ruscv_sim::elf::LoadImage;
@@ -255,33 +256,7 @@ fn vs1r_v(vs3: u8, rs1: u8) -> u32 {
 
 fn push_li64(code: &mut Vec<u32>, rd: u8, val: u64) {
     assert_ne!(rd, 31);
-    let sval = val as i64;
-    if (-2048..=2047).contains(&sval) {
-        code.push(addi(rd, 0, sval as i32));
-        return;
-    }
-    if i64::from(val as i32) == sval {
-        let lo32 = val as i32;
-        let hi20 = ((lo32.wrapping_add(0x800) >> 12) as u32) & 0xfffff;
-        let lo12 = (lo32 << 20) >> 20;
-        code.push(lui(rd, hi20));
-        if lo12 != 0 {
-            code.push(addi(rd, rd, lo12));
-        }
-        return;
-    }
-    let hi32 = (val >> 32) as u32;
-    let hi20 = (hi32.wrapping_add(0x800) >> 12) & 0xfffff;
-    let lo12 = ((hi32 as i32) << 20) >> 20;
-    code.push(lui(rd, hi20));
-    code.push(addi(rd, rd, lo12));
-    let lo32 = val as u32;
-    code.push(slli(rd, rd, 11));
-    code.push(ori(rd, rd, ((lo32 >> 21) & 0x7ff) as i32));
-    code.push(slli(rd, rd, 11));
-    code.push(ori(rd, rd, ((lo32 >> 10) & 0x7ff) as i32));
-    code.push(slli(rd, rd, 10));
-    code.push(ori(rd, rd, (lo32 & 0x3ff) as i32));
+    shared_harness::rv_asm::push_li64(code, rd, val);
 }
 
 fn push_halt_tohost(code: &mut Vec<u32>, val: u64) {

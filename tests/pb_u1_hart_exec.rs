@@ -4,7 +4,6 @@
 mod common;
 use common::public_elf as elf;
 
-use ruscv_sim::core::trap::{ExceptionCause, Trap};
 use ruscv_sim::core::{DebugExecOutcome, StepOutcome};
 use ruscv_sim::csr::machine;
 use ruscv_sim::{MemoryInterface, RiscvCore, SimpleMemory};
@@ -237,10 +236,7 @@ fn guest_fence_i_does_not_trap() {
     core.reset(0, 0);
     match core.step_outcome() {
         StepOutcome::InstructionRetired(r) => assert_eq!(r.next_pc, 4),
-        StepOutcome::TrapEntered(t) => {
-            assert_ne!(t.cause, Trap::Exception(ExceptionCause::IllegalInstruction))
-        }
-        other => panic!("{other:?}"),
+        other => panic!("guest fence.i must retire without trapping, got {other:?}"),
     }
 }
 

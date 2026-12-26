@@ -1780,63 +1780,64 @@ fn plic_gateway_source1_stays_cleared_after_host_deassertion() {
     );
 }
 
+struct OneShotEventDevice {
+    name: &'static str,
+    event: PlatformEvent,
+    next: Option<u64>,
+}
+
+impl MmioDevice for OneShotEventDevice {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn size(&self) -> u64 {
+        0x100
+    }
+
+    fn reset(&mut self, _kind: ResetKind) {
+        self.next = Some(10);
+    }
+
+    fn next_deadline(&self) -> Option<u64> {
+        self.next
+    }
+
+    fn on_time(
+        &mut self,
+        _now_tick: u64,
+        ctx: &mut BusAccessContext<'_>,
+    ) -> Result<(), PhysicalBackendError> {
+        self.next = None;
+        ctx.publish_event(self.event.clone());
+        Ok(())
+    }
+
+    fn read(
+        &mut self,
+        _offset: u64,
+        width: PhysicalWidth,
+        _access: PhysicalAccessKind,
+        _ctx: &mut BusAccessContext<'_>,
+    ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
+        Ok(PhysicalResponseBytes::from_slice(
+            &[0u8; 8][..width.bytes()],
+        ))
+    }
+
+    fn write(
+        &mut self,
+        _offset: u64,
+        _width: PhysicalWidth,
+        _payload: &[u8],
+        _ctx: &mut BusAccessContext<'_>,
+    ) -> Result<(), PhysicalBackendError> {
+        Ok(())
+    }
+}
+
 #[test]
 fn timed_terminal_events_deliver_during_wfi_settle_wait() {
-    struct TerminalTimedDevice {
-        event: PlatformEvent,
-        next: Option<u64>,
-    }
-
-    impl MmioDevice for TerminalTimedDevice {
-        fn name(&self) -> &'static str {
-            "terminal-timer"
-        }
-
-        fn size(&self) -> u64 {
-            0x100
-        }
-
-        fn reset(&mut self, _kind: ResetKind) {
-            self.next = Some(10);
-        }
-
-        fn next_deadline(&self) -> Option<u64> {
-            self.next
-        }
-
-        fn on_time(
-            &mut self,
-            _now_tick: u64,
-            ctx: &mut BusAccessContext<'_>,
-        ) -> Result<(), PhysicalBackendError> {
-            self.next = None;
-            ctx.publish_event(self.event.clone());
-            Ok(())
-        }
-
-        fn read(
-            &mut self,
-            _offset: u64,
-            width: PhysicalWidth,
-            _access: PhysicalAccessKind,
-            _ctx: &mut BusAccessContext<'_>,
-        ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
-            Ok(PhysicalResponseBytes::from_slice(
-                &[0u8; 8][..width.bytes()],
-            ))
-        }
-
-        fn write(
-            &mut self,
-            _offset: u64,
-            _width: PhysicalWidth,
-            _payload: &[u8],
-            _ctx: &mut BusAccessContext<'_>,
-        ) -> Result<(), PhysicalBackendError> {
-            Ok(())
-        }
-    }
-
     for (label, event) in [
         ("syscon-poweroff-0", PlatformEvent::SysconPoweroff(0)),
         ("syscon-reset", PlatformEvent::SysconReset),
@@ -1848,7 +1849,8 @@ fn timed_terminal_events_deliver_during_wfi_settle_wait() {
             TEST_DEV_BASE,
             0x100,
             move || {
-                Ok(Box::new(TerminalTimedDevice {
+                Ok(Box::new(OneShotEventDevice {
+                    name: "terminal-timer",
                     event: ev_factory.clone(),
                     next: Some(10),
                 }))
@@ -1931,61 +1933,6 @@ fn timed_terminal_events_deliver_during_wfi_settle_wait() {
 
 #[test]
 fn timed_non_terminal_events_preserve_wfi_no_progress() {
-    struct NonTerminalTimedDevice {
-        event: PlatformEvent,
-        next: Option<u64>,
-    }
-
-    impl MmioDevice for NonTerminalTimedDevice {
-        fn name(&self) -> &'static str {
-            "non-terminal-timer"
-        }
-
-        fn size(&self) -> u64 {
-            0x100
-        }
-
-        fn reset(&mut self, _kind: ResetKind) {
-            self.next = Some(10);
-        }
-
-        fn next_deadline(&self) -> Option<u64> {
-            self.next
-        }
-
-        fn on_time(
-            &mut self,
-            _now_tick: u64,
-            ctx: &mut BusAccessContext<'_>,
-        ) -> Result<(), PhysicalBackendError> {
-            self.next = None;
-            ctx.publish_event(self.event.clone());
-            Ok(())
-        }
-
-        fn read(
-            &mut self,
-            _offset: u64,
-            width: PhysicalWidth,
-            _access: PhysicalAccessKind,
-            _ctx: &mut BusAccessContext<'_>,
-        ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
-            Ok(PhysicalResponseBytes::from_slice(
-                &[0u8; 8][..width.bytes()],
-            ))
-        }
-
-        fn write(
-            &mut self,
-            _offset: u64,
-            _width: PhysicalWidth,
-            _payload: &[u8],
-            _ctx: &mut BusAccessContext<'_>,
-        ) -> Result<(), PhysicalBackendError> {
-            Ok(())
-        }
-    }
-
     for (label, event) in [
         (
             "syscon-poweroff-max",
@@ -1999,7 +1946,8 @@ fn timed_non_terminal_events_preserve_wfi_no_progress() {
             TEST_DEV_BASE,
             0x100,
             move || {
-                Ok(Box::new(NonTerminalTimedDevice {
+                Ok(Box::new(OneShotEventDevice {
+                    name: "non-terminal-timer",
                     event: ev_factory.clone(),
                     next: Some(10),
                 }))

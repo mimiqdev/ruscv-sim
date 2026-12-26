@@ -14,11 +14,11 @@
 
 #[allow(dead_code)]
 mod common;
+mod shared_harness;
 
 use common::public_elf;
 use ruscv_sim::blocking::{
-    BlockingCommand, BlockingDebug, BlockingDirectMemQuery, BlockingDirectMemResponse,
-    BlockingTarget, BlockingTransaction, Femtoseconds, Transport, ZeroDelayRam,
+    BlockingCommand, BlockingTarget, BlockingTransaction, Transport, ZeroDelayRam,
 };
 use ruscv_sim::core::{PrivilegeMode, StepOutcome};
 use ruscv_sim::csr::{machine, mstatus, supervisor, SATP_MODE_SV39};
@@ -190,27 +190,19 @@ impl CountingTlmTarget {
 }
 
 impl BlockingTarget for CountingTlmTarget {
-    fn declared_max_delay(&self) -> Femtoseconds {
-        self.inner.declared_max_delay()
-    }
+    shared_harness::forward_blocking_target!(
+        inner;
+        declared_max_delay,
+        transport_dbg,
+        transport_reset,
+        get_direct_mem_ptr,
+    );
 
     fn b_transport(&self, transaction: &mut BlockingTransaction<'_>) {
         if transaction.command() == BlockingCommand::Read {
             self.read_addrs.lock().unwrap().push(transaction.address());
         }
         self.inner.b_transport(transaction);
-    }
-
-    fn transport_dbg(&self, transaction: &mut BlockingDebug<'_>) -> usize {
-        self.inner.transport_dbg(transaction)
-    }
-
-    fn transport_reset(&self) -> bool {
-        self.inner.transport_reset()
-    }
-
-    fn get_direct_mem_ptr(&self, query: BlockingDirectMemQuery) -> BlockingDirectMemResponse {
-        self.inner.get_direct_mem_ptr(query)
     }
 }
 

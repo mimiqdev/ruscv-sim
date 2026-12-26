@@ -162,7 +162,7 @@ fn vstimecmp_with_htimedelta_wakes_wfi_at_exact_tick() {
         .csr
         .read_as_machine(crate::csr::unprivileged::TIME)
         .unwrap();
-    assert!(mid_time >= 500, "expected time >= 500, got {}", mid_time);
+    assert_eq!(mid_time, 500, "expected time == 500, got {}", mid_time);
     // Next step observes VSTI pending (time 500 + htimedelta 1000 >= 1500) and traps to vstvec.
     let _ = machine.step(false).unwrap();
     let after = machine.inspect().unwrap().hart;

@@ -46,7 +46,7 @@ def main(path, reader):
                     json_new(root/reference,host['value'])
                     host['provenance']['sha256']=digest(read(root,reference))
                 setup['environment']=copy.deepcopy(bad['environment'])
-                raw['environment']=copy.deepcopy(setup)
+                raw['environment']=copy.deepcopy(bad['environment'])
             if coupled:
                 for e in bad['records']:
                     r=e['raw'];f=fixtures[r['fixture']]
@@ -148,6 +148,8 @@ def main(path, reader):
                     value=report['environment']['physical_host']['value'][f]
                     value.update(availability='unavailable',value=None,reason='inspection unavailable in this test');value.pop(n)
                 test(f'unavailable physical host {field}/{nested}',unavailable_missing,True,True)
+    test('non-dict known container value',lambda r:r['environment']['container'].update(availability='known',value=['bad'],reason=None),True,True,expected_error='container observation value must be an object')
+    test('malformed known container metadata',lambda r:r['environment']['container'].update(availability='known',value={'container':'bad','image':{}},reason=None),True,True,expected_error='container/image metadata must be objects')
     def unavailable_host(report):
         report['environment']['physical_host']={'availability':'unavailable','value':None,'reason':'physical host inaccessible to execution namespace','provenance':{'observer':'unprivileged container'}}
     attempt('explicit whole-host unavailability',unavailable_host,True,True,expect_valid=True)
