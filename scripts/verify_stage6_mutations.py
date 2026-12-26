@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""Run debug mutation controls against a committed source tree."""
+"""Run debug mutation controls against a committed source tree.
+
+Writable checkouts keep Cargo output under target unless TMPDIR, TEMP or
+TMP selects a scratch location. Set CARGO_PROFILE_TEST_DEBUG=0 to omit debug
+information from disposable builds, as CI does.
+"""
 
 from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -147,6 +153,27 @@ def run_all(cases: list, jobs: int, run) -> None:
             future.result()
 
 
+@contextmanager
+def mutation_workspace():
+    # Keep the archive outside the checkout so Cargo does not inherit its config.
+    with tempfile.TemporaryDirectory(prefix="ruscv-debug-mutations-") as temporary:
+        work = Path(temporary)
+        target = ROOT / "target"
+        if any(os.environ.get(key) for key in ("TMPDIR", "TEMP", "TMP")):
+            yield work, work / "cargo"
+            return
+        # Only the large, disposable Cargo output needs disk-backed scratch.
+        try:
+            target.mkdir(exist_ok=True)
+            build = tempfile.TemporaryDirectory(prefix="mutations-", dir=target)
+        except OSError:
+            # Read-only checkouts and existing non-directory targets still work.
+            yield work, work / "cargo"
+            return
+        with build as cargo:
+            yield work, Path(cargo)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--unit", action="append")
@@ -184,8 +211,7 @@ def main() -> None:
     print(f"Mutation source: {commit} ({len(cases)} controls)", flush=True)
     if not cases:
         return
-    with tempfile.TemporaryDirectory(prefix="ruscv-debug-mutations-") as temporary:
-        work = Path(temporary)
+    with mutation_workspace() as (work, cargo):
         archive = work / "source.tar"
         with archive.open("wb") as stream:
             subprocess.run(["git", "-C", str(ROOT), "archive", commit], stdout=stream, check=True)
@@ -196,7 +222,7 @@ def main() -> None:
             source.mkdir()
             with tarfile.open(archive) as stream:
                 stream.extractall(source, filter="data")
-            environment = dict(os.environ, CARGO_TARGET_DIR=str(work / f"cargo-{worker}"),
+            environment = dict(os.environ, CARGO_TARGET_DIR=str(cargo / str(worker)),
                                CARGO_TERM_COLOR="never")
             for key in ["RUSCV_S6_DMSTATUS_VERSION", "RUSCV_S6_DATACOUNT"]:
                 environment.pop(key, None)

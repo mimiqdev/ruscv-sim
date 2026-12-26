@@ -913,13 +913,8 @@ fn e3_x0_immutability_atomic_rollback_on_trap_and_reset_across_core_machine_ndmr
         vec![ext_dm],
     )
     .unwrap();
-    let elf_bytes = common::public_elf::elf_with_code(
-        &[wr_acc, enc_addi(0, 0, 0)],
-        0,
-        false,
-        false,
-        0x8000_0000,
-    );
+    let elf_bytes =
+        common::public_elf::elf_with_code(&[wr_acc, enc_addi(0, 0, 0)], 0, false, false, 0x4000);
     sim.load_elf(&elf_bytes).unwrap();
     sim.step().unwrap();
     assert_eq!(sim.read_csr(CSR_ACC).unwrap(), 9);
