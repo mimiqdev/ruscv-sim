@@ -1941,33 +1941,30 @@ fn public_elf_rva23u64_vmv_s_x_vstart_and_mask_perm_overlaps() {
     let mut guest = Vec::<u32>::new();
     let mut fail_branches = Vec::<(usize, u32, u32)>::new();
 
-    let trap_off = 0x200u32;
+    let trap_off = 0x300u32;
     guest.push(enc_auipc(11, 0)); // x11 = BASE
     guest.push(enc_addi(1, 11, trap_off as i32));
     guest.push(enc_csrrw(0, machine::MTVEC, 1));
     guest.push(enc_addi(1, 0, 0x200)); // mstatus.VS = Initial
     guest.push(enc_csrrs(0, machine::MSTATUS, 1));
     guest.push(enc_addi(20, 0, 0));
+    guest.push(enc_addi(25, 0, 0));
     guest.push(enc_addi(10, 0, 4));
     guest.push(enc_vsetvli(0, 10, vtype_bits(false, false, 2, 0))); // SEW=32, LMUL=1, vl=4
 
     // Seed v6[0] = 0x55
     guest.push(enc_addi(3, 0, 0x55));
     guest.push(enc_vmv_s_x(6, 3));
-    // Set mstatus.VS = Clean (0x400), vstart = 1, run vmv.s.x v6, 0x77
+    // 1) Write vstart = 1, 2) set mstatus.VS = Clean (0x400), 3) run vmv.s.x v6, 0x77,
+    // 4) immediately read vstart (== 0) and mstatus.VS (== Dirty), 5) only then read v6[0] (== 0x55).
+    guest.push(enc_addi(1, 0, 1));
+    guest.push(enc_csrrw(0, CSR_VSTART, 1));
     guest.push(enc_addi(1, 0, 0x600));
     guest.push(enc_csrrc(0, machine::MSTATUS, 1));
     guest.push(enc_addi(1, 0, 0x400));
     guest.push(enc_csrrs(0, machine::MSTATUS, 1));
-    guest.push(enc_addi(1, 0, 1));
-    guest.push(enc_csrrw(0, CSR_VSTART, 1));
     guest.push(enc_addi(3, 0, 0x77));
     guest.push(enc_vmv_s_x(6, 3));
-    // Check v6[0] == 0x55, vstart == 0, mstatus.VS == Dirty (3)
-    guest.push(enc_vmv_x_s(4, 6));
-    guest.push(enc_addi(5, 0, 0x55));
-    fail_branches.push((guest.len(), 4, 5));
-    guest.push(0);
     guest.push(enc_csrrs(4, CSR_VSTART, 0));
     guest.push(enc_addi(5, 0, 0));
     fail_branches.push((guest.len(), 4, 5));
@@ -1978,8 +1975,12 @@ fn public_elf_rva23u64_vmv_s_x_vstart_and_mask_perm_overlaps() {
     guest.push(enc_addi(5, 0, 3));
     fail_branches.push((guest.len(), 4, 5));
     guest.push(0);
+    guest.push(enc_vmv_x_s(4, 6));
+    guest.push(enc_addi(5, 0, 0x55));
+    fail_branches.push((guest.len(), 4, 5));
+    guest.push(0);
 
-    // vstart = 0, vl = 0 must leave v6[0] == 0x55 and VS Clean (2) (vsetivli x0, 0, e32, m1)
+    // vstart = 0, vl = 0 must leave VS Clean (2) and v6[0] == 0x55 (vsetivli x0, 0, e32, m1)
     guest.push(
         (0b11 << 30) | ((vtype_bits(false, false, 2, 0) & 0x3FF) << 20) | (0b111 << 12) | 0x57,
     );
@@ -1994,15 +1995,27 @@ fn public_elf_rva23u64_vmv_s_x_vstart_and_mask_perm_overlaps() {
     guest.push(enc_addi(5, 0, 2));
     fail_branches.push((guest.len(), 4, 5));
     guest.push(0);
+    guest.push(enc_vmv_x_s(4, 6));
+    guest.push(enc_addi(5, 0, 0x55));
+    fail_branches.push((guest.len(), 4, 5));
+    guest.push(0);
+
+    let mut emit_expect_trap = |guest: &mut Vec<u32>, insn: u32| {
+        guest.push(enc_auipc(25, 0)); // x25 = PC of this auipc
+        guest.push(enc_addi(25, 25, 8)); // x25 = exact PC of faulting insn
+        guest.push(insn);
+        fail_branches.push((guest.len(), 25, 0)); // missed trap leaves x25 != 0
+        guest.push(0);
+    };
 
     // Positive + negative overlap checks at SEW=32, LMUL=2 then SEW=16, LMUL=1
     guest.push(enc_vsetvli(0, 10, vtype_bits(false, false, 2, 1)));
-    guest.push(enc_vrgatherei16_vv(8, 4, 4, true)); // trap #1
+    emit_expect_trap(&mut guest, enc_vrgatherei16_vv(8, 4, 4, true)); // trap #1
     guest.push(enc_vsetvli(0, 10, vtype_bits(false, false, 1, 0)));
-    guest.push(enc_vwredsum(8, 4, 4, true)); // trap #2
-    guest.push(enc_vcompress(8, 4, 4)); // trap #3
-    guest.push(enc_vslideup_vi(8, 0, 1, false)); // trap #4
-    guest.push(enc_vredsum(8, 0, 4, false)); // trap #5
+    emit_expect_trap(&mut guest, enc_vwredsum(8, 4, 4, true)); // trap #2
+    emit_expect_trap(&mut guest, enc_vcompress(8, 4, 4)); // trap #3
+    emit_expect_trap(&mut guest, enc_vslideup_vi(8, 0, 1, false)); // trap #4
+    emit_expect_trap(&mut guest, enc_vredsum(8, 0, 4, false)); // trap #5
     guest.push(enc_vcpop(4, 0, false)); // legal!
     guest.push(enc_vrgatherei16_vv(8, 4, 4, true)); // legal at SEW=16!
 
@@ -2030,14 +2043,33 @@ fn public_elf_rva23u64_vmv_s_x_vstart_and_mask_perm_overlaps() {
 
     assert!(guest.len() * 4 <= trap_off as usize);
     guest.resize((trap_off / 4) as usize, 0x0000_0013);
+    // Handler: require mcause == 2 (else tohost = 5) and mepc == x25 (else tohost = 7).
     guest.push(enc_csrrs(22, machine::MCAUSE, 0));
     guest.push(enc_addi(23, 0, 2));
-    guest.push(enc_bne(22, 23, 8));
-    guest.push(enc_addi(20, 20, 1));
+    let br_bad_cause = guest.len();
+    guest.push(0);
     guest.push(enc_csrrs(24, machine::MEPC, 0));
+    let br_bad_mepc = guest.len();
+    guest.push(0);
+    guest.push(enc_addi(25, 0, 0));
+    guest.push(enc_addi(20, 20, 1));
     guest.push(enc_addi(24, 24, 4));
     guest.push(enc_csrrw(0, machine::MEPC, 24));
     guest.push(0x3020_0073); // mret
+    let bad_cause_idx = guest.len();
+    guest.push(enc_lui(24, 1));
+    guest.push(0x0185_8C33); // add x24, x11, x24
+    guest.push(enc_addi(23, 0, 5));
+    guest.push(enc_sd(23, 24, 0));
+    guest.push(enc_jal(0, 0));
+    let bad_mepc_idx = guest.len();
+    guest.push(enc_lui(24, 1));
+    guest.push(0x0185_8C33); // add x24, x11, x24
+    guest.push(enc_addi(23, 0, 7));
+    guest.push(enc_sd(23, 24, 0));
+    guest.push(enc_jal(0, 0));
+    guest[br_bad_cause] = enc_bne(22, 23, ((bad_cause_idx as i32) - (br_bad_cause as i32)) * 4);
+    guest[br_bad_mepc] = enc_bne(24, 25, ((bad_mepc_idx as i32) - (br_bad_mepc as i32)) * 4);
 
     let elf_bytes = common::public_elf::elf_with_signature(
         &guest,
@@ -2057,6 +2089,24 @@ fn public_elf_rva23u64_vmv_s_x_vstart_and_mask_perm_overlaps() {
     assert_eq!(
         res.exit_code, 0,
         "public ELF RVA23U64 vmv.s.x/mask_perm overlap guest must pass"
+    );
+
+    let target_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    let tmp = tempfile::tempdir_in(target_dir).unwrap();
+    let elf_path = tmp.path().join("vmv_s_x_mask_perm.elf");
+    std::fs::write(&elf_path, &elf_bytes).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ruscv-sim"))
+        .arg("run")
+        .arg(&elf_path)
+        .args(["--isa", "rva23u64"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "CLI `--isa rva23u64` vmv.s.x/mask_perm guest failed: {:?}\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
     );
 }
 

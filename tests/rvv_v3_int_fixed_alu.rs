@@ -2410,33 +2410,43 @@ fn public_elf_rva23u64_int_alu_multi_eew_source_overlaps_trap() {
             | 0x6F
     };
     let mut guest = Vec::<u32>::new();
-    let mut fail_branches = Vec::<usize>::new();
+    let mut fail_branches = Vec::<(usize, u32, u32)>::new();
 
-    // Trap handler at BASE + 0x200 counts IllegalInstruction traps in x20 and skips 4 bytes.
-    let trap_off = 0x200u32;
+    // Trap handler at BASE + 0x300 enforces exact mcause == 2 and mepc == x25,
+    // clears x25 = 0, increments x20, and advances mepc by 4.
+    let trap_off = 0x300u32;
     guest.push(enc_auipc(11, 0)); // x11 = BASE
     guest.push(enc_addi(1, 11, trap_off as i32));
     guest.push(enc_csrrw(0, machine::MTVEC, 1));
     guest.push(enc_addi(1, 0, 0x200)); // mstatus.VS = Initial
     guest.push(enc_csrrs(0, machine::MSTATUS, 1));
     guest.push(enc_addi(20, 0, 0));
+    guest.push(enc_addi(25, 0, 0));
     guest.push(enc_addi(10, 0, 4));
+
+    let mut emit_expect_trap = |guest: &mut Vec<u32>, insn: u32| {
+        guest.push(enc_auipc(25, 0)); // x25 = PC of this auipc
+        guest.push(enc_addi(25, 25, 8)); // x25 = exact PC of faulting insn
+        guest.push(insn);
+        fail_branches.push((guest.len(), 25, 0)); // missed trap leaves x25 != 0
+        guest.push(0);
+    };
 
     // SEW=32, LMUL=1
     guest.push(enc_vsetvli(0, 10, vtype_bits(false, false, 2, 0)));
-    guest.push(enc_opv(0x35, true, 4, 5, OPMVV, 8)); // vwadd.wv v8, v4, v5 (trap #1)
-    guest.push(enc_opv(0x00, false, 0, 2, OPIVV, 4)); // vadd.vv v4, v0, v2, v0.t (trap #2)
-    guest.push(enc_opv(0x18, false, 0, 4, OPIVV, 2)); // vmseq.vv v2, v0, v4, v0.t (trap #3)
+    emit_expect_trap(&mut guest, enc_opv(0x35, true, 4, 5, OPMVV, 8)); // vwadd.wv v8, v4, v5 (trap #1)
+    emit_expect_trap(&mut guest, enc_opv(0x00, false, 0, 2, OPIVV, 4)); // vadd.vv v4, v0, v2, v0.t (trap #2)
+    emit_expect_trap(&mut guest, enc_opv(0x18, false, 0, 4, OPIVV, 2)); // vmseq.vv v2, v0, v4, v0.t (trap #3)
     guest.push(enc_opv(0x18, false, 2, 4, OPIVV, 0)); // vmseq.vv v0, v2, v4, v0.t (legal!)
 
     // SEW=16, LMUL=1
     guest.push(enc_vsetvli(0, 10, vtype_bits(false, false, 1, 0)));
-    guest.push(enc_opv(0x2C, true, 4, 5, OPIVV, 8)); // vnsrl.wv v8, v4, v5 (trap #4)
-    guest.push(enc_opv(0x3D, true, 5, 6, OPMVV, 4)); // vwmacc.vv v4, v5, v6 (trap #5)
+    emit_expect_trap(&mut guest, enc_opv(0x2C, true, 4, 5, OPIVV, 8)); // vnsrl.wv v8, v4, v5 (trap #4)
+    emit_expect_trap(&mut guest, enc_opv(0x3D, true, 5, 6, OPMVV, 4)); // vwmacc.vv v4, v5, v6 (trap #5)
 
     // Expect exactly 5 IllegalInstruction traps
     guest.push(enc_addi(21, 0, 5));
-    fail_branches.push(guest.len());
+    fail_branches.push((guest.len(), 20, 21));
     guest.push(0);
 
     // Pass: write 1 to TOHOST
@@ -2454,22 +2464,40 @@ fn public_elf_rva23u64_int_alu_multi_eew_source_overlaps_trap() {
     guest.push(enc_sd(15, 14, 0));
     guest.push(enc_jal(0, 0));
 
-    for idx in fail_branches {
+    for (idx, r1, r2) in fail_branches {
         let disp = ((fail_idx as i32) - (idx as i32)) * 4;
-        guest[idx] = enc_bne(20, 21, disp);
+        guest[idx] = enc_bne(r1, r2, disp);
     }
 
     assert!(guest.len() * 4 <= trap_off as usize);
     guest.resize((trap_off / 4) as usize, 0x0000_0013);
-    // Handler: if mcause != 2 skip count; mepc += 4; mret
+    // Handler: require mcause == 2 (else tohost = 5) and mepc == x25 (else tohost = 7).
     guest.push(enc_csrrs(22, machine::MCAUSE, 0));
     guest.push(enc_addi(23, 0, 2));
-    guest.push(enc_bne(22, 23, 8));
-    guest.push(enc_addi(20, 20, 1));
+    let br_bad_cause = guest.len();
+    guest.push(0);
     guest.push(enc_csrrs(24, machine::MEPC, 0));
+    let br_bad_mepc = guest.len();
+    guest.push(0);
+    guest.push(enc_addi(25, 0, 0));
+    guest.push(enc_addi(20, 20, 1));
     guest.push(enc_addi(24, 24, 4));
     guest.push(enc_csrrw(0, machine::MEPC, 24));
     guest.push(0x3020_0073); // mret
+    let bad_cause_idx = guest.len();
+    guest.push(enc_lui(24, 1));
+    guest.push(0x0185_8C33); // add x24, x11, x24
+    guest.push(enc_addi(23, 0, 5));
+    guest.push(enc_sd(23, 24, 0));
+    guest.push(enc_jal(0, 0));
+    let bad_mepc_idx = guest.len();
+    guest.push(enc_lui(24, 1));
+    guest.push(0x0185_8C33); // add x24, x11, x24
+    guest.push(enc_addi(23, 0, 7));
+    guest.push(enc_sd(23, 24, 0));
+    guest.push(enc_jal(0, 0));
+    guest[br_bad_cause] = enc_bne(22, 23, ((bad_cause_idx as i32) - (br_bad_cause as i32)) * 4);
+    guest[br_bad_mepc] = enc_bne(24, 25, ((bad_mepc_idx as i32) - (br_bad_mepc as i32)) * 4);
 
     let elf_bytes = common::public_elf::elf_with_signature(
         &guest,
@@ -2489,5 +2517,23 @@ fn public_elf_rva23u64_int_alu_multi_eew_source_overlaps_trap() {
     assert_eq!(
         res.exit_code, 0,
         "public ELF RVA23U64 int_alu multi-EEW overlap guest must pass"
+    );
+
+    let target_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    let tmp = tempfile::tempdir_in(target_dir).unwrap();
+    let elf_path = tmp.path().join("int_alu_overlap.elf");
+    std::fs::write(&elf_path, &elf_bytes).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ruscv-sim"))
+        .arg("run")
+        .arg(&elf_path)
+        .args(["--isa", "rva23u64"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "CLI `--isa rva23u64` int_alu overlap guest failed: {:?}\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
     );
 }

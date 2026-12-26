@@ -2012,18 +2012,15 @@ fn public_elf_rva23u64_vfmv_s_f_vstart_semantics() {
     // Seed v4[0] = 1.0f
     guest.push(enc_opv(0x10, true, 0, 1, FUNCT3_OPFVF, 4));
 
-    // Case 1: vstart = 1, vl = 4, VS = Clean -> vfmv.s.f v4, f2 must NOT overwrite, resets vstart=0, dirties VS
+    // Case 1: 1) write vstart = 1 (vl = 4), 2) set VS = Clean (0x400), 3) run vfmv.s.f v4, f2,
+    // 4) immediately read vstart (== 0) and mstatus.VS (== Dirty), 5) only then read v4[0] (== 1.0f).
+    guest.push(enc_addi(1, 0, 1));
+    guest.push(enc_csrrw(0, CSR_VSTART, 1));
     guest.push(enc_addi(1, 0, 0x600));
     guest.push(enc_csrrc(0, machine::MSTATUS, 1));
     guest.push(enc_addi(1, 0, 0x400));
     guest.push(enc_csrrs(0, machine::MSTATUS, 1));
-    guest.push(enc_addi(1, 0, 1));
-    guest.push(enc_csrrw(0, CSR_VSTART, 1));
     guest.push(enc_opv(0x10, true, 0, 2, FUNCT3_OPFVF, 4));
-    guest.push(enc_opv(0x10, true, 4, 0, FUNCT3_OPFVV, 4)); // f4 = v4[0]
-    guest.push(enc_fmv_x_w(6, 4));
-    fail_branches.push((guest.len(), 6, 3));
-    guest.push(0);
     guest.push(enc_csrrs(6, CSR_VSTART, 0));
     guest.push(enc_addi(7, 0, 0));
     fail_branches.push((guest.len(), 6, 7));
@@ -2033,6 +2030,10 @@ fn public_elf_rva23u64_vfmv_s_f_vstart_semantics() {
     guest.push(enc_andi(6, 6, 3));
     guest.push(enc_addi(7, 0, 3));
     fail_branches.push((guest.len(), 6, 7));
+    guest.push(0);
+    guest.push(enc_opv(0x10, true, 4, 0, FUNCT3_OPFVV, 4)); // f4 = v4[0]
+    guest.push(enc_fmv_x_w(6, 4));
+    fail_branches.push((guest.len(), 6, 3));
     guest.push(0);
 
     // Case 2: vstart = 0, vl = 0, VS = Clean -> vfmv.s.f v4, f3 leaves v4[0] = 1.0f and VS Clean (2)
@@ -2097,5 +2098,23 @@ fn public_elf_rva23u64_vfmv_s_f_vstart_semantics() {
     assert_eq!(
         res.exit_code, 0,
         "public ELF RVA23U64 vfmv.s.f vstart guest must pass"
+    );
+
+    let target_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    let tmp = tempfile::tempdir_in(target_dir).unwrap();
+    let elf_path = tmp.path().join("vfmv_s_f_vstart.elf");
+    std::fs::write(&elf_path, &elf_bytes).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ruscv-sim"))
+        .arg("run")
+        .arg(&elf_path)
+        .args(["--isa", "rva23u64"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "CLI `--isa rva23u64` vfmv.s.f vstart guest failed: {:?}\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
     );
 }
