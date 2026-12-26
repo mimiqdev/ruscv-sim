@@ -1122,3 +1122,312 @@ fn public_elf_aliased_vs_and_gstage_leaf_pte_ad_update_succeeds_native_and_tlm()
         );
     }
 }
+
+#[test]
+fn public_elf_hfence_gvma_2m_superpage_backing_vs_pt_fast_and_step_parity() {
+    use ruscv_sim::executor::load_and_run_image_with_config_and_stats;
+    use std::path::PathBuf;
+
+    const MEM_SIZE: usize = 0x60_0000; // 6 MiB: 0x8000_0000..0x8060_0000
+    const G_ROOT: u64 = BASE + 0x1_0000;
+    const G_L1: u64 = BASE + 0x1_4000;
+    const DATA_OLD: u64 = BASE + 0x2_0000;
+    const DATA_NEW: u64 = BASE + 0x2_1000;
+    const DATA_OLD_VAL: u64 = 0x1111_2222_3333_4444;
+    const DATA_NEW_VAL: u64 = 0x5555_6666_7777_8888;
+    const VS_ROOT: u64 = BASE + 0x20_4000;
+    const VS_L1: u64 = BASE + 0x20_5000;
+    const VS_L0: u64 = BASE + 0x20_6000;
+    const VS_ROOT_ALT: u64 = BASE + 0x40_4000;
+    const VS_L1_ALT: u64 = BASE + 0x40_5000;
+    const VS_L0_ALT: u64 = BASE + 0x40_6000;
+
+    let build_elf = |fence_gpa: u64, do_remap: bool| -> Arc<LoadImage> {
+        let pte_br = 0x01u64;
+        let pte_rwxu = 0xDFu64; // V|R|W|X|U|A|D
+        let pte_rwu = 0xD7u64; // V|R|W|U|A|D
+        let pte_rx = 0xCBu64; // V|R|X|A|D
+        let pte_rw = 0xC7u64; // V|R|W|A|D
+
+        let mut code = Vec::new();
+        code.push(jal(0, 0)); // [0] jump to main
+
+        // M-mode trap handler (no memory writes until halt).
+        // Phase x28 == 0: VS ecall after warming -> mret into HS hs_fence.
+        // Phase x28 == 1: VS ecall after post-fence check -> halt success.
+        let m_trap_idx = code.len();
+        code.push(csrr(20, machine::MCAUSE));
+        code.push(addi(21, 0, 10)); // EnvironmentCallFromVSMode
+        let is_vs_ecall = code.len();
+        code.push(beq(20, 21, 0));
+        // Unexpected trap: halt with (mcause << 1) | 1.
+        code.push(slli(20, 20, 1));
+        code.push(ori(20, 20, 1));
+        push_li64(&mut code, 30, TOHOST);
+        code.push(sd(20, 30, 0));
+        code.push(jal(0, 0));
+
+        patch_branch_here(&mut code, is_vs_ecall, beq);
+        let is_phase1 = code.len();
+        code.push(bne(28, 0, 0));
+        // Phase 0 -> enter HS at hs_fence (MPP=S, MPV=0).
+        code.push(addi(28, 0, 1));
+        push_li64(&mut code, 5, 1 << 11);
+        code.push(csrw(machine::MSTATUS, 5));
+        let set_mepc_hs = code.len();
+        code.push(addi(0, 0, 0));
+        code.push(addi(0, 0, 0));
+        code.push(csrw(machine::MEPC, 5));
+        code.push(mret());
+
+        // Phase 1 -> all checks passed.
+        patch_branch_here(&mut code, is_phase1, bne);
+        push_halt_tohost(&mut code, 1);
+
+        // HS fence trampoline (runs in V=0, S-mode with Bare satp).
+        let hs_fence_addr = BASE + (code.len() as u64) * 4;
+        if do_remap {
+            push_write_pte(
+                &mut code,
+                5,
+                6,
+                G_L1 + 8,
+                (((BASE + 0x40_0000) >> 12) << 10) | pte_rwu,
+            );
+        }
+        code.push(hfence_gvma(27, 29)); // x27 = fence_gpa >> 2, x29 = VMID(1)
+        push_li64(&mut code, 5, hstatus::SPV | hstatus::SPVP);
+        code.push(csrw(hypervisor::HSTATUS, 5));
+        push_li64(&mut code, 5, mstatus::SPP);
+        code.push(csrw(supervisor::SSTATUS, 5));
+        let set_sepc_check = code.len();
+        code.push(addi(0, 0, 0));
+        code.push(addi(0, 0, 0));
+        code.push(csrw(supervisor::SEPC, 5));
+        code.push(sret());
+
+        // VS warm loop: 16 loads from VA 0x1_0000 checking DATA_OLD_VAL.
+        let vs_warm_addr = BASE + (code.len() as u64) * 4;
+        code.push(addi(12, 0, 16));
+        let warm_loop = code.len();
+        code.push(ld(11, 10, 0));
+        let warm_ok = code.len();
+        code.push(beq(11, 13, 0));
+        push_halt_tohost(&mut code, 3);
+        patch_branch_here(&mut code, warm_ok, beq);
+        code.push(addi(12, 12, -1));
+        let warm_back = ((warm_loop as isize - code.len() as isize) * 4) as i32;
+        code.push(bne(12, 0, warm_back));
+        code.push(ecall());
+
+        // VS post-fence loop: 16 loads from VA 0x1_0000 checking x26 (expected value).
+        let vs_check_addr = BASE + (code.len() as u64) * 4;
+        code.push(addi(12, 0, 16));
+        let check_loop = code.len();
+        code.push(ld(11, 10, 0));
+        let check_ok = code.len();
+        code.push(beq(11, 26, 0));
+        push_halt_tohost(&mut code, 5);
+        patch_branch_here(&mut code, check_ok, beq);
+        code.push(addi(12, 12, -1));
+        let check_back = ((check_loop as isize - code.len() as isize) * 4) as i32;
+        code.push(bne(12, 0, check_back));
+        code.push(ecall());
+
+        // Patch the 2-instruction `auipc` + `addi` PC-relative address loads (avoids RV64 sign-extension).
+        let patch_pc_rel = |buf: &mut [u32], idx: usize, target_addr: u64| {
+            let pc = BASE + (idx as u64) * 4;
+            let delta = (target_addr as i64 - pc as i64) as i32;
+            buf[idx] = elf::auipc(5, 0);
+            buf[idx + 1] = addi(5, 5, delta);
+        };
+        patch_pc_rel(&mut code, set_mepc_hs, hs_fence_addr);
+        patch_pc_rel(&mut code, set_sepc_check, vs_check_addr);
+
+        // Main setup in M-mode.
+        patch_jal_here(&mut code, 0, 0);
+        push_li64(&mut code, 5, u64::MAX);
+        code.push(csrw(machine::PMPADDR0, 5));
+        code.push(addi(5, 0, 0x1F));
+        code.push(csrw(machine::PMPCFG0, 5));
+        push_li64(&mut code, 5, BASE + (m_trap_idx as u64) * 4);
+        code.push(csrw(machine::MTVEC, 5));
+
+        push_write_pte(&mut code, 5, 6, DATA_OLD, DATA_OLD_VAL);
+        push_write_pte(&mut code, 5, 6, DATA_NEW, DATA_NEW_VAL);
+
+        // G-stage Sv39x4:
+        // - G_ROOT[2] -> G_L1
+        // - G_L1[0]   -> 2 MiB leaf BASE (code + DATA_OLD + DATA_NEW)
+        // - G_L1[1]   -> 2 MiB leaf BASE + 0x20_0000 (primary VS PT pages)
+        // - G_L1[2]   -> 2 MiB leaf BASE + 0x40_0000 (alternate VS PT pages / unrelated GPA)
+        push_write_pte(
+            &mut code,
+            5,
+            6,
+            G_ROOT + 2 * 8,
+            ((G_L1 >> 12) << 10) | pte_br,
+        );
+        push_write_pte(&mut code, 5, 6, G_L1, ((BASE >> 12) << 10) | pte_rwxu);
+        push_write_pte(
+            &mut code,
+            5,
+            6,
+            G_L1 + 8,
+            (((BASE + 0x20_0000) >> 12) << 10) | pte_rwu,
+        );
+        push_write_pte(
+            &mut code,
+            5,
+            6,
+            G_L1 + 2 * 8,
+            (((BASE + 0x40_0000) >> 12) << 10) | pte_rwu,
+        );
+
+        // Primary VS tree (inside 2 MiB G_L1[1] at 0x8020_4000..0x8020_6000).
+        push_write_pte(
+            &mut code,
+            5,
+            6,
+            VS_ROOT + 2 * 8,
+            ((BASE >> 12) << 10) | pte_rx,
+        );
+        push_write_pte(&mut code, 5, 6, VS_ROOT, ((VS_L1 >> 12) << 10) | pte_br);
+        push_write_pte(&mut code, 5, 6, VS_L1, ((VS_L0 >> 12) << 10) | pte_br);
+        push_write_pte(
+            &mut code,
+            5,
+            6,
+            VS_L0 + 16 * 8,
+            ((DATA_OLD >> 12) << 10) | pte_rw,
+        );
+
+        // Alternate VS tree (at HPA 0x8040_4000..0x8040_6000; branch GPAs still 0x8020_5000/6000).
+        push_write_pte(
+            &mut code,
+            5,
+            6,
+            VS_ROOT_ALT + 2 * 8,
+            ((BASE >> 12) << 10) | pte_rx,
+        );
+        push_write_pte(&mut code, 5, 6, VS_ROOT_ALT, ((VS_L1 >> 12) << 10) | pte_br);
+        push_write_pte(&mut code, 5, 6, VS_L1_ALT, ((VS_L0 >> 12) << 10) | pte_br);
+        push_write_pte(
+            &mut code,
+            5,
+            6,
+            VS_L0_ALT + 16 * 8,
+            ((DATA_NEW >> 12) << 10) | pte_rw,
+        );
+
+        push_li64(&mut code, 5, (8u64 << 60) | (1u64 << 44) | (G_ROOT >> 12));
+        code.push(csrw(hypervisor::HGATP, 5));
+        push_li64(&mut code, 5, (8u64 << 60) | (VS_ROOT >> 12));
+        code.push(csrw(virtualization::VSATP, 5));
+        code.push(hfence_gvma(0, 0));
+        code.push(hfence_vvma(0, 0));
+
+        // Seed register-only state so no RAM writes occur during warm -> fence -> check.
+        push_li64(&mut code, 10, 0x1_0000);
+        push_li64(&mut code, 13, DATA_OLD_VAL);
+        push_li64(
+            &mut code,
+            26,
+            if do_remap { DATA_NEW_VAL } else { DATA_OLD_VAL },
+        );
+        push_li64(&mut code, 27, fence_gpa >> 2);
+        code.push(addi(28, 0, 0));
+        code.push(addi(29, 0, 1));
+
+        // Enter VS-mode (MPP=S, MPV=1) at vs_warm_addr.
+        push_li64(&mut code, 5, mstatus::MPV | (1 << 11));
+        code.push(csrw(machine::MSTATUS, 5));
+        push_li64(&mut code, 5, vs_warm_addr);
+        code.push(csrw(machine::MEPC, 5));
+        code.push(mret());
+
+        let elf_bytes = elf::elf_with_placement(&code, 0, BASE, Some(TOHOST), MEM_SIZE);
+        Arc::new(LoadImage::parse(&elf_bytes).unwrap())
+    };
+
+    let stats_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let run_case =
+        |label: &str, image: Arc<LoadImage>, verbose: bool| -> (u64, serde_json::Value) {
+            let stats_path = stats_dir.join(format!(
+                "pr_b1_hfence_{label}_{}_{}.json",
+                if verbose { "step" } else { "fast" },
+                std::process::id()
+            ));
+            let mut cfg = MachineConfig::new(PlatformKind::Native);
+            cfg.isa = IsaProfile::Rva23S64;
+            cfg.verbose = verbose;
+            let res = load_and_run_image_with_config_and_stats(
+                image,
+                cfg,
+                Some(100_000),
+                None,
+                None,
+                verbose,
+                None,
+                None,
+                Some(stats_path.clone()),
+            )
+            .unwrap();
+            assert_eq!(res.exit_code, 0, "{label} verbose={verbose} failed");
+            let stats: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&stats_path).unwrap()).unwrap();
+            let _ = std::fs::remove_file(&stats_path);
+            (res.cycles, stats)
+        };
+
+    // 1. No-write comparison: isolates HFENCE.GVMA miss-delta evidence so PT-write snooping
+    //    cannot mask a missed invalidation.
+    let target_img = build_elf(0x8020_0000, false);
+    let unrelated_img = build_elf(0x8040_0000, false);
+    let (target_fast_cyc, target_fast_stats) = run_case("target_2m", target_img.clone(), false);
+    let (target_step_cyc, target_step_stats) = run_case("target_2m", target_img, true);
+    let (unrel_fast_cyc, unrel_fast_stats) = run_case("unrelated_2m", unrelated_img.clone(), false);
+    let (unrel_step_cyc, unrel_step_stats) = run_case("unrelated_2m", unrelated_img, true);
+    assert_eq!(target_fast_cyc, target_step_cyc);
+    assert_eq!(unrel_fast_cyc, unrel_step_cyc);
+    assert!(
+        target_fast_stats["execution"]["fast_retired_instructions_v1"]
+            .as_u64()
+            .unwrap()
+            > 0,
+        "expected V=1 fast-path retirements on rva23s64"
+    );
+    let target_fast_misses = target_fast_stats["tlb"]["software_tlb_misses"]
+        .as_u64()
+        .unwrap();
+    let unrel_fast_misses = unrel_fast_stats["tlb"]["software_tlb_misses"]
+        .as_u64()
+        .unwrap();
+    let target_step_misses = target_step_stats["tlb"]["software_tlb_misses"]
+        .as_u64()
+        .unwrap();
+    let unrel_step_misses = unrel_step_stats["tlb"]["software_tlb_misses"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        target_fast_misses > unrel_fast_misses,
+        "fast path: hfence.gvma(0x8020_0000) misses ({target_fast_misses}) must exceed unrelated 0x8040_0000 misses ({unrel_fast_misses})"
+    );
+    assert!(
+        target_step_misses > unrel_step_misses,
+        "single-step: hfence.gvma(0x8020_0000) misses ({target_step_misses}) must exceed unrelated 0x8040_0000 misses ({unrel_step_misses})"
+    );
+
+    // 2. End-to-end 2 MiB G-stage superpage remap + HFENCE.GVMA(0x8020_0000): proves
+    //    post-remap value and cycle parity across fast-path and single-step.
+    let remap_img = build_elf(0x8020_0000, true);
+    let (remap_fast_cyc, remap_fast_stats) = run_case("remap_2m", remap_img.clone(), false);
+    let (remap_step_cyc, _) = run_case("remap_2m", remap_img, true);
+    assert_eq!(remap_fast_cyc, remap_step_cyc);
+    assert!(
+        remap_fast_stats["execution"]["fast_retired_instructions_v1"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+}

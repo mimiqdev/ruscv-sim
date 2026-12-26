@@ -3500,3 +3500,48 @@ fn lowering_max_paging_mode_sanitizes_satp_and_caps_paging_mode() {
         PagingMode::Bare
     );
 }
+
+#[test]
+fn gpa_tracking_matches_per_level_vs_pt_g_page_shifts() {
+    let tracking = GpaTracking {
+        gpa_vpn: 0x90000,
+        g_page_shift: 12,
+        vs_pt_gpa_vpns: [
+            (0x8020_5000 >> 12) & superpage_vpn_mask(21),
+            (0x8041_5000 >> 12) & superpage_vpn_mask(16),
+            (0x0060_5000 >> 12) & superpage_vpn_mask(30),
+            0x8050_2000 >> 12,
+            0x8050_3000 >> 12,
+        ],
+        vs_pt_g_page_shifts: [21, 16, 30, 12, 0],
+        vs_pt_gpa_count: 5,
+    };
+
+    // 2 MiB entry (0x8020_0000..0x803F_FFFF)
+    assert!(tracking.matches_gpa(0x8020_0000));
+    assert!(tracking.matches_gpa(0x8020_1000));
+    assert!(tracking.matches_gpa(0x803F_F000));
+    assert!(!tracking.matches_gpa(0x801F_F000));
+    assert!(!tracking.matches_gpa(0x8040_0000));
+
+    // 64 KiB SvNapot entry (0x8041_0000..0x8041_FFFF)
+    assert!(tracking.matches_gpa(0x8041_0000));
+    assert!(tracking.matches_gpa(0x8041_F000));
+    assert!(!tracking.matches_gpa(0x8040_F000));
+    assert!(!tracking.matches_gpa(0x8042_0000));
+
+    // 1 GiB entry (0x0000_0000..0x3FFF_FFFF)
+    assert!(tracking.matches_gpa(0x0000_0000));
+    assert!(tracking.matches_gpa(0x3FFF_F000));
+    assert!(!tracking.matches_gpa(0x4000_0000));
+
+    // 4 KiB (shift=12) and Bare-shift (shift=0) require exact 4 KiB VPN match.
+    assert!(tracking.matches_gpa(0x8050_2000));
+    assert!(!tracking.matches_gpa(0x8050_1000));
+    assert!(tracking.matches_gpa(0x8050_3000));
+    assert!(!tracking.matches_gpa(0x8050_4000));
+
+    // Data leaf GPA (0x9000_0000) still matches exactly.
+    assert!(tracking.matches_gpa(0x9000_0000));
+    assert!(!tracking.matches_gpa(0x9000_1000));
+}
