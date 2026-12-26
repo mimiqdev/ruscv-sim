@@ -1621,8 +1621,7 @@ The current repository evidence that motivates this contract includes:
 - Physical/MMU access paths and translation-stage effects:
   [`src/memory/mod.rs`](../../../src/memory/mod.rs),
   [`src/mmu/mod.rs`](../../../src/mmu/mod.rs),
-  [`src/mmu/pte.rs`](../../../src/mmu/pte.rs), and
-  [`src/mmu/sv39.rs`](../../../src/mmu/sv39.rs) (standalone legacy translator/tlb/physical submodules existed when accepted and were removed in P1-4).
+  [`src/mmu/pte.rs`](../../../src/mmu/pte.rs) (standalone legacy translator/tlb/physical submodules existed when accepted and were removed in P1-4; legacy src/mmu/sv39.rs was later removed as unused).
 - Existing Platform/peripheral vocabulary:
   [`src/peripherals/clint.rs`](../../../src/peripherals/clint.rs),
   [`src/peripherals/plic.rs`](../../../src/peripherals/plic.rs), and

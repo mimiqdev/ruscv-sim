@@ -14,16 +14,97 @@ use crate::physical::{
     AtomicAccessKind, AtomicBackendResult, AtomicRequest, AtomicResponse, PhysicalAccessKind,
     PhysicalBackendError, PhysicalResponseBytes, PhysicalTargetRejectionReason, PhysicalWidth,
 };
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::bus::{
-    SYSCON_FINISHER_FAIL, SYSCON_FINISHER_PASS, SYSCON_FINISHER_RESET, SYSTEM_BUS_CLINT_SIZE,
-    SYSTEM_BUS_HTIF_SIZE, SYSTEM_BUS_PLIC_SIZE, SYSTEM_BUS_UART_WINDOW, SYSTEM_BUS_VIRTIO_BLK_SIZE,
+    SYSCON_FINISHER_FAIL, SYSCON_FINISHER_PASS, SYSCON_FINISHER_RESET, SYSTEM_BUS_HTIF_SIZE,
+    SYSTEM_BUS_UART_WINDOW, SYSTEM_BUS_VIRTIO_BLK_SIZE,
 };
 use super::device::{BusAccessContext, DmaPort, MmioDevice, ResetKind};
 use super::PlatformEvent;
 use crate::snapshot::{SnapshotError, SnapshotReader, SnapshotSection, SnapshotWriter};
+
+fn check_fetch(access: PhysicalAccessKind, device: &str) -> Result<(), PhysicalBackendError> {
+    if access == PhysicalAccessKind::Fetch {
+        return Err(PhysicalBackendError::target(
+            PhysicalTargetRejectionReason::UnsupportedCategory,
+            format!("{device} does not support instruction fetches"),
+        ));
+    }
+    Ok(())
+}
+
+fn check_mmio_access(
+    offset: u64,
+    width: PhysicalWidth,
+    allowed_widths: &[PhysicalWidth],
+    exact_zero: bool,
+    width_msg: &'static str,
+    offset_reason: PhysicalTargetRejectionReason,
+    offset_msg: &'static str,
+) -> Result<usize, PhysicalBackendError> {
+    if !allowed_widths.contains(&width) {
+        return Err(PhysicalBackendError::target(
+            PhysicalTargetRejectionReason::UnsupportedWidth,
+            width_msg,
+        ));
+    }
+    let w = width.bytes();
+    let bad_offset = if exact_zero {
+        offset != 0
+    } else {
+        !offset.is_multiple_of(w as u64)
+    };
+    if bad_offset {
+        return Err(PhysicalBackendError::target(offset_reason, offset_msg));
+    }
+    Ok(w)
+}
+
+enum VirtioAccess {
+    Config(usize),
+    Control,
+    Beyond,
+}
+
+fn classify_virtio_access(
+    offset: u64,
+    width: PhysicalWidth,
+) -> Result<VirtioAccess, PhysicalBackendError> {
+    let config_base = crate::peripherals::virtio_blk::reg_offset::CONFIG_BASE;
+    let config_end = crate::peripherals::virtio_blk::reg_offset::CONFIG_END;
+    if (config_base..config_end).contains(&offset) {
+        let w = width.bytes();
+        if !offset.is_multiple_of(w as u64) {
+            return Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::TargetError,
+                "virtio-blk config access is not naturally aligned",
+            ));
+        }
+        if offset + (w as u64) > config_end {
+            return Err(PhysicalBackendError::target(
+                PhysicalTargetRejectionReason::Unmapped,
+                "virtio-blk config access crosses config space boundary",
+            ));
+        }
+        return Ok(VirtioAccess::Config(w));
+    }
+    check_mmio_access(
+        offset,
+        width,
+        &[PhysicalWidth::Word],
+        false,
+        "virtio-blk control accesses are 4-byte words",
+        PhysicalTargetRejectionReason::TargetError,
+        "virtio-blk control access is not 4-byte aligned",
+    )?;
+    Ok(if offset >= config_end {
+        VirtioAccess::Beyond
+    } else {
+        VirtioAccess::Control
+    })
+}
 
 /// SiFive Test Finisher (`sifive,test1`) syscon adapter.
 pub(crate) struct TestSysconDevice {
@@ -60,24 +141,16 @@ impl MmioDevice for TestSysconDevice {
         access: PhysicalAccessKind,
         _ctx: &mut BusAccessContext<'_>,
     ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
-        if access == PhysicalAccessKind::Fetch {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::UnsupportedCategory,
-                "syscon does not support instruction fetches",
-            ));
-        }
-        if width != PhysicalWidth::Word {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::UnsupportedWidth,
-                "syscon native accesses are 4-byte words",
-            ));
-        }
-        if !offset.is_multiple_of(4) {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::TargetError,
-                "syscon access is not 4-byte aligned",
-            ));
-        }
+        check_fetch(access, "syscon")?;
+        check_mmio_access(
+            offset,
+            width,
+            &[PhysicalWidth::Word],
+            false,
+            "syscon native accesses are 4-byte words",
+            PhysicalTargetRejectionReason::TargetError,
+            "syscon access is not 4-byte aligned",
+        )?;
         Ok(PhysicalResponseBytes::from_slice(&[0; 4]))
     }
 
@@ -88,18 +161,15 @@ impl MmioDevice for TestSysconDevice {
         payload: &[u8],
         ctx: &mut BusAccessContext<'_>,
     ) -> Result<(), PhysicalBackendError> {
-        if width != PhysicalWidth::Word {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::UnsupportedWidth,
-                "syscon native accesses are 4-byte words",
-            ));
-        }
-        if !offset.is_multiple_of(4) {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::TargetError,
-                "syscon access is not 4-byte aligned",
-            ));
-        }
+        check_mmio_access(
+            offset,
+            width,
+            &[PhysicalWidth::Word],
+            false,
+            "syscon native accesses are 4-byte words",
+            PhysicalTargetRejectionReason::TargetError,
+            "syscon access is not 4-byte aligned",
+        )?;
         let mut raw = [0u8; 4];
         raw.copy_from_slice(payload);
         if offset == 0 {
@@ -161,25 +231,16 @@ pub(crate) fn clint_mmio_read(
     width: PhysicalWidth,
     access: PhysicalAccessKind,
 ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
-    if access == PhysicalAccessKind::Fetch {
-        return Err(PhysicalBackendError::target(
-            PhysicalTargetRejectionReason::UnsupportedCategory,
-            "CLINT does not support instruction fetches",
-        ));
-    }
-    let w = width.bytes();
-    if w != 4 && w != 8 {
-        return Err(PhysicalBackendError::target(
-            PhysicalTargetRejectionReason::UnsupportedWidth,
-            "CLINT native accesses are 4 or 8 bytes",
-        ));
-    }
-    if !offset.is_multiple_of(w as u64) {
-        return Err(PhysicalBackendError::target(
-            PhysicalTargetRejectionReason::TargetError,
-            "CLINT access is not naturally aligned",
-        ));
-    }
+    check_fetch(access, "CLINT")?;
+    let w = check_mmio_access(
+        offset,
+        width,
+        &[PhysicalWidth::Word, PhysicalWidth::Doubleword],
+        false,
+        "CLINT native accesses are 4 or 8 bytes",
+        PhysicalTargetRejectionReason::TargetError,
+        "CLINT access is not naturally aligned",
+    )?;
     let value = clint.read_mapped(offset, w).map_err(|error| {
         PhysicalBackendError::target(
             PhysicalTargetRejectionReason::TargetError,
@@ -196,19 +257,15 @@ pub(crate) fn clint_mmio_write(
     width: PhysicalWidth,
     payload: &[u8],
 ) -> Result<bool, PhysicalBackendError> {
-    let w = width.bytes();
-    if w != 4 && w != 8 {
-        return Err(PhysicalBackendError::target(
-            PhysicalTargetRejectionReason::UnsupportedWidth,
-            "CLINT native accesses are 4 or 8 bytes",
-        ));
-    }
-    if !offset.is_multiple_of(w as u64) {
-        return Err(PhysicalBackendError::target(
-            PhysicalTargetRejectionReason::TargetError,
-            "CLINT access is not naturally aligned",
-        ));
-    }
+    let w = check_mmio_access(
+        offset,
+        width,
+        &[PhysicalWidth::Word, PhysicalWidth::Doubleword],
+        false,
+        "CLINT native accesses are 4 or 8 bytes",
+        PhysicalTargetRejectionReason::TargetError,
+        "CLINT access is not naturally aligned",
+    )?;
     let mut raw = [0u8; 8];
     raw[..w].copy_from_slice(payload);
     clint
@@ -223,37 +280,22 @@ pub(crate) fn clint_mmio_write(
         || offset == crate::peripherals::clint::reg_offset::MTIME + 4)
 }
 
-#[allow(dead_code)]
-pub(crate) fn plic_mmio_reset(plic: &mut Plic, base: u64) {
-    let num_sources = plic.num_sources();
-    let num_contexts = plic.num_contexts();
-    *plic = Plic::new(base, num_sources, num_contexts);
-}
-
 pub(crate) fn plic_mmio_read(
     plic: &mut Plic,
     offset: u64,
     width: PhysicalWidth,
     access: PhysicalAccessKind,
 ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
-    if access == PhysicalAccessKind::Fetch {
-        return Err(PhysicalBackendError::target(
-            PhysicalTargetRejectionReason::UnsupportedCategory,
-            "PLIC does not support instruction fetches",
-        ));
-    }
-    if width.bytes() != 4 {
-        return Err(PhysicalBackendError::target(
-            PhysicalTargetRejectionReason::UnsupportedWidth,
-            "PLIC native accesses are 4 bytes",
-        ));
-    }
-    if !offset.is_multiple_of(4) {
-        return Err(PhysicalBackendError::target(
-            PhysicalTargetRejectionReason::TargetError,
-            "PLIC access is not naturally aligned",
-        ));
-    }
+    check_fetch(access, "PLIC")?;
+    check_mmio_access(
+        offset,
+        width,
+        &[PhysicalWidth::Word],
+        false,
+        "PLIC native accesses are 4 bytes",
+        PhysicalTargetRejectionReason::TargetError,
+        "PLIC access is not naturally aligned",
+    )?;
     let value = plic.read_guest_word(offset);
     Ok(PhysicalResponseBytes::from_slice(&value.to_le_bytes()))
 }
@@ -264,18 +306,15 @@ pub(crate) fn plic_mmio_write(
     width: PhysicalWidth,
     payload: &[u8],
 ) -> Result<bool, PhysicalBackendError> {
-    if width.bytes() != 4 {
-        return Err(PhysicalBackendError::target(
-            PhysicalTargetRejectionReason::UnsupportedWidth,
-            "PLIC native accesses are 4 bytes",
-        ));
-    }
-    if !offset.is_multiple_of(4) {
-        return Err(PhysicalBackendError::target(
-            PhysicalTargetRejectionReason::TargetError,
-            "PLIC access is not naturally aligned",
-        ));
-    }
+    check_mmio_access(
+        offset,
+        width,
+        &[PhysicalWidth::Word],
+        false,
+        "PLIC native accesses are 4 bytes",
+        PhysicalTargetRejectionReason::TargetError,
+        "PLIC access is not naturally aligned",
+    )?;
     let mut raw = [0u8; 4];
     raw.copy_from_slice(payload);
     Ok(plic.write_guest_word(offset, u32::from_le_bytes(raw)))
@@ -288,24 +327,16 @@ pub(crate) fn aplic_mmio_read(
     width: PhysicalWidth,
     access: PhysicalAccessKind,
 ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
-    if access == PhysicalAccessKind::Fetch {
-        return Err(PhysicalBackendError::target(
-            PhysicalTargetRejectionReason::UnsupportedCategory,
-            "APLIC does not support instruction fetches",
-        ));
-    }
-    if width.bytes() != 4 {
-        return Err(PhysicalBackendError::target(
-            PhysicalTargetRejectionReason::UnsupportedWidth,
-            "APLIC native accesses are 4 bytes",
-        ));
-    }
-    if !offset.is_multiple_of(4) {
-        return Err(PhysicalBackendError::target(
-            PhysicalTargetRejectionReason::TargetError,
-            "APLIC access is not naturally aligned",
-        ));
-    }
+    check_fetch(access, "APLIC")?;
+    check_mmio_access(
+        offset,
+        width,
+        &[PhysicalWidth::Word],
+        false,
+        "APLIC native accesses are 4 bytes",
+        PhysicalTargetRejectionReason::TargetError,
+        "APLIC access is not naturally aligned",
+    )?;
     let value = aplic.read_guest_word(domain, offset);
     Ok(PhysicalResponseBytes::from_slice(&value.to_le_bytes()))
 }
@@ -317,245 +348,19 @@ pub(crate) fn aplic_mmio_write(
     width: PhysicalWidth,
     payload: &[u8],
 ) -> Result<(), PhysicalBackendError> {
-    if width.bytes() != 4 {
-        return Err(PhysicalBackendError::target(
-            PhysicalTargetRejectionReason::UnsupportedWidth,
-            "APLIC native accesses are 4 bytes",
-        ));
-    }
-    if !offset.is_multiple_of(4) {
-        return Err(PhysicalBackendError::target(
-            PhysicalTargetRejectionReason::TargetError,
-            "APLIC access is not naturally aligned",
-        ));
-    }
+    check_mmio_access(
+        offset,
+        width,
+        &[PhysicalWidth::Word],
+        false,
+        "APLIC native accesses are 4 bytes",
+        PhysicalTargetRejectionReason::TargetError,
+        "APLIC access is not naturally aligned",
+    )?;
     let mut raw = [0u8; 4];
     raw.copy_from_slice(payload);
     aplic.write_guest_word(domain, offset, u32::from_le_bytes(raw));
     Ok(())
-}
-
-/// SiFive CLINT adapter sharing the bus's [`Clint`] instance.
-#[allow(dead_code)]
-pub(crate) struct ClintDevice {
-    clint: Arc<Mutex<Clint>>,
-    size: u64,
-    mtime_written: Arc<AtomicBool>,
-}
-
-impl ClintDevice {
-    #[allow(dead_code)]
-    pub(crate) fn new(
-        clint: Arc<Mutex<Clint>>,
-        size: usize,
-        mtime_written: Arc<AtomicBool>,
-    ) -> Self {
-        Self {
-            clint,
-            size: size as u64,
-            mtime_written,
-        }
-    }
-}
-
-impl MmioDevice for ClintDevice {
-    fn name(&self) -> &'static str {
-        "clint"
-    }
-
-    fn size(&self) -> u64 {
-        if self.size == 0 {
-            SYSTEM_BUS_CLINT_SIZE as u64
-        } else {
-            self.size
-        }
-    }
-
-    fn reset(&mut self, _kind: ResetKind) {
-        if let Ok(mut clint) = self.clint.lock() {
-            clint_mmio_reset(&mut clint);
-        }
-    }
-
-    fn read(
-        &mut self,
-        offset: u64,
-        width: PhysicalWidth,
-        access: PhysicalAccessKind,
-        _ctx: &mut BusAccessContext<'_>,
-    ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
-        let clint = self
-            .clint
-            .lock()
-            .map_err(|_| PhysicalBackendError::host("CLINT lock poisoned"))?;
-        clint_mmio_read(&clint, offset, width, access)
-    }
-
-    fn write(
-        &mut self,
-        offset: u64,
-        width: PhysicalWidth,
-        payload: &[u8],
-        _ctx: &mut BusAccessContext<'_>,
-    ) -> Result<(), PhysicalBackendError> {
-        let mut clint = self
-            .clint
-            .lock()
-            .map_err(|_| PhysicalBackendError::host("CLINT lock poisoned"))?;
-        if clint_mmio_write(&mut clint, offset, width, payload)? {
-            self.mtime_written.store(true, Ordering::Relaxed);
-        }
-        Ok(())
-    }
-
-    fn snapshot_state(&self) -> Result<SnapshotSection, SnapshotError> {
-        let ClintDevice {
-            clint,
-            size,
-            mtime_written,
-        } = self;
-        let _ = (size, mtime_written);
-        let clint = clint
-            .lock()
-            .map_err(|_| SnapshotError::malformed("CLINT lock poisoned"))?;
-        Ok(SnapshotSection::new(
-            CLINT_SNAPSHOT_SCHEMA_VERSION,
-            clint.snapshot_state().encode(),
-        ))
-    }
-
-    fn restore_state(&mut self, schema_version: u32, bytes: &[u8]) -> Result<(), SnapshotError> {
-        if schema_version != CLINT_SNAPSHOT_SCHEMA_VERSION {
-            return Err(SnapshotError::UnsupportedVersion {
-                expected: CLINT_SNAPSHOT_SCHEMA_VERSION,
-                found: schema_version,
-            });
-        }
-        let snapshot = ClintSnapshot::decode(bytes)?;
-        let ClintDevice {
-            clint,
-            size: _,
-            mtime_written: _,
-        } = self;
-        let mut clint = clint
-            .lock()
-            .map_err(|_| SnapshotError::malformed("CLINT lock poisoned"))?;
-        clint.restore_state(&snapshot)
-    }
-}
-
-/// PLIC 1.0.0 adapter sharing the bus's [`Plic`] instance.
-#[allow(dead_code)]
-pub(crate) struct PlicDevice {
-    plic: Arc<Mutex<Plic>>,
-    base: u64,
-    size: u64,
-    reconcile_all: Arc<AtomicBool>,
-}
-
-impl PlicDevice {
-    #[allow(dead_code)]
-    pub(crate) fn new(
-        plic: Arc<Mutex<Plic>>,
-        base: u64,
-        size: usize,
-        reconcile_all: Arc<AtomicBool>,
-    ) -> Self {
-        Self {
-            plic,
-            base,
-            size: size as u64,
-            reconcile_all,
-        }
-    }
-}
-
-impl MmioDevice for PlicDevice {
-    fn name(&self) -> &'static str {
-        "plic"
-    }
-
-    fn size(&self) -> u64 {
-        if self.size == 0 {
-            SYSTEM_BUS_PLIC_SIZE as u64
-        } else {
-            self.size
-        }
-    }
-
-    fn reset(&mut self, _kind: ResetKind) {
-        if let Ok(mut plic) = self.plic.lock() {
-            plic_mmio_reset(&mut plic, self.base);
-        }
-    }
-
-    fn read(
-        &mut self,
-        offset: u64,
-        width: PhysicalWidth,
-        access: PhysicalAccessKind,
-        _ctx: &mut BusAccessContext<'_>,
-    ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
-        let mut plic = self
-            .plic
-            .lock()
-            .map_err(|_| PhysicalBackendError::host("PLIC lock poisoned"))?;
-        plic_mmio_read(&mut plic, offset, width, access)
-    }
-
-    fn write(
-        &mut self,
-        offset: u64,
-        width: PhysicalWidth,
-        payload: &[u8],
-        _ctx: &mut BusAccessContext<'_>,
-    ) -> Result<(), PhysicalBackendError> {
-        let mut plic = self
-            .plic
-            .lock()
-            .map_err(|_| PhysicalBackendError::host("PLIC lock poisoned"))?;
-        if plic_mmio_write(&mut plic, offset, width, payload)? {
-            self.reconcile_all.store(true, Ordering::Relaxed);
-        }
-        Ok(())
-    }
-
-    fn snapshot_state(&self) -> Result<SnapshotSection, SnapshotError> {
-        let PlicDevice {
-            plic,
-            base,
-            size,
-            reconcile_all,
-        } = self;
-        let _ = (base, size, reconcile_all);
-        let plic = plic
-            .lock()
-            .map_err(|_| SnapshotError::malformed("PLIC lock poisoned"))?;
-        Ok(SnapshotSection::new(
-            PLIC_SNAPSHOT_SCHEMA_VERSION,
-            plic.snapshot_state().encode(),
-        ))
-    }
-
-    fn restore_state(&mut self, schema_version: u32, bytes: &[u8]) -> Result<(), SnapshotError> {
-        if schema_version != PLIC_SNAPSHOT_SCHEMA_VERSION {
-            return Err(SnapshotError::UnsupportedVersion {
-                expected: PLIC_SNAPSHOT_SCHEMA_VERSION,
-                found: schema_version,
-            });
-        }
-        let snapshot = PlicSnapshot::decode(bytes)?;
-        let PlicDevice {
-            plic,
-            base: _,
-            size: _,
-            reconcile_all: _,
-        } = self;
-        let mut plic = plic
-            .lock()
-            .map_err(|_| SnapshotError::malformed("PLIC lock poisoned"))?;
-        plic.restore_state(&snapshot)
-    }
 }
 
 /// Simulator-only level word for PLIC source 1 at `0x4000_0000`.
@@ -596,24 +401,16 @@ impl MmioDevice for PlicGatewayDevice {
         access: PhysicalAccessKind,
         _ctx: &mut BusAccessContext<'_>,
     ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
-        if access == PhysicalAccessKind::Fetch {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::UnsupportedCategory,
-                "PLIC gateway does not support instruction fetches",
-            ));
-        }
-        if width.bytes() != 4 {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::UnsupportedWidth,
-                "PLIC gateway native accesses are 4 bytes",
-            ));
-        }
-        if offset != 0 {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::TargetError,
-                "PLIC gateway access is not naturally aligned",
-            ));
-        }
+        check_fetch(access, "PLIC gateway")?;
+        check_mmio_access(
+            offset,
+            width,
+            &[PhysicalWidth::Word],
+            true,
+            "PLIC gateway native accesses are 4 bytes",
+            PhysicalTargetRejectionReason::TargetError,
+            "PLIC gateway access is not naturally aligned",
+        )?;
         let value = u32::from((self.levels.load(Ordering::Relaxed) >> 1) & 1 != 0);
         Ok(PhysicalResponseBytes::from_slice(&value.to_le_bytes()))
     }
@@ -625,18 +422,15 @@ impl MmioDevice for PlicGatewayDevice {
         payload: &[u8],
         _ctx: &mut BusAccessContext<'_>,
     ) -> Result<(), PhysicalBackendError> {
-        if width.bytes() != 4 {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::UnsupportedWidth,
-                "PLIC gateway native accesses are 4 bytes",
-            ));
-        }
-        if offset != 0 {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::TargetError,
-                "PLIC gateway access is not naturally aligned",
-            ));
-        }
+        check_mmio_access(
+            offset,
+            width,
+            &[PhysicalWidth::Word],
+            true,
+            "PLIC gateway native accesses are 4 bytes",
+            PhysicalTargetRejectionReason::TargetError,
+            "PLIC gateway access is not naturally aligned",
+        )?;
         let mut raw = [0u8; 4];
         raw.copy_from_slice(payload);
         let high = u32::from_le_bytes(raw) & 1 != 0;
@@ -732,18 +526,16 @@ impl MmioDevice for Uart16550Device {
         access: PhysicalAccessKind,
         _ctx: &mut BusAccessContext<'_>,
     ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
-        if access == PhysicalAccessKind::Fetch {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::UnsupportedCategory,
-                "UART does not support instruction fetches",
-            ));
-        }
-        if width != PhysicalWidth::Byte {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::UnsupportedWidth,
-                "UART native accesses are byte-only",
-            ));
-        }
+        check_fetch(access, "UART")?;
+        check_mmio_access(
+            offset,
+            width,
+            &[PhysicalWidth::Byte],
+            false,
+            "UART native accesses are byte-only",
+            PhysicalTargetRejectionReason::TargetError,
+            "",
+        )?;
         let mut uart = self
             .uart
             .lock()
@@ -759,12 +551,15 @@ impl MmioDevice for Uart16550Device {
         payload: &[u8],
         ctx: &mut BusAccessContext<'_>,
     ) -> Result<(), PhysicalBackendError> {
-        if width != PhysicalWidth::Byte {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::UnsupportedWidth,
-                "UART native accesses are byte-only",
-            ));
-        }
+        check_mmio_access(
+            offset,
+            width,
+            &[PhysicalWidth::Byte],
+            false,
+            "UART native accesses are byte-only",
+            PhysicalTargetRejectionReason::TargetError,
+            "",
+        )?;
         let mut uart = self
             .uart
             .lock()
@@ -875,50 +670,18 @@ impl MmioDevice for VirtioBlkDevice {
         access: PhysicalAccessKind,
         _ctx: &mut BusAccessContext<'_>,
     ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
-        if access == PhysicalAccessKind::Fetch {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::UnsupportedCategory,
-                "virtio-blk does not support instruction fetches",
-            ));
-        }
-        let w = width.bytes();
-        let config_base = crate::peripherals::virtio_blk::reg_offset::CONFIG_BASE;
-        let config_end = crate::peripherals::virtio_blk::reg_offset::CONFIG_END;
-
-        if (config_base..config_end).contains(&offset) {
-            if !offset.is_multiple_of(w as u64) {
-                return Err(PhysicalBackendError::target(
-                    PhysicalTargetRejectionReason::TargetError,
-                    "virtio-blk config access is not naturally aligned",
-                ));
+        check_fetch(access, "virtio-blk")?;
+        match classify_virtio_access(offset, width)? {
+            VirtioAccess::Config(w) => {
+                let bytes = self.inner.read_config(offset, w);
+                Ok(PhysicalResponseBytes::from_slice(&bytes))
             }
-            if offset + (w as u64) > config_end {
-                return Err(PhysicalBackendError::target(
-                    PhysicalTargetRejectionReason::Unmapped,
-                    "virtio-blk config access crosses config space boundary",
-                ));
+            VirtioAccess::Beyond => Ok(PhysicalResponseBytes::from_slice(&[0; 4])),
+            VirtioAccess::Control => {
+                let bytes = self.inner.read_control_u32(offset).to_le_bytes();
+                Ok(PhysicalResponseBytes::from_slice(&bytes))
             }
-            let bytes = self.inner.read_config(offset, w);
-            return Ok(PhysicalResponseBytes::from_slice(&bytes));
         }
-
-        if width != PhysicalWidth::Word {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::UnsupportedWidth,
-                "virtio-blk control accesses are 4-byte words",
-            ));
-        }
-        if !offset.is_multiple_of(4) {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::TargetError,
-                "virtio-blk control access is not 4-byte aligned",
-            ));
-        }
-        if offset >= config_end {
-            return Ok(PhysicalResponseBytes::from_slice(&[0; 4]));
-        }
-        let bytes = self.inner.read_control_u32(offset).to_le_bytes();
-        Ok(PhysicalResponseBytes::from_slice(&bytes))
     }
 
     fn write(
@@ -928,40 +691,9 @@ impl MmioDevice for VirtioBlkDevice {
         payload: &[u8],
         ctx: &mut BusAccessContext<'_>,
     ) -> Result<(), PhysicalBackendError> {
-        let w = width.bytes();
-        let config_base = crate::peripherals::virtio_blk::reg_offset::CONFIG_BASE;
-        let config_end = crate::peripherals::virtio_blk::reg_offset::CONFIG_END;
-
-        if (config_base..config_end).contains(&offset) {
-            if !offset.is_multiple_of(w as u64) {
-                return Err(PhysicalBackendError::target(
-                    PhysicalTargetRejectionReason::TargetError,
-                    "virtio-blk config access is not naturally aligned",
-                ));
-            }
-            if offset + (w as u64) > config_end {
-                return Err(PhysicalBackendError::target(
-                    PhysicalTargetRejectionReason::Unmapped,
-                    "virtio-blk config access crosses config space boundary",
-                ));
-            }
-            return Ok(());
-        }
-
-        if width != PhysicalWidth::Word {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::UnsupportedWidth,
-                "virtio-blk control accesses are 4-byte words",
-            ));
-        }
-        if !offset.is_multiple_of(4) {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::TargetError,
-                "virtio-blk control access is not 4-byte aligned",
-            ));
-        }
-        if offset >= config_end {
-            return Ok(());
+        match classify_virtio_access(offset, width)? {
+            VirtioAccess::Config(_) | VirtioAccess::Beyond => return Ok(()),
+            VirtioAccess::Control => {}
         }
         let mut raw = [0u8; 4];
         raw.copy_from_slice(payload);
@@ -1041,24 +773,16 @@ impl MmioDevice for HtifDevice {
         access: PhysicalAccessKind,
         _ctx: &mut BusAccessContext<'_>,
     ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
-        if access == PhysicalAccessKind::Fetch {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::UnsupportedCategory,
-                "HTIF does not support instruction fetches",
-            ));
-        }
-        if width != PhysicalWidth::Doubleword {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::UnsupportedWidth,
-                "HTIF native endpoint requires one complete eight-byte transfer",
-            ));
-        }
-        if offset != 0 {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::Unmapped,
-                "HTIF request does not start at its complete endpoint",
-            ));
-        }
+        check_fetch(access, "HTIF")?;
+        check_mmio_access(
+            offset,
+            width,
+            &[PhysicalWidth::Doubleword],
+            true,
+            "HTIF native endpoint requires one complete eight-byte transfer",
+            PhysicalTargetRejectionReason::Unmapped,
+            "HTIF request does not start at its complete endpoint",
+        )?;
         Ok(PhysicalResponseBytes::from_slice(&[0; 8]))
     }
 
@@ -1069,18 +793,15 @@ impl MmioDevice for HtifDevice {
         payload: &[u8],
         ctx: &mut BusAccessContext<'_>,
     ) -> Result<(), PhysicalBackendError> {
-        if width != PhysicalWidth::Doubleword {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::UnsupportedWidth,
-                "HTIF native endpoint requires one complete eight-byte transfer",
-            ));
-        }
-        if offset != 0 {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::Unmapped,
-                "HTIF request does not start at its complete endpoint",
-            ));
-        }
+        check_mmio_access(
+            offset,
+            width,
+            &[PhysicalWidth::Doubleword],
+            true,
+            "HTIF native endpoint requires one complete eight-byte transfer",
+            PhysicalTargetRejectionReason::Unmapped,
+            "HTIF request does not start at its complete endpoint",
+        )?;
         let value = match <[u8; 8]>::try_from(payload) {
             Ok(bytes) => u64::from_le_bytes(bytes),
             Err(_) => {
@@ -1100,18 +821,15 @@ impl MmioDevice for HtifDevice {
         ctx: &mut BusAccessContext<'_>,
     ) -> AtomicBackendResult {
         let descriptor = request.descriptor();
-        if descriptor.width != PhysicalWidth::Doubleword {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::UnsupportedWidth,
-                "HTIF native endpoint requires one complete eight-byte transfer",
-            ));
-        }
-        if offset != 0 {
-            return Err(PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::Unmapped,
-                "HTIF request does not start at its complete endpoint",
-            ));
-        }
+        check_mmio_access(
+            offset,
+            descriptor.width,
+            &[PhysicalWidth::Doubleword],
+            true,
+            "HTIF native endpoint requires one complete eight-byte transfer",
+            PhysicalTargetRejectionReason::Unmapped,
+            "HTIF request does not start at its complete endpoint",
+        )?;
         match descriptor.kind {
             AtomicAccessKind::LoadReserved | AtomicAccessKind::StoreConditional => {
                 Err(PhysicalBackendError::target(
@@ -1266,31 +984,6 @@ mod snapshot_tests {
             .restore_state(saved.schema_version, &saved.bytes)
             .unwrap();
         assert_eq!(levels.load(Ordering::Relaxed), 1 << 1);
-
-        let clint = Arc::new(Mutex::new(Clint::new(0x0200_0000, 2, 0)));
-        clint.lock().unwrap().write_mtime(77);
-        let mut clint_device = ClintDevice::new(clint.clone(), 0, Arc::new(AtomicBool::new(false)));
-        let saved = clint_device.snapshot_state().unwrap();
-        clint.lock().unwrap().write_mtime(0);
-        clint_device
-            .restore_state(saved.schema_version, &saved.bytes)
-            .unwrap();
-        assert_eq!(clint.lock().unwrap().read_mtime(), 77);
-
-        let plic = Arc::new(Mutex::new(Plic::new(0x0c00_0000, 32, 2)));
-        plic.lock().unwrap().write_priority(5, 7);
-        let mut plic_device = PlicDevice::new(
-            plic.clone(),
-            0x0c00_0000,
-            0,
-            Arc::new(AtomicBool::new(false)),
-        );
-        let saved = plic_device.snapshot_state().unwrap();
-        plic.lock().unwrap().write_priority(5, 0);
-        plic_device
-            .restore_state(saved.schema_version, &saved.bytes)
-            .unwrap();
-        assert_eq!(plic.lock().unwrap().read_priority(5), 7);
 
         let uart = Arc::new(Mutex::new(Uart16550::new(0x1000_0000)));
         uart.lock().unwrap().receive_byte(b'Z');

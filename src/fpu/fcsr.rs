@@ -161,41 +161,6 @@ impl Fcsr {
     }
 }
 
-/// Rounding mode enumeration
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RoundingMode {
-    RNE = 0, // Round to Nearest, ties to Even
-    RTZ = 1, // Round Towards Zero
-    RDN = 2, // Round Down (towards -∞)
-    RUP = 3, // Round Up (towards +∞)
-    RMM = 4, // Round to Nearest, ties to Max Magnitude
-}
-
-impl RoundingMode {
-    /// Get rounding mode from FCSR value
-    pub fn from_frm(frm: u8) -> Self {
-        match frm & 0x7 {
-            0 => Self::RNE,
-            1 => Self::RTZ,
-            2 => Self::RDN,
-            3 => Self::RUP,
-            4 => Self::RMM,
-            _ => Self::RNE, // Reserved, use RNE
-        }
-    }
-
-    /// Apply rounding to a f32 value
-    pub fn apply(self, value: f32) -> f32 {
-        match self {
-            Self::RNE => value,
-            Self::RTZ => value.trunc(),
-            Self::RDN => value.floor(),
-            Self::RUP => value.ceil(),
-            Self::RMM => value,
-        }
-    }
-}
-
 /// Convert FCSR flags to string for debugging
 impl fmt::Display for Fcsr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -354,29 +319,6 @@ mod tests {
         assert_eq!(nan, crate::fpu::nan_boxing::canonical_nan_f32());
         assert_eq!(nan as u32, crate::fpu::nan_boxing::CANONICAL_NAN_F32);
         assert!(crate::fpu::nan_boxing::is_nan_boxed(nan));
-    }
-
-    #[test]
-    fn test_rounding_mode_from_frm() {
-        assert_eq!(RoundingMode::from_frm(0), RoundingMode::RNE);
-        assert_eq!(RoundingMode::from_frm(1), RoundingMode::RTZ);
-        assert_eq!(RoundingMode::from_frm(2), RoundingMode::RDN);
-        assert_eq!(RoundingMode::from_frm(3), RoundingMode::RUP);
-        assert_eq!(RoundingMode::from_frm(4), RoundingMode::RMM);
-        assert_eq!(RoundingMode::from_frm(5), RoundingMode::RNE); // Reserved
-        assert_eq!(RoundingMode::from_frm(7), RoundingMode::RNE); // Reserved
-    }
-
-    #[test]
-    fn test_rounding_mode_apply() {
-        assert_eq!(RoundingMode::RNE.apply(2.5), 2.5);
-        assert_eq!(RoundingMode::RTZ.apply(2.7), 2.0);
-        assert_eq!(RoundingMode::RTZ.apply(-2.7), -2.0);
-        assert_eq!(RoundingMode::RDN.apply(2.7), 2.0);
-        assert_eq!(RoundingMode::RDN.apply(-2.7), -3.0);
-        assert_eq!(RoundingMode::RUP.apply(2.2), 3.0);
-        assert_eq!(RoundingMode::RUP.apply(-2.7), -2.0);
-        assert_eq!(RoundingMode::RMM.apply(2.5), 2.5);
     }
 
     #[test]

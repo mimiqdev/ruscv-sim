@@ -49,12 +49,11 @@ pub use dm::{SbaAccessSize, SbaFault, SbaRequest};
 pub use execute::{ExecuteError, Executor};
 pub use executor::{
     load_and_run, load_and_run_file, load_and_run_file_with_config,
-    load_and_run_file_with_config_and_rx, load_and_run_file_with_debug,
-    load_and_run_file_with_debug_isa, load_and_run_file_with_isa,
-    load_and_run_image_with_checkpoint, load_and_run_image_with_config_and_rx,
-    load_and_run_image_with_config_and_stats, load_and_run_restored_checkpoint,
-    load_and_run_with_debug, load_and_run_with_debug_isa, load_and_run_with_isa,
-    CheckpointRunOutcome, ExecutionResult, ExecutorError, RiscVSimulator,
+    load_and_run_file_with_config_and_rx, load_and_run_file_with_debug_isa,
+    load_and_run_file_with_isa, load_and_run_image_with_checkpoint,
+    load_and_run_image_with_config_and_rx, load_and_run_image_with_config_and_stats,
+    load_and_run_restored_checkpoint, load_and_run_with_debug, load_and_run_with_debug_isa,
+    load_and_run_with_isa, CheckpointRunOutcome, ExecutionResult, ExecutorError, RiscVSimulator,
 };
 pub use ext::{
     CompositionRoute, CsrAccessContext, CsrRange, CsrSideEffects, CsrWriteOutcome,
@@ -77,7 +76,7 @@ pub use machine::{
     REPLAY_SOURCE_EXTERNAL_IRQ, REPLAY_SOURCE_FROMHOST, REPLAY_SOURCE_UART_RX,
 };
 pub use memory::{MemoryError, MemoryInterface, SimpleMemory};
-pub use mmu::{AccessType, MmuError, Satp, TranslationMode};
+pub use mmu::AccessType;
 pub use physical::{
     AccessCategory, AccessWidth, AmoKind, AmoTransform, AmoWidth, AtomicAccess, AtomicAccessError,
     AtomicAccessKind, AtomicAccessResult, AtomicBackend, AtomicBackendFailure, AtomicBackendResult,

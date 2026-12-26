@@ -22,8 +22,7 @@
 //!   execute through the ordinary F/D path (contract U3b).
 //!
 //! This component is decode only; the Hart wires it into fetch and the
-//! expansion re-decodes as a 32-bit instruction. The `exec_c_*` helpers in
-//! this module remain standalone and are not an execution path.
+//! expansion re-decodes as a 32-bit instruction.
 
 use crate::decode::{DecodeError, DecodedInstruction, Funct3, Opcode};
 

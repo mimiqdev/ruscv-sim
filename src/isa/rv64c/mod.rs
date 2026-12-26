@@ -72,33 +72,9 @@
 //! }
 //! ```
 
-pub mod c0_quadw;
-pub mod c1_addiw;
-pub mod c1_arith;
-pub mod c1_branch;
-pub mod c1_jump;
-pub mod c1_shift;
-pub mod c1_zero;
-pub mod c2_move;
-pub mod c2_stack;
 pub mod decoder_16bit;
 
 pub use decoder_16bit::{COpcode, CQuadrant, CompressedDecoder, ZcaClass, ZcaProfile};
-
-// Standalone execution helpers kept for the component tests. They are not an
-// execution path (contract D6); the decoder expands to 32-bit forms instead.
-pub use c0_quadw::{exec_c_addi4spn, exec_c_ld, exec_c_lw, exec_c_sd, exec_c_sw};
-pub use c1_addiw::{exec_c_addiw, exec_c_addw, exec_c_subw};
-pub use c1_arith::{
-    exec_c_add, exec_c_addi, exec_c_addi16sp, exec_c_and, exec_c_andi, exec_c_li, exec_c_lui,
-    exec_c_mv, exec_c_or, exec_c_sub, exec_c_xor,
-};
-pub use c1_branch::{exec_c_beqz, exec_c_bnez};
-pub use c1_jump::exec_c_j;
-pub use c1_shift::{exec_c_srai, exec_c_srli};
-pub use c1_zero::exec_c_nop;
-pub use c2_move::{exec_c_ebreak, exec_c_jalr, exec_c_jr};
-pub use c2_stack::{exec_c_ldsp, exec_c_lwsp, exec_c_sdsp, exec_c_slli, exec_c_swsp};
 
 /// Check if an instruction is compressed (16-bit)
 pub fn is_compressed(instruction: u32) -> bool {
