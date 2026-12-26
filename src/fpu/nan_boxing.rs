@@ -499,13 +499,6 @@ mod tests {
     }
 
     #[test]
-    fn test_constants() {
-        // Verify NaN boxing constants
-        assert_eq!(NAN_BOX_MASK, 0xFFFF_FFFF_0000_0000u64);
-        assert_eq!(NAN_BOX_UPPER, 0xFFFF_FFFFu64);
-    }
-
-    #[test]
     fn test_special_values_preserved() {
         // Test that special values are preserved through boxing/unboxing
         let special_values: [f32; 4] = [0.0, -0.0, f32::INFINITY, f32::NEG_INFINITY];

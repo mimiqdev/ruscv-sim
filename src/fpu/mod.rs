@@ -7,13 +7,12 @@
 //! NaN (contract D5).
 
 pub mod arith;
-pub mod d_register;
 pub mod fcsr;
 pub mod nan_boxing;
 
 use std::fmt;
 
-pub use fcsr::{Fcsr, FpFlags, RoundingMode};
+pub use fcsr::{Fcsr, FpFlags};
 pub use nan_boxing::{CANONICAL_NAN_F32, NAN_BOX_MASK};
 
 /// Floating point register type (f0-f31)
@@ -237,25 +236,6 @@ impl Default for FpuRegisterFile {
     }
 }
 
-/// Helper function to get effective operand for FMADD/FMSUB
-/// Handles sign manipulation for subtraction variants
-pub fn effective_operand(rs3: Fpr, subtract: bool) -> Fpr {
-    if subtract {
-        // Negate the operand for FMSUB/FNMSUB
-        let bits = rs3.bits() ^ 0x8000_0000_0000_0000u64;
-        Fpr::from_bits(bits)
-    } else {
-        rs3
-    }
-}
-
-/// Helper function to get effective sign for NMADD/NMSUB
-pub fn effective_sign(rs1: Fpr, rs2: Fpr, add: bool) -> (f32, f32) {
-    let val1 = rs1.get();
-    let val2 = if add { rs2.get() } else { -rs2.get() };
-    (val1, val2)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,42 +420,5 @@ mod tests {
     fn test_fpu_register_file_default() {
         let frf = FpuRegisterFile::default();
         assert_eq!(frf.read(1).bits(), 0);
-    }
-
-    #[test]
-    fn test_effective_operand_no_subtract() {
-        let fpr = Fpr::new(1.0f32);
-        let result = effective_operand(fpr, false);
-        assert!((result.get() - 1.0f32).abs() < 1e-10);
-    }
-
-    #[test]
-    fn test_effective_operand_subtract() {
-        // The effective_operand flips the sign bit at bit 63 (for 64-bit representation)
-        // For NaN-boxed f32, this doesn't affect the 32-bit value
-        // Let's test with a 64-bit double interpretation instead
-        let fpr = Fpr::from_bits(1.0f64.to_bits()); // Store as f64 bits
-        let result = effective_operand(fpr, true);
-        // The sign bit at position 63 should be flipped
-        let result_f64 = f64::from_bits(result.bits());
-        assert!((result_f64 - (-1.0f64)).abs() < 1e-10);
-    }
-
-    #[test]
-    fn test_effective_sign_add() {
-        let rs1 = Fpr::new(2.0f32);
-        let rs2 = Fpr::new(3.0f32);
-        let (v1, v2) = effective_sign(rs1, rs2, true);
-        assert!((v1 - 2.0f32).abs() < 1e-10);
-        assert!((v2 - 3.0f32).abs() < 1e-10);
-    }
-
-    #[test]
-    fn test_effective_sign_sub() {
-        let rs1 = Fpr::new(2.0f32);
-        let rs2 = Fpr::new(3.0f32);
-        let (v1, v2) = effective_sign(rs1, rs2, false);
-        assert!((v1 - 2.0f32).abs() < 1e-10);
-        assert!((v2 - (-3.0f32)).abs() < 1e-10);
     }
 }

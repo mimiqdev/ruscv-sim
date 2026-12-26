@@ -1417,28 +1417,8 @@ pub fn load_and_run_file_with_isa(
     )
 }
 
-/// [`load_and_run_file`] with a `remote_bitbang` socket.
-pub fn load_and_run_file_with_debug(
-    elf_path: &str,
-    max_cycles: Option<u64>,
-    tohost_addr: Option<u64>,
-    log_commits: Option<PathBuf>,
-    verbose: bool,
-    debug: RemoteBitbangConfig,
-) -> Result<ExecutionResult, ExecutorError> {
-    load_and_run_file_with_debug_isa(
-        elf_path,
-        max_cycles,
-        tohost_addr,
-        log_commits,
-        verbose,
-        debug,
-        IsaProfile::default(),
-    )
-}
-
-/// [`load_and_run_file_with_debug`] under an explicit Machine ISA profile
-/// (contract D3).
+/// [`load_and_run_file`] with a `remote_bitbang` socket under an explicit
+/// Machine ISA profile (contract D3).
 pub fn load_and_run_file_with_debug_isa(
     elf_path: &str,
     max_cycles: Option<u64>,
