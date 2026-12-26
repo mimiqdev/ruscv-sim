@@ -78,9 +78,9 @@ harness = false
 name = "fd_bench"
 harness = false
 
-[profile.test]
-debug = "line-tables-only"
-
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+[profile.test]
+debug = "line-tables-only"
