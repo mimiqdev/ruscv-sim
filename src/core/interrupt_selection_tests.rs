@@ -372,3 +372,43 @@ fn every_enabled_pending_bit_has_a_priority_entry() {
         }
     }
 }
+
+#[test]
+fn interrupt_code_with_high_bits_is_not_delegated_modulo_u32() {
+    let mut core = new_core(true, false);
+    core.write_csr_as_machine(machine::MTVEC, 0x1000).unwrap();
+    core.write_csr_as_machine(crate::csr::supervisor::STVEC, 0x2000)
+        .unwrap();
+    core.write_csr_as_machine(virtualization::VSTVEC, 0x3000)
+        .unwrap();
+    core.write_csr_as_machine(machine::MIDELEG, 1u64 << 5)
+        .unwrap();
+    core.write_csr_as_machine(hypervisor::HIDELEG, 1u64 << 5)
+        .unwrap();
+
+    let high_code = (1u64 << 63) | (1u64 << 32) | 5;
+    for (priv_mode, virtualized) in [
+        (PrivilegeMode::Supervisor, false),
+        (PrivilegeMode::Supervisor, true),
+    ] {
+        let mut handler = TrapHandler::new();
+        core.state_mut().privilege = priv_mode;
+        core.state_mut().virtualized = virtualized;
+        core.state_mut().csr.set_privilege(priv_mode);
+        core.state_mut().csr.set_virtualized(virtualized);
+
+        let target = handler
+            .handle_trap_checked_with_extra_and_target(
+                Trap::InterruptCode(high_code),
+                0x8000,
+                0,
+                TrapExtra::default(),
+                None,
+                core.state_mut(),
+            )
+            .unwrap();
+        assert_eq!(target, 0x1000);
+        assert_eq!(core.state().privilege, PrivilegeMode::Machine);
+        assert!(!core.state().virtualized);
+    }
+}

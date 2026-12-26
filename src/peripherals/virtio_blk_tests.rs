@@ -1135,3 +1135,22 @@ fn shm_registers_return_absent_sentinel_for_all_selectors() {
         assert_eq!(dev.read_control_u32(reg_offset::SHM_BASE_HIGH), u32::MAX);
     }
 }
+
+#[test]
+fn snapshot_rejects_ready_queue_with_zero_size_and_oversized_queue_num() {
+    let disk = vec![0u8; 4096];
+    let dev = VirtioMmioBlk::from_memory(disk.clone(), false).unwrap();
+    let mut ready_zero = dev.snapshot_state().unwrap();
+    ready_zero.queue_ready = true;
+    ready_zero.queue_num = 0;
+    let encoded_ready_zero = ready_zero.encode();
+    assert!(snapshot::VirtioBlkSnapshot::decode(&encoded_ready_zero).is_err());
+
+    let mut fresh = VirtioMmioBlk::from_memory(disk.clone(), false).unwrap();
+    assert!(fresh.restore_state(&ready_zero).is_err());
+
+    let mut oversized = dev.snapshot_state().unwrap();
+    oversized.queue_num = QUEUE_NUM_MAX.checked_mul(2).unwrap();
+    oversized.queue_ready = true;
+    assert!(fresh.restore_state(&oversized).is_err());
+}

@@ -266,11 +266,6 @@ impl CrgSysconSnapshot {
         }
         let wdt_enabled = r.read_bool()?;
         let wdt_load = r.read_u64()?;
-        if wdt_load == 0 {
-            return Err(SnapshotError::malformed(
-                "CrgSyscon watchdog load must be non-zero",
-            ));
-        }
         let wdt_deadline = r.read_option_u64()?;
         if wdt_enabled != wdt_deadline.is_some() {
             return Err(SnapshotError::malformed(
@@ -508,74 +503,31 @@ fn read_rom_bytes(
     Ok(PhysicalResponseBytes::from_slice(&out[..w]))
 }
 
-/// Executable, write-protected `BootRom` (`0x0001_0000`, `64 KiB`).
-pub struct BootRom {
+struct RomBacking {
     bytes: Arc<[u8]>,
     size: u64,
 }
 
-impl BootRom {
-    /// Constructs a `BootRom` backed by immutable `bytes` (zero-padded to
-    /// [`REF_SOC_BOOT_ROM_SIZE`]; fails closed if `bytes.len() > 64 KiB`).
-    pub fn new(bytes: Arc<[u8]>) -> Result<Self, String> {
-        if bytes.len() > REF_SOC_BOOT_ROM_SIZE {
+impl RomBacking {
+    fn new(type_name: &'static str, bytes: Arc<[u8]>, max_size: usize) -> Result<Self, String> {
+        if bytes.len() > max_size {
             return Err(format!(
-                "BootRom image size {} bytes exceeds {REF_SOC_BOOT_ROM_SIZE}-byte window",
+                "{type_name} image size {} bytes exceeds {max_size}-byte window",
                 bytes.len()
             ));
         }
         Ok(Self {
             bytes,
-            size: REF_SOC_BOOT_ROM_SIZE as u64,
+            size: max_size as u64,
         })
     }
 
-    /// Raw payload bytes loaded into this ROM.
-    pub fn bytes(&self) -> &Arc<[u8]> {
+    fn bytes(&self) -> &Arc<[u8]> {
         &self.bytes
-    }
-}
-
-impl MmioDevice for BootRom {
-    fn name(&self) -> &'static str {
-        "boot-rom"
-    }
-
-    fn size(&self) -> u64 {
-        self.size
-    }
-
-    fn supports_fetch(&self) -> bool {
-        true
-    }
-
-    fn reset(&mut self, _kind: ResetKind) {}
-
-    fn read(
-        &mut self,
-        offset: u64,
-        width: PhysicalWidth,
-        _access: PhysicalAccessKind,
-        _ctx: &mut BusAccessContext<'_>,
-    ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
-        read_rom_bytes("boot-rom", &self.bytes, self.size, offset, width)
-    }
-
-    fn write(
-        &mut self,
-        _offset: u64,
-        _width: PhysicalWidth,
-        _payload: &[u8],
-        _ctx: &mut BusAccessContext<'_>,
-    ) -> Result<(), PhysicalBackendError> {
-        Err(PhysicalBackendError::target(
-            PhysicalTargetRejectionReason::PermissionDenied,
-            "boot-rom is read-only",
-        ))
     }
 
     fn snapshot_state(&self) -> Result<SnapshotSection, SnapshotError> {
-        let BootRom { bytes, size } = self;
+        let RomBacking { bytes, size } = self;
         let _ = size;
         Ok(SnapshotSection::new(
             BOOT_PAYLOAD_SNAPSHOT_SCHEMA_VERSION,
@@ -592,31 +544,82 @@ impl MmioDevice for BootRom {
     }
 }
 
-/// Non-executable, read-only `BootFlash` data window (`0x2000_0000`, `32 MiB`).
-pub struct BootFlash {
-    bytes: Arc<[u8]>,
-    size: u64,
+/// Executable, write-protected `BootRom` (`0x0001_0000`, `64 KiB`).
+pub struct BootRom(RomBacking);
+
+impl BootRom {
+    /// Constructs a `BootRom` backed by immutable `bytes` (zero-padded to
+    /// [`REF_SOC_BOOT_ROM_SIZE`]; fails closed if `bytes.len() > 64 KiB`).
+    pub fn new(bytes: Arc<[u8]>) -> Result<Self, String> {
+        RomBacking::new("BootRom", bytes, REF_SOC_BOOT_ROM_SIZE).map(Self)
+    }
+
+    /// Raw payload bytes loaded into this ROM.
+    pub fn bytes(&self) -> &Arc<[u8]> {
+        self.0.bytes()
+    }
 }
+
+impl MmioDevice for BootRom {
+    fn name(&self) -> &'static str {
+        "boot-rom"
+    }
+
+    fn size(&self) -> u64 {
+        self.0.size
+    }
+
+    fn supports_fetch(&self) -> bool {
+        true
+    }
+
+    fn reset(&mut self, _kind: ResetKind) {}
+
+    fn read(
+        &mut self,
+        offset: u64,
+        width: PhysicalWidth,
+        _access: PhysicalAccessKind,
+        _ctx: &mut BusAccessContext<'_>,
+    ) -> Result<PhysicalResponseBytes, PhysicalBackendError> {
+        read_rom_bytes("boot-rom", &self.0.bytes, self.0.size, offset, width)
+    }
+
+    fn write(
+        &mut self,
+        _offset: u64,
+        _width: PhysicalWidth,
+        _payload: &[u8],
+        _ctx: &mut BusAccessContext<'_>,
+    ) -> Result<(), PhysicalBackendError> {
+        Err(PhysicalBackendError::target(
+            PhysicalTargetRejectionReason::PermissionDenied,
+            "boot-rom is read-only",
+        ))
+    }
+
+    fn snapshot_state(&self) -> Result<SnapshotSection, SnapshotError> {
+        self.0.snapshot_state()
+    }
+
+    fn restore_state(&mut self, schema_version: u32, bytes: &[u8]) -> Result<(), SnapshotError> {
+        self.0.restore_state(schema_version, bytes)
+    }
+}
+
+/// Non-executable, read-only `BootFlash` data window (`0x2000_0000`, `32 MiB`).
+pub struct BootFlash(RomBacking);
 
 impl BootFlash {
     /// Constructs a `BootFlash` backed by immutable `bytes` (zero-padded to
     /// [`REF_SOC_BOOT_FLASH_SIZE`]; fails closed if `bytes.len() > 32 MiB`).
     pub fn new(bytes: Arc<[u8]>) -> Result<Self, String> {
-        if bytes.len() > REF_SOC_BOOT_FLASH_SIZE {
-            return Err(format!(
-                "BootFlash image size {} bytes exceeds {REF_SOC_BOOT_FLASH_SIZE}-byte window",
-                bytes.len()
-            ));
-        }
-        Ok(Self {
-            bytes,
-            size: REF_SOC_BOOT_FLASH_SIZE as u64,
-        })
+        RomBacking::new("BootFlash", bytes, REF_SOC_BOOT_FLASH_SIZE).map(Self)
     }
 
     /// Raw payload bytes stored in this flash window.
     pub fn bytes(&self) -> &Arc<[u8]> {
-        &self.bytes
+        self.0.bytes()
     }
 }
 
@@ -626,7 +629,7 @@ impl MmioDevice for BootFlash {
     }
 
     fn size(&self) -> u64 {
-        self.size
+        self.0.size
     }
 
     fn reset(&mut self, _kind: ResetKind) {}
@@ -644,7 +647,7 @@ impl MmioDevice for BootFlash {
                 "boot-flash does not support instruction fetches",
             ));
         }
-        read_rom_bytes("boot-flash", &self.bytes, self.size, offset, width)
+        read_rom_bytes("boot-flash", &self.0.bytes, self.0.size, offset, width)
     }
 
     fn write(
@@ -661,20 +664,11 @@ impl MmioDevice for BootFlash {
     }
 
     fn snapshot_state(&self) -> Result<SnapshotSection, SnapshotError> {
-        let BootFlash { bytes, size } = self;
-        let _ = size;
-        Ok(SnapshotSection::new(
-            BOOT_PAYLOAD_SNAPSHOT_SCHEMA_VERSION,
-            BootDeviceMarker {
-                len: bytes.len() as u64,
-            }
-            .encode(),
-        ))
+        self.0.snapshot_state()
     }
 
     fn restore_state(&mut self, schema_version: u32, bytes: &[u8]) -> Result<(), SnapshotError> {
-        BootDeviceMarker::decode(schema_version, bytes, self.bytes.len())?;
-        Ok(())
+        self.0.restore_state(schema_version, bytes)
     }
 }
 
@@ -885,11 +879,11 @@ impl MmioDevice for CrgSyscon {
             }
             crg_reg::WDT_LOAD => {
                 let w = Self::check_width_align(offset, width, true)?;
-                Ok(Self::encode_response(self.wdt_load, w))
+                Ok(Self::encode_response(self.wdt_load.max(1), w))
             }
             crg_reg::WDT_LOAD_HI => {
                 let w = Self::check_width_align(offset, width, false)?;
-                Ok(Self::encode_response(self.wdt_load >> 32, w))
+                Ok(Self::encode_response(self.wdt_load.max(1) >> 32, w))
             }
             crg_reg::WDT_REMAINING => {
                 let w = Self::check_width_align(offset, width, true)?;
@@ -1072,18 +1066,20 @@ impl MmioDevice for CrgSyscon {
             crg_reg::WDT_LOAD => {
                 let w = Self::check_width_align(offset, width, true)?;
                 let val = decode_u64(payload);
-                let next = if w == 8 {
+                // Store raw halves so a split 64-bit write with low word 0 (e.g.
+                // 0x1_0000_0000) is not corrupted before WDT_LOAD_HI is written;
+                // reads, WDT_CTRL enable, and WDT_KICK clamp to >= 1.
+                self.wdt_load = if w == 8 {
                     val
                 } else {
                     (self.wdt_load & 0xFFFF_FFFF_0000_0000) | (val & 0xFFFF_FFFF)
                 };
-                self.wdt_load = next.max(1);
                 Ok(())
             }
             crg_reg::WDT_LOAD_HI => {
                 let _ = Self::check_width_align(offset, width, false)?;
                 let hi = decode_u64(payload) & 0xFFFF_FFFF;
-                self.wdt_load = ((self.wdt_load & 0xFFFF_FFFF) | (hi << 32)).max(1);
+                self.wdt_load = (self.wdt_load & 0xFFFF_FFFF) | (hi << 32);
                 Ok(())
             }
             crg_reg::WDT_KICK => {
@@ -1127,7 +1123,7 @@ impl MmioDevice for CrgSyscon {
             boot_straps,
             secondary_running_at_reset,
         );
-        if *wdt_load == 0 || wdt_enabled != &wdt_deadline.is_some() {
+        if wdt_enabled != &wdt_deadline.is_some() {
             return Err(SnapshotError::malformed(
                 "CrgSyscon live watchdog state is inconsistent",
             ));
@@ -1156,7 +1152,7 @@ impl MmioDevice for CrgSyscon {
         let snapshot = CrgSysconSnapshot::decode(bytes)?;
         let CrgSyscon {
             num_harts,
-            reset_vector: _,
+            reset_vector,
             boot_straps: _,
             secondary_running_at_reset: _,
             reset_cause,
@@ -1166,15 +1162,7 @@ impl MmioDevice for CrgSyscon {
             hart_boot_addr,
             hart_running,
         } = self;
-        for h in 0..MAX_SMP_HARTS {
-            if h >= *num_harts as usize
-                && (snapshot.hart_boot_addr[h] != self.reset_vector || snapshot.hart_running[h])
-            {
-                return Err(SnapshotError::malformed(format!(
-                    "CrgSyscon snapshot has state for nonexistent hart {h}"
-                )));
-            }
-        }
+        validate_crg_syscon_snapshot(&snapshot, *num_harts, *reset_vector)?;
         *reset_cause = snapshot.reset_cause;
         *wdt_enabled = snapshot.wdt_enabled;
         *wdt_load = snapshot.wdt_load;
@@ -1559,6 +1547,42 @@ impl MmioDevice for RefDmaAccel {
     }
 }
 
+fn validate_crg_syscon_snapshot(
+    snapshot: &CrgSysconSnapshot,
+    num_harts: u32,
+    reset_vector: u64,
+) -> Result<(), SnapshotError> {
+    if snapshot.hart_boot_addr[0] != reset_vector {
+        return Err(SnapshotError::malformed(format!(
+            "CrgSyscon snapshot hart 0 boot_addr {:#x} does not match reset_vector {reset_vector:#x}",
+            snapshot.hart_boot_addr[0]
+        )));
+    }
+    if !snapshot.hart_running[0] {
+        return Err(SnapshotError::malformed(
+            "CrgSyscon snapshot hart 0 must be running",
+        ));
+    }
+    for (h, running) in snapshot
+        .hart_running
+        .iter()
+        .enumerate()
+        .skip(num_harts as usize)
+    {
+        if *running {
+            return Err(SnapshotError::malformed(format!(
+                "CrgSyscon snapshot has a running nonexistent hart {h}"
+            )));
+        }
+        if snapshot.hart_boot_addr[h] != reset_vector {
+            return Err(SnapshotError::malformed(format!(
+                "CrgSyscon snapshot has a boot address for nonexistent hart {h}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Validates one built-in `ruscv-ref-soc` device section before guest RAM is
 /// allocated on restore.
 pub(crate) fn validate_ref_soc_device_snapshot(
@@ -1581,24 +1605,7 @@ pub(crate) fn validate_ref_soc_device_snapshot(
                 });
             }
             let snapshot = CrgSysconSnapshot::decode(bytes)?;
-            for (h, running) in snapshot
-                .hart_running
-                .iter()
-                .enumerate()
-                .skip(num_harts as usize)
-            {
-                if *running {
-                    return Err(SnapshotError::malformed(format!(
-                        "CrgSyscon snapshot has a running nonexistent hart {h}"
-                    )));
-                }
-                if snapshot.hart_boot_addr[h] != reset_vector {
-                    return Err(SnapshotError::malformed(format!(
-                        "CrgSyscon snapshot has a boot address for nonexistent hart {h}"
-                    )));
-                }
-            }
-            Ok(())
+            validate_crg_syscon_snapshot(&snapshot, num_harts, reset_vector)
         }
         "ref-dma-accel" => {
             if schema_version != REF_DMA_SNAPSHOT_SCHEMA_VERSION {
@@ -1904,5 +1911,115 @@ mod snapshot_tests {
             .restore_state(snapshot.schema_version, &snapshot.bytes)
             .unwrap();
         assert_eq!(fresh_flash.bytes().as_ref(), &[4, 5, 6]);
+    }
+
+    #[test]
+    fn crg_syscon_split_64bit_wdt_load_with_zero_low_word_preserves_value() {
+        let mut crg =
+            CrgSyscon::new(2, REF_SOC_BOOT_ROM_BASE, 0x55, false, ResetKind::Por).unwrap();
+        crg.write(
+            crg_reg::WDT_LOAD,
+            PhysicalWidth::Word,
+            &0u32.to_le_bytes(),
+            &mut BusAccessContext::new(None, 0, 10, &mut |_| {}, None),
+        )
+        .unwrap();
+        // Checkpointing mid-split must succeed and preserve the zero low word.
+        let mid_snap = crg.snapshot_state().unwrap();
+        let mut restored =
+            CrgSyscon::new(2, REF_SOC_BOOT_ROM_BASE, 0x55, false, ResetKind::Por).unwrap();
+        restored
+            .restore_state(mid_snap.schema_version, &mid_snap.bytes)
+            .unwrap();
+        restored
+            .write(
+                crg_reg::WDT_LOAD_HI,
+                PhysicalWidth::Word,
+                &1u32.to_le_bytes(),
+                &mut BusAccessContext::new(None, 0, 10, &mut |_| {}, None),
+            )
+            .unwrap();
+        let val = restored
+            .read(
+                crg_reg::WDT_LOAD,
+                PhysicalWidth::Doubleword,
+                PhysicalAccessKind::DataRead,
+                &mut BusAccessContext::new(None, 0, 10, &mut |_| {}, None),
+            )
+            .unwrap();
+        assert_eq!(
+            u64::from_le_bytes(val.as_slice().unwrap().try_into().unwrap()),
+            0x0000_0001_0000_0000
+        );
+        // Full value 0 still reads back clamped to 1 and arms at +1.
+        crg.write(
+            crg_reg::WDT_LOAD,
+            PhysicalWidth::Doubleword,
+            &0u64.to_le_bytes(),
+            &mut BusAccessContext::new(None, 0, 10, &mut |_| {}, None),
+        )
+        .unwrap();
+        let clamped = crg
+            .read(
+                crg_reg::WDT_LOAD,
+                PhysicalWidth::Doubleword,
+                PhysicalAccessKind::DataRead,
+                &mut BusAccessContext::new(None, 0, 10, &mut |_| {}, None),
+            )
+            .unwrap();
+        assert_eq!(
+            u64::from_le_bytes(clamped.as_slice().unwrap().try_into().unwrap()),
+            1
+        );
+        crg.write(
+            crg_reg::WDT_CTRL,
+            PhysicalWidth::Word,
+            &crg_reg::WDT_CTRL_ENABLE.to_le_bytes(),
+            &mut BusAccessContext::new(None, 0, 10, &mut |_| {}, None),
+        )
+        .unwrap();
+        assert_eq!(crg.next_deadline(), Some(11));
+    }
+
+    #[test]
+    fn crg_syscon_snapshot_rejects_mutated_hart0_invariants() {
+        let crg = CrgSyscon::new(2, REF_SOC_BOOT_ROM_BASE, 0x55, false, ResetKind::Por).unwrap();
+        let base_snap = crg.snapshot_state().unwrap();
+        let mut bad_addr = CrgSysconSnapshot::decode(&base_snap.bytes).unwrap();
+        bad_addr.hart_boot_addr[0] = REF_SOC_BOOT_ROM_BASE + 0x100;
+        let bad_addr_bytes = bad_addr.encode();
+
+        let mut bad_running = CrgSysconSnapshot::decode(&base_snap.bytes).unwrap();
+        bad_running.hart_running[0] = false;
+        let bad_running_bytes = bad_running.encode();
+
+        let mut fresh =
+            CrgSyscon::new(2, REF_SOC_BOOT_ROM_BASE, 0x55, false, ResetKind::Por).unwrap();
+        assert!(fresh
+            .restore_state(base_snap.schema_version, &bad_addr_bytes)
+            .is_err());
+        assert!(fresh
+            .restore_state(base_snap.schema_version, &bad_running_bytes)
+            .is_err());
+        assert!(validate_ref_soc_device_snapshot(
+            "crg-syscon",
+            base_snap.schema_version,
+            &bad_addr_bytes,
+            2,
+            REF_SOC_BOOT_ROM_BASE,
+            0,
+            0,
+        )
+        .is_err());
+        assert!(validate_ref_soc_device_snapshot(
+            "crg-syscon",
+            base_snap.schema_version,
+            &bad_running_bytes,
+            2,
+            REF_SOC_BOOT_ROM_BASE,
+            0,
+            0,
+        )
+        .is_err());
     }
 }

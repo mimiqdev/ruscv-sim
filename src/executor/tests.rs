@@ -735,3 +735,101 @@ fn test_install_image_bus_form_passes_guest_addresses_through() {
     assert_eq!(core.state().regs[5], 7);
     assert_eq!(core.state().pc, base + 4);
 }
+
+#[test]
+fn write_mem_rejects_u64_wrap_without_mutating_memory() {
+    let sim = RiscVSimulator::new(0x1000);
+    let err = sim
+        .write_mem(u64::MAX, &[0xAA, 0xBB])
+        .expect_err("wrapping write_mem must fail");
+    assert!(
+        err.to_string().contains("overflows the address space"),
+        "expected overflow error, got: {err}"
+    );
+    assert_eq!(sim.read_mem(0, 1).unwrap(), vec![0]);
+}
+
+struct HighAddrMemory {
+    last_byte: u8,
+}
+
+impl MemoryInterface for HighAddrMemory {
+    fn read_dword(&self, addr: u64) -> Result<u64, MemoryError> {
+        Err(MemoryError::InvalidAddress(addr))
+    }
+    fn read_word(&self, addr: u64) -> Result<u32, MemoryError> {
+        Err(MemoryError::InvalidAddress(addr))
+    }
+    fn read_half(&self, addr: u64) -> Result<u16, MemoryError> {
+        Err(MemoryError::InvalidAddress(addr))
+    }
+    fn read_byte(&self, addr: u64) -> Result<u8, MemoryError> {
+        if addr == u64::MAX {
+            Ok(self.last_byte)
+        } else {
+            Err(MemoryError::InvalidAddress(addr))
+        }
+    }
+    fn read_word_zext(&self, addr: u64) -> Result<u64, MemoryError> {
+        Err(MemoryError::InvalidAddress(addr))
+    }
+    fn read_half_zext(&self, addr: u64) -> Result<u64, MemoryError> {
+        Err(MemoryError::InvalidAddress(addr))
+    }
+    fn read_byte_zext(&self, addr: u64) -> Result<u64, MemoryError> {
+        self.read_byte(addr).map(u64::from)
+    }
+    fn read_word_sext(&self, addr: u64) -> Result<u64, MemoryError> {
+        Err(MemoryError::InvalidAddress(addr))
+    }
+    fn read_half_sext(&self, addr: u64) -> Result<u64, MemoryError> {
+        Err(MemoryError::InvalidAddress(addr))
+    }
+    fn read_byte_sext(&self, addr: u64) -> Result<u64, MemoryError> {
+        self.read_byte(addr).map(|b| i64::from(b as i8) as u64)
+    }
+    fn write_dword(&mut self, addr: u64, _value: u64) -> Result<(), MemoryError> {
+        Err(MemoryError::InvalidAddress(addr))
+    }
+    fn write_word(&mut self, addr: u64, _value: u32) -> Result<(), MemoryError> {
+        Err(MemoryError::InvalidAddress(addr))
+    }
+    fn write_half(&mut self, addr: u64, _value: u16) -> Result<(), MemoryError> {
+        Err(MemoryError::InvalidAddress(addr))
+    }
+    fn write_byte(&mut self, addr: u64, _value: u8) -> Result<(), MemoryError> {
+        Err(MemoryError::InvalidAddress(addr))
+    }
+    fn size(&self) -> usize {
+        0
+    }
+}
+
+#[test]
+fn dump_signature_handles_u64_max_boundary_and_rejects_overflow() {
+    let mem: Arc<Mutex<dyn MemoryInterface + Send + Sync>> =
+        Arc::new(Mutex::new(HighAddrMemory { last_byte: 0x5A }));
+    let exact_last = SignatureInfo {
+        vaddr: u64::MAX,
+        size: 1,
+        file_offset: 0,
+    };
+    assert_eq!(
+        dump_signature(&mem, Some(&exact_last)).unwrap(),
+        Some(vec![0x5A])
+    );
+
+    let overflow = SignatureInfo {
+        vaddr: u64::MAX,
+        size: 2,
+        file_offset: 0,
+    };
+    assert!(dump_signature(&mem, Some(&overflow)).is_err());
+
+    let overflow_aligned = SignatureInfo {
+        vaddr: u64::MAX - 7,
+        size: 16,
+        file_offset: 0,
+    };
+    assert!(dump_signature(&mem, Some(&overflow_aligned)).is_err());
+}

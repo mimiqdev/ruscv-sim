@@ -259,6 +259,11 @@ impl CsrSnapshot {
         };
         let privilege = decode_priv(&mut r)?;
         let virtualized = r.read_bool()?;
+        if virtualized && privilege == PrivilegeMode::Machine {
+            return Err(SnapshotError::malformed(
+                "CSR snapshot cannot be virtualized in Machine mode",
+            ));
+        }
         let time = r.read_u64()?;
         let seip_external = r.read_bool()?;
         let xs_bits_non_custom = r.read_u8()?;
@@ -608,6 +613,21 @@ impl CsrFile {
                 snapshot.storage.mhartid, *hart_id
             )));
         }
+        if snapshot.virtualized && snapshot.privilege == PrivilegeMode::Machine {
+            return Err(SnapshotError::malformed(
+                "CSR snapshot cannot be virtualized in Machine mode",
+            ));
+        }
+        // Reject virtualized snapshots when hypervisor is explicitly disabled.
+        // `validate_core_snapshot_bytes` creates an unconfigured `CsrFile::new`
+        // (`capability_overrides.hypervisor == None`) solely to pre-validate
+        // bytes before RAM allocation; every configured `RiscvCore` calls
+        // `set_hypervisor(...)`.
+        if snapshot.virtualized && !*hypervisor && capability_overrides.hypervisor == Some(false) {
+            return Err(SnapshotError::malformed(
+                "CSR snapshot is virtualized but hypervisor extension is disabled",
+            ));
+        }
         // Construction mirrors are rebuilt from the effective configuration.
         let _ = (
             hart_id,
@@ -682,5 +702,31 @@ mod tests {
         // A mismatched construction hart identity fails closed.
         let mut wrong = CsrFile::new(4);
         assert!(wrong.restore_snapshot_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn csr_snapshot_rejects_invalid_virtualized_states() {
+        let csr = CsrFile::new(0);
+        let bytes = csr.snapshot_bytes().unwrap();
+
+        let mut machine_virt = CsrSnapshot::decode(&bytes).unwrap();
+        machine_virt.privilege = PrivilegeMode::Machine;
+        machine_virt.virtualized = true;
+        let machine_virt_bytes = machine_virt.encode();
+        assert!(CsrSnapshot::decode(&machine_virt_bytes).is_err());
+
+        let mut target_h = CsrFile::new(0);
+        target_h.hypervisor = true;
+        assert!(target_h
+            .restore_snapshot_bytes(&machine_virt_bytes)
+            .is_err());
+
+        let mut sup_virt = CsrSnapshot::decode(&bytes).unwrap();
+        sup_virt.privilege = PrivilegeMode::Supervisor;
+        sup_virt.virtualized = true;
+        let sup_virt_bytes = sup_virt.encode();
+        let mut target_no_h = CsrFile::new(0);
+        target_no_h.set_hypervisor(false);
+        assert!(target_no_h.restore_snapshot_bytes(&sup_virt_bytes).is_err());
     }
 }

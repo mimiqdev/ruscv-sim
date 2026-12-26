@@ -992,13 +992,24 @@ impl RiscVSimulator {
 
     /// Write to memory
     pub fn write_mem(&self, addr: u64, data: &[u8]) -> Result<(), ExecutorError> {
+        if !data.is_empty() && addr.checked_add((data.len() - 1) as u64).is_none() {
+            return Err(ExecutorError::ExecutionError(format!(
+                "Memory write error: address 0x{addr:016x} size {} overflows the address space",
+                data.len()
+            )));
+        }
         self.machine
             .admit()
             .map_err(|error| ExecutorError::ExecutionError(error.to_string()))?;
         let mut guard = self.memory.lock().unwrap();
         for (i, &byte) in data.iter().enumerate() {
+            let current_addr = addr.checked_add(i as u64).ok_or_else(|| {
+                ExecutorError::ExecutionError(format!(
+                    "Memory write error: address 0x{addr:016x} offset {i} overflows the address space"
+                ))
+            })?;
             guard
-                .write_byte(addr + i as u64, byte)
+                .write_byte(current_addr, byte)
                 .map_err(|e| ExecutorError::ExecutionError(format!("Memory write error: {}", e)))?;
         }
         Ok(())

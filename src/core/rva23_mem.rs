@@ -835,7 +835,8 @@ impl RiscvCore {
                         "failed to lock data memory",
                     );
                 };
-                let mut buf_pos = 0usize;
+                let mut resolved = [(0u64, 0u64, 0u8); 8];
+                let mut count = 0usize;
                 for &(span_va, span_pa, span_len) in &spans {
                     for off in 0..span_len {
                         let chunk_va = span_va.wrapping_add(off as u64);
@@ -851,18 +852,40 @@ impl RiscvCore {
                                 Some(instruction),
                             );
                         };
-                        if let Err(err) = mem.write_byte(issued, buf[buf_pos]) {
-                            drop(mem);
-                            return self.map_memory_error_with_extra(
-                                err,
-                                access_fault,
-                                pc_before,
-                                chunk_va,
-                                extra,
-                                instruction,
-                            );
+                        let orig = match mem.read_byte(issued) {
+                            Ok(byte) => byte,
+                            Err(err) => {
+                                drop(mem);
+                                return self.map_memory_error_with_extra(
+                                    err,
+                                    access_fault,
+                                    pc_before,
+                                    chunk_va,
+                                    extra,
+                                    instruction,
+                                );
+                            }
+                        };
+                        resolved[count] = (chunk_va, issued, orig);
+                        count += 1;
+                    }
+                }
+                for idx in 0..count {
+                    let (chunk_va, issued, _) = resolved[idx];
+                    if let Err(err) = mem.write_byte(issued, buf[idx]) {
+                        for prev in (0..idx).rev() {
+                            let (_, prev_issued, prev_orig) = resolved[prev];
+                            let _ = mem.write_byte(prev_issued, prev_orig);
                         }
-                        buf_pos += 1;
+                        drop(mem);
+                        return self.map_memory_error_with_extra(
+                            err,
+                            access_fault,
+                            pc_before,
+                            chunk_va,
+                            extra,
+                            instruction,
+                        );
                     }
                 }
             }
@@ -1046,5 +1069,52 @@ impl RiscvCore {
         };
 
         self.finish_rva23_retire(pc_before, instruction, instruction_length, destination)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::{MemoryInterface, SimpleMemory};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn misaligned_store_data_mem_fallback_does_not_partially_mutate_page0_on_page1_fault() {
+        let mem = Arc::new(Mutex::new(SimpleMemory::new(0x1000)));
+        mem.lock().unwrap().write_byte(0x0fff, 0xA5).unwrap();
+        let mut core = RiscvCore::new(mem.clone(), mem.clone());
+        core.reset(0, 0);
+        core.base_addr = 0;
+        core.ram_window = None;
+        core.physical_storage_alignment = None;
+        core.data_access = None;
+        core.state_mut().regs[2] = 0x1122_3344;
+
+        let ctx = core.standard_translation_context(translation::AccessKind::Store);
+        let outcome = core.execute_misaligned_with_context(
+            ctx,
+            false,
+            MisalignedTarget::IntStore { rs2: 2 },
+            0x0fff,
+            4,
+            0,
+            0x0020_2023, // sw x2, 0(x0) placeholder
+            4,
+        );
+        match outcome {
+            StepOutcome::TrapEntered(trap) => {
+                assert_eq!(
+                    trap.cause,
+                    Trap::Exception(ExceptionCause::StoreAccessFault)
+                );
+                assert_eq!(trap.mtval, 0x1000);
+            }
+            other => panic!("expected StoreAccessFault, got {other:?}"),
+        }
+        assert_eq!(
+            mem.lock().unwrap().read_byte(0x0fff).unwrap(),
+            0xA5,
+            "page 0 must remain untouched when page 1 faults"
+        );
     }
 }

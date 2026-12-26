@@ -75,31 +75,22 @@ impl BitbangSession {
     }
 
     fn read_chunk(&mut self, block: bool) -> Result<Chunk, String> {
-        let mut buf = [0_u8; 512];
-        let read = {
-            let stream = self
-                .client
-                .as_mut()
-                .expect("client checked by ensure_client");
-            // A zero `read_timeout` is rejected on Linux. Nonblocking is the
-            // idle poll; a halted hart or a waiting WFI blocks in `read`.
+        let stream = self
+            .client
+            .as_mut()
+            .expect("client checked by ensure_client");
+        // A zero `read_timeout` is rejected on Linux. Nonblocking is the
+        // idle poll; a halted hart or a waiting WFI blocks in `read`.
+        stream
+            .set_nonblocking(!block)
+            .map_err(|error| error.to_string())?;
+        let result = read_chunk_from(stream, block);
+        if block {
             stream
-                .set_nonblocking(!block)
+                .set_nonblocking(true)
                 .map_err(|error| error.to_string())?;
-            let result = stream.read(&mut buf);
-            if block {
-                stream
-                    .set_nonblocking(true)
-                    .map_err(|error| error.to_string())?;
-            }
-            result
-        };
-        match read {
-            Ok(0) => Ok(Chunk::Eof),
-            Ok(n) => Ok(Chunk::Data(buf[..n].to_vec())),
-            Err(error) if is_idle(&error) => Ok(Chunk::Idle),
-            Err(error) => Err(error.to_string()),
         }
+        result
     }
 
     fn ensure_client(&mut self, block: bool) -> Result<bool, String> {
@@ -117,7 +108,12 @@ impl BitbangSession {
                 self.listener
                     .set_nonblocking(false)
                     .map_err(|error| error.to_string())?;
-                let accepted = self.listener.accept();
+                let accepted = loop {
+                    match self.listener.accept() {
+                        Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                        other => break other,
+                    }
+                };
                 self.listener
                     .set_nonblocking(true)
                     .map_err(|error| error.to_string())?;
@@ -158,6 +154,22 @@ enum Chunk {
     Data(Vec<u8>),
 }
 
+fn read_chunk_from<R: Read>(reader: &mut R, block: bool) -> Result<Chunk, String> {
+    let mut buf = [0_u8; 512];
+    let read = loop {
+        match reader.read(&mut buf) {
+            Err(error) if block && error.kind() == ErrorKind::Interrupted => continue,
+            other => break other,
+        }
+    };
+    match read {
+        Ok(0) => Ok(Chunk::Eof),
+        Ok(n) => Ok(Chunk::Data(buf[..n].to_vec())),
+        Err(error) if is_idle(&error) => Ok(Chunk::Idle),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 fn prepare_client(stream: &TcpStream) -> Result<(), String> {
     stream
         .set_nodelay(true)
@@ -173,4 +185,48 @@ fn is_idle(error: &std::io::Error) -> bool {
         error.kind(),
         ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct InterruptedThenByte {
+        remaining_interrupts: usize,
+        byte: u8,
+    }
+
+    impl Read for InterruptedThenByte {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.remaining_interrupts > 0 {
+                self.remaining_interrupts -= 1;
+                return Err(std::io::Error::from(ErrorKind::Interrupted));
+            }
+            buf[0] = self.byte;
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn blocking_read_chunk_retries_on_interrupted() {
+        let mut reader = InterruptedThenByte {
+            remaining_interrupts: 2,
+            byte: b'q',
+        };
+        match read_chunk_from(&mut reader, true).unwrap() {
+            Chunk::Data(bytes) => assert_eq!(bytes, b"q"),
+            Chunk::Idle => panic!("blocking read returned Idle on Interrupted"),
+            Chunk::Eof => panic!("unexpected EOF"),
+        }
+        assert_eq!(reader.remaining_interrupts, 0);
+
+        let mut nonblocking = InterruptedThenByte {
+            remaining_interrupts: 1,
+            byte: b'q',
+        };
+        assert!(matches!(
+            read_chunk_from(&mut nonblocking, false).unwrap(),
+            Chunk::Idle
+        ));
+    }
 }

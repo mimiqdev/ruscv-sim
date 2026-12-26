@@ -30,6 +30,20 @@ pub(crate) struct VirtioBlkSnapshot {
     pub(crate) interrupt_status: u32,
 }
 
+fn validate_queue_config(queue_num: u32, queue_ready: bool) -> Result<(), SnapshotError> {
+    if queue_num != 0 && (queue_num > QUEUE_NUM_MAX || !queue_num.is_power_of_two()) {
+        return Err(SnapshotError::malformed(format!(
+            "VirtIO queue_num {queue_num} is invalid"
+        )));
+    }
+    if queue_ready && queue_num == 0 {
+        return Err(SnapshotError::malformed(
+            "VirtIO queue_ready cannot be true when queue_num is 0",
+        ));
+    }
+    Ok(())
+}
+
 impl VirtioBlkSnapshot {
     pub(crate) fn disk_bytes(&self) -> &[u8] {
         &self.disk
@@ -88,12 +102,8 @@ impl VirtioBlkSnapshot {
         let features_accepted = r.read_bool()?;
         let queue_sel = r.read_u32()?;
         let queue_num = r.read_u32()?;
-        if queue_num != 0 && (queue_num > QUEUE_NUM_MAX || !queue_num.is_power_of_two()) {
-            return Err(SnapshotError::malformed(format!(
-                "VirtIO queue_num {queue_num} is invalid"
-            )));
-        }
         let queue_ready = r.read_bool()?;
+        validate_queue_config(queue_num, queue_ready)?;
         let queue_desc = r.read_u64()?;
         let queue_driver = r.read_u64()?;
         let queue_device = r.read_u64()?;
@@ -227,6 +237,7 @@ impl VirtioMmioBlk {
                 self.storage.len()
             )));
         }
+        validate_queue_config(snapshot.queue_num, snapshot.queue_ready)?;
         let VirtioMmioBlk {
             storage,
             read_only: _,

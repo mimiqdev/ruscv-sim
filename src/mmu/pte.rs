@@ -88,16 +88,6 @@ pub struct PagePermissions {
 }
 
 impl PagePermissions {
-    /// All permissions (R/W/X/U)
-    pub const fn all() -> Self {
-        Self {
-            read: true,
-            write: true,
-            execute: true,
-            user: true,
-        }
-    }
-
     /// No permissions
     pub const fn none() -> Self {
         Self {
@@ -118,16 +108,6 @@ impl PagePermissions {
         }
     }
 
-    /// Read-execute permissions (code segment)
-    pub const fn rx() -> Self {
-        Self {
-            read: true,
-            write: false,
-            execute: true,
-            user: false,
-        }
-    }
-
     /// Read-write-execute permissions
     pub const fn rwx() -> Self {
         Self {
@@ -135,26 +115,6 @@ impl PagePermissions {
             write: true,
             execute: true,
             user: false,
-        }
-    }
-
-    /// User read-write permissions
-    pub const fn user_rw() -> Self {
-        Self {
-            read: true,
-            write: true,
-            execute: false,
-            user: true,
-        }
-    }
-
-    /// User read-execute permissions
-    pub const fn user_rx() -> Self {
-        Self {
-            read: true,
-            write: false,
-            execute: true,
-            user: true,
         }
     }
 }
@@ -245,13 +205,6 @@ pub fn gstage_leaf_permits(
 }
 
 impl PageTableEntry {
-    const PPN0_SHIFT: u32 = 10;
-    const PPN1_SHIFT: u32 = 19;
-    const PPN2_SHIFT: u32 = 28;
-    const PPN0_MASK: u64 = 0x1FF; // 9 bits
-    const PPN1_MASK: u64 = 0x1FF; // 9 bits
-    const PPN2_MASK: u64 = 0x3FFFF; // 18 bits
-
     /// Create a PTE from raw bits
     pub const fn from_raw(bits: u64) -> Self {
         Self(bits)
@@ -275,35 +228,9 @@ impl PageTableEntry {
         self.0 & (flags::R | flags::W | flags::X) != 0
     }
 
-    /// Check if this is a pointer to another level of the page table
-    pub const fn is_pointer(&self) -> bool {
-        self.is_valid() && !self.is_leaf()
-    }
-
     /// Check if this is a valid leaf entry
     pub const fn is_valid_leaf(&self) -> bool {
         self.is_valid() && self.is_leaf()
-    }
-
-    /// Get PPN0 (Physical Page Number level 0)
-    ///
-    /// Used for 4KB page addressing
-    pub fn ppn0(&self) -> u64 {
-        (self.0 >> Self::PPN0_SHIFT) & Self::PPN0_MASK
-    }
-
-    /// Get PPN1 (Physical Page Number level 1)
-    ///
-    /// Used for 2MB megapage addressing
-    pub fn ppn1(&self) -> u64 {
-        (self.0 >> Self::PPN1_SHIFT) & Self::PPN1_MASK
-    }
-
-    /// Get PPN2 (Physical Page Number level 2)
-    ///
-    /// Used for 1GB gigapage addressing
-    pub fn ppn2(&self) -> u64 {
-        (self.0 >> Self::PPN2_SHIFT) & Self::PPN2_MASK
     }
 
     /// Get the full Physical Page Number
@@ -311,13 +238,6 @@ impl PageTableEntry {
     /// Combines PPN2, PPN1, and PPN0 into a single 44-bit value
     pub fn ppn(&self) -> u64 {
         (self.0 & flags::PPN_MASK) >> 10
-    }
-
-    /// Get the physical address (page-aligned)
-    ///
-    /// Returns the physical address by shifting the PPN left by 12 bits
-    pub fn physical_address(&self) -> u64 {
-        self.ppn() << 12
     }
 
     /// Get the permissions from this PTE
@@ -330,11 +250,6 @@ impl PageTableEntry {
         }
     }
 
-    /// Check if the global bit is set
-    pub const fn is_global(&self) -> bool {
-        self.0 & flags::G != 0
-    }
-
     /// Check if the accessed bit is set
     pub const fn is_accessed(&self) -> bool {
         self.0 & flags::A != 0
@@ -345,34 +260,14 @@ impl PageTableEntry {
         self.0 & flags::D != 0
     }
 
-    /// Set the accessed bit
-    pub fn set_accessed(&mut self) {
-        self.0 |= flags::A;
-    }
-
-    /// Set the dirty bit
-    pub fn set_dirty(&mut self) {
-        self.0 |= flags::D;
-    }
-
-    /// Clear the accessed bit
-    pub fn clear_accessed(&mut self) {
-        self.0 &= !flags::A;
-    }
-
-    /// Clear the dirty bit
-    pub fn clear_dirty(&mut self) {
-        self.0 &= !flags::D;
-    }
-
     /// Create a new leaf PTE
     ///
     /// # Arguments
-    /// * `ppn` - Physical Page Number
+    /// * `ppn` - Physical Page Number (masked to 44 bits)
     /// * `perms` - Page permissions
     /// * `global` - Whether this is a global mapping
     pub fn new_leaf(ppn: u64, perms: PagePermissions, global: bool) -> Self {
-        let mut bits = (ppn << 10) | flags::V;
+        let mut bits = ((ppn << 10) & flags::PPN_MASK) | flags::V;
         if perms.read {
             bits |= flags::R;
         }
@@ -394,9 +289,9 @@ impl PageTableEntry {
     /// Create a new pointer PTE (non-leaf)
     ///
     /// # Arguments
-    /// * `ppn` - Physical Page Number of the next level page table
+    /// * `ppn` - Physical Page Number of the next level page table (masked to 44 bits)
     pub fn new_pointer(ppn: u64) -> Self {
-        Self((ppn << 10) | flags::V)
+        Self(((ppn << 10) & flags::PPN_MASK) | flags::V)
     }
 
     /// Check if the permissions are valid
@@ -484,39 +379,6 @@ impl PageTableEntry {
     pub(crate) fn valid_at_level(&self, level: usize) -> bool {
         self.valid_at_level_with_svpbmt(level, false)
     }
-
-    /// Check if this PTE allows read access
-    pub const fn readable(&self) -> bool {
-        self.0 & flags::R != 0
-    }
-
-    /// Check if this PTE allows write access
-    pub const fn writable(&self) -> bool {
-        self.0 & flags::W != 0
-    }
-
-    /// Check if this PTE allows execute access
-    pub const fn executable(&self) -> bool {
-        self.0 & flags::X != 0
-    }
-
-    /// Check if this PTE allows user access
-    pub const fn user_accessible(&self) -> bool {
-        self.0 & flags::U != 0
-    }
-
-    /// Get the RSW (Reserved for Software) field
-    pub fn rsw(&self) -> u64 {
-        (self.0 & flags::RSW_MASK) >> 8
-    }
-
-    /// Set the RSW (Reserved for Software) field
-    ///
-    /// # Arguments
-    /// * `value` - 2-bit value to store in RSW field
-    pub fn set_rsw(&mut self, value: u64) {
-        self.0 = (self.0 & !flags::RSW_MASK) | ((value & 0x3) << 8);
-    }
 }
 
 #[cfg(test)]
@@ -538,7 +400,6 @@ mod tests {
     fn test_pte_pointer() {
         let pte = PageTableEntry::new_pointer(0x12345);
         assert!(pte.is_valid());
-        assert!(pte.is_pointer());
         assert!(!pte.is_leaf());
         assert_eq!(pte.ppn(), 0x12345);
     }
@@ -555,21 +416,6 @@ mod tests {
     }
 
     #[test]
-    fn test_pte_accessed_dirty() {
-        let mut pte = PageTableEntry::new_leaf(0x1000, PagePermissions::rw(), false);
-        assert!(!pte.is_accessed());
-        assert!(!pte.is_dirty());
-        pte.set_accessed();
-        assert!(pte.is_accessed());
-        pte.set_dirty();
-        assert!(pte.is_dirty());
-        pte.clear_accessed();
-        assert!(!pte.is_accessed());
-        pte.clear_dirty();
-        assert!(!pte.is_dirty());
-    }
-
-    #[test]
     fn test_invalid_permissions() {
         // W=1, R=0 is reserved
         let pte = PageTableEntry::from_raw(flags::V | flags::W);
@@ -577,56 +423,9 @@ mod tests {
     }
 
     #[test]
-    fn test_pte_global() {
-        let pte = PageTableEntry::new_leaf(0x1000, PagePermissions::rwx(), true);
-        assert!(pte.is_global());
-
-        let pte2 = PageTableEntry::new_leaf(0x1000, PagePermissions::rwx(), false);
-        assert!(!pte2.is_global());
-    }
-
-    #[test]
-    fn test_pte_user() {
-        let pte = PageTableEntry::new_leaf(0x1000, PagePermissions::user_rw(), false);
-        assert!(pte.user_accessible());
-        assert!(pte.permissions().user);
-    }
-
-    #[test]
     fn test_pte_ppn_extraction() {
-        // Create PTE with specific PPN values
-        // PPN2 = 0x123, PPN1 = 0x45, PPN0 = 0x67
-        // Full PPN = (0x123 << 18) | (0x45 << 9) | 0x67 = 0x48A2B67 >> 10 ... wait
-        // Let's use simpler values
         let pte = PageTableEntry::from_raw((0x12345 << 10) | flags::V | flags::R);
-
         assert_eq!(pte.ppn(), 0x12345);
-        assert_eq!(pte.physical_address(), 0x12345 << 12);
-    }
-
-    #[test]
-    fn test_pte_rsw() {
-        let mut pte = PageTableEntry::new_leaf(0x1000, PagePermissions::rw(), false);
-        assert_eq!(pte.rsw(), 0);
-
-        pte.set_rsw(3);
-        assert_eq!(pte.rsw(), 3);
-
-        pte.set_rsw(1);
-        assert_eq!(pte.rsw(), 1);
-    }
-
-    #[test]
-    fn test_permission_helpers() {
-        let pte = PageTableEntry::new_leaf(0x1000, PagePermissions::rwx(), false);
-        assert!(pte.readable());
-        assert!(pte.writable());
-        assert!(pte.executable());
-
-        let pte_rx = PageTableEntry::new_leaf(0x1000, PagePermissions::rx(), false);
-        assert!(pte_rx.readable());
-        assert!(!pte_rx.writable());
-        assert!(pte_rx.executable());
     }
 
     #[test]
@@ -716,5 +515,17 @@ mod tests {
         assert!(!napot_pbmt_nc.valid_at_level_with_capabilities(0, false, true));
         assert!(napot_pbmt_nc.valid_at_level_with_capabilities(0, true, true));
         assert!(!napot_pbmt_res.valid_at_level_with_capabilities(0, true, true));
+    }
+
+    #[test]
+    fn test_new_leaf_and_pointer_mask_ppn_to_44_bits() {
+        let overflow_ppn = u64::MAX;
+        let leaf = PageTableEntry::new_leaf(overflow_ppn, PagePermissions::rw(), false);
+        assert_eq!(leaf.bits() >> 54, 0);
+        assert_eq!(leaf.ppn(), 0xFFF_FFFF_FFFF);
+
+        let ptr = PageTableEntry::new_pointer(overflow_ppn);
+        assert_eq!(ptr.bits() >> 54, 0);
+        assert_eq!(ptr.ppn(), 0xFFF_FFFF_FFFF);
     }
 }

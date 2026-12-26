@@ -226,28 +226,36 @@ impl AddressMap {
 
     /// Finds the nearest mapped MMIO/ROM or RAM region to `addr` for diagnostics.
     pub fn nearest_region(&self, addr: u64) -> Option<(&'static str, u64, u64)> {
-        let distance = |base: u64, size: u64| -> u64 {
-            let end = base.saturating_add(size);
-            if addr < base {
-                base - addr
-            } else if addr >= end {
-                addr - end + 1
-            } else {
-                0
-            }
-        };
         let mut best: Option<(u64, &'static str, u64, u64)> = None;
         if self.ram_size > 0 {
             let size = self.ram_size as u64;
-            best = Some((distance(self.ram_base, size), "ram", self.ram_base, size));
+            best = Some((
+                region_distance(addr, self.ram_base, size),
+                "ram",
+                self.ram_base,
+                size,
+            ));
         }
         for ap in &self.apertures {
-            let d = distance(ap.base, ap.size);
+            let d = region_distance(addr, ap.base, ap.size);
             if best.is_none_or(|(best_d, _, _, _)| d < best_d) {
                 best = Some((d, ap.name, ap.base, ap.size));
             }
         }
         best.map(|(_, name, base, size)| (name, base, size))
+    }
+}
+
+pub(super) fn region_distance(addr: u64, base: u64, size: u64) -> u64 {
+    let addr = u128::from(addr);
+    let base = u128::from(base);
+    let end = base + u128::from(size);
+    if addr < base {
+        (base - addr) as u64
+    } else if addr >= end {
+        (addr - end).saturating_add(1).min(u128::from(u64::MAX)) as u64
+    } else {
+        0
     }
 }
 
