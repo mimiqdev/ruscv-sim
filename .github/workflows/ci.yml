@@ -289,7 +289,8 @@ jobs:
         run: cargo fetch --locked
 
       # Each control rebuilds one changed file, so incremental builds without
-      # debug information matter here.
+      # debug information matter here.  Those builds do not fill four cores, so
+      # two controls run at once.
       - name: Run debug mutation controls
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
@@ -301,7 +302,7 @@ jobs:
         run: |
           total=$(jq length <<<"$SHARDS")
           python3 scripts/verify_stage6_mutations.py --source-ref HEAD \
-            ${BASE:+--changed-since "$BASE"} --shard "$SHARD/$total"
+            ${BASE:+--changed-since "$BASE"} --shard "$SHARD/$total" --jobs 2
 
   mutation-controls:
     name: Debug mutation controls
