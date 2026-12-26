@@ -6,12 +6,14 @@ on:
     paths:
       - Dockerfile
       - .dockerignore
+      - scripts/debug/spike-5d996117-empty-progbuf.patch
       - .github/workflows/dev-container.yml
   pull_request:
     branches: [main]
     paths:
       - Dockerfile
       - .dockerignore
+      - scripts/debug/spike-5d996117-empty-progbuf.patch
       - .github/workflows/dev-container.yml
   workflow_dispatch:
 

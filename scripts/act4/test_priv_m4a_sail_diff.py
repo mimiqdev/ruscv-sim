@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -8,9 +9,38 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
 import run_priv_m4a_sail_diff as m4a
+import run_rvv_sail_diff as rvv
 
 
 class PrivM4ASailDiffTests(unittest.TestCase):
+    def _make_fake_m4a_env(
+        self,
+        root: Path,
+        *,
+        create_sim: bool = True,
+        stale_report_text: str | None = None,
+    ) -> tuple[dict[str, Path], Path, Path | None]:
+        stale_report: Path | None = None
+        if stale_report_text is not None:
+            out_dir = root / "diff_m4a"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            stale_report = out_dir / "report.json"
+            stale_report.write_text(stale_report_text, encoding="utf-8")
+        sail_bin = root / "tools/sail/bin/sail_riscv_sim"
+        gcc_bin = root / "tools/gcc/bin/riscv64-unknown-elf-gcc"
+        sail_bin.parent.mkdir(parents=True, exist_ok=True)
+        gcc_bin.parent.mkdir(parents=True, exist_ok=True)
+        sail_bin.write_text("", encoding="utf-8")
+        gcc_bin.write_text("", encoding="utf-8")
+        sim_bin = root / "sim"
+        if create_sim:
+            sim_bin.write_text("", encoding="utf-8")
+        paths = {
+            "workdir": root,
+            "sail_bin": sail_bin.parent,
+            "gcc_bin": gcc_bin.parent,
+        }
+        return paths, sim_bin, stale_report
     def test_derive_priv_m4a_sail_config_sets_h_geilen_zero_and_stateen(self) -> None:
         template = json.dumps(
             {
@@ -213,22 +243,12 @@ class PrivM4ASailDiffTests(unittest.TestCase):
             self.assertEqual(m4a.compare_signatures(ref, sim, expected_words=1), (False, 0))
 
     def test_failed_rerun_removes_stale_report_and_raises_assertion_error(self) -> None:
-        import tempfile
-
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            out_dir = root / "diff_m4a"
-            out_dir.mkdir(parents=True)
-            stale_report = out_dir / "report.json"
-            stale_report.write_text('{"exact_match": true}', encoding="utf-8")
-            sail_bin = root / "tools/sail/bin/sail_riscv_sim"
-            gcc_bin = root / "tools/gcc/bin/riscv64-unknown-elf-gcc"
-            sail_bin.parent.mkdir(parents=True)
-            gcc_bin.parent.mkdir(parents=True)
-            sail_bin.write_text("", encoding="utf-8")
-            gcc_bin.write_text("", encoding="utf-8")
-            sim_bin = root / "sim"
-            sim_bin.write_text("", encoding="utf-8")
+            paths, sim_bin, stale_report = self._make_fake_m4a_env(
+                root, stale_report_text='{"exact_match": true}'
+            )
+            assert stale_report is not None
 
             def fake_sail(_sail: Path, _cfg: Path, _elf: Path, sig: Path) -> None:
                 sig.write_text("0000000000000001\n" * m4a.EXPECTED_M4A_SIGNATURE_WORDS, encoding="utf-8")
@@ -245,6 +265,7 @@ class PrivM4ASailDiffTests(unittest.TestCase):
                 ),
                 stderr="",
             )
+
             def fake_run_command(cmd: list[str], **_kwargs: object) -> mock.Mock:
                 if "--version" in cmd:
                     return mock.Mock(returncode=0, stdout="0.17.1\n", stderr="")
@@ -254,15 +275,7 @@ class PrivM4ASailDiffTests(unittest.TestCase):
                 mock.patch.object(
                     m4a, "load_pins", return_value={"sail": {"version": "0.17.1"}}
                 ),
-                mock.patch.object(
-                    m4a,
-                    "provision_all",
-                    return_value={
-                        "workdir": root,
-                        "sail_bin": sail_bin.parent,
-                        "gcc_bin": gcc_bin.parent,
-                    },
-                ),
+                mock.patch.object(m4a, "provision_all", return_value=paths),
                 mock.patch.object(m4a, "run_command", side_effect=fake_run_command),
                 mock.patch.object(m4a, "derive_priv_m4a_sail_config", return_value={}),
                 mock.patch.object(m4a, "compile_guest"),
@@ -274,36 +287,18 @@ class PrivM4ASailDiffTests(unittest.TestCase):
             self.assertFalse(stale_report.exists())
 
     def test_sail_version_mismatch_fails_before_compile_without_report(self) -> None:
-        import tempfile
-
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            out_dir = root / "diff_m4a"
-            out_dir.mkdir(parents=True)
-            stale_report = out_dir / "report.json"
-            stale_report.write_text('{"exact_match": true}', encoding="utf-8")
-            sail_bin = root / "tools/sail/bin/sail_riscv_sim"
-            gcc_bin = root / "tools/gcc/bin/riscv64-unknown-elf-gcc"
-            sail_bin.parent.mkdir(parents=True)
-            gcc_bin.parent.mkdir(parents=True)
-            sail_bin.write_text("", encoding="utf-8")
-            gcc_bin.write_text("", encoding="utf-8")
-            sim_bin = root / "sim"
-            sim_bin.write_text("", encoding="utf-8")
+            paths, sim_bin, stale_report = self._make_fake_m4a_env(
+                root, stale_report_text='{"exact_match": true}'
+            )
+            assert stale_report is not None
             compile_mock = mock.Mock()
             with (
                 mock.patch.object(
                     m4a, "load_pins", return_value={"sail": {"version": "0.17.1"}}
                 ),
-                mock.patch.object(
-                    m4a,
-                    "provision_all",
-                    return_value={
-                        "workdir": root,
-                        "sail_bin": sail_bin.parent,
-                        "gcc_bin": gcc_bin.parent,
-                    },
-                ),
+                mock.patch.object(m4a, "provision_all", return_value=paths),
                 mock.patch.object(
                     m4a,
                     "run_command",
@@ -318,39 +313,33 @@ class PrivM4ASailDiffTests(unittest.TestCase):
             self.assertFalse(stale_report.exists())
 
     def test_early_missing_sim_removes_stale_report(self) -> None:
-        import tempfile
-
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            out_dir = root / "diff_m4a"
-            out_dir.mkdir(parents=True)
-            stale_report = out_dir / "report.json"
-            stale_report.write_text('{"exact_match": true}', encoding="utf-8")
-            sail_bin = root / "tools/sail/bin/sail_riscv_sim"
-            gcc_bin = root / "tools/gcc/bin/riscv64-unknown-elf-gcc"
-            sail_bin.parent.mkdir(parents=True)
-            gcc_bin.parent.mkdir(parents=True)
-            sail_bin.write_text("", encoding="utf-8")
-            gcc_bin.write_text("", encoding="utf-8")
+            paths, _sim_bin, stale_report = self._make_fake_m4a_env(
+                root, create_sim=False, stale_report_text='{"exact_match": true}'
+            )
+            assert stale_report is not None
             with (
                 mock.patch.object(m4a, "load_pins"),
-                mock.patch.object(
-                    m4a,
-                    "provision_all",
-                    return_value={
-                        "workdir": root,
-                        "sail_bin": sail_bin.parent,
-                        "gcc_bin": gcc_bin.parent,
-                    },
-                ),
+                mock.patch.object(m4a, "provision_all", return_value=paths),
             ):
                 with self.assertRaises(FileNotFoundError):
                     m4a.run_m4a_diff(root, root / "missing-sim", skip_provision=True)
             self.assertFalse(stale_report.exists())
 
-    def test_compare_signatures_requires_byte_for_byte_equality(self) -> None:
-        import tempfile
+    def test_rvv_compare_signatures_rejects_identical_malformed_hex(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            sail_sig = d / "sail.sig"
+            dut_sig = d / "dut.sig"
+            bad = "not_a_hex_word!!\n"
+            sail_sig.write_text(bad, encoding="ascii")
+            dut_sig.write_text(bad, encoding="ascii")
+            res = rvv.compare_signatures(sail_sig, dut_sig, granularity=8)
+            self.assertFalse(res["matched"])
+            self.assertIn("malformed", res["reason"])
 
+    def test_compare_signatures_requires_byte_for_byte_equality(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             ref = d / "sail.sig"
@@ -370,19 +359,10 @@ class PrivM4ASailDiffTests(unittest.TestCase):
             self.assertEqual(m4a.compare_signatures(ref, sim, expected_words=2), (False, 0))
 
     def test_negative_control_retry_rejects_signal_and_non_one_exit_code(self) -> None:
-        import tempfile
-
         for bad_rc in (-15, 2):
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                sail_bin = root / "tools/sail/bin/sail_riscv_sim"
-                gcc_bin = root / "tools/gcc/bin/riscv64-unknown-elf-gcc"
-                sail_bin.parent.mkdir(parents=True)
-                gcc_bin.parent.mkdir(parents=True)
-                sail_bin.write_text("", encoding="utf-8")
-                gcc_bin.write_text("", encoding="utf-8")
-                sim_bin = root / "sim"
-                sim_bin.write_text("", encoding="utf-8")
+                paths, sim_bin, _stale = self._make_fake_m4a_env(root)
 
                 def fake_run_command(cmd: list[str], **_kwargs: object) -> mock.Mock:
                     if "--version" in cmd:
@@ -434,15 +414,7 @@ class PrivM4ASailDiffTests(unittest.TestCase):
                     mock.patch.object(
                         m4a, "load_pins", return_value={"sail": {"version": "0.17.1"}}
                     ),
-                    mock.patch.object(
-                        m4a,
-                        "provision_all",
-                        return_value={
-                            "workdir": root,
-                            "sail_bin": sail_bin.parent,
-                            "gcc_bin": gcc_bin.parent,
-                        },
-                    ),
+                    mock.patch.object(m4a, "provision_all", return_value=paths),
                     mock.patch.object(m4a, "run_command", side_effect=fake_run_command),
                     mock.patch.object(m4a, "derive_priv_m4a_sail_config", return_value={}),
                     mock.patch.object(m4a, "compile_guest"),
@@ -454,6 +426,84 @@ class PrivM4ASailDiffTests(unittest.TestCase):
                 # Must NOT retry negative control when exit code != 1 (only 1 pos + 1 neg call).
                 self.assertEqual(len(ruscv_calls), 2)
                 self.assertFalse((root / "diff_m4a" / "report.json").exists())
+
+    def test_hupmm_negative_control_retries_without_signature_on_no_data(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths, sim_bin, _stale = self._make_fake_m4a_env(root)
+
+            def fake_run_command(cmd: list[str], **_kwargs: object) -> mock.Mock:
+                if "--version" in cmd:
+                    return mock.Mock(returncode=0, stdout="0.17.1\n", stderr="")
+                return mock.Mock(returncode=0, stdout="{}", stderr="")
+
+            def fake_sail(_sail: Path, _cfg: Path, elf: Path, sig: Path) -> None:
+                words = (
+                    m4a.EXPECTED_HUPMM_SIGNATURE_WORDS
+                    if "hupmm" in str(elf)
+                    else m4a.EXPECTED_M4A_SIGNATURE_WORDS
+                )
+                sig.write_text("0000000000000001\n" * words, encoding="utf-8")
+
+            hupmm_neg_sigs: list[Path | None] = []
+
+            def fake_ruscv(
+                _sim: Path,
+                elf: Path,
+                sig_path: Path | None,
+                *,
+                hypervisor: bool = True,
+                pointer_masking: bool = False,
+                **_kwargs: object,
+            ) -> mock.Mock:
+                pass_out = (
+                    "========== Execution Result ==========\n"
+                    "Exit Code:  0\nCycles:     10\n"
+                    "Final PC:   0x0000000080000000\nStatus:     SUCCESS\n"
+                    "=====================================\n"
+                )
+                fail_out = (
+                    "========== Execution Result ==========\n"
+                    "Exit Code:  1\nCycles:     10\n"
+                    "Final PC:   0x0000000080000000\nStatus:     FAILED\n"
+                    "=====================================\n"
+                )
+                if "hupmm" in str(elf) and not pointer_masking:
+                    hupmm_neg_sigs.append(sig_path)
+                    if sig_path is not None:
+                        return mock.Mock(
+                            returncode=1,
+                            stdout="",
+                            stderr="Error: --signature requested, but no signature data was produced\n",
+                        )
+                    return mock.Mock(returncode=1, stdout=fail_out, stderr="")
+                if not hypervisor:
+                    return mock.Mock(returncode=1, stdout=fail_out, stderr="")
+                assert sig_path is not None
+                words = (
+                    m4a.EXPECTED_HUPMM_SIGNATURE_WORDS
+                    if "hupmm" in str(elf)
+                    else m4a.EXPECTED_M4A_SIGNATURE_WORDS
+                )
+                sig_path.write_text("0000000000000001\n" * words, encoding="utf-8")
+                return mock.Mock(returncode=0, stdout=pass_out, stderr="")
+
+            with (
+                mock.patch.object(
+                    m4a, "load_pins", return_value={"sail": {"version": "0.17.1"}}
+                ),
+                mock.patch.object(m4a, "provision_all", return_value=paths),
+                mock.patch.object(m4a, "run_command", side_effect=fake_run_command),
+                mock.patch.object(m4a, "derive_priv_m4a_sail_config", return_value={}),
+                mock.patch.object(m4a, "compile_guest"),
+                mock.patch.object(m4a, "run_sail_signature", side_effect=fake_sail),
+                mock.patch.object(m4a, "run_ruscv_signature", side_effect=fake_ruscv),
+            ):
+                report = m4a.run_m4a_diff(root, sim_bin, skip_provision=True)
+            self.assertEqual(len(hupmm_neg_sigs), 2)
+            self.assertIsNotNone(hupmm_neg_sigs[0])
+            self.assertIsNone(hupmm_neg_sigs[1])
+            self.assertEqual(report["hupmm_negative_control"], "guest-fail")
 
     def test_compile_guest_unlinks_stale_elf_and_rejects_no_output(self) -> None:
         import tempfile

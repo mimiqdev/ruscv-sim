@@ -7,7 +7,7 @@
 # and clear; the guest checks both retire and that a known register is
 # unchanged across them.
 
-    .equ CAUSE_ILLEGAL, 2
+    .equ CAUSE_ECALL_U, 8
     .equ ANY, -2
 
 .section .text
@@ -68,13 +68,13 @@ s_fence:
     sret
 u_fence:
     fence
-    # U cannot write senvcfg; the read of an M CSR proves the mode and
-    # returns to M to finish.
-    li      s5, CAUSE_ILLEGAL
-    li      s6, 0x30102373              # csrr t1,misa (§7.8 ruling)
+    # ECALL from U produces mcause == 8 (distinct from S=9 and M=11), proving
+    # sret actually dropped privilege to U mode.
+    li      s5, CAUSE_ECALL_U
+    li      s6, 0
     la      s7, done_ok
     li      s4, 0x1800                  # return to M
-    csrr    t1, misa
+    ecall
     j       fail
 done_ok:
     csrr    t1, 0x30A

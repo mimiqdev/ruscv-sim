@@ -8,6 +8,9 @@ test_data:
     .word 0x80000000       # -ve in signed 32-bit (should sign-extend to 0xFFFFFFFF80000000)
     .word 0xFFFFFFFF       # -1 in signed 32-bit (should sign-extend to 0xFFFFFFFFFFFFFFFF)
     .word 0x00000000       # zero
+    .align 3
+scratch:
+    .dword 0
 
 .section .text
 .globl _start
@@ -42,8 +45,7 @@ _start:
     bne     x4, x7, fail        # if x4 != 0, fail
 
     # === Test 5: Store then Load (verify SW works with LW) ===
-    # Create a test area on stack
-    addi    x11, x10, 16        # x11 = test_data + 16 (scratch area)
+    la      x11, scratch        # x11 = reserved scratch dword inside .data
     li      x5, 0xAABBCCDD      # x5 = test value
     sw      x5, 0(x11)          # store word
     lw      x6, 0(x11)          # load word back

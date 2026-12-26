@@ -232,10 +232,13 @@ skip_epc:
     .align 2
 vect_base:
     j       unexpected                  # cause 0: must not be taken
-    li      s3, 1                       # cause 1 (SSI): set the marker
-    j       trap_handler
+    j       vect_cause1                 # cause 1 (SSI): 4-byte slot
     j       unexpected                  # cause 2
     j       unexpected                  # cause 3
+
+vect_cause1:
+    li      s3, 1                       # set vectored-entry marker
+    j       trap_handler
 
 .section .tohost
 .align 3

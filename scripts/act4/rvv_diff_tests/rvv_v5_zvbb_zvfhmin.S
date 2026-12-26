@@ -454,10 +454,10 @@ rvtest_entry_point:
     vwsll.vv v2, v2, v4
     SIG_TRAP_INFO
 
-    /* Zvbb: masked op with vd=v0 and masked op with vs2=v0 */
+    /* Zvbb: masked op with vd=v0 and widening op with vd overlapping vs1 (lowest part) */
     vandn.vv v0, v2, v3, v0.t
     SIG_TRAP_INFO
-    vandn.vv v4, v0, v3, v0.t
+    vwsll.vv v2, v4, v2
     SIG_TRAP_INFO
 
     /* Zvfhmin: vfncvt.f.f.w with reserved frm=5 */

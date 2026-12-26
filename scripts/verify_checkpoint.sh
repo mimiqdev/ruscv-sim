@@ -44,6 +44,8 @@ case "$CASE_FILTER" in
 esac
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/lib/verify_common.sh
+source "$REPO_ROOT/scripts/lib/verify_common.sh"
 BOOT_CACHE="${RUSCV_LINUX_BOOT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/ruscv-sim/linux-boot}"
 KVM_CACHE="${RUSCV_LINUX_KVM_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/ruscv-sim/linux-kvm}"
 DOCKER_IMAGE="${RUSCV_REF_SOC_DOCKER_IMAGE:-ruscv-sim-kvm-builder:local}"
@@ -80,29 +82,6 @@ elif [ "$CASE_FILTER" = "all" ] || [ "$CASE_FILTER" = "virt" ] || [ "$CASE_FILTE
     exit 1
 fi
 
-fetch_verified() {
-    local url="$1" dst="$2" expected_sha="$3"
-    if [ -f "$dst" ]; then
-        local actual
-        actual="$(sha256sum "$dst" | awk '{print $1}')"
-        if [ "$actual" = "$expected_sha" ]; then
-            return 0
-        fi
-        rm -f "$dst"
-    fi
-    echo "==> Downloading $(basename "$dst")"
-    local tmp="${dst}.part.$$"
-    curl -fsSL -o "$tmp" "$url"
-    local actual
-    actual="$(sha256sum "$tmp" | awk '{print $1}')"
-    if [ "$actual" != "$expected_sha" ]; then
-        rm -f "$tmp"
-        echo "error: SHA-256 mismatch for $url (got $actual, expected $expected_sha)" >&2
-        exit 1
-    fi
-    mv -f "$tmp" "$dst"
-}
-
 need_virt=0; need_ref=0; need_kvm=0; need_aia=0; need_kvm_aia=0
 case "$CASE_FILTER" in
     virt) need_virt=1 ;;
@@ -126,28 +105,7 @@ if [ "$need_ref" -eq 1 ]; then
     fetch_verified "$LINUX_SRC_URL" "$LINUX_SRC_TAR" "$LINUX_SRC_SHA"
 fi
 
-if [ -n "${RUSCV_SIM_BIN:-}" ]; then
-    SIM_BIN="$RUSCV_SIM_BIN"
-else
-    echo "==> Building release ruscv-sim binary"
-    SIM_BIN="$(
-        cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --release --bin ruscv-sim --message-format=json \
-            | python3 -c '
-import json, sys
-exe = None
-for line in sys.stdin:
-    try:
-        msg = json.loads(line)
-    except ValueError:
-        continue
-    if msg.get("reason") == "compiler-artifact" and msg.get("target", {}).get("name") == "ruscv-sim" and msg.get("executable"):
-        exe = msg["executable"]
-if not exe:
-    sys.exit("error: cargo build did not report ruscv-sim executable path")
-print(exe)
-'
-    )"
-fi
+SIM_BIN="$(resolve_sim_bin "$REPO_ROOT")"
 
 if [ "$need_kvm" -eq 1 ] || [ "$need_kvm_aia" -eq 1 ]; then
     KVM_IMAGE="$KVM_CACHE/out/Image"
@@ -207,36 +165,8 @@ BUSYBOX_BIN="$WORKDIR/busybox_pkg/bin/busybox.static"
 gzip -dc "$WORKDIR/linux_pkg/boot/vmlinuz-lts" > "$WORKDIR/Image"
 MODBASE="$(echo "$WORKDIR"/linux_pkg/lib/modules/*/kernel/drivers)"
 
-compile_dtb() {
-    local src_dts="$1" out_dtb="$2" initrd_start="${3:-}" initrd_file="${4:-}"
-    local tmp_dts="$WORKDIR/$(basename "$out_dtb").dts"
-    cp "$src_dts" "$tmp_dts"
-    if [ -n "$initrd_start" ] && [ -n "$initrd_file" ]; then
-        local size end_hex
-        size="$(stat -c %s "$initrd_file")"
-        end_hex="$(printf "0x%x" $((initrd_start + size)))"
-        python3 - "$tmp_dts" "$initrd_start" "$end_hex" <<'PY'
-import pathlib, sys
-p = pathlib.Path(sys.argv[1])
-start, end = sys.argv[2], sys.argv[3]
-text = p.read_text()
-needle = 'stdout-path = "/soc/serial@10000000";'
-replacement = (
-    needle
-    + f'\n\t\tlinux,initrd-start = <0x0 {start}>;'
-    + f'\n\t\tlinux,initrd-end = <0x0 {end}>;'
-)
-assert needle in text, "stdout-path anchor missing in DTS"
-p.write_text(text.replace(needle, replacement, 1))
-PY
-    fi
-    local dtc_err
-    dtc_err="$(dtc -I dts -O dtb -o "$out_dtb" "$tmp_dts" 2>&1)"
-    if [ -n "$dtc_err" ]; then
-        echo "error: dtc emitted warnings/errors for $src_dts:" >&2
-        echo "$dtc_err" >&2
-        exit 1
-    fi
+compile_checkpoint_dtb() {
+    compile_dtb "$WORKDIR" "$@"
 }
 
 build_initramfs() {
@@ -459,7 +389,7 @@ echo "===V_WORKLOAD_DONE==="
 poweroff -f
 EOF
     build_initramfs "$WORKDIR/init_virt.sh" "$WORKDIR/initramfs_virt.cpio.gz" virt
-    compile_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-4cpu.dts" "$WORKDIR/virt_4cpu.dtb" \
+    compile_checkpoint_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-4cpu.dts" "$WORKDIR/virt_4cpu.dtb" \
         0x85000000 "$WORKDIR/initramfs_virt.cpio.gz"
     dd if=/dev/zero of="$WORKDIR/base_ext4.img" bs=1M count=8 2>/dev/null
     "$MKFS_EXT4" -q -F "$WORKDIR/base_ext4.img"
@@ -528,7 +458,7 @@ echo "===AIA_WORKLOAD_DONE==="
 poweroff -f
 EOF
     build_initramfs "$WORKDIR/init_aia.sh" "$WORKDIR/initramfs_aia.cpio.gz" virt
-    compile_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-4cpu-aplic-imsic.dts" "$WORKDIR/aia_4cpu.dtb" \
+    compile_checkpoint_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-4cpu-aplic-imsic.dts" "$WORKDIR/aia_4cpu.dtb" \
         0x85000000 "$WORKDIR/initramfs_aia.cpio.gz"
     dd if=/dev/zero of="$WORKDIR/base_ext4_aia.img" bs=1M count=8 2>/dev/null
     "$MKFS_EXT4" -q -F "$WORKDIR/base_ext4_aia.img"
@@ -580,7 +510,7 @@ echo "===R_WORKLOAD_DONE==="
 poweroff -f
 EOF
     build_initramfs "$WORKDIR/init_ref_soc.sh" "$WORKDIR/initramfs_ref_soc.cpio.gz" ref-soc
-    compile_dtb "$REPO_ROOT/docs/platforms/ruscv-ref-soc-4cpu.dts" "$WORKDIR/ref_soc_4cpu.dtb" \
+    compile_checkpoint_dtb "$REPO_ROOT/docs/platforms/ruscv-ref-soc-4cpu.dts" "$WORKDIR/ref_soc_4cpu.dtb" \
         0x85000000 "$WORKDIR/initramfs_ref_soc.cpio.gz"
     python3 "$REPO_ROOT/scripts/ref_soc/pack_bootflash.py" \
         --opensbi "$FW_DYNAMIC" \
@@ -692,12 +622,7 @@ if stdout_old not in text:
 text = text.replace(stdout_old, stdout_new, 1)
 pathlib.Path(dst).write_text(text)
 PY
-    DTC_ERR="$(dtc -I dts -O dtb -o "$WORKDIR/kvm_host.dtb" "$WORKDIR/kvm_host.dts" 2>&1)"
-    if [ -n "$DTC_ERR" ]; then
-        echo "error: dtc emitted warnings/errors:" >&2
-        echo "$DTC_ERR" >&2
-        exit 1
-    fi
+    run_dtc "$WORKDIR/kvm_host.dts" "$WORKDIR/kvm_host.dtb"
     KVM_CHECKPOINT_VTIME="${RUSCV_KVM_CHECKPOINT_VTIME:-310000000}"
     python3 "$REPO_ROOT/scripts/checkpoint/verify_case.py" \
         --name "kvm-guest-v1-linux612" \
@@ -857,12 +782,7 @@ if stdout_old not in text:
 text = text.replace(stdout_old, stdout_new, 1)
 pathlib.Path(dst).write_text(text)
 PY
-    DTC_ERR="$(dtc -I dts -O dtb -o "$WORKDIR/kvm_aia_host.dtb" "$WORKDIR/kvm_aia_host.dts" 2>&1)"
-    if [ -n "$DTC_ERR" ]; then
-        echo "error: dtc emitted warnings/errors:" >&2
-        echo "$DTC_ERR" >&2
-        exit 1
-    fi
+    run_dtc "$WORKDIR/kvm_aia_host.dts" "$WORKDIR/kvm_aia_host.dtb"
     # Inside the guest run, after the guest file has taken interrupts and with
     # more to come. verify_case.py checks both sides.
     KVM_AIA_CHECKPOINT_VTIME="${RUSCV_KVM_AIA_CHECKPOINT_VTIME:-480000000}"

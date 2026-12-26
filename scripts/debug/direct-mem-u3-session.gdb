@@ -40,10 +40,11 @@ def raw_sba_word(address):
             raise gdb.GdbError("no value in monitor output: %r" % text)
         return int(numbers[-1], 0)
 
-    # sbaccess = 32-bit, sbreadonaddr: the address write triggers the read.
+    # sbaccess = 32-bit, sbreadonaddr: write sbaddress1 before sbaddress0 so
+    # the trigger fires after the full 64-bit address is in place.
     send("dmi_write 0x38 %d" % ((2 << 17) | (1 << 20)))
-    send("dmi_write 0x39 0x%x" % (address & 0xffffffff))
     send("dmi_write 0x3a 0x%x" % (address >> 32))
+    send("dmi_write 0x39 0x%x" % (address & 0xffffffff))
     for _ in range(50):
         if (read(0x38) & (1 << 21)) == 0:
             break

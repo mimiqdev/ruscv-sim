@@ -145,6 +145,19 @@ def compare_signatures(
     if not sail_words or not dut_words:
         return {"matched": False, "reason": "signature contains zero hex words"}
 
+    expected_chars = granularity * 2
+    hex_digits = frozenset("0123456789abcdefABCDEF")
+    for label, words in (("Sail", sail_words), ("DUT", dut_words)):
+        for idx, word in enumerate(words):
+            if len(word) != expected_chars or any(ch not in hex_digits for ch in word):
+                return {
+                    "matched": False,
+                    "reason": (
+                        f"malformed {label} signature word {idx}: {word!r} "
+                        f"(expected {expected_chars} hex chars)"
+                    ),
+                }
+
     mem_bytes = len(sail_words) * granularity
     if sail_bytes == dut_bytes:
         return {

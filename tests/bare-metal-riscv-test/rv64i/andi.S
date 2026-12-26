@@ -26,12 +26,12 @@ _start:
     li      x7, 0x234       # x7 = expected value (0x234)
     bne     x3, x7, fail    # if x3 != 0x234, test failed
 
-    # === Test 4: ANDI with negative immediate - sign extended (0xFFFFFFFF & 0x7FF = 0x7FF) ===
+    # === Test 4: ANDI with negative immediate - sign extended (0xFFFFFFFF & -1 = 0xFFFFFFFF) ===
     li      x1, 0xFFFFFFFF  # x1 = 0xFFFFFFFF
-    andi    x3, x1, 0x7FF   # x3 = x1 & 0x7FF = 0x7FF
+    andi    x3, x1, -1      # x3 = x1 & 0xFFFFFFFFFFFFFFFF = 0xFFFFFFFF
     
-    li      x7, 0x7FF       # x7 = expected value (0x7FF)
-    bne     x3, x7, fail    # if x3 != 0x7FF, test failed
+    li      x7, 0xFFFFFFFF  # x7 = expected value (0xFFFFFFFF)
+    bne     x3, x7, fail    # if x3 != 0xFFFFFFFF, test failed
 
     # === Test 5: ANDI with 64-bit value ===
     li      x1, 0xF0F0F0F0F0F0F0F0  # x1 = 0xF0F0F0F0F0F0F0F0

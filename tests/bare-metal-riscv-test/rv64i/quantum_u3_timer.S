@@ -61,7 +61,8 @@ q3_trap:
     sub     t0, t0, t2
     la      t1, q3_lateness
     sd      t0, 0(t1)
-    csrci   mie, 8
+    li      t1, 0x80                    # MTIE
+    csrc    mie, t1
 
 q3_report:
     li      t0, 1

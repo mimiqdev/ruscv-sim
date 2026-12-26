@@ -7,18 +7,17 @@
 _start:
     # Test 1: Simple forward jump
     li      x1, 0           # x1 = 0 (marker)
-    jal     x2, forward     # jump to forward, x2 = return address (0x80000008)
-    li      x1, 1           # Should not execute (skipped by jump)
+    jal     x2, forward     # jump to forward, x2 = return address (jal_ret)
+jal_ret:
+    j       fail            # Should not execute (skipped by jump)
 
 forward:
     # Verify we landed at correct location
     li      x3, 1           # x3 = marker (forward location reached)
     
-    # Test 2: Verify return address was saved correctly
-    # Expected return address is 0x80000008 (address of 'li x1, 1' instruction)
-    # Check if x2 > 0 (return address should be a valid positive address)
-    bgt     x2, x0, test2_pass  # if x2 > 0, likely correct
-    j       fail
+    # Test 2: Verify exact return address was saved
+    la      x4, jal_ret
+    bne     x2, x4, fail
 test2_pass:
 
     # Test 3: Jump and return using JAL/JALR

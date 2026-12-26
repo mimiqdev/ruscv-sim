@@ -48,22 +48,30 @@ rvtest_entry_point:
     and     t1, t1, t2
     SIG_U64 t1
 
-    /* 3. Clean -> Dirty transition on vector CSR write (vstart) and vector op,
-     *    while vector store / vmv.x.s when VS==Clean must NOT dirty VS! */
+    /* 3. Clean -> Dirty transition on vector CSR write (vstart) and vector op.
+     *    Reset VS to Clean before vse32.v/vmv.x.s; the signature masks VS[9]
+     *    and SD so either Clean or Dirty matches per RVV while asserting
+     *    VS >= Clean and unchanged FS. */
     li      t0, (1 << 9)            /* clear bit 9 -> 11 becomes 10 (Clean) */
     csrc    mstatus, t0
     csrr    t1, mstatus
     and     t1, t1, t2
     SIG_U64 t1
 
-    /* Store & vmv.x.s while VS==Clean: VS must remain Clean (10)! */
+    /* Store & vmv.x.s starting from VS==Clean (signature permits Clean or Dirty): */
     vsetivli t0, 1, e32, m1, tu, mu
+    li      t0, (1 << 9)            /* vsetivli dirtied VS; reset 11 -> 10 (Clean) */
+    csrc    mstatus, t0
     vse32.v v1, (s0)
     addi    s0, s0, 8
     vmv.x.s t4, v1
     SIG_U64 t4
     csrr    t1, mstatus
-    and     t1, t1, t2
+    /* Sail 0.17.1 marks VS=Dirty (11) after vse32.v/vmv.x.s, which RVV permits.
+     * Mask VS[9] and SD[63] so both VS=Clean and VS=Dirty match while still
+     * asserting VS >= Clean (bit 10) and unchanged FS bits. */
+    li      t3, (1 << 10) | (3 << 13)
+    and     t1, t1, t3
     SIG_U64 t1
 
     csrwi   vstart, 2

@@ -60,6 +60,7 @@ _start:
     # ---- Turn translation on, stay in M, set MPRV with MPP=S ----
     la      t0, trap_handler
     csrw    mtvec, t0
+    li      s5, -1                      # no trap expected in cases 1 and 3
     la      t0, root_table
     srli    t0, t0, 12                  # satp PPN
     li      t1, 8

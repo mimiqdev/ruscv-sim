@@ -9,6 +9,9 @@ test_data:
     .half 0xFFFF             # -1 in signed 16-bit (sign-extend to 0xFFFFFFFFFFFFFFFF)
     .half 0x0000             # zero
     .word 0xAABBCCDD         # for unaligned test
+    .align 3
+scratch:
+    .dword 0
 
 .section .text
 .globl _start
@@ -44,7 +47,7 @@ _start:
     bne     x4, x7, fail        # if x4 != 0, fail
 
     # === Test 5: SH then LH (verify store/load pair) ===
-    addi    x11, x10, 16        # x11 = scratch area after test_data
+    la      x11, scratch        # x11 = reserved scratch dword inside .data
     li      x5, 0x5A5A          # x5 = test value
     sh      x5, 0(x11)          # store halfword
     lh      x6, 0(x11)          # load halfword back

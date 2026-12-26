@@ -71,30 +71,6 @@ def derive_priv_m3b_sail_config(template_text: str) -> dict:
             "Stateen": {
                 "Smstateen": {"supported": True},
                 "Ssstateen": {"supported": True},
-                "mstateen0": {
-                    "SE0": "CSRBit_Writable",
-                    "ENVCFG": "CSRBit_Writable",
-                    "CSRIND": "CSRBit_ReadOnlyZero",
-                    "CONTEXT": "CSRBit_ReadOnlyZero",
-                    "P1P13": "CSRBit_ReadOnlyZero",
-                    "SRMCFG": "CSRBit_ReadOnlyZero",
-                    "FCSR": "CSRBit_ReadOnlyZero",
-                    "C": "CSRBit_ReadOnlyZero",
-                },
-                "mstateen1": {"SE1": "CSRBit_ReadOnlyZero"},
-                "mstateen2": {"SE2": "CSRBit_ReadOnlyZero"},
-                "mstateen3": {"SE3": "CSRBit_ReadOnlyZero"},
-                "hstateen0": {
-                    "ENVCFG": "CSRBit_ReadOnlyZero",
-                    "CSRIND": "CSRBit_ReadOnlyZero",
-                    "CONTEXT": "CSRBit_ReadOnlyZero",
-                    "FCSR": "CSRBit_ReadOnlyZero",
-                    "C": "CSRBit_ReadOnlyZero",
-                },
-                "sstateen0": {
-                    "FCSR": "CSRBit_ReadOnlyZero",
-                    "C": "CSRBit_ReadOnlyZero",
-                },
             },
         },
     }

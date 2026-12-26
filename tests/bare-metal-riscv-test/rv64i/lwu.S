@@ -8,6 +8,9 @@ test_data:
     .word 0x80000000       # should zero-extend to 0x0000000080000000
     .word 0xFFFFFFFF       # should zero-extend to 0x00000000FFFFFFFF
     .word 0x00000000       # zero
+    .align 3
+scratch:
+    .dword 0
 
 .section .text
 .globl _start
@@ -50,7 +53,7 @@ _start:
     bne     x5, x7, fail        # if x5 != 0, fail
 
     # === Test 5: SW then LWU (verify store/load pair) ===
-    addi    x11, x10, 16        # x11 = scratch area
+    la      x11, scratch        # x11 = reserved scratch dword inside .data
     li      x6, 0xAABBCCDD      # x6 = test value
     sw      x6, 0(x11)          # store word
     lwu     x7, 0(x11)          # load word unsigned

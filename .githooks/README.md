@@ -12,7 +12,12 @@ git config core.hooksPath .githooks
 
 ## Hooks
 
-- `pre-commit`: Runs `cargo fmt --all` and `cargo check --all-features`
+- `pre-commit`: Refuses commits on `main`, formats clean staged `.rs` files
+  individually via stdin with `rustfmt --edition 2021` (without traversing
+  child modules or re-staging files with unstaged edits), checks the staged
+  blob when unstaged edits exist, and runs `cargo check --all-features`.
+- `pre-push`: Runs `cargo clippy --all-features --all-targets -- -D warnings`
+  and prints the first 40 lines of diagnostics on failure.
 
 ## Note
 

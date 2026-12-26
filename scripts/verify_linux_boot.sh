@@ -19,6 +19,8 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/lib/verify_common.sh
+source "$REPO_ROOT/scripts/lib/verify_common.sh"
 CACHE_DIR="${RUSCV_LINUX_BOOT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/ruscv-sim/linux-boot}"
 REQUIRE_EXT4=0
 
@@ -92,56 +94,9 @@ elif [ "$REQUIRE_EXT4" -eq 1 ]; then
     exit 1
 fi
 
-if [ -n "${RUSCV_SIM_BIN:-}" ]; then
-    SIM_BIN="$RUSCV_SIM_BIN"
-else
-    echo "==> Building release ruscv-sim binary"
-    SIM_BIN="$(
-        cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --release --bin ruscv-sim --message-format=json \
-            | python3 -c '
-import json, sys
-exe = None
-for line in sys.stdin:
-    try:
-        msg = json.loads(line)
-    except ValueError:
-        continue
-    if msg.get("reason") == "compiler-artifact" and msg.get("target", {}).get("name") == "ruscv-sim" and msg.get("executable"):
-        exe = msg["executable"]
-if not exe:
-    sys.exit("error: cargo build did not report ruscv-sim executable path")
-print(exe)
-'
-    )"
-fi
+SIM_BIN="$(resolve_sim_bin "$REPO_ROOT")"
 
 mkdir -p "$CACHE_DIR"
-
-fetch_verified() {
-    local url="$1"
-    local dst="$2"
-    local expected_sha="$3"
-    if [ -f "$dst" ]; then
-        local actual
-        actual="$(sha256sum "$dst" | awk '{print $1}')"
-        if [ "$actual" = "$expected_sha" ]; then
-            return 0
-        fi
-        echo "warning: cached $dst checksum mismatch ($actual != $expected_sha); re-downloading" >&2
-        rm -f "$dst"
-    fi
-    echo "==> Downloading $(basename "$dst")"
-    local tmp="${dst}.part.$$"
-    curl -fsSL -o "$tmp" "$url"
-    local actual
-    actual="$(sha256sum "$tmp" | awk '{print $1}')"
-    if [ "$actual" != "$expected_sha" ]; then
-        rm -f "$tmp"
-        echo "error: SHA-256 mismatch for $url (got $actual, expected $expected_sha)" >&2
-        exit 1
-    fi
-    mv -f "$tmp" "$dst"
-}
 
 OPENSBI_TAR="$CACHE_DIR/opensbi-1.9-rv-bin.tar.xz"
 BUSYBOX_APK="$CACHE_DIR/busybox-static-1.37.0-r15.apk"
@@ -195,39 +150,8 @@ build_initramfs() {
 }
 
 # Helper: compile a canonical DTS with optional initrd start/end injected into /chosen.
-compile_dtb() {
-    local src_dts="$1"
-    local out_dtb="$2"
-    local initrd_start="${3:-}"
-    local initrd_file="${4:-}"
-    local tmp_dts="$WORKDIR/$(basename "$out_dtb").dts"
-    cp "$src_dts" "$tmp_dts"
-    if [ -n "$initrd_start" ] && [ -n "$initrd_file" ]; then
-        local size end_hex
-        size="$(stat -c %s "$initrd_file")"
-        end_hex="$(printf "0x%x" $((initrd_start + size)))"
-        python3 - "$tmp_dts" "$initrd_start" "$end_hex" <<'PY'
-import sys, pathlib
-p = pathlib.Path(sys.argv[1])
-start, end = sys.argv[2], sys.argv[3]
-text = p.read_text()
-needle = 'stdout-path = "/soc/serial@10000000";'
-replacement = (
-    needle
-    + f'\n\t\tlinux,initrd-start = <0x0 {start}>;'
-    + f'\n\t\tlinux,initrd-end = <0x0 {end}>;'
-)
-assert needle in text, "stdout-path anchor missing in DTS"
-p.write_text(text.replace(needle, replacement, 1))
-PY
-    fi
-    local dtc_err
-    dtc_err="$(dtc -I dts -O dtb -o "$out_dtb" "$tmp_dts" 2>&1)"
-    if [ -n "$dtc_err" ]; then
-        echo "error: dtc emitted warnings/errors for $src_dts:" >&2
-        echo "$dtc_err" >&2
-        exit 1
-    fi
+compile_boot_dtb() {
+    compile_dtb "$WORKDIR" "$@"
 }
 
 now_ns() {
@@ -263,7 +187,7 @@ insns = [
 ]
 pathlib.Path(sys.argv[1]).write_bytes(b"".join(struct.pack("<I", i) for i in insns))
 PY
-compile_dtb "$REPO_ROOT/docs/platforms/ruscv-virt.dts" "$WORKDIR/opensbi.dtb"
+compile_boot_dtb "$REPO_ROOT/docs/platforms/ruscv-virt.dts" "$WORKDIR/opensbi.dtb"
 
 T0="$(now_ns)"
 "$SIM_BIN" run \
@@ -312,7 +236,7 @@ cat /proc/interrupts
 poweroff -f
 EOF
 build_initramfs "$WORKDIR/init_rv64gc.sh" "$WORKDIR/initramfs_rv64gc.cpio.gz"
-compile_dtb "$REPO_ROOT/docs/platforms/ruscv-virt.dts" "$WORKDIR/rv64gc.dtb" "$INITRD_START" "$WORKDIR/initramfs_rv64gc.cpio.gz"
+compile_boot_dtb "$REPO_ROOT/docs/platforms/ruscv-virt.dts" "$WORKDIR/rv64gc.dtb" "$INITRD_START" "$WORKDIR/initramfs_rv64gc.cpio.gz"
 
 dd if=/dev/zero of="$WORKDIR/raw_disk.img" bs=512 count=2048 2>/dev/null
 printf "RUSCV-HOST-SEED-SECTOR0" | dd of="$WORKDIR/raw_disk.img" bs=1 conv=notrunc 2>/dev/null
@@ -360,7 +284,7 @@ eval "$CMD"
 poweroff -f
 EOF
 build_initramfs "$WORKDIR/init_rva23.sh" "$WORKDIR/initramfs_rva23.cpio.gz"
-compile_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-rva23.dts" "$WORKDIR/rva23.dtb" "$INITRD_START" "$WORKDIR/initramfs_rva23.cpio.gz"
+compile_boot_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-rva23.dts" "$WORKDIR/rva23.dtb" "$INITRD_START" "$WORKDIR/initramfs_rva23.cpio.gz"
 
 T0="$(now_ns)"
 python3 - "$SIM_BIN" "$FW_JUMP" "$WORKDIR/rva23.dtb" "$WORKDIR/Image" "$WORKDIR/initramfs_rva23.cpio.gz" "$INITRD_START" "$WORKDIR/rva23.log" <<'PY'
@@ -420,6 +344,7 @@ echo "    PASS: RVA23 scalar Linux 6.12 + interactive TTY ($(format_timing "$RVA
 # ---------------------------------------------------------------------------
 # 4. Ext4 filesystem mount + cold-reboot persistence on VirtIO-blk
 # ---------------------------------------------------------------------------
+EXT4_SKIPPED=0
 if [ -n "$MKFS_EXT4" ]; then
     echo "==> [4/8] RVA23 scalar Linux 6.12 ext4 mount + cold-reboot persistence"
     dd if=/dev/zero of="$WORKDIR/ext4.img" bs=1M count=4 2>/dev/null
@@ -447,7 +372,7 @@ umount /mnt
 poweroff -f
 EOF
     build_initramfs "$WORKDIR/init_ext4.sh" "$WORKDIR/initramfs_ext4.cpio.gz"
-    compile_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-rva23.dts" "$WORKDIR/ext4.dtb" "$INITRD_START" "$WORKDIR/initramfs_ext4.cpio.gz"
+    compile_boot_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-rva23.dts" "$WORKDIR/ext4.dtb" "$INITRD_START" "$WORKDIR/initramfs_ext4.cpio.gz"
 
     for pass in 1 2; do
         T0="$(now_ns)"
@@ -467,6 +392,7 @@ EOF
     grep -q "EXT4-READBACK:boot-1-ext4-ok" "$WORKDIR/ext4_boot2.log"
     echo "    PASS: ext4 file persisted across cold reboot"
 else
+    EXT4_SKIPPED=1
     echo "==> [4/8] SKIP: mkfs.ext4 not found (pass --require-ext4 to fail if missing)"
 fi
 
@@ -1086,7 +1012,7 @@ echo "RVV-USER-RC:$?"
 poweroff -f
 EOF
 build_initramfs "$WORKDIR/init_rva23v.sh" "$WORKDIR/initramfs_rva23v.cpio.gz" "$WORKDIR/rvv_user_test"
-compile_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-rva23v.dts" "$WORKDIR/rva23v.dtb" "$INITRD_START" "$WORKDIR/initramfs_rva23v.cpio.gz"
+compile_boot_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-rva23v.dts" "$WORKDIR/rva23v.dtb" "$INITRD_START" "$WORKDIR/initramfs_rva23v.cpio.gz"
 
 run_rva23v_case() {
     local expected_vlenb="$1"
@@ -1522,7 +1448,7 @@ echo "RVV-USER-RC:$?"
 poweroff -f
 EOF
 build_initramfs "$WORKDIR/init_rva23u64.sh" "$WORKDIR/initramfs_rva23u64.cpio.gz" "$WORKDIR/rvv_user_test"
-compile_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-rva23u64.dts" "$WORKDIR/rva23u64.dtb" "$INITRD_START" "$WORKDIR/initramfs_rva23u64.cpio.gz"
+compile_boot_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-rva23u64.dts" "$WORKDIR/rva23u64.dtb" "$INITRD_START" "$WORKDIR/initramfs_rva23u64.cpio.gz"
 
 T0="$(now_ns)"
 "$SIM_BIN" run \
@@ -1560,7 +1486,7 @@ echo "RVV-USER-RC:$?"
 poweroff -f
 EOF
 build_initramfs "$WORKDIR/init_rva23s64.sh" "$WORKDIR/initramfs_rva23s64.cpio.gz" "$WORKDIR/rvv_user_test"
-compile_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-rva23s64.dts" "$WORKDIR/rva23s64.dtb" "$INITRD_START" "$WORKDIR/initramfs_rva23s64.cpio.gz"
+compile_boot_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-rva23s64.dts" "$WORKDIR/rva23s64.dtb" "$INITRD_START" "$WORKDIR/initramfs_rva23s64.cpio.gz"
 
 # Run with preset defaults (Svade active; neither --svadu=true nor --svade=false).
 T0="$(now_ns)"
@@ -1595,7 +1521,7 @@ cat /proc/cpuinfo
 poweroff -f
 EOF
 build_initramfs "$WORKDIR/init_rva23s64_tlm.sh" "$WORKDIR/initramfs_rva23s64_tlm.cpio.gz"
-compile_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-rva23s64.dts" "$WORKDIR/rva23s64_tlm.dtb" "$INITRD_START" "$WORKDIR/initramfs_rva23s64_tlm.cpio.gz"
+compile_boot_dtb "$REPO_ROOT/docs/platforms/ruscv-virt-rva23s64.dts" "$WORKDIR/rva23s64_tlm.dtb" "$INITRD_START" "$WORKDIR/initramfs_rva23s64_tlm.cpio.gz"
 
 T0="$(now_ns)"
 "$SIM_BIN" run \
@@ -1609,4 +1535,8 @@ verify_rva23_preset_log rva23s64 "$WORKDIR/rva23s64_tlm.log" 0
 RVA23S64_TLM_CYCLES="$(grep -E '^Cycles:' "$WORKDIR/rva23s64_tlm.log" | awk '{print $2}')"
 echo "    PASS: RVA23S64 TLM+DMI Linux 6.12 + Sv57 + Svade + /proc/cpuinfo verified ($(format_timing "$RVA23S64_TLM_CYCLES" "$T0" "$T1"))"
 
-echo "Linux OS boot verification: ALL CHECKS PASSED"
+if [ "$EXT4_SKIPPED" -eq 1 ]; then
+    echo "Linux OS boot verification: PASSED (step [4/8] ext4 skipped)"
+else
+    echo "Linux OS boot verification: ALL CHECKS PASSED"
+fi

@@ -81,6 +81,27 @@ _start:
     ori     t0, t0, 1
     csrw    mtvec, t0
 
+    # Non-vacuous MPRV-clear check: SRET executed from M mode with MPRV=1
+    # armed must clear MPRV before entering S (unlike MRET with MPP=S, which
+    # already clears MPRV on entry to S).
+    li      s5, 9                       # ECALL from S
+    li      s6, 0
+    la      s7, mprv_after_sret
+    li      s8, 0x1800                  # return to M
+    la      t0, sret_mprv_check
+    csrw    sepc, t0
+    li      t0, 0x20100                 # MPRV = 1 | SPP = S
+    csrw    mstatus, t0
+    sret
+    j       prog_fail
+sret_mprv_check:
+    ecall
+    j       prog_fail
+mprv_after_sret:
+    srli    t1, s3, 17                  # MPRV bit in trap-entry mstatus snapshot
+    andi    t1, t1, 1
+    bnez    t1, prog_fail
+
     la      t0, s_trampoline
     csrw    mepc, t0
     li      t0, 0x20800                 # MPRV | MPP = S
@@ -110,9 +131,8 @@ s_resume:
 # observed through that snapshot: the handler's return would have
 # overwritten the live sstatus before this code runs.
 after_illegal_sret:
-    # The first SRET cleared MPRV (mstatus bit 17) while returning to U;
-    # the illegal SRET in U must have changed nothing before trapping, so
-    # the snapshot still shows it clear.
+    # MPRV was cleared by M-mode return to S (and tested directly above via
+    # SRET from M with MPRV=1); the illegal SRET in U left it clear.
     srli    t1, s3, 17
     andi    t1, t1, 1
     bnez    t1, prog_fail

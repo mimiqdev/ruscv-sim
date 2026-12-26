@@ -28,31 +28,12 @@ def derive_priv_m4b_sail_config(template_text: str) -> dict:
     """Derive a Sail 0.17.1 config matching `ruscv-sim --isa rva23-scalar --max-paging sv39 --pmp-entries 16 --svinval --svnapot --pointer-masking=true --ssstateen --sscofpmf --hypervisor`."""
     overrides = {
         "base": {
-            "xlen": 64,
-            "E": False,
             "writable_fiom": True,
             "misa": {
-                "implemented": True,
                 "has_non_standard_extensions": False,
             },
             "mstatus": {
                 "vs_legal_states": "ExtContext_Off",
-            },
-            "medeleg": {
-                "delegatable_bits": {
-                    "len": 64,
-                    "value": "0x0000_0000_00F0_B7FF",
-                }
-            },
-            "mideleg": {
-                "delegatable_bits": {
-                    "len": "xlen",
-                    "value": "0x0000_0000_0000_2222",
-                },
-                "read_only_one_bits": {
-                    "len": "xlen",
-                    "value": "0x0000_0000_0000_0000",
-                },
             },
         },
         "memory": {
@@ -94,36 +75,7 @@ def derive_priv_m4b_sail_config(template_text: str) -> dict:
                 },
             },
             "U": {"supported": True, "mutable_misa": False},
-            "H": {
-                "supported": True,
-                "mutable_misa": False,
-                "geilen": 0,
-                "hedeleg_zero_writable": True,
-                "implicit_vs_pte_access_sets_gstage_d": False,
-                "guest_page_fault_writes_htval": True,
-                "transformed_instruction": {
-                    "load_address_misaligned": False,
-                    "load_access_fault": False,
-                    "load_page_fault": False,
-                    "load_guest_page_fault": False,
-                    "samo_address_misaligned": False,
-                    "samo_access_fault": False,
-                    "samo_page_fault": False,
-                    "samo_guest_page_fault": False,
-                },
-                "hgatp_modes": {
-                    "Sv32x4": False,
-                    "Sv39x4": True,
-                    "Sv48x4": False,
-                    "Sv57x4": False,
-                },
-                "vsatp_modes": {
-                    "Sv32": False,
-                    "Sv39": True,
-                    "Sv48": False,
-                    "Sv57": False,
-                },
-            },
+            "H": {"supported": True},
             "Sstc": {"supported": True},
             "Sstvecd": {"supported": True},
             "Svbare": {"supported": True},
@@ -149,35 +101,9 @@ def derive_priv_m4b_sail_config(template_text: str) -> dict:
             "Stateen": {
                 "Smstateen": {"supported": True},
                 "Ssstateen": {"supported": True},
-                "mstateen0": {
-                    "SE0": "CSRBit_Writable",
-                    "ENVCFG": "CSRBit_Writable",
-                    "CSRIND": "CSRBit_ReadOnlyZero",
-                    "CONTEXT": "CSRBit_ReadOnlyZero",
-                    "P1P13": "CSRBit_ReadOnlyZero",
-                    "SRMCFG": "CSRBit_ReadOnlyZero",
-                    "FCSR": "CSRBit_ReadOnlyZero",
-                    "C": "CSRBit_ReadOnlyZero",
-                },
-                "mstateen1": {"SE1": "CSRBit_Writable"},
-                "mstateen2": {"SE2": "CSRBit_Writable"},
-                "mstateen3": {"SE3": "CSRBit_Writable"},
-                "hstateen0": {
-                    "ENVCFG": "CSRBit_Writable",
-                    "CSRIND": "CSRBit_ReadOnlyZero",
-                    "CONTEXT": "CSRBit_ReadOnlyZero",
-                    "FCSR": "CSRBit_ReadOnlyZero",
-                    "C": "CSRBit_ReadOnlyZero",
-                },
-                "sstateen0": {
-                    "FCSR": "CSRBit_ReadOnlyZero",
-                    "C": "CSRBit_ReadOnlyZero",
-                },
             },
             "Zicntr": {"supported": True},
             "Zihpm": {"supported": True},
-            "Zicsr": {"supported": True},
-            "Zifencei": {"supported": True},
         },
     }
     return derive_sail_config(template_text, overrides, pmp_entries=16)

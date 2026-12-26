@@ -1,44 +1,88 @@
 #!/bin/bash
-# Pre-commit Hook for RISC-V ISS Simulator
-# 只格式化暂存的 Rust 文件，避免影响其他未暂存的修改
+# Format staged Rust files individually with rustfmt --edition 2021 (without
+# traversing child modules or staging unstaged edits) and run cargo check.
 
-set -e  # Exit on error
+set -euo pipefail
 
 PROJECT_ROOT="$(git rev-parse --show-toplevel)"
 cd "$PROJECT_ROOT"
 
-# Work happens on a branch; main only moves through reviewed merges.
 if [ "$(git symbolic-ref --short -q HEAD)" = "main" ]; then
     echo "pre-commit: refusing to commit on main; create a branch first." >&2
     exit 1
 fi
 
-# 添加 cargo 到 PATH
 export PATH="$HOME/.cargo/bin:$PATH"
 
-# 检查 Rust
 if ! command -v cargo &> /dev/null; then
     echo "Rust not found. Skip checks."
     exit 0
 fi
 
-# Step 1: 提取暂存区中已修改、新增、重命名的 Rust 文件
-STAGED_RS_FILES=$(git diff --cached --name-only --diff-filter=ACMR | grep '\.rs$' | xargs)
+STAGED_RS_FILES=()
+while IFS= read -r -d '' file; do
+    case "$file" in
+        *.rs) STAGED_RS_FILES+=("$file") ;;
+    esac
+done < <(git diff --cached --name-only -z --diff-filter=ACMR)
 
-# 如果没有 Rust 文件进入 commit，直接退出
-if [ -z "$STAGED_RS_FILES" ]; then
+if [ "${#STAGED_RS_FILES[@]}" -eq 0 ]; then
     exit 0
 fi
 
-echo "Checking formatting for: $STAGED_RS_FILES"
+TMP_ORIG=""
+TMP_FMT=""
+cleanup() {
+    if [ -n "$TMP_ORIG" ]; then
+        rm -f -- "$TMP_ORIG"
+    fi
+    if [ -n "$TMP_FMT" ]; then
+        rm -f -- "$TMP_FMT"
+    fi
+}
+trap cleanup EXIT
 
-# Step 2: 调用 rustfmt 对暂存文件进行格式化
-rustfmt $STAGED_RS_FILES
+GIT_DIR="$(git rev-parse --absolute-git-dir)"
+TMP_ORIG="$(mktemp "${TMPDIR:-$GIT_DIR}/pre-commit-orig.XXXXXX")"
+TMP_FMT="$(mktemp "${TMPDIR:-$GIT_DIR}/pre-commit-fmt.XXXXXX")"
 
-# Step 3: 将格式化后的改动重新加入暂存区
-git add $STAGED_RS_FILES
+UNSTAGED_CONFLICTS=()
+CLEAN_RS_FILES=()
+for file in "${STAGED_RS_FILES[@]}"; do
+    if ! git --literal-pathspecs diff --quiet -- "$file"; then
+        IFS=$' \t' read -r -d '' _mode blob_oid _stage _rest < <(git --literal-pathspecs ls-files -s -z -- "$file")
+        git cat-file -p "$blob_oid" > "$TMP_ORIG"
+        # Compare formatted stdin output rather than `rustfmt --check` on
+        # stdin, which prints diffs but exits 0 in rustfmt 1.11.0.
+        if ! rustfmt --edition 2021 < "$TMP_ORIG" > "$TMP_FMT" || ! cmp -s -- "$TMP_ORIG" "$TMP_FMT"; then
+            UNSTAGED_CONFLICTS+=("$file")
+        fi
+    else
+        CLEAN_RS_FILES+=("$file")
+    fi
+done
 
-# Step 4: cargo check (快速编译检查)
+if [ "${#UNSTAGED_CONFLICTS[@]}" -gt 0 ]; then
+    echo "pre-commit: staged content is unformatted in file(s) with unstaged edits:" >&2
+    printf '  %s\n' "${UNSTAGED_CONFLICTS[@]}" >&2
+    echo "Format or stage those hunks manually before committing." >&2
+    exit 1
+fi
+
+if [ "${#CLEAN_RS_FILES[@]}" -gt 0 ]; then
+    echo "Formatting staged Rust files:"
+    printf '  %s\n' "${CLEAN_RS_FILES[@]}"
+    for file in "${CLEAN_RS_FILES[@]}"; do
+        # Feed rustfmt via stdin so it formats only this file and does not
+        # follow `mod child;` declarations into unstaged modules.
+        rustfmt --edition 2021 < "$file" > "$TMP_FMT"
+        if ! cmp -s -- "$file" "$TMP_FMT"; then
+            cat -- "$TMP_FMT" > "$file"
+        fi
+    done
+    git --literal-pathspecs add -- "${CLEAN_RS_FILES[@]}"
+fi
+
 echo "Pre-commit: cargo check..."
 cargo check --all-features
 

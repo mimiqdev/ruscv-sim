@@ -136,6 +136,7 @@ class PrivM4BSailDiffTests(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(RuntimeError, "Sail version mismatch"):
                     m4b.run_m4b_diff(workdir, sim_bin, skip_provision=True)
+            self.assertFalse(stale_sig.exists())
 
 
 if __name__ == "__main__":
