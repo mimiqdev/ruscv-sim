@@ -2,11 +2,36 @@
 """Tests for the mutation runner's change selection and sharding."""
 
 import json
+import os
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 import verify_stage6_mutations as runner
 
 CASES = json.loads((runner.CASES / "cases.json").read_text())
+
+
+class Workspace(unittest.TestCase):
+    def test_local_shards_have_separate_disposable_builds(self):
+        with tempfile.TemporaryDirectory() as checkout, patch.dict(os.environ, clear=True), \
+                patch.object(runner, "ROOT", Path(checkout)):
+            with runner.mutation_workspace() as first, runner.mutation_workspace() as second:
+                self.assertEqual(Path(first).parent, Path(checkout) / "target")
+                self.assertNotEqual(first, second)
+            self.assertFalse(Path(first).exists())
+            self.assertFalse(Path(second).exists())
+
+    def test_read_only_checkout_uses_system_scratch(self):
+        with patch.dict(os.environ, clear=True), patch.object(os, "access", return_value=False), \
+                runner.mutation_workspace() as work:
+            self.assertEqual(Path(work).parent, Path(tempfile.gettempdir()))
+
+    def test_explicit_scratch_directory_takes_precedence(self):
+        with tempfile.TemporaryDirectory() as scratch, patch.dict(os.environ, TMPDIR=scratch), \
+                patch.object(tempfile, "tempdir", None), runner.mutation_workspace() as work:
+            self.assertEqual(Path(work).parent, Path(scratch))
 
 
 class Selection(unittest.TestCase):

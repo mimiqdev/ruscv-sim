@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Run debug mutation controls against a committed source tree."""
+"""Run debug mutation controls against a committed source tree.
+
+Writable checkouts keep temporary builds in target unless TMPDIR, TEMP or
+TMP selects a scratch location. Set CARGO_PROFILE_TEST_DEBUG=2 to retain debug
+information in the disposable test builds.
+"""
 
 from __future__ import annotations
 
@@ -116,6 +121,17 @@ def shard_count(units: int) -> int:
     return min(MAX_SHARDS, -(-units // UNITS_PER_SHARD))
 
 
+def mutation_workspace() -> tempfile.TemporaryDirectory:
+    # A shard's Cargo output can fill a RAM-backed system temporary directory.
+    parent = None
+    target = ROOT / "target"
+    custom_temp = any(os.environ.get(key) for key in ("TMPDIR", "TEMP", "TMP"))
+    if not custom_temp and os.access(target if target.exists() else ROOT, os.W_OK):
+        target.mkdir(exist_ok=True)
+        parent = target
+    return tempfile.TemporaryDirectory(prefix="ruscv-debug-mutations-", dir=parent)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--unit", action="append")
@@ -149,7 +165,7 @@ def main() -> None:
     print(f"Mutation source: {commit} ({len(cases)} controls)", flush=True)
     if not cases:
         return
-    with tempfile.TemporaryDirectory(prefix="ruscv-debug-mutations-") as temporary:
+    with mutation_workspace() as temporary:
         work = Path(temporary)
         source = work / "source"
         source.mkdir()
@@ -160,6 +176,7 @@ def main() -> None:
             stream.extractall(source, filter="data")
         environment = dict(os.environ, CARGO_TARGET_DIR=str(work / "cargo"),
                            CARGO_TERM_COLOR="never")
+        environment.setdefault("CARGO_PROFILE_TEST_DEBUG", "0")
         for key in ["RUSCV_S6_DMSTATUS_VERSION", "RUSCV_S6_DATACOUNT"]:
             environment.pop(key, None)
         for unit in cases:
