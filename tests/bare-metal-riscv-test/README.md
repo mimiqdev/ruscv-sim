@@ -6,7 +6,6 @@
 
 ```
 tests/bare-metal-riscv-test/
-├── Makefile            # 编译脚本
 ├── linker.ld           # 链接器脚本（默认）
 ├── linker-s4.ld        # Stage 4 guest（rv64i/s4_*.S）专用链接器脚本
 ├── README.md           # 本文件
@@ -71,28 +70,28 @@ make -j$(nproc)
 
 ### 2. 编译测试程序
 
-```bash
-cd tests/bare-metal-riscv-test
-make
-```
-
-或者手动编译：
+在仓库根目录执行（默认输出到 `target/riscv-elf-tests/`，可通过 `RISCV_TEST_OUTDIR` 覆盖）：
 
 ```bash
-cd tests/bare-metal-riscv-test/rv64i
-riscv64-unknown-elf-as -march=rv64ima -mabi=lp64 add.S -o add.o
-riscv64-unknown-elf-ld -T ../linker.ld add.o -o add.elf
+./scripts/compile_riscv_tests.sh
 ```
 
-`s4_*` guest 需改用 `-T ../linker-s4.ld`：其镜像内含页表，tohost 必须位于镜像之后的独立页。`rv64ifd/` 下的 F/D 与 Zcd guest 同样使用 `linker-s4.ld`，镜像内包含数据表、暂存区和陷阱处理器。
+或者手动编译到独立临时路径并运行：
+
+```bash
+riscv64-unknown-elf-as -march=rv64ima_zicsr -mabi=lp64 tests/bare-metal-riscv-test/rv64i/add.S -o /tmp/add.o
+riscv64-unknown-elf-ld -T tests/bare-metal-riscv-test/linker.ld /tmp/add.o -o /tmp/add.elf
+cargo run -- run /tmp/add.elf --max-cycles 100000
+```
+
+`s4_*` guest 需改用 `-T tests/bare-metal-riscv-test/linker-s4.ld`：其镜像内含页表，tohost 必须位于镜像之后的独立页。`rv64ifd/` 下的 F/D 与 Zcd guest 同样使用 `linker-s4.ld`，镜像内包含数据表、暂存区和陷阱处理器。
 
 ### 3. 运行测试
 
-**方式 1: 使用测试脚本**
+**方式 1: 使用测试脚本（在仓库根目录执行）**
 
 ```bash
-cd tests
-./test_elf_loader.sh
+./scripts/run_elf_tests.sh
 ```
 
 **方式 2: 使用 Rust 测试**
@@ -101,10 +100,10 @@ cd tests
 cargo test --test test_elf_loader
 ```
 
-**方式 3: 手动运行**
+**方式 3: 手动运行（运行 `./scripts/compile_riscv_tests.sh` 生成的 ELF）**
 
 ```bash
-cargo run -- run tests/bare-metal-riscv-test/rv64i/add.elf --max-cycles 100000
+cargo run -- run target/riscv-elf-tests/rv64i/add.elf --max-cycles 100000
 ```
 
 ## 测试流程
@@ -141,8 +140,8 @@ export PATH=$PATH:/opt/riscv/bin
 确保生成的是 64 位小端 ELF 文件：
 
 ```bash
-file rv64i/add.elf
-# 应输出: add.elf: ELF 64-bit LSB executable, UCB RISC-V
+file target/riscv-elf-tests/rv64i/add.elf
+# 应输出: target/riscv-elf-tests/rv64i/add.elf: ELF 64-bit LSB executable, UCB RISC-V
 ```
 
 ### "Unsupported machine"
@@ -150,7 +149,7 @@ file rv64i/add.elf
 确保目标架构是 RISC-V (e_machine = 243)：
 
 ```bash
-riscv64-unknown-elf-readelf -h rv64i/add.elf | grep Machine
+riscv64-unknown-elf-readelf -h target/riscv-elf-tests/rv64i/add.elf | grep Machine
 # 应输出: Machine:                           RISC-V
 ```
 
@@ -158,5 +157,5 @@ riscv64-unknown-elf-readelf -h rv64i/add.elf | grep Machine
 
 1. 在对应扩展子目录 (`rv64i/`, `rv64m/`, `rv64ifd/` 等) 创建新的 `.S` 文件
 2. 遵循现有测试的汇编模板
-3. 运行 `make` 自动编译所有子目录中的测试
+3. 在仓库根目录运行 `./scripts/compile_riscv_tests.sh` 编译所有测试（或运行 `./scripts/run_elf_tests.sh` 编译并执行）
 4. 更新此 README

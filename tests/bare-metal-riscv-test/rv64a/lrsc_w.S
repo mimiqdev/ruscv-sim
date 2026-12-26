@@ -1,7 +1,7 @@
 # Project-authored RV64A guest: word-width LR.W/SC.W and ADR-0002 reservation rules.
 # Covers LR.W sign extension, paired SC.W preserving the adjacent upper word,
 # second-SC failure, LR.W -> SC.D width-mismatch failure, and overlapping SB
-# invalidation (matching the Zalrsc rules documented in scripts/a5/inventory_a.py).
+# invalidation.
 
 .section .text
 .globl _start
