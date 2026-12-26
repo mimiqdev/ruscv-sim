@@ -6,7 +6,6 @@
 
 ```
 tests/bare-metal-riscv-test/
-├── Makefile            # 编译脚本
 ├── linker.ld           # 链接器脚本（默认）
 ├── linker-s4.ld        # Stage 4 guest（rv64i/s4_*.S）专用链接器脚本
 ├── README.md           # 本文件
@@ -71,9 +70,10 @@ make -j$(nproc)
 
 ### 2. 编译测试程序
 
+在仓库根目录执行：
+
 ```bash
-cd tests/bare-metal-riscv-test
-make
+./scripts/compile_riscv_tests.sh
 ```
 
 或者手动编译：
@@ -88,11 +88,10 @@ riscv64-unknown-elf-ld -T ../linker.ld add.o -o add.elf
 
 ### 3. 运行测试
 
-**方式 1: 使用测试脚本**
+**方式 1: 使用测试脚本（在仓库根目录执行）**
 
 ```bash
-cd tests
-./test_elf_loader.sh
+./scripts/run_elf_tests.sh
 ```
 
 **方式 2: 使用 Rust 测试**
@@ -158,5 +157,5 @@ riscv64-unknown-elf-readelf -h rv64i/add.elf | grep Machine
 
 1. 在对应扩展子目录 (`rv64i/`, `rv64m/`, `rv64ifd/` 等) 创建新的 `.S` 文件
 2. 遵循现有测试的汇编模板
-3. 运行 `make` 自动编译所有子目录中的测试
+3. 在仓库根目录运行 `./scripts/compile_riscv_tests.sh` 编译所有测试（或运行 `./scripts/run_elf_tests.sh` 编译并执行）
 4. 更新此 README

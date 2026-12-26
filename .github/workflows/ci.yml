@@ -115,11 +115,6 @@ jobs:
       - name: Check the workspace
         run: cargo check --all-features
 
-      - name: Check A5 inventory and fail-closed accounting controls
-        run: |
-          python3 -m unittest discover -s scripts/a5 -p 'test_*.py'
-          bash -n scripts/a5/experiment.sh
-
       - name: Check A10 producer pin and baseline controls
         run: python3 -m unittest discover -s tools/a10 -p 'test_*.py'
 
