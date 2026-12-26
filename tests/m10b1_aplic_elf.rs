@@ -2,6 +2,11 @@
 
 #![allow(dead_code)]
 
+mod common;
+
+use common::rv64::{
+    add, addi, csrr, csrrw, csrs, csrw, lbu, lw, mret, sb, sd, sh, srli, sw, wfi, Asm,
+};
 use ruscv_sim::csr::{machine, mstatus};
 use ruscv_sim::elf::LoadImage;
 use ruscv_sim::executor::load_and_run_image_with_config_and_rx;
@@ -13,7 +18,6 @@ use ruscv_sim::platform::{
     SYSTEM_BUS_APLIC_ROOT_BASE, SYSTEM_BUS_UART_BASE, SYSTEM_BUS_VIRTIO_BLK_BASE,
 };
 use ruscv_sim::AiaMode;
-use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -37,282 +41,8 @@ const SETIENUM: u64 = 0x1EDC;
 const TARGET_BASE: u64 = 0x3000;
 const IDC_BASE: u64 = 0x4000;
 
-// ---------------------------------------------------------------------------
-// Small assembler with label fixups
-// ---------------------------------------------------------------------------
-
-fn addi(rd: u32, rs1: u32, imm: i32) -> u32 {
-    (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (rd << 7) | 0x13
-}
-fn add(rd: u32, rs1: u32, rs2: u32) -> u32 {
-    (rs2 << 20) | (rs1 << 15) | (rd << 7) | 0x33
-}
-fn or(rd: u32, rs1: u32, rs2: u32) -> u32 {
-    (6 << 12) | (rs2 << 20) | (rs1 << 15) | (rd << 7) | 0x33
-}
-fn ori(rd: u32, rs1: u32, imm: i32) -> u32 {
-    (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (6 << 12) | (rd << 7) | 0x13
-}
-fn and(rd: u32, rs1: u32, rs2: u32) -> u32 {
-    (7 << 12) | (rs2 << 20) | (rs1 << 15) | (rd << 7) | 0x33
-}
-fn slli(rd: u32, rs1: u32, shamt: u32) -> u32 {
-    ((shamt & 0x3F) << 20) | (rs1 << 15) | (1 << 12) | (rd << 7) | 0x13
-}
-fn srli(rd: u32, rs1: u32, shamt: u32) -> u32 {
-    ((shamt & 0x3F) << 20) | (rs1 << 15) | (5 << 12) | (rd << 7) | 0x13
-}
-fn lui(rd: u32, imm20: u32) -> u32 {
-    ((imm20 & 0xF_FFFF) << 12) | (rd << 7) | 0x37
-}
-fn auipc(rd: u32, imm20: u32) -> u32 {
-    ((imm20 & 0xF_FFFF) << 12) | (rd << 7) | 0x17
-}
-fn lw(rd: u32, rs1: u32, imm: i32) -> u32 {
-    (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (2 << 12) | (rd << 7) | 0x03
-}
-fn lbu(rd: u32, rs1: u32, imm: i32) -> u32 {
-    (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (4 << 12) | (rd << 7) | 0x03
-}
-fn sw(rs2: u32, rs1: u32, imm: i32) -> u32 {
-    let u = (imm as u32) & 0xFFF;
-    ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (2 << 12) | ((u & 0x1F) << 7) | 0x23
-}
-fn sd(rs2: u32, rs1: u32, imm: i32) -> u32 {
-    let u = (imm as u32) & 0xFFF;
-    ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (3 << 12) | ((u & 0x1F) << 7) | 0x23
-}
-fn sh(rs2: u32, rs1: u32, imm: i32) -> u32 {
-    let u = (imm as u32) & 0xFFF;
-    ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (1 << 12) | ((u & 0x1F) << 7) | 0x23
-}
-fn sb(rs2: u32, rs1: u32, imm: i32) -> u32 {
-    let u = (imm as u32) & 0xFFF;
-    ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | ((u & 0x1F) << 7) | 0x23
-}
-fn beq(rs1: u32, rs2: u32, imm: i32) -> u32 {
-    let u = imm as u32;
-    (((u >> 12) & 1) << 31)
-        | (((u >> 5) & 0x3F) << 25)
-        | (rs2 << 20)
-        | (rs1 << 15)
-        | (((u >> 1) & 0xF) << 8)
-        | (((u >> 11) & 1) << 7)
-        | 0x63
-}
-fn bne(rs1: u32, rs2: u32, imm: i32) -> u32 {
-    beq(rs1, rs2, imm) | (1 << 12)
-}
-fn jal(rd: u32, imm: i32) -> u32 {
-    let u = imm as u32;
-    (((u >> 20) & 1) << 31)
-        | (((u >> 1) & 0x3FF) << 21)
-        | (((u >> 11) & 1) << 20)
-        | (((u >> 12) & 0xFF) << 12)
-        | (rd << 7)
-        | 0x6F
-}
-fn csrrw(rd: u32, csr: u16, rs1: u32) -> u32 {
-    (u32::from(csr) << 20) | (rs1 << 15) | (1 << 12) | (rd << 7) | 0x73
-}
-fn csrrs(rd: u32, csr: u16, rs1: u32) -> u32 {
-    (u32::from(csr) << 20) | (rs1 << 15) | (2 << 12) | (rd << 7) | 0x73
-}
-fn csrrc(rd: u32, csr: u16, rs1: u32) -> u32 {
-    (u32::from(csr) << 20) | (rs1 << 15) | (3 << 12) | (rd << 7) | 0x73
-}
-fn csrr(rd: u32, csr: u16) -> u32 {
-    csrrs(rd, csr, 0)
-}
-fn csrw(csr: u16, rs1: u32) -> u32 {
-    csrrw(0, csr, rs1)
-}
-fn csrs(csr: u16, rs1: u32) -> u32 {
-    csrrs(0, csr, rs1)
-}
-fn csrc(csr: u16, rs1: u32) -> u32 {
-    csrrc(0, csr, rs1)
-}
-fn mret() -> u32 {
-    0x3020_0073
-}
-fn wfi() -> u32 {
-    0x1050_0073
-}
-fn nop() -> u32 {
-    0x0000_0013
-}
-
-enum Fixup {
-    Branch {
-        idx: usize,
-        kind: u8,
-        rs1: u32,
-        rs2: u32,
-        label: String,
-    },
-    Jal {
-        idx: usize,
-        rd: u32,
-        label: String,
-    },
-    La {
-        idx: usize,
-        rd: u32,
-        label: String,
-    },
-}
-
-struct Asm {
-    code: Vec<u32>,
-    labels: HashMap<String, usize>,
-    fixups: Vec<Fixup>,
-}
-
-impl Asm {
-    fn new() -> Self {
-        Self {
-            code: Vec::new(),
-            labels: HashMap::new(),
-            fixups: Vec::new(),
-        }
-    }
-    fn emit(&mut self, word: u32) -> usize {
-        let idx = self.code.len();
-        self.code.push(word);
-        idx
-    }
-    fn label(&mut self, name: &str) {
-        assert!(self
-            .labels
-            .insert(name.to_string(), self.code.len())
-            .is_none());
-    }
-    fn li(&mut self, rd: u32, value: u64) {
-        let sval = value as i64;
-        if (-2048..=2047).contains(&sval) {
-            self.emit(addi(rd, 0, sval as i32));
-            return;
-        }
-        if i64::from(value as i32) == sval {
-            let lo32 = value as i32;
-            let hi20 = ((lo32.wrapping_add(0x800) >> 12) as u32) & 0xF_FFFF;
-            let lo12 = (lo32 << 20) >> 20;
-            self.emit(lui(rd, hi20));
-            if lo12 != 0 {
-                self.emit(addi(rd, rd, lo12));
-            }
-            return;
-        }
-        let hi32 = (value >> 32) as u32;
-        let hi20 = (hi32.wrapping_add(0x800) >> 12) & 0xF_FFFF;
-        let lo12 = ((hi32 as i32) << 20) >> 20;
-        self.emit(lui(rd, hi20));
-        if lo12 != 0 {
-            self.emit(addi(rd, rd, lo12));
-        }
-        let lo32 = value as u32;
-        self.emit(slli(rd, rd, 11));
-        self.emit(ori(rd, rd, ((lo32 >> 21) & 0x7FF) as i32));
-        self.emit(slli(rd, rd, 11));
-        self.emit(ori(rd, rd, ((lo32 >> 10) & 0x7FF) as i32));
-        self.emit(slli(rd, rd, 10));
-        self.emit(ori(rd, rd, (lo32 & 0x3FF) as i32));
-    }
-    fn beq(&mut self, rs1: u32, rs2: u32, label: &str) {
-        let idx = self.emit(0);
-        self.fixups.push(Fixup::Branch {
-            idx,
-            kind: 0,
-            rs1,
-            rs2,
-            label: label.into(),
-        });
-    }
-    fn bne(&mut self, rs1: u32, rs2: u32, label: &str) {
-        let idx = self.emit(0);
-        self.fixups.push(Fixup::Branch {
-            idx,
-            kind: 1,
-            rs1,
-            rs2,
-            label: label.into(),
-        });
-    }
-    fn jal(&mut self, rd: u32, label: &str) {
-        let idx = self.emit(0);
-        self.fixups.push(Fixup::Jal {
-            idx,
-            rd,
-            label: label.into(),
-        });
-    }
-    fn la(&mut self, rd: u32, label: &str) {
-        let idx = self.emit(0);
-        self.emit(nop());
-        self.fixups.push(Fixup::La {
-            idx,
-            rd,
-            label: label.into(),
-        });
-    }
-    fn write_mmio(&mut self, addr: u64, value: u64) {
-        self.li(10, addr);
-        self.li(11, value);
-        self.emit(sw(11, 10, 0));
-    }
-    fn finish(mut self) -> Vec<u32> {
-        let labels = self.labels.clone();
-        for fixup in self.fixups {
-            match fixup {
-                Fixup::Branch {
-                    idx,
-                    kind,
-                    rs1,
-                    rs2,
-                    label,
-                } => {
-                    let target = *labels
-                        .get(&label)
-                        .unwrap_or_else(|| panic!("label {label}"));
-                    let off = ((target as isize - idx as isize) * 4) as i32;
-                    self.code[idx] = if kind == 0 {
-                        beq(rs1, rs2, off)
-                    } else {
-                        bne(rs1, rs2, off)
-                    };
-                }
-                Fixup::Jal { idx, rd, label } => {
-                    let target = *labels
-                        .get(&label)
-                        .unwrap_or_else(|| panic!("label {label}"));
-                    let off = ((target as isize - idx as isize) * 4) as i32;
-                    self.code[idx] = jal(rd, off);
-                }
-                Fixup::La { idx, rd, label } => {
-                    let target = *labels
-                        .get(&label)
-                        .unwrap_or_else(|| panic!("label {label}"));
-                    let addr = RAM_BASE + (target as u64) * 4;
-                    let off = (addr as i64 - (RAM_BASE + idx as u64 * 4) as i64) as i32;
-                    let hi = ((off + 0x800) >> 12) as u32 & 0xF_FFFF;
-                    let lo = off - ((hi as i32) << 12);
-                    self.code[idx] = auipc(rd, hi);
-                    self.code[idx + 1] = addi(rd, rd, lo);
-                }
-            }
-        }
-        self.code
-    }
-    fn exit_with_code(&mut self, code: u64) {
-        self.li(28, TOHOST);
-        self.li(29, (code << 1) | 1);
-        self.emit(sd(29, 28, 0));
-        self.emit(jal(0, 0));
-    }
-    fn exit_ok(&mut self) {
-        self.exit_with_code(0);
-    }
+fn exit_ok(a: &mut Asm) {
+    a.exit_with_code(TOHOST, 0);
 }
 
 fn raw_image(words: &[u32]) -> Arc<LoadImage> {
@@ -539,7 +269,7 @@ fn build_uart_virtio_elf(msi: bool) -> Arc<LoadImage> {
     a.label("wait");
     a.li(5, 2);
     a.bne(20, 5, "wait");
-    a.exit_ok();
+    exit_ok(&mut a);
 
     a.label("handler");
     if msi {
@@ -570,7 +300,7 @@ fn build_uart_virtio_elf(msi: bool) -> Arc<LoadImage> {
     a.emit(mret());
 
     a.label("fail_handler");
-    a.exit_with_code(9);
+    a.exit_with_code(TOHOST, 9);
     raw_image(&a.finish())
 }
 
@@ -642,7 +372,7 @@ fn build_held_level_msi_elf() -> Arc<LoadImage> {
     // Read RBR to lower the UART line before exiting.
     a.li(24, UART);
     a.emit(lbu(25, 24, 0));
-    a.exit_ok();
+    exit_ok(&mut a);
 
     a.label("handler");
     a.emit(csrrw(21, machine::MTOPEI, 0));
@@ -653,7 +383,7 @@ fn build_held_level_msi_elf() -> Arc<LoadImage> {
     a.emit(mret());
 
     a.label("fail");
-    a.exit_with_code(1);
+    a.exit_with_code(TOHOST, 1);
     raw_image(&a.finish())
 }
 
@@ -737,9 +467,9 @@ fn build_wfi_other_hart_elf(msi: bool, target: u32) -> Arc<LoadImage> {
     }
     a.li(23, 5);
     a.bne(22, 23, "fail");
-    a.exit_ok();
+    exit_ok(&mut a);
     a.label("fail");
-    a.exit_with_code(1);
+    a.exit_with_code(TOHOST, 1);
     raw_image(&a.finish())
 }
 
@@ -839,7 +569,7 @@ fn build_checkpoint_level_elf() -> Arc<LoadImage> {
     a.label("wait2");
     a.li(5, 2);
     a.bne(20, 5, "wait2");
-    a.exit_ok();
+    exit_ok(&mut a);
 
     a.label("handler");
     a.emit(csrrw(24, machine::MTOPEI, 0));
@@ -857,7 +587,7 @@ fn build_checkpoint_level_elf() -> Arc<LoadImage> {
     a.emit(mret());
 
     a.label("fail");
-    a.exit_with_code(1);
+    a.exit_with_code(TOHOST, 1);
     raw_image(&a.finish())
 }
 
@@ -977,7 +707,7 @@ fn build_record_replay_uart_elf() -> Arc<LoadImage> {
     // 'H' + 'i' = 177.
     a.li(6, 177);
     a.bne(25, 6, "fail");
-    a.exit_ok();
+    exit_ok(&mut a);
 
     a.label("handler");
     a.emit(csrrw(22, machine::MTOPEI, 0));
@@ -991,7 +721,7 @@ fn build_record_replay_uart_elf() -> Arc<LoadImage> {
     a.emit(mret());
 
     a.label("fail");
-    a.exit_with_code(1);
+    a.exit_with_code(TOHOST, 1);
     raw_image(&a.finish())
 }
 

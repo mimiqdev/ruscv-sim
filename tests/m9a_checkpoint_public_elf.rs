@@ -8,6 +8,10 @@
 mod common;
 
 use common::public_elf as elf;
+use common::rv64::{
+    addi, csrr, csrs, csrw, jal, jalr, lbu, ld, lhu, lr_d, lw, mret, or, sb, sc_d, sd, sh, sw, wfi,
+    Asm,
+};
 use ruscv_sim::core::StepOutcome;
 use ruscv_sim::csr::mstatus;
 use ruscv_sim::elf::LoadImage;
@@ -20,7 +24,6 @@ use ruscv_sim::peripherals::virtio_blk::{
     desc_flags, reg_offset as virtio_reg, req_type, status_bits, SECTOR_SIZE,
 };
 use ruscv_sim::platform::{crg_reg, reset_cause, PlatformEvent, REF_SOC_RAM_BASE};
-use std::collections::HashMap;
 use std::io::Cursor;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -35,109 +38,6 @@ const CLINT_BASE: u64 = 0x0200_0000;
 const PLIC_BASE: u64 = 0x0c00_0000;
 const PLIC_GATEWAY_BASE: u64 = 0x4000_0000;
 const VIRTIO_BASE: u64 = 0x1000_1000;
-
-// ---------------------------------------------------------------------------
-// Instruction encoders and tiny assembler with label fixups
-// ---------------------------------------------------------------------------
-
-fn addi(rd: u32, rs1: u32, imm: i32) -> u32 {
-    (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (rd << 7) | 0x13
-}
-fn or(rd: u32, rs1: u32, rs2: u32) -> u32 {
-    (rs2 << 20) | (rs1 << 15) | (6 << 12) | (rd << 7) | 0x33
-}
-fn lui(rd: u32, imm20: u32) -> u32 {
-    ((imm20 & 0xF_FFFF) << 12) | (rd << 7) | 0x37
-}
-fn auipc(rd: u32, imm20: u32) -> u32 {
-    ((imm20 & 0xF_FFFF) << 12) | (rd << 7) | 0x17
-}
-fn slli(rd: u32, rs1: u32, shamt: u32) -> u32 {
-    ((shamt & 0x3F) << 20) | (rs1 << 15) | (1 << 12) | (rd << 7) | 0x13
-}
-fn srli(rd: u32, rs1: u32, shamt: u32) -> u32 {
-    ((shamt & 0x3F) << 20) | (rs1 << 15) | (5 << 12) | (rd << 7) | 0x13
-}
-fn lw(rd: u32, rs1: u32, imm: i32) -> u32 {
-    (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (2 << 12) | (rd << 7) | 0x03
-}
-fn ld(rd: u32, rs1: u32, imm: i32) -> u32 {
-    (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (3 << 12) | (rd << 7) | 0x03
-}
-fn lhu(rd: u32, rs1: u32, imm: i32) -> u32 {
-    (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (5 << 12) | (rd << 7) | 0x03
-}
-fn lbu(rd: u32, rs1: u32, imm: i32) -> u32 {
-    (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (4 << 12) | (rd << 7) | 0x03
-}
-fn sw(rs2: u32, rs1: u32, imm: i32) -> u32 {
-    let u = (imm as u32) & 0xFFF;
-    ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (2 << 12) | ((u & 0x1F) << 7) | 0x23
-}
-fn sd(rs2: u32, rs1: u32, imm: i32) -> u32 {
-    let u = (imm as u32) & 0xFFF;
-    ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (3 << 12) | ((u & 0x1F) << 7) | 0x23
-}
-fn sh(rs2: u32, rs1: u32, imm: i32) -> u32 {
-    let u = (imm as u32) & 0xFFF;
-    ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (1 << 12) | ((u & 0x1F) << 7) | 0x23
-}
-fn sb(rs2: u32, rs1: u32, imm: i32) -> u32 {
-    let u = (imm as u32) & 0xFFF;
-    ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | ((u & 0x1F) << 7) | 0x23
-}
-fn beq(rs1: u32, rs2: u32, imm: i32) -> u32 {
-    let u = imm as u32;
-    (((u >> 12) & 1) << 31)
-        | (((u >> 5) & 0x3F) << 25)
-        | (rs2 << 20)
-        | (rs1 << 15)
-        | (((u >> 1) & 0xF) << 8)
-        | (((u >> 11) & 1) << 7)
-        | 0x63
-}
-fn bne(rs1: u32, rs2: u32, imm: i32) -> u32 {
-    beq(rs1, rs2, imm) | (1 << 12)
-}
-fn jal(rd: u32, imm: i32) -> u32 {
-    let u = imm as u32;
-    (((u >> 20) & 1) << 31)
-        | (((u >> 1) & 0x3FF) << 21)
-        | (((u >> 11) & 1) << 20)
-        | (((u >> 12) & 0xFF) << 12)
-        | (rd << 7)
-        | 0x6F
-}
-fn jalr(rd: u32, rs1: u32, imm: i32) -> u32 {
-    (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (rd << 7) | 0x67
-}
-fn csrrw(rd: u32, csr: u16, rs1: u32) -> u32 {
-    ((u32::from(csr)) << 20) | (rs1 << 15) | (1 << 12) | (rd << 7) | 0x73
-}
-fn csrrs(rd: u32, csr: u16, rs1: u32) -> u32 {
-    ((u32::from(csr)) << 20) | (rs1 << 15) | (2 << 12) | (rd << 7) | 0x73
-}
-fn csrr(rd: u32, csr: u16) -> u32 {
-    csrrs(rd, csr, 0)
-}
-fn csrw(csr: u16, rs1: u32) -> u32 {
-    csrrw(0, csr, rs1)
-}
-fn csrs(csr: u16, rs1: u32) -> u32 {
-    csrrs(0, csr, rs1)
-}
-fn wfi() -> u32 {
-    0x1050_0073
-}
-fn mret() -> u32 {
-    0x3020_0073
-}
-fn lr_d(rd: u32, rs1: u32) -> u32 {
-    (0b00010 << 27) | (rs1 << 15) | (3 << 12) | (rd << 7) | 0x2F
-}
-fn sc_d(rd: u32, rs2: u32, rs1: u32) -> u32 {
-    (0b00011 << 27) | (rs2 << 20) | (rs1 << 15) | (3 << 12) | (rd << 7) | 0x2F
-}
 
 const VSEW_E64: u32 = 3;
 const VLMUL_M1: u32 = 0;
@@ -160,165 +60,6 @@ fn vse64(vs3: u32, rs1: u32, vm: bool) -> u32 {
 }
 fn vadd_vv(vd: u32, vs2: u32, vs1: u32, vm: bool) -> u32 {
     ((vm as u32) << 25) | (vs2 << 20) | (vs1 << 15) | (vd << 7) | 0x57
-}
-
-struct Asm {
-    code: Vec<u32>,
-    labels: HashMap<String, usize>,
-    fixups: Vec<Fixup>,
-}
-
-enum Fixup {
-    Branch {
-        idx: usize,
-        kind: BranchKind,
-        rs1: u32,
-        rs2: u32,
-        label: String,
-    },
-    La {
-        idx: usize,
-        rd: u32,
-        label: String,
-    },
-}
-
-enum BranchKind {
-    Beq,
-    Bne,
-}
-
-impl Asm {
-    fn new() -> Self {
-        Self {
-            code: Vec::new(),
-            labels: HashMap::new(),
-            fixups: Vec::new(),
-        }
-    }
-    fn emit(&mut self, word: u32) -> usize {
-        let idx = self.code.len();
-        self.code.push(word);
-        idx
-    }
-    fn label(&mut self, name: &str) {
-        assert!(self
-            .labels
-            .insert(name.to_string(), self.code.len())
-            .is_none());
-    }
-    fn li_u32_zero(&mut self, rd: u32, value: u32) {
-        let upper = value.wrapping_add(0x800) >> 12;
-        let lower = ((value & 0xFFF) as i32) << 20 >> 20;
-        self.emit(lui(rd, upper & 0xF_FFFF));
-        if lower != 0 {
-            self.emit(addi(rd, rd, lower));
-        }
-        if value >= 0x8000_0000 {
-            self.emit(slli(rd, rd, 32));
-            self.emit(srli(rd, rd, 32));
-        }
-    }
-    fn li(&mut self, rd: u32, val: u64) {
-        assert_ne!(rd, 31, "x31 is reserved as the assembler scratch register");
-        if val <= 0xFFF {
-            self.emit(addi(rd, 0, val as i32));
-            return;
-        }
-        if val >= u64::MAX - 0x7FF {
-            self.emit(addi(rd, 0, val as i32));
-            return;
-        }
-        let sval = val as i64;
-        if sval >= i32::MIN as i64 && sval <= i32::MAX as i64 {
-            let lo = (val as i32) as i64;
-            let hi = ((lo + 0x800) >> 12) as u32 & 0xF_FFFF;
-            let lo12 = (lo - (i64::from(hi) << 12)) as i32;
-            self.emit(lui(rd, hi));
-            if lo12 != 0 {
-                self.emit(addi(rd, rd, lo12));
-            }
-            return;
-        }
-        if val <= u64::from(u32::MAX) {
-            self.li_u32_zero(rd, val as u32);
-            return;
-        }
-        let hi = (val >> 32) as u32;
-        let lo = val as u32;
-        self.li_u32_zero(rd, hi);
-        self.emit(slli(rd, rd, 32));
-        if lo != 0 {
-            self.li_u32_zero(31, lo);
-            self.emit(or(rd, rd, 31));
-        }
-    }
-    fn la(&mut self, rd: u32, label: &str) {
-        let idx = self.emit(auipc(rd, 0));
-        self.emit(addi(rd, rd, 0));
-        self.fixups.push(Fixup::La {
-            idx,
-            rd,
-            label: label.to_string(),
-        });
-    }
-    fn beq_label(&mut self, rs1: u32, rs2: u32, label: &str) {
-        let idx = self.emit(0);
-        self.fixups.push(Fixup::Branch {
-            idx,
-            kind: BranchKind::Beq,
-            rs1,
-            rs2,
-            label: label.to_string(),
-        });
-    }
-    fn bne_label(&mut self, rs1: u32, rs2: u32, label: &str) {
-        let idx = self.emit(0);
-        self.fixups.push(Fixup::Branch {
-            idx,
-            kind: BranchKind::Bne,
-            rs1,
-            rs2,
-            label: label.to_string(),
-        });
-    }
-    fn resolve(mut self) -> Vec<u32> {
-        for fixup in &self.fixups {
-            match fixup {
-                Fixup::Branch {
-                    idx,
-                    kind,
-                    rs1,
-                    rs2,
-                    label,
-                } => {
-                    let target = *self
-                        .labels
-                        .get(label)
-                        .unwrap_or_else(|| panic!("undefined label {label}"));
-                    let offset = ((target as isize - *idx as isize) * 4) as i32;
-                    self.code[*idx] = match kind {
-                        BranchKind::Beq => beq(*rs1, *rs2, offset),
-                        BranchKind::Bne => bne(*rs1, *rs2, offset),
-                    };
-                }
-                Fixup::La { idx, rd, label } => {
-                    let target = *self
-                        .labels
-                        .get(label)
-                        .unwrap_or_else(|| panic!("undefined label {label}"));
-                    let pc = *idx as isize * 4;
-                    let target_pc = target as isize * 4;
-                    let delta = (target_pc - pc) as i32;
-                    let hi = ((delta as i64 + 0x800) >> 12) as u32 & 0xF_FFFF;
-                    let lo = (delta as i64 - (i64::from(hi) << 12)) as i32;
-                    self.code[*idx] = auipc(*rd, hi);
-                    self.code[*idx + 1] = addi(*rd, *rd, lo);
-                }
-            }
-        }
-        self.code
-    }
 }
 
 fn emit_uart_byte(asm: &mut Asm, byte: u8) {
@@ -345,7 +86,7 @@ fn emit_finish(asm: &mut Asm, marker: u64) {
 }
 
 fn elf_from_asm(asm: Asm, base: u64, tohost: Option<u64>, with_signature: bool) -> Vec<u8> {
-    let code = asm.resolve();
+    let code = asm.finish();
     elf::elf_with_signature(
         &code,
         0,
@@ -771,7 +512,7 @@ fn lr_sc_asm() -> Asm {
     // Verify the store-conditional wrote 7.
     asm.emit(ld(6, 10, 0));
     asm.li(7, 7);
-    asm.bne_label(6, 7, "fail");
+    asm.bne(6, 7, "fail");
     emit_marker(&mut asm, b'K');
     emit_finish(&mut asm, 0x13);
     asm.label("fail");
@@ -834,12 +575,12 @@ fn rvv_vstart_asm() -> Asm {
     asm.emit(vse64(3, 12, true));
     // Verify element 1 (22) was computed while element 0 (< vstart) stayed zero.
     asm.emit(ld(6, 12, 0));
-    asm.bne_label(6, 0, "fail");
+    asm.bne(6, 0, "fail");
     asm.emit(ld(6, 12, 8));
     asm.li(7, 22);
-    asm.bne_label(6, 7, "fail");
+    asm.bne(6, 7, "fail");
     asm.emit(csrr(6, CSR_VSTART));
-    asm.bne_label(6, 0, "fail");
+    asm.bne(6, 0, "fail");
     emit_marker(&mut asm, b'K');
     emit_finish(&mut asm, 0x14);
     asm.label("fail");
@@ -889,7 +630,7 @@ fn v1_h_asm() -> Asm {
     asm.emit(csrw(0x140, 5)); // sscratch in VS/VU mode
     asm.emit(csrr(6, 0x140));
     asm.li(7, 0x1234);
-    asm.bne_label(6, 7, "fail");
+    asm.bne(6, 7, "fail");
     asm.li(8, BASE + 0x3000);
     asm.emit(sd(5, 8, 0));
     emit_marker(&mut asm, b'V');
@@ -1023,7 +764,7 @@ fn virtio_program_asm() -> Asm {
     asm.label("poll1");
     asm.li(5, VUSED);
     asm.emit(lhu(6, 5, 2));
-    asm.beq_label(6, 0, "poll1");
+    asm.beq(6, 0, "poll1");
     emit_marker(&mut asm, b'D');
 
     // Request 2 (IN sector 0 into VBUF) is issued after the checkpoint.
@@ -1052,22 +793,22 @@ fn virtio_program_asm() -> Asm {
     asm.li(5, VUSED);
     asm.emit(lhu(6, 5, 2));
     asm.li(7, 2);
-    asm.bne_label(6, 7, "poll2");
+    asm.bne(6, 7, "poll2");
 
     // Validate completion status and the disk data delivered by the IN request.
     asm.li(5, VSTATUS);
     asm.emit(lbu(6, 5, 0));
-    asm.bne_label(6, 0, "fail");
+    asm.bne(6, 0, "fail");
     asm.li(5, VBUF);
     asm.emit(ld(6, 5, 0));
     asm.li(7, 0x1122_3344_5566_7788);
-    asm.bne_label(6, 7, "fail");
+    asm.bne(6, 7, "fail");
     asm.emit(ld(6, 5, 8));
     asm.li(7, 0xAABB_CCDD_EEFF_0011);
-    asm.bne_label(6, 7, "fail");
+    asm.bne(6, 7, "fail");
     asm.emit(lhu(6, 5, 16));
     asm.li(7, 0x5A5A);
-    asm.bne_label(6, 7, "fail");
+    asm.bne(6, 7, "fail");
     emit_marker(&mut asm, b'R');
     emit_finish(&mut asm, 0x21);
     asm.label("fail");
@@ -1115,7 +856,7 @@ fn smp_lr_asm() -> Asm {
     let shared = BASE + 0x9000;
     let mut asm = Asm::new();
     asm.emit(csrr(5, 0xF14)); // mhartid
-    asm.bne_label(5, 0, "not0");
+    asm.bne(5, 0, "not0");
     // Hart 0: take a reservation, announce readiness, wait for hart 1 to write.
     asm.li(10, shared);
     asm.emit(lr_d(2, 10));
@@ -1125,7 +866,7 @@ fn smp_lr_asm() -> Asm {
     asm.label("wait2");
     asm.emit(ld(12, 10, 8));
     asm.li(13, 2);
-    asm.bne_label(12, 13, "wait2");
+    asm.bne(12, 13, "wait2");
     asm.li(3, 0x55);
     asm.emit(sc_d(4, 3, 10));
     emit_marker(&mut asm, b'C');
@@ -1136,13 +877,13 @@ fn smp_lr_asm() -> Asm {
 
     asm.label("not0");
     asm.li(6, 1);
-    asm.bne_label(5, 6, "not1");
+    asm.bne(5, 6, "not1");
     // Hart 1: wait for flag 1, then store to hart 0's reserved span.
     asm.li(10, shared);
     asm.label("wait1");
     asm.emit(ld(12, 10, 8));
     asm.li(13, 1);
-    asm.bne_label(12, 13, "wait1");
+    asm.bne(12, 13, "wait1");
     asm.li(14, 0xAA);
     asm.emit(sd(14, 10, 0));
     asm.li(11, 2);
@@ -1153,7 +894,7 @@ fn smp_lr_asm() -> Asm {
 
     asm.label("not1");
     asm.li(6, 2);
-    asm.bne_label(5, 6, "not2");
+    asm.bne(5, 6, "not2");
     // Hart 2: wait in WFI across the checkpoints.
     asm.emit(wfi());
     asm.label("loop_h2");
@@ -1202,7 +943,7 @@ fn boot_rom_jump_bytes(entry: u64) -> Vec<u8> {
     let mut asm = Asm::new();
     asm.li(5, entry);
     asm.emit(jalr(0, 5, 0));
-    asm.resolve()
+    asm.finish()
         .iter()
         .flat_map(|word| word.to_le_bytes())
         .collect()
@@ -1213,7 +954,7 @@ fn ref_soc_watchdog_asm() -> Asm {
     asm.li(10, SYSCON_BASE); // CrgSyscon base 0x0010_0000
     asm.emit(lw(11, 10, crg_reg::RESET_CAUSE as i32));
     asm.emit(addi(12, 0, reset_cause::WDT_RESET as i32));
-    asm.bne_label(11, 12, "setup");
+    asm.bne(11, 12, "setup");
     // Watchdog-reset boot path.
     emit_marker(&mut asm, b'X');
     emit_finish(&mut asm, 0x41);
@@ -1300,23 +1041,23 @@ fn public_elf_ref_soc_armed_watchdog_across_checkpoints() {
 fn short_smp_asm() -> Asm {
     let mut asm = Asm::new();
     asm.emit(csrr(5, 0xF14));
-    asm.bne_label(5, 0, "hart1");
+    asm.bne(5, 0, "hart1");
     emit_marker(&mut asm, b'A');
     asm.emit(addi(6, 0, 2));
     asm.label("loop0");
     asm.emit(addi(6, 6, -1));
-    asm.bne_label(6, 0, "loop0");
+    asm.bne(6, 0, "loop0");
     emit_marker(&mut asm, b'Z');
     emit_finish(&mut asm, 0x51);
     asm.label("hart1");
     asm.li(6, 1);
-    asm.bne_label(5, 6, "hart2");
+    asm.bne(5, 6, "hart2");
     emit_marker(&mut asm, b'B');
     asm.label("loop1");
     asm.emit(jal(0, 0));
     asm.label("hart2");
     asm.li(6, 2);
-    asm.bne_label(5, 6, "hart3");
+    asm.bne(5, 6, "hart3");
     emit_marker(&mut asm, b'C');
     asm.label("loop2");
     asm.emit(jal(0, 0));

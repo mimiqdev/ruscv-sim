@@ -54,30 +54,6 @@ fn sc_encoding(rd: u8, rs1: u8, rs2: u8, funct3: u8) -> u32 {
     amo_raw(0b00011, funct3, rd, rs1, rs2)
 }
 
-fn ld(rd: u8, rs1: u8, immediate: i32) -> u32 {
-    assert!((-2048..=2047).contains(&immediate));
-    ((immediate as u32 & 0xfff) << 20)
-        | ((rs1 as u32) << 15)
-        | (0b011 << 12)
-        | ((rd as u32) << 7)
-        | 0x03
-}
-
-fn store(funct3: u8, rs2: u8, rs1: u8, immediate: i32) -> u32 {
-    assert!((-2048..=2047).contains(&immediate));
-    let immediate = immediate as u32 & 0xfff;
-    ((immediate >> 5) << 25)
-        | ((rs2 as u32) << 20)
-        | ((rs1 as u32) << 15)
-        | ((funct3 as u32) << 12)
-        | ((immediate & 0x1f) << 7)
-        | 0x23
-}
-
-fn sd(rs2: u8, rs1: u8, immediate: i32) -> u32 {
-    store(0b011, rs2, rs1, immediate)
-}
-
 fn fsd(rs2: u8, rs1: u8, immediate: i32) -> u32 {
     assert!((-2048..=2047).contains(&immediate));
     let immediate = immediate as u32 & 0xfff;
@@ -422,7 +398,7 @@ fn guest_aligned_access_to_misaligned_flat_offset_is_an_access_fault() {
     const IMAGE_BASE: u64 = 0x8000_0004;
     const DATA_GUEST_ADDRESS: u64 = IMAGE_BASE + 4;
 
-    let instruction_memory = memory_with_words(&[(0, ld(5, 1, 0))], 0x40);
+    let instruction_memory = memory_with_words(&[(0, fixture::ld(5, 1, 0))], 0x40);
     let (data_memory, load_calls) = traced_data(0x40, false);
     let mut load = RiscvCore::new(instruction_memory, data_memory);
     load.reset(IMAGE_BASE, IMAGE_BASE);
@@ -443,7 +419,7 @@ fn guest_aligned_access_to_misaligned_flat_offset_is_an_access_fault() {
     assert_eq!(load.state().pc, 0x20);
     assert_eq!(*load_calls.lock().unwrap(), vec!["read_dword@0x4"]);
 
-    let instruction_memory = memory_with_words(&[(0, sd(2, 1, 0))], 0x40);
+    let instruction_memory = memory_with_words(&[(0, fixture::sd(2, 1, 0))], 0x40);
     let (data_memory, store_calls) = traced_data(0x40, false);
     let mut store = RiscvCore::new(instruction_memory, data_memory.clone());
     store.reset(IMAGE_BASE, IMAGE_BASE);
@@ -862,7 +838,7 @@ fn per_hart_reservation_transcript_in_process() {
     let (mut scalar, scalar_memory) = port_core_for_words(
         &[
             (0, lr_encoding(3, 1, 0b010)),
-            (4, sd(2, 1, 0)),
+            (4, fixture::sd(2, 1, 0)),
             (8, sc_encoding(4, 1, 2, 0b010)),
         ],
         0x200,
@@ -957,7 +933,7 @@ fn per_hart_reservation_transcript_in_process() {
     let (mut failed_store, failed_memory) = port_core_for_words(
         &[
             (0, lr_encoding(3, 1, 0b010)),
-            (4, sd(2, 4, 0)),
+            (4, fixture::sd(2, 4, 0)),
             (8, sc_encoding(5, 1, 2, 0b010)),
         ],
         0x100,

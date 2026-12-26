@@ -11,6 +11,13 @@
 //! 2. Active `EVENT_FENCE` HPM counter falls back to single-step
 //!    (`hpm_active_event_fence > 0`) and matches `--log-commits` identically.
 
+mod common;
+
+use common::elf64::{self, Segment};
+use common::rv64::{
+    addi, beq, bne, csrr, csrw, ecall, fence, jal, ld, mret, ori, push_li64, sd, sfence_vma, slli,
+    sret,
+};
 use ruscv_sim::csr::{machine, mhpmevent, supervisor, SATP_MODE_SV39};
 use ruscv_sim::mmu::pte::flags;
 use std::process::Command;
@@ -21,107 +28,6 @@ const RAM_SIZE: u64 = 4 * 1024 * 1024;
 const U_BASE: u64 = RAM_BASE + 0x0020_0000;
 const TOHOST_PA: u64 = RAM_BASE + 0x001F_F000;
 const ALLOW_ALL_NAPOT: u64 = (1u64 << 54) - 1;
-
-fn enc_i(imm: i32, rs1: u32, funct3: u32, rd: u32, opcode: u32) -> u32 {
-    (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode
-}
-fn enc_s(imm: i32, rs2: u32, rs1: u32, funct3: u32, opcode: u32) -> u32 {
-    let u = (imm as u32) & 0xFFF;
-    (((u >> 5) & 0x7F) << 25)
-        | (rs2 << 20)
-        | (rs1 << 15)
-        | (funct3 << 12)
-        | ((u & 0x1F) << 7)
-        | opcode
-}
-fn enc_b(off: i32, rs2: u32, rs1: u32, funct3: u32) -> u32 {
-    let u = (off as u32) & 0x1FFF;
-    (((u >> 12) & 1) << 31)
-        | (((u >> 5) & 0x3F) << 25)
-        | (rs2 << 20)
-        | (rs1 << 15)
-        | (funct3 << 12)
-        | (((u >> 1) & 0xF) << 8)
-        | (((u >> 11) & 1) << 7)
-        | 0x63
-}
-fn enc_j(off: i32, rd: u32) -> u32 {
-    let u = (off as u32) & 0x1F_FFFF;
-    (((u >> 20) & 1) << 31)
-        | (((u >> 1) & 0x3FF) << 21)
-        | (((u >> 11) & 1) << 20)
-        | (((u >> 12) & 0xFF) << 12)
-        | (rd << 7)
-        | 0x6F
-}
-fn enc_csr(csr: u16, rs1: u32, funct3: u32, rd: u32) -> u32 {
-    ((u32::from(csr) & 0xFFF) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | 0x73
-}
-fn addi(rd: u32, rs1: u32, imm: i32) -> u32 {
-    enc_i(imm, rs1, 0, rd, 0x13)
-}
-fn ori(rd: u32, rs1: u32, imm: i32) -> u32 {
-    enc_i(imm, rs1, 6, rd, 0x13)
-}
-fn slli(rd: u32, rs1: u32, shamt: u32) -> u32 {
-    ((shamt & 0x3F) << 20) | (rs1 << 15) | (1 << 12) | (rd << 7) | 0x13
-}
-fn ld(rd: u32, rs1: u32, imm: i32) -> u32 {
-    enc_i(imm, rs1, 3, rd, 0x03)
-}
-fn sd(rs2: u32, rs1: u32, imm: i32) -> u32 {
-    enc_s(imm, rs2, rs1, 3, 0x23)
-}
-fn beq(rs1: u32, rs2: u32, off: i32) -> u32 {
-    enc_b(off, rs2, rs1, 0)
-}
-fn bne(rs1: u32, rs2: u32, off: i32) -> u32 {
-    enc_b(off, rs2, rs1, 1)
-}
-fn jal(rd: u32, off: i32) -> u32 {
-    enc_j(off, rd)
-}
-fn csrw(csr: u16, rs1: u32) -> u32 {
-    enc_csr(csr, rs1, 1, 0)
-}
-fn csrr(rd: u32, csr: u16) -> u32 {
-    enc_csr(csr, 0, 2, rd)
-}
-fn fence() -> u32 {
-    0x0FF0_000F
-}
-fn mret() -> u32 {
-    0x3020_0073
-}
-fn sret() -> u32 {
-    0x1020_0073
-}
-fn sfence_vma() -> u32 {
-    0x1200_0073
-}
-fn ecall() -> u32 {
-    0x0000_0073
-}
-
-fn push_li64(code: &mut Vec<u32>, rd: u32, val: u64) {
-    let mut chunks = Vec::new();
-    let mut tmp = val;
-    if tmp == 0 {
-        code.push(addi(rd, 0, 0));
-        return;
-    }
-    while tmp != 0 {
-        chunks.push((tmp & 0x7FF) as i32);
-        tmp >>= 11;
-    }
-    code.push(addi(rd, 0, *chunks.last().unwrap()));
-    for &c in chunks[..chunks.len() - 1].iter().rev() {
-        code.push(slli(rd, rd, 11));
-        if c != 0 {
-            code.push(addi(rd, rd, c));
-        }
-    }
-}
 
 /// Emit a fail-closed check in the M-mode trap handler (assumes `x28 = TOHOST_PA`).
 /// Uses `x26` and `x29` as scratch; if `reg != expected`, writes `fail_code` to
@@ -149,89 +55,29 @@ fn emit_assert_mem_eq(code: &mut Vec<u32>, pa: u64, expected: u64, fail_code: u6
     emit_assert_reg_eq(code, 27, expected, fail_code);
 }
 
-fn words_to_bytes(code: &[u32]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(code.len() * 4);
-    for &w in code {
-        bytes.extend_from_slice(&w.to_le_bytes());
-    }
-    bytes
-}
-
-fn make_phdr(p_offset: u64, p_addr: u64, p_filesz: u64, p_memsz: u64) -> Vec<u8> {
-    let mut phdr = Vec::with_capacity(56);
-    phdr.extend_from_slice(&1u32.to_le_bytes()); // PT_LOAD
-    phdr.extend_from_slice(&7u32.to_le_bytes()); // PF_R | PF_W | PF_X
-    phdr.extend_from_slice(&p_offset.to_le_bytes());
-    phdr.extend_from_slice(&p_addr.to_le_bytes());
-    phdr.extend_from_slice(&p_addr.to_le_bytes());
-    phdr.extend_from_slice(&p_filesz.to_le_bytes());
-    phdr.extend_from_slice(&p_memsz.to_le_bytes());
-    phdr.extend_from_slice(&0x1000u64.to_le_bytes());
-    phdr
-}
-
 fn build_elf(code: &[u32]) -> Vec<u8> {
-    let bytes = words_to_bytes(code);
-    let mut ehdr = Vec::with_capacity(64);
-    ehdr.extend_from_slice(b"\x7fELF\x02\x01\x01");
-    ehdr.extend_from_slice(&[0u8; 9]);
-    ehdr.extend_from_slice(&2u16.to_le_bytes());
-    ehdr.extend_from_slice(&243u16.to_le_bytes());
-    ehdr.extend_from_slice(&1u32.to_le_bytes());
-    ehdr.extend_from_slice(&RAM_BASE.to_le_bytes());
-    ehdr.extend_from_slice(&64u64.to_le_bytes());
-    ehdr.extend_from_slice(&0u64.to_le_bytes());
-    ehdr.extend_from_slice(&0u32.to_le_bytes());
-    ehdr.extend_from_slice(&64u16.to_le_bytes());
-    ehdr.extend_from_slice(&56u16.to_le_bytes());
-    ehdr.extend_from_slice(&1u16.to_le_bytes());
-    ehdr.extend_from_slice(&0u16.to_le_bytes());
-    ehdr.extend_from_slice(&0u16.to_le_bytes());
-    ehdr.extend_from_slice(&0u16.to_le_bytes());
-
-    let phdr = make_phdr(0x1000, RAM_BASE, bytes.len() as u64, RAM_SIZE);
-    let mut elf = Vec::with_capacity(0x1000 + bytes.len());
-    elf.extend_from_slice(&ehdr);
-    elf.extend_from_slice(&phdr);
-    elf.resize(0x1000, 0);
-    elf.extend_from_slice(&bytes);
-    elf
+    elf64::build_code(RAM_BASE, code, RAM_SIZE)
 }
 
 fn build_elf_two_segments(seg0: &[u32], seg1: &[u32]) -> Vec<u8> {
-    let b0 = words_to_bytes(seg0);
-    let b1 = words_to_bytes(seg1);
+    let b0 = elf64::words_to_bytes(seg0);
+    let b1 = elf64::words_to_bytes(seg1);
     assert!(b0.len() <= 0x1000, "seg0 exceeds 4 KiB window");
-
-    let mut ehdr = Vec::with_capacity(64);
-    ehdr.extend_from_slice(b"\x7fELF\x02\x01\x01");
-    ehdr.extend_from_slice(&[0u8; 9]);
-    ehdr.extend_from_slice(&2u16.to_le_bytes());
-    ehdr.extend_from_slice(&243u16.to_le_bytes());
-    ehdr.extend_from_slice(&1u32.to_le_bytes());
-    ehdr.extend_from_slice(&RAM_BASE.to_le_bytes());
-    ehdr.extend_from_slice(&64u64.to_le_bytes());
-    ehdr.extend_from_slice(&0u64.to_le_bytes());
-    ehdr.extend_from_slice(&0u32.to_le_bytes());
-    ehdr.extend_from_slice(&64u16.to_le_bytes());
-    ehdr.extend_from_slice(&56u16.to_le_bytes());
-    ehdr.extend_from_slice(&2u16.to_le_bytes());
-    ehdr.extend_from_slice(&0u16.to_le_bytes());
-    ehdr.extend_from_slice(&0u16.to_le_bytes());
-    ehdr.extend_from_slice(&0u16.to_le_bytes());
-
-    let ph0 = make_phdr(0x1000, RAM_BASE, b0.len() as u64, 0x0020_0000);
-    let ph1 = make_phdr(0x2000, U_BASE, b1.len() as u64, 0x0020_0000);
-
-    let mut elf = Vec::with_capacity(0x2000 + b1.len());
-    elf.extend_from_slice(&ehdr);
-    elf.extend_from_slice(&ph0);
-    elf.extend_from_slice(&ph1);
-    elf.resize(0x1000, 0);
-    elf.extend_from_slice(&b0);
-    elf.resize(0x2000, 0);
-    elf.extend_from_slice(&b1);
-    elf
+    elf64::build(
+        RAM_BASE,
+        &[
+            Segment {
+                vaddr: RAM_BASE,
+                data: &b0,
+                mem_size: 0x0020_0000,
+            },
+            Segment {
+                vaddr: U_BASE,
+                data: &b1,
+                mem_size: 0x0020_0000,
+            },
+        ],
+    )
 }
 
 struct CommitRecord<'a> {

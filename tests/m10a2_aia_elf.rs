@@ -6,11 +6,15 @@
 
 #![allow(dead_code)]
 
+mod common;
+
+use common::rv64::{
+    add, addi, and, csrc, csrr, csrrw, csrs, csrw, lw, mret, nop, or, slli, sret, sw, wfi, Asm,
+};
 use ruscv_sim::csr::{hstatus, hypervisor, machine, mstatus, supervisor, virtualization, AiaMode};
 use ruscv_sim::elf::LoadImage;
 use ruscv_sim::executor::load_and_run_image_with_config_and_rx;
 use ruscv_sim::machine::{Machine, MachineConfig, PlatformKind};
-use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::NamedTempFile;
 
@@ -18,308 +22,12 @@ const RAM_BASE: u64 = 0x8000_0000;
 const RAM_SIZE: usize = 0x2_0000;
 const TOHOST: u64 = RAM_BASE + 0x1000;
 
-// ---------------------------------------------------------------------------
-// Small assembler with label fixups
-// ---------------------------------------------------------------------------
-
-fn addi(rd: u32, rs1: u32, imm: i32) -> u32 {
-    (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (rd << 7) | 0x13
-}
-fn add(rd: u32, rs1: u32, rs2: u32) -> u32 {
-    (rs2 << 20) | (rs1 << 15) | (rd << 7) | 0x33
-}
-fn sub(rd: u32, rs1: u32, rs2: u32) -> u32 {
-    (0x20 << 25) | (rs2 << 20) | (rs1 << 15) | (rd << 7) | 0x33
-}
-fn or(rd: u32, rs1: u32, rs2: u32) -> u32 {
-    (6 << 12) | (rs2 << 20) | (rs1 << 15) | (rd << 7) | 0x33
-}
-fn ori(rd: u32, rs1: u32, imm: i32) -> u32 {
-    (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (6 << 12) | (rd << 7) | 0x13
-}
-fn and(rd: u32, rs1: u32, rs2: u32) -> u32 {
-    (7 << 12) | (rs2 << 20) | (rs1 << 15) | (rd << 7) | 0x33
-}
-fn slli(rd: u32, rs1: u32, shamt: u32) -> u32 {
-    ((shamt & 0x3F) << 20) | (rs1 << 15) | (1 << 12) | (rd << 7) | 0x13
-}
-fn srli(rd: u32, rs1: u32, shamt: u32) -> u32 {
-    ((shamt & 0x3F) << 20) | (rs1 << 15) | (5 << 12) | (rd << 7) | 0x13
-}
-fn lui(rd: u32, imm20: u32) -> u32 {
-    ((imm20 & 0xF_FFFF) << 12) | (rd << 7) | 0x37
-}
-fn auipc(rd: u32, imm20: u32) -> u32 {
-    ((imm20 & 0xF_FFFF) << 12) | (rd << 7) | 0x17
-}
-fn lw(rd: u32, rs1: u32, imm: i32) -> u32 {
-    (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (2 << 12) | (rd << 7) | 0x03
-}
-fn ld(rd: u32, rs1: u32, imm: i32) -> u32 {
-    (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (3 << 12) | (rd << 7) | 0x03
-}
-fn lwu(rd: u32, rs1: u32, imm: i32) -> u32 {
-    (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (6 << 12) | (rd << 7) | 0x03
-}
-fn lhu(rd: u32, rs1: u32, imm: i32) -> u32 {
-    (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (5 << 12) | (rd << 7) | 0x03
-}
-fn lbu(rd: u32, rs1: u32, imm: i32) -> u32 {
-    (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (4 << 12) | (rd << 7) | 0x03
-}
-fn sw(rs2: u32, rs1: u32, imm: i32) -> u32 {
-    let u = (imm as u32) & 0xFFF;
-    ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (2 << 12) | ((u & 0x1F) << 7) | 0x23
-}
-fn sd(rs2: u32, rs1: u32, imm: i32) -> u32 {
-    let u = (imm as u32) & 0xFFF;
-    ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (3 << 12) | ((u & 0x1F) << 7) | 0x23
-}
-fn sh(rs2: u32, rs1: u32, imm: i32) -> u32 {
-    let u = (imm as u32) & 0xFFF;
-    ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (1 << 12) | ((u & 0x1F) << 7) | 0x23
-}
-fn sb(rs2: u32, rs1: u32, imm: i32) -> u32 {
-    let u = (imm as u32) & 0xFFF;
-    ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | ((u & 0x1F) << 7) | 0x23
-}
-fn beq(rs1: u32, rs2: u32, imm: i32) -> u32 {
-    let u = imm as u32;
-    (((u >> 12) & 1) << 31)
-        | (((u >> 5) & 0x3F) << 25)
-        | (rs2 << 20)
-        | (rs1 << 15)
-        | (((u >> 1) & 0xF) << 8)
-        | (((u >> 11) & 1) << 7)
-        | 0x63
-}
-fn bne(rs1: u32, rs2: u32, imm: i32) -> u32 {
-    beq(rs1, rs2, imm) | (1 << 12)
-}
-fn jal(rd: u32, imm: i32) -> u32 {
-    let u = imm as u32;
-    (((u >> 20) & 1) << 31)
-        | (((u >> 1) & 0x3FF) << 21)
-        | (((u >> 11) & 1) << 20)
-        | (((u >> 12) & 0xFF) << 12)
-        | (rd << 7)
-        | 0x6F
-}
-fn jalr(rd: u32, rs1: u32, imm: i32) -> u32 {
-    (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (rd << 7) | 0x67
-}
-fn csrrw(rd: u32, csr: u16, rs1: u32) -> u32 {
-    ((u32::from(csr)) << 20) | (rs1 << 15) | (1 << 12) | (rd << 7) | 0x73
-}
-fn csrrs(rd: u32, csr: u16, rs1: u32) -> u32 {
-    ((u32::from(csr)) << 20) | (rs1 << 15) | (2 << 12) | (rd << 7) | 0x73
-}
-fn csrrc(rd: u32, csr: u16, rs1: u32) -> u32 {
-    ((u32::from(csr)) << 20) | (rs1 << 15) | (3 << 12) | (rd << 7) | 0x73
-}
-fn csrrwi(rd: u32, csr: u16, zimm: u32) -> u32 {
-    ((u32::from(csr)) << 20) | (zimm << 15) | (5 << 12) | (rd << 7) | 0x73
-}
-fn csrrsi(rd: u32, csr: u16, zimm: u32) -> u32 {
-    ((u32::from(csr)) << 20) | (zimm << 15) | (6 << 12) | (rd << 7) | 0x73
-}
-fn csrrci(rd: u32, csr: u16, zimm: u32) -> u32 {
-    ((u32::from(csr)) << 20) | (zimm << 15) | (7 << 12) | (rd << 7) | 0x73
-}
-fn csrr(rd: u32, csr: u16) -> u32 {
-    csrrs(rd, csr, 0)
-}
-fn csrw(csr: u16, rs1: u32) -> u32 {
-    csrrw(0, csr, rs1)
-}
-fn csrs(csr: u16, rs1: u32) -> u32 {
-    csrrs(0, csr, rs1)
-}
-fn csrc(csr: u16, rs1: u32) -> u32 {
-    csrrc(0, csr, rs1)
-}
-fn mret() -> u32 {
-    0x3020_0073
-}
-fn sret() -> u32 {
-    0x1020_0073
-}
-fn wfi() -> u32 {
-    0x1050_0073
-}
-fn ecall() -> u32 {
-    0x0000_0073
-}
-fn nop() -> u32 {
-    0x0000_0013
+fn exit_ok(a: &mut Asm) {
+    a.exit_with_code(TOHOST, 0);
 }
 
-enum Fixup {
-    Branch {
-        idx: usize,
-        kind: u8, // 0 beq, 1 bne
-        rs1: u32,
-        rs2: u32,
-        label: String,
-    },
-    Jal {
-        idx: usize,
-        rd: u32,
-        label: String,
-    },
-    La {
-        idx: usize,
-        rd: u32,
-        label: String,
-    },
-}
-
-struct Asm {
-    code: Vec<u32>,
-    labels: HashMap<String, usize>,
-    fixups: Vec<Fixup>,
-}
-
-impl Asm {
-    fn new() -> Self {
-        Self {
-            code: Vec::new(),
-            labels: HashMap::new(),
-            fixups: Vec::new(),
-        }
-    }
-    fn emit(&mut self, word: u32) -> usize {
-        let idx = self.code.len();
-        self.code.push(word);
-        idx
-    }
-    fn label(&mut self, name: &str) {
-        assert!(self
-            .labels
-            .insert(name.to_string(), self.code.len())
-            .is_none());
-    }
-    fn li(&mut self, rd: u32, value: u64) {
-        let sval = value as i64;
-        if (-2048..=2047).contains(&sval) {
-            self.emit(addi(rd, 0, sval as i32));
-            return;
-        }
-        if i64::from(value as i32) == sval {
-            let lo32 = value as i32;
-            let hi20 = ((lo32.wrapping_add(0x800) >> 12) as u32) & 0xF_FFFF;
-            let lo12 = (lo32 << 20) >> 20;
-            self.emit(lui(rd, hi20));
-            if lo12 != 0 {
-                self.emit(addi(rd, rd, lo12));
-            }
-            return;
-        }
-        let hi32 = (value >> 32) as u32;
-        let hi20 = (hi32.wrapping_add(0x800) >> 12) & 0xF_FFFF;
-        let lo12 = ((hi32 as i32) << 20) >> 20;
-        self.emit(lui(rd, hi20));
-        if lo12 != 0 {
-            self.emit(addi(rd, rd, lo12));
-        }
-        let lo32 = value as u32;
-        self.emit(slli(rd, rd, 11));
-        self.emit(ori(rd, rd, ((lo32 >> 21) & 0x7FF) as i32));
-        self.emit(slli(rd, rd, 11));
-        self.emit(ori(rd, rd, ((lo32 >> 10) & 0x7FF) as i32));
-        self.emit(slli(rd, rd, 10));
-        self.emit(ori(rd, rd, (lo32 & 0x3FF) as i32));
-    }
-    fn beq(&mut self, rs1: u32, rs2: u32, label: &str) {
-        let idx = self.emit(0);
-        self.fixups.push(Fixup::Branch {
-            idx,
-            kind: 0,
-            rs1,
-            rs2,
-            label: label.into(),
-        });
-    }
-    fn bne(&mut self, rs1: u32, rs2: u32, label: &str) {
-        let idx = self.emit(0);
-        self.fixups.push(Fixup::Branch {
-            idx,
-            kind: 1,
-            rs1,
-            rs2,
-            label: label.into(),
-        });
-    }
-    fn jal(&mut self, rd: u32, label: &str) {
-        let idx = self.emit(0);
-        self.fixups.push(Fixup::Jal {
-            idx,
-            rd,
-            label: label.into(),
-        });
-    }
-    fn la(&mut self, rd: u32, label: &str) {
-        // A two-instruction AUIPC+ADDI pair patched after layout.
-        let idx = self.emit(0);
-        self.emit(nop());
-        self.fixups.push(Fixup::La {
-            idx,
-            rd,
-            label: label.into(),
-        });
-    }
-    fn finish(mut self) -> Vec<u32> {
-        let labels = self.labels.clone();
-        for fixup in self.fixups {
-            match fixup {
-                Fixup::Branch {
-                    idx,
-                    kind,
-                    rs1,
-                    rs2,
-                    label,
-                } => {
-                    let target = *labels
-                        .get(&label)
-                        .unwrap_or_else(|| panic!("label {label}"));
-                    let off = ((target as isize - idx as isize) * 4) as i32;
-                    self.code[idx] = if kind == 0 {
-                        beq(rs1, rs2, off)
-                    } else {
-                        bne(rs1, rs2, off)
-                    };
-                }
-                Fixup::Jal { idx, rd, label } => {
-                    let target = *labels
-                        .get(&label)
-                        .unwrap_or_else(|| panic!("label {label}"));
-                    let off = ((target as isize - idx as isize) * 4) as i32;
-                    self.code[idx] = jal(rd, off);
-                }
-                Fixup::La { idx, rd, label } => {
-                    let target = *labels
-                        .get(&label)
-                        .unwrap_or_else(|| panic!("label {label}"));
-                    let addr = RAM_BASE + (target as u64) * 4;
-                    let off = (addr as i64 - (RAM_BASE + idx as u64 * 4) as i64) as i32;
-                    let hi = ((off + 0x800) >> 12) as u32 & 0xF_FFFF;
-                    let lo = off - ((hi as i32) << 12);
-                    self.code[idx] = auipc(rd, hi);
-                    self.code[idx + 1] = addi(rd, rd, lo);
-                }
-            }
-        }
-        self.code
-    }
-    fn emit_exit_ok(&mut self) {
-        self.exit_with_code(0);
-    }
-    fn exit_with_code(&mut self, code: u64) {
-        self.li(28, TOHOST);
-        self.li(29, (code << 1) | 1);
-        self.emit(sd(29, 28, 0));
-        self.emit(jal(0, 0));
-    }
+fn exit_code(a: &mut Asm, code: u64) {
+    a.exit_with_code(TOHOST, code);
 }
 
 fn run_runner_parity(
@@ -496,31 +204,31 @@ fn m_level_imsic_claim_threshold_eidelivery_and_self_ipi_elf() {
     a.emit(csrr(14, machine::MTOPEI));
     a.li(20, 0);
     a.bne(14, 20, "fail_claim_write");
-    a.emit_exit_ok();
+    exit_ok(&mut a);
     a.label("fail_top_topei");
-    a.exit_with_code(1);
+    a.exit_with_code(TOHOST, 1);
     a.label("fail_meip");
-    a.exit_with_code(2);
+    a.exit_with_code(TOHOST, 2);
     a.label("fail_threshold");
-    a.exit_with_code(3);
+    a.exit_with_code(TOHOST, 3);
     a.label("fail_threshold_meip");
-    a.exit_with_code(4);
+    a.exit_with_code(TOHOST, 4);
     a.label("fail_eidelivery_top");
-    a.exit_with_code(5);
+    a.exit_with_code(TOHOST, 5);
     a.label("fail_eidelivery_mip");
-    a.exit_with_code(6);
+    a.exit_with_code(TOHOST, 6);
     a.label("fail_claim");
-    a.exit_with_code(7);
+    a.exit_with_code(TOHOST, 7);
     a.label("fail_after_claim");
-    a.exit_with_code(8);
+    a.exit_with_code(TOHOST, 8);
     a.label("fail_multi_top");
-    a.exit_with_code(9);
+    a.exit_with_code(TOHOST, 9);
     a.label("fail_multi_after");
-    a.exit_with_code(10);
+    a.exit_with_code(TOHOST, 10);
     a.label("fail_multi_top5");
-    a.exit_with_code(11);
+    a.exit_with_code(TOHOST, 11);
     a.label("fail_claim_write");
-    a.exit_with_code(12);
+    a.exit_with_code(TOHOST, 12);
 
     let words = a.finish();
     let image = raw_image(&words);
@@ -645,7 +353,7 @@ fn s_level_imsic_claim_threshold_eidelivery_and_trap_elf() {
     a.bne(26, 20, "s_fail_handler_flag");
     a.li(11, mstatus::SIE);
     a.emit(csrc(supervisor::SSTATUS, 11));
-    a.emit_exit_ok();
+    exit_ok(&mut a);
 
     // S trap handler: scause must be 9 | (1<<63), claim identity 5.
     a.label("s_handler");
@@ -659,43 +367,43 @@ fn s_level_imsic_claim_threshold_eidelivery_and_trap_elf() {
     a.emit(sret());
 
     a.label("s_fail_stopi");
-    a.exit_with_code(20);
+    a.exit_with_code(TOHOST, 20);
     a.label("s_fail_sip");
-    a.exit_with_code(21);
+    a.exit_with_code(TOHOST, 21);
     a.label("s_fail_topei");
-    a.exit_with_code(22);
+    a.exit_with_code(TOHOST, 22);
     a.label("s_fail_threshold_topei");
-    a.exit_with_code(23);
+    a.exit_with_code(TOHOST, 23);
     a.label("s_fail_threshold_stopi");
-    a.exit_with_code(24);
+    a.exit_with_code(TOHOST, 24);
     a.label("s_fail_threshold_sip");
-    a.exit_with_code(25);
+    a.exit_with_code(TOHOST, 25);
     a.label("s_fail_threshold0_topei");
-    a.exit_with_code(26);
+    a.exit_with_code(TOHOST, 26);
     a.label("s_fail_eidelivery_topei");
-    a.exit_with_code(27);
+    a.exit_with_code(TOHOST, 27);
     a.label("s_fail_eidelivery_stopi");
-    a.exit_with_code(28);
+    a.exit_with_code(TOHOST, 28);
     a.label("s_fail_eidelivery_sip");
-    a.exit_with_code(29);
+    a.exit_with_code(TOHOST, 29);
     a.label("s_fail_claim4");
-    a.exit_with_code(30);
+    a.exit_with_code(TOHOST, 30);
     a.label("s_fail_next5");
-    a.exit_with_code(31);
+    a.exit_with_code(TOHOST, 31);
     a.label("s_fail_claim5");
-    a.exit_with_code(32);
+    a.exit_with_code(TOHOST, 32);
     a.label("s_fail_after_claim");
-    a.exit_with_code(33);
+    a.exit_with_code(TOHOST, 33);
     a.label("s_fail_stopi_after_claim");
-    a.exit_with_code(34);
+    a.exit_with_code(TOHOST, 34);
     a.label("s_fail_retry");
-    a.exit_with_code(35);
+    a.exit_with_code(TOHOST, 35);
     a.label("s_fail_handler_flag");
-    a.exit_with_code(36);
+    a.exit_with_code(TOHOST, 36);
     a.label("s_fail_scause");
-    a.exit_with_code(37);
+    a.exit_with_code(TOHOST, 37);
     a.label("s_fail_handler_claim");
-    a.exit_with_code(38);
+    a.exit_with_code(TOHOST, 38);
 
     let words = a.finish();
     let image = raw_image(&words);
@@ -810,7 +518,7 @@ fn vs_level_imsic_claim_threshold_eidelivery_and_trap_elf() {
     a.li(20, 1);
     a.bne(25, 20, "vs_fail_retry");
     a.bne(26, 20, "vs_fail_handler_flag");
-    a.emit_exit_ok();
+    exit_ok(&mut a);
 
     a.label("vs_handler");
     a.emit(csrr(5, supervisor::SCAUSE));
@@ -823,37 +531,37 @@ fn vs_level_imsic_claim_threshold_eidelivery_and_trap_elf() {
     a.emit(sret());
 
     a.label("vs_fail_topei");
-    a.exit_with_code(50);
+    a.exit_with_code(TOHOST, 50);
     a.label("vs_fail_sip");
-    a.exit_with_code(51);
+    a.exit_with_code(TOHOST, 51);
     a.label("vs_fail_stopi");
-    a.exit_with_code(52);
+    a.exit_with_code(TOHOST, 52);
     a.label("vs_fail_threshold_topei");
-    a.exit_with_code(53);
+    a.exit_with_code(TOHOST, 53);
     a.label("vs_fail_threshold_stopi");
-    a.exit_with_code(54);
+    a.exit_with_code(TOHOST, 54);
     a.label("vs_fail_threshold0");
-    a.exit_with_code(55);
+    a.exit_with_code(TOHOST, 55);
     a.label("vs_fail_eidelivery_topei");
-    a.exit_with_code(56);
+    a.exit_with_code(TOHOST, 56);
     a.label("vs_fail_eidelivery_stopi");
-    a.exit_with_code(57);
+    a.exit_with_code(TOHOST, 57);
     a.label("vs_fail_eidelivery_sip");
-    a.exit_with_code(58);
+    a.exit_with_code(TOHOST, 58);
     a.label("vs_fail_claim3");
-    a.exit_with_code(59);
+    a.exit_with_code(TOHOST, 59);
     a.label("vs_fail_claim4");
-    a.exit_with_code(60);
+    a.exit_with_code(TOHOST, 60);
     a.label("vs_fail_after_claim");
-    a.exit_with_code(61);
+    a.exit_with_code(TOHOST, 61);
     a.label("vs_fail_retry");
-    a.exit_with_code(62);
+    a.exit_with_code(TOHOST, 62);
     a.label("vs_fail_handler_flag");
-    a.exit_with_code(63);
+    a.exit_with_code(TOHOST, 63);
     a.label("vs_fail_scause");
-    a.exit_with_code(64);
+    a.exit_with_code(TOHOST, 64);
     a.label("vs_fail_handler_claim");
-    a.exit_with_code(65);
+    a.exit_with_code(TOHOST, 65);
 
     let words = a.finish();
     let image = raw_image(&words);
@@ -901,7 +609,7 @@ fn s_mode_stimecmp_wfi_timer_interrupt_with_aia_elf() {
     a.li(20, 1);
     a.bne(25, 20, "s_timer_fail_wfi");
     a.bne(26, 20, "s_timer_fail_handler");
-    a.emit_exit_ok();
+    exit_ok(&mut a);
 
     a.label("s_timer_handler");
     a.emit(csrr(5, supervisor::SCAUSE));
@@ -913,11 +621,11 @@ fn s_mode_stimecmp_wfi_timer_interrupt_with_aia_elf() {
     a.emit(sret());
 
     a.label("s_timer_fail_wfi");
-    a.exit_with_code(95);
+    a.exit_with_code(TOHOST, 95);
     a.label("s_timer_fail_handler");
-    a.exit_with_code(96);
+    a.exit_with_code(TOHOST, 96);
     a.label("s_timer_fail_scause");
-    a.exit_with_code(97);
+    a.exit_with_code(TOHOST, 97);
 
     let words = a.finish();
     let image = raw_image(&words);
@@ -971,7 +679,7 @@ fn vs_mode_vstimecmp_wfi_timer_interrupt_with_aia_elf() {
     a.li(20, 1);
     a.bne(25, 20, "vs_timer_fail_wfi");
     a.bne(26, 20, "vs_timer_fail_handler");
-    a.emit_exit_ok();
+    exit_ok(&mut a);
 
     a.label("vs_timer_handler");
     a.emit(csrr(5, supervisor::SCAUSE));
@@ -983,11 +691,11 @@ fn vs_mode_vstimecmp_wfi_timer_interrupt_with_aia_elf() {
     a.emit(sret());
 
     a.label("vs_timer_fail_wfi");
-    a.exit_with_code(98);
+    a.exit_with_code(TOHOST, 98);
     a.label("vs_timer_fail_handler");
-    a.exit_with_code(99);
+    a.exit_with_code(TOHOST, 99);
     a.label("vs_timer_fail_scause");
-    a.exit_with_code(100);
+    a.exit_with_code(TOHOST, 100);
 
     let words = a.finish();
     let image = raw_image(&words);
@@ -1121,7 +829,7 @@ fn smp_four_hart_ipi_self_and_cross_hart_wfi_elf() {
     a.emit(lw(11, 10, 16));
     a.li(14, 7);
     a.bne(11, 14, "h0_wait_done");
-    a.emit_exit_ok();
+    exit_ok(&mut a);
 
     // Hart 1: signal ready, wait for interrupt, claim identity 9, set flag.
     a.label("s1");
@@ -1172,17 +880,17 @@ fn smp_four_hart_ipi_self_and_cross_hart_wfi_elf() {
     a.jal(0, "s3_spin");
 
     a.label("s_fail_h1");
-    a.exit_with_code(70);
+    a.exit_with_code(TOHOST, 70);
     a.label("s_fail_h1_claim");
-    a.exit_with_code(71);
+    a.exit_with_code(TOHOST, 71);
     a.label("s_fail_h2");
-    a.exit_with_code(72);
+    a.exit_with_code(TOHOST, 72);
     a.label("s_fail_h2_claim");
-    a.exit_with_code(73);
+    a.exit_with_code(TOHOST, 73);
     a.label("s_fail_h3");
-    a.exit_with_code(74);
+    a.exit_with_code(TOHOST, 74);
     a.label("s_fail_h3_claim");
-    a.exit_with_code(75);
+    a.exit_with_code(TOHOST, 75);
 
     let words = a.finish();
     let image = raw_image(&words);
@@ -1257,7 +965,7 @@ fn guest_file_interrupts_running_vs_guest_directly_elf() {
     a.emit(csrrw(7, supervisor::STOPEI, 0));
     a.li(8, (5 << 16) | 5);
     a.bne(7, 8, "g_fail_claim");
-    a.emit_exit_ok();
+    exit_ok(&mut a);
 
     // Hart 1 M setup waits for the flag and writes Hart 0 guest file 1 page.
     a.label("h1_m");
@@ -1272,9 +980,9 @@ fn guest_file_interrupts_running_vs_guest_directly_elf() {
     a.jal(0, "h1_spin");
 
     a.label("g_fail_scause");
-    a.exit_with_code(80);
+    a.exit_with_code(TOHOST, 80);
     a.label("g_fail_claim");
-    a.exit_with_code(81);
+    a.exit_with_code(TOHOST, 81);
 
     let words = a.finish();
     let image = raw_image(&words);
@@ -1348,7 +1056,7 @@ fn sgei_for_non_running_guest_file_interrupts_s_mode_elf() {
     a.li(20, 1);
     a.bne(25, 20, "sgei_fail_retry");
     a.bne(13, 20, "sgei_fail_flag");
-    a.emit_exit_ok();
+    exit_ok(&mut a);
 
     a.label("s_handler");
     a.emit(csrr(5, supervisor::SCAUSE));
@@ -1361,15 +1069,15 @@ fn sgei_for_non_running_guest_file_interrupts_s_mode_elf() {
     a.emit(sret());
 
     a.label("sgei_fail_stopi");
-    a.exit_with_code(90);
+    a.exit_with_code(TOHOST, 90);
     a.label("sgei_fail_retry");
-    a.exit_with_code(91);
+    a.exit_with_code(TOHOST, 91);
     a.label("sgei_fail_flag");
-    a.exit_with_code(92);
+    a.exit_with_code(TOHOST, 92);
     a.label("sgei_fail_scause");
-    a.exit_with_code(93);
+    a.exit_with_code(TOHOST, 93);
     a.label("sgei_fail_sie");
-    a.exit_with_code(94);
+    a.exit_with_code(TOHOST, 94);
 
     let words = a.finish();
     // Patch the unused dummy load? None: remove it below by constructing cleanly.
@@ -1422,7 +1130,7 @@ fn mvien_injected_supervisor_external_interrupt_elf() {
     a.li(20, 1);
     a.bne(25, 20, "mv_fail_retry");
     a.bne(26, 20, "mv_fail_flag");
-    a.emit_exit_ok();
+    exit_ok(&mut a);
 
     a.label("s_handler");
     a.emit(csrr(5, supervisor::SCAUSE));
@@ -1435,15 +1143,15 @@ fn mvien_injected_supervisor_external_interrupt_elf() {
     a.emit(sret());
 
     a.label("mv_fail_sip");
-    a.exit_with_code(100);
+    a.exit_with_code(TOHOST, 100);
     a.label("mv_fail_stopi");
-    a.exit_with_code(101);
+    a.exit_with_code(TOHOST, 101);
     a.label("mv_fail_retry");
-    a.exit_with_code(102);
+    a.exit_with_code(TOHOST, 102);
     a.label("mv_fail_flag");
-    a.exit_with_code(103);
+    a.exit_with_code(TOHOST, 103);
     a.label("mv_fail_scause");
-    a.exit_with_code(104);
+    a.exit_with_code(TOHOST, 104);
 
     let words = a.finish();
     let image = raw_image(&words);
@@ -1491,7 +1199,7 @@ fn hvien_injected_vs_counter_overflow_interrupt_elf() {
     a.li(20, 1);
     a.bne(25, 20, "hv_fail_retry");
     a.bne(26, 20, "hv_fail_flag");
-    a.emit_exit_ok();
+    exit_ok(&mut a);
 
     a.label("vs_handler");
     a.emit(csrr(5, supervisor::SCAUSE));
@@ -1503,15 +1211,15 @@ fn hvien_injected_vs_counter_overflow_interrupt_elf() {
     a.emit(sret());
 
     a.label("hv_fail_sip");
-    a.exit_with_code(110);
+    a.exit_with_code(TOHOST, 110);
     a.label("hv_fail_stopi");
-    a.exit_with_code(111);
+    a.exit_with_code(TOHOST, 111);
     a.label("hv_fail_retry");
-    a.exit_with_code(112);
+    a.exit_with_code(TOHOST, 112);
     a.label("hv_fail_flag");
-    a.exit_with_code(113);
+    a.exit_with_code(TOHOST, 113);
     a.label("hv_fail_scause");
-    a.exit_with_code(114);
+    a.exit_with_code(TOHOST, 114);
 
     let words = a.finish();
     let image = raw_image(&words);
@@ -1553,18 +1261,18 @@ fn hvictl_injected_vs_interrupt_with_arbitrary_iid_elf() {
     a.emit(csrs(supervisor::SSTATUS, 11));
     a.emit(nop());
     a.emit(addi(25, 25, 1));
-    a.exit_with_code(120);
+    a.exit_with_code(TOHOST, 120);
 
     a.label("vs_handler");
     a.emit(csrr(5, supervisor::SCAUSE));
     emit_expected_cause(&mut a, 6, 42);
     a.bne(5, 6, "hc_fail_scause");
-    a.emit_exit_ok();
+    exit_ok(&mut a);
 
     a.label("hc_fail_stopi");
-    a.exit_with_code(121);
+    a.exit_with_code(TOHOST, 121);
     a.label("hc_fail_scause");
-    a.exit_with_code(122);
+    a.exit_with_code(TOHOST, 122);
 
     let words = a.finish();
     let image = raw_image(&words);
@@ -1643,7 +1351,7 @@ fn checkpoint_restore_preserves_pending_identities_in_every_file_elf() {
     a.label("spin");
     a.jal(0, "spin");
 
-    let spin_addr = RAM_BASE + (a.labels["spin"] as u64) * 4;
+    let spin_addr = RAM_BASE + (a.label_index("spin") as u64) * 4;
     let words = a.finish();
     let image = raw_image(&words);
     let cfg = aia_config(2);
