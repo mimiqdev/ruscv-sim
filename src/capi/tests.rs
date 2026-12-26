@@ -6625,3 +6625,49 @@ fn argument_and_readonly_query_errors_preserve_diagnostic_contract() {
 
     unsafe { ruscv_machine_destroy(handle) };
 }
+
+#[test]
+fn poisoned_handle_preserves_panic_diagnostic_across_passive_queries() {
+    use super::ruscv_machine_htif_read_fromhost;
+
+    const PANIC_DIAG: &str = "a Rust panic was caught at the C ABI boundary";
+    let harness = Harness::new(IsaProfile::Rv64imafdc as i32, &exit_guest(2), 0);
+    // SAFETY: the handle is live on the creating thread.
+    assert_eq!(
+        unsafe { ruscv_machine_self_test_panic(harness.handle) },
+        Status::Panic as i32
+    );
+    // SAFETY: the handle is live and uncontested on the creating thread.
+    let stored = |handle: *mut RuscvMachine| -> Option<String> {
+        unsafe { (*handle).lock().unwrap().diagnostic.clone() }
+    };
+    assert_eq!(stored(harness.handle).as_deref(), Some(PANIC_DIAG));
+
+    let mut facts = CBoundary::default();
+    assert_eq!(
+        unsafe { ruscv_machine_boundary(harness.handle, &mut facts) },
+        Status::Poisoned as i32
+    );
+    assert_eq!(stored(harness.handle).as_deref(), Some(PANIC_DIAG));
+
+    let mut result = CResult::default();
+    assert_eq!(
+        unsafe { ruscv_machine_result(harness.handle, &mut result) },
+        Status::Poisoned as i32
+    );
+    assert_eq!(stored(harness.handle).as_deref(), Some(PANIC_DIAG));
+
+    let mut fromhost = 0u64;
+    assert_eq!(
+        unsafe { ruscv_machine_htif_read_fromhost(harness.handle, &mut fromhost) },
+        Status::Poisoned as i32
+    );
+    assert_eq!(stored(harness.handle).as_deref(), Some(PANIC_DIAG));
+
+    let mut buf = [0 as std::ffi::c_char; 64];
+    assert_eq!(
+        unsafe { ruscv_machine_diagnostic(harness.handle, buf.as_mut_ptr(), buf.len()) },
+        -(Status::Poisoned as i32)
+    );
+    assert_eq!(stored(harness.handle).as_deref(), Some(PANIC_DIAG));
+}

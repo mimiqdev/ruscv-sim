@@ -387,7 +387,7 @@ unsafe fn with_handle<T>(
         }
     }
     if let Err(error) = &outcome {
-        if !error.recorded_in_session {
+        if !error.recorded_in_session && error.status != Status::Poisoned {
             let Ok(mut state) = machine.lock() else {
                 return outcome;
             };
