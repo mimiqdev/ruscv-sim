@@ -347,13 +347,73 @@ pub struct LoadImage {
     checkpoint_manifest_sha256: Option<[u8; 32]>,
 }
 
+/// Shared, sliceable byte backing for an [`ImageSegment`] so overlapping
+/// `PT_LOAD` segments reuse one allocation without copying.
+#[derive(Clone, Default)]
+pub struct SegmentBytes {
+    backing: std::sync::Arc<Vec<u8>>,
+    range: std::ops::Range<usize>,
+}
+
+impl SegmentBytes {
+    fn empty() -> Self {
+        Self::default()
+    }
+
+    fn from_shared(backing: std::sync::Arc<Vec<u8>>, range: std::ops::Range<usize>) -> Self {
+        debug_assert!(range.start <= range.end && range.end <= backing.len());
+        Self { backing, range }
+    }
+
+    fn try_from_slice(bytes: &[u8]) -> Result<Self, ElfError> {
+        if bytes.is_empty() {
+            return Ok(Self::empty());
+        }
+        let mut backing = Vec::new();
+        backing
+            .try_reserve_exact(bytes.len())
+            .map_err(|_| ElfError::MemoryAllocationFailed)?;
+        backing.extend_from_slice(bytes);
+        let len = backing.len();
+        Ok(Self::from_shared(std::sync::Arc::new(backing), 0..len))
+    }
+}
+
+impl std::ops::Deref for SegmentBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.backing[self.range.clone()]
+    }
+}
+
+impl AsRef<[u8]> for SegmentBytes {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+impl PartialEq for SegmentBytes {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for SegmentBytes {}
+
+impl std::fmt::Debug for SegmentBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&**self, f)
+    }
+}
+
 /// File bytes followed by an explicit zero-filled tail, in loader order.
 #[derive(Debug)]
 pub struct ImageSegment {
     pub guest_address: u64,
     pub physical_address: u64,
     pub flags: ElfPhFlags,
-    pub file_bytes: std::sync::Arc<[u8]>,
+    pub file_bytes: SegmentBytes,
     pub zero_fill: usize,
 }
 
@@ -439,7 +499,7 @@ impl LoadImage {
                 guest_address: base_addr,
                 physical_address: base_addr,
                 flags: ElfPhFlags(0x7), // PF_R | PF_W | PF_X
-                file_bytes: std::sync::Arc::from(bytes),
+                file_bytes: SegmentBytes::try_from_slice(bytes)?,
                 zero_fill: 0,
             }],
             signature: None,
@@ -459,8 +519,8 @@ impl LoadImage {
             .ok_or(ElfError::SegmentOutOfBounds)?
             .max(0x10000);
         let memory_size = usize::try_from(size).map_err(|_| ElfError::SegmentOutOfBounds)?;
-        let mut segments = Vec::new();
-        let mut total_file_bytes = 0usize;
+        let mut validated = Vec::new();
+        let mut file_span: Option<(usize, usize)> = None;
         for segment in loader.load_segments() {
             loader.validate_segment_file_backing(segment)?;
             if segment.p_memsz == 0 {
@@ -483,27 +543,56 @@ impl LoadImage {
             {
                 return Err(ElfError::SegmentOutOfBounds);
             }
-            total_file_bytes = total_file_bytes
-                .checked_add(filesz)
-                .filter(|&total| total <= data.len())
-                .ok_or(ElfError::SegmentOutOfBounds)?;
             let end = offset
                 .checked_add(filesz)
                 .ok_or(ElfError::SegmentOutOfBounds)?;
-            let bytes = data.get(offset..end).ok_or(ElfError::SegmentOutOfBounds)?;
-            let mut file_bytes = Vec::new();
-            file_bytes
-                .try_reserve_exact(filesz)
-                .map_err(|_| ElfError::MemoryAllocationFailed)?;
-            file_bytes.extend_from_slice(bytes);
+            if end > data.len() {
+                return Err(ElfError::SegmentOutOfBounds);
+            }
+            let zero_fill = memsz
+                .checked_sub(filesz)
+                .ok_or(ElfError::SegmentOutOfBounds)?;
+            if filesz > 0 {
+                file_span = Some(match file_span {
+                    Some((min_off, max_end)) => (min_off.min(offset), max_end.max(end)),
+                    None => (offset, end),
+                });
+            }
+            validated.push((segment, offset, filesz, zero_fill));
+        }
+
+        let shared_backing = match file_span {
+            Some((min_off, max_end)) => {
+                let slice = data
+                    .get(min_off..max_end)
+                    .ok_or(ElfError::SegmentOutOfBounds)?;
+                let mut backing = Vec::new();
+                backing
+                    .try_reserve_exact(slice.len())
+                    .map_err(|_| ElfError::MemoryAllocationFailed)?;
+                backing.extend_from_slice(slice);
+                Some((min_off, std::sync::Arc::new(backing)))
+            }
+            None => None,
+        };
+
+        let mut segments = Vec::with_capacity(validated.len());
+        for (segment, offset, filesz, zero_fill) in validated {
+            let file_bytes = if filesz == 0 {
+                SegmentBytes::empty()
+            } else {
+                let (min_off, ref backing) = shared_backing
+                    .as_ref()
+                    .expect("non-empty segment implies shared backing");
+                let start = offset - *min_off;
+                SegmentBytes::from_shared(std::sync::Arc::clone(backing), start..start + filesz)
+            };
             segments.push(ImageSegment {
                 guest_address: segment.p_vaddr,
                 physical_address: segment.p_paddr,
                 flags: ElfPhFlags(segment.p_flags),
-                file_bytes: file_bytes.into(),
-                zero_fill: memsz
-                    .checked_sub(filesz)
-                    .ok_or(ElfError::SegmentOutOfBounds)?,
+                file_bytes,
+                zero_fill,
             });
         }
         Ok(Self {
@@ -1188,13 +1277,10 @@ impl ElfLoader {
             .read_exact(&mut buf[..to_read])
             .map_err(|e| ElfError::IoError(e.to_string()))?;
 
-        let slice = &buf[..to_read];
-        let len = match slice.iter().position(|&b| b == 0) {
-            Some(pos) => pos,
-            None if (to_read as u64) == remaining => to_read,
-            None => return Ok(None),
+        let Some(nul_pos) = buf[..to_read].iter().position(|&b| b == 0) else {
+            return Ok(None);
         };
-        Ok(std::str::from_utf8(&slice[..len]).ok())
+        Ok(std::str::from_utf8(&buf[..nul_pos]).ok())
     }
 
     /// Parse raw ELF64 section header fields.
@@ -1320,6 +1406,33 @@ impl ElfLoader {
         Ok(min_addr.map_or((0, 0), |min| (min, max_addr)))
     }
 
+    /// Coalesce non-empty `PT_LOAD` file ranges into sorted disjoint intervals.
+    fn coalesce_file_ranges(segments: &[Elf64Phdr]) -> Result<Vec<(u64, u64)>, ElfError> {
+        let mut ranges = Vec::new();
+        for seg in segments {
+            if seg.p_filesz == 0 {
+                continue;
+            }
+            let end = seg
+                .p_offset
+                .checked_add(seg.p_filesz)
+                .ok_or(ElfError::SegmentOutOfBounds)?;
+            ranges.push((seg.p_offset, end));
+        }
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            if let Some(last) = merged.last_mut() {
+                if start <= last.1 {
+                    last.1 = last.1.max(end);
+                    continue;
+                }
+            }
+            merged.push((start, end));
+        }
+        Ok(merged)
+    }
+
     /// Load all segments into memory
     /// Memory buffer should be allocated starting from the base address returned by memory_footprint()
     pub fn load_into_memory<R: Read + Seek>(
@@ -1329,6 +1442,7 @@ impl ElfLoader {
     ) -> Result<(), ElfError> {
         let (base_addr, _) = self.checked_memory_footprint()?;
 
+        let mut planned = Vec::with_capacity(self.load_segments.len());
         for seg in &self.load_segments {
             self.validate_segment_file_backing(seg)?;
             if seg.p_memsz == 0 {
@@ -1343,30 +1457,41 @@ impl ElfLoader {
                 usize::try_from(seg.p_memsz).map_err(|_| ElfError::SegmentOutOfBounds)?;
             let file_size =
                 usize::try_from(seg.p_filesz).map_err(|_| ElfError::SegmentOutOfBounds)?;
-
             let mem_end = mem_offset
                 .checked_add(mem_size)
                 .ok_or(ElfError::SegmentOutOfBounds)?;
             if mem_end > mem.len() {
                 return Err(ElfError::SegmentOutOfBounds);
             }
+            planned.push((mem_offset, mem_end, seg.p_offset, file_size));
+        }
 
+        // Stage every coalesced file interval before mutating `mem` so any I/O
+        // failure on a later segment leaves the entire caller buffer untouched.
+        let file_ranges = Self::coalesce_file_ranges(&self.load_segments)?;
+        let mut staged = Vec::with_capacity(file_ranges.len());
+        for (start, end) in file_ranges {
+            let len = usize::try_from(end - start).map_err(|_| ElfError::SegmentOutOfBounds)?;
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(len)
+                .map_err(|_| ElfError::MemoryAllocationFailed)?;
+            buf.resize(len, 0);
+            reader
+                .seek(SeekFrom::Start(start))
+                .map_err(|e| ElfError::IoError(e.to_string()))?;
+            reader
+                .read_exact(&mut buf)
+                .map_err(|e| ElfError::IoError(e.to_string()))?;
+            staged.push((start, buf));
+        }
+
+        for (mem_offset, mem_end, file_offset, file_size) in planned {
             if file_size > 0 {
-                // Stage file bytes so a partial read error leaves `mem` untouched.
-                let mut file_data = Vec::new();
-                file_data
-                    .try_reserve_exact(file_size)
-                    .map_err(|_| ElfError::MemoryAllocationFailed)?;
-                file_data.resize(file_size, 0);
-
-                reader
-                    .seek(SeekFrom::Start(seg.p_offset))
-                    .map_err(|e| ElfError::IoError(e.to_string()))?;
-                reader
-                    .read_exact(&mut file_data)
-                    .map_err(|e| ElfError::IoError(e.to_string()))?;
-
-                mem[mem_offset..mem_offset + file_size].copy_from_slice(&file_data);
+                let idx = staged.partition_point(|&(start, _)| start <= file_offset) - 1;
+                let (interval_start, ref buf) = staged[idx];
+                let rel = usize::try_from(file_offset - interval_start)
+                    .map_err(|_| ElfError::SegmentOutOfBounds)?;
+                mem[mem_offset..mem_offset + file_size].copy_from_slice(&buf[rel..rel + file_size]);
             }
             mem[mem_offset + file_size..mem_end].fill(0);
         }

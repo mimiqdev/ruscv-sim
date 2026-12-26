@@ -824,10 +824,7 @@ fn test_cli_non_utf8_and_utf8_error_diagnostics_match() {
         u_miss_err.contains("Execution failed: ELF loading failed:"),
         "{u_miss_err}"
     );
-    assert!(
-        n_miss_err.contains("Execution failed: ELF loading failed:"),
-        "{n_miss_err}"
-    );
+    assert_eq!(u_miss_err, n_miss_err);
 
     // Invalid ELF
     let utf8_bad = dir.path().join("bad.elf");

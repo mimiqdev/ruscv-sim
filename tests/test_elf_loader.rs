@@ -449,8 +449,8 @@ fn test_inconsistent_header_descriptors_and_stripped_elf() {
 }
 
 #[test]
-fn test_overlapping_pt_load_headers_rejected_by_load_image() {
-    use ruscv_sim::elf::{ElfError, LoadImage};
+fn test_overlapping_pt_load_headers_share_single_backing() {
+    use ruscv_sim::elf::LoadImage;
 
     let mut elf = minimal_rv64_elf(64, 56, 3, 0, 0, 0, 0);
     // Three PT_LOAD segments sharing [0x100..0x200] sum to 0x300 > data.len() (0x200).
@@ -459,10 +459,81 @@ fn test_overlapping_pt_load_headers_rejected_by_load_image() {
     push_pt_load(&mut elf, 0x100, 0x8000_2000, 0x100, 0x100);
     elf.resize(0x200, 0xAB);
 
-    assert!(matches!(
-        LoadImage::parse(&elf),
-        Err(ElfError::SegmentOutOfBounds)
-    ));
+    let image = LoadImage::parse(&elf).expect("overlapping PT_LOAD segments should load");
+    let segs = image.segments();
+    assert_eq!(segs.len(), 3);
+    let expected = vec![0xABu8; 0x100];
+    for seg in segs {
+        assert_eq!(&*seg.file_bytes, expected.as_slice());
+    }
+    assert_eq!(segs[0].file_bytes.as_ptr(), segs[1].file_bytes.as_ptr());
+    assert_eq!(segs[0].file_bytes.as_ptr(), segs[2].file_bytes.as_ptr());
+}
+
+#[test]
+fn test_unterminated_strtab_and_shstrtab_names_are_ignored() {
+    use ruscv_sim::elf::ElfLoader;
+    use std::io::Cursor;
+
+    let build = |shstrtab: &[u8], strtab: &[u8], shstr_name: u32| {
+        let shstr_off = 0x100usize;
+        let str_off = 0x140usize;
+        let sym_off = 0x180usize;
+        let shoff = 0x200usize;
+        let mut elf = minimal_rv64_elf(0, 0, 0, shoff as u64, 64, 5, 4);
+        elf.resize(shoff + 5 * 64, 0);
+        elf[shstr_off..shstr_off + shstrtab.len()].copy_from_slice(shstrtab);
+        elf[str_off..str_off + strtab.len()].copy_from_slice(strtab);
+
+        // Symbol 1: name offset 1, defined, value 0x8000_2000.
+        let s1 = sym_off + 24;
+        elf[s1..s1 + 4].copy_from_slice(&1u32.to_le_bytes());
+        elf[s1 + 6..s1 + 8].copy_from_slice(&1u16.to_le_bytes());
+        elf[s1 + 8..s1 + 16].copy_from_slice(&0x8000_2000u64.to_le_bytes());
+
+        let write_sh = |buf: &mut [u8],
+                        idx: usize,
+                        name: u32,
+                        sh_type: u32,
+                        addr: u64,
+                        off: u64,
+                        size: u64| {
+            let o = shoff + idx * 64;
+            buf[o..o + 4].copy_from_slice(&name.to_le_bytes());
+            buf[o + 4..o + 8].copy_from_slice(&sh_type.to_le_bytes());
+            buf[o + 16..o + 24].copy_from_slice(&addr.to_le_bytes());
+            buf[o + 24..o + 32].copy_from_slice(&off.to_le_bytes());
+            buf[o + 32..o + 40].copy_from_slice(&size.to_le_bytes());
+        };
+        write_sh(&mut elf, 1, shstr_name, 1, 0x8000_1000, 0, 8); // .tohost candidate
+        write_sh(&mut elf, 2, 1, 2, 0, sym_off as u64, 2 * 24); // .symtab
+        write_sh(&mut elf, 3, 9, 3, 0, str_off as u64, strtab.len() as u64); // .strtab
+        write_sh(
+            &mut elf,
+            4,
+            17,
+            3,
+            0,
+            shstr_off as u64,
+            shstrtab.len() as u64,
+        ); // .shstrtab
+        elf
+    };
+
+    // Unterminated `.strtab` ending in `tohost` must not resolve.
+    let unterminated_str = build(b"\0.symtab\0.strtab\0.shstrtab\0", b"\0tohost", 0);
+    let loader = ElfLoader::load(&mut Cursor::new(&unterminated_str)).unwrap();
+    assert_eq!(loader.tohost_addr(), None);
+
+    // Unterminated `.shstrtab` ending in `.tohost` must not resolve.
+    let unterminated_shstr = build(b"\0.tohost", b"\0", 1);
+    let loader = ElfLoader::load(&mut Cursor::new(&unterminated_shstr)).unwrap();
+    assert_eq!(loader.tohost_addr(), None);
+
+    // Control with trailing NUL resolves normally.
+    let terminated = build(b"\0.symtab\0.strtab\0.shstrtab\0", b"\0tohost\0", 0);
+    let loader = ElfLoader::load(&mut Cursor::new(&terminated)).unwrap();
+    assert_eq!(loader.tohost_addr(), Some(0x8000_2000));
 }
 
 #[test]
@@ -606,16 +677,20 @@ fn test_load_into_memory_partial_io_preserves_caller_buffer() {
         }
     }
 
-    let mut elf = minimal_rv64_elf(64, 56, 1, 0, 0, 0, 0);
+    // Two disjoint PT_LOAD segments: segment 0 (with BSS tail) reads completely,
+    // segment 1 returns a partial prefix then errors. Neither segment may mutate `mem`.
+    let mut elf = minimal_rv64_elf(64, 56, 2, 0, 0, 0, 0);
     push_pt_load(&mut elf, 0x100, 0x8000_0000, 0x40, 0x80);
-    elf.resize(0x140, 0x5A);
+    push_pt_load(&mut elf, 0x200, 0x8000_0100, 0x40, 0x40);
+    elf.resize(0x200, 0x5A);
+    elf.resize(0x240, 0x7E);
     let loader = ElfLoader::load(&mut Cursor::new(&elf)).unwrap();
 
-    let mut mem = vec![0xCCu8; 0x100];
+    let mut mem = vec![0xCCu8; 0x200];
     let mut reader = PartialFailReader {
         prefix: elf,
         pos: 0,
-        fail_after: 0x110, // writes 0x10 bytes before failing
+        fail_after: 0x210, // segment 0 finishes; segment 1 fails after 0x10 bytes
     };
     assert!(matches!(
         loader.load_into_memory(&mut reader, &mut mem),
@@ -623,7 +698,7 @@ fn test_load_into_memory_partial_io_preserves_caller_buffer() {
     ));
     assert!(
         mem.iter().all(|&b| b == 0xCC),
-        "caller memory must remain untouched on partial I/O failure"
+        "caller memory must remain untouched across all segments on partial I/O failure"
     );
 }
 
