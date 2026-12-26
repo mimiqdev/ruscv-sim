@@ -70,21 +70,20 @@ make -j$(nproc)
 
 ### 2. 编译测试程序
 
-在仓库根目录执行：
+在仓库根目录执行（默认输出到 `target/riscv-elf-tests/`，可通过 `RISCV_TEST_OUTDIR` 覆盖）：
 
 ```bash
 ./scripts/compile_riscv_tests.sh
 ```
 
-或者手动编译：
+或者手动编译到独立临时路径：
 
 ```bash
-cd tests/bare-metal-riscv-test/rv64i
-riscv64-unknown-elf-as -march=rv64ima -mabi=lp64 add.S -o add.o
-riscv64-unknown-elf-ld -T ../linker.ld add.o -o add.elf
+riscv64-unknown-elf-as -march=rv64ima_zicsr -mabi=lp64 tests/bare-metal-riscv-test/rv64i/add.S -o /tmp/add.o
+riscv64-unknown-elf-ld -T tests/bare-metal-riscv-test/linker.ld /tmp/add.o -o /tmp/add.elf
 ```
 
-`s4_*` guest 需改用 `-T ../linker-s4.ld`：其镜像内含页表，tohost 必须位于镜像之后的独立页。`rv64ifd/` 下的 F/D 与 Zcd guest 同样使用 `linker-s4.ld`，镜像内包含数据表、暂存区和陷阱处理器。
+`s4_*` guest 需改用 `-T tests/bare-metal-riscv-test/linker-s4.ld`：其镜像内含页表，tohost 必须位于镜像之后的独立页。`rv64ifd/` 下的 F/D 与 Zcd guest 同样使用 `linker-s4.ld`，镜像内包含数据表、暂存区和陷阱处理器。
 
 ### 3. 运行测试
 
@@ -103,7 +102,7 @@ cargo test --test test_elf_loader
 **方式 3: 手动运行**
 
 ```bash
-cargo run -- run tests/bare-metal-riscv-test/rv64i/add.elf --max-cycles 100000
+cargo run -- run target/riscv-elf-tests/rv64i/add.elf --max-cycles 100000
 ```
 
 ## 测试流程
@@ -140,8 +139,8 @@ export PATH=$PATH:/opt/riscv/bin
 确保生成的是 64 位小端 ELF 文件：
 
 ```bash
-file rv64i/add.elf
-# 应输出: add.elf: ELF 64-bit LSB executable, UCB RISC-V
+file target/riscv-elf-tests/rv64i/add.elf
+# 应输出: target/riscv-elf-tests/rv64i/add.elf: ELF 64-bit LSB executable, UCB RISC-V
 ```
 
 ### "Unsupported machine"
@@ -149,7 +148,7 @@ file rv64i/add.elf
 确保目标架构是 RISC-V (e_machine = 243)：
 
 ```bash
-riscv64-unknown-elf-readelf -h rv64i/add.elf | grep Machine
+riscv64-unknown-elf-readelf -h target/riscv-elf-tests/rv64i/add.elf | grep Machine
 # 应输出: Machine:                           RISC-V
 ```
 
