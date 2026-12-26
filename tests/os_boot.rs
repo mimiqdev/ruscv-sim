@@ -1373,9 +1373,12 @@ fn console_rx_backpressures_burst_larger_than_uart_fifo() {
 
     let mut code = Vec::new();
     load_u32(&mut code, 5, SYSTEM_BUS_UART_BASE);
-    // Enable FIFO (FCR = 0x01)
+    // Enable FIFO (FCR = 0x01) before signaling ready so the PC16550D §8.6.4
+    // FIFO_ENABLE 0 -> 1 clear cannot discard byte 0 of the burst.
     code.push(addi(6, 0, 0x01));
     code.push(sb(6, 5, 2));
+    code.push(addi(6, 0, i32::from(b'R')));
+    code.push(sb(6, 5, 0));
     // x10 = remaining count = 48
     code.push(addi(10, 0, payload.len() as i32));
     // loop:
@@ -1413,15 +1416,20 @@ fn console_rx_backpressures_burst_larger_than_uart_fifo() {
     let image = Arc::new(LoadImage::from_raw_binary(BASE, BASE, &raw_bytes).unwrap());
     let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
     let sink = captured.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx_slot = Mutex::new(Some(tx));
     let mut cfg = MachineConfig::new(PlatformKind::Native);
     cfg.ram_size_override = Some(0x10000);
-    cfg.uart_output = Some(Arc::new(move |b| sink.lock().unwrap().push(b)));
-
-    let (tx, rx) = std::sync::mpsc::channel();
-    for &b in payload {
-        tx.send(b).unwrap();
-    }
-    drop(tx);
+    cfg.uart_output = Some(Arc::new(move |b| {
+        if let Some(tx) = tx_slot.lock().unwrap().take() {
+            assert_eq!(b, b'R');
+            for &byte in payload {
+                tx.send(byte).unwrap();
+            }
+            return;
+        }
+        sink.lock().unwrap().push(b);
+    }));
 
     let result = ruscv_sim::load_and_run_image_with_config_and_rx(
         image,

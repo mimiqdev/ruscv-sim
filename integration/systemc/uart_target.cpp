@@ -235,15 +235,15 @@ void UartTarget::write_reg(uint64_t offset, uint8_t value) {
             }
             return;
         case kIirFcr: {
+            const bool prev_fifo_enabled = (fcr_ & kFcrFifoEnable) != 0;
             // FCR is write-only.
             fcr_ = value;
-            if ((value & kFcrRcvrFifoReset) != 0) {
+            const bool fifo_toggled = prev_fifo_enabled != ((fcr_ & kFcrFifoEnable) != 0);
+            if (fifo_toggled || (value & kFcrRcvrFifoReset) != 0) {
                 rx_fifo_.clear();
-                update_lsr();
             }
-            if ((value & kFcrXmitFifoReset) != 0) {
+            if (fifo_toggled || (value & kFcrXmitFifoReset) != 0) {
                 tx_fifo_.clear();
-                update_lsr();
             }
             const uint8_t trigger =
                 static_cast<uint8_t>((value & (kFcrRcvrTriggerMsb | kFcrRcvrTriggerLsb)) >> 6);
@@ -254,6 +254,7 @@ void UartTarget::write_reg(uint64_t offset, uint8_t value) {
                 case 3: rx_trigger_ = 14; break;
                 default: rx_trigger_ = 1; break;
             }
+            update_lsr();
             return;
         }
         case kLcr:
@@ -285,11 +286,9 @@ uint8_t UartTarget::read_rbr() {
 }
 
 void UartTarget::write_thr(uint8_t byte) {
-    (void)byte;
-    // Transmission completes synchronously inside serve(), so no bytes remain
-    // queued in tx_fifo_; drain immediately to keep LSR.THRE | LSR.TEMT set
-    // past 16 bytes.
-    tx_fifo_.clear();
+    if (tx_fifo_.size() < kFifoDepth) {
+        tx_fifo_.push_back(byte);
+    }
     update_lsr();
 }
 
@@ -313,16 +312,15 @@ void UartTarget::update_lsr() {
     } else {
         lsr_ &= static_cast<uint8_t>(~kLsrDr);
     }
-    if (tx_fifo_.empty()) {
+    // Mirror Platform-mounted Uart16550 (instant_tx_ready = true): retained
+    // non-FIFO TX bytes clear TEMT while FIFO mode keeps TEMT set, and THRE
+    // stays ready so continuous output never stalls past kFifoDepth bytes.
+    if (tx_fifo_.empty() || (fcr_ & kFcrFifoEnable) != 0) {
         lsr_ |= kLsrTemt;
     } else {
         lsr_ &= static_cast<uint8_t>(~kLsrTemt);
     }
-    if (tx_fifo_.size() < kFifoDepth) {
-        lsr_ |= kLsrThre;
-    } else {
-        lsr_ &= static_cast<uint8_t>(~kLsrThre);
-    }
+    lsr_ |= kLsrThre;
 }
 
 bool UartTarget::interrupt_pending() const {

@@ -244,15 +244,86 @@ fn test_uart_non_fifo_rx_overrun() {
     assert_eq!(uart.lsr & lsr_bits::OE, 0);
     assert_ne!(uart.lsr & lsr_bits::DR, 0);
 
-    // In non-FIFO mode, the RBR holds only 1 byte; a second unread byte sets OE.
+    // PC16550D §8.6.3: non-FIFO overrun replaces the held RBR byte and sets OE without RFE.
     uart.receive_byte(0x42);
-    assert_eq!(uart.rx_fifo_data(), &[0x41]);
+    assert_eq!(uart.rx_fifo_data(), &[0x42]);
     assert_ne!(uart.lsr & lsr_bits::OE, 0);
     assert_eq!(uart.lsr & lsr_bits::RFE, 0);
 
-    assert_eq!(uart.read_reg(reg_offset::RBR_THR), 0x41);
+    assert_eq!(uart.read_reg(reg_offset::RBR_THR), 0x42);
     assert_eq!(uart.lsr & lsr_bits::DR, 0);
     assert_eq!(uart.rx_available(), 1);
+    assert_eq!(uart.read_reg(reg_offset::RBR_THR), 0);
+    assert_eq!(uart.lsr & lsr_bits::DR, 0);
+}
+
+#[test]
+fn test_uart_fcr_fifo_enable_toggle_clears_fifos() {
+    let mut uart = Uart16550::new(0x1000_0000);
+    uart.write_reg(reg_offset::MCR, mcr_bits::OUT2);
+    uart.write_reg(reg_offset::IER, ier_bits::ERBFI);
+
+    // 0 -> 1 clears both RX and TX FIFOs and updates DR/interrupt state.
+    uart.receive_byte(0x41);
+    uart.write_reg(reg_offset::RBR_THR, 0x51);
+    assert_ne!(uart.lsr & lsr_bits::DR, 0);
+    assert!(uart.interrupt_pending());
+    uart.write_reg(reg_offset::IIR_FCR, fcr_bits::FIFO_ENABLE);
+    assert!(uart.rx_fifo_data().is_empty());
+    assert!(uart.tx_fifo_data().is_empty());
+    assert_eq!(uart.lsr & lsr_bits::DR, 0);
+    assert!(!uart.interrupt_pending());
+
+    // Rewriting FCR with FIFO_ENABLE unchanged must not clear queued bytes.
+    uart.receive_byte(0x42);
+    uart.receive_byte(0x43);
+    uart.write_reg(reg_offset::RBR_THR, 0x52);
+    uart.write_reg(reg_offset::RBR_THR, 0x53);
+    uart.write_reg(
+        reg_offset::IIR_FCR,
+        fcr_bits::FIFO_ENABLE | fcr_bits::RCVR_TRIGGER_LSB,
+    );
+    assert_eq!(uart.rx_fifo_data(), &[0x42, 0x43]);
+    assert_eq!(uart.tx_fifo_data(), &[0x52, 0x53]);
+    assert_ne!(uart.lsr & lsr_bits::DR, 0);
+    assert!(uart.interrupt_pending());
+
+    // 1 -> 0 clears both RX and TX FIFOs and drops DR/interrupt state.
+    uart.write_reg(reg_offset::IIR_FCR, 0);
+    assert!(uart.rx_fifo_data().is_empty());
+    assert!(uart.tx_fifo_data().is_empty());
+    assert_eq!(uart.lsr & lsr_bits::DR, 0);
+    assert!(!uart.interrupt_pending());
+    assert_eq!(uart.read_reg(reg_offset::RBR_THR), 0);
+}
+
+#[test]
+fn test_uart_instant_tx_ready_lsr_parity() {
+    let mut uart = Uart16550::new(0x1000_0000);
+    uart.set_instant_tx_ready(true);
+    assert_eq!(uart.read_reg(reg_offset::LSR), 0x60);
+
+    for i in 0..25u8 {
+        uart.write_reg(reg_offset::RBR_THR, b'A' + (i % 26));
+        assert_eq!(
+            uart.read_reg(reg_offset::LSR),
+            0x20,
+            "non-FIFO instant_tx_ready write {i} must keep THRE set and TEMT clear"
+        );
+    }
+
+    uart.write_reg(reg_offset::IIR_FCR, fcr_bits::FIFO_ENABLE);
+    assert!(uart.tx_fifo_data().is_empty());
+    assert_eq!(uart.read_reg(reg_offset::LSR), 0x60);
+
+    for i in 0..25u8 {
+        uart.write_reg(reg_offset::RBR_THR, b'a' + (i % 26));
+        assert_eq!(
+            uart.read_reg(reg_offset::LSR),
+            0x60,
+            "FIFO instant_tx_ready write {i} must keep THRE and TEMT set"
+        );
+    }
 }
 
 // ==================== 边界测试 ====================

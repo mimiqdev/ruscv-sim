@@ -185,7 +185,7 @@ impl Uart16550 {
         *dlm = snapshot.dlm;
         *rx_trigger = snapshot.rx_trigger;
         *thre_ip = snapshot.thre_ip;
-        self.update_lsr();
+        self.reconcile_lsr();
         Ok(())
     }
 }
@@ -272,6 +272,30 @@ mod tests {
         assert_eq!(
             non_instant.inspect().registers[4],
             lsr_bits::DR | lsr_bits::OE
+        );
+
+        let no_thre_irq_stale = UartSnapshot {
+            rx_fifo: Vec::new(),
+            tx_fifo: Vec::new(),
+            ier: super::super::ier_bits::ETBEI,
+            fcr: 0,
+            lcr: 0,
+            mcr: super::super::mcr_bits::OUT2,
+            lsr: 0,
+            msr: 0,
+            scr: 0,
+            dll: 0,
+            dlm: 0,
+            rx_trigger: 1,
+            thre_ip: false,
+        };
+        let mut quiet = Uart16550::new(0x1000_0000);
+        quiet.restore_state(&no_thre_irq_stale).unwrap();
+        assert_ne!(quiet.inspect().registers[4] & lsr_bits::THRE, 0);
+        assert!(!quiet.interrupt_pending());
+        assert_eq!(
+            quiet.read_reg(super::super::reg_offset::IIR_FCR) & super::super::iir_bits::NO_INT,
+            super::super::iir_bits::NO_INT
         );
     }
 }
