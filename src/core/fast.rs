@@ -1981,7 +1981,22 @@ impl RiscvCore {
     /// Invalidates any cached pre-decoded basic blocks.
     #[inline]
     pub(crate) fn invalidate_fast_cache(&mut self) {
-        self.invalidate_fast_cache_with_reason(CacheInvalidationReason::Full);
+        self.invalidate_fast_cache_or_pmp(CacheInvalidationReason::Full);
+    }
+
+    #[inline]
+    fn invalidate_fast_cache_or_pmp(&mut self, default_reason: CacheInvalidationReason) {
+        let pmp_epoch = self.state.csr.pmp_epoch();
+        let reason = if self
+            .fast_cache
+            .as_deref()
+            .is_some_and(|cache| cache.pmp_epoch != pmp_epoch)
+        {
+            CacheInvalidationReason::PmpEpochMismatch
+        } else {
+            default_reason
+        };
+        self.invalidate_fast_cache_with_reason(reason);
     }
 
     #[inline]
@@ -1989,8 +2004,10 @@ impl RiscvCore {
         if let Some(stats) = self.fast_stats.as_deref_mut() {
             stats.record_cache_invalidation(reason);
         }
+        let pmp_epoch = self.state.csr.pmp_epoch();
         if let Some(cache) = self.fast_cache.as_mut() {
             cache.invalidate();
+            cache.pmp_epoch = pmp_epoch;
         }
     }
 
@@ -2145,20 +2162,7 @@ impl RiscvCore {
         }
         self.sync_csr_extension_metadata();
         if self.state.csr.take_fast_cache_invalidation() {
-            let pmp_epoch = self.state.csr.pmp_epoch();
-            let pmp_mismatch = self
-                .fast_cache
-                .as_deref()
-                .is_some_and(|cache| cache.pmp_epoch != pmp_epoch);
-            let reason = if pmp_mismatch {
-                CacheInvalidationReason::PmpEpochMismatch
-            } else {
-                CacheInvalidationReason::CsrRequested
-            };
-            self.invalidate_fast_cache_with_reason(reason);
-            if let Some(cache) = self.fast_cache.as_deref_mut() {
-                cache.pmp_epoch = pmp_epoch;
-            }
+            self.invalidate_fast_cache_or_pmp(CacheInvalidationReason::CsrRequested);
         }
 
         let fetch_v = self.effective_virtualized(AccessKind::Fetch);
@@ -2485,6 +2489,7 @@ impl RiscvCore {
 
         let mut cache = self.fast_cache.take().unwrap_or_else(|| {
             let mut c = Box::new(FastBlockCache::new(isa, ram_base, ram_len, ram_write_gen));
+            c.pmp_epoch = pmp_epoch;
             c.smp_mode = self.smp_mode;
             c
         });

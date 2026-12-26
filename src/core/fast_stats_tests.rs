@@ -905,3 +905,133 @@ fn csr_requested_fast_cache_invalidation_counts_only_csr_requested() {
         "PMP CSR flush must increment only pmp_epoch_mismatch"
     );
 }
+
+#[test]
+fn cold_cache_pmp_write_before_first_batch_counts_once() {
+    use crate::core::fast::FastRamSlice;
+    use crate::core::RiscvCore;
+    use crate::memory::{MemoryInterface, SimpleMemory};
+    use std::sync::Mutex;
+
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x10_000)));
+    {
+        let mut mem = ram.lock().unwrap();
+        mem.write_word(0x00, 0x0010_8093).unwrap(); // addi x1, x1, 1
+        mem.write_word(0x04, 0xFF9F_F06F).unwrap(); // jal x0, -4
+    }
+    let mut core =
+        RiscvCore::new(ram.clone(), ram.clone()).with_pmp_entries(crate::isa::PmpEntries::Sixteen);
+    core.set_isa_profile(IsaProfile::Rva23S64).unwrap();
+    core.reset(RAM_BASE, 0);
+    core.enable_fast_stats();
+
+    // Mutate PMPADDR0 before any fast batch has allocated `self.fast_cache`.
+    core.state_mut()
+        .csr
+        .write(machine::PMPADDR0, (1u64 << 54) - 1)
+        .expect("write pmpaddr0 on cold cache");
+
+    let first = {
+        let ram_guard = ram.lock().unwrap();
+        ram_guard.with_fast_slice(|slice, track_writes, write_gen, rec| {
+            let out = core.run_fast_batch_on_ram(
+                FastRamSlice {
+                    bytes: slice,
+                    base: RAM_BASE,
+                    write_gen,
+                    tohost_offset: None,
+                    track_writes,
+                },
+                8,
+                rec,
+            );
+            let wrote = out.wrote_ram;
+            (out, wrote)
+        })
+    };
+    assert!(first.executed > 0);
+
+    let after = core.take_fast_stats().unwrap().block_cache_invalidations;
+    let total = after.full_invalidate
+        + after.page_scoped
+        + after.csr_requested
+        + after.smc_after_batch
+        + after.write_gen_mismatch
+        + after.pmp_epoch_mismatch
+        + after.config_changed;
+    assert_eq!(
+        total, 1,
+        "cold-cache PMP write before first batch must count exactly once, got {after:?}"
+    );
+}
+
+#[test]
+fn guest_csrrw_pmpaddr0_on_warm_cache_counts_only_pmp_epoch_mismatch() {
+    use crate::core::fast::FastRamSlice;
+    use crate::core::RiscvCore;
+    use crate::memory::{MemoryInterface, SimpleMemory};
+    use std::sync::Mutex;
+
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x10_000)));
+    {
+        let mut mem = ram.lock().unwrap();
+        mem.write_word(0x00, 0x0010_8093).unwrap(); // addi x1, x1, 1
+        mem.write_word(0x04, 0x0000_006F).unwrap(); // jal x0, 0
+        mem.write_word(0x08, 0x3B02_9073).unwrap(); // csrrw x0, pmpaddr0, x5
+    }
+    let mut core =
+        RiscvCore::new(ram.clone(), ram.clone()).with_pmp_entries(crate::isa::PmpEntries::Sixteen);
+    core.set_isa_profile(IsaProfile::Rva23S64).unwrap();
+    core.reset(0, 0);
+    core.enable_fast_stats();
+
+    let run_batch = |core: &mut RiscvCore| {
+        let ram_guard = ram.lock().unwrap();
+        ram_guard.with_fast_slice(|slice, track_writes, write_gen, rec| {
+            let out = core.run_fast_batch_on_ram(
+                FastRamSlice {
+                    bytes: slice,
+                    base: 0,
+                    write_gen,
+                    tohost_offset: None,
+                    track_writes,
+                },
+                4,
+                rec,
+            );
+            let wrote = out.wrote_ram;
+            (out, wrote)
+        })
+    };
+
+    // Warm up fast block cache.
+    let first = run_batch(&mut core);
+    assert!(first.executed > 0);
+    let before = core
+        .fast_stats_mut()
+        .unwrap()
+        .block_cache_invalidations
+        .clone();
+
+    // Execute real guest `csrrw x0, pmpaddr0, x5` via single-step (`exec.rs`).
+    core.state_mut().regs[5] = (1u64 << 54) - 1;
+    core.state_mut().pc = 0x08;
+    let _ = core.step_outcome();
+    assert_eq!(
+        core.state().csr.read(machine::PMPADDR0).unwrap(),
+        (1u64 << 54) - 1
+    );
+
+    // Next fast batch must not double-count or re-flush for the same PMP write.
+    core.state_mut().pc = 0;
+    let second = run_batch(&mut core);
+    assert!(second.executed > 0);
+
+    let after = core.take_fast_stats().unwrap().block_cache_invalidations;
+    let mut expected = before;
+    expected.pmp_epoch_mismatch += 1;
+    assert_eq!(
+        after, expected,
+        "guest CSRRW to PMPADDR0 on warm cache must increment only pmp_epoch_mismatch"
+    );
+}
