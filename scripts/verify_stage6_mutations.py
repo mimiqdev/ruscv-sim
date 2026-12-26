@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Run debug mutation controls against a committed source tree.
 
-Writable checkouts keep temporary builds in target unless TMPDIR, TEMP or
-TMP selects a scratch location. Set CARGO_PROFILE_TEST_DEBUG=2 to retain debug
-information in the disposable test builds.
+Writable checkouts keep Cargo output under target unless TMPDIR, TEMP or
+TMP selects a scratch location. Set CARGO_PROFILE_TEST_DEBUG=0 to omit debug
+information from disposable builds, as CI does.
 """
 
 from __future__ import annotations
@@ -186,7 +186,6 @@ def main() -> None:
             stream.extractall(source, filter="data")
         environment = dict(os.environ, CARGO_TARGET_DIR=str(cargo),
                            CARGO_TERM_COLOR="never")
-        environment.setdefault("CARGO_PROFILE_TEST_DEBUG", "0")
         for key in ["RUSCV_S6_DMSTATUS_VERSION", "RUSCV_S6_DATACOUNT"]:
             environment.pop(key, None)
         for unit in cases:
