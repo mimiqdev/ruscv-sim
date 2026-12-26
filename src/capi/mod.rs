@@ -97,6 +97,9 @@ pub enum Status {
 pub(crate) struct ApiError {
     status: Status,
     message: Option<String>,
+    /// True when the owning `Session` already recorded a richer diagnostic
+    /// for this failure, so `with_handle` must not overwrite it.
+    recorded_in_session: bool,
 }
 
 impl ApiError {
@@ -104,6 +107,7 @@ impl ApiError {
         Self {
             status,
             message: None,
+            recorded_in_session: false,
         }
     }
 
@@ -111,7 +115,13 @@ impl ApiError {
         Self {
             status,
             message: Some(message.into()),
+            recorded_in_session: false,
         }
+    }
+
+    const fn recorded_in_session(mut self) -> Self {
+        self.recorded_in_session = true;
+        self
     }
 
     pub(crate) const fn code(&self) -> i32 {
@@ -277,7 +287,9 @@ struct HandleState {
     /// point, so the boundary does not depend on whether a host's file happened
     /// to be readable.
     first_load_seen: bool,
-    /// The most recent API-level diagnostic, when no session produced one.
+    /// The most recent API-level diagnostic, overriding any older session
+    /// diagnostic until a succeeding mutating call or newer session failure
+    /// clears it.
     diagnostic: Option<String>,
 }
 
@@ -375,15 +387,11 @@ unsafe fn with_handle<T>(
         }
     }
     if let Err(error) = &outcome {
-        let Ok(mut state) = machine.lock() else {
-            return outcome;
-        };
-        if let Some(message) = error.message() {
-            if let Some(session) = state.session.as_ref() {
-                if session.diagnostic().is_none() {
-                    state.diagnostic = Some(message.to_owned());
-                }
-            } else {
+        if !error.recorded_in_session && error.status != Status::Poisoned {
+            let Ok(mut state) = machine.lock() else {
+                return outcome;
+            };
+            if let Some(message) = error.message() {
                 state.diagnostic = Some(message.to_owned());
             }
         }
@@ -391,26 +399,61 @@ unsafe fn with_handle<T>(
     outcome
 }
 
-/// Runs one ABI call that needs an installed image.
+/// Records an early argument-validation diagnostic when `handle` is live,
+/// owned by the calling thread, idle, outside a callback, and unpoisoned.
+///
+/// Preserves argument-before-state status precedence while ensuring a valid
+/// handle does not keep showing a stale diagnostic from an earlier failure.
+unsafe fn record_argument_diagnostic(handle: *mut RuscvMachine, message: impl Into<String>) {
+    let Some(machine) = handle.as_ref() else {
+        return;
+    };
+    if in_callback() || std::thread::current().id() != machine.gate.creator {
+        return;
+    }
+    let Some(_active) = machine.gate.enter() else {
+        return;
+    };
+    if let Ok(mut state) = machine.lock() {
+        if !state.poisoned {
+            state.diagnostic = Some(message.into());
+        }
+    }
+}
+
+/// Runs one passive read-only ABI query that needs an installed image,
+/// without overwriting any stored diagnostic when the query fails (for example
+/// `Status::NoImage` after a failed initial `load_elf`).
 unsafe fn with_session<T>(
     handle: *mut RuscvMachine,
     body: impl FnOnce(&mut Session) -> Result<T, ApiError>,
 ) -> Result<T, ApiError> {
     with_handle(handle, |state| {
-        let session = state
-            .session
-            .as_mut()
-            .ok_or_else(|| ApiError::new(Status::NoImage, "no ELF image is installed"))?;
-        body(session)
-    })
+        let Some(session) = state.session.as_mut() else {
+            return Ok(Err(ApiError::new(
+                Status::NoImage,
+                "no ELF image is installed",
+            )));
+        };
+        Ok(body(session))
+    })?
 }
 
-/// Runs one ABI call and reports it as an integer status code.
+/// Runs one mutating ABI call and reports it as an integer status code,
+/// clearing any stale API-level diagnostic when it succeeds.
 unsafe fn call(
     handle: *mut RuscvMachine,
     body: impl FnOnce(&mut Session) -> Result<(), ApiError>,
 ) -> i32 {
-    match with_session(handle, body) {
+    match with_handle(handle, |state| {
+        let session = state
+            .session
+            .as_mut()
+            .ok_or_else(|| ApiError::new(Status::NoImage, "no ELF image is installed"))?;
+        body(session)?;
+        state.diagnostic = None;
+        Ok(())
+    }) {
         Ok(()) => Status::Ok as i32,
         Err(error) => error.code(),
     }
@@ -698,16 +741,26 @@ pub unsafe extern "C" fn ruscv_machine_attach_device(
     device: *const CDevice,
 ) -> i32 {
     if device.is_null() {
+        // SAFETY: forwarded caller guarantee; no state touched on null/foreign/busy/poisoned handles.
+        unsafe { record_argument_diagnostic(machine, "the device table pointer is null") };
         return Status::InvalidArgument as i32;
     }
     let Some(window) = c_device_window(window) else {
+        // SAFETY: forwarded caller guarantee; no state touched on null/foreign/busy/poisoned handles.
+        unsafe {
+            record_argument_diagnostic(machine, format!("unknown device window code {window}"))
+        };
         return Status::InvalidArgument as i32;
     };
     // SAFETY: the caller guarantees one readable table.
     let device = unsafe { *device };
     // SAFETY: forwarded caller guarantees.
     unsafe {
-        match with_handle(machine, |state| attach_device(state, window, device)) {
+        match with_handle(machine, |state| {
+            attach_device(state, window, device)?;
+            state.diagnostic = None;
+            Ok(())
+        }) {
             Ok(()) => Status::Ok as i32,
             Err(error) => error.code(),
         }
@@ -792,14 +845,28 @@ pub unsafe extern "C" fn ruscv_machine_run_grant(
     out: *mut CGrant,
 ) -> i32 {
     if out.is_null() {
+        // SAFETY: forwarded caller guarantee; no state touched on null/foreign/busy/poisoned handles.
+        unsafe { record_argument_diagnostic(machine, "the grant output pointer is null") };
         return Status::InvalidArgument as i32;
     }
     // SAFETY: the caller guarantees `out` is writable.
     unsafe { *out = CGrant::default() };
     // SAFETY: forwarded caller guarantees.
     unsafe {
-        match with_session(machine, |session| {
-            session.run_grant(start_fs, max_end_fs, turn_budget)?;
+        match with_handle(machine, |state| {
+            let session = state
+                .session
+                .as_mut()
+                .ok_or_else(|| ApiError::new(Status::NoImage, "no ELF image is installed"))?;
+            let was_running = session.state() == host::RunState::Running;
+            if let Err(error) = session.run_grant(start_fs, max_end_fs, turn_budget) {
+                if was_running && session.state() == host::RunState::Failed {
+                    state.diagnostic = None;
+                    return Err(error.recorded_in_session());
+                }
+                return Err(error);
+            }
+            state.diagnostic = None;
             let facts = session.facts();
             Ok(CGrant {
                 consumed_fs: facts.consumed_fs,
@@ -1018,7 +1085,9 @@ pub unsafe extern "C" fn ruscv_machine_htif_read_fromhost(
 }
 
 /// Copies the most recent diagnostic message into `buffer`, NUL-terminated and
-/// truncated to fit.  Returns the message length before truncation.
+/// truncated to fit.  Returns the message byte length before truncation
+/// (`>= 0`, `0` when no diagnostic is stored, clamped to `i32::MAX`), or a
+/// negated `RUSCV_ERROR_*` status code (`< 0`) on error.
 ///
 /// # Safety
 ///
@@ -1033,16 +1102,17 @@ pub unsafe extern "C" fn ruscv_machine_diagnostic(
     unsafe {
         match with_handle(machine, |state| {
             if buffer.is_null() && length != 0 {
-                return Err(ApiError::new(
+                // Return as `Ok(Err(..))` so a failed query never overwrites
+                // the diagnostic being inspected.
+                return Ok(Err(ApiError::new(
                     Status::InvalidArgument,
                     "the diagnostic buffer is null",
-                ));
+                )));
             }
             let message = state
-                .session
-                .as_ref()
-                .and_then(Session::diagnostic)
-                .or(state.diagnostic.as_deref())
+                .diagnostic
+                .as_deref()
+                .or_else(|| state.session.as_ref().and_then(Session::diagnostic))
                 .unwrap_or("");
             if !buffer.is_null() && length != 0 {
                 let bytes = message.as_bytes();
@@ -1052,10 +1122,10 @@ pub unsafe extern "C" fn ruscv_machine_diagnostic(
                 target[..copy].copy_from_slice(&bytes[..copy]);
                 target[copy] = 0;
             }
-            Ok(message.len().min(i32::MAX as usize) as i32)
+            Ok(Ok(i32::try_from(message.len()).unwrap_or(i32::MAX)))
         }) {
-            Ok(written) => written,
-            Err(error) => error.code(),
+            Ok(Ok(written)) => written,
+            Ok(Err(error)) | Err(error) => -error.code(),
         }
     }
 }

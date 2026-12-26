@@ -230,6 +230,18 @@ fn every_malformed_grant_is_a_protocol_failure_of_the_querying_access() {
             "does not fit a representable length",
         ),
         (
+            "a range wider than isize::MAX bytes",
+            DirectMemReply::Custom {
+                access: BlockingDirectMemAccess::Read,
+                start: 0,
+                end: isize::MAX as u64,
+                read_latency: 0,
+                write_latency: 0,
+                null_pointer: false,
+            },
+            "does not fit a representable length",
+        ),
+        (
             "no access",
             DirectMemReply::Custom {
                 access: BlockingDirectMemAccess::NoAccess,

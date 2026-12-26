@@ -1090,6 +1090,100 @@ static void transport_status_case(const char *guest)
     free(target);
 }
 
+static void diagnostic_contract_case(const char *guest)
+{
+    test_target *target = calloc(1, sizeof(test_target));
+    ruscv_target table;
+    ruscv_machine *handle;
+    ruscv_grant result;
+    char diagnostic[256];
+    char small[8];
+    int status;
+    int32_t full_len;
+    int32_t trunc_len;
+
+    memset(diagnostic, 'x', sizeof(diagnostic));
+    check(ruscv_machine_diagnostic(NULL, diagnostic, sizeof(diagnostic)) ==
+              -RUSCV_ERROR_INVALID_ARGUMENT,
+          "diagnostic on NULL handle returns negated RUSCV_ERROR_INVALID_ARGUMENT");
+
+    init_target(target, NULL, 0);
+    target->status = RUSCV_TLM_GENERIC_ERROR;
+    table = target_table(target, 0);
+    handle = create_machine(&table, RUSCV_ISA_RV64IMAFDC, TICK_FS, &status);
+    target->handle = handle;
+    check(status == RUSCV_OK && handle != NULL, "create for the diagnostic contract case");
+    check(ruscv_machine_diagnostic(handle, diagnostic, sizeof(diagnostic)) == 0 &&
+              diagnostic[0] == '\0',
+          "clean handle reports empty diagnostic with length 0");
+    check(ruscv_machine_diagnostic(handle, NULL, 16) == -RUSCV_ERROR_INVALID_ARGUMENT,
+          "diagnostic with NULL buffer and nonzero length returns negated error");
+
+    {
+        ruscv_boundary facts;
+        ruscv_result run;
+        uint64_t fh = 0;
+        char initial_diag[256];
+        int32_t initial_len;
+
+        check(ruscv_machine_load_elf(handle, "/nonexistent/ruscv-sim-pr-b5-initial.elf") ==
+                  RUSCV_ERROR_IO,
+              "initial missing ELF returns RUSCV_ERROR_IO");
+        initial_len = ruscv_machine_diagnostic(handle, initial_diag, sizeof(initial_diag));
+        check(initial_len > 0 && strstr(initial_diag, "cannot read") != NULL,
+              "initial missing ELF records diagnostic");
+        check(ruscv_machine_boundary(handle, &facts) == RUSCV_ERROR_NO_IMAGE &&
+                  ruscv_machine_result(handle, &run) == RUSCV_ERROR_NO_IMAGE &&
+                  ruscv_machine_htif_read_fromhost(handle, &fh) == RUSCV_ERROR_NO_IMAGE &&
+                  ruscv_machine_diagnostic(handle, diagnostic, sizeof(diagnostic)) ==
+                      initial_len &&
+                  strcmp(diagnostic, initial_diag) == 0,
+              "failed passive read-only queries preserve initial load diagnostic");
+        check(ruscv_machine_attach_device(handle, RUSCV_DEVICE_UART, NULL) ==
+                  RUSCV_ERROR_INVALID_ARGUMENT &&
+                  ruscv_machine_diagnostic(handle, diagnostic, sizeof(diagnostic)) > 0 &&
+                  strstr(diagnostic, "device table pointer is null") != NULL,
+              "attach_device NULL table updates diagnostic");
+        check(ruscv_machine_run_grant(handle, 0, UINT64_MAX / 2, 1, NULL) ==
+                  RUSCV_ERROR_INVALID_ARGUMENT &&
+                  ruscv_machine_diagnostic(handle, diagnostic, sizeof(diagnostic)) > 0 &&
+                  strstr(diagnostic, "grant output pointer is null") != NULL,
+              "run_grant NULL output updates diagnostic");
+    }
+
+    check(ruscv_machine_load_elf(handle, guest) == RUSCV_OK,
+          "load for the diagnostic contract case");
+    status = grant(handle, 0, UINT64_MAX / 2, 100, &result);
+    check(status == RUSCV_OK && result.facts.failed,
+          "session failure precedes API failure in diagnostic contract case");
+
+    check(ruscv_machine_load_elf(handle, "/nonexistent/ruscv-sim-pr-b5-missing.elf") ==
+              RUSCV_ERROR_IO,
+          "missing ELF returns RUSCV_ERROR_IO after a failed session");
+    full_len = ruscv_machine_diagnostic(handle, NULL, 0);
+    memset(diagnostic, 0, sizeof(diagnostic));
+    check(full_len > 0 &&
+              ruscv_machine_diagnostic(handle, diagnostic, sizeof(diagnostic)) == full_len &&
+              strstr(diagnostic, "cannot read") != NULL,
+          "newer API diagnostic is not shadowed by older session diagnostic");
+    memset(small, 'z', sizeof(small));
+    trunc_len = ruscv_machine_diagnostic(handle, small, sizeof(small));
+    check(trunc_len == full_len && small[sizeof(small) - 1] == '\0',
+          "truncated diagnostic returns full length and NUL-terminates");
+    check(ruscv_machine_diagnostic(handle, NULL, 16) == -RUSCV_ERROR_INVALID_ARGUMENT &&
+              ruscv_machine_diagnostic(handle, diagnostic, sizeof(diagnostic)) == full_len &&
+              strstr(diagnostic, "cannot read") != NULL,
+          "failed diagnostic query preserves stored diagnostic");
+
+    target->status = RUSCV_TLM_OK;
+    check(ruscv_machine_reset(handle) == RUSCV_OK &&
+              ruscv_machine_diagnostic(handle, diagnostic, sizeof(diagnostic)) == 0 &&
+              diagnostic[0] == '\0',
+          "reset clears stale API and session diagnostics");
+    ruscv_machine_destroy(handle);
+    free(target);
+}
+
 /* --------------------------------------------------- direct-memory cases */
 
 /* The code page above the first two parcels: the `.tohost` load is outside it,
@@ -2710,6 +2804,7 @@ int main(int argc, char **argv)
     panic_case(guest);
     unknown_completion_case(guest);
     transport_status_case(guest);
+    diagnostic_contract_case(guest);
     direct_memory_grant_case(direct_guest);
     direct_memory_off_case(direct_guest);
     direct_memory_invalidation_between_grants_case(direct_guest);

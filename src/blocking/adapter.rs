@@ -627,7 +627,7 @@ impl TlmRamAdapter {
                 self.bound.ticks(),
             )));
         }
-        if state.active && state.pending.ticks > self.bound.ticks() {
+        if counted && state.active && state.pending.ticks > self.bound.ticks() {
             return Err(PhysicalBackendError::host(format!(
                 "the turn consumed {} Platform ticks of transport delay, above its conservative \
                  completion bound of {} ticks ({} ticks per transaction x {} transactions); \
@@ -1073,6 +1073,7 @@ impl TlmRamAdapter {
             .end()
             .checked_sub(grant.start())
             .and_then(|span| span.checked_add(1))
+            .and_then(|len| isize::try_from(len).ok())
             .is_none()
         {
             return Err(malformed(
