@@ -2,6 +2,8 @@
 """Tests for the mutation runner's change selection and sharding."""
 
 import json
+import threading
+import time
 import unittest
 
 import verify_stage6_mutations as runner
@@ -47,6 +49,37 @@ class Selection(unittest.TestCase):
         parts = [unit for index in range(total) for unit in CASES[index::total]]
         self.assertEqual(len(parts), len(CASES))
         self.assertEqual(runner.shard_count(0), 0)
+
+    def test_workers_run_every_control_once_and_never_share_a_source(self):
+        ran, busy, lock = [], set(), threading.Lock()
+
+        def run(worker, unit):
+            with lock:
+                self.assertNotIn(worker, busy)
+                busy.add(worker)
+            time.sleep(0.001)
+            with lock:
+                ran.append(unit)
+                busy.remove(worker)
+
+        for jobs in (1, 2, 3):
+            ran.clear()
+            runner.run_all(list(range(20)), jobs, run)
+            self.assertEqual(sorted(ran), list(range(20)))
+
+    def test_a_failing_control_fails_the_run_and_stops_the_rest(self):
+        for jobs in (1, 2):
+            ran = []
+
+            def run(worker, unit):
+                ran.append(unit)
+                if unit == 0:
+                    raise RuntimeError("control 0")
+                time.sleep(0.05)
+
+            with self.assertRaisesRegex(RuntimeError, "control 0"):
+                runner.run_all(list(range(20)), jobs, run)
+            self.assertLessEqual(len(ran), jobs)
 
 
 if __name__ == "__main__":
