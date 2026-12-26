@@ -2,13 +2,14 @@
 
 #[allow(dead_code)]
 mod common;
+mod shared_harness;
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use common::public_elf as elf;
 use ruscv_sim::machine::{MachineConfig, PlatformKind};
 use ruscv_sim::{
     load_and_run_file_with_config, BlockingCommand, BlockingDebug, BlockingTarget,
-    BlockingTransaction, Femtoseconds, Transport, ZeroDelayRam,
+    BlockingTransaction, Transport, ZeroDelayRam,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -151,9 +152,7 @@ impl FailingHostViews {
 }
 
 impl BlockingTarget for FailingHostViews {
-    fn declared_max_delay(&self) -> Femtoseconds {
-        Femtoseconds::ZERO
-    }
+    shared_harness::forward_blocking_target!(ram; declared_max_delay, transport_reset);
 
     fn b_transport(&self, transaction: &mut BlockingTransaction<'_>) {
         self.started.store(true, Ordering::SeqCst);
@@ -167,10 +166,6 @@ impl BlockingTarget for FailingHostViews {
             return 0;
         }
         self.ram.transport_dbg(transaction)
-    }
-
-    fn transport_reset(&self) -> bool {
-        self.ram.transport_reset()
     }
 }
 

@@ -68,9 +68,23 @@ pub fn parse_cli(
         Ok(found[0].trim())
     }
     let status = field(report, "Status:     ")?;
-    let error = report
+    let errors: Vec<_> = report
         .lines()
-        .find_map(|s| s.strip_prefix("Error:      ").map(str::to_string));
+        .filter(|line| line.trim_start().starts_with("Error"))
+        .collect();
+    let error = match errors.as_slice() {
+        [] => None,
+        [line] => {
+            let text = line
+                .strip_prefix("Error:      ")
+                .ok_or("invalid CLI Error field")?;
+            if text.trim().is_empty() {
+                return Err("empty CLI Error field".into());
+            }
+            Some(text.to_string())
+        }
+        _ => return Err("duplicate CLI Error field".into()),
+    };
     // Optional means absent, not ambiguous: parse the entire field exactly
     // once. Also reject malformed labels instead of silently treating them as
     // absence (including when a valid Signature line follows them).
@@ -114,8 +128,13 @@ pub fn parse_cli(
         turns: field(report, "Cycles:     ")?
             .parse::<u64>()
             .map_err(|e| e.to_string())?,
-        pc: u64::from_str_radix(field(report, "Final PC:   ")?.trim_start_matches("0x"), 16)
-            .map_err(|e| e.to_string())?,
+        pc: u64::from_str_radix(
+            field(report, "Final PC:   ")?
+                .strip_prefix("0x")
+                .ok_or("invalid CLI Final PC prefix")?,
+            16,
+        )
+        .map_err(|e| e.to_string())?,
         timed_out: status == "TIMEOUT",
         error,
         signature_addr,
@@ -216,4 +235,49 @@ pub fn copy_flat_into(
             .map_err(|e| e.to_string())?,
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod parse_cli_tests {
+    use super::*;
+
+    fn cli_stdout(error_lines: &str, final_pc: &str, status: &str) -> String {
+        format!(
+            "\n========== Execution Result ==========\n\
+             Status:     {status}\n\
+             Exit Code:  1\n\
+             Cycles:     1\n\
+             Final PC:   {final_pc}\n\
+             {error_lines}\
+             =====================================\n"
+        )
+    }
+
+    #[test]
+    fn rejects_duplicate_and_malformed_error_and_repeated_pc_prefix() {
+        let dup = cli_stdout(
+            "Error:      first\nError:      second\n",
+            "0x0000000080000000",
+            "FAILED",
+        );
+        assert!(parse_cli(&dup, b"", Some(1), "off", None).is_err());
+
+        let bad_err = cli_stdout("Error: malformed\n", "0x0000000080000000", "FAILED");
+        assert!(parse_cli(&bad_err, b"", Some(1), "off", None).is_err());
+
+        let empty_err = cli_stdout("Error:      \n", "0x0000000080000000", "FAILED");
+        assert!(parse_cli(&empty_err, b"", Some(1), "off", None).is_err());
+
+        let blank_err = cli_stdout("Error:         \n", "0x0000000080000000", "FAILED");
+        assert!(parse_cli(&blank_err, b"", Some(1), "off", None).is_err());
+
+        let repeated_prefix = cli_stdout("Error:      boom\n", "0x0x80000000", "FAILED");
+        assert!(parse_cli(&repeated_prefix, b"", Some(1), "off", None).is_err());
+
+        let valid = cli_stdout("Error:      boom\n", "0x0000000080000000", "FAILED");
+        let parsed = parse_cli(&valid, b"", Some(1), "off", None).unwrap();
+        let result = parsed.result.unwrap();
+        assert_eq!(result.error.as_deref(), Some("boom"));
+        assert_eq!(result.pc, 0x8000_0000);
+    }
 }

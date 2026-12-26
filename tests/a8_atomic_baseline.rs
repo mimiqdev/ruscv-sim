@@ -21,6 +21,7 @@
 
 #[allow(dead_code)]
 mod common;
+mod shared_harness;
 
 use common::public_elf as fixture;
 use ruscv_sim::core::{
@@ -28,7 +29,7 @@ use ruscv_sim::core::{
 };
 use ruscv_sim::csr::machine;
 use ruscv_sim::executor::{RiscVSimulator, SystemBus, SYSTEM_BUS_HTIF_BASE};
-use ruscv_sim::memory::{MemoryError, MemoryInterface, SimpleMemory};
+use ruscv_sim::memory::{MemoryInterface, SimpleMemory};
 use ruscv_sim::peripherals::Uart16550;
 use ruscv_sim::physical::{
     AtomicBackend, AtomicBackendResult, AtomicRequest, AtomicRequestDescriptor, NativeRamBackend,
@@ -186,81 +187,14 @@ impl TracedSystemBus {
     }
 }
 
-impl MemoryInterface for TracedSystemBus {
-    fn read_dword(&self, addr: u64) -> Result<u64, MemoryError> {
-        self.record("read_dword", addr);
-        self.bus.lock().unwrap().read_dword(addr)
-    }
-
-    fn read_word(&self, addr: u64) -> Result<u32, MemoryError> {
-        self.record("read_word", addr);
-        self.bus.lock().unwrap().read_word(addr)
-    }
-
-    fn read_half(&self, addr: u64) -> Result<u16, MemoryError> {
-        self.record("read_half", addr);
-        self.bus.lock().unwrap().read_half(addr)
-    }
-
-    fn read_byte(&self, addr: u64) -> Result<u8, MemoryError> {
-        self.record("read_byte", addr);
-        self.bus.lock().unwrap().read_byte(addr)
-    }
-
-    fn read_word_zext(&self, addr: u64) -> Result<u64, MemoryError> {
-        self.record("read_word_zext", addr);
-        self.bus.lock().unwrap().read_word_zext(addr)
-    }
-
-    fn read_half_zext(&self, addr: u64) -> Result<u64, MemoryError> {
-        self.record("read_half_zext", addr);
-        self.bus.lock().unwrap().read_half_zext(addr)
-    }
-
-    fn read_byte_zext(&self, addr: u64) -> Result<u64, MemoryError> {
-        self.record("read_byte_zext", addr);
-        self.bus.lock().unwrap().read_byte_zext(addr)
-    }
-
-    fn read_word_sext(&self, addr: u64) -> Result<u64, MemoryError> {
-        self.record("read_word_sext", addr);
-        self.bus.lock().unwrap().read_word_sext(addr)
-    }
-
-    fn read_half_sext(&self, addr: u64) -> Result<u64, MemoryError> {
-        self.record("read_half_sext", addr);
-        self.bus.lock().unwrap().read_half_sext(addr)
-    }
-
-    fn read_byte_sext(&self, addr: u64) -> Result<u64, MemoryError> {
-        self.record("read_byte_sext", addr);
-        self.bus.lock().unwrap().read_byte_sext(addr)
-    }
-
-    fn write_dword(&mut self, addr: u64, value: u64) -> Result<(), MemoryError> {
-        self.record("write_dword", addr);
-        self.bus.lock().unwrap().write_dword(addr, value)
-    }
-
-    fn write_word(&mut self, addr: u64, value: u32) -> Result<(), MemoryError> {
-        self.record("write_word", addr);
-        self.bus.lock().unwrap().write_word(addr, value)
-    }
-
-    fn write_half(&mut self, addr: u64, value: u16) -> Result<(), MemoryError> {
-        self.record("write_half", addr);
-        self.bus.lock().unwrap().write_half(addr, value)
-    }
-
-    fn write_byte(&mut self, addr: u64, value: u8) -> Result<(), MemoryError> {
-        self.record("write_byte", addr);
-        self.bus.lock().unwrap().write_byte(addr, value)
-    }
-
-    fn size(&self) -> usize {
-        self.bus.lock().unwrap().size()
-    }
-}
+shared_harness::impl_forwarding_memory_interface!(
+    TracedSystemBus,
+    read_target = |s| s.bus.lock().unwrap(),
+    write_target = |s| s.bus.lock().unwrap(),
+    size = |s| s.bus.lock().unwrap().size(),
+    on_read = |s, op, _w, addr| s.record(op, addr),
+    on_write = |s, op, _w, addr, _val| s.record(op, addr),
+);
 
 /// A physical/atomic backend double over the real `SystemBus` that records
 /// every raw request and every atomic envelope it serves.
@@ -923,65 +857,18 @@ fn write_faulting_sc_retains_the_reservation_for_a_later_sc() {
         fail_writes: bool,
     }
 
-    impl MemoryInterface for FailingWriteMemory {
-        fn read_dword(&self, addr: u64) -> Result<u64, MemoryError> {
-            self.inner.read_dword(addr)
-        }
-        fn read_word(&self, addr: u64) -> Result<u32, MemoryError> {
-            self.inner.read_word(addr)
-        }
-        fn read_half(&self, addr: u64) -> Result<u16, MemoryError> {
-            self.inner.read_half(addr)
-        }
-        fn read_byte(&self, addr: u64) -> Result<u8, MemoryError> {
-            self.inner.read_byte(addr)
-        }
-        fn read_word_zext(&self, addr: u64) -> Result<u64, MemoryError> {
-            self.inner.read_word_zext(addr)
-        }
-        fn read_half_zext(&self, addr: u64) -> Result<u64, MemoryError> {
-            self.inner.read_half_zext(addr)
-        }
-        fn read_byte_zext(&self, addr: u64) -> Result<u64, MemoryError> {
-            self.inner.read_byte_zext(addr)
-        }
-        fn read_word_sext(&self, addr: u64) -> Result<u64, MemoryError> {
-            self.inner.read_word_sext(addr)
-        }
-        fn read_half_sext(&self, addr: u64) -> Result<u64, MemoryError> {
-            self.inner.read_half_sext(addr)
-        }
-        fn read_byte_sext(&self, addr: u64) -> Result<u64, MemoryError> {
-            self.inner.read_byte_sext(addr)
-        }
-        fn write_dword(&mut self, addr: u64, value: u64) -> Result<(), MemoryError> {
-            if self.fail_writes {
+    shared_harness::impl_forwarding_memory_interface!(
+        FailingWriteMemory,
+        read_target = |s| s.inner,
+        write_target = |s| s.inner,
+        size = |s| s.inner.size(),
+        on_read = |_s, _op, _w, _addr| {},
+        on_write = |s, _op, _w, addr, _val| {
+            if s.fail_writes {
                 return Err(MemoryError::InvalidAddress(addr));
             }
-            self.inner.write_dword(addr, value)
-        }
-        fn write_word(&mut self, addr: u64, value: u32) -> Result<(), MemoryError> {
-            if self.fail_writes {
-                return Err(MemoryError::InvalidAddress(addr));
-            }
-            self.inner.write_word(addr, value)
-        }
-        fn write_half(&mut self, addr: u64, value: u16) -> Result<(), MemoryError> {
-            if self.fail_writes {
-                return Err(MemoryError::InvalidAddress(addr));
-            }
-            self.inner.write_half(addr, value)
-        }
-        fn write_byte(&mut self, addr: u64, value: u8) -> Result<(), MemoryError> {
-            if self.fail_writes {
-                return Err(MemoryError::InvalidAddress(addr));
-            }
-            self.inner.write_byte(addr, value)
-        }
-        fn size(&self) -> usize {
-            self.inner.size()
-        }
-    }
+        },
+    );
 
     const P: u64 = 0xf0;
     let instruction = memory_with_words(

@@ -880,32 +880,8 @@ fn hart_extension_in_place_undo_rolls_back_rvv_and_custom_fallback_on_failure_an
             budget: TransactionBudget::ZERO,
         },
     });
-    let ram1 = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
-    let mut core1 = RiscvCore::new(ram1.clone(), ram1.clone());
-    core1
-        .compose_isa(
-            IsaProfile::Rv64imafdc,
-            vec![custom_ext],
-            CompositionRoute::Bounded,
-        )
-        .unwrap();
-    core1.reset(BASE, BASE);
-    core1
-        .state_mut()
-        .csr
-        .write(crate::csr::machine::MTVEC, BASE + 0x400)
-        .unwrap();
-    core1
-        .state_mut()
-        .csr
-        .write(crate::csr::machine::MSTATUS, mstatus::FS_INITIAL)
-        .unwrap();
-    core1.state_mut().regs[11] = 123;
-    core1
-        .state_mut()
-        .fpr
-        .write(3, crate::fpu::Fpr::from_bits(456));
-    ram1.lock().unwrap().write_word(0, 0x0000_000B).unwrap();
+    let (mut core1, _ram1) =
+        setup_rollback_core(BASE, custom_ext, CompositionRoute::Bounded, false, None);
 
     let t1 = core1.step_transition(true);
     assert!(matches!(t1.outcome, StepOutcome::TrapEntered(_)));
@@ -1048,11 +1024,9 @@ fn hart_extension_in_place_undo_rolls_back_rvv_and_custom_fallback_on_failure_an
 #[test]
 fn in_place_undo_rolls_back_state_when_descriptor_claims_has_state_false() {
     use crate::core::trap::ExceptionCause;
-    use crate::core::{RiscvCore, StepOutcome};
+    use crate::core::StepOutcome;
     use crate::csr::mstatus;
-    use crate::memory::{MemoryInterface, SimpleMemory};
     use std::any::Any;
-    use std::sync::Mutex;
 
     const BASE: u64 = 0x8000_0000;
 
@@ -1113,28 +1087,8 @@ fn in_place_undo_rolls_back_state_when_descriptor_claims_has_state_false() {
             budget: TransactionBudget::ZERO,
         },
     });
-    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
-    let mut core = RiscvCore::new(ram.clone(), ram.clone());
-    core.compose_isa(
-        IsaProfile::Rv64imafdc,
-        vec![custom_ext],
-        CompositionRoute::Bounded,
-    )
-    .unwrap();
-    core.reset(BASE, BASE);
-    core.state_mut()
-        .csr
-        .write(crate::csr::machine::MTVEC, BASE + 0x400)
-        .unwrap();
-    core.state_mut()
-        .csr
-        .write(crate::csr::machine::MSTATUS, mstatus::FS_INITIAL)
-        .unwrap();
-    core.state_mut().regs[11] = 123;
-    core.state_mut()
-        .fpr
-        .write(3, crate::fpu::Fpr::from_bits(456));
-    ram.lock().unwrap().write_word(0, 0x0000_000B).unwrap();
+    let (mut core, _ram) =
+        setup_rollback_core(BASE, custom_ext, CompositionRoute::Bounded, false, None);
 
     let t = core.step_transition(true);
     assert!(matches!(t.outcome, StepOutcome::TrapEntered(_)));
@@ -1157,11 +1111,9 @@ fn in_place_undo_rolls_back_state_when_descriptor_claims_has_state_false() {
 
 #[test]
 fn cbo_delegated_trap_preserves_registers_mstatus_state_and_observation() {
-    use crate::core::{RiscvCore, StepOutcome};
+    use crate::core::StepOutcome;
     use crate::csr::mstatus;
-    use crate::memory::{MemoryInterface, SimpleMemory};
     use std::any::Any;
-    use std::sync::Mutex;
 
     const BASE: u64 = 0x8000_0000;
     const OUTSIDE_RAM: u64 = BASE + 0x20000;
@@ -1221,33 +1173,13 @@ fn cbo_delegated_trap_preserves_registers_mstatus_state_and_observation() {
             },
         },
     });
-    let ram_a = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
-    let mut core_a = RiscvCore::new(ram_a.clone(), ram_a.clone());
-    core_a
-        .compose_isa(
-            IsaProfile::Rv64imafdc,
-            vec![ext_a],
-            CompositionRoute::UnboundedNative,
-        )
-        .unwrap();
-    core_a.set_ram_window(BASE, 0x4000);
-    core_a.reset(BASE, BASE);
-    core_a
-        .state_mut()
-        .csr
-        .write(crate::csr::machine::MTVEC, BASE + 0x400)
-        .unwrap();
-    core_a
-        .state_mut()
-        .csr
-        .write(crate::csr::machine::MSTATUS, mstatus::FS_INITIAL)
-        .unwrap();
-    core_a.state_mut().regs[11] = 123;
-    core_a
-        .state_mut()
-        .fpr
-        .write(3, crate::fpu::Fpr::from_bits(456));
-    ram_a.lock().unwrap().write_word(0, 0x0000_000B).unwrap();
+    let (mut core_a, _ram_a) = setup_rollback_core(
+        BASE,
+        ext_a,
+        CompositionRoute::UnboundedNative,
+        false,
+        Some((BASE, 0x4000)),
+    );
 
     let ta = core_a.step_transition(true);
     assert!(matches!(ta.outcome, StepOutcome::SimulatorFailure(_)));
@@ -1306,33 +1238,13 @@ fn cbo_delegated_trap_preserves_registers_mstatus_state_and_observation() {
             },
         },
     });
-    let ram_b = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
-    let mut core_b = RiscvCore::new(ram_b.clone(), ram_b.clone());
-    core_b
-        .compose_isa(
-            IsaProfile::Rv64imafdc,
-            vec![ext_b],
-            CompositionRoute::UnboundedNative,
-        )
-        .unwrap();
-    core_b.set_ram_window(BASE, 0x4000);
-    core_b.reset(BASE, BASE);
-    core_b
-        .state_mut()
-        .csr
-        .write(crate::csr::machine::MTVEC, BASE + 0x400)
-        .unwrap();
-    core_b
-        .state_mut()
-        .csr
-        .write(crate::csr::machine::MSTATUS, mstatus::FS_INITIAL)
-        .unwrap();
-    core_b.state_mut().regs[11] = 123;
-    core_b
-        .state_mut()
-        .fpr
-        .write(3, crate::fpu::Fpr::from_bits(456));
-    ram_b.lock().unwrap().write_word(0, 0x0000_000B).unwrap();
+    let (mut core_b, _ram_b) = setup_rollback_core(
+        BASE,
+        ext_b,
+        CompositionRoute::UnboundedNative,
+        false,
+        Some((BASE, 0x4000)),
+    );
 
     let tb = core_b.step_transition(true);
     assert!(matches!(tb.outcome, StepOutcome::TrapEntered(_)));
@@ -1783,12 +1695,46 @@ fn hypervisor_oracle_rejects_shadowed_csrs_and_sets_misa_h() {
     ));
 }
 
+fn setup_rollback_core(
+    base: u64,
+    ext: Arc<dyn IsaExtension>,
+    route: CompositionRoute,
+    hypervisor: bool,
+    ram_window: Option<(u64, usize)>,
+) -> (
+    crate::core::RiscvCore,
+    Arc<std::sync::Mutex<crate::memory::SimpleMemory>>,
+) {
+    use crate::core::RiscvCore;
+    use crate::csr::{machine, mstatus};
+    use crate::memory::{MemoryInterface, SimpleMemory};
+    let ram = Arc::new(std::sync::Mutex::new(SimpleMemory::new(0x4000)));
+    let mut core = RiscvCore::new(ram.clone(), ram.clone());
+    if hypervisor {
+        core.set_hypervisor(true).unwrap();
+    }
+    core.compose_isa(IsaProfile::Rv64imafdc, vec![ext], route)
+        .unwrap();
+    if let Some((start, size)) = ram_window {
+        core.set_ram_window(start, size);
+    }
+    core.reset(base, base);
+    core.write_csr_as_machine(machine::MTVEC, base + 0x400)
+        .unwrap();
+    core.write_csr_as_machine(machine::MSTATUS, mstatus::FS_INITIAL)
+        .unwrap();
+    core.state_mut().regs[11] = 123;
+    core.state_mut()
+        .fpr
+        .write(3, crate::fpu::Fpr::from_bits(456));
+    ram.lock().unwrap().write_word(0, 0x0000_000B).unwrap();
+    (core, ram)
+}
+
 #[test]
 fn atomic_extension_rollback_in_vs_mode_restores_vsstatus_fs_and_sd() {
-    use crate::core::{PrivilegeMode, RiscvCore, StepOutcome};
-    use crate::csr::{machine, mstatus, virtualization};
-    use crate::memory::{MemoryInterface, SimpleMemory};
-    use std::sync::Mutex;
+    use crate::core::{PrivilegeMode, StepOutcome};
+    use crate::csr::{mstatus, virtualization};
 
     const BASE: u64 = 0x8000_0000;
 
@@ -1827,20 +1773,8 @@ fn atomic_extension_rollback_in_vs_mode_restores_vsstatus_fs_and_sd() {
             budget: TransactionBudget::ZERO,
         },
     });
-    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x4000)));
-    let mut core = RiscvCore::new(ram.clone(), ram.clone());
-    core.set_hypervisor(true).unwrap();
-    core.compose_isa(
-        IsaProfile::Rv64imafdc,
-        vec![custom_ext],
-        CompositionRoute::Bounded,
-    )
-    .unwrap();
-    core.reset(BASE, BASE);
-    core.write_csr_as_machine(machine::MTVEC, BASE + 0x400)
-        .unwrap();
-    core.write_csr_as_machine(machine::MSTATUS, mstatus::FS_INITIAL)
-        .unwrap();
+    let (mut core, _ram) =
+        setup_rollback_core(BASE, custom_ext, CompositionRoute::Bounded, true, None);
     core.write_csr_as_machine(virtualization::VSSTATUS, mstatus::FS_INITIAL)
         .unwrap();
     core.state_mut().privilege = PrivilegeMode::Supervisor;
@@ -1852,7 +1786,6 @@ fn atomic_extension_rollback_in_vs_mode_restores_vsstatus_fs_and_sd() {
     core.state_mut()
         .fpr
         .write(3, crate::fpu::Fpr::from_bits(0x1234_5678));
-    ram.lock().unwrap().write_word(0, 0x0000_000B).unwrap();
 
     let tr = core.step_transition(true);
     assert!(matches!(tr.outcome, StepOutcome::TrapEntered(_)));

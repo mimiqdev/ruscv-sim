@@ -45,7 +45,7 @@ fn decode_single_instruction(c: &mut Criterion) {
     );
 
     // U-type: LUI x1, 0x12345
-    let u_type_inst = 0x12345037u32;
+    let u_type_inst = 0x123450b7u32;
     group.bench_with_input(
         BenchmarkId::new("U-type", "LUI"),
         &u_type_inst,
@@ -53,7 +53,7 @@ fn decode_single_instruction(c: &mut Criterion) {
     );
 
     // J-type: JAL x1, 2048
-    let j_type_inst = 0b0_0000000001_0_00000000_00001_1101111u32;
+    let j_type_inst = 0b0_0000000000_1_00000000_00001_1101111u32;
     group.bench_with_input(
         BenchmarkId::new("J-type", "JAL"),
         &j_type_inst,
@@ -72,8 +72,8 @@ fn decode_instruction_batch(c: &mut Criterion) {
         0b000001100100_00010_000_00001_0010011u32,  // ADDI
         0b0000000_00011_00010_010_01000_0100011u32, // SW
         0b0000000_00010_00001_000_10000_1100011u32, // BEQ
-        0x12345037u32,                              // LUI
-        0b0_0000000001_0_00000000_00001_1101111u32, // JAL
+        0x123450b7u32,                              // LUI x1, 0x12345
+        0b0_0000000000_1_00000000_00001_1101111u32, // JAL x1, 2048
     ];
 
     c.bench_function("decode_batch_mixed", |b| {
@@ -99,8 +99,8 @@ fn decode_throughput(c: &mut Criterion) {
                 1 => 0b000001100100_00010_000_00001_0010011u32,  // ADDI
                 2 => 0b0000000_00011_00010_010_01000_0100011u32, // SW
                 3 => 0b0000000_00010_00001_000_10000_1100011u32, // BEQ
-                4 => 0x12345037u32,                              // LUI
-                _ => 0b0_0000000001_0_00000000_00001_1101111u32, // JAL
+                4 => 0x123450b7u32,                              // LUI x1, 0x12345
+                _ => 0b0_0000000000_1_00000000_00001_1101111u32, // JAL x1, 2048
             };
             instructions.push(inst);
         }

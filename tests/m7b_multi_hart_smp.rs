@@ -5,6 +5,8 @@
 //! `CLINT.msip` IPIs, racing `PLIC` claim/complete, `mtime` MMIO rebase with
 //! staggered `WFI` wakeups, and `MachineTurn::hart_id()`.
 
+mod shared_harness;
+
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -129,6 +131,8 @@ fn boot_regs_mhartid_and_fresh_reset_preserve_identity() {
     machine.try_drain().unwrap();
     let mut st2 = machine.inspect_hart(2).unwrap().hart;
     st2.regs[5] = 0xCAFE;
+    st2.csr = ruscv_sim::csr::CsrFile::new(99);
+    assert_eq!(st2.csr.read_as_machine(0xF14).unwrap(), 99);
     machine.set_hart_state_at(2, st2).unwrap();
     assert_eq!(machine.read_hart_csr(2, 0xF14).unwrap().unwrap(), 2);
 
@@ -762,169 +766,7 @@ fn four_hart_smp_elf_lr_sc_amo_spinlock_public_api() {
     assert_eq!(res.exit_code, 0, "4-hart SMP ELF failed: {:?}", res.error);
 }
 
-struct RbbDmiClient {
-    stream: std::net::TcpStream,
-    state: ruscv_sim::TapState,
-}
-
-impl RbbDmiClient {
-    fn connect(port: u16) -> Self {
-        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect RBB");
-        stream.set_nodelay(true).unwrap();
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-            .unwrap();
-        let mut client = Self {
-            stream,
-            state: ruscv_sim::TapState::TestLogicReset,
-        };
-        for _ in 0..5 {
-            client.clock(true, false, false);
-        }
-        client
-    }
-
-    fn exchange(&mut self, byte: u8) -> bool {
-        use std::io::{Read, Write};
-        self.stream.write_all(&[byte]).unwrap();
-        let mut reply = [0u8; 1];
-        self.stream.read_exact(&mut reply).unwrap();
-        reply[0] == b'1'
-    }
-
-    fn clock(&mut self, tms: bool, tdi: bool, read_tdo: bool) -> bool {
-        let base = b'0' | u8::from(tdi) | (u8::from(tms) << 1);
-        self.stream_write(base);
-        let tdo = if read_tdo { self.exchange(b'R') } else { false };
-        self.stream_write(base | 4);
-        self.state = Self::next_state(self.state, tms);
-        tdo
-    }
-
-    fn stream_write(&mut self, byte: u8) {
-        use std::io::Write;
-        self.stream.write_all(&[byte]).unwrap();
-    }
-
-    fn next_state(state: ruscv_sim::TapState, tms: bool) -> ruscv_sim::TapState {
-        use ruscv_sim::TapState::*;
-        match (state, tms) {
-            (TestLogicReset, false) => RunTestIdle,
-            (TestLogicReset, true) => TestLogicReset,
-            (RunTestIdle, false) => RunTestIdle,
-            (RunTestIdle, true) => SelectDrScan,
-            (SelectDrScan, false) => CaptureDr,
-            (SelectDrScan, true) => SelectIrScan,
-            (CaptureDr, false) => ShiftDr,
-            (CaptureDr, true) => Exit1Dr,
-            (ShiftDr, false) => ShiftDr,
-            (ShiftDr, true) => Exit1Dr,
-            (Exit1Dr, false) => PauseDr,
-            (Exit1Dr, true) => UpdateDr,
-            (PauseDr, false) => PauseDr,
-            (PauseDr, true) => Exit2Dr,
-            (Exit2Dr, false) => ShiftDr,
-            (Exit2Dr, true) => UpdateDr,
-            (UpdateDr, false) => RunTestIdle,
-            (UpdateDr, true) => SelectDrScan,
-            (SelectIrScan, false) => CaptureIr,
-            (SelectIrScan, true) => TestLogicReset,
-            (CaptureIr, false) => ShiftIr,
-            (CaptureIr, true) => Exit1Ir,
-            (ShiftIr, false) => ShiftIr,
-            (ShiftIr, true) => Exit1Ir,
-            (Exit1Ir, false) => PauseIr,
-            (Exit1Ir, true) => UpdateIr,
-            (PauseIr, false) => PauseIr,
-            (PauseIr, true) => Exit2Ir,
-            (Exit2Ir, false) => ShiftIr,
-            (Exit2Ir, true) => UpdateIr,
-            (UpdateIr, false) => RunTestIdle,
-            (UpdateIr, true) => SelectDrScan,
-        }
-    }
-
-    fn goto(&mut self, target: ruscv_sim::TapState) {
-        if self.state == target {
-            return;
-        }
-        let mut seen = [false; 16];
-        let mut parent: [Option<(ruscv_sim::TapState, bool)>; 16] = [None; 16];
-        let mut queue = std::collections::VecDeque::new();
-        queue.push_back(self.state);
-        seen[self.state as usize] = true;
-        while let Some(st) = queue.pop_front() {
-            for tms in [false, true] {
-                let nxt = Self::next_state(st, tms);
-                if seen[nxt as usize] {
-                    continue;
-                }
-                seen[nxt as usize] = true;
-                parent[nxt as usize] = Some((st, tms));
-                if nxt == target {
-                    let mut steps = Vec::new();
-                    let mut cur = target;
-                    while cur != self.state {
-                        let (prev, bit) = parent[cur as usize].unwrap();
-                        steps.push(bit);
-                        cur = prev;
-                    }
-                    steps.reverse();
-                    for bit in steps {
-                        self.clock(bit, false, false);
-                    }
-                    return;
-                }
-                queue.push_back(nxt);
-            }
-        }
-    }
-
-    fn shift(&mut self, tdi: u64, bits: usize) -> u64 {
-        let mut out = 0u64;
-        for bit in 0..bits {
-            let tms = bit + 1 == bits;
-            if self.clock(tms, (tdi >> bit) & 1 != 0, true) {
-                out |= 1u64 << bit;
-            }
-        }
-        self.clock(true, false, false);
-        self.clock(false, false, false);
-        out
-    }
-
-    fn dmi_req(addr: u8, data: u32, op: u64) -> u64 {
-        (u64::from(addr) << 34) | (u64::from(data) << 2) | (op & 3)
-    }
-
-    fn dmi_write(&mut self, addr: u8, value: u32) {
-        self.goto(ruscv_sim::TapState::ShiftIr);
-        let _ = self.shift(0x11, 5); // IR_DMI
-        self.goto(ruscv_sim::TapState::ShiftDr);
-        let _ = self.shift(Self::dmi_req(addr, value, 2), 41);
-        self.goto(ruscv_sim::TapState::ShiftDr);
-        let status = self.shift(Self::dmi_req(addr, 0, 0), 41);
-        assert_eq!(status & 3, 0, "DMI write {addr:#x} failed: {status:#x}");
-    }
-
-    fn dmi_write_no_poll(&mut self, addr: u8, value: u32) {
-        self.goto(ruscv_sim::TapState::ShiftIr);
-        let _ = self.shift(0x11, 5); // IR_DMI
-        self.goto(ruscv_sim::TapState::ShiftDr);
-        let _ = self.shift(Self::dmi_req(addr, value, 2), 41);
-    }
-
-    fn dmi_read(&mut self, addr: u8) -> u32 {
-        self.goto(ruscv_sim::TapState::ShiftIr);
-        let _ = self.shift(0x11, 5); // IR_DMI
-        self.goto(ruscv_sim::TapState::ShiftDr);
-        let _ = self.shift(Self::dmi_req(addr, 0, 1), 41);
-        self.goto(ruscv_sim::TapState::ShiftDr);
-        let resp = self.shift(Self::dmi_req(addr, 0, 0), 41);
-        assert_eq!(resp & 3, 0, "DMI read {addr:#x} failed: {resp:#x}");
-        ((resp >> 2) & 0xFFFF_FFFF) as u32
-    }
-}
+type RbbDmiClient = shared_harness::rbb::Client<shared_harness::rbb::TcpLink>;
 
 #[test]
 fn multi_hart_debugger_sba_with_halted_and_running_harts() {
@@ -999,7 +841,7 @@ fn multi_hart_debugger_sba_with_halted_and_running_harts() {
     const SBACCESS_WORD: u32 = 2 << 17;
     const SBREADONADDR: u32 = 1 << 20;
 
-    let mut client = RbbDmiClient::connect(port);
+    let mut client = RbbDmiClient::connect_tlr(port);
     // Activate DM with hart 0 selected and haltreq asserted.
     client.dmi_write(DMCONTROL, 0x8000_0001);
     let wait_start = std::time::Instant::now();

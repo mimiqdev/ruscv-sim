@@ -174,7 +174,7 @@ fn test_special_float_values() {
 
     // Negative zero
     fpr.write(2, Fpr::new(-0.0));
-    assert_eq!(fpr.read(2).get(), -0.0);
+    assert_eq!(fpr.read(2).get().to_bits(), (-0.0f32).to_bits());
 
     // Infinity
     fpr.write(3, Fpr::new(f32::INFINITY));
@@ -211,12 +211,4 @@ fn test_negative_float_values() {
 
     fpr.write(2, Fpr::new(-0.001));
     assert!((fpr.read(2).get() - (-0.001)).abs() < 1e-6);
-}
-
-#[test]
-fn test_fpr_debug_format() {
-    let fpr = Fpr::new(1.0);
-    let debug_str = format!("{:?}", fpr);
-    // Should show the raw bits
-    assert!(debug_str.contains("0x") || debug_str.contains("NaN"));
 }

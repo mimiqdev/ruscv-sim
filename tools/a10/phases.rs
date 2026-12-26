@@ -181,7 +181,7 @@ impl ScopeAudit {
                 ("end_to_end", _) => &[Op::NativeCall, Op::UartFlush],
                 _ => &[],
             };
-            if sequence.get(self.progress) != Some(&op) {
+            if sequence.get(self.progress) != Some(&op) && self.violation.is_none() {
                 self.violation = Some("ordered phase scope mismatch".into());
             }
             self.progress += 1;
@@ -194,11 +194,11 @@ impl ScopeAudit {
                 ("end_to_end", _) => 2,
                 _ => usize::MAX,
             };
-            if self.progress < required {
+            if self.progress < required && self.violation.is_none() {
                 self.violation = Some("required phase operation/destruction omitted".into());
             }
         }
-        if !allowed {
+        if !allowed && self.violation.is_none() {
             self.violation = Some(format!(
                 "scope contamination {}/{}/{}: {op:?}",
                 self.route, self.phase, self.mode
@@ -212,7 +212,7 @@ impl ScopeAudit {
             Op::Stop => self.active = false,
             Op::Step => {
                 self.progress += 1;
-                if self.receipt {
+                if self.receipt && self.violation.is_none() {
                     self.violation = Some("unconsumed receipt before next turn".into());
                 }
                 self.receipt = true;
@@ -220,7 +220,7 @@ impl ScopeAudit {
             }
             Op::Deliver => self.delivered = true,
             Op::Consume => {
-                if !self.receipt || !self.delivered {
+                if (!self.receipt || !self.delivered) && self.violation.is_none() {
                     self.violation =
                         Some("receipt consumed before required synchronous delivery".into());
                 }
@@ -256,7 +256,7 @@ impl<C: Clock> Meter<'_, C> {
     }
     fn stop(&mut self, start_ns: u64, origin: &str) -> Interval {
         let stop_ns = self.clock.now_ns();
-        if stop_ns < start_ns {
+        if stop_ns < start_ns && self.audit.violation.is_none() {
             self.audit.violation = Some("nonmonotonic clock".into());
         }
         self.event(Op::Stop);
@@ -1232,5 +1232,103 @@ mod image_cache_tests {
             assert_eq!(cache.observed_hash(&changed), digest::sha256(&changed));
             assert_eq!(cache.observed_hash(&original), hash);
         }
+    }
+
+    #[test]
+    fn scope_audit_and_meter_preserve_first_violation() {
+        // 1. Ordered-phase guard: prior `!allowed` violation from nested Start
+        //    must not be overwritten by an out-of-sequence op.
+        let mut ordered = ScopeAudit::new("execute_only", "flat", "off");
+        ordered.event(Op::Start);
+        ordered.event(Op::Start);
+        assert_eq!(
+            ordered.violation.as_deref(),
+            Some("scope contamination flat/execute_only/off: Start")
+        );
+        ordered.event(Op::Validate);
+        assert_eq!(
+            ordered.violation.as_deref(),
+            Some("scope contamination flat/execute_only/off: Start")
+        );
+
+        // 2. `!allowed` and premature `Op::Stop` guards: prior ordered-phase
+        //    violation must survive both a disallowed op and an early Stop.
+        let mut stop_audit = ScopeAudit::new("end_to_end", "flat", "off");
+        stop_audit.event(Op::Start);
+        stop_audit.event(Op::FlatRun);
+        assert_eq!(
+            stop_audit.violation.as_deref(),
+            Some("ordered phase scope mismatch")
+        );
+        stop_audit.event(Op::Validate);
+        assert_eq!(
+            stop_audit.violation.as_deref(),
+            Some("ordered phase scope mismatch")
+        );
+        stop_audit.event(Op::Stop);
+        assert_eq!(
+            stop_audit.check().unwrap_err(),
+            "ordered phase scope mismatch"
+        );
+
+        // 3. `Op::Step` unconsumed-receipt guard: prior `!allowed` violation
+        //    must survive a second Step while a receipt is unconsumed.
+        let mut step_audit = ScopeAudit::new("execute_only", "machine-native", "facts");
+        step_audit.event(Op::Start);
+        step_audit.event(Op::Validate);
+        assert_eq!(
+            step_audit.violation.as_deref(),
+            Some("scope contamination machine-native/execute_only/facts: Validate")
+        );
+        step_audit.event(Op::Step);
+        step_audit.event(Op::Step);
+        assert_eq!(
+            step_audit.violation.as_deref(),
+            Some("scope contamination machine-native/execute_only/facts: Validate")
+        );
+
+        // 4. `Op::Consume` delivery guard: prior unconsumed-receipt violation
+        //    must survive Consume before Deliver.
+        let mut consume_audit = ScopeAudit::new("execute_only", "machine-native", "facts");
+        consume_audit.event(Op::Start);
+        consume_audit.event(Op::Step);
+        consume_audit.event(Op::Step);
+        assert_eq!(
+            consume_audit.violation.as_deref(),
+            Some("unconsumed receipt before next turn")
+        );
+        consume_audit.event(Op::Consume);
+        assert_eq!(
+            consume_audit.violation.as_deref(),
+            Some("unconsumed receipt before next turn")
+        );
+
+        // 5. `Meter::stop` nonmonotonic-clock guard: prior ordered-phase
+        //    violation must survive a backwards clock on Stop.
+        struct BackwardsClock(u64);
+        impl Clock for BackwardsClock {
+            fn now_ns(&mut self) -> u64 {
+                self.0
+            }
+            fn event(&mut self, _: Op) {}
+        }
+        let mut clock = BackwardsClock(5);
+        let mut meter = Meter {
+            clock: &mut clock,
+            audit: ScopeAudit::new("execute_only", "flat", "off"),
+            ops: Vec::new(),
+        };
+        let start = meter.start();
+        meter.event(Op::Validate);
+        assert_eq!(
+            meter.audit.violation.as_deref(),
+            Some("ordered phase scope mismatch")
+        );
+        meter.clock.0 = 1;
+        let _ = meter.stop(start, "test");
+        assert_eq!(
+            meter.audit.check().unwrap_err(),
+            "ordered phase scope mismatch"
+        );
     }
 }

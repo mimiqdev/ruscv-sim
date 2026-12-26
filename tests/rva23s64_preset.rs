@@ -1,7 +1,8 @@
 #![allow(dead_code)]
 mod common;
+mod shared_harness;
 
-use common::public_elf::{self as elf, addi, lui, ori, sd, slli, BASE, TOHOST};
+use common::public_elf::{self as elf, addi, sd, BASE, TOHOST};
 use ruscv_sim::core::CoreState;
 use ruscv_sim::csr::{
     envcfg, hstatus, hypervisor, machine, mhpmevent, mstatus, stateen, supervisor, virtualization,
@@ -18,6 +19,7 @@ use ruscv_sim::isa::{IsaProfile, MaxPagingMode, PmpEntries};
 use ruscv_sim::machine::{Machine, MachineConfig, PlatformKind};
 use ruscv_sim::mmu::pte::flags;
 use ruscv_sim::{Transport, ZeroDelayRam};
+use shared_harness::rv_asm::{patch_fail_branches, push_li64};
 use std::process::Command;
 use std::sync::Arc;
 
@@ -250,44 +252,6 @@ fn fmv_x_w(rd: u8, rs1: u8) -> u32 {
     (0b1110000 << 25) | (u32::from(rs1) << 15) | (u32::from(rd) << 7) | 0x53
 }
 
-fn push_li64(code: &mut Vec<u32>, rd: u8, val: u64) {
-    let lo12 = (val as i64) << 52 >> 52;
-    let hi = val.wrapping_sub(lo12 as u64);
-    let hi32 = (hi >> 32) as u32;
-    let mid20 = ((hi >> 12) & 0xf_ffff) as u32;
-    let hi_lo12 = ((hi >> 20) << 20) >> 52;
-    let _ = hi_lo12;
-    if hi == 0 {
-        code.push(addi(rd, 0, lo12 as i32));
-        return;
-    }
-    if ((val as i64) << 32 >> 32) as u64 == val {
-        let upper = ((val.wrapping_sub(lo12 as u64) >> 12) & 0xf_ffff) as u32;
-        code.push(lui(rd, upper));
-        if lo12 != 0 {
-            code.push(addi(rd, rd, lo12 as i32));
-        }
-        return;
-    }
-    let _ = (hi32, mid20);
-    // Load arbitrary 64-bit constant cleanly via 11-bit chunks.
-    let top20 = ((val >> 44) & 0xf_ffff) as u32;
-    code.push(lui(rd, top20));
-    code.push(srli(rd, rd, 12));
-    for shift in [33, 22, 11] {
-        let chunk = ((val >> shift) & 0x7ff) as i32;
-        code.push(slli(rd, rd, 11));
-        if chunk != 0 {
-            code.push(ori(rd, rd, chunk));
-        }
-    }
-    let tail = (val & 0x7ff) as i32;
-    code.push(slli(rd, rd, 11));
-    if tail != 0 {
-        code.push(ori(rd, rd, tail));
-    }
-}
-
 fn push_halt_tohost(code: &mut Vec<u32>, payload: u64) {
     push_li64(code, 30, TOHOST);
     push_li64(code, 31, payload);
@@ -295,27 +259,9 @@ fn push_halt_tohost(code: &mut Vec<u32>, payload: u64) {
     code.push(jal(0, 0));
 }
 
-const FAIL_BRANCH_PLACEHOLDER: u32 = 0xDEAD_1063;
-
 fn push_fail_if_ne(code: &mut Vec<u32>, rs1: u8, rs2: u8) {
-    let _ = FAIL_BRANCH_PLACEHOLDER;
-    // Tag unresolved bne with rd-less placeholder by marking bits [11:7] = 0 and using bne(..., 0).
+    // Unresolved bne rs1, rs2, 0 patched by `patch_fail_branches`.
     code.push(bne(rs1, rs2, 0));
-}
-
-fn patch_fail_branches(code: &mut [u32], fail_idx: usize) {
-    for (idx, word) in code.iter_mut().enumerate() {
-        if idx < fail_idx
-            && (*word & 0x7fff) == 0x1063
-            && (*word >> 25) == 0
-            && ((*word >> 7) & 0x1f) == 0
-        {
-            let off = ((fail_idx as isize - idx as isize) * 4) as i32;
-            let rs1 = ((*word >> 15) & 0x1f) as u8;
-            let rs2 = ((*word >> 20) & 0x1f) as u8;
-            *word = bne(rs1, rs2, off);
-        }
-    }
 }
 
 #[test]
@@ -1422,42 +1368,51 @@ fn rva23s64_cross_isa_set_hart_state_sanitization() {
     src_cfg.isa = IsaProfile::Rva23S64;
     let src_machine = Machine::new(src_cfg);
     src_machine.install(image.clone()).unwrap();
-    let _ = src_machine
+    src_machine
         .write_csr_as_machine(supervisor::SATP, (10u64 << 60) | 0x10)
+        .unwrap()
         .unwrap();
-    let _ = src_machine
+    src_machine
         .write_csr_as_machine(virtualization::VSATP, (10u64 << 60) | 0x20)
+        .unwrap()
         .unwrap();
-    let _ = src_machine
+    src_machine
         .write_csr_as_machine(hypervisor::HGATP, (10u64 << 60) | (5u64 << 44) | 0x30)
+        .unwrap()
         .unwrap();
-    let _ = src_machine
+    src_machine
         .write_csr_as_machine(
             machine::MENVCFG,
             (2u64 << envcfg::PMM_SHIFT) | envcfg::PBMTE | envcfg::ADUE,
         )
+        .unwrap()
         .unwrap();
     src_machine
         .write_csr_as_machine(hypervisor::HENVCFG, envcfg::ADUE)
         .unwrap()
         .unwrap();
-    let _ = src_machine
+    src_machine
         .write_csr_as_machine(machine::MSTATEEN0, stateen::SE0 | stateen::ENVCFG)
+        .unwrap()
         .unwrap();
-    let _ = src_machine
+    src_machine
         .write_csr_as_machine(hypervisor::HSTATEEN0, stateen::ENVCFG)
+        .unwrap()
         .unwrap();
-    let _ = src_machine
+    src_machine
         .write_csr_as_machine(machine::PMPADDR0, 0x1234)
+        .unwrap()
         .unwrap();
-    let _ = src_machine
+    src_machine
         .write_csr_as_machine(machine::MHPMEVENT3, 1 | mhpmevent::VSINH | mhpmevent::VUINH)
+        .unwrap()
         .unwrap();
-    let _ = src_machine
+    src_machine
         .write_csr_as_machine(
             machine::MSTATUS,
             mstatus::MPV | mstatus::GVA | mstatus::VS_DIRTY,
         )
+        .unwrap()
         .unwrap();
     let mut imported: CoreState = src_machine.inspect().unwrap().hart;
     for csr in [machine::MENVCFG, hypervisor::HENVCFG] {
@@ -1509,6 +1464,19 @@ fn rva23s64_cross_isa_set_hart_state_sanitization() {
         0
     );
     assert_eq!(after_u64.csr.read_as_machine(machine::PMPADDR0).unwrap(), 0);
+    assert!(!after_u64.csr.ssstateen());
+    assert!(!after_u64.csr.sscofpmf());
+    assert_eq!(
+        after_u64
+            .csr
+            .read_as_machine(machine::MSTATEEN0)
+            .unwrap_err(),
+        ruscv_sim::csr::CsrError::InvalidAddress(machine::MSTATEEN0)
+    );
+    assert_eq!(
+        after_u64.csr.read_as_machine(machine::MHPMEVENT3).unwrap(),
+        0
+    );
 
     // 2. Import onto Rv64imafdc: strips everything including VS, PMM, and Sv57 satp -> Bare.
     let imafdc_machine = Machine::new(MachineConfig::new(PlatformKind::Native));
@@ -1560,6 +1528,23 @@ fn rva23s64_cross_isa_set_hart_state_sanitization() {
     assert_eq!(
         after_down.csr.read_as_machine(machine::PMPADDR0).unwrap(),
         0x1234
+    );
+    assert!(after_down.csr.ssstateen());
+    assert!(after_down.csr.sscofpmf());
+    assert_eq!(
+        after_down.csr.read_as_machine(machine::MSTATEEN0).unwrap(),
+        stateen::SE0 | stateen::ENVCFG
+    );
+    assert_eq!(
+        after_down
+            .csr
+            .read_as_machine(hypervisor::HSTATEEN0)
+            .unwrap(),
+        stateen::ENVCFG
+    );
+    assert_eq!(
+        after_down.csr.read_as_machine(machine::MHPMEVENT3).unwrap(),
+        1 | mhpmevent::VSINH | mhpmevent::VUINH
     );
 }
 

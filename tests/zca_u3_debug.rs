@@ -11,6 +11,8 @@
 //! profile is exercised by those suites and pinned by the controls in
 //! this file.
 
+mod shared_harness;
+
 use ruscv_sim::core::{DebugCause, RiscvCore, StepOutcome};
 use ruscv_sim::csr::machine;
 use ruscv_sim::executor::{SystemBus, SYSTEM_BUS_UART_BASE};
@@ -598,8 +600,8 @@ fn flat_dmdriven_parcel_stream_and_misa_read() {
     port.dmi_write(PROGBUF0 + 1, word((addi9 >> 16) as u16, C_NOP))
         .unwrap();
     port.dmi_write(COMMAND, 3 << 20 | 1 << 18).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    let abstractcs = port.dmi_read(ABSTRACTCS).unwrap();
+    let abstractcs =
+        shared_harness::debug_flat::wait_abstract_idle(&port, std::time::Duration::from_secs(10));
     assert_eq!((abstractcs >> 8) & 0b111, 0, "buffer stream errored");
     assert_eq!(abstractcs & (1 << 12), 0, "still busy after the EBREAK");
     assert_eq!(port_reg(&port, 0x1009), 6, "the parcel stream ran");

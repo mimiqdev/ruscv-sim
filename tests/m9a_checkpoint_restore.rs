@@ -1185,6 +1185,13 @@ fn checkpoint_restore_with_virtio_file_backend_needs_no_host_file() {
             .as_nanos()
     );
     let path = std::env::temp_dir().join(unique);
+    struct TempFileGuard(std::path::PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _guard = TempFileGuard(path.clone());
     let mut disk = vec![0u8; 8192];
     disk[0] = 0x11;
     disk[4095] = 0x22;

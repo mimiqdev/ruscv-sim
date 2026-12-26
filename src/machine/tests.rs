@@ -6420,7 +6420,7 @@ fn a_second_compositions_reset_on_a_shared_target_removes_the_first_regions() {
 
 #[test]
 fn a_reservation_retained_across_a_failed_build_matches_with_direct_memory_on_and_off() {
-    let code = [lr_d(3, 1), sc_d(4, 0, 1)];
+    let code = [lr_d(3, 1), sc_d(4, 2, 1)];
     let reserved = 0x1111_2222_3333_4444u64;
     let run = |direct_mem: bool| {
         let target = DirectMemTarget::new(elf::BASE, 0x4000);

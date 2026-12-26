@@ -414,7 +414,7 @@ fn aplic_msi_delivery_trace_ordering_uart_and_dropped() {
     );
 
     // Dropped MSI: misprogrammed base points at RAM; pending cleared, no RAM write.
-    machine.write_mem(0x2000, &[0xAAu8; 8]).unwrap();
+    machine.write_mem(0, &[0xAAu8; 8]).unwrap();
     configure_valid_msi(&machine, 0x0008_0000, 2 << 12, 0x0002_8000, 3 << 20);
     write_word(&machine, ROOT_BASE + target_off(4), msi_target(0, 0, 7)).unwrap();
     sink.take();
@@ -426,7 +426,7 @@ fn aplic_msi_delivery_trace_ordering_uart_and_dropped() {
         MmioTraceResult::Fault(PhysicalTargetRejectionReason::Unmapped)
     );
     assert_eq!(records[0].paddr, 0x8000_0000);
-    assert_eq!(machine.read_mem(0x2000, 8).unwrap(), vec![0xAAu8; 8]);
+    assert_eq!(machine.read_mem(0, 8).unwrap(), vec![0xAAu8; 8]);
     assert_eq!(
         read_word(&machine, ROOT_BASE + SETIP).unwrap() & (1 << 4),
         0

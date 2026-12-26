@@ -7,6 +7,7 @@
 #[path = "common/public_elf.rs"]
 #[allow(dead_code)]
 mod public_elf;
+mod shared_harness;
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use ruscv_sim::core::RiscvCore;
@@ -14,7 +15,7 @@ use ruscv_sim::memory::{MemoryInterface, SimpleMemory};
 use ruscv_sim::{
     DebugModule, DmiBus, DmiFault, JtagDtm, RemoteBitbangConfig, RiscVSimulator, TapState,
 };
-use std::io::{Read, Write};
+use shared_harness::rbb::{Client, Link, TcpLink};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc;
@@ -88,20 +89,6 @@ struct MemoryLink {
     bus: ModuleBus,
 }
 
-struct TcpLink {
-    stream: TcpStream,
-}
-
-trait Link {
-    fn exchange(&mut self, byte: u8) -> Option<u8>;
-    fn tap_state(&self) -> Option<TapState> {
-        None
-    }
-    fn latched_ir(&self) -> Option<u8> {
-        None
-    }
-}
-
 impl Link for MemoryLink {
     fn exchange(&mut self, byte: u8) -> Option<u8> {
         self.tap
@@ -119,278 +106,26 @@ impl Link for MemoryLink {
     }
 }
 
-impl Link for TcpLink {
-    fn exchange(&mut self, byte: u8) -> Option<u8> {
-        self.stream
-            .write_all(&[byte])
-            .expect("write remote_bitbang command");
-        if byte != b'R' {
-            return None;
-        }
-        let mut response = [0_u8; 1];
-        self.stream.read_exact(&mut response).expect("read TDO");
-        Some(response[0])
-    }
-}
-
-struct Client<L> {
-    link: L,
-    state: TapState,
-}
-
-impl Client<MemoryLink> {
-    fn in_process() -> Self {
-        Self {
-            link: MemoryLink {
-                tap: JtagDtm::new(),
-                bus: ModuleBus::new(),
-            },
-            state: TapState::TestLogicReset,
-        }
-    }
-}
-
-impl Client<TcpLink> {
-    fn connect(port: u16) -> Self {
-        let mut stream = None;
-        let start = Instant::now();
-        while stream.is_none() {
-            match TcpStream::connect(("127.0.0.1", port)) {
-                Ok(connected) => stream = Some(connected),
-                Err(error) => {
-                    assert!(
-                        start.elapsed() < Duration::from_secs(5),
-                        "connect {port}: {error}"
-                    );
-                    thread::sleep(Duration::from_millis(1));
-                }
-            }
-        }
-        let stream = stream.expect("connected");
-        stream.set_nodelay(true).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        Self {
-            link: TcpLink { stream },
-            state: TapState::TestLogicReset,
-        }
-    }
-}
-
-impl<L: Link> Client<L> {
-    /// OpenOCD `remote_bitbang_write`: bit 0 is TDI, bit 1 is TMS, bit 2 is TCK.
-    fn clock(&mut self, tms: bool, tdi: bool, sample: bool) -> bool {
-        self.link.exchange(encode(false, tms, tdi));
-        let tdo = if sample {
-            match self.link.exchange(b'R') {
-                Some(b'1') => true,
-                Some(b'0') => false,
-                other => panic!("TDO response {other:?}"),
-            }
-        } else {
-            false
-        };
-        self.link.exchange(encode(true, tms, tdi));
-        self.state = next_state(self.state, tms);
-        if let Some(actual) = self.link.tap_state() {
-            assert_eq!(actual, self.state, "client and TAP diverged");
-        }
-        tdo
-    }
-
-    fn tlr(&mut self) {
-        for _ in 0..5 {
-            self.clock(true, false, false);
-        }
-        assert_eq!(self.state, TapState::TestLogicReset);
-    }
-
-    fn protocol_reset(&mut self) {
-        self.link.exchange(b'r');
-        self.state = TapState::TestLogicReset;
-        if let Some(actual) = self.link.tap_state() {
-            assert_eq!(actual, TapState::TestLogicReset);
-        }
-    }
-
-    fn goto(&mut self, target: TapState) {
-        for tms in path(self.state, target) {
-            self.clock(tms, false, false);
-        }
-        assert_eq!(self.state, target);
-    }
-
-    fn select_ir(&mut self, instruction: u8) {
-        self.goto(TapState::ShiftIr);
-        let _captured = self.shift_while(u64::from(instruction), 5);
-        self.exit_to_idle();
-    }
-
-    fn shift_dr(&mut self, tdi: u64, bits: usize) -> u64 {
-        self.goto(TapState::ShiftDr);
-        let value = self.shift_while(tdi, bits);
-        self.exit_to_idle();
-        value
-    }
-
-    fn shift_while(&mut self, tdi: u64, bits: usize) -> u64 {
-        let mut out = 0_u64;
-        for bit in 0..bits {
-            let tms = bit + 1 == bits;
-            let tdi_bit = (tdi >> bit) & 1 == 1;
-            if self.clock(tms, tdi_bit, true) {
-                out |= 1_u64 << bit;
-            }
-        }
-        out
-    }
-
-    fn exit_to_idle(&mut self) {
-        // The last shift clock already moved to Exit1. Update, then Idle.
-        // Update-DR/IR runs on the falling edge that leaves Update.
-        assert!(
-            matches!(self.state, TapState::Exit1Dr | TapState::Exit1Ir),
-            "scan ended in {:?}",
-            self.state
-        );
-        self.clock(true, false, false);
-        self.clock(false, false, false);
-        assert_eq!(self.state, TapState::RunTestIdle);
-    }
-
-    fn latched_ir(&self) -> u8 {
-        self.link
-            .latched_ir()
-            .expect("latched IR is visible on the in-process TAP")
-    }
-}
-
-fn encode(tck: bool, tms: bool, tdi: bool) -> u8 {
-    let mut byte = b'0';
-    if tdi {
-        byte |= 1;
-    }
-    if tms {
-        byte |= 2;
-    }
-    if tck {
-        byte |= 4;
-    }
-    byte
-}
-
-fn next_state(state: TapState, tms: bool) -> TapState {
-    use TapState::*;
-    match (state, tms) {
-        (TestLogicReset, false) => RunTestIdle,
-        (TestLogicReset, true) => TestLogicReset,
-        (RunTestIdle, false) => RunTestIdle,
-        (RunTestIdle, true) => SelectDrScan,
-        (SelectDrScan, false) => CaptureDr,
-        (SelectDrScan, true) => SelectIrScan,
-        (CaptureDr, false) => ShiftDr,
-        (CaptureDr, true) => Exit1Dr,
-        (ShiftDr, false) => ShiftDr,
-        (ShiftDr, true) => Exit1Dr,
-        (Exit1Dr, false) => PauseDr,
-        (Exit1Dr, true) => UpdateDr,
-        (PauseDr, false) => PauseDr,
-        (PauseDr, true) => Exit2Dr,
-        (Exit2Dr, false) => ShiftDr,
-        (Exit2Dr, true) => UpdateDr,
-        (UpdateDr, false) => RunTestIdle,
-        (UpdateDr, true) => SelectDrScan,
-        (SelectIrScan, false) => CaptureIr,
-        (SelectIrScan, true) => TestLogicReset,
-        (CaptureIr, false) => ShiftIr,
-        (CaptureIr, true) => Exit1Ir,
-        (ShiftIr, false) => ShiftIr,
-        (ShiftIr, true) => Exit1Ir,
-        (Exit1Ir, false) => PauseIr,
-        (Exit1Ir, true) => UpdateIr,
-        (PauseIr, false) => PauseIr,
-        (PauseIr, true) => Exit2Ir,
-        (Exit2Ir, false) => ShiftIr,
-        (Exit2Ir, true) => UpdateIr,
-        (UpdateIr, false) => RunTestIdle,
-        (UpdateIr, true) => SelectDrScan,
-    }
-}
-
-fn path(from: TapState, to: TapState) -> Vec<bool> {
-    if from == to {
-        return Vec::new();
-    }
-    let mut seen = [false; 16];
-    let mut parent: [Option<(u8, bool)>; 16] = [None; 16];
-    let mut queue = std::collections::VecDeque::new();
-    queue.push_back(from);
-    seen[from as usize] = true;
-    while let Some(state) = queue.pop_front() {
-        for tms in [false, true] {
-            let next = next_state(state, tms);
-            if seen[next as usize] {
-                continue;
-            }
-            seen[next as usize] = true;
-            parent[next as usize] = Some((state as u8, tms));
-            if next == to {
-                let mut steps = Vec::new();
-                let mut cursor = to;
-                while cursor != from {
-                    let (prev, tms) = parent[cursor as usize].expect("path parent");
-                    steps.push(tms);
-                    cursor = state_from(prev);
-                }
-                steps.reverse();
-                return steps;
-            }
-            queue.push_back(next);
-        }
-    }
-    unreachable!("TAP graph reaches every state");
-}
-
-fn state_from(value: u8) -> TapState {
-    match value {
-        0 => TapState::TestLogicReset,
-        1 => TapState::RunTestIdle,
-        2 => TapState::SelectDrScan,
-        3 => TapState::CaptureDr,
-        4 => TapState::ShiftDr,
-        5 => TapState::Exit1Dr,
-        6 => TapState::PauseDr,
-        7 => TapState::Exit2Dr,
-        8 => TapState::UpdateDr,
-        9 => TapState::SelectIrScan,
-        10 => TapState::CaptureIr,
-        11 => TapState::ShiftIr,
-        12 => TapState::Exit1Ir,
-        13 => TapState::PauseIr,
-        14 => TapState::Exit2Ir,
-        15 => TapState::UpdateIr,
-        _ => unreachable!("TAP state discriminant {value}"),
+fn in_process_client() -> Client<MemoryLink> {
+    Client {
+        link: MemoryLink {
+            tap: JtagDtm::new(),
+            bus: ModuleBus::new(),
+        },
+        state: TapState::TestLogicReset,
     }
 }
 
 fn dmi_request(addr: u64, data: u64, op: u64) -> u64 {
-    (addr << 34) | ((data & 0xffff_ffff) << 2) | (op & 0b11)
+    Client::<TcpLink>::dmi_req(addr as u8, data as u32, op)
 }
 
 fn dmi_write<L: Link>(client: &mut Client<L>, addr: u8, value: u32) {
-    client.select_ir(IR_DMI);
-    let _previous = client.shift_dr(dmi_request(u64::from(addr), u64::from(value), 2), 41);
-    let status = client.shift_dr(dmi_request(u64::from(addr), 0, 0), 41);
-    assert_eq!(status & 0b11, 0, "DMI write {addr:#x} op");
+    client.dmi_write(addr, value);
 }
 
 fn dmi_read<L: Link>(client: &mut Client<L>, addr: u8) -> u32 {
-    client.select_ir(IR_DMI);
-    let _previous = client.shift_dr(dmi_request(u64::from(addr), 0, 1), 41);
-    let response = client.shift_dr(dmi_request(u64::from(addr), 0, 0), 41);
-    assert_eq!(response & 0b11, 0, "DMI read {addr:#x} op");
-    ((response >> 2) & 0xffff_ffff) as u32
+    client.dmi_read(addr)
 }
 
 fn abstract_read<L: Link>(client: &mut Client<L>, regno: u32) -> u64 {
@@ -431,7 +166,7 @@ fn config(halted: bool) -> (RemoteBitbangConfig, Arc<AtomicU16>) {
 /// §7 item 4. After Test-Logic-Reset the DR scan is IDCODE, without an IR scan.
 #[test]
 fn bitbang_client_reads_idcode_after_test_logic_reset() {
-    let mut client = Client::in_process();
+    let mut client = in_process_client();
     client.select_ir(0x1f);
     client.tlr();
     assert_eq!(client.latched_ir(), IR_IDCODE);
@@ -442,7 +177,7 @@ fn bitbang_client_reads_idcode_after_test_logic_reset() {
 /// §7 item 4. An unimplemented IR, including `0x00` and `0x1f`, selects BYPASS.
 #[test]
 fn unimplemented_ir_selects_bypass() {
-    let mut client = Client::in_process();
+    let mut client = in_process_client();
     for instruction in [0x00_u8, 0x02, 0x1f] {
         client.select_ir(instruction);
         // Bypass is one bit and captures 0, so the second TDO bit is the first TDI.
@@ -457,7 +192,7 @@ fn unimplemented_ir_selects_bypass() {
 /// §7 item 4. `dtmcs.version` is 1 and `dtmcs.abits` is 7.
 #[test]
 fn dtmcs_reports_version_1_and_abits_7() {
-    let mut client = Client::in_process();
+    let mut client = in_process_client();
     client.select_ir(IR_DTMCS);
     let dtmcs = client.shift_dr(0, 32) as u32;
     assert_eq!(dtmcs & 0xf, 1, "dtmcs.version {dtmcs:#x}");
@@ -469,7 +204,7 @@ fn dtmcs_reports_version_1_and_abits_7() {
 /// §7 item 4. A DMI read of `dmstatus` reports version 3.
 #[test]
 fn dmi_read_returns_dmstatus_version_3() {
-    let mut client = Client::in_process();
+    let mut client = in_process_client();
     dmi_write(&mut client, DMCONTROL, DMACTIVE);
     let dmstatus = dmi_read(&mut client, DMSTATUS);
     assert_eq!(dmstatus & 0xf, 3, "dmstatus.version {dmstatus:#x}");
@@ -485,7 +220,7 @@ fn dmi_read_returns_dmstatus_version_3() {
 /// send `op` 3.
 #[test]
 fn dmireset_clears_a_sticky_dmi_error() {
-    let mut client = Client::in_process();
+    let mut client = in_process_client();
     client.select_ir(IR_DMI);
     let _ignored = client.shift_dr(dmi_request(0, 0, 3), 41);
     let sticky = client.shift_dr(dmi_request(u64::from(DMSTATUS), 0, 1), 41);
@@ -513,7 +248,7 @@ fn dmireset_clears_a_sticky_dmi_error() {
 /// instruction in the IR fails this test.
 #[test]
 fn reset_selects_idcode_instead_of_the_previous_instruction() {
-    let mut client = Client::in_process();
+    let mut client = in_process_client();
     client.select_ir(IR_DTMCS);
     assert_eq!(client.latched_ir(), IR_DTMCS);
     client.protocol_reset();

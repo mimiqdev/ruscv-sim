@@ -225,7 +225,7 @@ fn version_discovery_reads_dmstatus_version_3() {
     assert_eq!(control & 1, 1, "dmactive");
     assert_eq!(hartsel_of(control), hartsel);
     assert_eq!(
-        control & !(hartsel_field(0x3ff) | DMACTIVE),
+        control & !(hartsel_field(0x000f_ffff) | DMACTIVE),
         0,
         "discovery clears haltreq, resumereq, and ndmreset"
     );

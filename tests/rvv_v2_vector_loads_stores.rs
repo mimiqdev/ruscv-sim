@@ -666,6 +666,9 @@ fn indexed_unordered_ordered_mixed_eew_and_ordered_overlap_store() {
         for (i, &idx) in [8u16, 16, 24, 32, 40, 48].iter().enumerate() {
             m.write_half((0x1900 + i * 2) as u64, idx).unwrap();
         }
+        for (i, &idx) in [12u16, 0, 28, 8].iter().enumerate() {
+            m.write_half((0x1A00 + i * 2) as u64, idx).unwrap();
+        }
     }
     core.state_mut().regs[10] = 6;
     core.state_mut().regs[11] = RAM_BASE + 0x1000;
@@ -694,8 +697,17 @@ fn indexed_unordered_ordered_mixed_eew_and_ordered_overlap_store() {
             0xCAFE_0000 + idx
         );
     }
-    assert_eq!(m.read_word(0x2500).unwrap(), 0xCAFE_0000);
-    assert_eq!(m.read_word(0x2000).unwrap(), 0xCAFE_0000);
+    for (i, &dst_off) in [12u64, 0, 28, 8].iter().enumerate() {
+        let src_idx = [12u32, 4, 24, 0][i];
+        assert_eq!(
+            m.read_word(0x2500 + dst_off).unwrap(),
+            0xCAFE_0000 + src_idx
+        );
+        assert_eq!(
+            m.read_word(0x2000 + dst_off).unwrap(),
+            0xCAFE_0000 + src_idx
+        );
+    }
 }
 
 #[test]

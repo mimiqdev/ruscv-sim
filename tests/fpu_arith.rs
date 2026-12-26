@@ -196,16 +196,16 @@ fn reference_vectors_match_the_core() {
             break;
         }
     }
-    assert_eq!(rows, expected_rows, "vector file contains unprocessed rows");
-    assert!(
-        rows > 10_000,
-        "reference vector file looks truncated: {rows} rows"
-    );
     assert!(
         failures.is_empty(),
         "{} reference mismatches (first {}):\n{}",
         failures.len(),
         failures.len(),
         failures.join("\n")
+    );
+    assert_eq!(rows, expected_rows, "vector file contains unprocessed rows");
+    assert!(
+        rows > 10_000,
+        "reference vector file looks truncated: {rows} rows"
     );
 }

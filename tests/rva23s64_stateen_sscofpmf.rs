@@ -1,7 +1,8 @@
 #![allow(dead_code)]
 mod common;
+mod shared_harness;
 
-use common::public_elf::{self as elf, addi, lui, ori, sd, slli, BASE, TOHOST};
+use common::public_elf::{self as elf, addi, sd, BASE, TOHOST};
 use ruscv_sim::csr::{machine, mhpmevent, mstatus, stateen, supervisor, unprivileged, LCOFI_BIT};
 use ruscv_sim::elf::LoadImage;
 use ruscv_sim::executor::load_and_run_image_with_config_and_rx;
@@ -16,6 +17,7 @@ use ruscv_sim::isa::{IsaProfile, MaxPagingMode, PmpEntries};
 use ruscv_sim::machine::{Machine, MachineConfig, MachineError, PlatformKind};
 use ruscv_sim::memory::SimpleMemory;
 use ruscv_sim::{RiscVSimulator, RiscvCore};
+use shared_harness::rv_asm::push_li64;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
@@ -93,36 +95,6 @@ fn fence() -> u32 {
 
 fn nop() -> u32 {
     0x0000_0013
-}
-
-fn push_li64(code: &mut Vec<u32>, rd: u8, val: u64) {
-    let sval = val as i64;
-    if (-2048..=2047).contains(&sval) {
-        code.push(addi(rd, 0, sval as i32));
-        return;
-    }
-    if i64::from(val as i32) == sval {
-        let lo32 = val as i32;
-        let hi20 = ((lo32.wrapping_add(0x800) >> 12) as u32) & 0xfffff;
-        let lo12 = (lo32 << 20) >> 20;
-        code.push(lui(rd, hi20));
-        if lo12 != 0 {
-            code.push(addi(rd, rd, lo12));
-        }
-        return;
-    }
-    let hi32 = (val >> 32) as u32;
-    let hi20 = (hi32.wrapping_add(0x800) >> 12) & 0xfffff;
-    let lo12 = ((hi32 as i32) << 20) >> 20;
-    code.push(lui(rd, hi20));
-    code.push(addi(rd, rd, lo12));
-    let lo32 = val as u32;
-    code.push(slli(rd, rd, 11));
-    code.push(ori(rd, rd, ((lo32 >> 21) & 0x7ff) as i32));
-    code.push(slli(rd, rd, 11));
-    code.push(ori(rd, rd, ((lo32 >> 10) & 0x7ff) as i32));
-    code.push(slli(rd, rd, 10));
-    code.push(ori(rd, rd, (lo32 & 0x3ff) as i32));
 }
 
 fn push_halt_tohost(code: &mut Vec<u32>, payload: u64) {
