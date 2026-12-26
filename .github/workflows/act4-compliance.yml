@@ -73,7 +73,7 @@ jobs:
         run: python3 -m unittest discover -s scripts/act4 -v
 
       - name: Build release binary
-        run: cargo build --locked --release
+        run: cargo build --locked --release --bin ruscv-sim
 
       - name: Run ACT4 selection
         run: |
