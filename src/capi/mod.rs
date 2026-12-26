@@ -399,18 +399,44 @@ unsafe fn with_handle<T>(
     outcome
 }
 
-/// Runs one ABI call that needs an installed image.
+/// Records an early argument-validation diagnostic when `handle` is live,
+/// owned by the calling thread, idle, outside a callback, and unpoisoned.
+///
+/// Preserves argument-before-state status precedence while ensuring a valid
+/// handle does not keep showing a stale diagnostic from an earlier failure.
+unsafe fn record_argument_diagnostic(handle: *mut RuscvMachine, message: impl Into<String>) {
+    let Some(machine) = handle.as_ref() else {
+        return;
+    };
+    if in_callback() || std::thread::current().id() != machine.gate.creator {
+        return;
+    }
+    let Some(_active) = machine.gate.enter() else {
+        return;
+    };
+    if let Ok(mut state) = machine.lock() {
+        if !state.poisoned {
+            state.diagnostic = Some(message.into());
+        }
+    }
+}
+
+/// Runs one passive read-only ABI query that needs an installed image,
+/// without overwriting any stored diagnostic when the query fails (for example
+/// `Status::NoImage` after a failed initial `load_elf`).
 unsafe fn with_session<T>(
     handle: *mut RuscvMachine,
     body: impl FnOnce(&mut Session) -> Result<T, ApiError>,
 ) -> Result<T, ApiError> {
     with_handle(handle, |state| {
-        let session = state
-            .session
-            .as_mut()
-            .ok_or_else(|| ApiError::new(Status::NoImage, "no ELF image is installed"))?;
-        body(session)
-    })
+        let Some(session) = state.session.as_mut() else {
+            return Ok(Err(ApiError::new(
+                Status::NoImage,
+                "no ELF image is installed",
+            )));
+        };
+        Ok(body(session))
+    })?
 }
 
 /// Runs one mutating ABI call and reports it as an integer status code,
@@ -715,9 +741,15 @@ pub unsafe extern "C" fn ruscv_machine_attach_device(
     device: *const CDevice,
 ) -> i32 {
     if device.is_null() {
+        // SAFETY: forwarded caller guarantee; no state touched on null/foreign/busy/poisoned handles.
+        unsafe { record_argument_diagnostic(machine, "the device table pointer is null") };
         return Status::InvalidArgument as i32;
     }
     let Some(window) = c_device_window(window) else {
+        // SAFETY: forwarded caller guarantee; no state touched on null/foreign/busy/poisoned handles.
+        unsafe {
+            record_argument_diagnostic(machine, format!("unknown device window code {window}"))
+        };
         return Status::InvalidArgument as i32;
     };
     // SAFETY: the caller guarantees one readable table.
@@ -813,6 +845,8 @@ pub unsafe extern "C" fn ruscv_machine_run_grant(
     out: *mut CGrant,
 ) -> i32 {
     if out.is_null() {
+        // SAFETY: forwarded caller guarantee; no state touched on null/foreign/busy/poisoned handles.
+        unsafe { record_argument_diagnostic(machine, "the grant output pointer is null") };
         return Status::InvalidArgument as i32;
     }
     // SAFETY: the caller guarantees `out` is writable.

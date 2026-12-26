@@ -6496,6 +6496,12 @@ fn diagnostic_returns_negated_errors_preserves_latest_and_clears_on_success_or_r
         0,
     );
     let g1 = overflow.grant(0, 1_000 * TICK_FS, 1).unwrap();
+    // Seed a stale API diagnostic before the `Running -> Failed` error path.
+    assert_eq!(
+        overflow.grant(0, 1_000 * TICK_FS, 1).err(),
+        Some(Status::TimeAuthority as i32)
+    );
+    assert!(overflow.diagnostic().contains("earlier than"));
     overflow.target.set_delay(u64::MAX);
     overflow.target.set_host_elapsed(ELAPSED_HALF_TICK);
     assert_eq!(
@@ -6510,7 +6516,112 @@ fn diagnostic_returns_negated_errors_preserves_latest_and_clears_on_success_or_r
     );
     let combined = overflow.diagnostic();
     assert!(
-        combined.contains("overshoot") && combined.contains("committed time overflows"),
+        combined.contains("overshoot")
+            && combined.contains("committed time overflows")
+            && !combined.contains("earlier than"),
         "expected combined session diagnostic to stay intact, got: {combined}"
     );
+}
+
+#[test]
+fn argument_and_readonly_query_errors_preserve_diagnostic_contract() {
+    use super::ruscv_machine_htif_read_fromhost;
+
+    let (handle, _ram) = tlm_handle();
+    let missing = c_text(std::path::Path::new(
+        "/nonexistent/ruscv-sim-pr-b5-initial.elf",
+    ));
+    assert_eq!(
+        unsafe { ruscv_machine_load_elf(handle, missing.as_ptr()) },
+        Status::Io as i32
+    );
+    let initial_diag = handle_diagnostic(handle);
+    assert!(
+        initial_diag.contains("cannot read"),
+        "expected initial load diagnostic, got: {initial_diag}"
+    );
+
+    // Passive read-only queries failing with NoImage must preserve the
+    // original load diagnostic.
+    let mut facts = CBoundary::default();
+    assert_eq!(
+        unsafe { ruscv_machine_boundary(handle, &mut facts) },
+        Status::NoImage as i32
+    );
+    assert_eq!(handle_diagnostic(handle), initial_diag);
+
+    let mut result = CResult::default();
+    assert_eq!(
+        unsafe { ruscv_machine_result(handle, &mut result) },
+        Status::NoImage as i32
+    );
+    assert_eq!(handle_diagnostic(handle), initial_diag);
+
+    let mut fromhost = 0u64;
+    assert_eq!(
+        unsafe { ruscv_machine_htif_read_fromhost(handle, &mut fromhost) },
+        Status::NoImage as i32
+    );
+    assert_eq!(handle_diagnostic(handle), initial_diag);
+
+    // Early invalid-argument failures on mutating calls must replace a stale
+    // diagnostic on a valid handle while preserving status-code precedence.
+    let device = Box::new(TestDevice::new());
+    let table = device.table();
+    assert_eq!(
+        unsafe { ruscv_machine_attach_device(handle, device_window::UART, std::ptr::null()) },
+        Status::InvalidArgument as i32
+    );
+    let null_dev_diag = handle_diagnostic(handle);
+    assert!(
+        null_dev_diag.contains("device table pointer is null"),
+        "expected null device diagnostic, got: {null_dev_diag}"
+    );
+
+    assert_eq!(
+        unsafe { ruscv_machine_attach_device(handle, device_window::HTIF + 1, &table) },
+        Status::InvalidArgument as i32
+    );
+    let bad_win_diag = handle_diagnostic(handle);
+    assert!(
+        bad_win_diag.contains("unknown device window code"),
+        "expected unknown window diagnostic, got: {bad_win_diag}"
+    );
+
+    assert_eq!(
+        unsafe { ruscv_machine_run_grant(handle, 0, 100 * TICK_FS, 1, std::ptr::null_mut()) },
+        Status::InvalidArgument as i32
+    );
+    let null_out_diag = handle_diagnostic(handle);
+    assert!(
+        null_out_diag.contains("grant output pointer is null"),
+        "expected null grant output diagnostic, got: {null_out_diag}"
+    );
+
+    // A foreign-thread invalid-argument call keeps InvalidArgument precedence
+    // and leaves the creator handle's diagnostic untouched.
+    let addr = handle as usize;
+    let (attach_status, grant_status) = std::thread::spawn(move || unsafe {
+        (
+            ruscv_machine_attach_device(
+                addr as *mut RuscvMachine,
+                device_window::UART,
+                std::ptr::null(),
+            ),
+            ruscv_machine_run_grant(
+                addr as *mut RuscvMachine,
+                0,
+                100 * TICK_FS,
+                1,
+                std::ptr::null_mut(),
+            ),
+        )
+    })
+    .join()
+    .unwrap();
+    assert_eq!(attach_status, Status::InvalidArgument as i32);
+    assert_eq!(grant_status, Status::InvalidArgument as i32);
+    assert_eq!(handle_diagnostic(handle), null_out_diag);
+
+    unsafe { ruscv_machine_destroy(handle) };
 }

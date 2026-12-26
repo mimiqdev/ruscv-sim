@@ -1119,6 +1119,38 @@ static void diagnostic_contract_case(const char *guest)
     check(ruscv_machine_diagnostic(handle, NULL, 16) == -RUSCV_ERROR_INVALID_ARGUMENT,
           "diagnostic with NULL buffer and nonzero length returns negated error");
 
+    {
+        ruscv_boundary facts;
+        ruscv_result run;
+        uint64_t fh = 0;
+        char initial_diag[256];
+        int32_t initial_len;
+
+        check(ruscv_machine_load_elf(handle, "/nonexistent/ruscv-sim-pr-b5-initial.elf") ==
+                  RUSCV_ERROR_IO,
+              "initial missing ELF returns RUSCV_ERROR_IO");
+        initial_len = ruscv_machine_diagnostic(handle, initial_diag, sizeof(initial_diag));
+        check(initial_len > 0 && strstr(initial_diag, "cannot read") != NULL,
+              "initial missing ELF records diagnostic");
+        check(ruscv_machine_boundary(handle, &facts) == RUSCV_ERROR_NO_IMAGE &&
+                  ruscv_machine_result(handle, &run) == RUSCV_ERROR_NO_IMAGE &&
+                  ruscv_machine_htif_read_fromhost(handle, &fh) == RUSCV_ERROR_NO_IMAGE &&
+                  ruscv_machine_diagnostic(handle, diagnostic, sizeof(diagnostic)) ==
+                      initial_len &&
+                  strcmp(diagnostic, initial_diag) == 0,
+              "failed passive read-only queries preserve initial load diagnostic");
+        check(ruscv_machine_attach_device(handle, RUSCV_DEVICE_UART, NULL) ==
+                  RUSCV_ERROR_INVALID_ARGUMENT &&
+                  ruscv_machine_diagnostic(handle, diagnostic, sizeof(diagnostic)) > 0 &&
+                  strstr(diagnostic, "device table pointer is null") != NULL,
+              "attach_device NULL table updates diagnostic");
+        check(ruscv_machine_run_grant(handle, 0, UINT64_MAX / 2, 1, NULL) ==
+                  RUSCV_ERROR_INVALID_ARGUMENT &&
+                  ruscv_machine_diagnostic(handle, diagnostic, sizeof(diagnostic)) > 0 &&
+                  strstr(diagnostic, "grant output pointer is null") != NULL,
+              "run_grant NULL output updates diagnostic");
+    }
+
     check(ruscv_machine_load_elf(handle, guest) == RUSCV_OK,
           "load for the diagnostic contract case");
     status = grant(handle, 0, UINT64_MAX / 2, 100, &result);
