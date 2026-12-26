@@ -2,11 +2,48 @@
 """Tests for the mutation runner's change selection and sharding."""
 
 import json
+import os
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 import verify_stage6_mutations as runner
 
 CASES = json.loads((runner.CASES / "cases.json").read_text())
+
+
+class Workspace(unittest.TestCase):
+    def test_local_shards_have_separate_disposable_builds(self):
+        with tempfile.TemporaryDirectory() as checkout, patch.dict(os.environ, clear=True), \
+                patch.object(runner, "ROOT", Path(checkout)):
+            with runner.mutation_workspace() as (work, first), \
+                    runner.mutation_workspace() as (_, second):
+                self.assertFalse(work.is_relative_to(checkout))
+                self.assertEqual(first.parent, Path(checkout) / "target")
+                self.assertNotEqual(first, second)
+            self.assertFalse(first.exists())
+            self.assertFalse(second.exists())
+
+    def test_existing_target_file_is_left_intact(self):
+        with tempfile.TemporaryDirectory() as checkout, patch.dict(os.environ, clear=True), \
+                patch.object(runner, "ROOT", Path(checkout)):
+            target = Path(checkout) / "target"
+            target.write_text("existing file")
+            with runner.mutation_workspace() as (work, cargo):
+                self.assertEqual(cargo.parent, work)
+            self.assertEqual(target.read_text(), "existing file")
+
+    def test_read_only_checkout_uses_system_scratch(self):
+        with patch.dict(os.environ, clear=True), patch.object(Path, "mkdir", side_effect=PermissionError), \
+                runner.mutation_workspace() as (work, cargo):
+            self.assertEqual(cargo.parent, work)
+
+    def test_explicit_scratch_directory_takes_precedence(self):
+        with tempfile.TemporaryDirectory() as scratch, patch.dict(os.environ, TMPDIR=scratch), \
+                patch.object(tempfile, "tempdir", None), runner.mutation_workspace() as (work, cargo):
+            self.assertEqual(work.parent, Path(scratch))
+            self.assertEqual(cargo.parent, work)
 
 
 class Selection(unittest.TestCase):

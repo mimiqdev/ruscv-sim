@@ -8,4 +8,5 @@
 - Passing component tests is not end-to-end support. State which level a change reaches: component, public ELF path, or ACT4.
 - Keep `x0`, PC updates, address translation, privilege state and memory side effects explicit in instruction execution.
 - Update user-facing documentation when CLI, configuration or observable behavior changes.
+- Put isolated Cargo targets and review scratch on disk. RAM-backed temporary directories can fill during parallel builds. Reuse a worktree's build output for repeat checks.
 - Work on a branch. Implementing a task authorizes commit, push, PR, independent read-only review and same-scope fixes. Merging, pushing to `main`, tags, releases, force-pushes, history rewrites and destructive cleanup need explicit approval. Questions and proposals do not authorize implementation.
