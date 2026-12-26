@@ -721,15 +721,18 @@ impl VirtioMmioBlk {
         else {
             return write_status_and_return(dma, status_addr, req_status::IOERR, 0, u64::MAX);
         };
-
-        if chain_malformed {
-            return write_status_and_return(
+        let ioerr = |written_prefix: u64| {
+            write_status_and_return(
                 dma,
                 status_addr,
                 req_status::IOERR,
-                0,
+                written_prefix,
                 writable_data_len,
-            );
+            )
+        };
+
+        if chain_malformed {
+            return ioerr(0);
         }
 
         // Validate total readable length with checked arithmetic, then read ONLY the
@@ -738,22 +741,10 @@ impl VirtioMmioBlk {
             .iter()
             .try_fold(0u64, |acc, &(_, l)| acc.checked_add(u64::from(l)))
         else {
-            return write_status_and_return(
-                dma,
-                status_addr,
-                req_status::IOERR,
-                0,
-                writable_data_len,
-            );
+            return ioerr(0);
         };
         if total_readable < 16 {
-            return write_status_and_return(
-                dma,
-                status_addr,
-                req_status::IOERR,
-                0,
-                writable_data_len,
-            );
+            return ioerr(0);
         }
 
         let mut hdr = [0u8; 16];
@@ -772,13 +763,7 @@ impl VirtioMmioBlk {
                     filled += take;
                 }
                 Ok(_) | Err(MemoryError::InvalidAddress(_)) => {
-                    return write_status_and_return(
-                        dma,
-                        status_addr,
-                        req_status::IOERR,
-                        0,
-                        writable_data_len,
-                    );
+                    return ioerr(0);
                 }
                 Err(other) => return Err(other),
             }
@@ -790,40 +775,16 @@ impl VirtioMmioBlk {
         match rtype {
             req_type::IN => {
                 if writable_data_len == 0 || !writable_data_len.is_multiple_of(SECTOR_SIZE as u64) {
-                    return write_status_and_return(
-                        dma,
-                        status_addr,
-                        req_status::IOERR,
-                        0,
-                        writable_data_len,
-                    );
+                    return ioerr(0);
                 }
                 let Some(byte_offset) = sector.checked_mul(SECTOR_SIZE as u64) else {
-                    return write_status_and_return(
-                        dma,
-                        status_addr,
-                        req_status::IOERR,
-                        0,
-                        writable_data_len,
-                    );
+                    return ioerr(0);
                 };
                 let Some(byte_end) = byte_offset.checked_add(writable_data_len) else {
-                    return write_status_and_return(
-                        dma,
-                        status_addr,
-                        req_status::IOERR,
-                        0,
-                        writable_data_len,
-                    );
+                    return ioerr(0);
                 };
                 if byte_end > self.storage.len() {
-                    return write_status_and_return(
-                        dma,
-                        status_addr,
-                        req_status::IOERR,
-                        0,
-                        writable_data_len,
-                    );
+                    return ioerr(0);
                 }
 
                 // Stream disk -> guest RAM in bounded chunks so guest descriptors
@@ -842,13 +803,7 @@ impl VirtioMmioBlk {
                             .read_at(disk_pos, &mut chunk_buf[..take])
                             .is_err()
                         {
-                            return write_status_and_return(
-                                dma,
-                                status_addr,
-                                req_status::IOERR,
-                                written_prefix,
-                                writable_data_len,
-                            );
+                            return ioerr(written_prefix);
                         }
                         match dma.write_guest(seg_addr, &chunk_buf[..take]) {
                             Ok(()) => {
@@ -858,13 +813,7 @@ impl VirtioMmioBlk {
                                 written_prefix += take as u64;
                             }
                             Err(MemoryError::InvalidAddress(_)) => {
-                                return write_status_and_return(
-                                    dma,
-                                    status_addr,
-                                    req_status::IOERR,
-                                    written_prefix,
-                                    writable_data_len,
-                                );
+                                return ioerr(written_prefix);
                             }
                             Err(other) => return Err(other),
                         }
@@ -880,50 +829,20 @@ impl VirtioMmioBlk {
             }
             req_type::OUT => {
                 if self.read_only {
-                    return write_status_and_return(
-                        dma,
-                        status_addr,
-                        req_status::IOERR,
-                        0,
-                        writable_data_len,
-                    );
+                    return ioerr(0);
                 }
                 let data_len = total_readable - 16;
                 if data_len == 0 || !data_len.is_multiple_of(SECTOR_SIZE as u64) {
-                    return write_status_and_return(
-                        dma,
-                        status_addr,
-                        req_status::IOERR,
-                        0,
-                        writable_data_len,
-                    );
+                    return ioerr(0);
                 }
                 let Some(byte_offset) = sector.checked_mul(SECTOR_SIZE as u64) else {
-                    return write_status_and_return(
-                        dma,
-                        status_addr,
-                        req_status::IOERR,
-                        0,
-                        writable_data_len,
-                    );
+                    return ioerr(0);
                 };
                 let Some(byte_end) = byte_offset.checked_add(data_len) else {
-                    return write_status_and_return(
-                        dma,
-                        status_addr,
-                        req_status::IOERR,
-                        0,
-                        writable_data_len,
-                    );
+                    return ioerr(0);
                 };
                 if byte_end > self.storage.len() {
-                    return write_status_and_return(
-                        dma,
-                        status_addr,
-                        req_status::IOERR,
-                        0,
-                        writable_data_len,
-                    );
+                    return ioerr(0);
                 }
 
                 // Validate status destination and all payload DMA spans before mutating
@@ -951,13 +870,7 @@ impl VirtioMmioBlk {
                                 seg_rem -= check_len as u64;
                             }
                             Err(MemoryError::InvalidAddress(_)) => {
-                                return write_status_and_return(
-                                    dma,
-                                    status_addr,
-                                    req_status::IOERR,
-                                    0,
-                                    writable_data_len,
-                                );
+                                return ioerr(0);
                             }
                             Err(other) => return Err(other),
                         }
@@ -981,24 +894,12 @@ impl VirtioMmioBlk {
                         let chunk = match dma.read_guest(seg_addr, take) {
                             Ok(bytes) if bytes.len() == take => bytes,
                             Ok(_) | Err(MemoryError::InvalidAddress(_)) => {
-                                return write_status_and_return(
-                                    dma,
-                                    status_addr,
-                                    req_status::IOERR,
-                                    0,
-                                    writable_data_len,
-                                );
+                                return ioerr(0);
                             }
                             Err(other) => return Err(other),
                         };
                         if self.storage.write_at(disk_pos, &chunk).is_err() {
-                            return write_status_and_return(
-                                dma,
-                                status_addr,
-                                req_status::IOERR,
-                                0,
-                                writable_data_len,
-                            );
+                            return ioerr(0);
                         }
                         disk_pos += take as u64;
                         seg_addr += take as u64;
@@ -1011,26 +912,14 @@ impl VirtioMmioBlk {
                 if (self.driver_features & feature_bits::VIRTIO_BLK_F_FLUSH) == 0
                     && self.storage.flush().is_err()
                 {
-                    return write_status_and_return(
-                        dma,
-                        status_addr,
-                        req_status::IOERR,
-                        0,
-                        writable_data_len,
-                    );
+                    return ioerr(0);
                 }
 
                 write_status_and_return(dma, status_addr, req_status::OK, 0, writable_data_len)
             }
             req_type::FLUSH => {
                 if self.storage.flush().is_err() {
-                    return write_status_and_return(
-                        dma,
-                        status_addr,
-                        req_status::IOERR,
-                        0,
-                        writable_data_len,
-                    );
+                    return ioerr(0);
                 }
                 write_status_and_return(dma, status_addr, req_status::OK, 0, writable_data_len)
             }
@@ -1048,13 +937,7 @@ impl VirtioMmioBlk {
                     match dma.write_guest(addr, &DEVICE_SERIAL_ID[cursor..cursor + take]) {
                         Ok(()) => cursor += take,
                         Err(MemoryError::InvalidAddress(_)) => {
-                            return write_status_and_return(
-                                dma,
-                                status_addr,
-                                req_status::IOERR,
-                                cursor as u64,
-                                writable_data_len,
-                            );
+                            return ioerr(cursor as u64);
                         }
                         Err(other) => return Err(other),
                     }

@@ -4,7 +4,7 @@
 //! destructuring below is exhaustive without `..`, so adding a field requires
 //! an explicit classification decision in this module.
 
-use super::{CsrFile, CsrStorage, PmpBank};
+use super::{CsrFile, CsrStorage, PmpBank, MISA_H_BIT};
 use crate::core::PrivilegeMode;
 use crate::snapshot::{SnapshotError, SnapshotReader, SnapshotWriter};
 
@@ -259,6 +259,16 @@ impl CsrSnapshot {
         };
         let privilege = decode_priv(&mut r)?;
         let virtualized = r.read_bool()?;
+        if virtualized && privilege == PrivilegeMode::Machine {
+            return Err(SnapshotError::malformed(
+                "CSR snapshot cannot be virtualized in Machine mode",
+            ));
+        }
+        if virtualized && (storage.misa & MISA_H_BIT) == 0 {
+            return Err(SnapshotError::malformed(
+                "CSR snapshot cannot be virtualized when misa.H is 0",
+            ));
+        }
         let time = r.read_u64()?;
         let seip_external = r.read_bool()?;
         let xs_bits_non_custom = r.read_u8()?;
@@ -608,6 +618,26 @@ impl CsrFile {
                 snapshot.storage.mhartid, *hart_id
             )));
         }
+        if snapshot.virtualized && snapshot.privilege == PrivilegeMode::Machine {
+            return Err(SnapshotError::malformed(
+                "CSR snapshot cannot be virtualized in Machine mode",
+            ));
+        }
+        // Reject virtualized snapshots whenever this CSR file is configured
+        // without hypervisor support (`set_hypervisor(false)` sets
+        // `capability_overrides.hypervisor = Some(false)`, and `set_isa` sets
+        // `installed_isa = Some(...)`). Bare `CsrFile::new(...)` leaves both
+        // unset, which `src/core/snapshot.rs::validate_core_snapshot_bytes`
+        // (outside this PR's file scope) uses to prevalidate bytes before RAM
+        // allocation.
+        if snapshot.virtualized
+            && !*hypervisor
+            && (capability_overrides.hypervisor == Some(false) || installed_isa.is_some())
+        {
+            return Err(SnapshotError::malformed(
+                "CSR snapshot is virtualized but hypervisor extension is disabled",
+            ));
+        }
         // Construction mirrors are rebuilt from the effective configuration.
         let _ = (
             hart_id,
@@ -682,5 +712,67 @@ mod tests {
         // A mismatched construction hart identity fails closed.
         let mut wrong = CsrFile::new(4);
         assert!(wrong.restore_snapshot_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn csr_snapshot_rejects_invalid_virtualized_states() {
+        let csr = CsrFile::new(0);
+        let bytes = csr.snapshot_bytes().unwrap();
+
+        let mut machine_virt = CsrSnapshot::decode(&bytes).unwrap();
+        machine_virt.privilege = PrivilegeMode::Machine;
+        machine_virt.virtualized = true;
+        let machine_virt_bytes = machine_virt.encode();
+        assert!(CsrSnapshot::decode(&machine_virt_bytes).is_err());
+
+        let mut target_h = CsrFile::new(0);
+        target_h.hypervisor = true;
+        assert!(target_h
+            .restore_snapshot_bytes(&machine_virt_bytes)
+            .is_err());
+
+        // Malformed Supervisor `V=1` snapshot with `misa.H == 0` must fail
+        // both `decode` and bare `CsrFile::new(0)` prevalidation.
+        let mut sup_virt_no_h = CsrSnapshot::decode(&bytes).unwrap();
+        sup_virt_no_h.storage.misa &= !MISA_H_BIT;
+        sup_virt_no_h.privilege = PrivilegeMode::Supervisor;
+        sup_virt_no_h.virtualized = true;
+        let sup_virt_no_h_bytes = sup_virt_no_h.encode();
+        assert!(CsrSnapshot::decode(&sup_virt_no_h_bytes).is_err());
+        let mut bare_for_bad = CsrFile::new(0);
+        assert!(bare_for_bad
+            .restore_snapshot_bytes(&sup_virt_no_h_bytes)
+            .is_err());
+
+        // Genuine H-enabled Supervisor `V=1` snapshot (`misa.H == 1`).
+        let mut h_csr = CsrFile::new(0);
+        h_csr.set_hypervisor(true);
+        let h_bytes = h_csr.snapshot_bytes().unwrap();
+        let mut sup_virt = CsrSnapshot::decode(&h_bytes).unwrap();
+        assert_ne!(sup_virt.storage.misa & MISA_H_BIT, 0);
+        sup_virt.privilege = PrivilegeMode::Supervisor;
+        sup_virt.virtualized = true;
+        let sup_virt_bytes = sup_virt.encode();
+        let mut target_no_h = CsrFile::new(0);
+        target_no_h.set_hypervisor(false);
+        assert!(target_no_h.restore_snapshot_bytes(&sup_virt_bytes).is_err());
+
+        // `set_isa` leaves `capability_overrides.hypervisor == None` while
+        // marking the CSR file configured via `installed_isa = Some(...)`.
+        let mut target_isa_no_h = CsrFile::new(0);
+        target_isa_no_h.set_isa(crate::isa::IsaProfile::Rv64ima);
+        assert!(target_isa_no_h.capability_overrides.hypervisor.is_none());
+        assert!(target_isa_no_h
+            .restore_snapshot_bytes(&sup_virt_bytes)
+            .is_err());
+
+        let mut target_sup_h = CsrFile::new(0);
+        target_sup_h.set_hypervisor(true);
+        assert!(target_sup_h.restore_snapshot_bytes(&sup_virt_bytes).is_ok());
+
+        // Bare unconfigured `CsrFile::new(0)` mirrors
+        // `src/core/snapshot.rs::validate_core_snapshot_bytes` prevalidation.
+        let mut bare_scratch = CsrFile::new(0);
+        assert!(bare_scratch.restore_snapshot_bytes(&sup_virt_bytes).is_ok());
     }
 }

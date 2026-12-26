@@ -835,7 +835,8 @@ impl RiscvCore {
                         "failed to lock data memory",
                     );
                 };
-                let mut buf_pos = 0usize;
+                let mut resolved = [(0u64, 0u64, 0u8); 8];
+                let mut count = 0usize;
                 for &(span_va, span_pa, span_len) in &spans {
                     for off in 0..span_len {
                         let chunk_va = span_va.wrapping_add(off as u64);
@@ -851,7 +852,28 @@ impl RiscvCore {
                                 Some(instruction),
                             );
                         };
-                        if let Err(err) = mem.write_byte(issued, buf[buf_pos]) {
+                        let orig = match mem.read_byte(issued) {
+                            Ok(byte) => byte,
+                            Err(err) => {
+                                drop(mem);
+                                return self.map_memory_error_with_extra(
+                                    err,
+                                    access_fault,
+                                    pc_before,
+                                    chunk_va,
+                                    extra,
+                                    instruction,
+                                );
+                            }
+                        };
+                        resolved[count] = (chunk_va, issued, orig);
+                        count += 1;
+                    }
+                }
+                for idx in 0..count {
+                    let (chunk_va, issued, _) = resolved[idx];
+                    if let Err(err) = mem.write_byte(issued, buf[idx]) {
+                        if matches!(err, MemoryError::Unknown(_)) {
                             drop(mem);
                             return self.map_memory_error_with_extra(
                                 err,
@@ -862,7 +884,33 @@ impl RiscvCore {
                                 instruction,
                             );
                         }
-                        buf_pos += 1;
+                        for prev in (0..idx).rev() {
+                            let (_, prev_issued, prev_orig) = resolved[prev];
+                            if let Err(rb_err) = mem.write_byte(prev_issued, prev_orig) {
+                                drop(mem);
+                                return match rb_err {
+                                    MemoryError::Unknown(msg) => {
+                                        self.unresolved_physical_failure(pc_before, msg)
+                                    }
+                                    other => self.simulator_failure(
+                                        pc_before,
+                                        SimulatorFailureKind::HostBackend,
+                                        format!(
+                                            "misaligned store rollback failed at {prev_issued:#018x}: {other}"
+                                        ),
+                                    ),
+                                };
+                            }
+                        }
+                        drop(mem);
+                        return self.map_memory_error_with_extra(
+                            err,
+                            access_fault,
+                            pc_before,
+                            chunk_va,
+                            extra,
+                            instruction,
+                        );
                     }
                 }
             }
@@ -1046,5 +1094,291 @@ impl RiscvCore {
         };
 
         self.finish_rva23_retire(pc_before, instruction, instruction_length, destination)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::{MemoryInterface, SimpleMemory};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn misaligned_store_data_mem_fallback_does_not_partially_mutate_page0_on_page1_fault() {
+        let mem = Arc::new(Mutex::new(SimpleMemory::new(0x1000)));
+        mem.lock().unwrap().write_byte(0x0fff, 0xA5).unwrap();
+        let mut core = RiscvCore::new(mem.clone(), mem.clone());
+        core.reset(0, 0);
+        core.base_addr = 0;
+        core.ram_window = None;
+        core.physical_storage_alignment = None;
+        core.data_access = None;
+        core.state_mut().regs[2] = 0x1122_3344;
+
+        let ctx = core.standard_translation_context(translation::AccessKind::Store);
+        let outcome = core.execute_misaligned_with_context(
+            ctx,
+            false,
+            MisalignedTarget::IntStore { rs2: 2 },
+            0x0fff,
+            4,
+            0,
+            0x0020_2023, // sw x2, 0(x0) placeholder
+            4,
+        );
+        match outcome {
+            StepOutcome::TrapEntered(trap) => {
+                assert_eq!(
+                    trap.cause,
+                    Trap::Exception(ExceptionCause::StoreAccessFault)
+                );
+                assert_eq!(trap.mtval, 0x1000);
+            }
+            other => panic!("expected StoreAccessFault, got {other:?}"),
+        }
+        assert_eq!(
+            mem.lock().unwrap().read_byte(0x0fff).unwrap(),
+            0xA5,
+            "page 0 must remain untouched when page 1 faults"
+        );
+    }
+
+    struct SplitFaultMemory {
+        page0_byte: u8,
+        fail_page0_rollback: bool,
+        page0_writes: usize,
+    }
+
+    impl MemoryInterface for SplitFaultMemory {
+        fn read_dword(&self, addr: u64) -> Result<u64, MemoryError> {
+            Err(MemoryError::InvalidAddress(addr))
+        }
+        fn read_word(&self, addr: u64) -> Result<u32, MemoryError> {
+            Err(MemoryError::InvalidAddress(addr))
+        }
+        fn read_half(&self, addr: u64) -> Result<u16, MemoryError> {
+            Err(MemoryError::InvalidAddress(addr))
+        }
+        fn read_byte(&self, addr: u64) -> Result<u8, MemoryError> {
+            match addr {
+                0x0fff => Ok(self.page0_byte),
+                0x1000..=0x1002 => Ok(0),
+                _ => Err(MemoryError::InvalidAddress(addr)),
+            }
+        }
+        fn read_word_zext(&self, addr: u64) -> Result<u64, MemoryError> {
+            Err(MemoryError::InvalidAddress(addr))
+        }
+        fn read_half_zext(&self, addr: u64) -> Result<u64, MemoryError> {
+            Err(MemoryError::InvalidAddress(addr))
+        }
+        fn read_byte_zext(&self, addr: u64) -> Result<u64, MemoryError> {
+            self.read_byte(addr).map(u64::from)
+        }
+        fn read_word_sext(&self, addr: u64) -> Result<u64, MemoryError> {
+            Err(MemoryError::InvalidAddress(addr))
+        }
+        fn read_half_sext(&self, addr: u64) -> Result<u64, MemoryError> {
+            Err(MemoryError::InvalidAddress(addr))
+        }
+        fn read_byte_sext(&self, addr: u64) -> Result<u64, MemoryError> {
+            self.read_byte(addr).map(|b| i64::from(b as i8) as u64)
+        }
+        fn write_dword(&mut self, addr: u64, _value: u64) -> Result<(), MemoryError> {
+            Err(MemoryError::InvalidAddress(addr))
+        }
+        fn write_word(&mut self, addr: u64, _value: u32) -> Result<(), MemoryError> {
+            Err(MemoryError::InvalidAddress(addr))
+        }
+        fn write_half(&mut self, addr: u64, _value: u16) -> Result<(), MemoryError> {
+            Err(MemoryError::InvalidAddress(addr))
+        }
+        fn write_byte(&mut self, addr: u64, value: u8) -> Result<(), MemoryError> {
+            match addr {
+                0x0fff => {
+                    self.page0_writes += 1;
+                    if self.fail_page0_rollback && self.page0_writes > 1 {
+                        return Err(MemoryError::InvalidAddress(addr));
+                    }
+                    self.page0_byte = value;
+                    Ok(())
+                }
+                0x1000 => Err(MemoryError::InvalidAddress(addr)),
+                _ => Err(MemoryError::InvalidAddress(addr)),
+            }
+        }
+        fn size(&self) -> usize {
+            0x2000
+        }
+    }
+
+    #[test]
+    fn misaligned_store_data_mem_rollback_restores_or_surfaces_host_failure() {
+        let run_case = |fail_page0_rollback: bool| {
+            let mem = Arc::new(Mutex::new(SplitFaultMemory {
+                page0_byte: 0xA5,
+                fail_page0_rollback,
+                page0_writes: 0,
+            }));
+            let mut core = RiscvCore::new(mem.clone(), mem.clone());
+            core.reset(0, 0);
+            core.base_addr = 0;
+            core.ram_window = None;
+            core.physical_storage_alignment = None;
+            core.data_access = None;
+            core.state_mut().regs[2] = 0x1122_3344;
+
+            let ctx = core.standard_translation_context(translation::AccessKind::Store);
+            let outcome = core.execute_misaligned_with_context(
+                ctx,
+                false,
+                MisalignedTarget::IntStore { rs2: 2 },
+                0x0fff,
+                4,
+                0,
+                0x0020_2023,
+                4,
+            );
+            let byte = mem.lock().unwrap().page0_byte;
+            (outcome, byte)
+        };
+
+        let (ok_rb_outcome, ok_rb_byte) = run_case(false);
+        assert_eq!(ok_rb_byte, 0xA5, "page 0 must be restored on rollback");
+        match ok_rb_outcome {
+            StepOutcome::TrapEntered(trap) => {
+                assert_eq!(
+                    trap.cause,
+                    Trap::Exception(ExceptionCause::StoreAccessFault)
+                );
+                assert_eq!(trap.mtval, 0x1000);
+            }
+            other => panic!("expected StoreAccessFault when rollback succeeds, got {other:?}"),
+        }
+
+        let (fail_rb_outcome, _fail_rb_byte) = run_case(true);
+        match fail_rb_outcome {
+            StepOutcome::SimulatorFailure(failure) => {
+                assert_eq!(failure.kind, SimulatorFailureKind::HostBackend);
+                assert!(failure.message.contains("rollback"));
+            }
+            other => panic!("expected SimulatorFailure when rollback fails, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn misaligned_store_data_mem_unknown_skips_rollback_and_latches_unresolved() {
+        let mem = Arc::new(Mutex::new(UnknownWriteMemory {
+            page0_writes: 0,
+            page1_writes: 0,
+        }));
+        let mut core = RiscvCore::new(mem.clone(), mem.clone());
+        core.reset(0, 0);
+        core.base_addr = 0;
+        core.ram_window = None;
+        core.physical_storage_alignment = None;
+        core.data_access = None;
+        core.state_mut().regs[2] = 0x1122_3344;
+
+        let ctx = core.standard_translation_context(translation::AccessKind::Store);
+        let outcome = core.execute_misaligned_with_context(
+            ctx,
+            false,
+            MisalignedTarget::IntStore { rs2: 2 },
+            0x0fff,
+            4,
+            0,
+            0x0020_2023,
+            4,
+        );
+        let guard = mem.lock().unwrap();
+        assert_eq!(
+            guard.page0_writes, 1,
+            "no rollback write must reach backend after MemoryError::Unknown"
+        );
+        assert_eq!(guard.page1_writes, 1);
+        drop(guard);
+
+        match outcome {
+            StepOutcome::SimulatorFailure(failure) => {
+                assert_eq!(failure.kind, SimulatorFailureKind::HostBackend);
+                assert!(
+                    failure.message.contains("unresolved physical completion"),
+                    "expected unresolved completion failure, got: {}",
+                    failure.message
+                );
+                assert_eq!(core.unresolved_physical_access.as_ref(), Some(&failure));
+            }
+            other => panic!("expected SimulatorFailure for Unknown write, got {other:?}"),
+        }
+    }
+
+    struct UnknownWriteMemory {
+        page0_writes: usize,
+        page1_writes: usize,
+    }
+
+    impl MemoryInterface for UnknownWriteMemory {
+        fn read_dword(&self, addr: u64) -> Result<u64, MemoryError> {
+            Err(MemoryError::InvalidAddress(addr))
+        }
+        fn read_word(&self, addr: u64) -> Result<u32, MemoryError> {
+            Err(MemoryError::InvalidAddress(addr))
+        }
+        fn read_half(&self, addr: u64) -> Result<u16, MemoryError> {
+            Err(MemoryError::InvalidAddress(addr))
+        }
+        fn read_byte(&self, addr: u64) -> Result<u8, MemoryError> {
+            match addr {
+                0x0fff..=0x1002 => Ok(0xA5),
+                _ => Err(MemoryError::InvalidAddress(addr)),
+            }
+        }
+        fn read_word_zext(&self, addr: u64) -> Result<u64, MemoryError> {
+            Err(MemoryError::InvalidAddress(addr))
+        }
+        fn read_half_zext(&self, addr: u64) -> Result<u64, MemoryError> {
+            Err(MemoryError::InvalidAddress(addr))
+        }
+        fn read_byte_zext(&self, addr: u64) -> Result<u64, MemoryError> {
+            self.read_byte(addr).map(u64::from)
+        }
+        fn read_word_sext(&self, addr: u64) -> Result<u64, MemoryError> {
+            Err(MemoryError::InvalidAddress(addr))
+        }
+        fn read_half_sext(&self, addr: u64) -> Result<u64, MemoryError> {
+            Err(MemoryError::InvalidAddress(addr))
+        }
+        fn read_byte_sext(&self, addr: u64) -> Result<u64, MemoryError> {
+            self.read_byte(addr).map(|b| i64::from(b as i8) as u64)
+        }
+        fn write_dword(&mut self, addr: u64, _value: u64) -> Result<(), MemoryError> {
+            Err(MemoryError::InvalidAddress(addr))
+        }
+        fn write_word(&mut self, addr: u64, _value: u32) -> Result<(), MemoryError> {
+            Err(MemoryError::InvalidAddress(addr))
+        }
+        fn write_half(&mut self, addr: u64, _value: u16) -> Result<(), MemoryError> {
+            Err(MemoryError::InvalidAddress(addr))
+        }
+        fn write_byte(&mut self, addr: u64, _value: u8) -> Result<(), MemoryError> {
+            match addr {
+                0x0fff => {
+                    self.page0_writes += 1;
+                    if self.page0_writes > 1 {
+                        return Err(MemoryError::InvalidAddress(addr));
+                    }
+                    Ok(())
+                }
+                0x1000 => {
+                    self.page1_writes += 1;
+                    Err(MemoryError::Unknown("indeterminate write".into()))
+                }
+                _ => Err(MemoryError::InvalidAddress(addr)),
+            }
+        }
+        fn size(&self) -> usize {
+            0x2000
+        }
     }
 }

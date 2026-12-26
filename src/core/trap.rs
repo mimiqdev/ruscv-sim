@@ -509,7 +509,7 @@ impl TrapHandler {
                         InterruptTarget::VirtualSupervisor => (PrivilegeMode::Supervisor, true),
                     }
                 } else {
-                    let bit = (identity & !(1u64 << 63)) as u32;
+                    let bit = identity & !(1u64 << 63);
                     let m_delegated = bit < 64 && ((state.csr.mideleg() >> bit) & 1) == 1;
                     if m_delegated && source_privilege != PrivilegeMode::Machine {
                         let h_delegated = hypervisor

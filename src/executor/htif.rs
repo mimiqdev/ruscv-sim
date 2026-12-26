@@ -35,23 +35,45 @@ pub fn dump_signature(
         return Ok(Some(Vec::new()));
     }
 
-    let mut data = Vec::with_capacity(size as usize);
+    let size_usize = usize::try_from(size).map_err(|_| {
+        ExecutorError::ExecutionError(format!(
+            "Signature region size {size} exceeds host address space"
+        ))
+    })?;
+    if addr.checked_add(size - 1).is_none() {
+        return Err(ExecutorError::ExecutionError(format!(
+            "Signature region address 0x{addr:016x} size {size} overflows the address space"
+        )));
+    }
+
+    let mut data = Vec::new();
+    data.try_reserve_exact(size_usize).map_err(|err| {
+        ExecutorError::ExecutionError(format!(
+            "Signature region size {size} cannot be allocated: {err}"
+        ))
+    })?;
     let mut current_addr = addr;
 
     // Read memory in larger chunks to reduce lock overhead
-    while data.len() < size as usize {
+    while data.len() < size_usize {
         let guard = mem.lock().unwrap();
-        let bytes_to_read = ((size as usize - data.len()).min(8)).min(8);
+        let bytes_to_read = (size_usize - data.len()).min(8);
 
         // Try to read 8 bytes at a time if aligned
-        if bytes_to_read == 8 && current_addr % 8 == 0 {
+        if bytes_to_read == 8 && current_addr.is_multiple_of(8) {
             match guard.read_dword(current_addr) {
                 Ok(value) => {
                     // Store bytes in little-endian order
-                    for i in 0..8 {
-                        data.push((value >> (i * 8)) as u8);
-                    }
-                    current_addr += 8;
+                    data.extend_from_slice(&value.to_le_bytes());
+                    current_addr = match current_addr.checked_add(8) {
+                        Some(next) => next,
+                        None if data.len() == size_usize => break,
+                        None => {
+                            return Err(ExecutorError::ExecutionError(format!(
+                                "Signature region address 0x{current_addr:016x} overflows the address space"
+                            )));
+                        }
+                    };
                 }
                 Err(_) => {
                     // Fall back to byte-by-byte read
@@ -64,7 +86,15 @@ pub fn dump_signature(
             match guard.read_byte(current_addr) {
                 Ok(byte) => {
                     data.push(byte);
-                    current_addr += 1;
+                    current_addr = match current_addr.checked_add(1) {
+                        Some(next) => next,
+                        None if data.len() == size_usize => break,
+                        None => {
+                            return Err(ExecutorError::ExecutionError(format!(
+                                "Signature region address 0x{current_addr:016x} overflows the address space"
+                            )));
+                        }
+                    };
                 }
                 Err(e) => {
                     return Err(ExecutorError::ExecutionError(format!(
@@ -77,12 +107,20 @@ pub fn dump_signature(
     }
 
     // Fall back to byte-by-byte read for remaining bytes
-    while data.len() < size as usize {
+    while data.len() < size_usize {
         let guard = mem.lock().unwrap();
         match guard.read_byte(current_addr) {
             Ok(byte) => {
                 data.push(byte);
-                current_addr += 1;
+                current_addr = match current_addr.checked_add(1) {
+                    Some(next) => next,
+                    None if data.len() == size_usize => break,
+                    None => {
+                        return Err(ExecutorError::ExecutionError(format!(
+                            "Signature region address 0x{current_addr:016x} overflows the address space"
+                        )));
+                    }
+                };
             }
             Err(e) => {
                 return Err(ExecutorError::ExecutionError(format!(

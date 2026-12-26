@@ -727,7 +727,7 @@ impl SystemBus {
         self.native_transact_atomic_by(request, Some(0))
     }
 
-    pub(super) fn native_transact_atomic_by(
+    pub(in crate::platform) fn native_transact_atomic_by(
         &mut self,
         request: &AtomicRequest<'_>,
         initiator_hart: Option<u32>,
@@ -866,7 +866,7 @@ impl SystemBus {
             );
             if self.diagnostics_enabled() {
                 self.emit_mmio_diag(
-                    Some(0),
+                    initiator_hart,
                     ap_name,
                     descriptor.paddr,
                     offset,
@@ -920,29 +920,6 @@ impl SystemBus {
                 }
                 return Err(err);
             }
-        }
-        if matches!(
-            descriptor.kind,
-            AtomicAccessKind::LoadReserved | AtomicAccessKind::StoreConditional
-        ) {
-            let err = PhysicalBackendError::target(
-                PhysicalTargetRejectionReason::UnsupportedCategory,
-                format!("{ap_name} does not support load-reserved or store-conditional"),
-            );
-            if self.diagnostics_enabled() {
-                self.emit_mmio_diag(
-                    initiator_hart,
-                    ap_name,
-                    descriptor.paddr,
-                    offset,
-                    trace_access,
-                    width_u8,
-                    operand_u64,
-                    None,
-                    MmioTraceResult::Fault(PhysicalTargetRejectionReason::UnsupportedCategory),
-                );
-            }
-            return Err(err);
         }
         let supports_atomic_rmw = self.device_slots[slot_idx]
             .device_mut()
