@@ -833,8 +833,9 @@ fn csr_requested_fast_cache_invalidation_counts_only_csr_requested() {
         mem.write_word(0x04, 0x0010_8093).unwrap(); // addi x1, x1, 1
         mem.write_word(0x08, 0xFF9F_F06F).unwrap(); // jal x0, -8
     }
-    let mut core =
-        RiscvCore::new(ram.clone(), ram.clone()).with_pmp_entries(crate::isa::PmpEntries::Sixteen);
+    let mut core = RiscvCore::new(ram.clone(), ram.clone())
+        .with_pmp_entries(crate::isa::PmpEntries::Sixteen)
+        .with_svadu(true);
     core.set_isa_profile(IsaProfile::Rva23S64).unwrap();
     core.reset(RAM_BASE, 0);
     core.enable_fast_stats();
@@ -858,33 +859,49 @@ fn csr_requested_fast_cache_invalidation_counts_only_csr_requested() {
         })
     };
 
-    // Warm up the fast block cache so we observe a real invalidation.
+    // Warm up the fast block cache so we observe real invalidations.
     let first = run_batch(&mut core);
     assert!(first.executed > 0);
-    let before = core
+    let before_non_pmp = core
         .fast_stats_mut()
         .unwrap()
         .block_cache_invalidations
         .clone();
 
-    // Mutate PMPADDR0 to latch `pending_fast_cache_invalidation` on CsrFile,
-    // so `run_fast_batch_on_ram` consumes it on the next batch entry.
+    // Case A: non-PMP CSR write (MENVCFG.ADUE) latches `pending_fast_cache_invalidation`
+    // without advancing `pmp_epoch`, so only `csr_requested` must increment.
+    let prev_menvcfg = core.state().csr.read(machine::MENVCFG).unwrap();
+    core.state_mut()
+        .csr
+        .write(machine::MENVCFG, prev_menvcfg ^ crate::csr::envcfg::ADUE)
+        .expect("toggle menvcfg.ADUE");
+    let second = run_batch(&mut core);
+    assert!(second.executed > 0);
+    let after_non_pmp = core
+        .fast_stats_mut()
+        .unwrap()
+        .block_cache_invalidations
+        .clone();
+    let mut expected_non_pmp = before_non_pmp;
+    expected_non_pmp.csr_requested += 1;
+    assert_eq!(
+        after_non_pmp, expected_non_pmp,
+        "non-PMP CSR flush must increment only csr_requested"
+    );
+
+    // Case B: PMP CSR write (PMPADDR0) advances `pmp_epoch` and latches
+    // `pending_fast_cache_invalidation`, so only `pmp_epoch_mismatch` must increment.
     core.state_mut()
         .csr
         .write(machine::PMPADDR0, (1u64 << 54) - 1)
         .expect("write pmpaddr0");
-
-    let second = run_batch(&mut core);
-    assert!(second.executed > 0);
-
-    let after = core.take_fast_stats().unwrap().block_cache_invalidations;
+    let third = run_batch(&mut core);
+    assert!(third.executed > 0);
+    let after_pmp = core.take_fast_stats().unwrap().block_cache_invalidations;
+    let mut expected_pmp = after_non_pmp;
+    expected_pmp.pmp_epoch_mismatch += 1;
     assert_eq!(
-        after.csr_requested,
-        before.csr_requested + 1,
-        "CSR-requested flush must increment csr_requested once"
-    );
-    assert_eq!(
-        after.full_invalidate, before.full_invalidate,
-        "CSR-requested flush must not double-count full_invalidate"
+        after_pmp, expected_pmp,
+        "PMP CSR flush must increment only pmp_epoch_mismatch"
     );
 }

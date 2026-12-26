@@ -2145,7 +2145,20 @@ impl RiscvCore {
         }
         self.sync_csr_extension_metadata();
         if self.state.csr.take_fast_cache_invalidation() {
-            self.invalidate_fast_cache_with_reason(CacheInvalidationReason::CsrRequested);
+            let pmp_epoch = self.state.csr.pmp_epoch();
+            let pmp_mismatch = self
+                .fast_cache
+                .as_deref()
+                .is_some_and(|cache| cache.pmp_epoch != pmp_epoch);
+            let reason = if pmp_mismatch {
+                CacheInvalidationReason::PmpEpochMismatch
+            } else {
+                CacheInvalidationReason::CsrRequested
+            };
+            self.invalidate_fast_cache_with_reason(reason);
+            if let Some(cache) = self.fast_cache.as_deref_mut() {
+                cache.pmp_epoch = pmp_epoch;
+            }
         }
 
         let fetch_v = self.effective_virtualized(AccessKind::Fetch);
