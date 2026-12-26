@@ -12,6 +12,12 @@
 //! 2. Discriminating `Bare + Sv57x4` high-GPA (`bit 56 == 1`) pointer-masking
 //!    ELF proving `data_vs_paged` zero-extends rather than sign-extends GPAs.
 
+mod common;
+
+use common::elf64::{self, Segment};
+use common::rv64::{
+    add, addi, and, bne, csrr, csrw, ecall, fadd_d, fmv_d_x, jal, ld, mret, push_li64, sd, sret,
+};
 use ruscv_sim::csr::{
     envcfg, hypervisor, machine, mstatus, supervisor, virtualization, HGATP_MODE_SV39X4,
     HGATP_MODE_SV57X4,
@@ -34,106 +40,6 @@ const GUEST_VU_DATA_GPA: u64 = 0x0020_2000;
 const GUEST_VS_DATA_HPA: u64 = RAM_BASE + 0x0020_1000;
 const GUEST_VU_DATA_HPA: u64 = RAM_BASE + 0x0020_2000;
 const TRAP_PA: u64 = RAM_BASE + 0x0000_2000;
-
-fn enc_r(funct7: u32, rs2: u32, rs1: u32, funct3: u32, rd: u32, opcode: u32) -> u32 {
-    (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode
-}
-fn enc_i(imm: i32, rs1: u32, funct3: u32, rd: u32, opcode: u32) -> u32 {
-    (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode
-}
-fn enc_s(imm: i32, rs2: u32, rs1: u32, funct3: u32, opcode: u32) -> u32 {
-    let u = (imm as u32) & 0xFFF;
-    (((u >> 5) & 0x7F) << 25)
-        | (rs2 << 20)
-        | (rs1 << 15)
-        | (funct3 << 12)
-        | ((u & 0x1F) << 7)
-        | opcode
-}
-fn enc_b(off: i32, rs2: u32, rs1: u32, funct3: u32) -> u32 {
-    let u = (off as u32) & 0x1FFF;
-    (((u >> 12) & 1) << 31)
-        | (((u >> 5) & 0x3F) << 25)
-        | (rs2 << 20)
-        | (rs1 << 15)
-        | (funct3 << 12)
-        | (((u >> 1) & 0xF) << 8)
-        | (((u >> 11) & 1) << 7)
-        | 0x63
-}
-fn enc_j(off: i32, rd: u32) -> u32 {
-    let u = (off as u32) & 0x1F_FFFF;
-    (((u >> 20) & 1) << 31)
-        | (((u >> 1) & 0x3FF) << 21)
-        | (((u >> 11) & 1) << 20)
-        | (((u >> 12) & 0xFF) << 12)
-        | (rd << 7)
-        | 0x6F
-}
-fn enc_csr(csr: u16, rs1: u32, funct3: u32, rd: u32) -> u32 {
-    ((u32::from(csr) & 0xFFF) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | 0x73
-}
-fn add(rd: u32, rs1: u32, rs2: u32) -> u32 {
-    enc_r(0, rs2, rs1, 0, rd, 0x33)
-}
-fn and(rd: u32, rs1: u32, rs2: u32) -> u32 {
-    enc_r(0, rs2, rs1, 7, rd, 0x33)
-}
-fn addi(rd: u32, rs1: u32, imm: i32) -> u32 {
-    enc_i(imm, rs1, 0, rd, 0x13)
-}
-fn slli(rd: u32, rs1: u32, shamt: u32) -> u32 {
-    ((shamt & 0x3F) << 20) | (rs1 << 15) | (1 << 12) | (rd << 7) | 0x13
-}
-fn ld(rd: u32, rs1: u32, imm: i32) -> u32 {
-    enc_i(imm, rs1, 3, rd, 0x03)
-}
-fn sd(rs2: u32, rs1: u32, imm: i32) -> u32 {
-    enc_s(imm, rs2, rs1, 3, 0x23)
-}
-fn bne(rs1: u32, rs2: u32, off: i32) -> u32 {
-    enc_b(off, rs2, rs1, 1)
-}
-fn jal(rd: u32, off: i32) -> u32 {
-    enc_j(off, rd)
-}
-fn csrw(csr: u16, rs1: u32) -> u32 {
-    enc_csr(csr, rs1, 1, 0)
-}
-fn csrr(rd: u32, csr: u16) -> u32 {
-    enc_csr(csr, 0, 2, rd)
-}
-fn fadd_d(rd: u32, rs1: u32, rs2: u32) -> u32 {
-    enc_r(0x01, rs2, rs1, 7, rd, 0x53)
-}
-fn fmv_d_x(rd: u32, rs1: u32) -> u32 {
-    enc_r(0x79, 0, rs1, 0, rd, 0x53)
-}
-fn mret() -> u32 {
-    0x3020_0073
-}
-fn sret() -> u32 {
-    0x1020_0073
-}
-fn ecall() -> u32 {
-    0x0000_0073
-}
-
-fn push_li64(code: &mut Vec<u32>, rd: u32, val: u64) {
-    let mut parts = Vec::new();
-    let mut rem = val;
-    for _ in 0..6 {
-        parts.push((rem & 0x7FF) as i32);
-        rem >>= 11;
-    }
-    code.push(addi(rd, 0, parts[5]));
-    for i in (0..5).rev() {
-        code.push(slli(rd, rd, 11));
-        if parts[i] != 0 {
-            code.push(addi(rd, rd, parts[i]));
-        }
-    }
-}
 
 fn push_fail_if_ne(code: &mut Vec<u32>, reg: u32, expect: u64, fail_code: u64) {
     // On mismatch, set x31 = fail_code and jump over the passing path; patched below.
@@ -211,32 +117,14 @@ fn parse_summary_u64(stdout: &str, prefix: &str) -> u64 {
 }
 
 fn build_elf(image: &[u8]) -> Vec<u8> {
-    const HDR_LEN: usize = 64 + 56;
-    const FILE_OFF: usize = 0x1000;
-    let mut elf = vec![0u8; FILE_OFF + image.len()];
-    elf[0..4].copy_from_slice(b"\x7fELF");
-    elf[4] = 2; // ELF64
-    elf[5] = 1; // little-endian
-    elf[6] = 1; // EV_CURRENT
-    elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-    elf[18..20].copy_from_slice(&243u16.to_le_bytes()); // EM_RISCV
-    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
-    elf[24..32].copy_from_slice(&RAM_BASE.to_le_bytes()); // e_entry
-    elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
-    elf[52..54].copy_from_slice(&64u16.to_le_bytes());
-    elf[54..56].copy_from_slice(&56u16.to_le_bytes());
-    elf[56..58].copy_from_slice(&1u16.to_le_bytes());
-    let ph = &mut elf[64..HDR_LEN];
-    ph[0..4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
-    ph[4..8].copy_from_slice(&7u32.to_le_bytes()); // PF_R | PF_W | PF_X
-    ph[8..16].copy_from_slice(&(FILE_OFF as u64).to_le_bytes());
-    ph[16..24].copy_from_slice(&RAM_BASE.to_le_bytes());
-    ph[24..32].copy_from_slice(&RAM_BASE.to_le_bytes());
-    ph[32..40].copy_from_slice(&(image.len() as u64).to_le_bytes());
-    ph[40..48].copy_from_slice(&RAM_SIZE.to_le_bytes());
-    ph[48..56].copy_from_slice(&0x1000u64.to_le_bytes());
-    elf[FILE_OFF..].copy_from_slice(image);
-    elf
+    elf64::build(
+        RAM_BASE,
+        &[Segment {
+            vaddr: RAM_BASE,
+            data: image,
+            mem_size: RAM_SIZE,
+        }],
+    )
 }
 
 fn put_word(image: &mut [u8], pa: u64, word: u32) {

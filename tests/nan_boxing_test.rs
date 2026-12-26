@@ -111,7 +111,7 @@ fn test_extract_boxed_f32_zero() {
     let val: f32 = 0.0;
     let boxed = nan_box_f32(val);
     let extracted = extract_boxed_f32(boxed);
-    assert_eq!(extracted, 0.0);
+    assert_eq!(extracted.to_bits(), val.to_bits());
 }
 
 #[test]
@@ -359,17 +359,20 @@ fn test_constants() {
 
 #[test]
 fn test_special_values_preserved() {
-    // Test that special values are preserved through boxing/unboxing
+    // Compare raw bit patterns so -0.0 and +0.0 sign bits are distinguished.
     let special_values: [f32; 4] = [0.0, -0.0, f32::INFINITY, f32::NEG_INFINITY];
 
     for val in &special_values {
         let boxed = nan_box_f32(*val);
         let extracted = extract_boxed_f32(boxed);
 
-        // For non-NaN values, equality should hold
-        if !val.is_nan() {
-            assert_eq!(extracted, *val, "Failed for value: {}", val);
-        }
+        assert_eq!(
+            extracted.to_bits(),
+            val.to_bits(),
+            "Failed bit preservation for value: {} ({:#010x})",
+            val,
+            val.to_bits()
+        );
     }
 }
 

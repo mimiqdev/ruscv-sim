@@ -153,25 +153,39 @@ fn test_load_and_run_invalid_elf() {
 /// Test: load_and_run with truncated ELF
 #[test]
 fn test_load_and_run_truncated_elf() {
-    // ELF magic number but truncated program headers
+    // Valid 64-byte ELF64/RISC-V header declaring one program header that is missing.
     let truncated_elf = vec![
-        0x7f, 0x45, 0x4c, 0x46, // ELF magic
-        0x02, 0x01, 0x01, 0x00, // 64-bit, little endian, version, OS
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // Padding
-        0x02, 0x00, 0xF7, 0x00, // e_type, e_machine
-        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // e_version, e_entry
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // e_phoff
+        0x7f, 0x45, 0x4c, 0x46, // e_ident[0..4]: ELF magic
+        0x02, 0x01, 0x01, 0x00, // e_ident[4..8]: ELF64, little-endian, EV_CURRENT, SYSV
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // e_ident[8..16]: padding
+        0x02, 0x00, // e_type: ET_EXEC
+        0xF3, 0x00, // e_machine: EM_RISCV (243)
+        0x01, 0x00, 0x00, 0x00, // e_version: EV_CURRENT
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // e_entry
+        0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // e_phoff: 64
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // e_shoff
         0x00, 0x00, 0x00, 0x00, // e_flags
-        0x40, 0x00, 0x00, 0x00, // e_ehsize
-        0x00, 0x00, 0x00, 0x00, // e_phentsize, e_phnum
-        0x00, 0x00, 0x00, 0x00, // e_shentsize, e_shnum
-        0x00, 0x00, 0x00, 0x00, // e_shstrndx
+        0x40, 0x00, // e_ehsize: 64
+        0x38, 0x00, // e_phentsize: 56
+        0x01, 0x00, // e_phnum: 1 (truncated after header)
+        0x00, 0x00, // e_shentsize
+        0x00, 0x00, // e_shnum
+        0x00, 0x00, // e_shstrndx
     ];
+    assert_eq!(truncated_elf.len(), 64);
 
-    let result = load_and_run(&truncated_elf, Some(10), Some(0x40008000), None, false);
-
-    assert!(result.is_err());
+    let err = load_and_run(&truncated_elf, Some(10), Some(0x40008000), None, false).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("out of bounds")
+            || msg.contains("truncated")
+            || msg.contains("Program header"),
+        "expected truncation/bounds error, got: {msg}"
+    );
+    assert!(
+        !msg.contains("Unsupported machine"),
+        "should reach truncation check rather than rejecting architecture: {msg}"
+    );
 }
 
 /// Test: SystemBus creation
@@ -301,99 +315,91 @@ fn test_htif_exit_code_non_exit() {
 /// Test: HTIF exit code extraction with alternative format
 #[test]
 fn test_htif_exit_code_alternative_format() {
-    // This test relies on the internal implementation being correct
-    // The alternative format is tested indirectly through the simulator
-    let mut sim = RiscVSimulator::new(0x1000);
-    sim.set_tohost(0x40008000);
+    let elf = fixture::elf_with_code(&fixture::alternative_exit(42), 0, false, false, 0x3000);
+    let result = load_and_run(&elf, Some(10), Some(FIXED_TOHOST), None, false).unwrap();
 
-    // Write alternative format exit code to tohost using public API
-    let exit_code: u64 = (1u64 << 63) | 42;
-    {
-        let mut guard = sim.memory().lock().unwrap();
-        let _ = guard.write_dword(0x40008000, exit_code);
-    }
-
-    let result = sim.run(Some(1));
-    assert!(result.is_ok());
+    assert_eq!(result.exit_code, 42);
+    assert_eq!(result.cycles, 5);
+    assert_eq!(result.final_pc, fixture::BASE + 20);
+    assert!(!result.timed_out);
+    assert!(result.error.is_none());
 }
 
 /// Test: HTIF exit code extraction with standard HTIF format
 #[test]
 fn test_htif_exit_code_standard_format() {
-    let mut sim = RiscVSimulator::new(0x1000);
-    sim.set_tohost(0x40008000);
+    let code = [
+        fixture::standard_exit(7),
+        fixture::lui(4, 0x40008),
+        fixture::sd(5, 4, 0),
+    ];
+    let elf = fixture::elf_with_code(&code, 0, false, false, 0x3000);
+    let result = load_and_run(&elf, Some(10), Some(FIXED_TOHOST), None, false).unwrap();
 
-    // Write standard HTIF format exit code to tohost
-    // Standard format: (device << 56) | (cmd << 48) | (exit_code << 1) | 1
-    // where device=0 and cmd=0 simplifies to: (exit_code << 1) | 1
-    let exit_code: u64 = (1u64 << 1) | 1;
-    {
-        let mut guard = sim.memory().lock().unwrap();
-        let _ = guard.write_dword(0x40008000, exit_code);
+    assert_eq!(result.exit_code, 7);
+    assert_eq!(result.cycles, 3);
+    assert_eq!(result.final_pc, fixture::BASE + 12);
+    assert!(!result.timed_out);
+    assert!(result.error.is_none());
+}
+
+struct MockMemory;
+
+impl MemoryInterface for MockMemory {
+    fn read_byte(&self, _addr: u64) -> Result<u8, ruscv_sim::MemoryError> {
+        Ok(0)
     }
-
-    let result = sim.run(Some(1));
-    assert!(result.is_ok());
+    fn read_half(&self, _addr: u64) -> Result<u16, ruscv_sim::MemoryError> {
+        Ok(0)
+    }
+    fn read_word(&self, _addr: u64) -> Result<u32, ruscv_sim::MemoryError> {
+        Ok(0)
+    }
+    fn read_dword(&self, _addr: u64) -> Result<u64, ruscv_sim::MemoryError> {
+        Ok(0)
+    }
+    fn read_word_sext(&self, _addr: u64) -> Result<u64, ruscv_sim::MemoryError> {
+        Ok(0)
+    }
+    fn read_half_sext(&self, _addr: u64) -> Result<u64, ruscv_sim::MemoryError> {
+        Ok(0)
+    }
+    fn read_byte_sext(&self, _addr: u64) -> Result<u64, ruscv_sim::MemoryError> {
+        Ok(0)
+    }
+    fn read_word_zext(&self, _addr: u64) -> Result<u64, ruscv_sim::MemoryError> {
+        Ok(0)
+    }
+    fn read_half_zext(&self, _addr: u64) -> Result<u64, ruscv_sim::MemoryError> {
+        Ok(0)
+    }
+    fn read_byte_zext(&self, _addr: u64) -> Result<u64, ruscv_sim::MemoryError> {
+        Ok(0)
+    }
+    fn write_byte(&mut self, _addr: u64, _value: u8) -> Result<(), ruscv_sim::MemoryError> {
+        Ok(())
+    }
+    fn write_half(&mut self, _addr: u64, _value: u16) -> Result<(), ruscv_sim::MemoryError> {
+        Ok(())
+    }
+    fn write_word(&mut self, _addr: u64, _value: u32) -> Result<(), ruscv_sim::MemoryError> {
+        Ok(())
+    }
+    fn write_dword(&mut self, _addr: u64, _value: u64) -> Result<(), ruscv_sim::MemoryError> {
+        Ok(())
+    }
+    fn size(&self) -> usize {
+        0x1000
+    }
 }
 
 /// Test: dump_signature with None signature info
 #[test]
 fn test_dump_signature_none() {
     use ruscv_sim::executor::dump_signature;
-    use ruscv_sim::MemoryInterface;
     use std::sync::{Arc, Mutex};
 
-    struct MockMemory;
-    impl MemoryInterface for MockMemory {
-        fn read_byte(&self, _addr: u64) -> Result<u8, ruscv_sim::MemoryError> {
-            Ok(0)
-        }
-        fn read_half(&self, _addr: u64) -> Result<u16, ruscv_sim::MemoryError> {
-            Ok(0)
-        }
-        fn read_word(&self, _addr: u64) -> Result<u32, ruscv_sim::MemoryError> {
-            Ok(0)
-        }
-        fn read_dword(&self, _addr: u64) -> Result<u64, ruscv_sim::MemoryError> {
-            Ok(0)
-        }
-        fn read_word_sext(&self, _addr: u64) -> Result<u64, ruscv_sim::MemoryError> {
-            Ok(0)
-        }
-        fn read_half_sext(&self, _addr: u64) -> Result<u64, ruscv_sim::MemoryError> {
-            Ok(0)
-        }
-        fn read_byte_sext(&self, _addr: u64) -> Result<u64, ruscv_sim::MemoryError> {
-            Ok(0)
-        }
-        fn read_word_zext(&self, _addr: u64) -> Result<u64, ruscv_sim::MemoryError> {
-            Ok(0)
-        }
-        fn read_half_zext(&self, _addr: u64) -> Result<u64, ruscv_sim::MemoryError> {
-            Ok(0)
-        }
-        fn read_byte_zext(&self, _addr: u64) -> Result<u64, ruscv_sim::MemoryError> {
-            Ok(0)
-        }
-        fn write_byte(&mut self, _addr: u64, _value: u8) -> Result<(), ruscv_sim::MemoryError> {
-            Ok(())
-        }
-        fn write_half(&mut self, _addr: u64, _value: u16) -> Result<(), ruscv_sim::MemoryError> {
-            Ok(())
-        }
-        fn write_word(&mut self, _addr: u64, _value: u32) -> Result<(), ruscv_sim::MemoryError> {
-            Ok(())
-        }
-        fn write_dword(&mut self, _addr: u64, _value: u64) -> Result<(), ruscv_sim::MemoryError> {
-            Ok(())
-        }
-        fn size(&self) -> usize {
-            0x1000
-        }
-    }
-
-    let mem: Arc<Mutex<dyn ruscv_sim::MemoryInterface + Send + Sync>> =
-        Arc::new(Mutex::new(MockMemory));
+    let mem: Arc<Mutex<dyn MemoryInterface + Send + Sync>> = Arc::new(Mutex::new(MockMemory));
     let result = dump_signature(&mem, None);
     assert_eq!(result.unwrap(), None);
 }
@@ -403,60 +409,9 @@ fn test_dump_signature_none() {
 fn test_dump_signature_zero_size() {
     use ruscv_sim::elf::SignatureInfo;
     use ruscv_sim::executor::dump_signature;
-    use ruscv_sim::MemoryInterface;
     use std::sync::{Arc, Mutex};
 
-    struct MockMemory;
-    impl MemoryInterface for MockMemory {
-        fn read_byte(&self, _addr: u64) -> Result<u8, ruscv_sim::MemoryError> {
-            Ok(0)
-        }
-        fn read_half(&self, _addr: u64) -> Result<u16, ruscv_sim::MemoryError> {
-            Ok(0)
-        }
-        fn read_word(&self, _addr: u64) -> Result<u32, ruscv_sim::MemoryError> {
-            Ok(0)
-        }
-        fn read_dword(&self, _addr: u64) -> Result<u64, ruscv_sim::MemoryError> {
-            Ok(0)
-        }
-        fn read_word_sext(&self, _addr: u64) -> Result<u64, ruscv_sim::MemoryError> {
-            Ok(0)
-        }
-        fn read_half_sext(&self, _addr: u64) -> Result<u64, ruscv_sim::MemoryError> {
-            Ok(0)
-        }
-        fn read_byte_sext(&self, _addr: u64) -> Result<u64, ruscv_sim::MemoryError> {
-            Ok(0)
-        }
-        fn read_word_zext(&self, _addr: u64) -> Result<u64, ruscv_sim::MemoryError> {
-            Ok(0)
-        }
-        fn read_half_zext(&self, _addr: u64) -> Result<u64, ruscv_sim::MemoryError> {
-            Ok(0)
-        }
-        fn read_byte_zext(&self, _addr: u64) -> Result<u64, ruscv_sim::MemoryError> {
-            Ok(0)
-        }
-        fn write_byte(&mut self, _addr: u64, _value: u8) -> Result<(), ruscv_sim::MemoryError> {
-            Ok(())
-        }
-        fn write_half(&mut self, _addr: u64, _value: u16) -> Result<(), ruscv_sim::MemoryError> {
-            Ok(())
-        }
-        fn write_word(&mut self, _addr: u64, _value: u32) -> Result<(), ruscv_sim::MemoryError> {
-            Ok(())
-        }
-        fn write_dword(&mut self, _addr: u64, _value: u64) -> Result<(), ruscv_sim::MemoryError> {
-            Ok(())
-        }
-        fn size(&self) -> usize {
-            0x1000
-        }
-    }
-
-    let mem: Arc<Mutex<dyn ruscv_sim::MemoryInterface + Send + Sync>> =
-        Arc::new(Mutex::new(MockMemory));
+    let mem: Arc<Mutex<dyn MemoryInterface + Send + Sync>> = Arc::new(Mutex::new(MockMemory));
     let sig_info = SignatureInfo {
         vaddr: 0x8000_0000,
         size: 0,
@@ -677,12 +632,15 @@ fn test_simulator_set_tohost() {
 /// Test: RiscVSimulator run with max_cycles
 #[test]
 fn test_simulator_run_with_max_cycles() {
-    let mut sim = RiscVSimulator::new(0x1000);
+    let mut sim = RiscVSimulator::new(0x10000);
+    sim.load_elf(&no_exit_elf()).unwrap();
     sim.set_max_cycles(10);
 
-    let result = sim.run(Some(5));
-    // Should complete (either timeout or error)
-    assert!(result.is_ok());
+    let result = sim.run(Some(5)).unwrap();
+    assert!(result.timed_out);
+    assert_eq!(result.cycles, 5);
+    assert_eq!(result.exit_code, 1);
+    assert_eq!(result.final_pc, fixture::BASE + 20);
 }
 
 /// Test: RiscVSimulator run with default max_cycles
@@ -742,67 +700,25 @@ fn test_load_and_run_default_tohost() {
 /// Test: load_and_run with tohost_addr and log_commits both None
 #[test]
 fn test_load_and_run_both_none() {
-    let result =
-        load_and_run(&fixed_exit_elf(), Some(10), Some(FIXED_TOHOST), None, false).unwrap();
+    let code = [
+        fixture::standard_exit(3),
+        fixture::auipc(4, 1),
+        fixture::addi(4, 4, -4),
+        fixture::sd(5, 4, 0),
+    ];
+    let elf = fixture::elf_with_code(&code, 0, true, false, 0x3000);
+    let result = load_and_run(&elf, Some(10), None, None, false).unwrap();
 
-    assert_successful_exit(result, 3);
+    assert_eq!(result.exit_code, 3);
+    assert_eq!(result.cycles, 4);
+    assert_eq!(result.final_pc, fixture::BASE + 16);
+    assert!(!result.timed_out);
+    assert!(result.error.is_none());
 }
 
-/// Helper function to create a minimal ELF file for testing
+/// Helper function to create a minimal valid ELF64/RISC-V executable for testing.
 fn create_minimal_elf() -> Vec<u8> {
-    // This creates a minimal valid 64-bit RISC-V ELF file
-    // Structure based on RISCV ELF specification
-
-    let mut elf = Vec::new();
-
-    // ELF Header
-    // e_ident
-    elf.extend_from_slice(&[0x7f, 0x45, 0x4c, 0x46]); // Magic
-    elf.extend_from_slice(&[0x02, 0x01, 0x01, 0x00]); // 64-bit, little endian, version 1, SYSV
-    elf.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]); // Padding
-
-    // e_type, e_machine
-    elf.extend_from_slice(&[0x02, 0x00]); // ET_EXEC
-    elf.extend_from_slice(&[0xF3, 0x00]); // EM_RISCV (243)
-
-    // e_version, e_entry
-    elf.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]); // EV_CURRENT
-    elf.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]); // entry = 0
-
-    // e_phoff, e_shoff
-    elf.extend_from_slice(&[0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]); // phoff = 0x40
-    elf.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]); // shoff = 0
-
-    // e_flags, e_ehsize
-    elf.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // RISC-V flags
-    elf.extend_from_slice(&[0x40, 0x00]); // ehsize = 64
-
-    // e_phentsize, e_phnum
-    elf.extend_from_slice(&[0x38, 0x00]); // phentsize = 56 (sizeof(Phdr))
-    elf.extend_from_slice(&[0x01, 0x00]); // phnum = 1
-
-    // e_shentsize, e_shnum, e_shstrndx
-    elf.extend_from_slice(&[0x00, 0x00]); // shentsize = 0
-    elf.extend_from_slice(&[0x00, 0x00]); // shnum = 0
-    elf.extend_from_slice(&[0x00, 0x00]); // shstrndx = 0
-
-    // Program Header (PT_LOAD at 0x40)
-    elf.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]); // p_type = PT_LOAD
-    elf.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]); // p_flags
-
-    // p_offset, p_vaddr, p_paddr
-    elf.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]); // offset = 0
-    elf.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]); // vaddr = 0
-    elf.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]); // paddr = 0
-
-    // p_filesz, p_memsz
-    elf.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]); // filesz = 0
-    elf.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]); // memsz = 0
-
-    // p_align
-    elf.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]); // align = 0
-
-    elf
+    common::elf64::build_code(0, &[fixture::nop()], 0x100)
 }
 
 /// Test: RiscVSimulator step operation
@@ -810,21 +726,30 @@ fn create_minimal_elf() -> Vec<u8> {
 fn test_simulator_step() {
     let mut sim = RiscVSimulator::new(0x1000);
 
-    // Load minimal ELF
-    let _ = sim.load_elf(&create_minimal_elf());
-
-    // Step should work (may error on invalid instruction)
-    let _ = sim.step();
+    assert_eq!(sim.load_elf(&create_minimal_elf()).unwrap(), 0);
+    sim.step().unwrap();
+    assert_eq!(sim.state().pc, 4);
 }
 
 /// Test: RiscVSimulator run operation
 #[test]
 fn test_simulator_run_until_exit() {
-    let mut sim = RiscVSimulator::new(0x1000);
+    let code = [
+        fixture::standard_exit(5),
+        fixture::auipc(4, 1),
+        fixture::addi(4, 4, -4),
+        fixture::sd(5, 4, 0),
+    ];
+    let elf = fixture::elf_with_code(&code, 0, true, false, 0x3000);
+    let mut sim = RiscVSimulator::new(0x10000);
+    sim.load_elf(&elf).unwrap();
 
-    // This tests run() function which includes exit detection
-    let result = sim.run(Some(10));
-    assert!(result.is_ok());
+    let result = sim.run(Some(10)).unwrap();
+    assert_eq!(result.exit_code, 5);
+    assert_eq!(result.cycles, 4);
+    assert_eq!(result.final_pc, fixture::BASE + 16);
+    assert!(!result.timed_out);
+    assert!(result.error.is_none());
 }
 
 /// Test: load_and_run with verbose output
@@ -990,7 +915,7 @@ fn test_simulator_load_elf_file() {
     let elf_data = create_minimal_elf();
     std::fs::write(&elf_file, &elf_data).unwrap();
     let result = sim.load_elf_file(elf_file.to_str().unwrap());
-    assert!(result.is_ok() || result.is_err());
+    assert_eq!(result.unwrap(), 0);
 }
 
 /// Test: RiscVSimulator read_mem and write_mem

@@ -28,9 +28,7 @@ fn create_div_instr(rs1: u8, rs2: u8, rd: u8, funct7: u8) -> DecodedInstruction 
     }
 }
 
-// ========================================
-// DIV Tests (funct7 = 0b000_0001)
-// ========================================
+// DIV tests (funct7 = 0b000_0001)
 
 #[test]
 fn test_div_basic() {
@@ -55,7 +53,7 @@ fn test_div_negative_positive() {
     let mut mem = SimpleMemory::new(0x1000);
 
     ruscv_sim::isa::rv64m::div::exec_div(&instr, &mut state, &mut mem).unwrap();
-    assert_eq!(state.regs[3] as i32, -10);
+    assert_eq!(state.regs[3], (-10i64) as u64);
 }
 
 #[test]
@@ -68,7 +66,7 @@ fn test_div_positive_negative() {
     let mut mem = SimpleMemory::new(0x1000);
 
     ruscv_sim::isa::rv64m::div::exec_div(&instr, &mut state, &mut mem).unwrap();
-    assert_eq!(state.regs[3] as i32, -10);
+    assert_eq!(state.regs[3], (-10i64) as u64);
 }
 
 #[test]
@@ -81,7 +79,7 @@ fn test_div_negative_negative() {
     let mut mem = SimpleMemory::new(0x1000);
 
     ruscv_sim::isa::rv64m::div::exec_div(&instr, &mut state, &mut mem).unwrap();
-    assert_eq!(state.regs[3] as i32, 10);
+    assert_eq!(state.regs[3], 10u64);
 }
 
 #[test]
@@ -151,9 +149,7 @@ fn test_div_remainder_truncated() {
     assert_eq!(state.regs[3], 3); // 100 / 30 = 3.33... truncated to 3
 }
 
-// ========================================
-// DIVU Tests (funct7 = 0b000_0001)
-// ========================================
+// DIVU tests (funct7 = 0b000_0001)
 
 #[test]
 fn test_divu_basic() {
@@ -171,14 +167,14 @@ fn test_divu_basic() {
 #[test]
 fn test_divu_large_unsigned() {
     let mut state = CoreState::default();
-    state.regs[1] = 0xFFFF_FFFF;
+    state.regs[1] = u64::MAX;
     state.regs[2] = 2;
 
     let instr = create_div_instr(1, 2, 3, 0b000_0001);
     let mut mem = SimpleMemory::new(0x1000);
 
     ruscv_sim::isa::rv64m::div::exec_divu(&instr, &mut state, &mut mem).unwrap();
-    assert_eq!(state.regs[3], 0x7FFF_FFFF);
+    assert_eq!(state.regs[3], 0x7FFF_FFFF_FFFF_FFFF);
 }
 
 #[test]
@@ -197,21 +193,21 @@ fn test_divu_by_zero() {
 #[test]
 fn test_divu_high_bit_set() {
     let mut state = CoreState::default();
-    state.regs[1] = 0x8000_0000; // 2^31
+    state.regs[1] = 1u64 << 63;
     state.regs[2] = 2;
 
     let instr = create_div_instr(1, 2, 3, 0b000_0001);
     let mut mem = SimpleMemory::new(0x1000);
 
     ruscv_sim::isa::rv64m::div::exec_divu(&instr, &mut state, &mut mem).unwrap();
-    assert_eq!(state.regs[3], 0x4000_0000); // 2^30
+    assert_eq!(state.regs[3], 1u64 << 62);
 }
 
 #[test]
 fn test_divu_small_by_large() {
     let mut state = CoreState::default();
     state.regs[1] = 1;
-    state.regs[2] = 0x8000_0000;
+    state.regs[2] = 1u64 << 63;
 
     let instr = create_div_instr(1, 2, 3, 0b000_0001);
     let mut mem = SimpleMemory::new(0x1000);
@@ -220,9 +216,7 @@ fn test_divu_small_by_large() {
     assert_eq!(state.regs[3], 0);
 }
 
-// ========================================
-// REM Tests (funct7 = 0b000_0001)
-// ========================================
+// REM tests (funct7 = 0b000_0001)
 
 #[test]
 fn test_rem_basic() {
@@ -247,7 +241,7 @@ fn test_rem_negative_positive() {
     let mut mem = SimpleMemory::new(0x1000);
 
     ruscv_sim::isa::rv64m::div::exec_rem(&instr, &mut state, &mut mem).unwrap();
-    assert_eq!(state.regs[3] as i32, -10); // (-100) % 30 = -10
+    assert_eq!(state.regs[3], (-10i64) as u64);
 }
 
 #[test]
@@ -260,7 +254,7 @@ fn test_rem_positive_negative() {
     let mut mem = SimpleMemory::new(0x1000);
 
     ruscv_sim::isa::rv64m::div::exec_rem(&instr, &mut state, &mut mem).unwrap();
-    assert_eq!(state.regs[3] as i32, 10); // 100 % (-30) = 10
+    assert_eq!(state.regs[3], 10u64);
 }
 
 #[test]
@@ -273,7 +267,7 @@ fn test_rem_negative_negative() {
     let mut mem = SimpleMemory::new(0x1000);
 
     ruscv_sim::isa::rv64m::div::exec_rem(&instr, &mut state, &mut mem).unwrap();
-    assert_eq!(state.regs[3] as i32, -10); // (-100) % (-30) = -10
+    assert_eq!(state.regs[3], (-10i64) as u64);
 }
 
 #[test]
@@ -292,14 +286,14 @@ fn test_rem_by_zero() {
 #[test]
 fn test_rem_overflow() {
     let mut state = CoreState::default();
-    state.regs[1] = 0xFFFF_FFFF_8000_0000; // MIN i32 sign-extended to i64
-    state.regs[2] = 0xFFFF_FFFF_FFFF_FFFF; // -1 in two's complement
+    state.regs[1] = i64::MIN as u64;
+    state.regs[2] = (-1i64) as u64;
 
     let instr = create_div_instr(1, 2, 3, 0b000_0001);
     let mut mem = SimpleMemory::new(0x1000);
 
     ruscv_sim::isa::rv64m::div::exec_rem(&instr, &mut state, &mut mem).unwrap();
-    assert_eq!(state.regs[3], 0); // Remainder is 0
+    assert_eq!(state.regs[3], 0);
 }
 
 #[test]
@@ -315,9 +309,7 @@ fn test_rem_exact_division() {
     assert_eq!(state.regs[3], 0); // 100 % 10 = 0
 }
 
-// ========================================
-// REMU Tests (funct7 = 0b000_0001)
-// ========================================
+// REMU tests (funct7 = 0b000_0001)
 
 #[test]
 fn test_remu_basic() {
@@ -335,14 +327,14 @@ fn test_remu_basic() {
 #[test]
 fn test_remu_large_unsigned() {
     let mut state = CoreState::default();
-    state.regs[1] = 0xFFFF_FFFF;
+    state.regs[1] = u64::MAX;
     state.regs[2] = 1000;
 
     let instr = create_div_instr(1, 2, 3, 0b000_0001);
     let mut mem = SimpleMemory::new(0x1000);
 
     ruscv_sim::isa::rv64m::div::exec_remu(&instr, &mut state, &mut mem).unwrap();
-    assert_eq!(state.regs[3], 0xFFFF_FFFF % 1000);
+    assert_eq!(state.regs[3], u64::MAX % 1000);
 }
 
 #[test]
@@ -361,33 +353,32 @@ fn test_remu_by_zero() {
 #[test]
 fn test_remu_high_bit_set() {
     let mut state = CoreState::default();
-    state.regs[1] = 0x8000_0000; // 2^31
+    state.regs[1] = 1u64 << 63;
     state.regs[2] = 1000;
 
     let instr = create_div_instr(1, 2, 3, 0b000_0001);
     let mut mem = SimpleMemory::new(0x1000);
 
     ruscv_sim::isa::rv64m::div::exec_remu(&instr, &mut state, &mut mem).unwrap();
-    assert_eq!(state.regs[3], 0x8000_0000 % 1000);
+    assert_eq!(state.regs[3], (1u64 << 63) % 1000);
 }
 
-// ========================================
-// Property Tests
-// ========================================
+// Property tests
 
 #[test]
 fn test_div_mul_property() {
-    // Test that (a / b) * b + (a % b) = a
-    let test_cases = [
-        (100i32, 30i32),
-        (100i32, -30i32),
-        (-100i32, 30i32),
-        (-100i32, -30i32),
-        (100i32, 7i32),
-        (0i32, 5i32),
-        (1i32, 1i32),
-        (1i32, -1i32),
-        (7i32, 1i32),
+    let test_cases: [(i64, i64); 11] = [
+        (100, 30),
+        (100, -30),
+        (-100, 30),
+        (-100, -30),
+        (100, 7),
+        (0, 5),
+        (1, 1),
+        (1, -1),
+        (7, 1),
+        (i64::MIN, 3),
+        (i64::MAX, -7),
     ];
 
     for (a, b) in test_cases {
@@ -398,12 +389,12 @@ fn test_div_mul_property() {
         let instr = create_div_instr(1, 2, 3, 0b000_0001);
         let mut mem = SimpleMemory::new(0x1000);
         ruscv_sim::isa::rv64m::div::exec_div(&instr, &mut state, &mut mem).unwrap();
-        let div_result = state.regs[3] as i32;
+        let div_result = state.regs[3] as i64;
 
         let instr = create_div_instr(1, 2, 4, 0b000_0001);
         let mut mem = SimpleMemory::new(0x1000);
         ruscv_sim::isa::rv64m::div::exec_rem(&instr, &mut state, &mut mem).unwrap();
-        let rem_result = state.regs[4] as i32;
+        let rem_result = state.regs[4] as i64;
 
         let computed = div_result.wrapping_mul(b).wrapping_add(rem_result);
         assert_eq!(
@@ -416,19 +407,19 @@ fn test_div_mul_property() {
 
 #[test]
 fn test_divu_remu_property() {
-    // Test that (a / b) * b + (a % b) = a for unsigned
-    let test_cases = [
-        (100u32, 30u32),
-        (0xFFFF_FFFFu32, 1000u32),
-        (0x8000_0000u32, 2u32),
-        (1u32, 1u32),
-        (1u32, 2u32),
+    let test_cases: [(u64, u64); 6] = [
+        (100, 30),
+        (u64::MAX, 1000),
+        (1u64 << 63, 2),
+        (1u64 << 63, 7),
+        (1, 1),
+        (1, 2),
     ];
 
     for (a, b) in test_cases {
         let mut state = CoreState::default();
-        state.regs[1] = a as u64;
-        state.regs[2] = b as u64;
+        state.regs[1] = a;
+        state.regs[2] = b;
 
         let instr = create_div_instr(1, 2, 3, 0b000_0001);
         let mut mem = SimpleMemory::new(0x1000);
@@ -440,9 +431,9 @@ fn test_divu_remu_property() {
         ruscv_sim::isa::rv64m::div::exec_remu(&instr, &mut state, &mut mem).unwrap();
         let rem_result = state.regs[4];
 
-        let computed = div_result.wrapping_mul(b as u64).wrapping_add(rem_result);
+        let computed = div_result.wrapping_mul(b).wrapping_add(rem_result);
         assert_eq!(
-            computed, a as u64,
+            computed, a,
             "Property failed: ({} / {}) * {} + ({} % {}) = {}",
             a, b, b, a, b, computed
         );
@@ -495,18 +486,17 @@ fn test_div_edge_cases() {
 
 #[test]
 fn test_rem_edge_cases() {
-    // Test edge cases for REM
-    let test_cases: Vec<(i32, i32)> = vec![
-        (i32::MAX, 1),
-        (i32::MIN, -1),
-        (i32::MIN, 1),
-        (1, i32::MAX),
+    let test_cases: Vec<(i64, i64)> = vec![
+        (i64::MAX, 1),
+        (i64::MIN, -1),
+        (i64::MIN, 1),
+        (1, i64::MAX),
         (-1, 1),
         (10, -1),
         (0, 1),
         (0, -1),
-        (i32::MAX, i32::MAX),
-        (i32::MIN, i32::MIN),
+        (i64::MAX, i64::MAX),
+        (i64::MIN, i64::MIN),
     ];
 
     for (a, b) in test_cases {
@@ -519,18 +509,16 @@ fn test_rem_edge_cases() {
         let result = ruscv_sim::isa::rv64m::div::exec_rem(&instr, &mut state, &mut mem);
 
         if b == 0 {
-            // Division by zero - remainder is dividend
             assert!(result.is_ok());
             assert_eq!(state.regs[3], a as u64);
-        } else if a == i32::MIN && b == -1 {
-            // Overflow case
+        } else if a == i64::MIN && b == -1 {
             assert!(result.is_ok());
             assert_eq!(state.regs[3], 0);
         } else {
             assert!(result.is_ok());
             let expected = a % b;
             assert_eq!(
-                state.regs[3] as i32, expected,
+                state.regs[3] as i64, expected,
                 "Remainder failed: {} % {}",
                 a, b
             );
