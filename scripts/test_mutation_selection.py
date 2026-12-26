@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import threading
 import time
@@ -46,6 +47,32 @@ class Workspace(unittest.TestCase):
                 patch.object(tempfile, "tempdir", None), runner.mutation_workspace() as (work, cargo):
             self.assertEqual(work.parent, Path(scratch))
             self.assertEqual(cargo.parent, work)
+
+
+class Seed(unittest.TestCase):
+    def test_a_seed_never_supplies_this_crates_own_output(self):
+        # The old build is newer than the source, as a cached one can be.
+        with tempfile.TemporaryDirectory() as scratch:
+            source, seed, target = (Path(scratch) / name for name in ("source", "seed", "target"))
+            (source / "src").mkdir(parents=True)
+            (source / "Cargo.toml").write_text(
+                '[package]\nname = "ruscv-sim"\nversion = "0.1.0"\nedition = "2021"\n')
+            main = source / "src/main.rs"
+            environment = dict(os.environ, CARGO_TARGET_DIR=str(seed), RUSTC_WRAPPER="")
+
+            def output():
+                return subprocess.check_output(["cargo", "run", "--quiet", "--offline"],
+                                               cwd=source, env=environment, text=True)
+
+            main.write_text('fn main() { println!("old"); }')
+            os.utime(main, (1, 1))
+            self.assertEqual(output(), "old\n")
+            main.write_text('fn main() { println!("new"); }')
+            os.utime(main, (1, 1))
+            environment["CARGO_TARGET_DIR"] = str(target)
+            runner.seed_target(seed, source, environment)
+            self.assertTrue(target.is_dir())
+            self.assertEqual(output(), "new\n")
 
 
 class Selection(unittest.TestCase):

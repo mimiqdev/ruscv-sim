@@ -161,6 +161,15 @@ jobs:
         with:
           toolchain: stable
 
+      # Dependencies only: the action drops this crate's own output.  Only main
+      # saves, because the repository has 10 GB for every cache.
+      - name: Cache dependencies
+        # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
       # test_add_direct assembles a bare-metal ELF during Rust tests.
       - name: Install RISC-V GNU toolchain
         uses: ./.github/actions/riscv-toolchain
@@ -278,6 +287,15 @@ jobs:
         with:
           toolchain: stable
 
+      # One shard saves, from main; see the Rust test suite job.
+      - name: Cache dependencies
+        id: cache
+        # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: mutations
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
+
       # test_add_direct assembles a bare-metal ELF during Rust tests.
       - name: Install RISC-V GNU toolchain
         uses: ./.github/actions/riscv-toolchain
@@ -287,6 +305,15 @@ jobs:
       # fetch: it no longer inherits one from the quality job's earlier steps.
       - name: Fetch dependencies
         run: cargo fetch --locked
+
+      # The runner copies these dependencies into each worker's build directory
+      # and removes this crate's own output from the copy.
+      - name: Build the dependencies
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: cargo test --all-features --lib --no-run
 
       # Each control rebuilds one changed file, so incremental builds without
       # debug information matter here.  Those builds do not fill four cores, so
@@ -302,7 +329,8 @@ jobs:
         run: |
           total=$(jq length <<<"$SHARDS")
           python3 scripts/verify_stage6_mutations.py --source-ref HEAD \
-            ${BASE:+--changed-since "$BASE"} --shard "$SHARD/$total" --jobs 2
+            ${BASE:+--changed-since "$BASE"} --shard "$SHARD/$total" --jobs 2 \
+            --seed-target "$CARGO_TARGET_DIR"
 
   mutation-controls:
     name: Debug mutation controls

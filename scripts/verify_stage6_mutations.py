@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -125,6 +126,21 @@ def shard_count(units: int) -> int:
     return min(MAX_SHARDS, -(-units // UNITS_PER_SHARD))
 
 
+def seed_target(seed: Path, source: Path, environment: dict) -> None:
+    """Start one worker's Cargo directory from the dependencies built in `seed`.
+
+    The archived sources carry the commit's timestamps, so Cargo would accept
+    this crate's own output from an older build as fresh and a control would
+    test the wrong code.  Only dependencies may survive the copy.
+    """
+    if not seed.is_dir():
+        return
+    target = environment["CARGO_TARGET_DIR"]
+    shutil.copytree(seed, target, symlinks=True, dirs_exist_ok=True)
+    subprocess.run(["cargo", "clean", "--quiet", "--offline", "--package", "ruscv-sim"],
+                   cwd=source, env=environment, check=True)
+
+
 def run_all(cases: list, jobs: int, run) -> None:
     """Call run(worker, unit) once for every control, on up to `jobs` workers.
 
@@ -185,6 +201,8 @@ def main() -> None:
                         help="print the shard numbers needed as JSON and exit")
     parser.add_argument("--jobs", type=int, default=1, metavar="N",
                         help="run N controls at once, each worker with its own source and build")
+    parser.add_argument("--seed-target", metavar="DIR", type=Path,
+                        help="copy already built dependencies from this Cargo target directory")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs needs N >= 1")
@@ -226,6 +244,8 @@ def main() -> None:
                                CARGO_TERM_COLOR="never")
             for key in ["RUSCV_S6_DMSTATUS_VERSION", "RUSCV_S6_DATACOUNT"]:
                 environment.pop(key, None)
+            if args.seed_target:
+                seed_target(args.seed_target, source, environment)
             workers.append((source, environment))
 
         def run(worker: int, unit: dict) -> None:
