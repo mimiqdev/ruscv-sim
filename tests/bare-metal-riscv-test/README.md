@@ -76,11 +76,12 @@ make -j$(nproc)
 ./scripts/compile_riscv_tests.sh
 ```
 
-或者手动编译到独立临时路径：
+或者手动编译到独立临时路径并运行：
 
 ```bash
 riscv64-unknown-elf-as -march=rv64ima_zicsr -mabi=lp64 tests/bare-metal-riscv-test/rv64i/add.S -o /tmp/add.o
 riscv64-unknown-elf-ld -T tests/bare-metal-riscv-test/linker.ld /tmp/add.o -o /tmp/add.elf
+cargo run -- run /tmp/add.elf --max-cycles 100000
 ```
 
 `s4_*` guest 需改用 `-T tests/bare-metal-riscv-test/linker-s4.ld`：其镜像内含页表，tohost 必须位于镜像之后的独立页。`rv64ifd/` 下的 F/D 与 Zcd guest 同样使用 `linker-s4.ld`，镜像内包含数据表、暂存区和陷阱处理器。
@@ -99,7 +100,7 @@ riscv64-unknown-elf-ld -T tests/bare-metal-riscv-test/linker.ld /tmp/add.o -o /t
 cargo test --test test_elf_loader
 ```
 
-**方式 3: 手动运行**
+**方式 3: 手动运行（运行 `./scripts/compile_riscv_tests.sh` 生成的 ELF）**
 
 ```bash
 cargo run -- run target/riscv-elf-tests/rv64i/add.elf --max-cycles 100000
