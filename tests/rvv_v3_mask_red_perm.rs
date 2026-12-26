@@ -2091,7 +2091,9 @@ fn public_elf_rva23u64_vmv_s_x_vstart_and_mask_perm_overlaps() {
         "public ELF RVA23U64 vmv.s.x/mask_perm overlap guest must pass"
     );
 
-    let target_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    let target_dir = std::path::Path::new(env!("CARGO_BIN_EXE_ruscv-sim"))
+        .parent()
+        .expect("ruscv-sim binary parent dir");
     let tmp = tempfile::tempdir_in(target_dir).unwrap();
     let elf_path = tmp.path().join("vmv_s_x_mask_perm.elf");
     std::fs::write(&elf_path, &elf_bytes).unwrap();

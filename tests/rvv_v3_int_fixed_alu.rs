@@ -2519,7 +2519,9 @@ fn public_elf_rva23u64_int_alu_multi_eew_source_overlaps_trap() {
         "public ELF RVA23U64 int_alu multi-EEW overlap guest must pass"
     );
 
-    let target_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    let target_dir = std::path::Path::new(env!("CARGO_BIN_EXE_ruscv-sim"))
+        .parent()
+        .expect("ruscv-sim binary parent dir");
     let tmp = tempfile::tempdir_in(target_dir).unwrap();
     let elf_path = tmp.path().join("int_alu_overlap.elf");
     std::fs::write(&elf_path, &elf_bytes).unwrap();

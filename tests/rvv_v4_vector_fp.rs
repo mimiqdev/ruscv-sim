@@ -2100,7 +2100,9 @@ fn public_elf_rva23u64_vfmv_s_f_vstart_semantics() {
         "public ELF RVA23U64 vfmv.s.f vstart guest must pass"
     );
 
-    let target_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    let target_dir = std::path::Path::new(env!("CARGO_BIN_EXE_ruscv-sim"))
+        .parent()
+        .expect("ruscv-sim binary parent dir");
     let tmp = tempfile::tempdir_in(target_dir).unwrap();
     let elf_path = tmp.path().join("vfmv_s_f_vstart.elf");
     std::fs::write(&elf_path, &elf_bytes).unwrap();
