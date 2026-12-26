@@ -49,6 +49,7 @@ jobs:
     outputs:
       code: ${{ steps.plan.outputs.code }}
       shards: ${{ steps.plan.outputs.shards }}
+      dockerfile_changed: ${{ steps.plan.outputs.dockerfile_changed }}
 
     steps:
       - name: Checkout repository
@@ -75,16 +76,22 @@ jobs:
         run: |
           set -euo pipefail
           code=true
+          dockerfile_changed=true
           scope=()
           if [ -n "$BASE" ]; then
             changed=$(git diff --name-only --no-renames "$BASE...HEAD")
             grep -qv '\.md$' <<<"$changed" || code=false
+            grep -qE '^(Dockerfile|\.dockerignore|scripts/debug/spike-5d996117-empty-progbuf\.patch)$' <<<"$changed" || dockerfile_changed=false
             scope=(--changed-since "$BASE")
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            changed=$(git diff --name-only --no-renames HEAD~1...HEAD)
+            grep -qE '^(Dockerfile|\.dockerignore|scripts/debug/spike-5d996117-empty-progbuf\.patch)$' <<<"$changed" || dockerfile_changed=false
           fi
           shards=$(python3 scripts/verify_stage6_mutations.py --plan "${scope[@]}")
           echo "code=$code" >> "$GITHUB_OUTPUT"
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
-          echo "code=$code shards=$shards"
+          echo "dockerfile_changed=$dockerfile_changed" >> "$GITHUB_OUTPUT"
+          echo "code=$code shards=$shards dockerfile_changed=$dockerfile_changed"
 
   # A skipped job satisfies a required check.  A failed plan leaves `code`
   # empty, so the heavy jobs then run.
@@ -249,15 +256,11 @@ jobs:
             test "$RESULT" = success
           fi
 
-  # Stage 6 U5. Build ruscv-sim-dev:ci from this checkout's Dockerfile, using
-  # the same inputs as the development-container workflow, and run the attach
-  # script inside that image. Spike is the Dockerfile pin: commit 5d996117
-  # plus scripts/debug/spike-5d996117-empty-progbuf.patch. --require-spike
-  # makes the live comparison mandatory.
-  #
-  # The rolling tag ghcr.io/mimiqdev/ruscv-sim-dev:main is the image published
-  # from main (6fc09766, Spike v1.1.0). This job builds the checkout
-  # Dockerfile so the comparison uses the U5 pin. Pull requests do not publish.
+  # Stage 6 U5. When Dockerfile and its Spike patch are unchanged, pull the
+  # published rolling image `ghcr.io/mimiqdev/ruscv-sim-dev:main` (built from
+  # main's Dockerfile with Spike 5d996117 and SystemC 3.0.2) instead of running
+  # Buildx + GHA cache import/export on every PR. Fall back to building from
+  # the checkout Dockerfile whenever the image inputs change or the pull fails.
   debug-attach:
     name: Debug attach
     needs: changes
@@ -276,17 +279,31 @@ jobs:
       - name: Check the attach script
         run: bash -n scripts/debug_attach.sh
 
+      - name: Pull prebuilt development image
+        id: pull-image
+        if: needs.changes.outputs.dockerfile_changed == 'false'
+        run: |
+          if docker pull ghcr.io/mimiqdev/ruscv-sim-dev:main; then
+            docker tag ghcr.io/mimiqdev/ruscv-sim-dev:main ruscv-sim-dev:ci
+            echo "pulled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "pulled=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Set up Docker Buildx
+        if: steps.pull-image.outputs.pulled != 'true'
         # v4.3.0
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e
 
       - name: Detect runner account IDs
         id: runner-account
+        if: steps.pull-image.outputs.pulled != 'true'
         run: |
           echo "uid=$(id -u)" >> "$GITHUB_OUTPUT"
           echo "gid=$(id -g)" >> "$GITHUB_OUTPUT"
 
       - name: Build image
+        if: steps.pull-image.outputs.pulled != 'true'
         # v7.3.0
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a
         with:
@@ -301,26 +318,38 @@ jobs:
           cache-from: type=gha,scope=dev-container
           cache-to: type=gha,mode=max,scope=dev-container
 
+      - name: Cache Cargo registry and build artifacts
+        # v6.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ${{ runner.temp }}/cargo-home/registry/index
+            ${{ runner.temp }}/cargo-home/registry/cache
+            ${{ runner.temp }}/cargo-home/git/db
+            target/ci-cargo
+          key: docker-cargo-debug-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            docker-cargo-debug-${{ runner.os }}-
+
       - name: Run the OpenOCD and GDB attach script
         run: |
+          mkdir -p "${{ runner.temp }}/cargo-home" target/ci-cargo
           docker run --rm \
+            --user "$(id -u):$(id -g)" \
             --volume "${{ github.workspace }}:/workspace" \
+            --volume "${{ runner.temp }}/cargo-home:/cargo-home" \
             --workdir /workspace \
+            --env HOME=/tmp \
+            --env CARGO_HOME=/cargo-home \
             --env CARGO_BUILD_JOBS \
             --env CARGO_TERM_COLOR \
             --env CARGO_TARGET_DIR \
             ruscv-sim-dev:ci \
             bash -ceu './scripts/debug_attach.sh --require-spike'
 
-  # Blocking TLM U6 (dev-plan D9/D11). Build the development image from this
-  # checkout's Dockerfile, which builds Accellera SystemC 3.0.2 at the contract
-  # pin and verifies the checked-out commit, then run the SystemC smoke inside
-  # it: the C ABI static library, `atomic_tohost_exit` and `fd_fma` through the
-  # pinned kernel and the blocking RAM target with the same exit code and a
-  # byte-identical commit log as the native run, and the early-`sc_stop`
-  # control that must not pass. The cache scope is separate so this job never
-  # races the debug-attach job's export; it still reads that job's cached
-  # layers for the unchanged part of the image.
+  # Blocking TLM U6 (dev-plan D9/D11). Pulls the published development image
+  # (which pins Accellera SystemC 3.0.2) when Dockerfile is unchanged, falling
+  # back to building from checkout when Dockerfile changes or the pull fails.
   systemc-smoke:
     name: SystemC transport smoke
     needs: changes
@@ -339,17 +368,31 @@ jobs:
       - name: Check the SystemC smoke script
         run: bash -n scripts/test_systemc_smoke.sh
 
+      - name: Pull prebuilt development image
+        id: pull-image
+        if: needs.changes.outputs.dockerfile_changed == 'false'
+        run: |
+          if docker pull ghcr.io/mimiqdev/ruscv-sim-dev:main; then
+            docker tag ghcr.io/mimiqdev/ruscv-sim-dev:main ruscv-sim-dev:ci
+            echo "pulled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "pulled=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Set up Docker Buildx
+        if: steps.pull-image.outputs.pulled != 'true'
         # v4.3.0
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e
 
       - name: Detect runner account IDs
         id: runner-account
+        if: steps.pull-image.outputs.pulled != 'true'
         run: |
           echo "uid=$(id -u)" >> "$GITHUB_OUTPUT"
           echo "gid=$(id -g)" >> "$GITHUB_OUTPUT"
 
       - name: Build image
+        if: steps.pull-image.outputs.pulled != 'true'
         # v7.3.0
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a
         with:
@@ -364,11 +407,29 @@ jobs:
           cache-from: type=gha,scope=dev-container
           cache-to: type=gha,mode=max,scope=dev-container-systemc
 
+      - name: Cache Cargo registry and build artifacts
+        # v6.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ${{ runner.temp }}/cargo-home/registry/index
+            ${{ runner.temp }}/cargo-home/registry/cache
+            ${{ runner.temp }}/cargo-home/git/db
+            target/ci-cargo
+          key: docker-cargo-systemc-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            docker-cargo-systemc-${{ runner.os }}-
+
       - name: Run the SystemC smoke
         run: |
+          mkdir -p "${{ runner.temp }}/cargo-home" target/ci-cargo
           docker run --rm \
+            --user "$(id -u):$(id -g)" \
             --volume "${{ github.workspace }}:/workspace" \
+            --volume "${{ runner.temp }}/cargo-home:/cargo-home" \
             --workdir /workspace \
+            --env HOME=/tmp \
+            --env CARGO_HOME=/cargo-home \
             --env CARGO_BUILD_JOBS \
             --env CARGO_TERM_COLOR \
             --env CARGO_TARGET_DIR \
