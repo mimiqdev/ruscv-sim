@@ -162,7 +162,7 @@ jobs:
       # s4_* guest, run on pull requests and on main. A green Quality and
       # tests check is the Stage 4 gate, not a debug-only subset.
       - name: Build release binary
-        run: cargo build --release --all-features
+        run: cargo build --release --all-features --bin ruscv-sim
 
       - name: Smoke test release binary
         run: ./target/ci-cargo/release/ruscv-sim --version
