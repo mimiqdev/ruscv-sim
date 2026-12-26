@@ -1377,11 +1377,111 @@ impl PhysSpan {
 /// 4 KiB-aligned intersection of the translated leaf span, RAM bounds, and
 /// (when hardware PMP is enabled) the maximal uniform lowest-index-priority
 /// PMP region allowing `Fetch`.
+#[inline(always)]
+fn ram_4k_bounds(
+    ram_base: u64,
+    effective_ram_len: u64,
+    ram_page_aligned: bool,
+) -> Option<(u64, u64)> {
+    if !ram_page_aligned || effective_ram_len < 4096 {
+        return None;
+    }
+    let ram_4k_len = effective_ram_len & !0xFFFu64;
+    Some((ram_base, ram_base + (ram_4k_len - 1)))
+}
+
+#[inline(always)]
+fn ram_clipped_span(
+    ram_base: u64,
+    effective_ram_len: u64,
+    ram_page_aligned: bool,
+    pa_base: u64,
+    page_size: u64,
+    pa_page: u64,
+) -> Option<(u64, u64)> {
+    let (ram_lo, ram_hi_incl) = ram_4k_bounds(ram_base, effective_ram_len, ram_page_aligned)?;
+    let pa_end_incl = pa_base.saturating_add(page_size - 1);
+    let clip_lo = pa_base.max(ram_lo);
+    let clip_hi_incl = pa_end_incl.min(ram_hi_incl);
+    (pa_page >= clip_lo && pa_page <= clip_hi_incl).then_some((clip_lo, clip_hi_incl))
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn check_pmp_clipped_span(
+    bank: &PmpBank,
+    clip_lo: u64,
+    clip_hi_incl: u64,
+    pa_page: u64,
+    page_shift: u8,
+    access: PhysicalAccessKind,
+    privilege: PrivilegeMode,
+    deny_reason: FastBailoutReason,
+    bare_deny: bool,
+    stats: Option<&mut FastPathStats>,
+) -> Option<(u64, u64)> {
+    let Some((span_lo, span_hi_incl)) =
+        pmp_uniform_allowed_span(bank, clip_lo, clip_hi_incl, pa_page, access, privilege)
+    else {
+        if let Some(s) = stats {
+            if bare_deny {
+                s.pmp.bare_denies += 1;
+            }
+            s.record_bailout(deny_reason);
+        }
+        return None;
+    };
+    if !bare_deny {
+        let span_len = (span_hi_incl - span_lo) + 1;
+        let pmp_narrowed = span_lo > clip_lo || span_hi_incl < clip_hi_incl;
+        if pmp_narrowed && span_len == 4096 {
+            if let Some(s) = stats {
+                s.pmp.mini_tlb_4k_inserts += 1;
+                if page_shift > 12 {
+                    s.pmp.superpage_4k_span_clips += 1;
+                }
+            }
+        }
+    }
+    Some((span_lo, span_hi_incl))
+}
+
+#[inline(always)]
+fn check_pmp_single_page(
+    bank: &PmpBank,
+    pa_page: u64,
+    access: PhysicalAccessKind,
+    privilege: PrivilegeMode,
+    deny_reason: FastBailoutReason,
+    bare_deny: bool,
+    stats: Option<&mut FastPathStats>,
+) -> bool {
+    if pmp_uniform_allowed_span(
+        bank,
+        pa_page,
+        pa_page | 0xFFFu64,
+        pa_page,
+        access,
+        privilege,
+    )
+    .is_none()
+    {
+        if let Some(s) = stats {
+            if bare_deny {
+                s.pmp.bare_denies += 1;
+            }
+            s.record_bailout(deny_reason);
+        }
+        return false;
+    }
+    true
+}
+
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn slow_translate_fetch<const DIAG: bool>(
-    tlb: &mut Option<Box<SoftwareTlb>>,
+    tlb: &mut SoftwareTlb,
     pmp_bank: Option<&PmpBank>,
     pc: u64,
     ram_base: u64,
@@ -1395,13 +1495,7 @@ fn slow_translate_fetch<const DIAG: bool>(
     if let Some(s) = stats.as_deref_mut() {
         s.tlb.mini_tlb_misses_fetch += 1;
     }
-    let Some(tlb_ref) = tlb.as_deref_mut() else {
-        if let Some(s) = stats.as_deref_mut() {
-            s.record_bailout(FastBailoutReason::FetchTlbMiss);
-        }
-        return None;
-    };
-    let Some(hit) = tlb_ref.lookup_in_mode(
+    let Some(hit) = tlb.lookup_in_mode(
         pc,
         key.asid,
         key.vmid,
@@ -1425,58 +1519,43 @@ fn slow_translate_fetch<const DIAG: bool>(
     let pa_base = hit.ppn << 12;
     let pa_page = hit.paddr & !0xFFFu64;
     if let Some(bank) = pmp_bank {
-        if ram_page_aligned && effective_ram_len >= 4096 {
-            let ram_4k_len = effective_ram_len & !0xFFFu64;
-            let ram_last_incl = ram_base + (ram_4k_len - 1);
-            let pa_end_incl = pa_base.saturating_add(page_size - 1);
-            let clip_lo = pa_base.max(ram_base);
-            let clip_hi_incl = pa_end_incl.min(ram_last_incl);
-            if pa_page >= clip_lo && pa_page <= clip_hi_incl {
-                let Some((span_lo, span_hi_incl)) = pmp_uniform_allowed_span(
-                    bank,
-                    clip_lo,
-                    clip_hi_incl,
-                    pa_page,
-                    PhysicalAccessKind::Fetch,
-                    key.privilege,
-                ) else {
-                    if let Some(s) = stats {
-                        s.record_bailout(FastBailoutReason::FetchPmpDeny);
-                    }
-                    return None;
-                };
-                let span_len = (span_hi_incl - span_lo) + 1;
-                let pmp_narrowed = span_lo > clip_lo || span_hi_incl < clip_hi_incl;
-                if let Some(s) = stats {
-                    if pmp_narrowed && span_len == 4096 {
-                        s.pmp.mini_tlb_4k_inserts += 1;
-                        if hit.page_shift > 12 {
-                            s.pmp.superpage_4k_span_clips += 1;
-                        }
-                    }
-                }
-                *fetch_mini = MiniTlbEntry {
-                    va_base: va_base + (span_lo - pa_base),
-                    span_len,
-                    out_base: span_lo,
-                };
-                return Some(hit.paddr);
-            }
+        if let Some((clip_lo, clip_hi_incl)) = ram_clipped_span(
+            ram_base,
+            effective_ram_len,
+            ram_page_aligned,
+            pa_base,
+            page_size,
+            pa_page,
+        ) {
+            let (span_lo, span_hi_incl) = check_pmp_clipped_span(
+                bank,
+                clip_lo,
+                clip_hi_incl,
+                pa_page,
+                hit.page_shift,
+                PhysicalAccessKind::Fetch,
+                key.privilege,
+                FastBailoutReason::FetchPmpDeny,
+                false,
+                stats,
+            )?;
+            *fetch_mini = MiniTlbEntry {
+                va_base: va_base + (span_lo - pa_base),
+                span_len: (span_hi_incl - span_lo) + 1,
+                out_base: span_lo,
+            };
+            return Some(hit.paddr);
         }
         // Unaligned RAM base, < 4 KiB RAM, or tail/out-of-RAM fetch: validate single 4 KiB page only.
-        if pmp_uniform_allowed_span(
+        if !check_pmp_single_page(
             bank,
-            pa_page,
-            pa_page | 0xFFFu64,
             pa_page,
             PhysicalAccessKind::Fetch,
             key.privilege,
-        )
-        .is_none()
-        {
-            if let Some(s) = stats {
-                s.record_bailout(FastBailoutReason::FetchPmpDeny);
-            }
+            FastBailoutReason::FetchPmpDeny,
+            false,
+            stats,
+        ) {
             return None;
         }
     } else {
@@ -1507,22 +1586,22 @@ fn slow_check_bare_fetch_pmp(
     if let Some(s) = stats.as_deref_mut() {
         s.pmp.bare_fetch_checks += 1;
     }
-    if ram_page_aligned && effective_ram_len >= 4096 {
-        let ram_4k_len = effective_ram_len & !0xFFFu64;
-        let ram_last_incl = ram_base + (ram_4k_len - 1);
-        if page_pa >= ram_base && page_pa <= ram_last_incl {
-            let Some((lo, hi_incl)) = pmp_uniform_allowed_span(
+    if let Some((ram_lo, ram_hi_incl)) =
+        ram_4k_bounds(ram_base, effective_ram_len, ram_page_aligned)
+    {
+        if page_pa >= ram_lo && page_pa <= ram_hi_incl {
+            let Some((lo, hi_incl)) = check_pmp_clipped_span(
                 bank,
-                ram_base,
-                ram_last_incl,
+                ram_lo,
+                ram_hi_incl,
                 page_pa,
+                12,
                 PhysicalAccessKind::Fetch,
                 fetch_priv,
+                FastBailoutReason::FetchPmpDeny,
+                true,
+                stats,
             ) else {
-                if let Some(s) = stats {
-                    s.pmp.bare_denies += 1;
-                    s.record_bailout(FastBailoutReason::FetchPmpDeny);
-                }
                 return false;
             };
             *span = PhysSpan {
@@ -1532,23 +1611,15 @@ fn slow_check_bare_fetch_pmp(
             return true;
         }
     }
-    if pmp_uniform_allowed_span(
+    check_pmp_single_page(
         bank,
-        page_pa,
-        page_pa | 0xFFFu64,
         page_pa,
         PhysicalAccessKind::Fetch,
         fetch_priv,
+        FastBailoutReason::FetchPmpDeny,
+        true,
+        stats,
     )
-    .is_none()
-    {
-        if let Some(s) = stats {
-            s.pmp.bare_denies += 1;
-            s.record_bailout(FastBailoutReason::FetchPmpDeny);
-        }
-        return false;
-    }
-    true
 }
 
 /// Cold bare-mode PMP check for data load/store, caching up to two maximal
@@ -1570,27 +1641,30 @@ fn slow_check_bare_data_pmp(
     if let Some(s) = stats.as_deref_mut() {
         s.pmp.bare_data_checks += 1;
     }
-    let access = if need_write {
-        PhysicalAccessKind::DataWrite
+    let (access, deny_reason) = if need_write {
+        (
+            PhysicalAccessKind::DataWrite,
+            FastBailoutReason::StorePmpDeny,
+        )
     } else {
-        PhysicalAccessKind::DataRead
+        (PhysicalAccessKind::DataRead, FastBailoutReason::LoadPmpDeny)
     };
-    let deny_reason = if need_write {
-        FastBailoutReason::StorePmpDeny
-    } else {
-        FastBailoutReason::LoadPmpDeny
-    };
-    if ram_page_aligned && effective_ram_len >= 4096 {
-        let ram_4k_len = effective_ram_len & !0xFFFu64;
-        let ram_last_incl = ram_base + (ram_4k_len - 1);
-        if page_pa >= ram_base && page_pa <= ram_last_incl {
-            let Some((lo, hi_incl)) =
-                pmp_uniform_allowed_span(bank, ram_base, ram_last_incl, page_pa, access, data_priv)
-            else {
-                if let Some(s) = stats {
-                    s.pmp.bare_denies += 1;
-                    s.record_bailout(deny_reason);
-                }
+    if let Some((ram_lo, ram_hi_incl)) =
+        ram_4k_bounds(ram_base, effective_ram_len, ram_page_aligned)
+    {
+        if page_pa >= ram_lo && page_pa <= ram_hi_incl {
+            let Some((lo, hi_incl)) = check_pmp_clipped_span(
+                bank,
+                ram_lo,
+                ram_hi_incl,
+                page_pa,
+                12,
+                access,
+                data_priv,
+                deny_reason,
+                true,
+                stats,
+            ) else {
                 return false;
             };
             spans[1] = spans[0];
@@ -1601,23 +1675,7 @@ fn slow_check_bare_data_pmp(
             return true;
         }
     }
-    if pmp_uniform_allowed_span(
-        bank,
-        page_pa,
-        page_pa | 0xFFFu64,
-        page_pa,
-        access,
-        data_priv,
-    )
-    .is_none()
-    {
-        if let Some(s) = stats {
-            s.pmp.bare_denies += 1;
-            s.record_bailout(deny_reason);
-        }
-        return false;
-    }
-    true
+    check_pmp_single_page(bank, page_pa, access, data_priv, deny_reason, true, stats)
 }
 
 /// Returns whether a RAM load/store of `width = align_mask + 1` bytes at
@@ -1659,7 +1717,7 @@ fn fast_ram_access_allowed(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn slow_translate_load<const DIAG: bool>(
-    tlb: &mut Option<Box<SoftwareTlb>>,
+    tlb: &mut SoftwareTlb,
     pmp_bank: Option<&PmpBank>,
     vaddr: u64,
     align_mask: u64,
@@ -1676,13 +1734,7 @@ fn slow_translate_load<const DIAG: bool>(
     if let Some(s) = stats.as_deref_mut() {
         s.tlb.mini_tlb_misses_load += 1;
     }
-    let Some(tlb_ref) = tlb.as_deref_mut() else {
-        if let Some(s) = stats.as_deref_mut() {
-            s.record_bailout(FastBailoutReason::LoadTlbMiss);
-        }
-        return None;
-    };
-    let Some(hit) = tlb_ref.lookup_in_mode(
+    let Some(hit) = tlb.lookup_in_mode(
         vaddr,
         key.asid,
         key.vmid,
@@ -1715,67 +1767,51 @@ fn slow_translate_load<const DIAG: bool>(
         }
         return None;
     }
-    if ram_page_aligned && effective_ram_len >= 4096 {
-        let ram_4k_len = effective_ram_len & !0xFFFu64;
-        let page_size = 1u64 << hit.page_shift;
-        let va_base = vaddr & !(page_size - 1);
-        let pa_base = hit.ppn << 12;
-        let pa_end_incl = pa_base.saturating_add(page_size - 1);
-        let ram_last_incl = ram_base + (ram_4k_len - 1);
-        let clip_lo = pa_base.max(ram_base);
-        let clip_hi_incl = pa_end_incl.min(ram_last_incl);
-        if pa_page >= clip_lo && pa_page <= clip_hi_incl {
-            let (span_lo, span_hi_incl) = if let Some(bank) = pmp_bank {
-                let Some(span) = pmp_uniform_allowed_span(
-                    bank,
-                    clip_lo,
-                    clip_hi_incl,
-                    pa_page,
-                    PhysicalAccessKind::DataRead,
-                    key.privilege,
-                ) else {
-                    if let Some(s) = stats {
-                        s.record_bailout(FastBailoutReason::LoadPmpDeny);
-                    }
-                    return None;
-                };
-                let span_len = (span.1 - span.0) + 1;
-                let pmp_narrowed = span.0 > clip_lo || span.1 < clip_hi_incl;
-                if let Some(s) = stats {
-                    if pmp_narrowed && span_len == 4096 {
-                        s.pmp.mini_tlb_4k_inserts += 1;
-                        if hit.page_shift > 12 {
-                            s.pmp.superpage_4k_span_clips += 1;
-                        }
-                    }
-                }
-                span
-            } else {
-                (clip_lo, clip_hi_incl)
-            };
-            load_mini[1] = load_mini[0];
-            load_mini[0] = MiniTlbEntry {
-                va_base: va_base + (span_lo - pa_base),
-                span_len: (span_hi_incl - span_lo) + 1,
-                out_base: span_lo - ram_base,
-            };
-            return Some(off);
-        }
+    let page_size = 1u64 << hit.page_shift;
+    let va_base = vaddr & !(page_size - 1);
+    let pa_base = hit.ppn << 12;
+    if let Some((clip_lo, clip_hi_incl)) = ram_clipped_span(
+        ram_base,
+        effective_ram_len,
+        ram_page_aligned,
+        pa_base,
+        page_size,
+        pa_page,
+    ) {
+        let (span_lo, span_hi_incl) = if let Some(bank) = pmp_bank {
+            check_pmp_clipped_span(
+                bank,
+                clip_lo,
+                clip_hi_incl,
+                pa_page,
+                hit.page_shift,
+                PhysicalAccessKind::DataRead,
+                key.privilege,
+                FastBailoutReason::LoadPmpDeny,
+                false,
+                stats,
+            )?
+        } else {
+            (clip_lo, clip_hi_incl)
+        };
+        load_mini[1] = load_mini[0];
+        load_mini[0] = MiniTlbEntry {
+            va_base: va_base + (span_lo - pa_base),
+            span_len: (span_hi_incl - span_lo) + 1,
+            out_base: span_lo - ram_base,
+        };
+        return Some(off);
     }
     if let Some(bank) = pmp_bank {
-        if pmp_uniform_allowed_span(
+        if !check_pmp_single_page(
             bank,
-            pa_page,
-            pa_page | 0xFFFu64,
             pa_page,
             PhysicalAccessKind::DataRead,
             key.privilege,
-        )
-        .is_none()
-        {
-            if let Some(s) = stats {
-                s.record_bailout(FastBailoutReason::LoadPmpDeny);
-            }
+            FastBailoutReason::LoadPmpDeny,
+            false,
+            stats,
+        ) {
             return None;
         }
     }
@@ -1792,7 +1828,7 @@ fn slow_translate_load<const DIAG: bool>(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn slow_translate_store<const DIAG: bool>(
-    tlb: &mut Option<Box<SoftwareTlb>>,
+    tlb: &mut SoftwareTlb,
     pmp_bank: Option<&PmpBank>,
     vaddr: u64,
     align_mask: u64,
@@ -1809,13 +1845,7 @@ fn slow_translate_store<const DIAG: bool>(
     if let Some(s) = stats.as_deref_mut() {
         s.tlb.mini_tlb_misses_store += 1;
     }
-    let Some(tlb_ref) = tlb.as_deref_mut() else {
-        if let Some(s) = stats.as_deref_mut() {
-            s.record_bailout(FastBailoutReason::StoreTlbMiss);
-        }
-        return None;
-    };
-    let Some(hit) = tlb_ref.lookup_in_mode(
+    let Some(hit) = tlb.lookup_in_mode(
         vaddr,
         key.asid,
         key.vmid,
@@ -1848,47 +1878,37 @@ fn slow_translate_store<const DIAG: bool>(
         }
         return None;
     }
-    let is_pt = tlb_ref.is_page_table_page(pa_page >> 12);
-    if !is_pt && ram_page_aligned && effective_ram_len >= 4096 {
-        let ram_4k_len = effective_ram_len & !0xFFFu64;
-        let ram_last_incl = ram_base + (ram_4k_len - 1);
+    let is_pt = tlb.is_page_table_page(pa_page >> 12);
+    if !is_pt {
         let page_size = 1u64 << hit.page_shift;
         let va_base = vaddr & !(page_size - 1);
         let pa_base = hit.ppn << 12;
-        let pa_end_incl = pa_base.saturating_add(page_size - 1);
-        let clip_lo = pa_base.max(ram_base);
-        let clip_hi_incl = pa_end_incl.min(ram_last_incl);
-        if pa_page >= clip_lo && pa_page <= clip_hi_incl {
+        if let Some((clip_lo, clip_hi_incl)) = ram_clipped_span(
+            ram_base,
+            effective_ram_len,
+            ram_page_aligned,
+            pa_base,
+            page_size,
+            pa_page,
+        ) {
             let (pmp_lo, pmp_hi_incl) = if let Some(bank) = pmp_bank {
-                let Some(span) = pmp_uniform_allowed_span(
+                check_pmp_clipped_span(
                     bank,
                     clip_lo,
                     clip_hi_incl,
                     pa_page,
+                    hit.page_shift,
                     PhysicalAccessKind::DataWrite,
                     key.privilege,
-                ) else {
-                    if let Some(s) = stats {
-                        s.record_bailout(FastBailoutReason::StorePmpDeny);
-                    }
-                    return None;
-                };
-                let pmp_span_len = (span.1 - span.0) + 1;
-                let pmp_narrowed = span.0 > clip_lo || span.1 < clip_hi_incl;
-                if pmp_narrowed && pmp_span_len == 4096 {
-                    if let Some(s) = stats {
-                        s.pmp.mini_tlb_4k_inserts += 1;
-                        if hit.page_shift > 12 {
-                            s.pmp.superpage_4k_span_clips += 1;
-                        }
-                    }
-                }
-                span
+                    FastBailoutReason::StorePmpDeny,
+                    false,
+                    stats,
+                )?
             } else {
                 (clip_lo, clip_hi_incl)
             };
             if let Some((clean_lo, clean_hi_incl)) =
-                tlb_ref.clean_store_subrange(pmp_lo, pmp_hi_incl, pa_page)
+                tlb.clean_store_subrange(pmp_lo, pmp_hi_incl, pa_page)
             {
                 let span_len = (clean_hi_incl - clean_lo) + 1;
                 store_mini[1] = store_mini[0];
@@ -1902,23 +1922,35 @@ fn slow_translate_store<const DIAG: bool>(
         }
     }
     if let Some(bank) = pmp_bank {
-        if pmp_uniform_allowed_span(
+        if !check_pmp_single_page(
             bank,
-            pa_page,
-            pa_page | 0xFFFu64,
             pa_page,
             PhysicalAccessKind::DataWrite,
             key.privilege,
-        )
-        .is_none()
-        {
-            if let Some(s) = stats {
-                s.record_bailout(FastBailoutReason::StorePmpDeny);
-            }
+            FastBailoutReason::StorePmpDeny,
+            false,
+            stats,
+        ) {
             return None;
         }
     }
     Some((off, is_pt))
+}
+
+macro_rules! dispatch_fast_batch {
+    ($fetch_t:expr, $data_t:expr, $fp:expr, $on_match:ident, $on_impossible:expr) => {
+        match ($fetch_t, $data_t, $fp) {
+            (false, false, false) => $on_match!(false, false, false),
+            (false, false, true) => $on_match!(false, false, true),
+            (true, true, false) => $on_match!(true, true, false),
+            (true, true, true) => $on_match!(true, true, true),
+            (false, true, false) => $on_match!(false, true, false),
+            (false, true, true) => $on_match!(false, true, true),
+            // In RISC-V Sv39/Sv48/Sv57, `translation_privilege(Fetch)` is only below M
+            // when `privilege != Machine`, in which case data translation is equally active.
+            (true, false, _) => $on_impossible,
+        }
+    };
 }
 
 impl RiscvCore {
@@ -1949,8 +1981,13 @@ impl RiscvCore {
     /// Invalidates any cached pre-decoded basic blocks.
     #[inline]
     pub(crate) fn invalidate_fast_cache(&mut self) {
+        self.invalidate_fast_cache_with_reason(CacheInvalidationReason::Full);
+    }
+
+    #[inline]
+    fn invalidate_fast_cache_with_reason(&mut self, reason: CacheInvalidationReason) {
         if let Some(stats) = self.fast_stats.as_deref_mut() {
-            stats.record_cache_invalidation(CacheInvalidationReason::Full);
+            stats.record_cache_invalidation(reason);
         }
         if let Some(cache) = self.fast_cache.as_mut() {
             cache.invalidate();
@@ -2108,10 +2145,7 @@ impl RiscvCore {
         }
         self.sync_csr_extension_metadata();
         if self.state.csr.take_fast_cache_invalidation() {
-            if let Some(s) = self.fast_stats.as_deref_mut() {
-                s.record_cache_invalidation(CacheInvalidationReason::CsrRequested);
-            }
-            self.invalidate_fast_cache();
+            self.invalidate_fast_cache_with_reason(CacheInvalidationReason::CsrRequested);
         }
 
         let fetch_v = self.effective_virtualized(AccessKind::Fetch);
@@ -2152,137 +2186,63 @@ impl RiscvCore {
         }
 
         if data_pmlen != 0 {
-            return match (fetch_translated, data_translated, use_fp_loop) {
-                (false, false, false) => self.run_fast_batch_masked::<false, false, false>(
-                    ctx,
-                    max_steps,
-                    fetch_v,
-                    data_v,
-                    fetch_priv,
-                    data_priv,
-                    data_vs_paged,
-                    data_pmlen,
-                    record_write,
-                ),
-                (false, false, true) => self.run_fast_batch_masked::<false, false, true>(
-                    ctx,
-                    max_steps,
-                    fetch_v,
-                    data_v,
-                    fetch_priv,
-                    data_priv,
-                    data_vs_paged,
-                    data_pmlen,
-                    record_write,
-                ),
-                (true, true, false) => self.run_fast_batch_masked::<true, true, false>(
-                    ctx,
-                    max_steps,
-                    fetch_v,
-                    data_v,
-                    fetch_priv,
-                    data_priv,
-                    data_vs_paged,
-                    data_pmlen,
-                    record_write,
-                ),
-                (true, true, true) => self.run_fast_batch_masked::<true, true, true>(
-                    ctx,
-                    max_steps,
-                    fetch_v,
-                    data_v,
-                    fetch_priv,
-                    data_priv,
-                    data_vs_paged,
-                    data_pmlen,
-                    record_write,
-                ),
-                (false, true, false) => self.run_fast_batch_masked::<false, true, false>(
-                    ctx,
-                    max_steps,
-                    fetch_v,
-                    data_v,
-                    fetch_priv,
-                    data_priv,
-                    data_vs_paged,
-                    data_pmlen,
-                    record_write,
-                ),
-                (false, true, true) => self.run_fast_batch_masked::<false, true, true>(
-                    ctx,
-                    max_steps,
-                    fetch_v,
-                    data_v,
-                    fetch_priv,
-                    data_priv,
-                    data_vs_paged,
-                    data_pmlen,
-                    record_write,
-                ),
-                (true, false, _) => FastBatchOutcome::ZERO,
-            };
+            macro_rules! call_masked {
+                ($ft:expr, $dt:expr, $fp:expr) => {
+                    self.run_fast_batch_cold::<$ft, $dt, $fp, true>(
+                        ctx,
+                        max_steps,
+                        fetch_v,
+                        data_v,
+                        fetch_priv,
+                        data_priv,
+                        data_vs_paged,
+                        data_pmlen,
+                        record_write,
+                    )
+                };
+            }
+            return dispatch_fast_batch!(
+                fetch_translated,
+                data_translated,
+                use_fp_loop,
+                call_masked,
+                FastBatchOutcome::ZERO
+            );
         }
 
-        match (fetch_translated, data_translated, use_fp_loop) {
-            (false, false, false) => self.run_fast_batch_bare_int(
-                ctx,
-                max_steps,
-                fetch_v,
-                data_v,
-                fetch_priv,
-                data_priv,
-                record_write,
-            ),
-            (false, false, true) => self.run_fast_batch_bare_fp(
-                ctx,
-                max_steps,
-                fetch_v,
-                data_v,
-                fetch_priv,
-                data_priv,
-                record_write,
-            ),
-            (true, true, false) => self.run_fast_batch_paged::<true, true, false>(
-                ctx,
-                max_steps,
-                fetch_v,
-                data_v,
-                fetch_priv,
-                data_priv,
-                record_write,
-            ),
-            (true, true, true) => self.run_fast_batch_paged::<true, true, true>(
-                ctx,
-                max_steps,
-                fetch_v,
-                data_v,
-                fetch_priv,
-                data_priv,
-                record_write,
-            ),
-            (false, true, false) => self.run_fast_batch_paged::<false, true, false>(
-                ctx,
-                max_steps,
-                fetch_v,
-                data_v,
-                fetch_priv,
-                data_priv,
-                record_write,
-            ),
-            (false, true, true) => self.run_fast_batch_paged::<false, true, true>(
-                ctx,
-                max_steps,
-                fetch_v,
-                data_v,
-                fetch_priv,
-                data_priv,
-                record_write,
-            ),
-            // In RISC-V Sv39/Sv48/Sv57, `translation_privilege(Fetch)` is only below M
-            // when `privilege != Machine`, in which case data translation is
-            // equally active.
-            (true, false, _) => FastBatchOutcome::ZERO,
+        macro_rules! call_unmasked {
+            (false, false, false) => {
+                self.run_fast_batch_bare_int(
+                    ctx,
+                    max_steps,
+                    fetch_v,
+                    data_v,
+                    fetch_priv,
+                    data_priv,
+                    record_write,
+                )
+            };
+            ($ft:expr, $dt:expr, $fp:expr) => {
+                self.run_fast_batch_cold::<$ft, $dt, $fp, false>(
+                    ctx,
+                    max_steps,
+                    fetch_v,
+                    data_v,
+                    fetch_priv,
+                    data_priv,
+                    false,
+                    0,
+                    record_write,
+                )
+            };
         }
+        dispatch_fast_batch!(
+            fetch_translated,
+            data_translated,
+            use_fp_loop,
+            call_unmasked,
+            FastBatchOutcome::ZERO
+        )
     }
 
     #[cold]
@@ -2303,156 +2263,35 @@ impl RiscvCore {
         use_fp_loop: bool,
         record_write: &mut crate::memory::FastWriteRecorder<'_>,
     ) -> FastBatchOutcome {
-        if data_pmlen != 0 {
-            return match (fetch_translated, data_translated, use_fp_loop) {
-                (false, false, false) => self
-                    .run_fast_batch_impl::<false, false, false, true, true>(
-                        ctx,
-                        max_steps,
-                        fetch_v,
-                        data_v,
-                        fetch_priv,
-                        data_priv,
-                        data_vs_paged,
-                        data_pmlen,
-                        record_write,
-                    ),
-                (false, false, true) => self.run_fast_batch_impl::<false, false, true, true, true>(
-                    ctx,
-                    max_steps,
-                    fetch_v,
-                    data_v,
-                    fetch_priv,
-                    data_priv,
-                    data_vs_paged,
-                    data_pmlen,
-                    record_write,
-                ),
-                (true, true, false) => self.run_fast_batch_impl::<true, true, false, true, true>(
-                    ctx,
-                    max_steps,
-                    fetch_v,
-                    data_v,
-                    fetch_priv,
-                    data_priv,
-                    data_vs_paged,
-                    data_pmlen,
-                    record_write,
-                ),
-                (true, true, true) => self.run_fast_batch_impl::<true, true, true, true, true>(
-                    ctx,
-                    max_steps,
-                    fetch_v,
-                    data_v,
-                    fetch_priv,
-                    data_priv,
-                    data_vs_paged,
-                    data_pmlen,
-                    record_write,
-                ),
-                (false, true, false) => self.run_fast_batch_impl::<false, true, false, true, true>(
-                    ctx,
-                    max_steps,
-                    fetch_v,
-                    data_v,
-                    fetch_priv,
-                    data_priv,
-                    data_vs_paged,
-                    data_pmlen,
-                    record_write,
-                ),
-                (false, true, true) => self.run_fast_batch_impl::<false, true, true, true, true>(
-                    ctx,
-                    max_steps,
-                    fetch_v,
-                    data_v,
-                    fetch_priv,
-                    data_priv,
-                    data_vs_paged,
-                    data_pmlen,
-                    record_write,
-                ),
-                (true, false, _) => {
+        macro_rules! dispatch_diag {
+            ($masked:expr, $vs_paged:expr, $pmlen:expr) => {{
+                macro_rules! call_diag {
+                    ($ft:expr, $dt:expr, $fp:expr) => {
+                        self.run_fast_batch_impl::<$ft, $dt, $fp, $masked, true>(
+                            ctx,
+                            max_steps,
+                            fetch_v,
+                            data_v,
+                            fetch_priv,
+                            data_priv,
+                            $vs_paged,
+                            $pmlen,
+                            record_write,
+                        )
+                    };
+                }
+                dispatch_fast_batch!(fetch_translated, data_translated, use_fp_loop, call_diag, {
                     if let Some(s) = self.fast_stats.as_deref_mut() {
                         s.record_bailout(FastBailoutReason::InternalGuard);
                     }
                     FastBatchOutcome::ZERO
-                }
-            };
+                })
+            }};
         }
-        match (fetch_translated, data_translated, use_fp_loop) {
-            (false, false, false) => self.run_fast_batch_impl::<false, false, false, false, true>(
-                ctx,
-                max_steps,
-                fetch_v,
-                data_v,
-                fetch_priv,
-                data_priv,
-                false,
-                0,
-                record_write,
-            ),
-            (false, false, true) => self.run_fast_batch_impl::<false, false, true, false, true>(
-                ctx,
-                max_steps,
-                fetch_v,
-                data_v,
-                fetch_priv,
-                data_priv,
-                false,
-                0,
-                record_write,
-            ),
-            (true, true, false) => self.run_fast_batch_impl::<true, true, false, false, true>(
-                ctx,
-                max_steps,
-                fetch_v,
-                data_v,
-                fetch_priv,
-                data_priv,
-                false,
-                0,
-                record_write,
-            ),
-            (true, true, true) => self.run_fast_batch_impl::<true, true, true, false, true>(
-                ctx,
-                max_steps,
-                fetch_v,
-                data_v,
-                fetch_priv,
-                data_priv,
-                false,
-                0,
-                record_write,
-            ),
-            (false, true, false) => self.run_fast_batch_impl::<false, true, false, false, true>(
-                ctx,
-                max_steps,
-                fetch_v,
-                data_v,
-                fetch_priv,
-                data_priv,
-                false,
-                0,
-                record_write,
-            ),
-            (false, true, true) => self.run_fast_batch_impl::<false, true, true, false, true>(
-                ctx,
-                max_steps,
-                fetch_v,
-                data_v,
-                fetch_priv,
-                data_priv,
-                false,
-                0,
-                record_write,
-            ),
-            (true, false, _) => {
-                if let Some(s) = self.fast_stats.as_deref_mut() {
-                    s.record_bailout(FastBailoutReason::InternalGuard);
-                }
-                FastBatchOutcome::ZERO
-            }
+        if data_pmlen != 0 {
+            dispatch_diag!(true, data_vs_paged, data_pmlen)
+        } else {
+            dispatch_diag!(false, false, 0)
         }
     }
 
@@ -2504,64 +2343,11 @@ impl RiscvCore {
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn run_fast_batch_bare_fp(
-        &mut self,
-        ctx: FastRamSlice<'_>,
-        max_steps: u64,
-        fetch_v: bool,
-        data_v: bool,
-        fetch_priv: PrivilegeMode,
-        data_priv: PrivilegeMode,
-        record_write: &mut crate::memory::FastWriteRecorder<'_>,
-    ) -> FastBatchOutcome {
-        self.run_fast_batch_impl::<false, false, true, false, false>(
-            ctx,
-            max_steps,
-            fetch_v,
-            data_v,
-            fetch_priv,
-            data_priv,
-            false,
-            0,
-            record_write,
-        )
-    }
-
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn run_fast_batch_paged<
+    fn run_fast_batch_cold<
         const FETCH_TRANSLATED: bool,
         const DATA_TRANSLATED: bool,
         const FP_CAPABLE: bool,
-    >(
-        &mut self,
-        ctx: FastRamSlice<'_>,
-        max_steps: u64,
-        fetch_v: bool,
-        data_v: bool,
-        fetch_priv: PrivilegeMode,
-        data_priv: PrivilegeMode,
-        record_write: &mut crate::memory::FastWriteRecorder<'_>,
-    ) -> FastBatchOutcome {
-        self.run_fast_batch_impl::<FETCH_TRANSLATED, DATA_TRANSLATED, FP_CAPABLE, false, false>(
-            ctx,
-            max_steps,
-            fetch_v,
-            data_v,
-            fetch_priv,
-            data_priv,
-            false,
-            0,
-            record_write,
-        )
-    }
-
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn run_fast_batch_masked<
-        const FETCH_TRANSLATED: bool,
-        const DATA_TRANSLATED: bool,
-        const FP_CAPABLE: bool,
+        const DATA_MASKED: bool,
     >(
         &mut self,
         ctx: FastRamSlice<'_>,
@@ -2574,7 +2360,7 @@ impl RiscvCore {
         data_pmlen: u8,
         record_write: &mut crate::memory::FastWriteRecorder<'_>,
     ) -> FastBatchOutcome {
-        self.run_fast_batch_impl::<FETCH_TRANSLATED, DATA_TRANSLATED, FP_CAPABLE, true, false>(
+        self.run_fast_batch_impl::<FETCH_TRANSLATED, DATA_TRANSLATED, FP_CAPABLE, DATA_MASKED, false>(
             ctx,
             max_steps,
             fetch_v,
@@ -2748,7 +2534,8 @@ impl RiscvCore {
                 } else {
                     let pmp_opt = pmp_enabled.then(|| self.state.csr.pmp_bank());
                     let Some(pa) = slow_translate_fetch::<DIAG>(
-                        &mut tlb,
+                        tlb.as_deref_mut()
+                            .expect("translated fast path requires software TLB"),
                         pmp_opt,
                         pc,
                         ram_base,
@@ -2840,13 +2627,25 @@ impl RiscvCore {
                 }};
             }
 
-            // Translate a load VA -> RAM byte offset. Checks architectural
-            // alignment BEFORE translation to preserve misalignment-over-page-
-            // fault trap priority on legacy profiles; under `Rva23Scalar`
-            // (`Zicclsm`), intra-page misaligned RAM loads stay on the fast
-            // path while page-straddling accesses bail to single-step.
-            macro_rules! load_ram_off {
-                ($idx:expr, $op:expr, $align_mask:expr, $ram_max:expr) => {{
+            // Translate a load or store VA -> RAM byte offset (and `pt_write` for stores).
+            // Checks architectural alignment BEFORE translation to preserve
+            // misalignment-over-page-fault trap priority on legacy profiles;
+            // under `Rva23Scalar` (`Zicclsm`), intra-page misaligned RAM accesses
+            // stay on the fast path while page-straddling accesses bail out.
+            macro_rules! data_ram_off {
+                (
+                    $idx:expr,
+                    $op:expr,
+                    $align_mask:expr,
+                    $ram_max:expr,
+                    $check_align:expr,
+                    $is_store:expr,
+                    $mini:ident,
+                    $bare_pmp:ident,
+                    $align_bail:expr,
+                    $slow_fn:ident,
+                    $wrap_hit:expr
+                ) => {{
                     let raw_vaddr =
                         regs[($op.rs1 & 31) as usize].wrapping_add($op.imm as i64 as u64);
                     let vaddr = if DATA_MASKED {
@@ -2855,32 +2654,34 @@ impl RiscvCore {
                         raw_vaddr
                     };
                     if DATA_TRANSLATED {
-                        if (vaddr & $align_mask) != 0
+                        if $check_align
+                            && (vaddr & $align_mask) != 0
                             && (!allow_misaligned
                                 || ((vaddr & 0xFFFu64) + ($align_mask + 1)) > 4096)
                         {
-                            bail_before_op!($idx, $op, FastBailoutReason::LoadAlignOrRam);
+                            bail_before_op!($idx, $op, $align_bail);
                         }
-                        let rel0 = vaddr.wrapping_sub(load_mini[0].va_base);
-                        if rel0 < load_mini[0].span_len {
-                            load_mini[0].out_base + rel0
+                        let rel0 = vaddr.wrapping_sub($mini[0].va_base);
+                        if rel0 < $mini[0].span_len {
+                            $wrap_hit($mini[0].out_base + rel0)
                         } else {
-                            let rel1 = vaddr.wrapping_sub(load_mini[1].va_base);
-                            if rel1 < load_mini[1].span_len {
-                                load_mini[1].out_base + rel1
+                            let rel1 = vaddr.wrapping_sub($mini[1].va_base);
+                            if rel1 < $mini[1].span_len {
+                                $wrap_hit($mini[1].out_base + rel1)
                             } else {
-                                let Some(off) = slow_translate_load::<DIAG>(
-                                    &mut tlb,
+                                let Some(res) = $slow_fn::<DIAG>(
+                                    tlb.as_deref_mut()
+                                        .expect("translated fast path requires software TLB"),
                                     pmp_enabled.then_some(pmp_bank),
                                     vaddr,
                                     $align_mask,
                                     $ram_max,
-                                    allow_misaligned,
+                                    $check_align && allow_misaligned,
                                     ram_base,
                                     effective_ram_len,
                                     ram_page_aligned,
                                     &data_key,
-                                    &mut load_mini,
+                                    &mut $mini,
                                     if DIAG {
                                         diag_stats.as_deref_mut()
                                     } else {
@@ -2889,97 +2690,31 @@ impl RiscvCore {
                                 ) else {
                                     bail_before_op!($idx, $op);
                                 };
-                                off
+                                res
                             }
                         }
                     } else {
                         let Some(off) = vaddr.checked_sub(ram_base) else {
-                            bail_before_op!($idx, $op, FastBailoutReason::LoadAlignOrRam);
+                            bail_before_op!($idx, $op, $align_bail);
                         };
-                        if !fast_ram_access_allowed(
-                            vaddr,
-                            off,
-                            $align_mask,
-                            $ram_max,
-                            allow_misaligned,
-                            ram_base,
-                        ) {
-                            bail_before_op!($idx, $op, FastBailoutReason::LoadAlignOrRam);
-                        }
-                        if pmp_enabled
-                            && vaddr.wrapping_sub(bare_load_pmp[0].lo) >= bare_load_pmp[0].len
-                            && vaddr.wrapping_sub(bare_load_pmp[1].lo) >= bare_load_pmp[1].len
-                            && !slow_check_bare_data_pmp(
-                                pmp_bank,
-                                vaddr & !0xFFFu64,
+                        let ok = if $check_align {
+                            fast_ram_access_allowed(
+                                vaddr,
+                                off,
+                                $align_mask,
+                                $ram_max,
+                                allow_misaligned,
                                 ram_base,
-                                effective_ram_len,
-                                ram_page_aligned,
-                                data_priv,
-                                false,
-                                &mut bare_load_pmp,
-                                if DIAG {
-                                    diag_stats.as_deref_mut()
-                                } else {
-                                    None
-                                },
                             )
-                        {
-                            bail_before_op!($idx, $op);
-                        }
-                        off
-                    }
-                }};
-                ($idx:expr, $op:expr, $ram_max:expr) => {{
-                    let raw_vaddr =
-                        regs[($op.rs1 & 31) as usize].wrapping_add($op.imm as i64 as u64);
-                    let vaddr = if DATA_MASKED {
-                        super::translation::apply_pointer_mask(raw_vaddr, data_pmlen, data_vs_paged)
-                    } else {
-                        raw_vaddr
-                    };
-                    if DATA_TRANSLATED {
-                        let rel0 = vaddr.wrapping_sub(load_mini[0].va_base);
-                        if rel0 < load_mini[0].span_len {
-                            load_mini[0].out_base + rel0
                         } else {
-                            let rel1 = vaddr.wrapping_sub(load_mini[1].va_base);
-                            if rel1 < load_mini[1].span_len {
-                                load_mini[1].out_base + rel1
-                            } else {
-                                let Some(off) = slow_translate_load::<DIAG>(
-                                    &mut tlb,
-                                    pmp_enabled.then_some(pmp_bank),
-                                    vaddr,
-                                    0,
-                                    $ram_max,
-                                    false,
-                                    ram_base,
-                                    effective_ram_len,
-                                    ram_page_aligned,
-                                    &data_key,
-                                    &mut load_mini,
-                                    if DIAG {
-                                        diag_stats.as_deref_mut()
-                                    } else {
-                                        None
-                                    },
-                                ) else {
-                                    bail_before_op!($idx, $op);
-                                };
-                                off
-                            }
-                        }
-                    } else {
-                        let Some(off) = vaddr.checked_sub(ram_base) else {
-                            bail_before_op!($idx, $op, FastBailoutReason::LoadAlignOrRam);
+                            off <= $ram_max
                         };
-                        if off > $ram_max {
-                            bail_before_op!($idx, $op, FastBailoutReason::LoadAlignOrRam);
+                        if !ok {
+                            bail_before_op!($idx, $op, $align_bail);
                         }
                         if pmp_enabled
-                            && vaddr.wrapping_sub(bare_load_pmp[0].lo) >= bare_load_pmp[0].len
-                            && vaddr.wrapping_sub(bare_load_pmp[1].lo) >= bare_load_pmp[1].len
+                            && vaddr.wrapping_sub($bare_pmp[0].lo) >= $bare_pmp[0].len
+                            && vaddr.wrapping_sub($bare_pmp[1].lo) >= $bare_pmp[1].len
                             && !slow_check_bare_data_pmp(
                                 pmp_bank,
                                 vaddr & !0xFFFu64,
@@ -2987,8 +2722,8 @@ impl RiscvCore {
                                 effective_ram_len,
                                 ram_page_aligned,
                                 data_priv,
-                                false,
-                                &mut bare_load_pmp,
+                                $is_store,
+                                &mut $bare_pmp,
                                 if DIAG {
                                     diag_stats.as_deref_mut()
                                 } else {
@@ -2998,172 +2733,75 @@ impl RiscvCore {
                         {
                             bail_before_op!($idx, $op);
                         }
-                        off
+                        $wrap_hit(off)
                     }
                 }};
             }
 
-            // Translate a store VA -> `(ram_off, pt_write)`. Checks
-            // architectural alignment BEFORE translation to preserve
-            // misalignment-over-page-fault trap priority on legacy profiles;
-            // under `Rva23Scalar` (`Zicclsm`), intra-page misaligned RAM stores
-            // stay on the fast path while page-straddling stores bail out.
+            macro_rules! load_ram_off {
+                ($idx:expr, $op:expr, $align_mask:expr, $ram_max:expr) => {
+                    data_ram_off!(
+                        $idx,
+                        $op,
+                        $align_mask,
+                        $ram_max,
+                        true,
+                        false,
+                        load_mini,
+                        bare_load_pmp,
+                        FastBailoutReason::LoadAlignOrRam,
+                        slow_translate_load,
+                        |off| off
+                    )
+                };
+                ($idx:expr, $op:expr, $ram_max:expr) => {
+                    data_ram_off!(
+                        $idx,
+                        $op,
+                        0,
+                        $ram_max,
+                        false,
+                        false,
+                        load_mini,
+                        bare_load_pmp,
+                        FastBailoutReason::LoadAlignOrRam,
+                        slow_translate_load,
+                        |off| off
+                    )
+                };
+            }
+
             macro_rules! store_ram_off {
-                ($idx:expr, $op:expr, $align_mask:expr, $ram_max:expr) => {{
-                    let raw_vaddr =
-                        regs[($op.rs1 & 31) as usize].wrapping_add($op.imm as i64 as u64);
-                    let vaddr = if DATA_MASKED {
-                        super::translation::apply_pointer_mask(raw_vaddr, data_pmlen, data_vs_paged)
-                    } else {
-                        raw_vaddr
-                    };
-                    if DATA_TRANSLATED {
-                        if (vaddr & $align_mask) != 0
-                            && (!allow_misaligned
-                                || ((vaddr & 0xFFFu64) + ($align_mask + 1)) > 4096)
-                        {
-                            bail_before_op!($idx, $op, FastBailoutReason::StoreAlignOrRam);
-                        }
-                        let rel0 = vaddr.wrapping_sub(store_mini[0].va_base);
-                        if rel0 < store_mini[0].span_len {
-                            (store_mini[0].out_base + rel0, false)
-                        } else {
-                            let rel1 = vaddr.wrapping_sub(store_mini[1].va_base);
-                            if rel1 < store_mini[1].span_len {
-                                (store_mini[1].out_base + rel1, false)
-                            } else {
-                                let Some(res) = slow_translate_store::<DIAG>(
-                                    &mut tlb,
-                                    pmp_enabled.then_some(pmp_bank),
-                                    vaddr,
-                                    $align_mask,
-                                    $ram_max,
-                                    allow_misaligned,
-                                    ram_base,
-                                    effective_ram_len,
-                                    ram_page_aligned,
-                                    &data_key,
-                                    &mut store_mini,
-                                    if DIAG {
-                                        diag_stats.as_deref_mut()
-                                    } else {
-                                        None
-                                    },
-                                ) else {
-                                    bail_before_op!($idx, $op);
-                                };
-                                res
-                            }
-                        }
-                    } else {
-                        let Some(off) = vaddr.checked_sub(ram_base) else {
-                            bail_before_op!($idx, $op, FastBailoutReason::StoreAlignOrRam);
-                        };
-                        if !fast_ram_access_allowed(
-                            vaddr,
-                            off,
-                            $align_mask,
-                            $ram_max,
-                            allow_misaligned,
-                            ram_base,
-                        ) {
-                            bail_before_op!($idx, $op, FastBailoutReason::StoreAlignOrRam);
-                        }
-                        if pmp_enabled
-                            && vaddr.wrapping_sub(bare_store_pmp[0].lo) >= bare_store_pmp[0].len
-                            && vaddr.wrapping_sub(bare_store_pmp[1].lo) >= bare_store_pmp[1].len
-                            && !slow_check_bare_data_pmp(
-                                pmp_bank,
-                                vaddr & !0xFFFu64,
-                                ram_base,
-                                effective_ram_len,
-                                ram_page_aligned,
-                                data_priv,
-                                true,
-                                &mut bare_store_pmp,
-                                if DIAG {
-                                    diag_stats.as_deref_mut()
-                                } else {
-                                    None
-                                },
-                            )
-                        {
-                            bail_before_op!($idx, $op);
-                        }
-                        (off, false)
-                    }
-                }};
-                ($idx:expr, $op:expr, $ram_max:expr) => {{
-                    let raw_vaddr =
-                        regs[($op.rs1 & 31) as usize].wrapping_add($op.imm as i64 as u64);
-                    let vaddr = if DATA_MASKED {
-                        super::translation::apply_pointer_mask(raw_vaddr, data_pmlen, data_vs_paged)
-                    } else {
-                        raw_vaddr
-                    };
-                    if DATA_TRANSLATED {
-                        let rel0 = vaddr.wrapping_sub(store_mini[0].va_base);
-                        if rel0 < store_mini[0].span_len {
-                            (store_mini[0].out_base + rel0, false)
-                        } else {
-                            let rel1 = vaddr.wrapping_sub(store_mini[1].va_base);
-                            if rel1 < store_mini[1].span_len {
-                                (store_mini[1].out_base + rel1, false)
-                            } else {
-                                let Some(res) = slow_translate_store::<DIAG>(
-                                    &mut tlb,
-                                    pmp_enabled.then_some(pmp_bank),
-                                    vaddr,
-                                    0,
-                                    $ram_max,
-                                    false,
-                                    ram_base,
-                                    effective_ram_len,
-                                    ram_page_aligned,
-                                    &data_key,
-                                    &mut store_mini,
-                                    if DIAG {
-                                        diag_stats.as_deref_mut()
-                                    } else {
-                                        None
-                                    },
-                                ) else {
-                                    bail_before_op!($idx, $op);
-                                };
-                                res
-                            }
-                        }
-                    } else {
-                        let Some(off) = vaddr.checked_sub(ram_base) else {
-                            bail_before_op!($idx, $op, FastBailoutReason::StoreAlignOrRam);
-                        };
-                        if off > $ram_max {
-                            bail_before_op!($idx, $op, FastBailoutReason::StoreAlignOrRam);
-                        }
-                        if pmp_enabled
-                            && vaddr.wrapping_sub(bare_store_pmp[0].lo) >= bare_store_pmp[0].len
-                            && vaddr.wrapping_sub(bare_store_pmp[1].lo) >= bare_store_pmp[1].len
-                            && !slow_check_bare_data_pmp(
-                                pmp_bank,
-                                vaddr & !0xFFFu64,
-                                ram_base,
-                                effective_ram_len,
-                                ram_page_aligned,
-                                data_priv,
-                                true,
-                                &mut bare_store_pmp,
-                                if DIAG {
-                                    diag_stats.as_deref_mut()
-                                } else {
-                                    None
-                                },
-                            )
-                        {
-                            bail_before_op!($idx, $op);
-                        }
-                        (off, false)
-                    }
-                }};
+                ($idx:expr, $op:expr, $align_mask:expr, $ram_max:expr) => {
+                    data_ram_off!(
+                        $idx,
+                        $op,
+                        $align_mask,
+                        $ram_max,
+                        true,
+                        true,
+                        store_mini,
+                        bare_store_pmp,
+                        FastBailoutReason::StoreAlignOrRam,
+                        slow_translate_store,
+                        |off| (off, false)
+                    )
+                };
+                ($idx:expr, $op:expr, $ram_max:expr) => {
+                    data_ram_off!(
+                        $idx,
+                        $op,
+                        0,
+                        $ram_max,
+                        false,
+                        true,
+                        store_mini,
+                        bare_store_pmp,
+                        FastBailoutReason::StoreAlignOrRam,
+                        slow_translate_store,
+                        |off| (off, false)
+                    )
+                };
             }
 
             // Post-store coherency check: retire the store and stop cleanly on

@@ -181,12 +181,12 @@ pub fn exec_system_with_csr_access(
                 _ => Err(ExecuteError::InvalidOperation),
             }
         }
-        0b001 => exec_csrrw(instr, state, imm).map(Some),
-        0b010 => exec_csrrs(instr, state, imm).map(Some),
-        0b011 => exec_csrrc(instr, state, imm).map(Some),
-        0b101 => exec_csrrwi(instr, state, imm).map(Some),
-        0b110 => exec_csrrsi(instr, state, imm).map(Some),
-        0b111 => exec_csrrci(instr, state, imm).map(Some),
+        0b001 => exec_csr_op(instr, state, imm, CsrOp::Write, false).map(Some),
+        0b010 => exec_csr_op(instr, state, imm, CsrOp::Set, false).map(Some),
+        0b011 => exec_csr_op(instr, state, imm, CsrOp::Clear, false).map(Some),
+        0b101 => exec_csr_op(instr, state, imm, CsrOp::Write, true).map(Some),
+        0b110 => exec_csr_op(instr, state, imm, CsrOp::Set, true).map(Some),
+        0b111 => exec_csr_op(instr, state, imm, CsrOp::Clear, true).map(Some),
         _ => Err(ExecuteError::InvalidOperation),
     }
 }
@@ -260,154 +260,63 @@ fn exec_fp_csr(
     }))
 }
 
-/// CSRRW - CSR Read-Write
-fn exec_csrrw(
+enum CsrOp {
+    Write,
+    Set,
+    Clear,
+}
+
+/// Shared execution for CSRRW/CSRRS/CSRRC and CSRRWI/CSRRSI/CSRRCI.
+///
+/// Write classification, `rd == x0` zero-read rules, privilege/RO CSR traps,
+/// and `x0` destination suppression remain explicit here; callers own PC updates.
+fn exec_csr_op(
     instr: &DecodedInstruction,
     state: &mut CoreState,
     imm: u32,
+    op: CsrOp,
+    use_imm: bool,
 ) -> Result<CsrAccess, ExecuteError> {
     let csr_addr = (imm & 0xFFF) as u16;
-    let rs1 = instr.rs1.ok_or(ExecuteError::InvalidOperation)? as usize;
+    let rs1_or_zimm = instr.rs1.ok_or(ExecuteError::InvalidOperation)?;
     let rd = instr.rd.ok_or(ExecuteError::InvalidOperation)? as usize;
 
-    let rs1_value = state.regs[rs1];
-
-    // CSRRW always performs an explicit write, including rs1=x0 and a
-    // zero-valued source. When rd == x0, Zicsr performs zero architectural
-    // reads (ADR-0005 §2.3.3).
-    let access = if rd == 0 {
-        state
-            .csr
-            .write_without_read(csr_addr, rs1_value)
-            .map_err(ExecuteError::CsrError)?
+    let (src_value, should_write) = if use_imm {
+        // Immediate forms write iff the 5-bit unsigned immediate is non-zero.
+        let zimm = rs1_or_zimm as u64;
+        (zimm, zimm != 0)
     } else {
-        let access = state
-            .csr
-            .write_with_access(csr_addr, rs1_value)
-            .map_err(ExecuteError::CsrError)?;
-        state.regs[rd] = access.old_value.unwrap_or(0);
-        access
+        // Register forms classify writes by source-register identity, not value:
+        // a non-x0 register containing zero is still an explicit write.
+        let rs1 = rs1_or_zimm as usize;
+        (state.regs[rs1], rs1 != 0)
     };
-    Ok(access)
-}
 
-/// CSRRS - CSR Read-Set
-fn exec_csrrs(
-    instr: &DecodedInstruction,
-    state: &mut CoreState,
-    imm: u32,
-) -> Result<CsrAccess, ExecuteError> {
-    let csr_addr = (imm & 0xFFF) as u16;
-    let rs1 = instr.rs1.ok_or(ExecuteError::InvalidOperation)? as usize;
-    let rd = instr.rd.ok_or(ExecuteError::InvalidOperation)? as usize;
-
-    let rs1_value = state.regs[rs1];
-
-    // CSRRS classifies writes by source-register identity, not source value.
-    // A non-x0 register containing zero is still an explicit write.
-    let access = state
-        .csr
-        .read_set_classified(csr_addr, rs1_value, rs1 != 0)
-        .map_err(ExecuteError::CsrError)?;
-
-    // Write old value to rd (unless rd=x0).
-    if rd != 0 {
-        state.regs[rd] = access.old_value.unwrap_or(0);
-    }
-    Ok(access)
-}
-
-/// CSRRC - CSR Read-Clear
-fn exec_csrrc(
-    instr: &DecodedInstruction,
-    state: &mut CoreState,
-    imm: u32,
-) -> Result<CsrAccess, ExecuteError> {
-    let csr_addr = (imm & 0xFFF) as u16;
-    let rs1 = instr.rs1.ok_or(ExecuteError::InvalidOperation)? as usize;
-    let rd = instr.rd.ok_or(ExecuteError::InvalidOperation)? as usize;
-
-    let rs1_value = state.regs[rs1];
-
-    // CSRRC has the same identity-based write rule as CSRRS.
-    let access = state
-        .csr
-        .read_clear_classified(csr_addr, rs1_value, rs1 != 0)
-        .map_err(ExecuteError::CsrError)?;
-
-    // Write old value to rd (unless rd=x0).
-    if rd != 0 {
-        state.regs[rd] = access.old_value.unwrap_or(0);
-    }
-    Ok(access)
-}
-
-/// CSRRWI - CSR Read-Write Immediate
-fn exec_csrrwi(
-    instr: &DecodedInstruction,
-    state: &mut CoreState,
-    imm: u32,
-) -> Result<CsrAccess, ExecuteError> {
-    let csr_addr = (imm & 0xFFF) as u16;
-    let zimm = instr.rs1.ok_or(ExecuteError::InvalidOperation)? as u64;
-    let rd = instr.rd.ok_or(ExecuteError::InvalidOperation)? as usize;
-
-    // CSRRWI always performs an explicit write, including zimm=0. When rd == x0,
-    // Zicsr performs zero architectural reads (ADR-0005 §2.3.3).
-    let access = if rd == 0 {
-        state
+    let access = match op {
+        CsrOp::Write => {
+            // CSRRW/CSRRWI always perform an explicit write, including rs1=x0 or
+            // zimm=0. When rd == x0, Zicsr performs zero architectural reads
+            // (ADR-0005 §2.3.3).
+            if rd == 0 {
+                return state
+                    .csr
+                    .write_without_read(csr_addr, src_value)
+                    .map_err(ExecuteError::CsrError);
+            }
+            state
+                .csr
+                .write_with_access(csr_addr, src_value)
+                .map_err(ExecuteError::CsrError)?
+        }
+        CsrOp::Set => state
             .csr
-            .write_without_read(csr_addr, zimm)
-            .map_err(ExecuteError::CsrError)?
-    } else {
-        let access = state
+            .read_set_classified(csr_addr, src_value, should_write)
+            .map_err(ExecuteError::CsrError)?,
+        CsrOp::Clear => state
             .csr
-            .write_with_access(csr_addr, zimm)
-            .map_err(ExecuteError::CsrError)?;
-        state.regs[rd] = access.old_value.unwrap_or(0);
-        access
+            .read_clear_classified(csr_addr, src_value, should_write)
+            .map_err(ExecuteError::CsrError)?,
     };
-    Ok(access)
-}
-
-/// CSRRSI - CSR Read-Set Immediate
-fn exec_csrrsi(
-    instr: &DecodedInstruction,
-    state: &mut CoreState,
-    imm: u32,
-) -> Result<CsrAccess, ExecuteError> {
-    let csr_addr = (imm & 0xFFF) as u16;
-    let zimm = instr.rs1.ok_or(ExecuteError::InvalidOperation)? as u64;
-    let rd = instr.rd.ok_or(ExecuteError::InvalidOperation)? as usize;
-
-    // CSRRSI writes iff zimm is non-zero.
-    let access = state
-        .csr
-        .read_set_classified(csr_addr, zimm, zimm != 0)
-        .map_err(ExecuteError::CsrError)?;
-
-    // Write old value to rd (unless rd=x0).
-    if rd != 0 {
-        state.regs[rd] = access.old_value.unwrap_or(0);
-    }
-    Ok(access)
-}
-
-/// CSRRCI - CSR Read-Clear Immediate
-fn exec_csrrci(
-    instr: &DecodedInstruction,
-    state: &mut CoreState,
-    imm: u32,
-) -> Result<CsrAccess, ExecuteError> {
-    let csr_addr = (imm & 0xFFF) as u16;
-    let zimm = instr.rs1.ok_or(ExecuteError::InvalidOperation)? as u64;
-    let rd = instr.rd.ok_or(ExecuteError::InvalidOperation)? as usize;
-
-    // CSRRCI writes iff zimm is non-zero.
-    let access = state
-        .csr
-        .read_clear_classified(csr_addr, zimm, zimm != 0)
-        .map_err(ExecuteError::CsrError)?;
 
     // Write old value to rd (unless rd=x0).
     if rd != 0 {

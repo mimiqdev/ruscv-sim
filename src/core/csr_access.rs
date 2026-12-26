@@ -2,6 +2,21 @@
 
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(crate) struct CsrCapabilityMetadata {
+    pub(crate) isa: crate::isa::IsaProfile,
+    pub(crate) max_paging_mode: crate::isa::MaxPagingMode,
+    pub(crate) pmp_entries: crate::isa::PmpEntries,
+    pub(crate) pointer_masking: bool,
+    pub(crate) svinval: bool,
+    pub(crate) svnapot: bool,
+    pub(crate) svade: bool,
+    pub(crate) svadu: bool,
+    pub(crate) ssstateen: bool,
+    pub(crate) sscofpmf: bool,
+    pub(crate) hypervisor: bool,
+}
+
 impl RiscvCore {
     /// Borrows all registered extensions' per-Hart states in registry index order.
     pub fn ext_states(&self) -> &[Box<dyn crate::ext::ExtensionState>] {
@@ -58,6 +73,130 @@ impl RiscvCore {
         self.state.csr.set_xs_bits_split(non_custom, custom);
     }
 
+    pub(crate) fn csr_capability_metadata(&self) -> CsrCapabilityMetadata {
+        CsrCapabilityMetadata {
+            isa: self.isa,
+            max_paging_mode: self.max_paging_mode,
+            pmp_entries: self.pmp_entries,
+            pointer_masking: self.pointer_masking,
+            svinval: self.svinval,
+            svnapot: self.svnapot,
+            svade: self.svade,
+            svadu: self.svadu,
+            ssstateen: self.ssstateen,
+            sscofpmf: self.sscofpmf,
+            hypervisor: self.hypervisor,
+        }
+    }
+
+    pub(super) fn expected_extension_layout(
+        extensions: Option<&Arc<crate::ext::ExtensionRegistry>>,
+        ext_states: &[Box<dyn crate::ext::ExtensionState>],
+        hypervisor: bool,
+    ) -> (Option<u64>, bool, bool, (u8, u8)) {
+        match extensions {
+            Some(reg) => (
+                Some(if hypervisor {
+                    reg.composed_misa() | crate::csr::MISA_H_BIT
+                } else {
+                    reg.composed_misa() & !crate::csr::MISA_H_BIT
+                }),
+                reg.has_vector_vs(),
+                reg.has_custom_extensions(),
+                Self::compute_xs_bits_split_from(extensions, ext_states),
+            ),
+            None => (None, false, false, (0, 0)),
+        }
+    }
+
+    /// Synchronizes extension layout and capability flags onto `state.csr`.
+    ///
+    /// When `sync_privilege` is true, updates `hypervisor` before clamping
+    /// `virtualized` and mirroring `privilege`/`virtualized` (used by runtime
+    /// metadata sync, state import sanitization, and read-side shadow sync).
+    /// When `force_layout` is true, unconditionally reinstalls extension layout
+    /// and `isa` capabilities (used by `install_composed_registry` and `reset`).
+    pub(crate) fn sync_csr_capabilities_into(
+        state: &mut CoreState,
+        meta: CsrCapabilityMetadata,
+        extensions: Option<&Arc<crate::ext::ExtensionRegistry>>,
+        ext_states: &[Box<dyn crate::ext::ExtensionState>],
+        force_sanitize: bool,
+        force_layout: bool,
+        sync_privilege: bool,
+    ) {
+        if sync_privilege {
+            if force_sanitize || state.csr.hypervisor() != meta.hypervisor {
+                state.csr.set_hypervisor(meta.hypervisor);
+            }
+            if !meta.hypervisor || state.privilege == PrivilegeMode::Machine {
+                state.virtualized = false;
+            }
+            if state.csr.get_privilege() != state.privilege {
+                state.csr.set_privilege(state.privilege);
+            }
+            if state.csr.virtualized() != state.virtualized {
+                state.csr.set_virtualized(state.virtualized);
+            }
+        }
+        let (expected_misa, expected_vs, expected_custom, expected_xs) =
+            Self::expected_extension_layout(extensions, ext_states, meta.hypervisor);
+        if force_layout
+            || !state.csr.extension_layout_matches(
+                expected_misa,
+                expected_vs,
+                expected_custom,
+                meta.isa,
+            )
+        {
+            state.csr.set_extension_layout(
+                expected_misa,
+                expected_vs,
+                expected_custom,
+                expected_xs,
+            );
+            state.csr.set_isa_with_capabilities(
+                meta.isa,
+                meta.max_paging_mode,
+                meta.pointer_masking,
+            );
+        } else if state.csr.xs_bits_split() != expected_xs {
+            state.csr.set_xs_bits_split(expected_xs.0, expected_xs.1);
+        }
+        if !force_layout && (force_sanitize || state.csr.max_paging_mode() != meta.max_paging_mode)
+        {
+            state.csr.set_max_paging_mode(meta.max_paging_mode);
+        }
+        if force_sanitize || state.csr.pmp_entries() != meta.pmp_entries {
+            state.csr.set_pmp_entries(meta.pmp_entries);
+        }
+        if !force_layout && (force_sanitize || state.csr.pointer_masking() != meta.pointer_masking)
+        {
+            state.csr.set_pointer_masking(meta.pointer_masking);
+        }
+        if force_sanitize || state.csr.svinval() != meta.svinval {
+            state.csr.set_svinval(meta.svinval);
+        }
+        if force_sanitize || state.csr.svnapot() != meta.svnapot {
+            state.csr.set_svnapot(meta.svnapot);
+        }
+        if force_sanitize || state.csr.svade() != meta.svade {
+            state.csr.set_svade(meta.svade);
+        }
+        if force_sanitize || state.csr.svadu() != meta.svadu {
+            state.csr.set_svadu(meta.svadu);
+        }
+        if force_sanitize || state.csr.ssstateen() != meta.ssstateen {
+            state.csr.set_ssstateen(meta.ssstateen);
+        }
+        if force_sanitize || state.csr.sscofpmf() != meta.sscofpmf {
+            state.csr.set_sscofpmf(meta.sscofpmf);
+        }
+        if !sync_privilege && (force_sanitize || state.csr.hypervisor() != meta.hypervisor) {
+            state.csr.set_hypervisor(meta.hypervisor);
+        }
+    }
+
     pub(crate) fn sync_csr_extension_metadata(&mut self) {
         self.sync_csr_extension_metadata_inner(false);
     }
@@ -69,83 +208,16 @@ impl RiscvCore {
     }
 
     pub(super) fn sync_csr_extension_metadata_inner(&mut self, force_sanitize: bool) {
-        if force_sanitize || self.state.csr.hypervisor() != self.hypervisor {
-            self.state.csr.set_hypervisor(self.hypervisor);
-        }
-        if !self.hypervisor || self.state.privilege == PrivilegeMode::Machine {
-            self.state.virtualized = false;
-        }
-        if self.state.csr.get_privilege() != self.state.privilege {
-            self.state.csr.set_privilege(self.state.privilege);
-        }
-        if self.state.csr.virtualized() != self.state.virtualized {
-            self.state.csr.set_virtualized(self.state.virtualized);
-        }
-        let expected_misa = self.extensions.as_ref().map(|reg| {
-            if self.hypervisor {
-                reg.composed_misa() | crate::csr::MISA_H_BIT
-            } else {
-                reg.composed_misa() & !crate::csr::MISA_H_BIT
-            }
-        });
-        let expected_vs = self
-            .extensions
-            .as_ref()
-            .is_some_and(|reg| reg.has_vector_vs());
-        let expected_custom = self
-            .extensions
-            .as_ref()
-            .is_some_and(|reg| reg.has_custom_extensions());
-        let expected_xs = self.compute_xs_bits_split();
-        if !self.state.csr.extension_layout_matches(
-            expected_misa,
-            expected_vs,
-            expected_custom,
-            self.isa,
-        ) {
-            self.state.csr.set_extension_layout(
-                expected_misa,
-                expected_vs,
-                expected_custom,
-                expected_xs,
-            );
-            self.state.csr.set_isa_with_capabilities(
-                self.isa,
-                self.max_paging_mode,
-                self.pointer_masking,
-            );
-        } else if self.state.csr.xs_bits_split() != expected_xs {
-            self.state
-                .csr
-                .set_xs_bits_split(expected_xs.0, expected_xs.1);
-        }
-        if force_sanitize || self.state.csr.max_paging_mode() != self.max_paging_mode {
-            self.state.csr.set_max_paging_mode(self.max_paging_mode);
-        }
-        if force_sanitize || self.state.csr.pmp_entries() != self.pmp_entries {
-            self.state.csr.set_pmp_entries(self.pmp_entries);
-        }
-        if force_sanitize || self.state.csr.pointer_masking() != self.pointer_masking {
-            self.state.csr.set_pointer_masking(self.pointer_masking);
-        }
-        if force_sanitize || self.state.csr.svinval() != self.svinval {
-            self.state.csr.set_svinval(self.svinval);
-        }
-        if force_sanitize || self.state.csr.svnapot() != self.svnapot {
-            self.state.csr.set_svnapot(self.svnapot);
-        }
-        if force_sanitize || self.state.csr.svade() != self.svade {
-            self.state.csr.set_svade(self.svade);
-        }
-        if force_sanitize || self.state.csr.svadu() != self.svadu {
-            self.state.csr.set_svadu(self.svadu);
-        }
-        if force_sanitize || self.state.csr.ssstateen() != self.ssstateen {
-            self.state.csr.set_ssstateen(self.ssstateen);
-        }
-        if force_sanitize || self.state.csr.sscofpmf() != self.sscofpmf {
-            self.state.csr.set_sscofpmf(self.sscofpmf);
-        }
+        let meta = self.csr_capability_metadata();
+        Self::sync_csr_capabilities_into(
+            &mut self.state,
+            meta,
+            self.extensions.as_ref(),
+            &self.ext_states,
+            force_sanitize,
+            false,
+            true,
+        );
     }
 
     pub(crate) fn csr_access_context(
@@ -295,15 +367,6 @@ impl RiscvCore {
                 if let Some(reg) = extensions {
                     if let Some(owner) = reg.lookup_csr_owner(addr) {
                         let owner_desc = reg.extensions()[owner].descriptor();
-                        if !is_debug_abstract
-                            && matches!(owner_desc.class, crate::ext::ExtensionClass::Custom)
-                        {
-                            csr.check_custom_state_access(
-                                state.privilege,
-                                state.virtualized,
-                                addr,
-                            )?;
-                        }
                         if effective_v
                             && owner_desc.tracks_vs()
                             && !csr.vector_state_enabled_in_mode(true)
@@ -351,24 +414,15 @@ impl RiscvCore {
     }
 
     pub(super) fn csr_capabilities_match(&self, csr: &crate::csr::CsrFile) -> bool {
-        let expected_misa = self.extensions.as_ref().map(|reg| {
-            if self.hypervisor {
-                reg.composed_misa() | crate::csr::MISA_H_BIT
-            } else {
-                reg.composed_misa() & !crate::csr::MISA_H_BIT
-            }
-        });
-        let expected_vs = self
-            .extensions
-            .as_ref()
-            .is_some_and(|reg| reg.has_vector_vs());
-        let expected_custom = self
-            .extensions
-            .as_ref()
-            .is_some_and(|reg| reg.has_custom_extensions());
+        let (expected_misa, expected_vs, expected_custom, expected_xs) =
+            Self::expected_extension_layout(
+                self.extensions.as_ref(),
+                &self.ext_states,
+                self.hypervisor,
+            );
         csr.hypervisor() == self.hypervisor
             && csr.extension_layout_matches(expected_misa, expected_vs, expected_custom, self.isa)
-            && csr.xs_bits_split() == self.compute_xs_bits_split()
+            && csr.xs_bits_split() == expected_xs
             && csr.max_paging_mode() == self.max_paging_mode
             && csr.pmp_entries() == self.pmp_entries
             && csr.pointer_masking() == self.pointer_masking
@@ -387,76 +441,15 @@ impl RiscvCore {
     ) -> Result<u64, crate::csr::CsrError> {
         if !self.csr_capabilities_match(&self.state.csr) {
             let mut synced = self.state.clone();
-            if synced.csr.hypervisor() != self.hypervisor {
-                synced.csr.set_hypervisor(self.hypervisor);
-            }
-            if !self.hypervisor || synced.privilege == PrivilegeMode::Machine {
-                synced.virtualized = false;
-                synced.csr.set_virtualized(false);
-            }
-            let expected_misa = self.extensions.as_ref().map(|reg| {
-                if self.hypervisor {
-                    reg.composed_misa() | crate::csr::MISA_H_BIT
-                } else {
-                    reg.composed_misa() & !crate::csr::MISA_H_BIT
-                }
-            });
-            let expected_vs = self
-                .extensions
-                .as_ref()
-                .is_some_and(|reg| reg.has_vector_vs());
-            let expected_custom = self
-                .extensions
-                .as_ref()
-                .is_some_and(|reg| reg.has_custom_extensions());
-            let expected_xs = self.compute_xs_bits_split();
-            if !synced.csr.extension_layout_matches(
-                expected_misa,
-                expected_vs,
-                expected_custom,
-                self.isa,
-            ) {
-                synced.csr.set_extension_layout(
-                    expected_misa,
-                    expected_vs,
-                    expected_custom,
-                    expected_xs,
-                );
-                synced.csr.set_isa_with_capabilities(
-                    self.isa,
-                    self.max_paging_mode,
-                    self.pointer_masking,
-                );
-            } else if synced.csr.xs_bits_split() != expected_xs {
-                synced.csr.set_xs_bits_split(expected_xs.0, expected_xs.1);
-            }
-            if synced.csr.max_paging_mode() != self.max_paging_mode {
-                synced.csr.set_max_paging_mode(self.max_paging_mode);
-            }
-            if synced.csr.pmp_entries() != self.pmp_entries {
-                synced.csr.set_pmp_entries(self.pmp_entries);
-            }
-            if synced.csr.pointer_masking() != self.pointer_masking {
-                synced.csr.set_pointer_masking(self.pointer_masking);
-            }
-            if synced.csr.svinval() != self.svinval {
-                synced.csr.set_svinval(self.svinval);
-            }
-            if synced.csr.svnapot() != self.svnapot {
-                synced.csr.set_svnapot(self.svnapot);
-            }
-            if synced.csr.svade() != self.svade {
-                synced.csr.set_svade(self.svade);
-            }
-            if synced.csr.svadu() != self.svadu {
-                synced.csr.set_svadu(self.svadu);
-            }
-            if synced.csr.ssstateen() != self.ssstateen {
-                synced.csr.set_ssstateen(self.ssstateen);
-            }
-            if synced.csr.sscofpmf() != self.sscofpmf {
-                synced.csr.set_sscofpmf(self.sscofpmf);
-            }
+            Self::sync_csr_capabilities_into(
+                &mut synced,
+                self.csr_capability_metadata(),
+                self.extensions.as_ref(),
+                &self.ext_states,
+                false,
+                false,
+                true,
+            );
             return Self::read_csr_parts(
                 &synced,
                 self.extensions.as_ref(),

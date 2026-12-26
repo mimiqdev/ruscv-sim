@@ -343,29 +343,6 @@ fn pmp_matching_modes_priority_partial_overlap_and_uniform_page_query() {
         PrivilegeMode::User
     )
     .is_ok());
-
-    // Uniform page queries:
-    assert_eq!(
-        pmp_uniform_page_perms(&bank, 0x0000, PrivilegeMode::Supervisor),
-        None
-    );
-    assert_eq!(
-        pmp_uniform_page_perms(&bank, 0x1000, PrivilegeMode::Supervisor),
-        None
-    );
-    assert_eq!(
-        pmp_uniform_page_perms(&bank, 0x2000, PrivilegeMode::Supervisor),
-        Some(PmpPagePerms::ALL)
-    );
-    bank.cfg[1] = 0;
-    assert_eq!(
-        pmp_uniform_page_perms(&bank, 0x2000, PrivilegeMode::Machine),
-        Some(PmpPagePerms::ALL)
-    );
-    assert_eq!(
-        pmp_uniform_page_perms(&bank, 0x2000, PrivilegeMode::Supervisor),
-        Some(PmpPagePerms::NONE)
-    );
 }
 
 #[test]

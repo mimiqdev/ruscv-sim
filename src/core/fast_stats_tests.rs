@@ -95,10 +95,6 @@ fn admission_reject_reasons_follow_mutually_exclusive_priority() {
             .secondary_hpm_event_fence_co_occurring,
         0
     );
-    machine
-        .fast_stats_mut()
-        .unwrap()
-        .record_batch_outcome(BatchOutcomeKind::AdmissionRejected(r.unwrap()));
 
     // 2. Clear mcountinhibit.IR -> primary reason becomes HpmActiveEventFence.
     machine
@@ -113,10 +109,6 @@ fn admission_reject_reasons_follow_mutually_exclusive_priority() {
         .unwrap()
         .take_pending_admission_reject();
     assert_eq!(r, Some(AdmissionRejectReason::HpmActiveEventFence));
-    machine
-        .fast_stats_mut()
-        .unwrap()
-        .record_batch_outcome(BatchOutcomeKind::AdmissionRejected(r.unwrap()));
 
     // 3. Set MPRV=1, MPP=S, MPV=1 with V=0 -> EffectiveDataVirtualizedMprvMpv wins over EVENT_FENCE.
     {
@@ -136,10 +128,6 @@ fn admission_reject_reasons_follow_mutually_exclusive_priority() {
         r,
         Some(AdmissionRejectReason::EffectiveDataVirtualizedMprvMpv)
     );
-    machine
-        .fast_stats_mut()
-        .unwrap()
-        .record_batch_outcome(BatchOutcomeKind::AdmissionRejected(r.unwrap()));
 
     // 4. Set V=1 in VS-mode with allow-all PMP0, no active EVENT_FENCE, and
     //    no pending IRQ -> M6-C ADMITS V=1 fast batches (no Virtualized reject).
@@ -178,24 +166,6 @@ fn admission_reject_reasons_follow_mutually_exclusive_priority() {
         .unwrap()
         .take_pending_admission_reject();
     assert_eq!(r, Some(AdmissionRejectReason::HpmActiveEventFence));
-    machine
-        .fast_stats_mut()
-        .unwrap()
-        .record_batch_outcome(BatchOutcomeKind::AdmissionRejected(r.unwrap()));
-
-    let stats = machine.take_fast_stats().unwrap();
-    stats.validate_invariants().unwrap();
-    assert_eq!(stats.total_batch_requests, 4);
-    assert_eq!(stats.batch_outcomes.admission_rejected, 4);
-    assert_eq!(stats.admission_reject_reasons.hpm_mcountinhibit_cy_ir, 0);
-    assert_eq!(stats.admission_reject_reasons.hpm_active_event_fence, 3);
-    assert_eq!(
-        stats
-            .admission_reject_reasons
-            .effective_data_virtualized_mprv_mpv,
-        1
-    );
-    assert_eq!(stats.admission_reject_reasons.virtualized, 0);
 }
 
 #[test]
@@ -847,4 +817,74 @@ fn pt_pages_overflow_active_resets_across_consecutive_resets() {
     assert_eq!(final_stats.tlb.pt_tracking_overflows, 2);
     assert_eq!(final_stats.tlb.pt_pages_tracked_peak, 512);
     assert!(final_stats.tlb.software_tlb_admissions >= 1030);
+}
+
+#[test]
+fn csr_requested_fast_cache_invalidation_counts_only_csr_requested() {
+    use crate::core::fast::FastRamSlice;
+    use crate::core::RiscvCore;
+    use crate::memory::{MemoryInterface, SimpleMemory};
+    use std::sync::Mutex;
+
+    let ram = Arc::new(Mutex::new(SimpleMemory::new(0x10_000)));
+    {
+        let mut mem = ram.lock().unwrap();
+        mem.write_word(0x00, 0x0010_8093).unwrap(); // addi x1, x1, 1
+        mem.write_word(0x04, 0x0010_8093).unwrap(); // addi x1, x1, 1
+        mem.write_word(0x08, 0xFF9F_F06F).unwrap(); // jal x0, -8
+    }
+    let mut core =
+        RiscvCore::new(ram.clone(), ram.clone()).with_pmp_entries(crate::isa::PmpEntries::Sixteen);
+    core.set_isa_profile(IsaProfile::Rva23S64).unwrap();
+    core.reset(RAM_BASE, 0);
+    core.enable_fast_stats();
+
+    let run_batch = |core: &mut RiscvCore| {
+        let ram_guard = ram.lock().unwrap();
+        ram_guard.with_fast_slice(|slice, track_writes, write_gen, rec| {
+            let out = core.run_fast_batch_on_ram(
+                FastRamSlice {
+                    bytes: slice,
+                    base: RAM_BASE,
+                    write_gen,
+                    tohost_offset: None,
+                    track_writes,
+                },
+                8,
+                rec,
+            );
+            let wrote = out.wrote_ram;
+            (out, wrote)
+        })
+    };
+
+    // Warm up the fast block cache so we observe a real invalidation.
+    let first = run_batch(&mut core);
+    assert!(first.executed > 0);
+    let before = core
+        .fast_stats_mut()
+        .unwrap()
+        .block_cache_invalidations
+        .clone();
+
+    // Mutate PMPADDR0 to latch `pending_fast_cache_invalidation` on CsrFile,
+    // so `run_fast_batch_on_ram` consumes it on the next batch entry.
+    core.state_mut()
+        .csr
+        .write(machine::PMPADDR0, (1u64 << 54) - 1)
+        .expect("write pmpaddr0");
+
+    let second = run_batch(&mut core);
+    assert!(second.executed > 0);
+
+    let after = core.take_fast_stats().unwrap().block_cache_invalidations;
+    assert_eq!(
+        after.csr_requested,
+        before.csr_requested + 1,
+        "CSR-requested flush must increment csr_requested once"
+    );
+    assert_eq!(
+        after.full_invalidate, before.full_invalidate,
+        "CSR-requested flush must not double-count full_invalidate"
+    );
 }

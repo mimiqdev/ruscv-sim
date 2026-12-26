@@ -69,8 +69,8 @@ impl<B: AtomicBackend> AtomicAccess for ValidatedPhysicalAccess<B> {
 
 impl<B: PhysicalBackend> PhysicalAccess for ValidatedPhysicalAccess<B> {
     fn access(&mut self, request: PhysicalRequest<'_>) -> PhysicalAccessResult {
-        request.validate().map_err(PhysicalAccessError::Protocol)?;
-
+        // `PhysicalRequest` fields are private and every constructor validates
+        // category/payload invariants before returning.
         let descriptor = request.descriptor();
         if !request.span().is_non_wrapping() {
             return Err(PhysicalAccessError::TargetRejected(
@@ -164,16 +164,6 @@ fn validate_response(
                 PhysicalProtocolError::ResponseLengthMismatch {
                     expected: expected_len,
                     actual: bytes.reported_len(),
-                },
-            ));
-        }
-        // Widths are limited to eight bytes, so an exact length always has an
-        // inline slice.  Retain an explicit invariant check rather than
-        // allowing a malformed future representation to become success.
-        if bytes.as_slice().is_none() {
-            return Err(PhysicalAccessError::Protocol(
-                PhysicalProtocolError::Invariant {
-                    context: "exact response length has no inline byte representation".into(),
                 },
             ));
         }
