@@ -467,6 +467,7 @@ struct GpaTracking {
     gpa_vpn: u64,
     g_page_shift: u8,
     vs_pt_gpa_vpns: [u64; PagingMode::MAX_LEVELS],
+    vs_pt_g_page_shifts: [u8; PagingMode::MAX_LEVELS],
     vs_pt_gpa_count: u8,
 }
 
@@ -475,6 +476,7 @@ impl GpaTracking {
         gpa_vpn: 0,
         g_page_shift: 0,
         vs_pt_gpa_vpns: [0; PagingMode::MAX_LEVELS],
+        vs_pt_g_page_shifts: [0; PagingMode::MAX_LEVELS],
         vs_pt_gpa_count: 0,
     };
 
@@ -486,7 +488,18 @@ impl GpaTracking {
         {
             return true;
         }
-        self.vs_pt_gpa_vpns[..self.vs_pt_gpa_count as usize].contains(&target_vpn)
+        for i in 0..self.vs_pt_gpa_count as usize {
+            let shift = self.vs_pt_g_page_shifts[i];
+            let masked_target = if shift != 0 {
+                target_vpn & superpage_vpn_mask(shift)
+            } else {
+                target_vpn
+            };
+            if masked_target == self.vs_pt_gpa_vpns[i] {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -2517,6 +2530,7 @@ impl RiscvCore {
                             gpa_vpn: (address >> 12) & superpage_vpn_mask(g.page_shift),
                             g_page_shift: g.page_shift,
                             vs_pt_gpa_vpns: [0; PagingMode::MAX_LEVELS],
+                            vs_pt_g_page_shifts: [0; PagingMode::MAX_LEVELS],
                             vs_pt_gpa_count: 0,
                         },
                     }))
@@ -2547,6 +2561,7 @@ impl RiscvCore {
         let mut all_pte_addrs = [0u64; MAX_WALK_PT_HPAS];
         let mut all_pte_count = 0usize;
         let mut vs_pt_gpa_vpns = [0u64; PagingMode::MAX_LEVELS];
+        let mut vs_pt_g_page_shifts = [0u8; PagingMode::MAX_LEVELS];
         let mut vs_pt_gpa_count = 0usize;
         let mut g_ad_all_satisfied = true;
 
@@ -2566,11 +2581,7 @@ impl RiscvCore {
 
         loop {
             let pte_gpa = PagingMode::pte_address(table_ppn, vs_mode.vpn(address, level));
-            if vs_pt_gpa_count < PagingMode::MAX_LEVELS {
-                vs_pt_gpa_vpns[vs_pt_gpa_count] = pte_gpa >> 12;
-                vs_pt_gpa_count += 1;
-            }
-            let pte_hpa = if g_mode.is_paged() {
+            let (pte_hpa, pte_g_page_shift) = if g_mode.is_paged() {
                 match self.walk_gstage(
                     &mut *port,
                     g_params_implicit,
@@ -2585,7 +2596,7 @@ impl RiscvCore {
                             &mut all_pte_count,
                             &g.pte_addrs[..g.pte_count],
                         );
-                        g.hpa
+                        (g.hpa, g.page_shift)
                     }
                     Err(Walk::GuestPageFault { .. }) => {
                         return Walk::GuestPageFault {
@@ -2596,8 +2607,18 @@ impl RiscvCore {
                     Err(walk) => return walk,
                 }
             } else {
-                pte_gpa
+                (pte_gpa, 0)
             };
+            if vs_pt_gpa_count < PagingMode::MAX_LEVELS {
+                let raw_vpn = pte_gpa >> 12;
+                vs_pt_gpa_vpns[vs_pt_gpa_count] = if pte_g_page_shift != 0 {
+                    raw_vpn & superpage_vpn_mask(pte_g_page_shift)
+                } else {
+                    raw_vpn
+                };
+                vs_pt_g_page_shifts[vs_pt_gpa_count] = pte_g_page_shift;
+                vs_pt_gpa_count += 1;
+            }
             push_pt_hpas(&mut all_pte_addrs, &mut all_pte_count, &[pte_hpa]);
             let pte_value = match self.walk_read_checked(&mut *port, pte_hpa) {
                 Ok(value) => value,
@@ -2716,6 +2737,7 @@ impl RiscvCore {
                             gpa_vpn: (final_gpa >> 12) & superpage_vpn_mask(g.page_shift),
                             g_page_shift: g.page_shift,
                             vs_pt_gpa_vpns,
+                            vs_pt_g_page_shifts,
                             vs_pt_gpa_count: vs_pt_gpa_count as u8,
                         },
                     }))

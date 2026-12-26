@@ -1863,3 +1863,223 @@ fn sha_profile_closure_audit_all_six_extensions() {
     assert_eq!((csr_off.ssstateen(), csr_off.sscofpmf()), (true, true));
     assert!(!csr_off.hypervisor());
 }
+
+#[test]
+fn hfence_gvma_gstage_superpages_backing_vs_pt() {
+    const LARGE_RAM: usize = 0x80_0000; // 8 MiB: covers 0x8000_0000..0x8080_0000
+    const G_ROOT: u64 = BASE + 0x1_0000;
+    const G_L1: u64 = BASE + 0x1_4000;
+    const G_L0_NAPOT: u64 = BASE + 0x1_5000;
+    const DATA_PA: u64 = BASE + 0x4_0000;
+    const DATA_VAL: u64 = 0xDEAD_BEEF_CAFE_BABE;
+    const HOST_ROOT: u64 = BASE + 0x2_0000;
+
+    // 2 MiB G-stage superpage (G_L1[1]: GPA 0x8020_0000..0x8040_0000 -> HPA 0x8020_0000..0x8040_0000)
+    const VS_2M_ROOT: u64 = BASE + 0x20_4000;
+    const VS_2M_L1: u64 = BASE + 0x20_5000;
+    const VS_2M_L0: u64 = BASE + 0x20_6000;
+
+    // 64 KiB SvNapot G-stage leaf (G_L0_NAPOT[0x10..0x20]: GPA 0x8041_0000..0x8042_0000)
+    const VS_N_ROOT: u64 = BASE + 0x41_4000;
+    const VS_N_L1: u64 = BASE + 0x41_5000;
+    const VS_N_L0: u64 = BASE + 0x41_6000;
+
+    // 1 GiB G-stage gigapage (G_ROOT[0]: GPA 0x0000_0000..0x4000_0000 -> HPA 0x8000_0000..0xC000_0000)
+    const VS_1G_ROOT_GPA: u64 = 0x0060_4000;
+    const VS_1G_L1_GPA: u64 = 0x0060_5000;
+    const VS_1G_L0_GPA: u64 = 0x0060_6000;
+    const VS_1G_ROOT_HPA: u64 = BASE + 0x60_4000;
+    const VS_1G_L1_HPA: u64 = BASE + 0x60_5000;
+    const VS_1G_L0_HPA: u64 = BASE + 0x60_6000;
+
+    let (mut core, mem) = new_h_core_with_ram(IsaProfile::Rva23S64, LARGE_RAM);
+    mem.lock()
+        .unwrap()
+        .write_dword(DATA_PA - BASE, DATA_VAL)
+        .unwrap();
+
+    // Host Sv39 1 GiB identity leaf for HS code execution.
+    write_pte(
+        &mem,
+        HOST_ROOT + 2 * 8,
+        pte_leaf(BASE, PTE_R | PTE_W | PTE_X | PTE_A | PTE_D),
+    );
+
+    // G-stage Sv39x4:
+    // - G_ROOT[0] -> 1 GiB leaf mapping GPA 0x0000_0000..0x4000_0000 -> BASE (0x8000_0000..)
+    // - G_ROOT[2] -> G_L1
+    // - G_L1[0]   -> 2 MiB leaf mapping GPA 0x8000_0000..0x8020_0000 -> BASE (code + DATA_PA)
+    // - G_L1[1]   -> 2 MiB leaf mapping GPA 0x8020_0000..0x8040_0000 -> BASE + 0x20_0000 (VS_2M PTs)
+    // - G_L1[2]   -> G_L0_NAPOT (covers GPA 0x8040_0000..0x8060_0000)
+    // - G_L0_NAPOT[0x10..0x20] -> 64 KiB SvNapot leaf (GPA 0x8041_0000..0x8042_0000, VS_N PTs)
+    // - G_L0_NAPOT[0x20]       -> 4 KiB neighbor leaf (GPA 0x8042_0000)
+    write_pte(
+        &mem,
+        G_ROOT,
+        pte_leaf(BASE, PTE_R | PTE_W | PTE_U | PTE_A | PTE_D),
+    );
+    write_pte(&mem, G_ROOT + 2 * 8, pte_branch(G_L1));
+    write_pte(
+        &mem,
+        G_L1,
+        pte_leaf(BASE, PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D),
+    );
+    write_pte(
+        &mem,
+        G_L1 + 8,
+        pte_leaf(BASE + 0x20_0000, PTE_R | PTE_W | PTE_U | PTE_A | PTE_D),
+    );
+    write_pte(&mem, G_L1 + 2 * 8, pte_branch(G_L0_NAPOT));
+    let napot_pte = pte_leaf(
+        BASE + 0x41_8000,
+        PTE_R | PTE_W | PTE_U | PTE_A | PTE_D | PTE_NAPOT,
+    );
+    for idx in 0x10usize..0x20 {
+        write_pte(&mem, G_L0_NAPOT + (idx as u64) * 8, napot_pte);
+    }
+    write_pte(
+        &mem,
+        G_L0_NAPOT + 0x20 * 8,
+        pte_leaf(BASE + 0x42_0000, PTE_R | PTE_W | PTE_U | PTE_A | PTE_D),
+    );
+
+    // Three VS-stage page-table trees all mapping VA 0x8000_0000 -> GPA 0x8000_0000 (2 MiB X|R)
+    // and VA 0x1_0000 -> GPA DATA_PA (4 KiB R|W, inside G_L1[0] — NOT in the VS PT's G-stage leaf).
+    let setup_vs_tree = |root_hpa: u64, l1_hpa: u64, l0_hpa: u64, l1_gpa: u64, l0_gpa: u64| {
+        write_pte(
+            &mem,
+            root_hpa + 2 * 8,
+            pte_leaf(BASE, PTE_R | PTE_X | PTE_A | PTE_D),
+        );
+        write_pte(&mem, root_hpa, pte_branch(l1_gpa));
+        write_pte(&mem, l1_hpa, pte_branch(l0_gpa));
+        write_pte(
+            &mem,
+            l0_hpa + 16 * 8,
+            pte_leaf(DATA_PA, PTE_R | PTE_W | PTE_A | PTE_D),
+        );
+    };
+    setup_vs_tree(VS_2M_ROOT, VS_2M_L1, VS_2M_L0, VS_2M_L1, VS_2M_L0);
+    setup_vs_tree(VS_N_ROOT, VS_N_L1, VS_N_L0, VS_N_L1, VS_N_L0);
+    setup_vs_tree(
+        VS_1G_ROOT_HPA,
+        VS_1G_L1_HPA,
+        VS_1G_L0_HPA,
+        VS_1G_L1_GPA,
+        VS_1G_L0_GPA,
+    );
+
+    // Program at BASE:
+    // +0x00: ld x5, 0(x6)        (0x0003_3283)
+    // +0x04: hfence.gvma x7, x8  (0x6283_8073)
+    write_insn(&mem, BASE, 0x0003_3283);
+    write_insn(&mem, BASE + 0x04, 0x6283_8073);
+
+    core.write_csr_as_machine(supervisor::SATP, satp_val(8, HOST_ROOT))
+        .unwrap();
+    core.write_csr_as_machine(hypervisor::HGATP, hgatp_val(8, 1, G_ROOT))
+        .unwrap();
+    let gen_after_setup = mem.lock().unwrap().write_generation();
+
+    let run_guest_load = |core: &mut RiscvCore| {
+        core.state_mut().privilege = PrivilegeMode::Supervisor;
+        core.state_mut().virtualized = true;
+        core.state_mut().sync_csr_mode();
+        core.state_mut().pc = BASE;
+        core.state_mut().regs[5] = 0;
+        core.state_mut().regs[6] = 0x1_0000;
+        assert!(matches!(
+            core.step_outcome(),
+            StepOutcome::InstructionRetired(_)
+        ));
+        assert_eq!(core.state().regs[5], DATA_VAL);
+    };
+    let run_hfence = |core: &mut RiscvCore, gpa: u64, vmid: u64| {
+        core.state_mut().privilege = PrivilegeMode::Supervisor;
+        core.state_mut().virtualized = false;
+        core.state_mut().sync_csr_mode();
+        core.state_mut().regs[7] = gpa >> 2;
+        core.state_mut().regs[8] = vmid;
+        core.state_mut().pc = BASE + 0x04;
+        assert!(matches!(
+            core.step_outcome(),
+            StepOutcome::InstructionRetired(_)
+        ));
+    };
+
+    let cases: &[(&str, u64, &[u64], &[u64])] = &[
+        (
+            "2m_superpage",
+            VS_2M_ROOT,
+            &[0x8040_0000, 0x8060_0000],
+            &[0x8020_0000, 0x8020_1000, 0x8020_5000],
+        ),
+        (
+            "svnapot_64k",
+            VS_N_ROOT,
+            &[0x8040_F000, 0x8042_0000],
+            &[0x8041_0000, 0x8041_9000, 0x8041_5000],
+        ),
+        (
+            "1g_gigapage",
+            VS_1G_ROOT_GPA,
+            &[0x4000_0000],
+            &[0x0000_0000, 0x2000_0000, 0x0060_5000],
+        ),
+    ];
+
+    for &(label, vs_root, unrelated_gpas, matching_gpas) in cases {
+        core.write_csr_as_machine(virtualization::VSATP, satp_val(8, vs_root))
+            .unwrap();
+        // Warm once, then verify the second guest load hits SoftwareTlb.
+        run_guest_load(&mut core);
+        let warm = core.software_tlb.as_ref().unwrap().stats();
+        run_guest_load(&mut core);
+        let hit = core.software_tlb.as_ref().unwrap().stats();
+        assert_eq!(hit.misses, warm.misses, "{label}: warm hit missed");
+        assert!(
+            hit.hits >= warm.hits + 2,
+            "{label}: expected fetch+data hits"
+        );
+
+        // Wrong VMID must not evict VMID=1 entries.
+        run_hfence(&mut core, matching_gpas[0], 2);
+        let after_wrong_vmid = core.software_tlb.as_ref().unwrap().stats();
+        run_guest_load(&mut core);
+        assert_eq!(
+            core.software_tlb.as_ref().unwrap().stats().misses,
+            after_wrong_vmid.misses,
+            "{label}: wrong-VMID hfence.gvma evicted VMID=1 entry"
+        );
+
+        // Unrelated GPAs outside the VS-PT G-stage leaf must not over-invalidate.
+        for &gpa in unrelated_gpas {
+            run_hfence(&mut core, gpa, 1);
+            let after_unrelated = core.software_tlb.as_ref().unwrap().stats();
+            run_guest_load(&mut core);
+            assert_eq!(
+                core.software_tlb.as_ref().unwrap().stats().misses,
+                after_unrelated.misses,
+                "{label}: unrelated hfence.gvma({gpa:#x}) over-invalidated entry"
+            );
+        }
+
+        // Base, interior non-PTE, and exact PTE GPAs within the leaf must all invalidate.
+        for &gpa in matching_gpas {
+            run_guest_load(&mut core);
+            run_hfence(&mut core, gpa, 1);
+            let misses_before = core.software_tlb.as_ref().unwrap().stats().misses;
+            run_guest_load(&mut core);
+            assert!(
+                core.software_tlb.as_ref().unwrap().stats().misses > misses_before,
+                "{label}: hfence.gvma({gpa:#x}) failed to invalidate VS-PT entry"
+            );
+        }
+    }
+
+    assert_eq!(
+        mem.lock().unwrap().write_generation(),
+        gen_after_setup,
+        "zero RAM writes must occur during fence checks so PT-write snooping cannot mask bugs"
+    );
+}
