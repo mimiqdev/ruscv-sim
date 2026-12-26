@@ -42,8 +42,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-TMP_ORIG="$(mktemp "${TMPDIR:-$PROJECT_ROOT/.git}/pre-commit-orig.XXXXXX")"
-TMP_FMT="$(mktemp "${TMPDIR:-$PROJECT_ROOT/.git}/pre-commit-fmt.XXXXXX")"
+GIT_DIR="$(git rev-parse --absolute-git-dir)"
+TMP_ORIG="$(mktemp "${TMPDIR:-$GIT_DIR}/pre-commit-orig.XXXXXX")"
+TMP_FMT="$(mktemp "${TMPDIR:-$GIT_DIR}/pre-commit-fmt.XXXXXX")"
 
 UNSTAGED_CONFLICTS=()
 CLEAN_RS_FILES=()
