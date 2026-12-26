@@ -4,7 +4,7 @@
 //! destructuring below is exhaustive without `..`, so adding a field requires
 //! an explicit classification decision in this module.
 
-use super::{CsrFile, CsrStorage, PmpBank};
+use super::{CsrFile, CsrStorage, PmpBank, MISA_H_BIT};
 use crate::core::PrivilegeMode;
 use crate::snapshot::{SnapshotError, SnapshotReader, SnapshotWriter};
 
@@ -262,6 +262,11 @@ impl CsrSnapshot {
         if virtualized && privilege == PrivilegeMode::Machine {
             return Err(SnapshotError::malformed(
                 "CSR snapshot cannot be virtualized in Machine mode",
+            ));
+        }
+        if virtualized && (storage.misa & MISA_H_BIT) == 0 {
+            return Err(SnapshotError::malformed(
+                "CSR snapshot cannot be virtualized when misa.H is 0",
             ));
         }
         let time = r.read_u64()?;
@@ -726,7 +731,25 @@ mod tests {
             .restore_snapshot_bytes(&machine_virt_bytes)
             .is_err());
 
-        let mut sup_virt = CsrSnapshot::decode(&bytes).unwrap();
+        // Malformed Supervisor `V=1` snapshot with `misa.H == 0` must fail
+        // both `decode` and bare `CsrFile::new(0)` prevalidation.
+        let mut sup_virt_no_h = CsrSnapshot::decode(&bytes).unwrap();
+        sup_virt_no_h.storage.misa &= !MISA_H_BIT;
+        sup_virt_no_h.privilege = PrivilegeMode::Supervisor;
+        sup_virt_no_h.virtualized = true;
+        let sup_virt_no_h_bytes = sup_virt_no_h.encode();
+        assert!(CsrSnapshot::decode(&sup_virt_no_h_bytes).is_err());
+        let mut bare_for_bad = CsrFile::new(0);
+        assert!(bare_for_bad
+            .restore_snapshot_bytes(&sup_virt_no_h_bytes)
+            .is_err());
+
+        // Genuine H-enabled Supervisor `V=1` snapshot (`misa.H == 1`).
+        let mut h_csr = CsrFile::new(0);
+        h_csr.set_hypervisor(true);
+        let h_bytes = h_csr.snapshot_bytes().unwrap();
+        let mut sup_virt = CsrSnapshot::decode(&h_bytes).unwrap();
+        assert_ne!(sup_virt.storage.misa & MISA_H_BIT, 0);
         sup_virt.privilege = PrivilegeMode::Supervisor;
         sup_virt.virtualized = true;
         let sup_virt_bytes = sup_virt.encode();
