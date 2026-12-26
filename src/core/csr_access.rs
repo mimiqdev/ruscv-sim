@@ -3,6 +3,21 @@
 use super::*;
 
 #[derive(Clone, Copy)]
+pub(crate) enum CapabilitySyncMode {
+    /// Runtime metadata sync or state-import sanitization: updates `hypervisor`
+    /// first, clamps `virtualized`, mirrors `privilege`/`virtualized`, updates
+    /// layout if mismatched, then updates capability flags.
+    Runtime { force_sanitize: bool },
+    /// Read-side shadow copy sync: updates `hypervisor` first and only clears
+    /// `virtualized` when `!hypervisor || state.privilege == Machine` without
+    /// overwriting `csr.privilege` or copying `state.virtualized` when true.
+    ShadowRead,
+    /// Full reinstall used by `install_composed_registry` and `reset`,
+    /// preserving each caller's original `svade`/`svadu` vs `hypervisor` order.
+    Reinstall { svade_after_hypervisor: bool },
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct CsrCapabilityMetadata {
     pub(crate) isa: crate::isa::IsaProfile,
     pub(crate) max_paging_mode: crate::isa::MaxPagingMode,
@@ -109,34 +124,42 @@ impl RiscvCore {
         }
     }
 
-    /// Synchronizes extension layout and capability flags onto `state.csr`.
-    ///
-    /// When `sync_privilege` is true, updates `hypervisor` before clamping
-    /// `virtualized` and mirroring `privilege`/`virtualized` (used by runtime
-    /// metadata sync, state import sanitization, and read-side shadow sync).
-    /// When `force_layout` is true, unconditionally reinstalls extension layout
-    /// and `isa` capabilities (used by `install_composed_registry` and `reset`).
+    /// Synchronizes extension layout and capability flags onto `state.csr`,
+    /// preserving each caller's exact ordering and privilege-mirror semantics.
     pub(crate) fn sync_csr_capabilities_into(
         state: &mut CoreState,
         meta: CsrCapabilityMetadata,
         extensions: Option<&Arc<crate::ext::ExtensionRegistry>>,
         ext_states: &[Box<dyn crate::ext::ExtensionState>],
-        force_sanitize: bool,
-        force_layout: bool,
-        sync_privilege: bool,
+        mode: CapabilitySyncMode,
     ) {
-        if sync_privilege {
+        let (force_sanitize, force_layout, pre_hypervisor, mirror_priv, svade_after_h) = match mode
+        {
+            CapabilitySyncMode::Runtime { force_sanitize } => {
+                (force_sanitize, false, true, true, false)
+            }
+            CapabilitySyncMode::ShadowRead => (false, false, true, false, false),
+            CapabilitySyncMode::Reinstall {
+                svade_after_hypervisor,
+            } => (true, true, false, false, svade_after_hypervisor),
+        };
+        if pre_hypervisor {
             if force_sanitize || state.csr.hypervisor() != meta.hypervisor {
                 state.csr.set_hypervisor(meta.hypervisor);
             }
             if !meta.hypervisor || state.privilege == PrivilegeMode::Machine {
                 state.virtualized = false;
+                if !mirror_priv {
+                    state.csr.set_virtualized(false);
+                }
             }
-            if state.csr.get_privilege() != state.privilege {
-                state.csr.set_privilege(state.privilege);
-            }
-            if state.csr.virtualized() != state.virtualized {
-                state.csr.set_virtualized(state.virtualized);
+            if mirror_priv {
+                if state.csr.get_privilege() != state.privilege {
+                    state.csr.set_privilege(state.privilege);
+                }
+                if state.csr.virtualized() != state.virtualized {
+                    state.csr.set_virtualized(state.virtualized);
+                }
             }
         }
         let (expected_misa, expected_vs, expected_custom, expected_xs) =
@@ -180,11 +203,13 @@ impl RiscvCore {
         if force_sanitize || state.csr.svnapot() != meta.svnapot {
             state.csr.set_svnapot(meta.svnapot);
         }
-        if force_sanitize || state.csr.svade() != meta.svade {
-            state.csr.set_svade(meta.svade);
-        }
-        if force_sanitize || state.csr.svadu() != meta.svadu {
-            state.csr.set_svadu(meta.svadu);
+        if !svade_after_h {
+            if force_sanitize || state.csr.svade() != meta.svade {
+                state.csr.set_svade(meta.svade);
+            }
+            if force_sanitize || state.csr.svadu() != meta.svadu {
+                state.csr.set_svadu(meta.svadu);
+            }
         }
         if force_sanitize || state.csr.ssstateen() != meta.ssstateen {
             state.csr.set_ssstateen(meta.ssstateen);
@@ -192,8 +217,16 @@ impl RiscvCore {
         if force_sanitize || state.csr.sscofpmf() != meta.sscofpmf {
             state.csr.set_sscofpmf(meta.sscofpmf);
         }
-        if !sync_privilege && (force_sanitize || state.csr.hypervisor() != meta.hypervisor) {
+        if !pre_hypervisor && (force_sanitize || state.csr.hypervisor() != meta.hypervisor) {
             state.csr.set_hypervisor(meta.hypervisor);
+        }
+        if svade_after_h {
+            if force_sanitize || state.csr.svade() != meta.svade {
+                state.csr.set_svade(meta.svade);
+            }
+            if force_sanitize || state.csr.svadu() != meta.svadu {
+                state.csr.set_svadu(meta.svadu);
+            }
         }
     }
 
@@ -214,9 +247,7 @@ impl RiscvCore {
             meta,
             self.extensions.as_ref(),
             &self.ext_states,
-            force_sanitize,
-            false,
-            true,
+            CapabilitySyncMode::Runtime { force_sanitize },
         );
     }
 
@@ -446,9 +477,7 @@ impl RiscvCore {
                 self.csr_capability_metadata(),
                 self.extensions.as_ref(),
                 &self.ext_states,
-                false,
-                false,
-                true,
+                CapabilitySyncMode::ShadowRead,
             );
             return Self::read_csr_parts(
                 &synced,

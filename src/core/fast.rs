@@ -1372,11 +1372,6 @@ impl PhysSpan {
     const EMPTY: Self = Self { lo: 0, len: 0 };
 }
 
-/// Cold Sv39/Sv48/Sv57 fetch TLB miss path for `run_fast_batch_impl`: resolves
-/// `pc` via the Hart's software TLB and populates `fetch_mini` with the safe
-/// 4 KiB-aligned intersection of the translated leaf span, RAM bounds, and
-/// (when hardware PMP is enabled) the maximal uniform lowest-index-priority
-/// PMP region allowing `Fetch`.
 #[inline(always)]
 fn ram_4k_bounds(
     ram_base: u64,
@@ -1477,6 +1472,11 @@ fn check_pmp_single_page(
     true
 }
 
+/// Cold Sv39/Sv48/Sv57 fetch TLB miss path for `run_fast_batch_impl`: resolves
+/// `pc` via the Hart's software TLB and populates `fetch_mini` with the safe
+/// 4 KiB-aligned intersection of the translated leaf span, RAM bounds, and
+/// (when hardware PMP is enabled) the maximal uniform lowest-index-priority
+/// PMP region allowing `Fetch`.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]

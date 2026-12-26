@@ -818,9 +818,9 @@ impl RiscvCore {
             meta,
             self.extensions.as_ref(),
             &self.ext_states,
-            true,
-            true,
-            false,
+            csr_access::CapabilitySyncMode::Reinstall {
+                svade_after_hypervisor: false,
+            },
         );
         self.invalidate_fast_cache();
         self.invalidate_tlb();
@@ -1036,9 +1036,9 @@ impl RiscvCore {
             meta,
             self.extensions.as_ref(),
             &self.ext_states,
-            true,
-            true,
-            false,
+            csr_access::CapabilitySyncMode::Reinstall {
+                svade_after_hypervisor: true,
+            },
         );
         self.observed_before_ext = None;
         self.observed_ext_vrf = None;
