@@ -13,29 +13,6 @@ use crate::physical::PhysicalAccessKind;
 /// Number of architectural PMP entries supported when PMP is enabled.
 pub(crate) const PMP_ENTRIES: usize = 16;
 
-/// Uniform PMP permissions across an entire 4 KiB guest-physical page.
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PmpPagePerms {
-    pub(crate) r: bool,
-    pub(crate) w: bool,
-    pub(crate) x: bool,
-}
-
-#[cfg(test)]
-impl PmpPagePerms {
-    pub(crate) const ALL: Self = Self {
-        r: true,
-        w: true,
-        x: true,
-    };
-    pub(crate) const NONE: Self = Self {
-        r: false,
-        w: false,
-        x: false,
-    };
-}
-
 /// Returns the inclusive physical byte span `[start, end_incl]` matched by PMP
 /// entry `index` (`0..16`) at granularity `G = 0`, or `None` when disabled/empty.
 #[inline]
@@ -215,49 +192,6 @@ pub(crate) fn pmp_uniform_allowed_span(
     let span_lo = u64::try_from(aligned_lo).ok()?;
     let span_hi_incl = u64::try_from(aligned_hi_excl - 1).ok()?;
     Some((span_lo, span_hi_incl))
-}
-
-/// Returns `Some(perms)` when every byte in the 4 KiB page `[page_pa, page_pa + 4096)`
-/// maps to the same single PMP decision at `privilege` (either wholly covered by
-/// the lowest overlapping PMP entry, or wholly uncovered by all 16 entries).
-///
-/// Returns `None` when any PMP region boundary splits the 4 KiB page, signaling
-/// the fast path to fall back to single-step for byte-exact enforcement.
-#[cfg(test)]
-#[inline]
-pub(crate) fn pmp_uniform_page_perms(
-    bank: &PmpBank,
-    page_pa: u64,
-    privilege: PrivilegeMode,
-) -> Option<PmpPagePerms> {
-    let page_start = u128::from(page_pa & !0xFFFu64);
-    let page_end = page_start + 4095;
-
-    for i in 0..PMP_ENTRIES {
-        let Some((r_start, r_end)) = entry_range(bank, i) else {
-            continue;
-        };
-        if r_start <= page_end && r_end >= page_start {
-            if r_start > page_start || r_end < page_end {
-                return None;
-            }
-            let cfg = bank.entry_cfg(i);
-            if (cfg & pmpcfg::L) == 0 && privilege == PrivilegeMode::Machine {
-                return Some(PmpPagePerms::ALL);
-            }
-            return Some(PmpPagePerms {
-                r: (cfg & pmpcfg::R) != 0,
-                w: (cfg & pmpcfg::W) != 0,
-                x: (cfg & pmpcfg::X) != 0,
-            });
-        }
-    }
-
-    if privilege == PrivilegeMode::Machine {
-        Some(PmpPagePerms::ALL)
-    } else {
-        Some(PmpPagePerms::NONE)
-    }
 }
 
 #[cfg(test)]

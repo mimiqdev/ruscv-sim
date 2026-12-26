@@ -812,33 +812,16 @@ impl RiscvCore {
         self.ext_states = installed
             .as_ref()
             .map_or_else(Vec::new, |reg| reg.init_states());
-        let (composed_misa, has_vector_vs, has_custom, xs_bits) = match &self.extensions {
-            Some(reg) => (
-                Some(if self.hypervisor {
-                    reg.composed_misa() | crate::csr::MISA_H_BIT
-                } else {
-                    reg.composed_misa() & !crate::csr::MISA_H_BIT
-                }),
-                reg.has_vector_vs(),
-                reg.has_custom_extensions(),
-                self.compute_xs_bits_split(),
-            ),
-            None => (None, false, false, (0, 0)),
-        };
-        self.state
-            .csr
-            .set_extension_layout(composed_misa, has_vector_vs, has_custom, xs_bits);
-        self.state
-            .csr
-            .set_isa_with_capabilities(isa, self.max_paging_mode, self.pointer_masking);
-        self.state.csr.set_pmp_entries(self.pmp_entries);
-        self.state.csr.set_svinval(self.svinval);
-        self.state.csr.set_svnapot(self.svnapot);
-        self.state.csr.set_svade(self.svade);
-        self.state.csr.set_svadu(self.svadu);
-        self.state.csr.set_ssstateen(self.ssstateen);
-        self.state.csr.set_sscofpmf(self.sscofpmf);
-        self.state.csr.set_hypervisor(self.hypervisor);
+        let meta = self.csr_capability_metadata();
+        Self::sync_csr_capabilities_into(
+            &mut self.state,
+            meta,
+            self.extensions.as_ref(),
+            &self.ext_states,
+            csr_access::CapabilitySyncMode::Reinstall {
+                svade_after_hypervisor: false,
+            },
+        );
         self.invalidate_fast_cache();
         self.invalidate_tlb();
     }
@@ -1047,35 +1030,16 @@ impl RiscvCore {
             .extensions
             .as_ref()
             .map_or_else(Vec::new, |reg| reg.init_states());
-        let (composed_misa, has_vector_vs, has_custom, xs_bits) = match &self.extensions {
-            Some(reg) => (
-                Some(if self.hypervisor {
-                    reg.composed_misa() | crate::csr::MISA_H_BIT
-                } else {
-                    reg.composed_misa() & !crate::csr::MISA_H_BIT
-                }),
-                reg.has_vector_vs(),
-                reg.has_custom_extensions(),
-                self.compute_xs_bits_split(),
-            ),
-            None => (None, false, false, (0, 0)),
-        };
-        self.state
-            .csr
-            .set_extension_layout(composed_misa, has_vector_vs, has_custom, xs_bits);
-        self.state.csr.set_isa_with_capabilities(
-            self.isa,
-            self.max_paging_mode,
-            self.pointer_masking,
+        let meta = self.csr_capability_metadata();
+        Self::sync_csr_capabilities_into(
+            &mut self.state,
+            meta,
+            self.extensions.as_ref(),
+            &self.ext_states,
+            csr_access::CapabilitySyncMode::Reinstall {
+                svade_after_hypervisor: true,
+            },
         );
-        self.state.csr.set_pmp_entries(self.pmp_entries);
-        self.state.csr.set_svinval(self.svinval);
-        self.state.csr.set_svnapot(self.svnapot);
-        self.state.csr.set_ssstateen(self.ssstateen);
-        self.state.csr.set_sscofpmf(self.sscofpmf);
-        self.state.csr.set_hypervisor(self.hypervisor);
-        self.state.csr.set_svade(self.svade);
-        self.state.csr.set_svadu(self.svadu);
         self.observed_before_ext = None;
         self.observed_ext_vrf = None;
         self.base_addr = base_addr;
