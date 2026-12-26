@@ -92,11 +92,10 @@ pub fn cli_proof(
     argv: &[String],
     executable: &Path,
 ) -> Value {
-    let binary = std::fs::read(executable).ok();
     json!({"kind":"linux-caller-affinity-inheritance/1","caller_before":before,"caller_after":after,
         "argv":argv,"launcher":"std::process::Command::output; direct executable; no shell/pre_exec/spawn affinity attributes",
         "launcher_source_sha256":digest::sha256(include_bytes!("phases.rs")),
-        "cli_sha256":binary.as_ref().map(|b|digest::sha256(b)),
+        "cli_sha256":digest::file_sha256(executable).ok(),
         "derived_initial_vcpu_mask":before.as_ref().and_then(|v|v["affinity_vcpu_list"].as_str()),
         "direct_child_readback":{"value":null,"reason":"not attempted: caller inspections remain outside direct CLI launch-through-wait/reap interval"},
         "child_pid":{"value":null,"reason":"Command::output does not expose the child PID"},
