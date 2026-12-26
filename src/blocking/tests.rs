@@ -1294,3 +1294,57 @@ fn turn_completion_bound_scales_across_sv39_sv48_and_sv57() {
     assert_eq!(h_sv48_rvv.transactions(), 202);
     assert_eq!(h_sv57_rvv.transactions(), 258);
 }
+
+#[test]
+fn uncounted_delay_check_does_not_misclassify_open_turn_bound() {
+    use super::test_support::{ScriptedOutcome, SuspendingTarget};
+
+    let target = SuspendingTarget::new();
+    target.set_declared_max_delay(1_000_000);
+    target.set_elapsed(1_000_000);
+    target.set_delay(1_000_000);
+    let slot = RamSlot::tlm(
+        target.clone(),
+        BASE,
+        SIZE,
+        TickPeriod::DEFAULT,
+        false,
+        false,
+    )
+    .unwrap();
+    let mut port = ValidatedPhysicalAccess::new(slot.clone());
+
+    slot.begin_transport_turn();
+    for _ in 0..MAX_GUEST_TRANSACTIONS_PER_TURN {
+        let request = PhysicalRequest::data_read(BASE, PhysicalWidth::Word).unwrap();
+        port.access(request).unwrap();
+    }
+
+    target.set_delay(0);
+    target.set_data_outcome(ScriptedOutcome::Status(BlockingResponseStatus::Incomplete));
+    let request = PhysicalRequest::data_read(BASE, PhysicalWidth::Word).unwrap();
+    let error = port.access(request).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        matches!(error, PhysicalAccessError::Protocol(_)),
+        "expected protocol error for TLM_INCOMPLETE_RESPONSE, got: {error:?}"
+    );
+    assert!(
+        message.contains("TLM_INCOMPLETE_RESPONSE"),
+        "expected TLM_INCOMPLETE_RESPONSE in diagnostic: {message}"
+    );
+    assert_eq!(
+        message.matches("conservative completion bound").count(),
+        1,
+        "turn-bound detail must appear exactly once, got: {message}"
+    );
+    assert!(
+        slot.charge_device_delay(BASE, Femtoseconds::ZERO, false)
+            .is_ok(),
+        "an uncounted delay check must not blame the access for an already-exceeded turn bound"
+    );
+    assert_eq!(
+        slot.take_transport_turn_delay().ticks,
+        MAX_GUEST_TRANSACTIONS_PER_TURN + 1
+    );
+}

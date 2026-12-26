@@ -6362,3 +6362,155 @@ fn capi_session_uses_54_tx_composition_bound_zero_delay_1_tick_and_resumable_sli
     assert!(session_zero.facts().deadline_blocked);
     assert_eq!(session_zero.facts().candidate_bound_fs, 2 * TICK_FS);
 }
+
+#[test]
+fn diagnostic_returns_negated_errors_preserves_latest_and_clears_on_success_or_reset() {
+    let mut buf = [0 as std::ffi::c_char; 1024];
+
+    // Null handle and null buffer with nonzero length return negated errors.
+    assert_eq!(
+        unsafe { ruscv_machine_diagnostic(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len()) },
+        -(Status::InvalidArgument as i32)
+    );
+
+    let harness = Harness::new(IsaProfile::Rv64imafdc as i32, &exit_guest(2), 0);
+    assert_eq!(
+        unsafe { ruscv_machine_diagnostic(harness.handle, buf.as_mut_ptr(), buf.len()) },
+        0
+    );
+    assert_eq!(buf[0], 0);
+    assert_eq!(
+        unsafe { ruscv_machine_diagnostic(harness.handle, std::ptr::null_mut(), 16) },
+        -(Status::InvalidArgument as i32)
+    );
+
+    // A wrong-thread call returns a negated error without reading state.
+    let address = harness.handle as usize;
+    let foreign_status = std::thread::spawn(move || {
+        let mut local = [0 as std::ffi::c_char; 16];
+        unsafe {
+            ruscv_machine_diagnostic(
+                address as *mut RuscvMachine,
+                local.as_mut_ptr(),
+                local.len(),
+            )
+        }
+    })
+    .join()
+    .unwrap();
+    assert_eq!(foreign_status, -(Status::NotCreatorThread as i32));
+
+    // A stale API error is cleared by a subsequent successful grant.
+    let first = harness.grant(0, 100 * TICK_FS, 1).unwrap();
+    assert_eq!(
+        harness.grant(0, u64::MAX / 2, 1).err(),
+        Some(Status::TimeAuthority as i32)
+    );
+    assert!(harness.diagnostic().contains("earlier than"));
+    let _second = harness
+        .grant(
+            first.committed_end_fs,
+            first.committed_end_fs + 100 * TICK_FS,
+            1,
+        )
+        .unwrap();
+    assert_eq!(
+        unsafe { ruscv_machine_diagnostic(harness.handle, buf.as_mut_ptr(), buf.len()) },
+        0,
+        "a successful grant must clear a stale API diagnostic: {}",
+        harness.diagnostic()
+    );
+
+    // A newer classified session failure replaces a stale API diagnostic.
+    let next_start = harness.facts().turns * TICK_FS;
+    assert_eq!(
+        harness.grant(0, u64::MAX / 2, 1).err(),
+        Some(Status::TimeAuthority as i32)
+    );
+    assert!(harness.diagnostic().contains("earlier than"));
+    harness
+        .target
+        .status
+        .store(super::target::status::GENERIC_ERROR, Ordering::SeqCst);
+    let failed = harness.grant(next_start, u64::MAX / 2, 10).unwrap();
+    assert_eq!(failed.facts.failed, 1);
+    let session_diag = harness.diagnostic();
+    assert!(
+        session_diag.contains("TLM_GENERIC_ERROR_RESPONSE"),
+        "expected new session diagnostic, got: {session_diag}"
+    );
+    assert!(!session_diag.contains("earlier than"));
+
+    // A newer API failure is not shadowed by an earlier session diagnostic.
+    let missing = c_text(std::path::Path::new(
+        "/nonexistent/ruscv-sim-pr-b5-missing.elf",
+    ));
+    assert_eq!(
+        unsafe { ruscv_machine_load_elf(harness.handle, missing.as_ptr()) },
+        Status::Io as i32
+    );
+    let full_len = unsafe { ruscv_machine_diagnostic(harness.handle, std::ptr::null_mut(), 0) };
+    let api_diag = harness.diagnostic();
+    assert_eq!(full_len, api_diag.len() as i32);
+    assert!(
+        api_diag.contains("cannot read"),
+        "expected newer API diagnostic instead of older session diagnostic: {api_diag}"
+    );
+
+    // Truncated reads return the full pre-truncation length and NUL-terminate.
+    let mut small = [0x7fi8 as std::ffi::c_char; 6];
+    let trunc_len =
+        unsafe { ruscv_machine_diagnostic(harness.handle, small.as_mut_ptr(), small.len()) };
+    assert_eq!(trunc_len, full_len);
+    assert_eq!(small[5], 0);
+
+    // A failed diagnostic query must not clobber the stored diagnostic.
+    assert_eq!(
+        unsafe { ruscv_machine_diagnostic(harness.handle, std::ptr::null_mut(), 16) },
+        -(Status::InvalidArgument as i32)
+    );
+    assert_eq!(harness.diagnostic(), api_diag);
+
+    // Reset clears both session and API diagnostics.
+    harness
+        .target
+        .status
+        .store(super::target::status::OK, Ordering::SeqCst);
+    assert_eq!(harness.reset(), Status::Ok as i32);
+    assert_eq!(
+        unsafe { ruscv_machine_diagnostic(harness.handle, buf.as_mut_ptr(), buf.len()) },
+        0,
+        "reset must clear stale diagnostic: {}",
+        harness.diagnostic()
+    );
+    assert_eq!(buf[0], 0);
+
+    // When `finish_failure` records a combined session diagnostic and returns
+    // `Err(TimeAuthority)`, `with_handle` must preserve the richer combined
+    // message instead of overwriting it with only the inner error detail.
+    let overflow = Harness::suspending(
+        IsaProfile::Rv64imafdc as i32,
+        &[elf::addi(1, 0, 1), elf::addi(2, 0, 2)],
+        2 * TICK_FS,
+        0,
+        0,
+    );
+    let g1 = overflow.grant(0, 1_000 * TICK_FS, 1).unwrap();
+    overflow.target.set_delay(u64::MAX);
+    overflow.target.set_host_elapsed(ELAPSED_HALF_TICK);
+    assert_eq!(
+        overflow
+            .grant(
+                g1.committed_end_fs,
+                g1.committed_end_fs + 1_000 * TICK_FS,
+                1
+            )
+            .err(),
+        Some(Status::TimeAuthority as i32)
+    );
+    let combined = overflow.diagnostic();
+    assert!(
+        combined.contains("overshoot") && combined.contains("committed time overflows"),
+        "expected combined session diagnostic to stay intact, got: {combined}"
+    );
+}

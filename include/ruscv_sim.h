@@ -760,7 +760,9 @@ int32_t ruscv_machine_htif_read_fromhost(ruscv_machine *machine, uint64_t *out);
 
 /*
  * Copies the most recent diagnostic message into `buffer`, NUL-terminated and
- * truncated to fit.  Returns the message length before truncation.
+ * truncated to fit.  Returns the message byte length before truncation (>= 0,
+ * 0 when no diagnostic is stored, clamped to INT32_MAX), or a negated
+ * RUSCV_ERROR_* status code (< 0) on error.
  */
 int32_t ruscv_machine_diagnostic(ruscv_machine *machine, char *buffer, size_t length);
 
