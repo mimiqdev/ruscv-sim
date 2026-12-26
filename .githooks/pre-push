@@ -1,8 +1,7 @@
 #!/bin/bash
-# Pre-push Hook for RISC-V ISS Simulator
-# 在 push 前强制检查 clippy（确保 CI 通过）
+# Pre-push hook: enforce clippy before pushing.
 
-set -e
+set -euo pipefail
 
 PROJECT_ROOT="$(git rev-parse --show-toplevel)"
 cd "$PROJECT_ROOT"
@@ -10,7 +9,6 @@ if ! command -v cargo &> /dev/null && [ -f "$HOME/.cargo/env" ]; then
     . "$HOME/.cargo/env"
 fi
 
-# 检查 Rust
 if ! command -v cargo &> /dev/null; then
     echo "Rust not found. Skip clippy check."
     exit 0
@@ -20,19 +18,14 @@ echo ""
 echo "Pre-push: cargo clippy (mandatory check)"
 echo "========================================"
 
-# 运行 clippy（严格模式）
-CLIPPY_OUTPUT=$(cargo clippy --all-features --all-targets -- -D warnings 2>&1)
-CLIPPY_EXIT=$?
-
-if [ $CLIPPY_EXIT -eq 0 ]; then
+if CLIPPY_OUTPUT=$(cargo clippy --all-features --all-targets -- -D warnings 2>&1); then
     echo ""
-    echo "✅ Clippy check passed!"
-    echo "Ready to push! 🚀"
+    echo "Clippy check passed. Ready to push."
     echo ""
     exit 0
 else
     echo ""
-    echo "❌ Clippy check failed!"
+    echo "Clippy check failed:"
     echo ""
     echo "$CLIPPY_OUTPUT" | head -40
     echo ""

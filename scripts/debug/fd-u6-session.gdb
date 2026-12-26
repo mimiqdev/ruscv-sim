@@ -30,38 +30,18 @@ printf "\n"
 
 # f_i = i + 0.5. Every value is exact in binary64, so the guest can compare
 # the raw bits against its table.
-set $ft0.double = 0.5
-set $ft1.double = 1.5
-set $ft2.double = 2.5
-set $ft3.double = 3.5
-set $ft4.double = 4.5
-set $ft5.double = 5.5
-set $ft6.double = 6.5
-set $ft7.double = 7.5
-set $fs0.double = 8.5
-set $fs1.double = 9.5
-set $fa0.double = 10.5
-set $fa1.double = 11.5
-set $fa2.double = 12.5
-set $fa3.double = 13.5
-set $fa4.double = 14.5
-set $fa5.double = 15.5
-set $fa6.double = 16.5
-set $fa7.double = 17.5
-set $fs2.double = 18.5
-set $fs3.double = 19.5
-set $fs4.double = 20.5
-set $fs5.double = 21.5
-set $fs6.double = 22.5
-set $fs7.double = 23.5
-set $fs8.double = 24.5
-set $fs9.double = 25.5
-set $fs10.double = 26.5
-set $fs11.double = 27.5
-set $ft8.double = 28.5
-set $ft9.double = 29.5
-set $ft10.double = 30.5
-set $ft11.double = 31.5
+python
+import gdb
+
+fpr_abi = [
+    "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7",
+    "fs0", "fs1", "fa0", "fa1", "fa2", "fa3", "fa4", "fa5",
+    "fa6", "fa7", "fs2", "fs3", "fs4", "fs5", "fs6", "fs7",
+    "fs8", "fs9", "fs10", "fs11", "ft8", "ft9", "ft10", "ft11",
+]
+for i, name in enumerate(fpr_abi):
+    gdb.execute("set $%s.double = %d.5" % (name, i))
+end
 set $fcsr = 0x7b
 
 # Read every FPR back through the debugger before the guest runs. OpenOCD
@@ -70,102 +50,14 @@ set $fcsr = 0x7b
 # hart is already halted; the flush then makes GDB request each value.
 monitor halt
 maintenance flush register-cache
-printf "U6 f0="
-output/x $ft0.double
-printf "\n"
-printf "U6 f1="
-output/x $ft1.double
-printf "\n"
-printf "U6 f2="
-output/x $ft2.double
-printf "\n"
-printf "U6 f3="
-output/x $ft3.double
-printf "\n"
-printf "U6 f4="
-output/x $ft4.double
-printf "\n"
-printf "U6 f5="
-output/x $ft5.double
-printf "\n"
-printf "U6 f6="
-output/x $ft6.double
-printf "\n"
-printf "U6 f7="
-output/x $ft7.double
-printf "\n"
-printf "U6 f8="
-output/x $fs0.double
-printf "\n"
-printf "U6 f9="
-output/x $fs1.double
-printf "\n"
-printf "U6 f10="
-output/x $fa0.double
-printf "\n"
-printf "U6 f11="
-output/x $fa1.double
-printf "\n"
-printf "U6 f12="
-output/x $fa2.double
-printf "\n"
-printf "U6 f13="
-output/x $fa3.double
-printf "\n"
-printf "U6 f14="
-output/x $fa4.double
-printf "\n"
-printf "U6 f15="
-output/x $fa5.double
-printf "\n"
-printf "U6 f16="
-output/x $fa6.double
-printf "\n"
-printf "U6 f17="
-output/x $fa7.double
-printf "\n"
-printf "U6 f18="
-output/x $fs2.double
-printf "\n"
-printf "U6 f19="
-output/x $fs3.double
-printf "\n"
-printf "U6 f20="
-output/x $fs4.double
-printf "\n"
-printf "U6 f21="
-output/x $fs5.double
-printf "\n"
-printf "U6 f22="
-output/x $fs6.double
-printf "\n"
-printf "U6 f23="
-output/x $fs7.double
-printf "\n"
-printf "U6 f24="
-output/x $fs8.double
-printf "\n"
-printf "U6 f25="
-output/x $fs9.double
-printf "\n"
-printf "U6 f26="
-output/x $fs10.double
-printf "\n"
-printf "U6 f27="
-output/x $fs11.double
-printf "\n"
-printf "U6 f28="
-output/x $ft8.double
-printf "\n"
-printf "U6 f29="
-output/x $ft9.double
-printf "\n"
-printf "U6 f30="
-output/x $ft10.double
-printf "\n"
-printf "U6 f31="
-output/x $ft11.double
-printf "\n"
+python
+import gdb
+
+for i, name in enumerate(fpr_abi):
+    gdb.write("U6 f%d=" % i)
+    gdb.execute("output/x $%s.double" % name)
+    gdb.write("\n")
+end
 
 # The GDB view after the abstract FP writes. The guest independently checks
 # that FS is still Off when it runs.

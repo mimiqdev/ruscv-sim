@@ -496,6 +496,8 @@ if [ -n "$VALIDATE_TRACE" ]; then
 fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/lib/verify_common.sh
+source "$REPO_ROOT/scripts/lib/verify_common.sh"
 AIA_DTS="$REPO_ROOT/docs/platforms/ruscv-virt-4cpu.dts"
 SIM_AIA_ARGS=()
 case "$AIA_MODE" in
@@ -561,51 +563,7 @@ if [ -z "$RVV_ASM_MODE" ]; then
     exit 1
 fi
 
-if [ -n "${RUSCV_SIM_BIN:-}" ]; then
-    SIM_BIN="$RUSCV_SIM_BIN"
-else
-    echo "==> Building release ruscv-sim binary"
-    SIM_BIN="$(
-        cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --release --bin ruscv-sim --message-format=json \
-            | python3 -c '
-import json, sys
-exe = None
-for line in sys.stdin:
-    try:
-        msg = json.loads(line)
-    except ValueError:
-        continue
-    if msg.get("reason") == "compiler-artifact" and msg.get("target", {}).get("name") == "ruscv-sim" and msg.get("executable"):
-        exe = msg["executable"]
-if not exe:
-    sys.exit("error: cargo build did not report ruscv-sim executable path")
-print(exe)
-'
-    )"
-fi
-
-fetch_verified() {
-    local url="$1" dst="$2" expected_sha="$3"
-    if [ -f "$dst" ]; then
-        local actual
-        actual="$(sha256sum "$dst" | awk '{print $1}')"
-        if [ "$actual" = "$expected_sha" ]; then
-            return 0
-        fi
-        rm -f "$dst"
-    fi
-    echo "==> Downloading $(basename "$dst")"
-    local tmp="${dst}.part.$$"
-    curl -fsSL -o "$tmp" "$url"
-    local actual
-    actual="$(sha256sum "$tmp" | awk '{print $1}')"
-    if [ "$actual" != "$expected_sha" ]; then
-        rm -f "$tmp"
-        echo "error: SHA-256 mismatch for $url (got $actual, expected $expected_sha)" >&2
-        exit 1
-    fi
-    mv -f "$tmp" "$dst"
-}
+SIM_BIN="$(resolve_sim_bin "$REPO_ROOT")"
 
 assemble_static_elf() {
     local src_s="$1" out_elf="$2" mem_extra="${3:-4096}"
@@ -1306,36 +1264,8 @@ msg_cpu:
 ASM
 assemble_static_elf "$WORKDIR/cpu_pin_exec.s" "$WORKDIR/cpu_pin_exec" 16384
 
-compile_dtb() {
-    local src_dts="$1" out_dtb="$2" initrd_start="${3:-}" initrd_file="${4:-}"
-    local tmp_dts="$WORKDIR/$(basename "$out_dtb").dts"
-    cp "$src_dts" "$tmp_dts"
-    if [ -n "$initrd_start" ] && [ -n "$initrd_file" ]; then
-        local size end_hex
-        size="$(stat -c %s "$initrd_file")"
-        end_hex="$(printf "0x%x" $((initrd_start + size)))"
-        python3 - "$tmp_dts" "$initrd_start" "$end_hex" <<'PY'
-import pathlib, sys
-p = pathlib.Path(sys.argv[1])
-start, end = sys.argv[2], sys.argv[3]
-text = p.read_text()
-needle = 'stdout-path = "/soc/serial@10000000";'
-rep = (
-    needle
-    + f'\n\t\tlinux,initrd-start = <0x0 {start}>;'
-    + f'\n\t\tlinux,initrd-end = <0x0 {end}>;'
-)
-assert needle in text
-p.write_text(text.replace(needle, rep, 1))
-PY
-    fi
-    local dtc_err
-    dtc_err="$(dtc -I dts -O dtb -o "$out_dtb" "$tmp_dts" 2>&1)"
-    if [ -n "$dtc_err" ]; then
-        echo "error: dtc emitted warnings/errors for $src_dts:" >&2
-        echo "$dtc_err" >&2
-        exit 1
-    fi
+compile_smp_dtb() {
+    compile_dtb "$WORKDIR" "$@"
 }
 
 build_initramfs() {
@@ -1390,7 +1320,7 @@ insns = [
 ]
 pathlib.Path(sys.argv[1]).write_bytes(b"".join(struct.pack("<I", i) for i in insns))
 PY
-compile_dtb "$AIA_DTS" "$WORKDIR/opensbi_4cpu.dtb"
+compile_smp_dtb "$AIA_DTS" "$WORKDIR/opensbi_4cpu.dtb"
 
 T0="$(now_ns)"
 "$SIM_BIN" run \
@@ -1556,7 +1486,7 @@ EOF
 
 build_initramfs "$WORKDIR/init_smp.sh" "$WORKDIR/initramfs_smp.cpio.gz" \
     "$WORKDIR/rvv_user_test" "$WORKDIR/futex_cpu_test" "$WORKDIR/cpu_pin_exec"
-compile_dtb "$AIA_DTS" "$WORKDIR/linux_4cpu.dtb" "$INITRD_START" "$WORKDIR/initramfs_smp.cpio.gz"
+compile_smp_dtb "$AIA_DTS" "$WORKDIR/linux_4cpu.dtb" "$INITRD_START" "$WORKDIR/initramfs_smp.cpio.gz"
 
 TRACE_ARGS=()
 MSI_TRACE=""
@@ -1599,7 +1529,7 @@ eval "$CMD"
 poweroff -f
 EOF
 build_initramfs "$WORKDIR/init_replay.sh" "$WORKDIR/initramfs_replay.cpio.gz"
-compile_dtb "$AIA_DTS" "$WORKDIR/replay_4cpu.dtb" "$INITRD_START" "$WORKDIR/initramfs_replay.cpio.gz"
+compile_smp_dtb "$AIA_DTS" "$WORKDIR/replay_4cpu.dtb" "$INITRD_START" "$WORKDIR/initramfs_replay.cpio.gz"
 
 REPLAY_LOG="$WORKDIR/smp_inputs.jsonl"
 python3 - "$SIM_BIN" "$FW_JUMP" "$WORKDIR/replay_4cpu.dtb" "$WORKDIR/Image" "$WORKDIR/initramfs_replay.cpio.gz" "$INITRD_START" "$REPLAY_LOG" "$WORKDIR/replay_rec.log" "$AIA_MODE" <<'PY'

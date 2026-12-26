@@ -57,7 +57,7 @@ riscv_validate_output_dir() {
     fi
 
     parent="${candidate%/*}"
-    if [ "${parent}" = "${candidate}" ]; then
+    if [ -z "${parent}" ] || [ "${parent}" = "${candidate}" ]; then
         parent="/"
     fi
     canonical_parent="$(cd -- "${parent}" 2>/dev/null && pwd -P)" || {

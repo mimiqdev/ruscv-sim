@@ -8,16 +8,17 @@ _start:
     # Test 1: Simple jump to register address
     li      x1, 0           # x1 = 0 (marker)
     la      x2, target1     # x2 = address of target1
-    jalr    x3, x2, 0       # jump to x2 + 0, x3 = return address
-    li      x1, 1           # Should not execute (skipped by jump)
+    jalr    x3, x2, 0       # jump to x2 + 0, x3 = return address (jalr_ret)
+jalr_ret:
+    j       fail            # Should not execute (skipped by jump)
 
 target1:
     # Verify we landed at correct location
     li      x4, 1           # x4 = marker (target1 reached)
     
-    # Test 2: Verify return address was saved (should be positive address)
-    bgt     x3, x0, test2_pass
-    j       fail
+    # Test 2: Verify exact return address was saved
+    la      x5, jalr_ret
+    bne     x3, x5, fail
 test2_pass:
 
     # Test 3: Return from subroutine using JALR

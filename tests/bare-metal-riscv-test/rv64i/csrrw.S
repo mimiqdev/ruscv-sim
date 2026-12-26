@@ -28,8 +28,10 @@ _start:
     # Test 3: CSRRW with same source and destination
     li      x7, 0x1122334455667788
     mv      x8, x7
-    csrrw   x8, 0x340, x8           # x8 = old mscratch, mscratch = old mscratch
+    csrrw   x8, 0x340, x8           # x8 = old mscratch, mscratch = old x8
     bne     x8, x5, fail            # x8 should have previous value
+    csrrs   x9, 0x340, x0           # x9 = current mscratch
+    bne     x9, x7, fail            # mscratch should equal original x8 (x7)
 
     # Test 4: Reset mscratch to 0
     li      x9, 0

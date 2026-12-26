@@ -11,6 +11,9 @@ test_data:
     .byte 0x7F               # +127 (max positive)
     .byte 0xAB               # for testing
     .word 0x12345678         # for multi-byte tests
+    .align 3
+scratch:
+    .dword 0
 
 .section .text
 .globl _start
@@ -49,7 +52,7 @@ _start:
     bne     x5, x7, fail        # verify
 
     # === Test 6: SB then LB (verify store/load pair) ===
-    addi    x11, x10, 24        # x11 = scratch area
+    la      x11, scratch        # x11 = reserved scratch dword inside .data
     li      x6, 0xAB            # x6 = test value
     sb      x6, 0(x11)          # store byte
     lb      x7, 0(x11)          # load byte back

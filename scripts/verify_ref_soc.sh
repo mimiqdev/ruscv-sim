@@ -580,46 +580,6 @@ require(
 PY
 }
 
-select_verified_linux_src() {
-    # Verify SHA-256 extraction stamp matching scripts/kvm/build_kvm_artifacts.sh
-    # before reusing any cached Linux source tree.
-    local kvm_src="$KVM_CACHE/build/linux-${LINUX_VER}"
-    local kvm_stamp="$KVM_CACHE/build/linux-${LINUX_VER}.extract.sha256"
-    local local_src="$BUILD_DIR/linux-${LINUX_VER}"
-    local local_stamp="$BUILD_DIR/linux-${LINUX_VER}.extract.sha256"
-
-    if [ -f "$kvm_src/Makefile" ] \
-        && [ -f "$kvm_stamp" ] \
-        && [ "$(cat "$kvm_stamp")" = "$LINUX_SRC_SHA" ]; then
-        printf '%s\n' "$kvm_src"
-        return 0
-    fi
-
-    if [ -f "$local_src/Makefile" ] \
-        && [ -f "$local_stamp" ] \
-        && [ "$(cat "$local_stamp")" = "$LINUX_SRC_SHA" ]; then
-        printf '%s\n' "$local_src"
-        return 0
-    fi
-
-    rm -f "$local_stamp"
-    local extract_tmp
-    extract_tmp="$(mktemp -d "$BUILD_DIR/linux-extract.tmp.XXXXXX")"
-    tar -xJf "$LINUX_SRC_TAR" -C "$extract_tmp"
-    if [ ! -f "$extract_tmp/linux-${LINUX_VER}/Makefile" ]; then
-        rm -rf "$extract_tmp"
-        echo "error: extracted tarball missing linux-${LINUX_VER}/Makefile" >&2
-        return 1
-    fi
-    rm -rf "$local_src"
-    mv "$extract_tmp/linux-${LINUX_VER}" "$local_src"
-    rm -rf "$extract_tmp"
-    local stamp_tmp="${local_stamp}.tmp.$$"
-    printf '%s\n' "$LINUX_SRC_SHA" > "$stamp_tmp"
-    mv -f "$stamp_tmp" "$local_stamp"
-    printf '%s\n' "$local_src"
-}
-
 if [ "${1:-}" = "--validate-log" ]; then
     log_file="${2:-}"
     trace_file=""
@@ -642,16 +602,9 @@ if [ "${1:-}" = "--validate-replay-log" ]; then
     exit 0
 fi
 
-if [ "${1:-}" = "--select-linux-src" ]; then
-    if [ $# -ne 1 ]; then
-        echo "usage: $0 --select-linux-src" >&2
-        exit 2
-    fi
-    select_verified_linux_src
-    exit 0
-fi
-
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/lib/verify_common.sh
+source "$REPO_ROOT/scripts/lib/verify_common.sh"
 BOOT_CACHE="${RUSCV_LINUX_BOOT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/ruscv-sim/linux-boot}"
 KVM_CACHE="${RUSCV_LINUX_KVM_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/ruscv-sim/linux-kvm}"
 DOCKER_IMAGE="${RUSCV_REF_SOC_DOCKER_IMAGE:-ruscv-sim-kvm-builder:local}"
@@ -680,29 +633,6 @@ for tool in dtc cpio gzip tar xz curl sha256sum python3; do
     fi
 done
 
-fetch_verified() {
-    local url="$1" dst="$2" expected_sha="$3"
-    if [ -f "$dst" ]; then
-        local actual
-        actual="$(sha256sum "$dst" | awk '{print $1}')"
-        if [ "$actual" = "$expected_sha" ]; then
-            return 0
-        fi
-        rm -f "$dst"
-    fi
-    echo "==> Downloading $(basename "$dst")"
-    local tmp="${dst}.part.$$"
-    curl -fsSL -o "$tmp" "$url"
-    local actual
-    actual="$(sha256sum "$tmp" | awk '{print $1}')"
-    if [ "$actual" != "$expected_sha" ]; then
-        rm -f "$tmp"
-        echo "error: SHA-256 mismatch for $url (got $actual, expected $expected_sha)" >&2
-        exit 1
-    fi
-    mv -f "$tmp" "$dst"
-}
-
 OPENSBI_TAR="$BOOT_CACHE/opensbi-1.9-rv-bin.tar.xz"
 BUSYBOX_APK="$BOOT_CACHE/busybox-static-1.37.0-r15.apk"
 LINUX_APK="$BOOT_CACHE/linux-lts-6.12.120-r0.apk"
@@ -714,28 +644,7 @@ fetch_verified "$BUSYBOX_URL" "$BUSYBOX_APK" "$BUSYBOX_SHA"
 fetch_verified "$LINUX_APK_URL" "$LINUX_APK" "$LINUX_APK_SHA"
 fetch_verified "$LINUX_SRC_URL" "$LINUX_SRC_TAR" "$LINUX_SRC_SHA"
 
-if [ -n "${RUSCV_SIM_BIN:-}" ]; then
-    SIM_BIN="$RUSCV_SIM_BIN"
-else
-    echo "==> Building release ruscv-sim binary"
-    SIM_BIN="$(
-        cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --release --bin ruscv-sim --message-format=json \
-            | python3 -c '
-import json, sys
-exe = None
-for line in sys.stdin:
-    try:
-        msg = json.loads(line)
-    except ValueError:
-        continue
-    if msg.get("reason") == "compiler-artifact" and msg.get("target", {}).get("name") == "ruscv-sim" and msg.get("executable"):
-        exe = msg["executable"]
-if not exe:
-    sys.exit("error: cargo build did not report ruscv-sim executable path")
-print(exe)
-'
-    )"
-fi
+SIM_BIN="$(resolve_sim_bin "$REPO_ROOT")"
 
 WORKDIR="$(mktemp -d "$TMPDIR/ruscv-ref-soc.XXXXXX")"
 trap 'rm -rf "$WORKDIR"' EXIT
@@ -916,34 +825,8 @@ if [ "$BUILT_VERMAGIC" != "$REF_VERMAGIC" ]; then
     exit 1
 fi
 
-compile_dtb() {
-    local src_dts="$1" out_dtb="$2" initrd_start="$3" initrd_file="$4"
-    local tmp_dts="$WORKDIR/$(basename "$out_dtb").dts"
-    cp "$src_dts" "$tmp_dts"
-    local size end_hex
-    size="$(stat -c %s "$initrd_file")"
-    end_hex="$(printf "0x%x" $((initrd_start + size)))"
-    python3 - "$tmp_dts" "$initrd_start" "$end_hex" <<'PY'
-import pathlib, sys
-p = pathlib.Path(sys.argv[1])
-start, end = sys.argv[2], sys.argv[3]
-text = p.read_text()
-needle = 'stdout-path = "/soc/serial@10000000";'
-rep = (
-    needle
-    + f'\n\t\tlinux,initrd-start = <0x0 {start}>;'
-    + f'\n\t\tlinux,initrd-end = <0x0 {end}>;'
-)
-assert needle in text
-p.write_text(text.replace(needle, rep, 1))
-PY
-    local dtc_err
-    dtc_err="$(dtc -I dts -O dtb -o "$out_dtb" "$tmp_dts" 2>&1)"
-    if [ -n "$dtc_err" ]; then
-        echo "error: dtc emitted warnings/errors for $src_dts:" >&2
-        echo "$dtc_err" >&2
-        exit 1
-    fi
+compile_ref_dtb() {
+    compile_dtb "$WORKDIR" "$@"
 }
 
 build_initramfs() {
@@ -1029,7 +912,7 @@ esac
 EOF
 
 build_initramfs "$WORKDIR/init_lifecycle.sh" "$WORKDIR/initramfs_lifecycle.cpio.gz"
-compile_dtb "$REPO_ROOT/docs/platforms/ruscv-ref-soc-4cpu.dts" "$WORKDIR/ref_soc_lifecycle.dtb" "$INITRD_START" "$WORKDIR/initramfs_lifecycle.cpio.gz"
+compile_ref_dtb "$REPO_ROOT/docs/platforms/ruscv-ref-soc-4cpu.dts" "$WORKDIR/ref_soc_lifecycle.dtb" "$INITRD_START" "$WORKDIR/initramfs_lifecycle.cpio.gz"
 python3 "$REPO_ROOT/scripts/ref_soc/pack_bootflash.py" \
     --opensbi "$FW_DYNAMIC" \
     --dtb "$WORKDIR/ref_soc_lifecycle.dtb" \
@@ -1076,7 +959,7 @@ poweroff -f
 EOF
 
 build_initramfs "$WORKDIR/init_replay.sh" "$WORKDIR/initramfs_replay.cpio.gz"
-compile_dtb "$REPO_ROOT/docs/platforms/ruscv-ref-soc-4cpu.dts" "$WORKDIR/ref_soc_replay.dtb" "$INITRD_START" "$WORKDIR/initramfs_replay.cpio.gz"
+compile_ref_dtb "$REPO_ROOT/docs/platforms/ruscv-ref-soc-4cpu.dts" "$WORKDIR/ref_soc_replay.dtb" "$INITRD_START" "$WORKDIR/initramfs_replay.cpio.gz"
 python3 "$REPO_ROOT/scripts/ref_soc/pack_bootflash.py" \
     --opensbi "$FW_DYNAMIC" \
     --dtb "$WORKDIR/ref_soc_replay.dtb" \

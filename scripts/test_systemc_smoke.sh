@@ -1,92 +1,7 @@
 #!/bin/bash
-# Build and run the pinned-SystemC smoke (dev-plan D9/D10; direct-memory D13;
-# quantum D13).
-#
-# The smoke proves the SystemC host path end to end on the same guests the
-# contract names:
-#
-#   1. build the ruscv-sim C ABI static library (`--features capi`);
-#   2. assemble the project-authored guests with the suite's own flags;
-#   3. run `atomic_tohost_exit` and `fd_fma` through the public CLI, which is
-#      the native baseline for the exit code and the commit log;
-#   4. build `integration/systemc/` against the pinned SystemC 3.0.2 kernel and
-#      run the same two guests through that kernel, the C ABI and the blocking
-#      RAM target;
-#   5. require the same exit code and a byte-identical commit log;
-#   6. run both guests again with `--dmi`: the direct-memory pass must produce
-#      the same facts while the RAM target's `b_transport` count stays strictly
-#      below the same guest's non-direct pass, so a run that never uses a
-#      granted pointer fails;
-#   7. run one guest with `--dmi --dmi-invalidate-every 2`: the commit log must
-#      stay unchanged, the scheduled invalidation count must equal grants/2,
-#      and the ABI-forwarded count must cover it;
-#   8. run the early-`sc_stop` control, which must not pass: a host stop before
-#      a terminal ruscv-sim result is never a run result;
-#   9. run both guests at `--quantum 1` and `--quantum 1024`, with and without
-#      `--dmi`: the native exit code and a byte-identical commit log, a kernel
-#      clock equal to `committed_end_fs` after every grant, and strictly fewer
-#      grants at `--quantum 1024` than the same guest's `--quantum 1` pass;
-#  10. run both guests under `--nb` on every return path at lambda = 0 and
-#      lambda = 1500000 fs: the native exit code and commit log, a non-zero
-#      BEGIN_REQ count equal to the applied-access count, one clock check per
-#      grant, parity grant traces at lambda = 0 and the three D10 sums at
-#      lambda > 0;
-#  11. run the `--nb --dmi` passes at lambda = 0 on accepted and completed and
-#      at lambda = 1500000 on accepted, where the AT count must be strictly
-#      below the non-direct pass;
-#  12. require the `--nb --quantum` refusal and the non-blocking usage errors;
-#  13. run the two quantum fault-option controls under `--quantum 1024`, each of
-#      which must fail the run with its own named diagnostic;
-#  14. run the five non-blocking fault-option controls in their stated mode
-#      (nb §4): the late response on the accepted, early and completed paths,
-#      with the withheld reset acknowledgement, the drain's retained
-#      `END_RESP` and a counted late phase; the uncounted elapsed time as a
-#      kernel-clock mismatch; and the short delay, the blocking wait and the
-#      debug wait with their own named diagnostics. A normal `--nb` pass must
-#      report no late phase, and each option is a usage error in the wrong
-#      mode.
-#  15. run the device U4 passes (device D9): `hello` under `--uart-target
-#      in-tree` and `--uart-target host` at the baseline, `--dmi`, `--nb` and
-#      `--quantum 1024` selections, where the in-tree pass reports zero host
-#      device transactions and the host pass transmits exactly `Hello!\n` with
-#      the same architectural facts as its in-tree parity run; a second host
-#      run must produce the same bytes; the two existing guests under
-#      `--uart-target host` must keep their facts with zero device
-#      transactions; and the three device fault options
-#      (`--fault-uart-no-lsr`, `--fault-uart-wait`,
-#      `--fault-uart-event-on-fault`) must each fail the run with their own
-#      assertion.
-#  16. run the HTIF U3 passes (htif D8): `htif_u3_console` under
-#      `--htif-target in-tree` and `--htif-target host` at the baseline,
-#      `--dmi`, `--nb` and `--quantum 1024` selections, where the in-tree pass
-#      reports zero host HTIF transactions and the host pass accepts the
-#      guest's three console words and exit word, renders exactly `Hi\n` and
-#      keeps the same grant and consumed facts as its in-tree parity run; a
-#      second host run must report the same facts; the two existing guests
-#      under `--htif-target host` must keep their facts with zero HTIF
-#      transactions; and the three HTIF fault options
-#      (`--fault-htif-drop-event`, `--fault-htif-wait`,
-#      `--fault-htif-event-on-fault`) must each fail the run with their own
-#      assertion.
-#  17. run the device-delay passes (delay D8): `hello` on the UART window and
-#      `htif_u3_console` on the HTIF endpoint at the baseline, `--quantum 1024`
-#      and `--nb --nb-latency 1500000`, each beside its own
-#      `--device-delay-fs 0` pass, requiring the native exit code and commit
-#      log, the same exit turn, output sequence and console channel as the
-#      zero-annotation pass, one kernel-clock check per grant, a blocking
-#      `transport_delay_fs` equal to the exact charge and a non-blocking one
-#      equal to the zero-annotation pass's plus that charge, and a
-#      `consumed_fs` equal to the zero-annotation pass's plus the per-access
-#      rounded charge, computed from the observed device transaction count;
-#      one `--fault-device-delay-above-max` pass per host window must fail with
-#      the overshoot diagnostic and no accepted write, and `--fault-uart-wait`
-#      and `--fault-htif-wait` must still fail with the host-elapsed diagnostic
-#      under a non-zero annotation; every new option has its usage-error check.
-#
-# Linux x86-64 only. Prerequisites are the pinned SystemC installation, CMake,
-# a C++17 compiler and the RISC-V cross toolchain. A missing prerequisite is a
-# failure, never a skip: the CI job that runs this script is the acceptance
-# evidence for the unit, so an absent tool means the check did not run.
+# Build and run the pinned SystemC 3.0.2 smoke suite against ruscv-sim's C ABI:
+# checks native commit-log parity across blocking, DMI, quantum, non-blocking
+# AT, UART, HTIF, and device-delay modes, plus each mode's negative controls.
 
 set -euo pipefail
 
@@ -298,6 +213,91 @@ trace_check() {
     ' "$1"
 }
 
+# assert_native_parity LABEL OUTPUT STATUS EXPECTED_EXIT LOG NATIVE_LOG
+#   Validates a passing smoke run against native exit code and commit log.
+assert_native_parity() {
+    local label="$1"
+    local run_output="$2"
+    local run_status="$3"
+    local expected_exit="$4"
+    local log="$5"
+    local native_log="$6"
+    [ "${run_status}" -ne 124 ] || fail "${label}: timed out after ${RUN_TIMEOUT}s"
+    if [ "${run_status}" -ne 0 ]; then
+        printf '%s\n' "${run_output}"
+        fail "${label}: exited with status ${run_status}"
+    fi
+    if ! printf '%s\n' "${run_output}" | grep -q '^systemc-smoke: result state=exited '; then
+        printf '%s\n' "${run_output}"
+        fail "${label}: did not report a terminal ruscv-sim result"
+    fi
+    LAST_EXIT="$(smoke_exit_code "${run_output}")"
+    [ -n "${LAST_EXIT}" ] || fail "${label}: reported no exit code"
+    [ "${LAST_EXIT}" = "${expected_exit}" ] \
+        || fail "${label}: exit code ${LAST_EXIT} differs from native ${expected_exit}"
+    [ -s "${log}" ] || fail "${label}: commit log is empty"
+    if ! cmp -s "${native_log}" "${log}"; then
+        diff -u "${native_log}" "${log}" | head -20 || true
+        fail "${label}: commit log differs from native"
+    fi
+    LAST_OUTPUT="${run_output}"
+}
+
+# run_negative_control LABEL EXPECT_STATE UNCERTAIN PATTERN... -- CMD...
+#   Runs CMD and asserts it times out never, exits non-zero, matches
+#   EXPECT_STATE (`failed`, `none`, or `any`), optional UNCERTAIN (`0`, `1`,
+#   or `-`), and every grep PATTERN. Sets LAST_OUTPUT and LAST_STATUS.
+run_negative_control() {
+    local label="$1"
+    local expect_state="$2"
+    local expect_uncertain="$3"
+    shift 3
+    local patterns=()
+    while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
+        patterns+=("$1")
+        shift
+    done
+    [ "$#" -gt 0 ] || fail "${label}: internal error: missing -- separator"
+    shift
+    local ctrl_output ctrl_status pat
+    capture ctrl_output ctrl_status timeout "${RUN_TIMEOUT}" "$@"
+    [ "${ctrl_status}" -ne 124 ] || fail "${label} timed out"
+    if [ "${ctrl_status}" -eq 0 ]; then
+        printf '%s\n' "${ctrl_output}"
+        fail "${label} passed; expected failure"
+    fi
+    case "${expect_state}" in
+        failed)
+            if ! printf '%s\n' "${ctrl_output}" | grep -q '^systemc-smoke: result state=failed '; then
+                printf '%s\n' "${ctrl_output}"
+                fail "${label} did not report a failed run"
+            fi
+            ;;
+        none)
+            if printf '%s\n' "${ctrl_output}" | grep -q '^systemc-smoke: result state='; then
+                printf '%s\n' "${ctrl_output}"
+                fail "${label} unexpectedly reported a terminal run result"
+            fi
+            ;;
+        any) ;;
+        *) fail "${label}: internal error: invalid expect_state ${expect_state}" ;;
+    esac
+    if [ "${expect_uncertain}" != "-" ]; then
+        if ! printf '%s\n' "${ctrl_output}" | grep -q "^systemc-smoke: failed run facts uncertain=${expect_uncertain}$"; then
+            printf '%s\n' "${ctrl_output}"
+            fail "${label} did not report uncertain=${expect_uncertain}"
+        fi
+    fi
+    for pat in "${patterns[@]+"${patterns[@]}"}"; do
+        if ! printf '%s\n' "${ctrl_output}" | grep -q "${pat}"; then
+            printf '%s\n' "${ctrl_output}"
+            fail "${label} diagnostic missing pattern: ${pat}"
+        fi
+    done
+    LAST_OUTPUT="${ctrl_output}"
+    LAST_STATUS="${ctrl_status}"
+}
+
 # Sets the LAST_* variables from one successful --nb pass and checks the
 # common U3 observables: native exit code, byte-identical commit log, a
 # non-zero BEGIN_REQ count equal to the applied count, and one clock check per
@@ -311,27 +311,11 @@ require_nb_pass() {
     local log="$6"
     local native_log="$7"
 
-    [ "${status}" -ne 124 ] || fail "${guest}: the ${label} run timed out after ${RUN_TIMEOUT}s"
-    if [ "${status}" -ne 0 ]; then
-        printf '%s\n' "${output}"
-        fail "${guest}: the ${label} run exited with status ${status}"
-    fi
+    assert_native_parity "${guest}: the ${label} run" "${output}" "${status}" \
+        "${expected_exit}" "${log}" "${native_log}"
     if ! printf '%s\n' "${output}" | grep -q '^systemc-smoke: non-blocking --nb-path '; then
         printf '%s\n' "${output}"
         fail "${guest}: the ${label} run did not report its non-blocking selection"
-    fi
-    if ! printf '%s\n' "${output}" | grep -q '^systemc-smoke: result state=exited '; then
-        printf '%s\n' "${output}"
-        fail "${guest}: the ${label} run did not report a terminal ruscv-sim result"
-    fi
-    LAST_EXIT="$(smoke_exit_code "${output}")"
-    [ -n "${LAST_EXIT}" ] || fail "${guest}: the ${label} run reported no exit code"
-    [ "${LAST_EXIT}" = "${expected_exit}" ] \
-        || fail "${guest}: the ${label} exit code ${LAST_EXIT} differs from native ${expected_exit}"
-    [ -s "${log}" ] || fail "${guest}: the ${label} commit log is empty"
-    if ! cmp -s "${native_log}" "${log}"; then
-        diff -u "${native_log}" "${log}" | head -20 || true
-        fail "${guest}: the ${label} commit log differs from native"
     fi
     LAST_GRANTS="$(smoke_grant_count "${output}")"
     LAST_CHECKS="$(smoke_clock_checks "${output}")"
@@ -473,23 +457,14 @@ for entry in "${GUESTS[@]}"; do
         timeout "${RUN_TIMEOUT}" "${SMOKE_BIN}" "${elf}" --isa "${profile}" \
         --max-turns "${MAX_CYCLES}" --log-commits "${smoke_log}" \
         --grant-trace "${smoke_trace}"
-    [ "${smoke_status}" -ne 124 ] \
-        || fail "${guest}: the SystemC run timed out after ${RUN_TIMEOUT}s"
-    smoke_exit="$(smoke_exit_code "${smoke_output}")"
+    assert_native_parity "${guest}: the SystemC run" "${smoke_output}" "${smoke_status}" \
+        "${native_exit}" "${smoke_log}" "${native_log}"
+    smoke_exit="${LAST_EXIT}"
     transactions="$(ram_b_transport_count "${smoke_output}")"
-    if [ "${smoke_status}" -ne 0 ]; then
-        printf '%s\n' "${smoke_output}"
-        fail "${guest}: the SystemC run exited with status ${smoke_status}"
-    fi
     if ! printf '%s\n' "${smoke_output}" | grep -q "^systemc-smoke: SystemC 3\.0\.2"; then
         printf '%s\n' "${smoke_output}"
         fail "${guest}: the run did not use a SystemC 3.0.2 kernel"
     fi
-    if ! printf '%s\n' "${smoke_output}" | grep -q '^systemc-smoke: result state=exited '; then
-        printf '%s\n' "${smoke_output}"
-        fail "${guest}: the SystemC run did not report a terminal ruscv-sim result"
-    fi
-    [ -n "${smoke_exit}" ] || fail "${guest}: the SystemC run reported no exit code"
     [ -n "${transactions}" ] || fail "${guest}: the RAM target reported no transaction count"
     if [ "${transactions}" -eq 0 ]; then
         fail "${guest}: the RAM target served no blocking transaction"
@@ -509,15 +484,6 @@ for entry in "${GUESTS[@]}"; do
         fail "${guest}: the in-tree selection reported ${uart_transactions} host device transaction(s); it must report zero"
     fi
     echo "  systemc: exit status ${smoke_status}, guest exit code ${smoke_exit}, b_transport ${transactions}"
-
-    if [ "${smoke_exit}" != "${native_exit}" ]; then
-        fail "${guest}: SystemC exit code ${smoke_exit} differs from native ${native_exit}"
-    fi
-    [ -s "${smoke_log}" ] || fail "${guest}: the SystemC commit log is empty"
-    if ! cmp -s "${native_log}" "${smoke_log}"; then
-        diff -u "${native_log}" "${smoke_log}" | head -20 || true
-        fail "${guest}: the SystemC commit log differs from native"
-    fi
     trace_check "${smoke_trace}" \
         || fail "${guest}: the parity grant trace is not well formed"
     PARITY_TRACES[${guest}]="${smoke_trace}"
@@ -525,42 +491,17 @@ for entry in "${GUESTS[@]}"; do
     compared=$((compared + 1))
     echo -e "  ${GREEN}[PASS]${NC} exit code and commit log match native"
 
-    # The direct-memory pass (direct-memory D13/U5): the same guest runs with
-    # the table's direct-memory query offered, so hinted accesses copy through
-    # the target's granted chunk pointers instead of `b_transport`. The exit
-    # code and commit log must match native exactly, and the RAM target's
-    # `b_transport` count must stay strictly below the non-direct pass: a run
-    # that never uses a granted pointer fails here.
     direct_log="${OUTDIR}/logs/${guest}.systemc.dmi.log"
     direct_trace="${OUTDIR}/logs/${guest}.systemc.dmi.trace"
     capture direct_output direct_status \
         timeout "${RUN_TIMEOUT}" "${SMOKE_BIN}" "${elf}" --isa "${profile}" \
         --max-turns "${MAX_CYCLES}" --log-commits "${direct_log}" --dmi \
         --grant-trace "${direct_trace}"
-    [ "${direct_status}" -ne 124 ] \
-        || fail "${guest}: the direct-memory run timed out after ${RUN_TIMEOUT}s"
-    direct_exit="$(smoke_exit_code "${direct_output}")"
+    assert_native_parity "${guest}: the direct-memory run" "${direct_output}" "${direct_status}" \
+        "${native_exit}" "${direct_log}" "${native_log}"
     direct_transactions="$(ram_b_transport_count "${direct_output}")"
-    if [ "${direct_status}" -ne 0 ]; then
-        printf '%s\n' "${direct_output}"
-        fail "${guest}: the direct-memory run exited with status ${direct_status}"
-    fi
-    if ! printf '%s\n' "${direct_output}" | grep -q '^systemc-smoke: result state=exited '; then
-        printf '%s\n' "${direct_output}"
-        fail "${guest}: the direct-memory run did not report a terminal ruscv-sim result"
-    fi
-    [ -n "${direct_exit}" ] || fail "${guest}: the direct-memory run reported no exit code"
     [ -n "${direct_transactions}" ] \
         || fail "${guest}: the direct-memory run reported no transaction count"
-    if [ "${direct_exit}" != "${native_exit}" ]; then
-        printf '%s\n' "${direct_output}"
-        fail "${guest}: direct-memory exit code ${direct_exit} differs from native ${native_exit}"
-    fi
-    [ -s "${direct_log}" ] || fail "${guest}: the direct-memory commit log is empty"
-    if ! cmp -s "${native_log}" "${direct_log}"; then
-        diff -u "${native_log}" "${direct_log}" | head -20 || true
-        fail "${guest}: the direct-memory commit log differs from native"
-    fi
     if [ "${direct_transactions}" -ge "${transactions}" ]; then
         printf '%s\n' "${direct_output}"
         fail "${guest}: direct memory served ${direct_transactions} b_transport call(s), not strictly below the non-direct pass's ${transactions}; no granted pointer was ever used"
@@ -570,15 +511,6 @@ for entry in "${GUESTS[@]}"; do
     DIRECT_TRACES[${guest}]="${direct_trace}"
     echo -e "  ${GREEN}[PASS]${NC} --dmi matches native with b_transport ${direct_transactions} < ${transactions}"
 
-    # The quantum passes (quantum D13/U5). Both guests run at `--quantum 1` and
-    # `--quantum 1024`, with and without `--dmi`: a quantum defers only when the
-    # Machine commits the local offset, so every pass keeps the native exit code
-    # and a byte-identical commit log. The binary compares the kernel clock with
-    # `committed_end_fs` after every grant and fails the run on a mismatch, and
-    # the grant and clock-check counts must agree, so a passing run proves every
-    # grant was checked. `--quantum 1` syncs at every turn boundary and a counted
-    # sync ends its grant, so the same guest must take strictly more grants there
-    # than at `--quantum 1024`.
     for direct in 0 1; do
         direct_flag=()
         direct_suffix=""
@@ -596,26 +528,16 @@ for entry in "${GUESTS[@]}"; do
                 timeout "${RUN_TIMEOUT}" "${SMOKE_BIN}" "${elf}" --isa "${profile}" \
                 --max-turns "${MAX_CYCLES}" --log-commits "${quantum_log}" \
                 --quantum "${quantum}" ${direct_flag[@]+"${direct_flag[@]}"}
-            [ "${quantum_status}" -ne 124 ] \
-                || fail "${guest}: the --quantum ${quantum}${direct_label} run timed out after ${RUN_TIMEOUT}s"
-            quantum_exit="$(smoke_exit_code "${quantum_output}")"
+            assert_native_parity "${guest}: the --quantum ${quantum}${direct_label} run" \
+                "${quantum_output}" "${quantum_status}" "${native_exit}" "${quantum_log}" "${native_log}"
+            quantum_exit="${LAST_EXIT}"
             quantum_grants="$(smoke_grant_count "${quantum_output}")"
             quantum_checks="$(smoke_clock_checks "${quantum_output}")"
-            if [ "${quantum_status}" -ne 0 ]; then
-                printf '%s\n' "${quantum_output}"
-                fail "${guest}: the --quantum ${quantum}${direct_label} run exited with status ${quantum_status}"
-            fi
-            if ! printf '%s\n' "${quantum_output}" | grep -q '^systemc-smoke: result state=exited '; then
-                printf '%s\n' "${quantum_output}"
-                fail "${guest}: the --quantum ${quantum}${direct_label} run did not report a terminal ruscv-sim result"
-            fi
             if ! printf '%s\n' "${quantum_output}" \
                 | grep -q "^systemc-smoke: running .* --quantum ${quantum}$"; then
                 printf '%s\n' "${quantum_output}"
                 fail "${guest}: the --quantum ${quantum}${direct_label} run did not report its quantum selection"
             fi
-            [ -n "${quantum_exit}" ] \
-                || fail "${guest}: the --quantum ${quantum}${direct_label} run reported no exit code"
             [ -n "${quantum_grants}" ] \
                 || fail "${guest}: the --quantum ${quantum}${direct_label} run reported no grant count"
             [ -n "${quantum_checks}" ] \
@@ -623,16 +545,6 @@ for entry in "${GUESTS[@]}"; do
             if [ "${quantum_checks}" -ne "${quantum_grants}" ]; then
                 printf '%s\n' "${quantum_output}"
                 fail "${guest}: the --quantum ${quantum}${direct_label} run checked the kernel clock after ${quantum_checks} of its ${quantum_grants} grant(s)"
-            fi
-            if [ "${quantum_exit}" != "${native_exit}" ]; then
-                printf '%s\n' "${quantum_output}"
-                fail "${guest}: the --quantum ${quantum}${direct_label} exit code ${quantum_exit} differs from native ${native_exit}"
-            fi
-            [ -s "${quantum_log}" ] \
-                || fail "${guest}: the --quantum ${quantum}${direct_label} commit log is empty"
-            if ! cmp -s "${native_log}" "${quantum_log}"; then
-                diff -u "${native_log}" "${quantum_log}" | head -20 || true
-                fail "${guest}: the --quantum ${quantum}${direct_label} commit log differs from native"
             fi
             grants_by_quantum+=("${quantum_grants}")
             echo "  quantum ${quantum}${direct_label}: exit ${quantum_exit}, grants ${quantum_grants}, clock checks ${quantum_checks}"
@@ -758,20 +670,12 @@ capture invalidation_output invalidation_status \
     --isa "${invalidation_profile}" --max-turns "${MAX_CYCLES}" \
     --log-commits "${invalidation_log}" --dmi \
     --turn-budget 1 --dmi-invalidate-every "${INVALIDATE_EVERY}"
-[ "${invalidation_status}" -ne 124 ] \
-    || fail "the --dmi-invalidate-every run timed out after ${RUN_TIMEOUT}s"
-invalidation_exit="$(smoke_exit_code "${invalidation_output}")"
+native_log="${OUTDIR}/logs/${invalidation_guest}.native.log"
+assert_native_parity "the --dmi-invalidate-every run" "${invalidation_output}" "${invalidation_status}" \
+    "${NATIVE_EXITS[${invalidation_guest}]}" "${invalidation_log}" "${native_log}"
 invalidations="$(ram_direct_mem_invalidations "${invalidation_output}")"
 scheduled="$(ram_direct_mem_scheduled "${invalidation_output}")"
 invalidation_grants="$(smoke_grant_count "${invalidation_output}")"
-if [ "${invalidation_status}" -ne 0 ]; then
-    printf '%s\n' "${invalidation_output}"
-    fail "the --dmi-invalidate-every run exited with status ${invalidation_status}"
-fi
-if ! printf '%s\n' "${invalidation_output}" | grep -q '^systemc-smoke: result state=exited '; then
-    printf '%s\n' "${invalidation_output}"
-    fail "the --dmi-invalidate-every run did not report a terminal ruscv-sim result"
-fi
 [ -n "${invalidations}" ] \
     || fail "the --dmi-invalidate-every run reported no invalidation count"
 [ -n "${scheduled}" ] \
@@ -791,114 +695,37 @@ if [ "${invalidations}" -lt "${scheduled}" ]; then
     printf '%s\n' "${invalidation_output}"
     fail "--dmi-invalidate-every ${INVALIDATE_EVERY}: ${scheduled} scheduled invalidation(s), but only ${invalidations} were forwarded to the ABI"
 fi
-native_log="${OUTDIR}/logs/${invalidation_guest}.native.log"
-if [ "${invalidation_exit}" != "${NATIVE_EXITS[${invalidation_guest}]}" ]; then
-    printf '%s\n' "${invalidation_output}"
-    fail "the --dmi-invalidate-every run's exit code ${invalidation_exit} differs from native ${NATIVE_EXITS[${invalidation_guest}]}"
-fi
-if ! cmp -s "${native_log}" "${invalidation_log}"; then
-    diff -u "${native_log}" "${invalidation_log}" | head -20 || true
-    fail "the --dmi-invalidate-every commit log differs from native"
-fi
 echo -e "  ${GREEN}[PASS]${NC} ${scheduled} scheduled invalidation(s) left the commit log unchanged"
 
-# The early-`sc_stop` control. The kernel stops after one small grant, long
-# before any guest can reach a terminal result, so the host must report that a
-# stop is not a run result and must exit non-zero.
 echo -e "${YELLOW}== early sc_stop control (must not pass)${NC}"
 read -r early_guest early_profile early_directory <<<"${GUESTS[0]}"
 early_elf="${ELF_DIR}/${early_directory}/${early_guest}.elf"
-capture early_output early_status \
-    timeout "${RUN_TIMEOUT}" "${SMOKE_BIN}" "${early_elf}" --isa "${early_profile}" \
+run_negative_control "the early sc_stop control" none - \
+    '^systemc-smoke: host stop after 1 grant(s) before a terminal ruscv-sim result$' \
+    -- "${SMOKE_BIN}" "${early_elf}" --isa "${early_profile}" \
     --stop-after-grants 1 --turn-budget "${EARLY_STOP_TURNS}"
-[ "${early_status}" -ne 124 ] || fail "the early sc_stop control timed out"
-if [ "${early_status}" -eq 0 ]; then
-    printf '%s\n' "${early_output}"
-    fail "the early sc_stop control passed; a host stop before a terminal result must not"
-fi
-if ! printf '%s\n' "${early_output}" \
-    | grep -q '^systemc-smoke: host stop after 1 grant(s) before a terminal ruscv-sim result$'; then
-    printf '%s\n' "${early_output}"
-    fail "the early sc_stop control did not report an early host stop"
-fi
-if printf '%s\n' "${early_output}" | grep -q '^systemc-smoke: result state='; then
-    printf '%s\n' "${early_output}"
-    fail "the early sc_stop control reported a terminal ruscv-sim result"
-fi
-if [ -n "$(smoke_exit_code "${early_output}")" ]; then
-    printf '%s\n' "${early_output}"
+if [ -n "$(smoke_exit_code "${LAST_OUTPUT}")" ]; then
+    printf '%s\n' "${LAST_OUTPUT}"
     fail "the early sc_stop control reported a guest exit code"
 fi
-echo -e "  ${GREEN}[PASS]${NC} the early stop exited ${early_status} without a run result"
+echo -e "  ${GREEN}[PASS]${NC} the early stop exited ${LAST_STATUS} without a run result"
 
-# The two quantum fault-option controls (quantum §4). The mutation runner cannot
-# own them: it builds only Rust (`cargo test --offline --all-features`) and D14
-# keeps `--all-features` free of a C++ toolchain, so each is an option of this
-# binary in the style of `--stop-after-grants` instead. Both run under
-# `--quantum 1024`, where a grant spans several turns and every turn after the
-# first carries a non-zero local offset, so both faults are reachable.
-# `main.cpp` prints `exit_code` for every terminal state, so neither assertion
-# tests for its absence: each requires `result state=failed`, the C ABI's
-# classification of the failed grant and its own named diagnostic.
 read -r fault_guest fault_profile fault_directory <<<"${GUESTS[0]}"
 fault_elf="${ELF_DIR}/${fault_directory}/${fault_guest}.elf"
 
-# --fault-keep-offset: the initiator reports the full delay argument, offset
-# included, as an added delay. It exceeds this target's declared
-# per-transaction maximum of zero, so the grant fails as a host failure rather
-# than an unknown completion, and the diagnostic must name that maximum.
 echo -e "${YELLOW}== --fault-keep-offset under --quantum ${FAULT_QUANTUM} (must not pass)${NC}"
-capture keep_output keep_status \
-    timeout "${RUN_TIMEOUT}" "${SMOKE_BIN}" "${fault_elf}" --isa "${fault_profile}" \
+run_negative_control "the --fault-keep-offset control" failed 0 \
+    'above its declared per-transaction maximum of 0 fs' \
+    -- "${SMOKE_BIN}" "${fault_elf}" --isa "${fault_profile}" \
     --max-turns "${MAX_CYCLES}" --quantum "${FAULT_QUANTUM}" --fault-keep-offset
-[ "${keep_status}" -ne 124 ] || fail "the --fault-keep-offset control timed out"
-if [ "${keep_status}" -eq 0 ]; then
-    printf '%s\n' "${keep_output}"
-    fail "the --fault-keep-offset control passed; a reported offset above the declared maximum must fail"
-fi
-if ! printf '%s\n' "${keep_output}" | grep -q '^systemc-smoke: result state=failed '; then
-    printf '%s\n' "${keep_output}"
-    fail "the --fault-keep-offset control did not report a failed run"
-fi
-if ! printf '%s\n' "${keep_output}" \
-    | grep -q 'above its declared per-transaction maximum of 0 fs'; then
-    printf '%s\n' "${keep_output}"
-    fail "the --fault-keep-offset control's diagnostic did not name the exceeded declared maximum"
-fi
-if ! printf '%s\n' "${keep_output}" | grep -q '^systemc-smoke: failed run facts uncertain=0$'; then
-    printf '%s\n' "${keep_output}"
-    fail "the --fault-keep-offset control was not classified as a host failure"
-fi
-echo -e "  ${GREEN}[PASS]${NC} the exceeded declared maximum failed the run (status ${keep_status})"
+echo -e "  ${GREEN}[PASS]${NC} the exceeded declared maximum failed the run (status ${LAST_STATUS})"
 
-# --fault-decrease-delay: the target lowers the delay below the offset it
-# received. A delay below the offset cannot be represented as an added delay,
-# and the target may already have committed the write, so the initiator reports
-# the transaction as an unknown completion, which the boundary's `uncertain`
-# flag records.
 echo -e "${YELLOW}== --fault-decrease-delay under --quantum ${FAULT_QUANTUM} (must not pass)${NC}"
-capture decrease_output decrease_status \
-    timeout "${RUN_TIMEOUT}" "${SMOKE_BIN}" "${fault_elf}" --isa "${fault_profile}" \
+run_negative_control "the --fault-decrease-delay control" failed 1 \
+    'could not establish the outcome of ' \
+    -- "${SMOKE_BIN}" "${fault_elf}" --isa "${fault_profile}" \
     --max-turns "${MAX_CYCLES}" --quantum "${FAULT_QUANTUM}" --fault-decrease-delay
-[ "${decrease_status}" -ne 124 ] || fail "the --fault-decrease-delay control timed out"
-if [ "${decrease_status}" -eq 0 ]; then
-    printf '%s\n' "${decrease_output}"
-    fail "the --fault-decrease-delay control passed; a delay below the offset must fail"
-fi
-if ! printf '%s\n' "${decrease_output}" | grep -q '^systemc-smoke: result state=failed '; then
-    printf '%s\n' "${decrease_output}"
-    fail "the --fault-decrease-delay control did not report a failed run"
-fi
-if ! printf '%s\n' "${decrease_output}" \
-    | grep -q 'could not establish the outcome of '; then
-    printf '%s\n' "${decrease_output}"
-    fail "the --fault-decrease-delay control's diagnostic did not name the unestablished outcome"
-fi
-if ! printf '%s\n' "${decrease_output}" | grep -q '^systemc-smoke: failed run facts uncertain=1$'; then
-    printf '%s\n' "${decrease_output}"
-    fail "the --fault-decrease-delay control was not classified as an unknown completion"
-fi
-echo -e "  ${GREEN}[PASS]${NC} the delay below the offset failed the run as an unknown completion (status ${decrease_status})"
+echo -e "  ${GREEN}[PASS]${NC} the delay below the offset failed the run as an unknown completion (status ${LAST_STATUS})"
 
 # The five non-blocking fault-option controls (nb §4). They are options of this
 # binary for the same reason as the quantum ones: the mutation runner builds
@@ -1036,127 +863,41 @@ run_late_response early required 1
 echo -e "${YELLOW}== --fault-late-response on completed (must not pass)${NC}"
 run_late_response completed skipped 0
 
-# --fault-uncounted-elapsed: the initiator reports `e` = 0 while it reports `d`
-# as the host time that passed, so the grant returns no host elapsed time and the
-# kernel clock ends beyond the Machine cursor. The host must fail the run with
-# that mismatch, not with a run result.
 echo -e "${YELLOW}== --fault-uncounted-elapsed (must not pass)${NC}"
-capture uncounted_output uncounted_status \
-    timeout "${RUN_TIMEOUT}" "${SMOKE_BIN}" "${fault_elf}" --isa "${fault_profile}" \
+run_negative_control "the --fault-uncounted-elapsed control" none - \
+    'does not match the Machine cursor' \
+    -- "${SMOKE_BIN}" "${fault_elf}" --isa "${fault_profile}" \
     --max-turns "${MAX_CYCLES}" --nb --nb-latency "${NB_LATENCY}" \
     --nb-path accepted --fault-uncounted-elapsed
-[ "${uncounted_status}" -ne 124 ] || fail "the --fault-uncounted-elapsed control timed out"
-if [ "${uncounted_status}" -eq 0 ]; then
-    printf '%s\n' "${uncounted_output}"
-    fail "the --fault-uncounted-elapsed control passed; unreported host time must part the clocks"
-fi
-if printf '%s\n' "${uncounted_output}" | grep -q '^systemc-smoke: result state='; then
-    printf '%s\n' "${uncounted_output}"
-    fail "the --fault-uncounted-elapsed control reported a run result instead of a host failure"
-fi
-if ! printf '%s\n' "${uncounted_output}" | grep -q 'does not match the Machine cursor'; then
-    printf '%s\n' "${uncounted_output}"
-    fail "the --fault-uncounted-elapsed control's diagnostic did not name the kernel clock mismatch"
-fi
-echo -e "  ${GREEN}[PASS]${NC} the unaccounted host time failed the run (status ${uncounted_status})"
+echo -e "  ${GREEN}[PASS]${NC} the unaccounted host time failed the run (status ${LAST_STATUS})"
 
-# --fault-short-delay: the initiator reports `d` one femtosecond below `e`, so a
-# terminal response fails D4's elapsed-above-delay rule. The failed boundary
-# keeps a known outcome, so its `uncertain` flag must be 0.
 echo -e "${YELLOW}== --fault-short-delay (must not pass)${NC}"
-capture short_output short_status \
-    timeout "${RUN_TIMEOUT}" "${SMOKE_BIN}" "${fault_elf}" --isa "${fault_profile}" \
+run_negative_control "the --fault-short-delay control" failed 0 \
+    'host elapsed time above its [0-9][0-9]* fs response delay' \
+    -- "${SMOKE_BIN}" "${fault_elf}" --isa "${fault_profile}" \
     --max-turns "${MAX_CYCLES}" --nb --nb-latency "${NB_LATENCY}" \
     --nb-path accepted --fault-short-delay
-[ "${short_status}" -ne 124 ] || fail "the --fault-short-delay control timed out"
-if [ "${short_status}" -eq 0 ]; then
-    printf '%s\n' "${short_output}"
-    fail "the --fault-short-delay control passed; a delay below the host elapsed time must fail"
-fi
-if ! printf '%s\n' "${short_output}" | grep -q '^systemc-smoke: result state=failed '; then
-    printf '%s\n' "${short_output}"
-    fail "the --fault-short-delay control did not report a failed run"
-fi
-if ! printf '%s\n' "${short_output}" | grep -q '^systemc-smoke: failed run facts uncertain=0$'; then
-    printf '%s\n' "${short_output}"
-    fail "the --fault-short-delay control was not classified as a host failure"
-fi
-if ! printf '%s\n' "${short_output}" \
-    | grep -q 'host elapsed time above its [0-9][0-9]* fs response delay'; then
-    printf '%s\n' "${short_output}"
-    fail "the --fault-short-delay control's diagnostic did not name the elapsed time above the delay"
-fi
-echo -e "  ${GREEN}[PASS]${NC} the short delay failed the run as a host failure (status ${short_status})"
+echo -e "  ${GREEN}[PASS]${NC} the short delay failed the run as a host failure (status ${LAST_STATUS})"
 
-# --fault-wait-blocking: the target waits one tick in `b_transport`, whose
-# request carries no `may_suspend`, so the initiator's measured host time trips
-# D4's unmarked-elapsed rule.
 echo -e "${YELLOW}== --fault-wait-blocking (must not pass)${NC}"
-capture blocking_wait_output blocking_wait_status \
-    timeout "${RUN_TIMEOUT}" "${SMOKE_BIN}" "${fault_elf}" --isa "${fault_profile}" \
+run_negative_control "the --fault-wait-blocking control" failed 0 \
+    'host elapsed time on a request that may not suspend' \
+    -- "${SMOKE_BIN}" "${fault_elf}" --isa "${fault_profile}" \
     --max-turns "${MAX_CYCLES}" --fault-wait-blocking
-[ "${blocking_wait_status}" -ne 124 ] || fail "the --fault-wait-blocking control timed out"
-if [ "${blocking_wait_status}" -eq 0 ]; then
-    printf '%s\n' "${blocking_wait_output}"
-    fail "the --fault-wait-blocking control passed; a blocking wait must fail"
-fi
-if ! printf '%s\n' "${blocking_wait_output}" | grep -q '^systemc-smoke: result state=failed '; then
-    printf '%s\n' "${blocking_wait_output}"
-    fail "the --fault-wait-blocking control did not report a failed run"
-fi
-if ! printf '%s\n' "${blocking_wait_output}" | grep -q '^systemc-smoke: failed run facts uncertain=0$'; then
-    printf '%s\n' "${blocking_wait_output}"
-    fail "the --fault-wait-blocking control was not classified as a host failure"
-fi
-if ! printf '%s\n' "${blocking_wait_output}" \
-    | grep -q 'host elapsed time on a request that may not suspend'; then
-    printf '%s\n' "${blocking_wait_output}"
-    fail "the --fault-wait-blocking control's diagnostic did not name the request that may not suspend"
-fi
-echo -e "  ${GREEN}[PASS]${NC} the blocking wait failed the run as a host failure (status ${blocking_wait_status})"
+echo -e "  ${GREEN}[PASS]${NC} the blocking wait failed the run as a host failure (status ${LAST_STATUS})"
 
-# --fault-wait-debug: the target waits one tick in `transport_dbg`, so image
-# installation must fail and the host must report the failed ELF load.
 echo -e "${YELLOW}== --fault-wait-debug (must not pass)${NC}"
-capture debug_wait_output debug_wait_status \
-    timeout "${RUN_TIMEOUT}" "${SMOKE_BIN}" "${fault_elf}" --isa "${fault_profile}" \
+run_negative_control "the --fault-wait-debug control" none - \
+    '^systemc-smoke: ruscv_machine_load_elf failed with status ' \
+    -- "${SMOKE_BIN}" "${fault_elf}" --isa "${fault_profile}" \
     --max-turns "${MAX_CYCLES}" --fault-wait-debug
-[ "${debug_wait_status}" -ne 124 ] || fail "the --fault-wait-debug control timed out"
-if [ "${debug_wait_status}" -eq 0 ]; then
-    printf '%s\n' "${debug_wait_output}"
-    fail "the --fault-wait-debug control passed; a debug wait must fail image installation"
-fi
-if ! printf '%s\n' "${debug_wait_output}" \
-    | grep -q '^systemc-smoke: ruscv_machine_load_elf failed with status '; then
-    printf '%s\n' "${debug_wait_output}"
-    fail "the --fault-wait-debug control did not report a failed ruscv_machine_load_elf"
-fi
-if printf '%s\n' "${debug_wait_output}" | grep -q '^systemc-smoke: result state='; then
-    printf '%s\n' "${debug_wait_output}"
-    fail "the --fault-wait-debug control reported a run result after the failed installation"
-fi
-echo -e "  ${GREEN}[PASS]${NC} the debug wait failed image installation (status ${debug_wait_status})"
+echo -e "  ${GREEN}[PASS]${NC} the debug wait failed image installation (status ${LAST_STATUS})"
 
-# nb D7: --nb with a non-zero quantum is refused by ruscv_machine_create. The
-# host reports the create status as a host failure, not as a run result.
 echo -e "${YELLOW}== --nb --quantum ${FAULT_QUANTUM} (must be refused by create)${NC}"
-capture nb_quantum_output nb_quantum_status \
-    timeout "${RUN_TIMEOUT}" "${SMOKE_BIN}" "${fault_elf}" --isa "${fault_profile}" \
+run_negative_control "the --nb --quantum control" none - \
+    '^systemc-smoke: ruscv_machine_create failed with status 8$' \
+    -- "${SMOKE_BIN}" "${fault_elf}" --isa "${fault_profile}" \
     --nb --quantum "${FAULT_QUANTUM}"
-[ "${nb_quantum_status}" -ne 124 ] || fail "the --nb --quantum control timed out"
-if [ "${nb_quantum_status}" -eq 0 ]; then
-    printf '%s\n' "${nb_quantum_output}"
-    fail "the --nb --quantum control passed; a suspending table with a quantum must be refused"
-fi
-if ! printf '%s\n' "${nb_quantum_output}" \
-    | grep -q '^systemc-smoke: ruscv_machine_create failed with status 8$'; then
-    printf '%s\n' "${nb_quantum_output}"
-    fail "the --nb --quantum control was not refused by ruscv_machine_create as RUSCV_ERROR_CONFIG"
-fi
-if printf '%s\n' "${nb_quantum_output}" | grep -q '^systemc-smoke: result state='; then
-    printf '%s\n' "${nb_quantum_output}"
-    fail "the --nb --quantum control reported a run result after the create refusal"
-fi
 echo -e "  ${GREEN}[PASS]${NC} --nb --quantum ${FAULT_QUANTUM} was refused at create"
 
 # ---- device U4: the SystemC UART target (device D9) ----
@@ -1205,27 +946,11 @@ require_uart_pass() {
     capture pass_output pass_status \
         timeout "${RUN_TIMEOUT}" "${SMOKE_BIN}" "${UART_ELF}" --isa "${UART_PROFILE}" \
         --max-turns "${MAX_CYCLES}" --log-commits "${log}" --uart-target "${target}" "$@"
-    [ "${pass_status}" -ne 124 ] || fail "${label}: the run timed out after ${RUN_TIMEOUT}s"
-    if [ "${pass_status}" -ne 0 ]; then
-        printf '%s\n' "${pass_output}"
-        fail "${label}: the run exited with status ${pass_status}"
-    fi
+    assert_native_parity "${label}" "${pass_output}" "${pass_status}" \
+        "${UART_NATIVE_EXIT}" "${log}" "${UART_NATIVE_LOG}"
     if ! printf '%s\n' "${pass_output}" | grep -q "^systemc-smoke: uart target=${target}$"; then
         printf '%s\n' "${pass_output}"
         fail "${label}: the run did not report its --uart-target ${target} selection"
-    fi
-    if ! printf '%s\n' "${pass_output}" | grep -q '^systemc-smoke: result state=exited '; then
-        printf '%s\n' "${pass_output}"
-        fail "${label}: the run did not report a terminal ruscv-sim result"
-    fi
-    LAST_EXIT="$(smoke_exit_code "${pass_output}")"
-    [ -n "${LAST_EXIT}" ] || fail "${label}: the run reported no exit code"
-    [ "${LAST_EXIT}" = "${UART_NATIVE_EXIT}" ] \
-        || fail "${label}: exit code ${LAST_EXIT} differs from native ${UART_NATIVE_EXIT}"
-    [ -s "${log}" ] || fail "${label}: the commit log is empty"
-    if ! cmp -s "${UART_NATIVE_LOG}" "${log}"; then
-        diff -u "${UART_NATIVE_LOG}" "${log}" | head -20 || true
-        fail "${label}: the commit log differs from native"
     fi
     LAST_GRANTS="$(smoke_grant_count "${pass_output}")"
     LAST_TURNS="$(smoke_turn_count "${pass_output}")"
@@ -1330,23 +1055,8 @@ for entry in "${GUESTS[@]}"; do
     capture uart_host_output uart_host_status \
         timeout "${RUN_TIMEOUT}" "${SMOKE_BIN}" "${elf}" --isa "${profile}" \
         --max-turns "${MAX_CYCLES}" --log-commits "${uart_host_log}" --uart-target host
-    [ "${uart_host_status}" -ne 124 ] \
-        || fail "${guest}: the --uart-target host run timed out after ${RUN_TIMEOUT}s"
-    if [ "${uart_host_status}" -ne 0 ]; then
-        printf '%s\n' "${uart_host_output}"
-        fail "${guest}: the --uart-target host run exited with status ${uart_host_status}"
-    fi
-    if ! printf '%s\n' "${uart_host_output}" | grep -q '^systemc-smoke: result state=exited '; then
-        printf '%s\n' "${uart_host_output}"
-        fail "${guest}: the --uart-target host run did not report a terminal ruscv-sim result"
-    fi
-    uart_host_exit="$(smoke_exit_code "${uart_host_output}")"
-    [ "${uart_host_exit}" = "${NATIVE_EXITS[${guest}]}" ] \
-        || fail "${guest}: the --uart-target host exit code ${uart_host_exit} differs from native ${NATIVE_EXITS[${guest}]}"
-    if ! cmp -s "${OUTDIR}/logs/${guest}.native.log" "${uart_host_log}"; then
-        diff -u "${OUTDIR}/logs/${guest}.native.log" "${uart_host_log}" | head -20 || true
-        fail "${guest}: the --uart-target host commit log differs from native"
-    fi
+    assert_native_parity "${guest}: the --uart-target host run" "${uart_host_output}" "${uart_host_status}" \
+        "${NATIVE_EXITS[${guest}]}" "${uart_host_log}" "${OUTDIR}/logs/${guest}.native.log"
     uart_host_transactions="$(uart_field "${uart_host_output}" b_transport)"
     [ -n "${uart_host_transactions}" ] \
         || fail "${guest}: the --uart-target host run reported no device transaction count"
@@ -1355,32 +1065,17 @@ for entry in "${GUESTS[@]}"; do
     echo -e "  ${GREEN}[PASS]${NC} ${guest}: native exit code and commit log with zero device transactions"
 done
 
-# device §4: --fault-uart-no-lsr answers LSR without the transmit-empty bit, so
-# `hello` never leaves its wait and exhausts its cycle bound instead of passing.
 echo -e "${YELLOW}== --fault-uart-no-lsr (must not pass)${NC}"
-capture no_lsr_output no_lsr_status \
-    timeout "${RUN_TIMEOUT}" "${SMOKE_BIN}" "${UART_ELF}" --isa "${UART_PROFILE}" \
+run_negative_control "the --fault-uart-no-lsr control" none - \
+    "exceeded the ${MAX_CYCLES} turn limit" \
+    -- "${SMOKE_BIN}" "${UART_ELF}" --isa "${UART_PROFILE}" \
     --max-turns "${MAX_CYCLES}" --uart-target host --fault-uart-no-lsr
-[ "${no_lsr_status}" -ne 124 ] || fail "the --fault-uart-no-lsr control timed out"
-if [ "${no_lsr_status}" -eq 0 ]; then
-    printf '%s\n' "${no_lsr_output}"
-    fail "the --fault-uart-no-lsr control passed; an LSR without the transmit-empty bit must fail the run"
-fi
-if ! printf '%s\n' "${no_lsr_output}" \
-    | grep -q "exceeded the ${MAX_CYCLES} turn limit"; then
-    printf '%s\n' "${no_lsr_output}"
-    fail "the --fault-uart-no-lsr control did not exhaust the turn limit"
-fi
-if printf '%s\n' "${no_lsr_output}" | grep -q '^systemc-smoke: result state='; then
-    printf '%s\n' "${no_lsr_output}"
-    fail "the --fault-uart-no-lsr control reported a run result after the exhausted bound"
-fi
-no_lsr_transmitted="$(uart_field "${no_lsr_output}" transmitted)"
+no_lsr_transmitted="$(uart_field "${LAST_OUTPUT}" transmitted)"
 [ -n "${no_lsr_transmitted}" ] \
     || fail "the --fault-uart-no-lsr control reported no transmitted count"
 [ "${no_lsr_transmitted}" -eq 0 ] \
     || fail "the --fault-uart-no-lsr control transmitted a byte; the guest never left its wait"
-echo -e "  ${GREEN}[PASS]${NC} the missing transmit-empty bit exhausted the turn limit (status ${no_lsr_status})"
+echo -e "  ${GREEN}[PASS]${NC} the missing transmit-empty bit exhausted the turn limit (status ${LAST_STATUS})"
 
 # require_uart_wait_failure LABEL OUTPUT STATUS
 #   One --fault-uart-wait run must fail as the host-elapsed protocol failure of
@@ -1465,35 +1160,20 @@ capture uart_wait_output uart_wait_status \
     --max-turns "${MAX_CYCLES}" --uart-target host --fault-uart-wait
 require_uart_wait_failure "--fault-uart-wait" "${uart_wait_output}" "${uart_wait_status}"
 
-# device §4: --fault-uart-event-on-fault reports a transmit with a fault status,
-# which device D4 forbids, so no byte may reach the host's console.
 echo -e "${YELLOW}== --fault-uart-event-on-fault (must not pass)${NC}"
-capture uart_event_output uart_event_status \
-    timeout "${RUN_TIMEOUT}" "${SMOKE_BIN}" "${UART_ELF}" --isa "${UART_PROFILE}" \
+run_negative_control "the --fault-uart-event-on-fault control" failed - \
+    'only an accepted access publishes an event' \
+    -- "${SMOKE_BIN}" "${UART_ELF}" --isa "${UART_PROFILE}" \
     --max-turns "${MAX_CYCLES}" --uart-target host --fault-uart-event-on-fault
-[ "${uart_event_status}" -ne 124 ] || fail "the --fault-uart-event-on-fault control timed out"
-if [ "${uart_event_status}" -eq 0 ]; then
-    printf '%s\n' "${uart_event_output}"
-    fail "the --fault-uart-event-on-fault control passed; an event on a fault status must fail"
-fi
-if ! printf '%s\n' "${uart_event_output}" | grep -q '^systemc-smoke: result state=failed '; then
-    printf '%s\n' "${uart_event_output}"
-    fail "the --fault-uart-event-on-fault control did not report a failed run"
-fi
-if ! printf '%s\n' "${uart_event_output}" \
-    | grep -q 'only an accepted access publishes an event'; then
-    printf '%s\n' "${uart_event_output}"
-    fail "the --fault-uart-event-on-fault control did not fail as a protocol failure of that access"
-fi
-uart_event_transmitted="$(uart_field "${uart_event_output}" transmitted)"
+uart_event_transmitted="$(uart_field "${LAST_OUTPUT}" transmitted)"
 [ -n "${uart_event_transmitted}" ] \
     || fail "the --fault-uart-event-on-fault control reported no transmitted count"
 [ "${uart_event_transmitted}" -eq 0 ] \
     || fail "the --fault-uart-event-on-fault control transmitted a byte"
-uart_event_console="$(uart_console_sequence "${uart_event_output}")"
+uart_event_console="$(uart_console_sequence "${LAST_OUTPUT}")"
 [ -z "${uart_event_console}" ] \
     || fail "the --fault-uart-event-on-fault control let console byte(s) ${uart_event_console} reach the host's console"
-echo -e "  ${GREEN}[PASS]${NC} the fault-status event failed the access and transmitted nothing (status ${uart_event_status})"
+echo -e "  ${GREEN}[PASS]${NC} the fault-status event failed the access and transmitted nothing (status ${LAST_STATUS})"
 
 # nb D7/D8: the non-blocking selections are usage errors in the wrong mode,
 # and the fault options keep their existing --quantum requirement.
@@ -1644,27 +1324,11 @@ require_htif_pass() {
     capture pass_output pass_status \
         timeout "${RUN_TIMEOUT}" "${SMOKE_BIN}" "${HTIF_ELF}" --isa "${HTIF_PROFILE}" \
         --max-turns "${MAX_CYCLES}" --log-commits "${log}" --htif-target "${target}" "$@"
-    [ "${pass_status}" -ne 124 ] || fail "${label}: the run timed out after ${RUN_TIMEOUT}s"
-    if [ "${pass_status}" -ne 0 ]; then
-        printf '%s\n' "${pass_output}"
-        fail "${label}: the run exited with status ${pass_status}"
-    fi
+    assert_native_parity "${label}" "${pass_output}" "${pass_status}" \
+        "${HTIF_NATIVE_EXIT}" "${log}" "${HTIF_NATIVE_LOG}"
     if ! printf '%s\n' "${pass_output}" | grep -q "^systemc-smoke: htif target=${target}$"; then
         printf '%s\n' "${pass_output}"
         fail "${label}: the run did not report its --htif-target ${target} selection"
-    fi
-    if ! printf '%s\n' "${pass_output}" | grep -q '^systemc-smoke: result state=exited '; then
-        printf '%s\n' "${pass_output}"
-        fail "${label}: the run did not report a terminal ruscv-sim result"
-    fi
-    LAST_EXIT="$(smoke_exit_code "${pass_output}")"
-    [ -n "${LAST_EXIT}" ] || fail "${label}: the run reported no exit code"
-    [ "${LAST_EXIT}" = "${HTIF_NATIVE_EXIT}" ] \
-        || fail "${label}: exit code ${LAST_EXIT} differs from native ${HTIF_NATIVE_EXIT}"
-    [ -s "${log}" ] || fail "${label}: the commit log is empty"
-    if ! cmp -s "${HTIF_NATIVE_LOG}" "${log}"; then
-        diff -u "${HTIF_NATIVE_LOG}" "${log}" | head -20 || true
-        fail "${label}: the commit log differs from native"
     fi
     LAST_GRANTS="$(smoke_grant_count "${pass_output}")"
     LAST_CONSUMED="$(smoke_totals_field "${pass_output}" consumed_fs)"
@@ -1834,23 +1498,8 @@ for entry in "${GUESTS[@]}"; do
     capture htif_host_output htif_host_status \
         timeout "${RUN_TIMEOUT}" "${SMOKE_BIN}" "${elf}" --isa "${profile}" \
         --max-turns "${MAX_CYCLES}" --log-commits "${htif_host_log}" --htif-target host
-    [ "${htif_host_status}" -ne 124 ] \
-        || fail "${guest}: the --htif-target host run timed out after ${RUN_TIMEOUT}s"
-    if [ "${htif_host_status}" -ne 0 ]; then
-        printf '%s\n' "${htif_host_output}"
-        fail "${guest}: the --htif-target host run exited with status ${htif_host_status}"
-    fi
-    if ! printf '%s\n' "${htif_host_output}" | grep -q '^systemc-smoke: result state=exited '; then
-        printf '%s\n' "${htif_host_output}"
-        fail "${guest}: the --htif-target host run did not report a terminal ruscv-sim result"
-    fi
-    htif_host_exit="$(smoke_exit_code "${htif_host_output}")"
-    [ "${htif_host_exit}" = "${NATIVE_EXITS[${guest}]}" ] \
-        || fail "${guest}: the --htif-target host exit code ${htif_host_exit} differs from native ${NATIVE_EXITS[${guest}]}"
-    if ! cmp -s "${OUTDIR}/logs/${guest}.native.log" "${htif_host_log}"; then
-        diff -u "${OUTDIR}/logs/${guest}.native.log" "${htif_host_log}" | head -20 || true
-        fail "${guest}: the --htif-target host commit log differs from native"
-    fi
+    assert_native_parity "${guest}: the --htif-target host run" "${htif_host_output}" "${htif_host_status}" \
+        "${NATIVE_EXITS[${guest}]}" "${htif_host_log}" "${OUTDIR}/logs/${guest}.native.log"
     htif_host_transactions="$(htif_field "${htif_host_output}" b_transport)"
     [ -n "${htif_host_transactions}" ] \
         || fail "${guest}: the --htif-target host run reported no HTIF transaction count"
@@ -1864,90 +1513,47 @@ for entry in "${GUESTS[@]}"; do
     echo -e "  ${GREEN}[PASS]${NC} ${guest}: native exit code and commit log with zero HTIF transactions"
 done
 
-# htif §4: --fault-htif-drop-event answers the exit word's write with
-# RUSCV_TLM_OK and no event, while the three console writes keep their events.
-# No exit fact exists, so the guest's self-loop exhausts the turn bound.  The
-# run stop is the ABI's observable sink effect, so the exhausted bound proves
-# that no exit fact reached it; the three console values are the target's
-# accepted reports, which its own summary and the normal parity runs fix.
 echo -e "${YELLOW}== --fault-htif-drop-event (must not pass)${NC}"
-capture drop_event_output drop_event_status \
-    timeout "${RUN_TIMEOUT}" "${SMOKE_BIN}" "${HTIF_ELF}" --isa "${HTIF_PROFILE}" \
+run_negative_control "the --fault-htif-drop-event control" none - \
+    "exceeded the ${MAX_CYCLES} turn limit" \
+    -- "${SMOKE_BIN}" "${HTIF_ELF}" --isa "${HTIF_PROFILE}" \
     --max-turns "${MAX_CYCLES}" --htif-target host --fault-htif-drop-event
-[ "${drop_event_status}" -ne 124 ] || fail "the --fault-htif-drop-event control timed out"
-if [ "${drop_event_status}" -eq 0 ]; then
-    printf '%s\n' "${drop_event_output}"
-    fail "the --fault-htif-drop-event control passed; a dropped exit event must exhaust the turn bound"
-fi
-if ! printf '%s\n' "${drop_event_output}" \
-    | grep -q "exceeded the ${MAX_CYCLES} turn limit"; then
-    printf '%s\n' "${drop_event_output}"
-    fail "the --fault-htif-drop-event control did not exhaust the turn limit"
-fi
-if printf '%s\n' "${drop_event_output}" | grep -q '^systemc-smoke: result state='; then
-    printf '%s\n' "${drop_event_output}"
-    fail "the --fault-htif-drop-event control reported a run result after the exhausted bound"
-fi
-drop_event_values="$(htif_field "${drop_event_output}" values)"
+drop_event_values="$(htif_field "${LAST_OUTPUT}" values)"
 [ -n "${drop_event_values}" ] \
     || fail "the --fault-htif-drop-event control reported no HTIF value count"
 [ "${drop_event_values}" -eq 3 ] \
     || fail "the --fault-htif-drop-event control reported ${drop_event_values} accepted value(s), not the three console values"
-drop_event_sequence="$(htif_value_sequence "${drop_event_output}")"
+drop_event_sequence="$(htif_value_sequence "${LAST_OUTPUT}")"
 [ "${drop_event_sequence}" = "${HTIF_CONSOLE_VALUES}" ] \
     || fail "the --fault-htif-drop-event control reported accepted values ${drop_event_sequence}, not exactly the three console words"
-drop_event_console="$(htif_console_sequence "${drop_event_output}")"
+drop_event_console="$(htif_console_sequence "${LAST_OUTPUT}")"
 [ "${drop_event_console}" = "${HTIF_CONSOLE}" ] \
     || fail "the --fault-htif-drop-event control rendered console byte(s) ${drop_event_console}, not exactly Hi\\n"
-echo -e "  ${GREEN}[PASS]${NC} the dropped exit event kept the console sequence and exhausted the turn limit (status ${drop_event_status})"
+echo -e "  ${GREEN}[PASS]${NC} the dropped exit event kept the console sequence and exhausted the turn limit (status ${LAST_STATUS})"
 
-# htif §4: --fault-htif-wait waits one Platform tick inside `b_transport` and
-# reports the interval as host elapsed time, which htif D9 forbids: host time may
-# not pass inside a device callback. The guest's own read is the first access, so
-# no value reaches the sink.
 echo -e "${YELLOW}== --fault-htif-wait (must not pass)${NC}"
 capture htif_wait_output htif_wait_status \
     timeout "${RUN_TIMEOUT}" "${SMOKE_BIN}" "${HTIF_ELF}" --isa "${HTIF_PROFILE}" \
     --max-turns "${MAX_CYCLES}" --htif-target host --fault-htif-wait
 require_htif_wait_failure "--fault-htif-wait" "${htif_wait_output}" "${htif_wait_status}"
 
-# htif §4: --fault-htif-event-on-fault reports the exit write's event with a
-# fault status, which htif D4 forbids: only an accepted access publishes an
-# event.  The run must fail as a protocol failure of that access, and the
-# refused write must be absent from the target's accepted report sequence.  The
-# ABI's failure classification runs before its exit decode, so this smoke does
-# not observe the refused write's sink; that publication rule is the Rust
-# validation rule (proven in `src/machine/tests.rs`) and is not claimed here.
 echo -e "${YELLOW}== --fault-htif-event-on-fault (must not pass)${NC}"
-capture htif_event_output htif_event_status \
-    timeout "${RUN_TIMEOUT}" "${SMOKE_BIN}" "${HTIF_ELF}" --isa "${HTIF_PROFILE}" \
+run_negative_control "the --fault-htif-event-on-fault control" failed - \
+    'only an accepted access publishes an event' \
+    -- "${SMOKE_BIN}" "${HTIF_ELF}" --isa "${HTIF_PROFILE}" \
     --max-turns "${MAX_CYCLES}" --htif-target host --fault-htif-event-on-fault
-[ "${htif_event_status}" -ne 124 ] || fail "the --fault-htif-event-on-fault control timed out"
-if [ "${htif_event_status}" -eq 0 ]; then
-    printf '%s\n' "${htif_event_output}"
-    fail "the --fault-htif-event-on-fault control passed; an event on a fault status must fail"
-fi
-if ! printf '%s\n' "${htif_event_output}" | grep -q '^systemc-smoke: result state=failed '; then
-    printf '%s\n' "${htif_event_output}"
-    fail "the --fault-htif-event-on-fault control did not report a failed run"
-fi
-if ! printf '%s\n' "${htif_event_output}" \
-    | grep -q 'only an accepted access publishes an event'; then
-    printf '%s\n' "${htif_event_output}"
-    fail "the --fault-htif-event-on-fault control did not fail as a protocol failure of that access"
-fi
-htif_event_values="$(htif_field "${htif_event_output}" values)"
+htif_event_values="$(htif_field "${LAST_OUTPUT}" values)"
 [ -n "${htif_event_values}" ] \
     || fail "the --fault-htif-event-on-fault control reported no HTIF value count"
 [ "${htif_event_values}" -eq 3 ] \
     || fail "the --fault-htif-event-on-fault control reported ${htif_event_values} accepted value(s), not the three console values"
-htif_event_sequence="$(htif_value_sequence "${htif_event_output}")"
+htif_event_sequence="$(htif_value_sequence "${LAST_OUTPUT}")"
 [ "${htif_event_sequence}" = "${HTIF_CONSOLE_VALUES}" ] \
     || fail "the --fault-htif-event-on-fault control reported accepted values ${htif_event_sequence}, not exactly the three console words"
-htif_event_console="$(htif_console_sequence "${htif_event_output}")"
+htif_event_console="$(htif_console_sequence "${LAST_OUTPUT}")"
 [ "${htif_event_console}" = "${HTIF_CONSOLE}" ] \
     || fail "the --fault-htif-event-on-fault control rendered console byte(s) ${htif_event_console}, not exactly Hi\\n"
-echo -e "  ${GREEN}[PASS]${NC} the fault-status event failed the access; the refused write is absent from the accepted sequence (status ${htif_event_status})"
+echo -e "  ${GREEN}[PASS]${NC} the fault-status event failed the access; the refused write is absent from the accepted sequence (status ${LAST_STATUS})"
 
 # ---- device delay U3: --max-delay-fs and --device-delay-fs (delay D8) ----
 #
@@ -2007,11 +1613,8 @@ require_delay_pass() {
         timeout "${RUN_TIMEOUT}" "${SMOKE_BIN}" "${DELAY_ELF[${window}]}" \
         --isa "${DELAY_PROFILE[${window}]}" --max-turns "${MAX_CYCLES}" \
         --log-commits "${log}" "$@"
-    [ "${pass_status}" -ne 124 ] || fail "${label}: the run timed out after ${RUN_TIMEOUT}s"
-    if [ "${pass_status}" -ne 0 ]; then
-        printf '%s\n' "${pass_output}"
-        fail "${label}: the run exited with status ${pass_status}"
-    fi
+    assert_native_parity "${label}" "${pass_output}" "${pass_status}" \
+        "${DELAY_NATIVE_EXIT[${window}]}" "${log}" "${DELAY_NATIVE_LOG[${window}]}"
     if ! printf '%s\n' "${pass_output}" \
         | grep -q "^systemc-smoke: ${window} target=host$"; then
         printf '%s\n' "${pass_output}"
@@ -2027,19 +1630,6 @@ require_delay_pass() {
         || fail "${label}: the run declared ${reported_max} fs, not ${max_fs} fs"
     [ "${reported_device}" = "${device_fs}" ] \
         || fail "${label}: the run annotated ${reported_device} fs, not ${device_fs} fs"
-    if ! printf '%s\n' "${pass_output}" | grep -q '^systemc-smoke: result state=exited '; then
-        printf '%s\n' "${pass_output}"
-        fail "${label}: the run did not report a terminal ruscv-sim result"
-    fi
-    LAST_EXIT="$(smoke_exit_code "${pass_output}")"
-    [ -n "${LAST_EXIT}" ] || fail "${label}: the run reported no exit code"
-    [ "${LAST_EXIT}" = "${DELAY_NATIVE_EXIT[${window}]}" ] \
-        || fail "${label}: exit code ${LAST_EXIT} differs from native ${DELAY_NATIVE_EXIT[${window}]}"
-    [ -s "${log}" ] || fail "${label}: the commit log is empty"
-    if ! cmp -s "${DELAY_NATIVE_LOG[${window}]}" "${log}"; then
-        diff -u "${DELAY_NATIVE_LOG[${window}]}" "${log}" | head -20 || true
-        fail "${label}: the commit log differs from native"
-    fi
     LAST_GRANTS="$(smoke_grant_count "${pass_output}")"
     LAST_TURNS="$(smoke_turn_count "${pass_output}")"
     LAST_CONSUMED="$(smoke_totals_field "${pass_output}" consumed_fs)"
@@ -2167,34 +1757,14 @@ done
 echo -e "${YELLOW}== --fault-device-delay-above-max (must not pass)${NC}"
 for window in uart htif; do
     label="--fault-device-delay-above-max on the ${window} window"
-    capture above_max_output above_max_status \
-        timeout "${RUN_TIMEOUT}" "${SMOKE_BIN}" "${DELAY_ELF[${window}]}" \
+    run_negative_control "${label}" failed 0 \
+        "above its declared per-transaction maximum of ${DELAY_DEVICE_FS} fs" \
+        'for one device transaction' \
+        -- "${SMOKE_BIN}" "${DELAY_ELF[${window}]}" \
         --isa "${DELAY_PROFILE[${window}]}" --max-turns "${MAX_CYCLES}" \
         "--${window}-target" host --max-delay-fs "${DELAY_DEVICE_FS}" \
         --fault-device-delay-above-max
-    [ "${above_max_status}" -ne 124 ] || fail "${label} timed out"
-    if [ "${above_max_status}" -eq 0 ]; then
-        printf '%s\n' "${above_max_output}"
-        fail "${label} passed; an annotation above the declared maximum must fail the run"
-    fi
-    if ! printf '%s\n' "${above_max_output}" | grep -q '^systemc-smoke: result state=failed '; then
-        printf '%s\n' "${above_max_output}"
-        fail "${label} did not report a failed run"
-    fi
-    if ! printf '%s\n' "${above_max_output}" \
-        | grep -q "above its declared per-transaction maximum of ${DELAY_DEVICE_FS} fs"; then
-        printf '%s\n' "${above_max_output}"
-        fail "${label}'s diagnostic did not name the declared maximum"
-    fi
-    if ! printf '%s\n' "${above_max_output}" | grep -q 'for one device transaction'; then
-        printf '%s\n' "${above_max_output}"
-        fail "${label}'s diagnostic did not name the device transaction"
-    fi
-    if ! printf '%s\n' "${above_max_output}" \
-        | grep -q '^systemc-smoke: failed run facts uncertain=0$'; then
-        printf '%s\n' "${above_max_output}"
-        fail "${label} did not keep a known outcome (uncertain=0)"
-    fi
+    above_max_output="${LAST_OUTPUT}"
     case "${window}" in
         uart) above_max_writes="$(uart_field "${above_max_output}" writes)" ;;
         htif) above_max_writes="$(htif_field "${above_max_output}" writes)" ;;

@@ -58,6 +58,8 @@ rvtest_entry_point:
 
     /* Store & vmv.x.s while VS==Clean: VS must remain Clean (10)! */
     vsetivli t0, 1, e32, m1, tu, mu
+    li      t0, (1 << 9)            /* vsetivli dirtied VS; reset 11 -> 10 (Clean) */
+    csrc    mstatus, t0
     vse32.v v1, (s0)
     addi    s0, s0, 8
     vmv.x.s t4, v1

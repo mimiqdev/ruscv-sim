@@ -17,6 +17,8 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/lib/verify_common.sh
+source "$REPO_ROOT/scripts/lib/verify_common.sh"
 BOOT_CACHE_DIR="${RUSCV_LINUX_BOOT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/ruscv-sim/linux-boot}"
 KVM_CACHE_DIR="${RUSCV_LINUX_KVM_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/ruscv-sim/linux-kvm}"
 VERIFY_LOG=""
@@ -1081,37 +1083,11 @@ OPENSBI_SHA="7deb9e0ca589aa365b8588cae310f615dea68ba18b63917dd059b39577a59e9b"
 BUSYBOX_URL="https://dl-cdn.alpinelinux.org/alpine/v3.21/main/riscv64/busybox-static-1.37.0-r15.apk"
 BUSYBOX_SHA="c64680d39584a16cb579dc79fdfd9b729ec9b0d8c9620054335420dcdee97224"
 
-fetch_verified() {
-    local url="$1"
-    local dst="$2"
-    local expected_sha="$3"
-    if [ -f "$dst" ]; then
-        local actual
-        actual="$(sha256sum "$dst" | awk '{print $1}')"
-        if [ "$actual" = "$expected_sha" ]; then
-            return 0
-        fi
-        echo "error: cached $dst checksum mismatch ($actual != $expected_sha)" >&2
-        exit 1
-    fi
-    echo "==> Downloading $(basename "$dst")"
-    local tmp="${dst}.part.$$"
-    curl -fsSL -o "$tmp" "$url"
-    local actual
-    actual="$(sha256sum "$tmp" | awk '{print $1}')"
-    if [ "$actual" != "$expected_sha" ]; then
-        rm -f "$tmp"
-        echo "error: SHA-256 mismatch for $url (got $actual, expected $expected_sha)" >&2
-        exit 1
-    fi
-    mv -f "$tmp" "$dst"
-}
-
 mkdir -p "$BOOT_CACHE_DIR"
 OPENSBI_TAR="$BOOT_CACHE_DIR/opensbi-1.9-rv-bin.tar.xz"
 BUSYBOX_APK="$BOOT_CACHE_DIR/busybox-static-1.37.0-r15.apk"
-fetch_verified "$OPENSBI_URL" "$OPENSBI_TAR" "$OPENSBI_SHA"
-fetch_verified "$BUSYBOX_URL" "$BUSYBOX_APK" "$BUSYBOX_SHA"
+fetch_verified "$OPENSBI_URL" "$OPENSBI_TAR" "$OPENSBI_SHA" fail
+fetch_verified "$BUSYBOX_URL" "$BUSYBOX_APK" "$BUSYBOX_SHA" fail
 
 KVM_IMAGE="$KVM_CACHE_DIR/out/Image"
 KVM_LKVM="$KVM_CACHE_DIR/out/lkvm"
@@ -1138,28 +1114,7 @@ if ((IMAGE_SIZE >= MAX_IMAGE_SIZE)); then
     exit 1
 fi
 
-if [ -n "${RUSCV_SIM_BIN:-}" ]; then
-    SIM_BIN="$RUSCV_SIM_BIN"
-else
-    echo "==> Building release ruscv-sim binary"
-    SIM_BIN="$(
-        cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --release --bin ruscv-sim --message-format=json \
-            | python3 -E -c '
-import json, sys
-exe = None
-for line in sys.stdin:
-    try:
-        msg = json.loads(line)
-    except ValueError:
-        continue
-    if msg.get("reason") == "compiler-artifact" and msg.get("target", {}).get("name") == "ruscv-sim" and msg.get("executable"):
-        exe = msg["executable"]
-if not exe:
-    raise SystemExit("error: cargo build did not report ruscv-sim executable path")
-print(exe)
-'
-    )"
-fi
+SIM_BIN="$(resolve_sim_bin "$REPO_ROOT")"
 
 if [ -n "${TMPDIR:-}" ]; then
     mkdir -p "$TMPDIR"
@@ -1351,12 +1306,7 @@ text = text.replace(stdout_old, stdout_new, 1)
 pathlib.Path(dst).write_text(text)
 PY
 
-DTC_ERR="$(dtc -I dts -O dtb -o "$WORKDIR/kvm_host.dtb" "$WORKDIR/kvm_host.dts" 2>&1)"
-if [ -n "$DTC_ERR" ]; then
-    echo "error: dtc emitted warnings/errors:" >&2
-    echo "$DTC_ERR" >&2
-    exit 1
-fi
+run_dtc "$WORKDIR/kvm_host.dts" "$WORKDIR/kvm_host.dtb"
 
 LOG_PATH="$WORKDIR/kvm_guest.log"
 if [ "$AIA_MODE" = "aplic-imsic" ]; then

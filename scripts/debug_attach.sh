@@ -105,7 +105,10 @@ usage() {
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --evidence)
-            EVIDENCE="${2:-}"
+            if [[ $# -lt 2 || -z "${2:-}" ]]; then
+                usage
+            fi
+            EVIDENCE="$2"
             shift 2
             ;;
         --require-spike) REQUIRE_SPIKE=1; shift ;;
@@ -166,6 +169,9 @@ cleanup() {
             wait "${pid}" 2>/dev/null || true
         fi
     done
+    if [[ -n "${WORK:-}" && -d "${WORK}" ]]; then
+        rm -rf -- "${WORK}"
+    fi
 }
 trap cleanup EXIT
 
@@ -417,7 +423,8 @@ start_session() {
     "${starter}" "${rbb}" >"${target_log}" 2>&1 &
     local target_pid=$!
     PIDS+=("${target_pid}")
-    wait_for "${target_log}" "Listening for remote bitbang connection on port" "${target_pid}"
+    wait_for "${target_log}" "Listening for remote bitbang connection on port" "${target_pid}" \
+        || return 1
 
     openocd \
         -l "${openocd_log}" \
@@ -1232,6 +1239,24 @@ assert_zca_evidence() {
     fi
 }
 
+compare_keys() {
+    local left="$1" right="$2" show_dcsr_on_mismatch="$3"
+    shift 3
+    local key a b
+    for key in "$@"; do
+        a="$(field "${left}" "${key}")"
+        b="$(field "${right}" "${key}")"
+        if [[ "${a}" != "${b}" ]]; then
+            echo "Spike comparison mismatch on ${key}: simulator ${a}, spike ${b}" >&2
+            if [[ "${show_dcsr_on_mismatch}" == "1" ]]; then
+                echo "simulator dcsr=$(field "${left}" dcsr) spike dcsr=$(field "${right}" dcsr)" >&2
+            fi
+            return 1
+        fi
+        printf 'match %s=%s\n' "${key}" "${a}"
+    done
+}
+
 # The D10 comparison: the same named behavior on both targets. Spike runs its
 # existing ISA string plus `c` (rv64imac_zicsr). Only the reset entry
 # point and the dcsr fields the abstract session already documents differ.
@@ -1239,21 +1264,15 @@ assert_zca_evidence() {
 # compared with stopcount, stoptime, and mprven masked out.
 compare_zca_named() {
     local left="$1" right="$2"
-    local keys=()
+    local keys=() eq_keys=() key a b
     read -r -a keys <<<"$(zca_u5_keys)"
-    local key a b
     for key in "${keys[@]}"; do
         case "${key}" in
             pc|reset_pc|dcsr|break2_dcsr|break4_dcsr) continue ;;
+            *) eq_keys+=("${key}") ;;
         esac
-        a="$(field "${left}" "${key}")"
-        b="$(field "${right}" "${key}")"
-        if [[ "${a}" != "${b}" ]]; then
-            echo "Spike comparison mismatch on ${key}: simulator ${a}, spike ${b}" >&2
-            return 1
-        fi
-        printf 'match %s=%s\n' "${key}" "${a}"
     done
+    compare_keys "${left}" "${right}" 0 "${eq_keys[@]}" || return 1
     for key in break2_dcsr break4_dcsr; do
         a="$(zca_dcsr_common "$(field "${left}" "${key}")")"
         b="$(zca_dcsr_common "$(field "${right}" "${key}")")"
@@ -1263,16 +1282,9 @@ compare_zca_named() {
         fi
         printf 'match %s=%s (D5 bits masked)\n' "${key}" "${a}"
     done
-    for key in dcsr_debugver dcsr_ebreakm dcsr_ebreaks dcsr_ebreaku dcsr_step dcsr_prv \
-        dcsr_common; do
-        a="$(field "${left}" "${key}")"
-        b="$(field "${right}" "${key}")"
-        if [[ "${a}" != "${b}" ]]; then
-            echo "Spike comparison mismatch on ${key}: simulator ${a}, spike ${b}" >&2
-            return 1
-        fi
-        printf 'match %s=%s\n' "${key}" "${a}"
-    done
+    compare_keys "${left}" "${right}" 0 \
+        dcsr_debugver dcsr_ebreakm dcsr_ebreaks dcsr_ebreaku dcsr_step dcsr_prv dcsr_common \
+        || return 1
     note_divergence "${left}" "${right}" pc "$(norm "${ZCA_ENTRY}")" 1000 \
         "Spike --halted stops at its boot ROM (0x1000). This profile has no boot ROM and stops at the ELF entry. The GDB script then writes PC to _start before the guest operations."
     note_divergence "${left}" "${right}" reset_pc "$(norm "${ZCA_ENTRY}")" 1000 \
@@ -1469,21 +1481,14 @@ assert_fd_evidence() {
 # is the same boot-ROM difference the other sessions document.
 compare_fd_named() {
     local left="$1" right="$2"
-    local keys=()
+    local keys=() eq_keys=() key
     read -r -a keys <<<"$(fd_u6_keys)"
-    local key a b
     for key in "${keys[@]}"; do
-        if [[ "${key}" == "pc" ]]; then
-            continue
+        if [[ "${key}" != "pc" ]]; then
+            eq_keys+=("${key}")
         fi
-        a="$(field "${left}" "${key}")"
-        b="$(field "${right}" "${key}")"
-        if [[ "${a}" != "${b}" ]]; then
-            echo "Spike comparison mismatch on ${key}: simulator ${a}, spike ${b}" >&2
-            return 1
-        fi
-        printf 'match %s=%s\n' "${key}" "${a}"
     done
+    compare_keys "${left}" "${right}" 0 "${eq_keys[@]}" || return 1
     note_divergence "${left}" "${right}" pc "$(norm "${FD_ENTRY}")" 1000 \
         "Spike --halted stops at its boot ROM (0x1000). This profile has no boot ROM and stops at the ELF entry. The GDB script then writes PC to _start before the guest operations."
 }
@@ -1543,109 +1548,60 @@ spike_available() {
         && grep -q -- '--dm-sba' <<<"${help}"
 }
 
+launch_spike() {
+    local port="$1" isa="$2" pc="$3" elf="$4"
+    shift 4
+    exec spike --halted \
+        --isa="${isa}" \
+        --priv=msu \
+        --pc="0x${pc}" \
+        --dm-datacount=4 \
+        "$@" \
+        --rbb-port="${port}" \
+        "${elf}"
+}
+
 spike_cmd() {
-    local port="$1"
     # Spike's default reset PC is its boot ROM at 0x1000. This profile has
     # no boot ROM: --halted stops at the ELF entry. --pc puts Spike on
     # that same instruction. The debug-module flags stay the §7 set.
-    exec spike --halted \
-        --isa=rv64ima_zicsr \
-        --priv=msu \
-        --pc="0x${ENTRY}" \
-        --dm-progsize=0 \
-        --dm-no-impebreak \
-        --dm-datacount=4 \
-        --rbb-port="${port}" \
-        "${WORK}/guest.elf"
+    launch_spike "$1" rv64ima_zicsr "${ENTRY}" "${WORK}/guest.elf" --dm-progsize=0 --dm-no-impebreak
 }
 
 # The U4 comparison target: two writable words, the implicit EBREAK, and
 # datacount four, which is this profile's capacity.
 spike_progbuf_cmd() {
-    local port="$1"
-    exec spike --halted \
-        --isa=rv64ima_zicsr \
-        --priv=msu \
-        --pc="0x${ENTRY}" \
-        --dm-progsize=2 \
-        --dm-datacount=4 \
-        --rbb-port="${port}" \
-        "${WORK}/guest.elf"
+    launch_spike "$1" rv64ima_zicsr "${ENTRY}" "${WORK}/guest.elf" --dm-progsize=2
 }
 
 # The U4 system-bus comparison target: --dm-sba=64 enables Spike's SBA block
 # at the contract's sbasize. progbufsize stays 0 because this session never
 # uses the program buffer, and datacount stays at this profile's four.
 spike_sysbus_cmd() {
-    local port="$1"
-    exec spike --halted \
-        --isa=rv64ima_zicsr \
-        --priv=msu \
-        --pc="0x${ENTRY}" \
-        --dm-progsize=0 \
-        --dm-no-impebreak \
-        --dm-datacount=4 \
-        --dm-sba=64 \
-        --rbb-port="${port}" \
-        "${WORK}/guest.elf"
+    launch_spike "$1" rv64ima_zicsr "${ENTRY}" "${WORK}/guest.elf" --dm-progsize=0 --dm-no-impebreak --dm-sba=64
 }
 
 # The Zca U5 comparison target: the compressed guest under the rv64imac
 # profile. Spike's grammar keeps single-letter extensions before the
 # underscore, so its existing rv64ima_zicsr string plus `c` is rv64imac_zicsr.
 spike_zca_cmd() {
-    local port="$1"
-    exec spike --halted \
-        --isa=rv64imac_zicsr \
-        --priv=msu \
-        --pc="0x${ZCA_ENTRY}" \
-        --dm-progsize=0 \
-        --dm-no-impebreak \
-        --dm-datacount=4 \
-        --rbb-port="${port}" \
-        "${WORK}/zca-guest.elf"
+    launch_spike "$1" rv64imac_zicsr "${ZCA_ENTRY}" "${WORK}/zca-guest.elf" --dm-progsize=0 --dm-no-impebreak
 }
 
 # The F/D U6 comparison target: D12's rv64imafdc_zicsr ISA string and the
 # same debug-module shape as the other sessions.
 spike_fdc_cmd() {
-    local port="$1"
-    exec spike --halted \
-        --isa=rv64imafdc_zicsr \
-        --priv=msu \
-        --pc="0x${FD_ENTRY}" \
-        --dm-progsize=0 \
-        --dm-no-impebreak \
-        --dm-datacount=4 \
-        --rbb-port="${port}" \
-        "${WORK}/fdc-guest.elf"
+    launch_spike "$1" rv64imafdc_zicsr "${FD_ENTRY}" "${WORK}/fdc-guest.elf" --dm-progsize=0 --dm-no-impebreak
 }
 
 # One writable word plus the implicit EBREAK is two slots; OpenOCD needs three.
 spike_one_word_progbuf() {
-    local port="$1"
-    exec spike --halted \
-        --isa=rv64ima_zicsr \
-        --priv=msu \
-        --pc="0x${ENTRY}" \
-        --dm-progsize=1 \
-        --dm-datacount=4 \
-        --rbb-port="${port}" \
-        "${WORK}/guest.elf"
+    launch_spike "$1" rv64ima_zicsr "${ENTRY}" "${WORK}/guest.elf" --dm-progsize=1
 }
 
 # Two writable words without the implicit EBREAK are also two slots.
 spike_no_implicit_ebreak() {
-    local port="$1"
-    exec spike --halted \
-        --isa=rv64ima_zicsr \
-        --priv=msu \
-        --pc="0x${ENTRY}" \
-        --dm-progsize=2 \
-        --dm-no-impebreak \
-        --dm-datacount=4 \
-        --rbb-port="${port}" \
-        "${WORK}/guest.elf"
+    launch_spike "$1" rv64ima_zicsr "${ENTRY}" "${WORK}/guest.elf" --dm-progsize=2 --dm-no-impebreak
 }
 
 run_negative_version() {
@@ -1777,21 +1733,14 @@ run_negative_datacount() {
 # reset PC differs, for the same reason as the abstract session.
 compare_progbuf_named() {
     local left="$1" right="$2"
-    local keys=()
+    local keys=() eq_keys=() key
     read -r -a keys <<<"$(u4_keys)"
-    local key a b
     for key in "${keys[@]}"; do
-        if [[ "${key}" == "reset_pc" ]]; then
-            continue
+        if [[ "${key}" != "reset_pc" ]]; then
+            eq_keys+=("${key}")
         fi
-        a="$(field "${left}" "${key}")"
-        b="$(field "${right}" "${key}")"
-        if [[ "${a}" != "${b}" ]]; then
-            echo "Spike comparison mismatch on ${key}: simulator ${a}, spike ${b}" >&2
-            return 1
-        fi
-        printf 'match %s=%s\n' "${key}" "${a}"
     done
+    compare_keys "${left}" "${right}" 0 "${eq_keys[@]}" || return 1
     note_divergence "${left}" "${right}" reset_pc "$(printf '0x%x' "$((0x${ENTRY}))")" 0x1000 \
         "monitor reset halt returns Spike to its boot ROM. This profile's ndmreset reloads the image and halts at the ELF entry."
 }
@@ -1803,21 +1752,14 @@ compare_progbuf_named() {
 # them, so they are compared as named divergences here.
 compare_sysbus_named() {
     local left="$1" right="$2"
-    local keys=()
+    local keys=() eq_keys=() key
     read -r -a keys <<<"$(u4_sysbus_keys)"
-    local key a b
     for key in "${keys[@]}"; do
-        if [[ "${key}" == "reset_pc" ]]; then
-            continue
+        if [[ "${key}" != "reset_pc" ]]; then
+            eq_keys+=("${key}")
         fi
-        a="$(field "${left}" "${key}")"
-        b="$(field "${right}" "${key}")"
-        if [[ "${a}" != "${b}" ]]; then
-            echo "Spike comparison mismatch on ${key}: simulator ${a}, spike ${b}" >&2
-            return 1
-        fi
-        printf 'match %s=%s\n' "${key}" "${a}"
     done
+    compare_keys "${left}" "${right}" 0 "${eq_keys[@]}" || return 1
     note_divergence "${left}" "${right}" reset_pc "$(printf '0x%x' "$((0x${ENTRY}))")" 0x1000 \
         "monitor reset halt returns Spike to its boot ROM. This profile's ndmreset reloads the image and halts at the ELF entry."
     note_divergence "${left}" "${right}" sberror_misaligned 3 2 \
@@ -1904,19 +1846,10 @@ run_negative_progbuf_capacity() {
 
 compare_named() {
     local left="$1" right="$2"
-    local key
-    for key in connect gpr mstatus step_pc step_gpr break_pc observe_gpr ram halt_pc \
-        dcsr_debugver dcsr_ebreakm dcsr_ebreaks dcsr_ebreaku dcsr_step dcsr_prv dcsr_common; do
-        local a b
-        a="$(field "${left}" "${key}")"
-        b="$(field "${right}" "${key}")"
-        if [[ "${a}" != "${b}" ]]; then
-            echo "Spike comparison mismatch on ${key}: simulator ${a}, spike ${b}" >&2
-            echo "simulator dcsr=$(field "${left}" dcsr) spike dcsr=$(field "${right}" dcsr)" >&2
-            return 1
-        fi
-        printf 'match %s=%s\n' "${key}" "${a}"
-    done
+    compare_keys "${left}" "${right}" 1 \
+        connect gpr mstatus step_pc step_gpr break_pc observe_gpr ram halt_pc \
+        dcsr_debugver dcsr_ebreakm dcsr_ebreaks dcsr_ebreaku dcsr_step dcsr_prv dcsr_common \
+        || return 1
     note_divergence "${left}" "${right}" pc "$(norm "${ENTRY}")" 1000 \
         "Spike --halted stops at its boot ROM (0x1000). This profile has no boot ROM and stops at the ELF entry. The GDB script then writes PC to _start before the guest operations."
     note_divergence "${left}" "${right}" reset_pc "$(norm "${ENTRY}")" 1000 \
@@ -1997,7 +1930,8 @@ if [[ -n "${EVIDENCE}" ]]; then
     # The script rebuilds the guest. Keep logs and named values only.
     tar -C "${WORK}" -cf - --exclude='guest.o' --exclude='guest.elf' \
         --exclude='zca-guest.o' --exclude='zca-guest.elf' \
-        --exclude='fdc-guest.o' --exclude='fdc-guest.elf' . \
+        --exclude='fdc-guest.o' --exclude='fdc-guest.elf' \
+        --exclude='quantum-guest.o' --exclude='quantum-guest.elf' . \
         | tar -C "${EVIDENCE}" -xf -
     echo "evidence copied to ${EVIDENCE}"
 fi

@@ -269,7 +269,7 @@ rvtest_entry_point:
     SIG_VREG_SLOT v7
 
     la      t1, fp64_fma_c
-    vsetivli t0, 4, e64, m1, tu, mu
+    vsetivli t0, 4, e64, m2, tu, mu
     vle64.v v6, (t1)
     vsetivli t0, 4, e32, m1, tu, mu
     vfwmacc.vv  v6, v2, v3

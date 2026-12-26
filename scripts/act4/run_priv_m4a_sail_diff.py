@@ -30,31 +30,12 @@ def derive_priv_m4a_sail_config(template_text: str, pointer_masking: bool = Fals
     """Derive a Sail 0.17.1 config matching `ruscv-sim --isa rv64imafdc --pmp-entries 16 --ssstateen --sscofpmf --hypervisor` (plus optional `--pointer-masking=true`)."""
     overrides = {
         "base": {
-            "xlen": 64,
-            "E": False,
             "writable_fiom": True,
             "misa": {
-                "implemented": True,
                 "has_non_standard_extensions": False,
             },
             "mstatus": {
                 "vs_legal_states": "ExtContext_Off",
-            },
-            "medeleg": {
-                "delegatable_bits": {
-                    "len": 64,
-                    "value": "0x0000_0000_00F0_B7FF",
-                }
-            },
-            "mideleg": {
-                "delegatable_bits": {
-                    "len": "xlen",
-                    "value": "0x0000_0000_0000_2222",
-                },
-                "read_only_one_bits": {
-                    "len": "xlen",
-                    "value": "0x0000_0000_0000_0000",
-                },
             },
         },
         "extensions": {
@@ -75,24 +56,7 @@ def derive_priv_m4a_sail_config(template_text: str, pointer_masking: bool = Fals
                 },
             },
             "U": {"supported": True, "mutable_misa": False},
-            "H": {
-                "supported": True,
-                "mutable_misa": False,
-                "geilen": 0,
-                "hedeleg_zero_writable": True,
-                "hgatp_modes": {
-                    "Sv32x4": False,
-                    "Sv39x4": True,
-                    "Sv48x4": False,
-                    "Sv57x4": False,
-                },
-                "vsatp_modes": {
-                    "Sv32": False,
-                    "Sv39": True,
-                    "Sv48": False,
-                    "Sv57": False,
-                },
-            },
+            "H": {"supported": True},
             "Sstc": {"supported": True},
             "Svbare": {"supported": True},
             "Sv39": {"supported": True},
@@ -102,35 +66,9 @@ def derive_priv_m4a_sail_config(template_text: str, pointer_masking: bool = Fals
             "Stateen": {
                 "Smstateen": {"supported": True},
                 "Ssstateen": {"supported": True},
-                "mstateen0": {
-                    "SE0": "CSRBit_Writable",
-                    "ENVCFG": "CSRBit_Writable",
-                    "CSRIND": "CSRBit_ReadOnlyZero",
-                    "CONTEXT": "CSRBit_ReadOnlyZero",
-                    "P1P13": "CSRBit_ReadOnlyZero",
-                    "SRMCFG": "CSRBit_ReadOnlyZero",
-                    "FCSR": "CSRBit_ReadOnlyZero",
-                    "C": "CSRBit_ReadOnlyZero",
-                },
-                "mstateen1": {"SE1": "CSRBit_Writable"},
-                "mstateen2": {"SE2": "CSRBit_Writable"},
-                "mstateen3": {"SE3": "CSRBit_Writable"},
-                "hstateen0": {
-                    "ENVCFG": "CSRBit_Writable",
-                    "CSRIND": "CSRBit_ReadOnlyZero",
-                    "CONTEXT": "CSRBit_ReadOnlyZero",
-                    "FCSR": "CSRBit_ReadOnlyZero",
-                    "C": "CSRBit_ReadOnlyZero",
-                },
-                "sstateen0": {
-                    "FCSR": "CSRBit_ReadOnlyZero",
-                    "C": "CSRBit_ReadOnlyZero",
-                },
             },
             "Zicntr": {"supported": True},
             "Zihpm": {"supported": True},
-            "Zicsr": {"supported": True},
-            "Zifencei": {"supported": True},
         },
     }
     if pointer_masking:
@@ -489,10 +427,19 @@ def run_m4a_diff(
     hupmm_neg_res = run_ruscv_signature(
         sim_bin, hupmm_elf, hupmm_neg_sig, hypervisor=True, pointer_masking=False
     )
+    hupmm_neg_check_res = hupmm_neg_res
+    if (
+        hupmm_neg_res.returncode == 1
+        and hupmm_neg_res.stderr.strip()
+        == "Error: --signature requested, but no signature data was produced"
+    ):
+        hupmm_neg_check_res = run_ruscv_signature(
+            sim_bin, hupmm_elf, None, hypervisor=True, pointer_masking=False
+        )
     hupmm_neg_outcome = classify_cli_output(
-        hupmm_neg_res.stdout,
-        hupmm_neg_res.stderr,
-        hupmm_neg_res.returncode,
+        hupmm_neg_check_res.stdout,
+        hupmm_neg_check_res.stderr,
+        hupmm_neg_check_res.returncode,
         timed_out=False,
         max_cycles=DEFAULT_MAX_CYCLES,
     )
