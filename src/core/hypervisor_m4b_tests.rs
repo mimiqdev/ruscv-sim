@@ -2083,3 +2083,103 @@ fn hfence_gvma_gstage_superpages_backing_vs_pt() {
         "zero RAM writes must occur during fence checks so PT-write snooping cannot mask bugs"
     );
 }
+
+#[test]
+fn hfence_gvma_bare_gstage_preserves_vs_pt_gpa_tracking() {
+    const VS_ROOT: u64 = BASE + 0x2_0000;
+    const VS_L1: u64 = BASE + 0x2_2000;
+    const VS_L0: u64 = BASE + 0x2_4000;
+    const DATA_PA: u64 = BASE + 0x4_0000;
+    const DATA_VAL: u64 = 0xCAFE_F00D_1234_5678;
+
+    let (mut core, mem) = new_h_core_with_ram(IsaProfile::Rva23S64, RAM_SIZE);
+    mem.lock()
+        .unwrap()
+        .write_dword(DATA_PA - BASE, DATA_VAL)
+        .unwrap();
+
+    // VS-stage Sv39 maps VA 0x8000_0000 -> 0x8000_0000 (1 GiB R|X) and VA 0x1_0000 -> DATA_PA (4 KiB R|W).
+    write_pte(
+        &mem,
+        VS_ROOT + 2 * 8,
+        pte_leaf(BASE, PTE_R | PTE_X | PTE_A | PTE_D),
+    );
+    write_pte(&mem, VS_ROOT, pte_branch(VS_L1));
+    write_pte(&mem, VS_L1, pte_branch(VS_L0));
+    write_pte(
+        &mem,
+        VS_L0 + 16 * 8,
+        pte_leaf(DATA_PA, PTE_R | PTE_W | PTE_A | PTE_D),
+    );
+
+    // +0x00: ld x5, 0(x6)       (0x0003_3283)
+    // +0x04: hfence.gvma x7, x0 (0x6203_8073)
+    write_insn(&mem, BASE, 0x0003_3283);
+    write_insn(&mem, BASE + 0x04, 0x6203_8073);
+
+    core.write_csr_as_machine(supervisor::SATP, 0).unwrap();
+    core.write_csr_as_machine(hypervisor::HGATP, 0).unwrap(); // G-stage Bare
+    core.write_csr_as_machine(virtualization::VSATP, satp_val(8, VS_ROOT))
+        .unwrap();
+    let gen_after_setup = mem.lock().unwrap().write_generation();
+
+    let run_guest_load = |core: &mut RiscvCore| {
+        core.state_mut().privilege = PrivilegeMode::Supervisor;
+        core.state_mut().virtualized = true;
+        core.state_mut().sync_csr_mode();
+        core.state_mut().pc = BASE;
+        core.state_mut().regs[5] = 0;
+        core.state_mut().regs[6] = 0x1_0000;
+        assert!(matches!(
+            core.step_outcome(),
+            StepOutcome::InstructionRetired(_)
+        ));
+        assert_eq!(core.state().regs[5], DATA_VAL);
+    };
+    let run_hfence = |core: &mut RiscvCore, gpa: u64| {
+        core.state_mut().privilege = PrivilegeMode::Supervisor;
+        core.state_mut().virtualized = false;
+        core.state_mut().sync_csr_mode();
+        core.state_mut().regs[7] = gpa >> 2;
+        core.state_mut().pc = BASE + 0x04;
+        assert!(matches!(
+            core.step_outcome(),
+            StepOutcome::InstructionRetired(_)
+        ));
+    };
+
+    // Warm TLB and confirm subsequent guest load hits.
+    run_guest_load(&mut core);
+    let warm = core.software_tlb.as_ref().unwrap().stats();
+    run_guest_load(&mut core);
+    let hit = core.software_tlb.as_ref().unwrap().stats();
+    assert_eq!(hit.misses, warm.misses);
+    assert!(hit.hits >= warm.hits + 2);
+
+    // Adjacent 4 KiB pages must NOT evict the cached entry (shift=0 exact 4 KiB match).
+    for adj_gpa in [VS_L0 - 0x1000, VS_L0 + 0x1000] {
+        run_hfence(&mut core, adj_gpa);
+        let after_adj = core.software_tlb.as_ref().unwrap().stats();
+        run_guest_load(&mut core);
+        assert_eq!(
+            core.software_tlb.as_ref().unwrap().stats().misses,
+            after_adj.misses,
+            "adjacent hfence.gvma({adj_gpa:#x}) over-invalidated Bare G-stage entry"
+        );
+    }
+
+    // Exact VS-PT GPA (VS_L0) MUST evict the cached entry.
+    run_hfence(&mut core, VS_L0);
+    let misses_before = core.software_tlb.as_ref().unwrap().stats().misses;
+    run_guest_load(&mut core);
+    assert!(
+        core.software_tlb.as_ref().unwrap().stats().misses > misses_before,
+        "hfence.gvma({VS_L0:#x}) failed to invalidate Bare G-stage VS-PT entry"
+    );
+
+    assert_eq!(
+        mem.lock().unwrap().write_generation(),
+        gen_after_setup,
+        "zero RAM writes must occur during fence checks"
+    );
+}

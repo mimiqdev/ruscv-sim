@@ -2706,6 +2706,17 @@ impl RiscvCore {
             };
 
             if !g_mode.is_paged() {
+                let gpa_tracking = if ctx.effective_v {
+                    GpaTracking {
+                        gpa_vpn: 0,
+                        g_page_shift: 0,
+                        vs_pt_gpa_vpns,
+                        vs_pt_g_page_shifts,
+                        vs_pt_gpa_count: vs_pt_gpa_count as u8,
+                    }
+                } else {
+                    GpaTracking::NONE
+                };
                 return Walk::Translated(Box::new(WalkTranslation {
                     paddr: final_gpa,
                     perm: pte.permissions(),
@@ -2713,7 +2724,7 @@ impl RiscvCore {
                     ad_already_satisfied: vs_ad_already_satisfied,
                     pte_addrs: all_pte_addrs,
                     pte_count: all_pte_count,
-                    gpa_tracking: GpaTracking::NONE,
+                    gpa_tracking,
                 }));
             }
 

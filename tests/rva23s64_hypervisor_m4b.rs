@@ -1380,7 +1380,8 @@ fn public_elf_hfence_gvma_2m_superpage_backing_vs_pt_fast_and_step_parity() {
             (res.cycles, stats)
         };
 
-    // 1. No-write comparison: isolates HFENCE.GVMA from PT-write snooping.
+    // 1. No-write comparison: isolates HFENCE.GVMA miss-delta evidence so PT-write snooping
+    //    cannot mask a missed invalidation.
     let target_img = build_elf(0x8020_0000, false);
     let unrelated_img = build_elf(0x8040_0000, false);
     let (target_fast_cyc, target_fast_stats) = run_case("target_2m", target_img.clone(), false);
@@ -1417,7 +1418,8 @@ fn public_elf_hfence_gvma_2m_superpage_backing_vs_pt_fast_and_step_parity() {
         "single-step: hfence.gvma(0x8020_0000) misses ({target_step_misses}) must exceed unrelated 0x8040_0000 misses ({unrel_step_misses})"
     );
 
-    // 2. End-to-end 2 MiB G-stage superpage remap + HFENCE.GVMA(0x8020_0000) fast/step parity.
+    // 2. End-to-end 2 MiB G-stage superpage remap + HFENCE.GVMA(0x8020_0000): proves
+    //    post-remap value and cycle parity across fast-path and single-step.
     let remap_img = build_elf(0x8020_0000, true);
     let (remap_fast_cyc, remap_fast_stats) = run_case("remap_2m", remap_img.clone(), false);
     let (remap_step_cyc, _) = run_case("remap_2m", remap_img, true);
